@@ -1,4 +1,9 @@
+mod batch;
+mod controls;
+mod monitor;
+
 use super::*;
+use controls::control;
 use gpui::{DismissEvent, Subscription};
 use server_core::host::{ssh_program, valid_label};
 use settings::Settings;
@@ -18,6 +23,8 @@ pub(super) struct ShellTab {
     showing_previous: bool,
     path: Option<PathBuf>,
     connected: bool,
+    number: usize,
+    monitor: monitor::Monitor,
     pub(super) generation: Uuid,
     shared_generation: Option<Uuid>,
     pub(super) session: Option<Session>,
@@ -26,7 +33,7 @@ pub(super) struct ShellTab {
 
 enum TerminalTarget {
     New { split: bool },
-    Split(WeakEntity<ShellTab>, Uuid),
+    Sibling(WeakEntity<ShellTab>, Uuid, bool),
     Reconnect(WeakEntity<ShellTab>, Uuid),
 }
 
@@ -55,7 +62,7 @@ impl TerminalStart {
         }
         let (tab, generation, connected) = match &self.target {
             TerminalTarget::New { .. } => return true,
-            TerminalTarget::Split(tab, generation) => (tab, generation, true),
+            TerminalTarget::Sibling(tab, generation, _) => (tab, generation, true),
             TerminalTarget::Reconnect(tab, generation) => (tab, generation, false),
         };
         tab.upgrade().is_some_and(|tab| {
@@ -81,7 +88,7 @@ impl TerminalStart {
 
 fn directory_command(path: &Path) -> Option<String> {
     let text = path.to_str()?;
-    if !text.starts_with('/') || !valid_label(text, 4096) {
+    if server_core::policy::remote_path(text).is_err() || !valid_label(text, 4096) {
         return None;
     }
     Some(format!("cd -- '{}'", text.replace('\'', "'\\''")))
@@ -107,6 +114,7 @@ async fn build_terminal(
     host: &Host,
     owner: WeakEntity<Workspace>,
     shared: Option<Vec<String>>,
+    startup: Option<String>,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Result<(TerminalBuilder, Option<Session>)> {
     ensure!(
@@ -135,6 +143,9 @@ async fn build_terminal(
         "--".into(),
         host.address.clone(),
     ]);
+    if let Some(command) = startup {
+        args.push(command);
+    }
     let program = ssh_program()?.to_string_lossy().into_owned();
     let shell = task::Shell::WithArguments {
         program,
@@ -181,7 +192,10 @@ impl TerminalTarget {
                     let focused = tab.focus_handle(cx).contains_focused(window, cx);
                     let mut next = attach(cx);
                     next.previous = Some(tab.view.clone());
+                    next.number = tab.number;
                     *tab = next;
+                    tab.refresh_search(window, cx);
+                    cx.emit(());
                     if focused {
                         tab.view.focus_handle(cx).focus(window, cx);
                     }
@@ -197,7 +211,7 @@ impl TerminalTarget {
                         .terminal_starts
                         .retain(|_, start| match &start.target {
                             TerminalTarget::New { .. } => true,
-                            TerminalTarget::Split(_, generation)
+                            TerminalTarget::Sibling(_, generation, _)
                             | TerminalTarget::Reconnect(_, generation) => {
                                 *generation != tab.generation
                             }
@@ -206,23 +220,37 @@ impl TerminalTarget {
                 })
                 .detach();
                 workspace.update(cx, |workspace, cx| {
-                    if matches!(target, TerminalTarget::New { split: false }) {
-                        workspace.add_item_to_active_pane(
-                            Box::new(item.clone()),
-                            None,
-                            true,
-                            window,
-                            cx,
-                        )
+                    let (anchor, split, focus) = match target {
+                        TerminalTarget::New { split } => {
+                            (workspace.active_pane().clone(), split, true)
+                        }
+                        TerminalTarget::Sibling(source, _, split) => {
+                            let pane = workspace.pane_for_item_id(source.entity_id())?;
+                            let focus = workspace.active_pane() == &pane
+                                && pane
+                                    .read(cx)
+                                    .active_item()
+                                    .is_some_and(|item| item.item_id() == source.entity_id());
+                            (pane, split, focus)
+                        }
+                        TerminalTarget::Reconnect(..) => return None,
+                    };
+                    let pane = if split {
+                        workspace.split_pane(anchor, SplitDirection::Right, window, cx)
                     } else {
-                        workspace.split_item(
-                            SplitDirection::Right,
-                            Box::new(item.clone()),
-                            window,
-                            cx,
-                        )
-                    }
-                });
+                        anchor
+                    };
+                    workspace.add_item(
+                        pane,
+                        Box::new(item.clone()),
+                        None,
+                        focus,
+                        focus,
+                        window,
+                        cx,
+                    );
+                    Some(())
+                })?;
                 item
             }
         };
@@ -323,6 +351,26 @@ impl ServerPanel {
         #[cfg(not(unix))]
         let shared: Option<(Uuid, Vec<String>)> = None;
         let shared_generation = shared.as_ref().map(|(generation, _)| *generation);
+        // Only an explicit folder request may start a remote command. Reopening
+        // a layout or reconnecting a tab must not replay a previous command.
+        let startup = if let Some(path) = path.as_deref()
+            && matches!(&target, TerminalTarget::New { .. })
+            && host.auth != Auth::Alias
+        {
+            let Some(command) = directory_command(path) else {
+                self.failed(
+                    "Use an absolute Linux path without traversal or controls.",
+                    cx,
+                );
+                return;
+            };
+            Some(format!(
+                r#"{command} || exit 1
+exec "$SHELL" -l"#
+            ))
+        } else {
+            None
+        };
         let path =
             path.or_else(|| (!host.directory.is_empty()).then(|| PathBuf::from(&host.directory)));
         self.status = None;
@@ -334,6 +382,7 @@ impl ServerPanel {
                 &host,
                 owner.clone(),
                 shared.map(|(_, args)| args),
+                startup,
                 cx,
             )
             .await;
@@ -360,6 +409,8 @@ impl ServerPanel {
                     TerminalView::new(terminal.clone(), owner, None, project, window, cx)
                 });
                 let weak_panel = cx.weak_entity();
+                panel.interface.terminal_number = panel.interface.terminal_number.saturating_add(1);
+                let number = panel.interface.terminal_number;
                 let attach = |cx: &mut Context<ShellTab>| {
                     let events = cx.subscribe(&terminal, move |this, _, event, cx| {
                         if generation != this.generation {
@@ -378,6 +429,8 @@ impl ServerPanel {
                         path,
                         view,
                         connected: true,
+                        number,
+                        monitor: Default::default(),
                         previous: None,
                         showing_previous: false,
                         generation,
@@ -512,6 +565,8 @@ impl ShellTab {
     pub(super) fn disconnect(&mut self, cx: &mut Context<Self>) {
         if self.connected {
             self.connected = false;
+            self.monitor.stop();
+            cx.emit(());
             self.session = None;
             let terminal = self.view.read(cx).terminal().clone();
             terminal.update(cx, |t, _| t.release_pty_resources());
@@ -551,7 +606,7 @@ impl ShellTab {
         self.connected
     }
     fn selection(&self, cx: &App) -> Option<String> {
-        self.view
+        self.displayed()
             .read(cx)
             .terminal()
             .read(cx)
@@ -560,7 +615,18 @@ impl ShellTab {
             .map(str::to_owned)
     }
     fn insert(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.connected || self.showing_previous || !valid_label(text, 8192) {
+        if !self.connected
+            || self.showing_previous
+            || !valid_label(text, 8192)
+            || self
+                .view
+                .read(cx)
+                .terminal()
+                .read(cx)
+                .last_content
+                .mode
+                .contains(terminal::Modes::ALT_SCREEN)
+        {
             return;
         }
         self.view
@@ -583,6 +649,7 @@ impl ShellTab {
     pub(super) fn toggle_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.previous.is_some() {
             self.showing_previous = !self.showing_previous;
+            self.refresh_search(window, cx);
             self.focus_handle(cx).focus(window, cx);
             cx.notify();
         }
@@ -617,11 +684,11 @@ impl ShellTab {
     }
 
     pub(super) fn new_tab(&self, split: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if split != self.connected || self.showing_previous {
+        if (split && !self.connected) || self.showing_previous {
             return;
         }
-        let target = if split {
-            TerminalTarget::Split(cx.weak_entity(), self.generation)
+        let target = if self.connected {
+            TerminalTarget::Sibling(cx.weak_entity(), self.generation, split)
         } else {
             TerminalTarget::Reconnect(cx.weak_entity(), self.generation)
         };
@@ -674,220 +741,94 @@ impl Focusable for ShellTab {
 impl Item for ShellTab {
     type Event = ();
     fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
-        format!("SSH · {}", self.instance.title()).into()
+        self.title().into()
     }
     fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::Terminal))
+        Some(
+            Icon::new(if self.connected {
+                IconName::Terminal
+            } else {
+                IconName::XCircle
+            })
+            .color(if self.instance.production {
+                Color::Warning
+            } else {
+                Color::Muted
+            }),
+        )
     }
     fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
-        Some(self.instance.target().into())
+        Some(self.title().into())
     }
-    fn show_toolbar(&self) -> bool {
-        false
+    fn as_searchable(
+        &self,
+        _: &Entity<Self>,
+        _: &App,
+    ) -> Option<Box<dyn workspace::searchable::SearchableItemHandle>> {
+        Some(Box::new(self.displayed().clone()))
+    }
+    fn to_item_events(_: &Self::Event, emit: &mut dyn FnMut(workspace::item::ItemEvent)) {
+        emit(workspace::item::ItemEvent::UpdateTab);
     }
     fn can_split(&self) -> bool {
         false
     }
 }
 
-impl Render for ShellTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let generation = self.generation;
-        let cd = self.path.as_deref().and_then(directory_command);
-        let weak = cx.weak_entity();
-        let menu = PopoverMenu::new("ssh-snippets")
-            .trigger_with_tooltip(
-                IconButton::new("commands", IconName::Notepad),
-                Tooltip::text(t("Command snippets")),
-            )
-            .menu(move |window, cx| {
-                let tab = weak.upgrade()?;
-                let panel = tab.read(cx).panel.upgrade()?;
-                let entries = panel.read(cx).registry.read(cx).catalog.snippets.clone();
-                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                    let registry = panel.clone();
-                    menu = menu.entry(t("New snippet…"), None, move |window, cx| {
-                        SavePreset::show(registry.clone(), None, window, cx)
-                    });
-                    if !entries.is_empty() {
-                        menu = menu.separator().header(t("Insert without running"))
-                    }
-                    for (label, body) in entries {
-                        let item = tab.downgrade();
-                        let remove = panel.clone();
-                        menu = menu
-                            .entry(label.clone(), None, move |window, cx| {
-                                if let Some(item) = item.upgrade() {
-                                    item.update(cx, |item, cx| {
-                                        if item.generation == generation {
-                                            item.insert(&body, window, cx);
-                                        }
-                                    })
-                                }
-                            })
-                            .entry(
-                                format!("{} · {}", t("Remove"), label),
-                                None,
-                                move |_, cx| {
-                                    remove.update(cx, |p, cx| {
-                                        p.change(
-                                            |c| {
-                                                c.snippets.remove(&label);
-                                            },
-                                            cx,
-                                        );
-                                    });
-                                },
-                            );
-                    }
-                    menu
-                }))
-            });
-        let share = self.selection(cx).is_some();
-        let mut toolbar = h_flex()
-            .w_full()
-            .px_2()
-            .gap_1()
-            .py_1()
-            .flex_wrap()
-            .border_b_1()
-            .border_color(cx.theme().colors().border)
-            .child(
-                Label::new(self.instance.target())
-                    .size(LabelSize::Small)
-                    .color(if self.instance.production {
-                        Color::Warning
-                    } else {
-                        Color::Muted
-                    })
-                    .truncate(),
-            )
-            .child(div().flex_1())
-            .when(self.previous.is_some(), |bar| {
-                bar.child(
-                    Button::new(
-                        "previous-output",
-                        if self.showing_previous {
-                            t("Back to terminal")
-                        } else {
-                            t("Previous output")
-                        },
-                    )
-                    .label_size(LabelSize::Small)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_history(window, cx))),
-                )
-            });
-        if self.showing_previous {
-            return v_flex()
-                .size_full()
-                .child(toolbar.child(Label::new(t("Previous output")).color(Color::Muted)))
-                .child(
-                    div()
-                        .min_h_0()
-                        .flex_1()
-                        .w_full()
-                        .child(self.displayed().clone()),
-                );
+pub(super) fn activate(tab: &Entity<ShellTab>, window: &mut Window, cx: &mut App) {
+    let tab = tab.downgrade();
+    window.defer(cx, move |window, cx| {
+        let Some(tab) = tab.upgrade() else { return };
+        let state = tab.read(cx);
+        if !state.live() {
+            return;
         }
-        toolbar = if self.connected {
-            toolbar
-                .when_some(cd, |bar, cd| {
-                    bar.child(
-                        Button::new("directory", t("Insert cd"))
-                            .label_size(LabelSize::Small)
-                            .tooltip(Tooltip::text(cd.clone()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.generation == generation {
-                                    this.insert(&cd, window, cx)
-                                }
-                            })),
-                    )
-                })
-                .child(menu)
-                .child(
-                    IconButton::new("split-ssh", IconName::Split)
-                        .tooltip(Tooltip::text(t("Split SSH terminal")))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.generation == generation {
-                                this.new_tab(true, window, cx)
-                            }
-                        })),
-                )
-                .child(
-                    IconButton::new("share-ssh", IconName::Sparkle)
-                        .tooltip(Tooltip::text(t("Add selection to Agent")))
-                        .disabled(!share)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(text) = this.selection(cx)
-                                && let Some(panel) = this.panel.upgrade()
-                            {
-                                share_selection(
-                                    panel.read(cx).workspace.clone(),
-                                    this.instance.target(),
-                                    text,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        })),
-                )
-                .child(
-                    IconButton::new("terminate-ssh", IconName::Power)
-                        .tooltip(Tooltip::text(t("Disconnect terminal")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.generation == generation {
-                                this.disconnect(cx);
-                            }
-                        })),
-                )
-        } else if let Some(request) = self
-            .panel
-            .upgrade()
-            .and_then(|panel| panel.read(cx).reconnect_request(generation))
-        {
-            toolbar
-                .child(Label::new(t("Connecting…")).color(Color::Muted))
-                .child(
-                    Button::new("cancel-reconnect", t("Cancel")).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.panel
-                                .update(cx, |panel, cx| {
-                                    panel.terminal_starts.remove(&request);
-                                    cx.notify();
-                                })
-                                .log_err();
-                            cx.notify();
-                        },
-                    )),
-                )
-        } else {
-            toolbar
-                .child(Label::new(t("Disconnected")).color(Color::Muted))
-                .child(
-                    Button::new("reconnect", t("Reconnect")).on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            if this.generation == generation {
-                                this.new_tab(false, window, cx)
-                            }
-                        },
-                    )),
-                )
+        let Some(panel) = state.panel.upgrade() else {
+            return;
         };
-        v_flex()
-            .size_full()
-            .child(
-                toolbar.child(
-                    Button::new("file-mode", t("Files"))
-                        .label_size(LabelSize::Small)
-                        .start_icon(Icon::new(IconName::Folder).size(IconSize::Small))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.generation == generation {
-                                this.open_files(window, cx)
-                            }
-                        })),
-                ),
-            )
-            .child(div().min_h_0().flex_1().w_full().child(self.view.clone()))
+        let Some(workspace) = panel.read(cx).workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.activate_item(&tab, true, true, window, cx);
+        });
+    });
+}
+
+impl ServerPanel {
+    pub(super) fn live_terminals(&self, id: Uuid, cx: &App) -> Vec<Entity<ShellTab>> {
+        self.terminals
+            .iter()
+            .filter(|(host, _)| *host == id)
+            .filter_map(|(_, tab)| tab.upgrade().filter(|tab| tab.read(cx).live()))
+            .collect()
+    }
+
+    pub(super) fn focus_remote_terminal(
+        &self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return false;
+        };
+        let history = workspace.read(cx).recently_activated_items(cx);
+        let Some(terminal) = self
+            .live_terminals(id, cx)
+            .into_iter()
+            .filter(|tab| {
+                workspace
+                    .read(cx)
+                    .pane_for_item_id(tab.entity_id())
+                    .is_some()
+            })
+            .max_by_key(|tab| history.get(&tab.entity_id()).copied().unwrap_or_default())
+        else {
+            return false;
+        };
+        activate(&terminal, window, cx);
+        true
     }
 }
 
@@ -1041,6 +982,8 @@ mod tests {
             <dyn fs::Fs>::set_global(files.clone(), cx);
             let queue = cx.new(|cx| Queue::new_at(temp.path().join("history"), cx));
             let registry = cx.new(|_| Registry {
+                bindings: Vec::new(),
+                saving_bindings: false,
                 queue,
                 catalog: Default::default(),
                 loaded: true,

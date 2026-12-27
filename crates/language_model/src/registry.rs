@@ -19,7 +19,7 @@ impl Global for GlobalLanguageModelRegistry {}
 
 #[derive(Error)]
 pub enum ConfigurationError {
-    #[error("Configure at least one LLM provider to start using the panel.")]
+    #[error("Choose a model in AI Assistance to use this feature.")]
     NoProvider,
     #[error("LLM provider is not configured or does not support the configured model.")]
     ModelNotFound,
@@ -41,15 +41,9 @@ impl std::fmt::Debug for ConfigurationError {
 
 #[derive(Default)]
 pub struct LanguageModelRegistry {
-    /// True if the user has *NO* default model configured in settings
-    should_use_fallback: bool,
     default_model: Option<LanguageModel>,
-    /// This model is automatically configured by a user's environment after
-    /// authenticating all providers. It's only used when `default_model` is not set.
-    available_fallback_model: Option<LanguageModel>,
     commit_message_model: Option<LanguageModel>,
     thread_summary_model: Option<LanguageModel>,
-    compaction_model: Option<LanguageModel>,
     providers: BTreeMap<LanguageModelProviderId, Arc<dyn LanguageModelProvider>>,
     authentication_tasks: BTreeMap<LanguageModelProviderId, Task<()>>,
 }
@@ -98,7 +92,6 @@ impl LanguageModel {
 pub enum Event {
     DefaultModelChanged,
     CommitMessageModelChanged,
-    CompactionModelChanged,
     ThreadSummaryModelChanged,
     ProviderStateChanged(LanguageModelProviderId),
     AddedProvider(LanguageModelProviderId),
@@ -129,10 +122,6 @@ impl LanguageModelRegistry {
         });
         cx.set_global(GlobalLanguageModelRegistry(registry));
         fake_provider
-    }
-
-    pub fn set_should_use_fallback(&mut self, value: bool) {
-        self.should_use_fallback = value;
     }
 
     pub fn register_provider<T: LanguageModelProvider + LanguageModelProviderState>(
@@ -270,15 +259,6 @@ impl LanguageModelRegistry {
         self.set_thread_summary_model(configured_model, cx);
     }
 
-    pub fn select_compaction_model(
-        &mut self,
-        model: Option<&SelectedModel>,
-        cx: &mut Context<Self>,
-    ) {
-        let configured_model = model.and_then(|model| self.select_model(model, cx));
-        self.set_compaction_model(configured_model, cx);
-    }
-
     pub fn select_model(
         &mut self,
         selected_model: &SelectedModel,
@@ -297,36 +277,6 @@ impl LanguageModelRegistry {
             _ => cx.emit(Event::DefaultModelChanged),
         }
         self.default_model = model;
-    }
-
-    pub fn refresh_fallback_model(&mut self, cx: &mut Context<Self>) {
-        // If the fallback model was already set or we don't want to use it, do nothing
-        if !self.should_use_fallback || self.available_fallback_model.is_some() {
-            return;
-        }
-
-        let fallback_model = self
-            .providers()
-            .iter()
-            .filter(|provider| provider.is_authenticated(cx))
-            .find_map(|provider| {
-                provider
-                    .default_model(cx)
-                    .or_else(|| provider.recommended_models(cx).first().cloned())
-            });
-
-        self.set_fallback_model(fallback_model, cx);
-    }
-
-    fn set_fallback_model(&mut self, model: Option<LanguageModel>, cx: &mut Context<Self>) {
-        if self.default_model.is_none() {
-            match (self.available_fallback_model.as_ref(), model.as_ref()) {
-                (Some(old), Some(new)) if old.is_same_as(new) => {}
-                (None, None) => {}
-                _ => cx.emit(Event::DefaultModelChanged),
-            }
-        }
-        self.available_fallback_model = model;
     }
 
     pub fn set_commit_message_model(
@@ -355,28 +305,13 @@ impl LanguageModelRegistry {
         self.thread_summary_model = model;
     }
 
-    pub fn set_compaction_model(&mut self, model: Option<LanguageModel>, cx: &mut Context<Self>) {
-        match (self.compaction_model.as_ref(), model.as_ref()) {
-            (Some(old), Some(new)) if old.is_same_as(new) => {}
-            (None, None) => {}
-            _ => cx.emit(Event::CompactionModelChanged),
-        }
-        self.compaction_model = model;
-    }
-
     pub fn default_model(&self) -> Option<LanguageModel> {
         #[cfg(debug_assertions)]
         if std::env::var("ZED_SIMULATE_NO_LLM_PROVIDER").is_ok() {
             return None;
         }
 
-        self.default_model.clone().or_else(|| {
-            if self.should_use_fallback {
-                self.available_fallback_model.clone()
-            } else {
-                None
-            }
-        })
+        self.default_model.clone()
     }
 
     pub fn authenticated_default_model(&self, cx: &App) -> Option<LanguageModel> {
@@ -392,40 +327,22 @@ impl LanguageModelRegistry {
             .default_fast_model(cx)
     }
 
-    pub fn commit_message_model(&self, cx: &App) -> Option<LanguageModel> {
+    pub fn commit_message_model(&self, _cx: &App) -> Option<LanguageModel> {
         #[cfg(debug_assertions)]
         if std::env::var("ZED_SIMULATE_NO_LLM_PROVIDER").is_ok() {
             return None;
         }
 
-        self.commit_message_model
-            .clone()
-            .or_else(|| self.default_fast_model(cx))
-            .or_else(|| self.default_model())
+        self.commit_message_model.clone()
     }
 
-    pub fn thread_summary_model(&self, cx: &App) -> Option<LanguageModel> {
+    pub fn thread_summary_model(&self, _cx: &App) -> Option<LanguageModel> {
         #[cfg(debug_assertions)]
         if std::env::var("ZED_SIMULATE_NO_LLM_PROVIDER").is_ok() {
             return None;
         }
 
-        self.thread_summary_model
-            .clone()
-            .or_else(|| self.default_fast_model(cx))
-            .or_else(|| self.default_model())
-    }
-
-    /// Returns the configured compaction model without falling back through
-    /// `default_fast_model`/`default_model`. Callers that want a fallback to
-    /// the thread's primary model should handle `None` themselves.
-    pub fn compaction_model(&self) -> Option<LanguageModel> {
-        #[cfg(debug_assertions)]
-        if std::env::var("ZED_SIMULATE_NO_LLM_PROVIDER").is_ok() {
-            return None;
-        }
-
-        self.compaction_model.clone()
+        self.thread_summary_model.clone()
     }
 
     fn authenticate_providers_with_retry(&mut self, retry: bool, cx: &mut Context<Self>) {
@@ -458,7 +375,7 @@ impl LanguageModelRegistry {
             }
             self.authentication_tasks.insert(
                 provider_id.clone(),
-                cx.spawn(async move |registry, cx| {
+                cx.spawn(async move |_registry, cx| {
                     if let Err(error) = cx.update(|cx| provider.authenticate(cx)).await {
                         match error {
                             AuthenticateError::CredentialsNotFound => {
@@ -497,9 +414,6 @@ impl LanguageModelRegistry {
                             }
                         }
                     }
-                    registry
-                        .update(cx, |registry, cx| registry.refresh_fallback_model(cx))
-                        .ok();
                 }),
             );
         }
@@ -555,7 +469,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_configure_fallback_model(cx: &mut gpui::TestAppContext) {
+    async fn authenticated_provider_is_not_an_implicit_model(cx: &mut gpui::TestAppContext) {
         let registry = cx.new(|_| LanguageModelRegistry::default());
 
         let provider = Arc::new(FakeLanguageModelProvider::default());
@@ -569,15 +483,23 @@ mod tests {
             let provider = registry.provider(&provider.id()).unwrap();
             let model = provider.default_model(cx).unwrap();
 
-            registry.set_fallback_model(Some(model.clone()), cx);
-
             assert!(registry.default_model().is_none());
-
-            registry.set_should_use_fallback(true);
-
-            let default_model = registry.default_model().unwrap();
-            assert_eq!(default_model.id, model.id);
-            assert_eq!(default_model.provider_id, provider.id());
+            assert!(registry.commit_message_model(cx).is_none());
+            assert!(registry.thread_summary_model(cx).is_none());
+            registry.set_default_model(Some(model.clone()), cx);
+            registry.select_commit_message_model(
+                Some(&SelectedModel {
+                    provider: provider.id(),
+                    model: LanguageModelId("unavailable".into()),
+                }),
+                cx,
+            );
+            assert_eq!(
+                registry.default_model().as_ref().map(LanguageModel::id),
+                Some(model.id())
+            );
+            assert!(registry.commit_message_model(cx).is_none());
+            assert!(registry.thread_summary_model(cx).is_none());
         });
     }
 }

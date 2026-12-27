@@ -5,6 +5,7 @@ use gpui::{App, AppContext as _, Entity, EntityId, Global, Task};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeRuntimeFailure {
     SignIn,
+    Incompatible,
     Connection,
 }
 
@@ -55,6 +56,8 @@ impl NativeRuntimeActivity {
     pub(super) fn failed(provider: NativeProvider, error: &anyhow::Error, cx: &mut App) {
         let failure = if error.is::<acp_thread::AuthRequired>() {
             NativeRuntimeFailure::SignIn
+        } else if error.is::<super::launch::IncompatibleOpenCode>() {
+            NativeRuntimeFailure::Incompatible
         } else {
             NativeRuntimeFailure::Connection
         };
@@ -185,6 +188,13 @@ mod tests {
                 Some(NativeRuntimeFailure::SignIn)
             );
             NativeRuntimeActivity::signed_in(cx);
+            let incompatible =
+                anyhow::Error::new(super::super::launch::IncompatibleOpenCode).context("preflight");
+            NativeRuntimeActivity::failed(NativeProvider::OpenCode, &incompatible, cx);
+            assert_eq!(
+                NativeProvider::OpenCode.status(cx).last_failure,
+                Some(NativeRuntimeFailure::Incompatible)
+            );
             assert_eq!(provider.status(cx), NativeRuntimeStatus::default());
         });
     }

@@ -2,7 +2,7 @@ use super::{domain::Event, runtime::Update, *};
 use serde_json::{Value, json};
 use std::{path::Path, process::Command as Process, time::Duration};
 
-fn executor() -> gpui::BackgroundExecutor {
+pub(super) fn executor() -> gpui::BackgroundExecutor {
     static EXECUTOR: std::sync::LazyLock<gpui::BackgroundExecutor> =
         std::sync::LazyLock::new(|| {
             gpui::BackgroundExecutor::new(std::sync::Arc::new(gpui::ThreadedDispatcher::new()))
@@ -70,9 +70,17 @@ fn namespace_and_login_origin_are_strict() -> Result<()> {
 #[test]
 fn codex_checks_authentication_workspace_provider_and_replay() -> Result<()> {
     smol::block_on(async {
-        for scenario in ["logged-out", "api-key", "missing", "reroute", "foreign"] {
+        for scenario in [
+            "logged-out",
+            "missing",
+            "reroute",
+            "foreign",
+            "foreign-account",
+            "api-key",
+        ] {
             assert!(open(scenario, true, false).await.is_err(), "{scenario}");
         }
+        open("api-key", false, false).await?;
         for fork in [true, false] {
             let (driver, info) = open("history", true, fork).await?;
             assert_eq!(info.session_id, if fork { "fork-2" } else { "thread-1" });
@@ -120,7 +128,7 @@ fn native_resume_keeps_history_model_and_only_supported_effort() -> Result<()> {
             let config = Config::new(NativeProvider::Codex, info);
             let input = serde_json::to_value(prompt(&config)?)?;
             assert_eq!(input["permissionMode"], "read-only");
-            assert_eq!(input["fast"], false);
+            assert!(input.get("serviceTier").is_none());
             assert_eq!(input["model"], "fixture");
             assert_eq!(input["effort"], if valid { "high" } else { "medium" });
         }
@@ -181,7 +189,7 @@ fn capabilities_follow_the_selected_model() -> Result<()> {
         let modes = |id: &'static str| acp::SessionConfigOptionValue::id(id);
         let toggle = |id: &'static str, value| config.set(id, value);
         toggle("effort", modes("high"))?;
-        toggle("fast", acp::SessionConfigOptionValue::boolean(true))?;
+        toggle("speed", modes("tier:fast"))?;
         let input =
             serde_json::to_value(Input::from_blocks(std::slice::from_ref(&image), &config)?)?;
         let params = codex::turn_params("a", input, None)?;
@@ -191,7 +199,7 @@ fn capabilities_follow_the_selected_model() -> Result<()> {
         assert_eq!(params["sandboxPolicy"]["type"], "readOnly");
         toggle("model", modes("text"))?;
         assert!(toggle("effort", modes("high")).is_err());
-        assert!(toggle("fast", acp::SessionConfigOptionValue::boolean(true)).is_err());
+        assert!(toggle("speed", modes("tier:fast")).is_err());
         assert!(toggle("sandbox", modes("danger-full-access")).is_err());
         assert!(Input::from_blocks(&[image], &config).is_err());
         // The permissions picker is session-local. No sandbox option can
@@ -260,6 +268,7 @@ fn codex_sampling_is_private_single_use_and_does_not_hold_up_the_next_turn() -> 
                     let (reply, receipt) = oneshot::channel();
                     commands
                         .send(Command::Prompt {
+                            submission: 1,
                             input: prompt(&config)?,
                             reply,
                         })
@@ -279,6 +288,10 @@ fn codex_sampling_is_private_single_use_and_does_not_hold_up_the_next_turn() -> 
                 };
                 assert!(sample().await?.await.is_err(), "no sample during replay");
                 let first = submit().await?;
+                assert!(matches!(
+                    incoming.recv().await?,
+                    Update::Configuration(super::catalog::ConfigurationEvent::Accepted)
+                ));
                 if scenario == "sample-limited" {
                     assert!(matches!(incoming.recv().await?, Update::Quota(_)));
                 }
@@ -331,6 +344,10 @@ fn codex_sampling_is_private_single_use_and_does_not_hold_up_the_next_turn() -> 
                     );
                     submit().await?
                 };
+                assert!(matches!(
+                    incoming.recv().await?,
+                    Update::Configuration(super::catalog::ConfigurationEvent::Accepted)
+                ));
                 let Update::Settled(reply, result) = incoming.recv().await? else {
                     anyhow::bail!("Prediction leaked into main turn for {scenario}")
                 };
@@ -364,6 +381,7 @@ async fn exercise(scenario: &str) -> Result<()> {
     let (reply, done) = oneshot::channel();
     commands
         .send(Command::Prompt {
+            submission: 1,
             input: prompt(&config)?,
             reply,
         })
@@ -383,6 +401,7 @@ async fn exercise(scenario: &str) -> Result<()> {
                     let (reply, _receipt) = oneshot::channel();
                     commands
                         .send(Command::Steer {
+                            submission: 1,
                             input: prompt(&config)?,
                             content: Vec::new(),
                             reply,
@@ -392,7 +411,7 @@ async fn exercise(scenario: &str) -> Result<()> {
             }
             Update::Steered(_, _) => {
                 steered = true;
-                commands.send(Command::Interrupt).await?;
+                commands.send(Command::Interrupt(1)).await?;
             }
             Update::Ask(ticket, _) => {
                 requests += 1;
@@ -442,8 +461,8 @@ async fn exercise(scenario: &str) -> Result<()> {
         assert!(
             recent
                 .iter()
-                .any(|event| event.payload["params"]["custom"] == "retained"
-                    && event.payload["params"].get("authorization").is_none())
+                .any(|event| event.payload["method"] == "extension/future"
+                    && event.payload.get("params").is_none())
         );
     } else if scenario == "interrupt" {
         assert!(steered && !success?);
@@ -564,7 +583,13 @@ fn claude_suggestions_follow_settlement_without_entering_the_event_journal() -> 
                 let (reply, response) = oneshot::channel();
                 let mut input = prompt(&config)?;
                 input.prompt_suggestions = Some(true);
-                commands.send(Command::Prompt { input, reply }).await?;
+                commands
+                    .send(Command::Prompt {
+                        submission: 1,
+                        input,
+                        reply,
+                    })
+                    .await?;
                 let Update::Settled(reply, result) = incoming.recv().await? else {
                     anyhow::bail!("Unexpected prediction before completion")
                 };
@@ -591,7 +616,7 @@ fn claude_suggestions_follow_settlement_without_entering_the_event_journal() -> 
 }
 
 #[test]
-fn sdk_host_keeps_native_metadata_and_rejects_late_decisions() -> Result<()> {
+fn sdk_host_keeps_only_event_classes_and_rejects_late_decisions() -> Result<()> {
     smol::block_on(smol::future::or(
         async {
             let source = r#"
@@ -626,7 +651,9 @@ fn sdk_host_keeps_native_metadata_and_rejects_late_decisions() -> Result<()> {
                 false,
             )
             .await?;
-            assert!(matches!(&info.history[..],[Event::User{text,..}] if text=="saved"));
+            assert!(
+                matches!(&info.history[..],[Event::User{text,id:Some(key)}] if text=="saved" && !key.is_empty())
+            );
             let journal = driver.journal.clone();
             let config = Config::new(NativeProvider::Claude, info);
             let (commands, receiver) = async_channel::bounded(16);
@@ -636,6 +663,7 @@ fn sdk_host_keeps_native_metadata_and_rejects_late_decisions() -> Result<()> {
                 let (reply, done) = oneshot::channel();
                 commands
                     .send(Command::Prompt {
+                        submission: 1,
                         input: prompt(&config)?,
                         reply,
                     })
@@ -646,6 +674,7 @@ fn sdk_host_keeps_native_metadata_and_rejects_late_decisions() -> Result<()> {
                 let (steer, _receipt) = oneshot::channel();
                 commands
                     .send(Command::Steer {
+                        submission: 1,
                         input: prompt(&config)?,
                         content: Vec::new(),
                         reply: steer,
@@ -678,10 +707,9 @@ fn sdk_host_keeps_native_metadata_and_rejects_late_decisions() -> Result<()> {
                 journal
                     .snapshot()
                     .iter()
-                    .any(
-                        |event| event.payload["params"]["nativeTurnId"] == "original"
-                            && event.payload["params"]["raw"]["extension"] == 123
-                    )
+                    .any(|event| event.payload["type"] == "text"
+                        && event.payload.get("params").is_none()
+                        && event.turn_id.is_some())
             );
             drop(commands);
             worker.await
@@ -699,15 +727,21 @@ fn extension_data_is_bounded_and_authentication_fields_are_removed() {
     for index in 0..555 {
         log.record(
             Some("turn"),
-            &json!({"nested":[{"request":index,"refreshToken":"removed","api_key":"removed"}]}),
+            &json!({"method":"event","params":{"type":"tool","text":"private prompt","path":"private path","output":"private output","nested":[{"request":index,"refreshToken":"removed","api_key":"removed"}]}}),
         );
     }
     let events = log.snapshot();
     assert_eq!(events.len(), 512);
+    let last = events.last().expect("latest");
+    assert_eq!(last.sequence, 555);
     assert_eq!(
-        events.last().expect("latest").payload["nested"][0],
-        json!({"request":554})
+        last.payload.as_ref(),
+        &json!({"method":"event","type":"tool"})
     );
+    let mut nested =
+        json!({"nested":[{"request":554,"refreshToken":"removed","api_key":"removed"}]});
+    domain::redact(&mut nested);
+    assert_eq!(nested["nested"][0], json!({"request":554}));
 }
 
 #[test]
@@ -727,12 +761,6 @@ fn image_bytes_do_not_enter_the_diagnostic_window() {
         assert!(!event.payload.to_string().contains("sensitive"));
         assert!(event.payload["type"].is_string());
     }
-}
-
-#[test]
-fn codex_fast_mode_recognizes_the_priority_tier() {
-    let item = json!({"id":"test","serviceTiers":[{"id":"priority"}]});
-    assert!(codex::model(item).expect("model").fast);
 }
 
 #[test]
@@ -765,6 +793,7 @@ fn native_skills_come_from_the_provider_and_compaction_waits_for_completion() ->
             let (reply, _receipt) = oneshot::channel();
             commands
                 .send(Command::Prompt {
+                    submission: 1,
                     input: input("/compact")?,
                     reply,
                 })
@@ -851,6 +880,7 @@ fn steering_cannot_starve_forms_approvals_or_interrupts() -> Result<()> {
                 let (reply, _done) = oneshot::channel();
                 commands
                     .send(Command::Prompt {
+                        submission: 1,
                         input: prompt(&config)?,
                         reply,
                     })
@@ -862,13 +892,14 @@ fn steering_cannot_starve_forms_approvals_or_interrupts() -> Result<()> {
                 let (reply, _receipt) = oneshot::channel();
                 commands
                     .send(Command::Steer {
+                        submission: 1,
                         input: prompt(&config)?,
                         content: vec![],
                         reply,
                     })
                     .await?;
                 if stop {
-                    commands.send(Command::Interrupt).await?;
+                    commands.send(Command::Interrupt(1)).await?;
                     assert!(matches!(incoming.recv().await?, Update::Rejected(..)));
                     assert!(matches!(
                         incoming.recv().await?,
@@ -1095,6 +1126,7 @@ fn changed_patch_invalidates_the_old_permission_ticket_before_reply() -> Result<
             let (reply, _receipt) = oneshot::channel();
             commands
                 .send(Command::Prompt {
+                    submission: 1,
                     input: prompt(&config)?,
                     reply,
                 })
@@ -1172,7 +1204,13 @@ fn codex_recovers_missing_completion_and_keeps_an_active_followup() -> Result<()
                         ],
                         &config,
                     )?;
-                    commands.send(Command::Prompt { input, reply }).await?;
+                    commands
+                        .send(Command::Prompt {
+                            submission: 1,
+                            input,
+                            reply,
+                        })
+                        .await?;
                     let mut text = String::new();
                     let mut phases = Vec::new();
                     let mut plan_changed = false;
@@ -1243,42 +1281,6 @@ fn codex_recovers_missing_completion_and_keeps_an_active_followup() -> Result<()
             Err(anyhow!("Native final answer never settled"))
         },
     ))
-}
-
-#[test]
-fn codex_quota_keeps_distinct_windows_and_ignores_other_buckets() {
-    let mut limits = codex::RateLimits::default();
-    let first = limits.update(&json!({"limitId":"codex","primary":{"windowDurationMins":300,"usedPercent":26,"resetsAt":123}})).expect("first update");
-    assert_eq!(first.len(), 1);
-    assert!(
-        limits
-            .update(&json!({"limitId":"another","primary":{"usedPercent":60}}))
-            .is_none()
-    );
-    let updated = limits
-        .update(&json!({"secondary":{"windowDurationMins":10080,"usedPercent":42}}))
-        .expect("second update");
-    let values = updated
-        .iter()
-        .map(|window| {
-            (
-                window.duration_seconds,
-                window.used_percent,
-                window.resets_at,
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        values,
-        [(Some(18000), 26., Some(123)), (Some(604800), 42., None)]
-    );
-    for invalid in [
-        json!({"primary":{"usedPercent":110}}),
-        json!({"primary":{"usedPercent":-5}}),
-        json!({"secondary":null}),
-    ] {
-        assert!(limits.update(&invalid).is_none());
-    }
 }
 
 #[test]
@@ -1509,3 +1511,667 @@ fn codex_reads_image_history_in_order_across_pages() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn order_replay_distinguishes_declared_reads_from_mixed_commands() -> Result<()> {
+    for (actions, expected) in [
+        (
+            json!([{"type":"read","path":"Order.java","command":"cat Order.java"}]),
+            "read",
+        ),
+        (
+            json!([{"type":"read","path":"Order.java"},{"type":"unknown","command":"make"}]),
+            "execute",
+        ),
+        (json!([]), "execute"),
+    ] {
+        let mut projection = codex::Projection::default();
+        let frame = json!({"item":{"id":"read","type":"commandExecution","command":"cat Order.java",
+            "commandActions":actions}});
+        for method in ["item/started", "item/completed"] {
+            let event = projection.notification(method, &frame)?;
+            assert!(matches!(event, Some(Event::Tool {kind, ..}) if kind==expected));
+        }
+    }
+    Ok(())
+}
+
+async fn order_replay_thread(cx: &mut gpui::TestAppContext) -> Entity<AcpThread> {
+    let (project, dirs, _trust) = trusted_fixture_project(cx).await;
+    let connection = Rc::new(acp_thread::StubAgentConnection::new());
+    cx.update(|cx| connection.new_session(project, dirs, cx))
+        .await
+        .expect("isolated session")
+}
+
+#[gpui::test]
+async fn order_replay_keeps_one_patch_and_both_file_targets(cx: &mut gpui::TestAppContext) {
+    let thread = order_replay_thread(cx).await;
+    let mut projection = codex::Projection::default();
+    let started = json!({"item":{
+        "type":"fileChange","id":"patch","changes":[{"path":"obsolete","diff":"-a"}]
+    }});
+    let revised = json!({"itemId":"patch","changes":[
+        {"path":"Order.java","diff":"+1"},{"path":"Test.java","diff":"+2"}
+    ]});
+    thread.update(cx, |thread, cx| {
+        for (method, frame) in [
+            ("item/started", started),
+            ("item/fileChange/patchUpdated", revised),
+        ] {
+            projection
+                .notification(method, &frame)
+                .expect("event")
+                .expect("patch")
+                .apply(thread, cx)
+                .expect("project patch");
+        }
+        let (_, tool) = thread.tool_call(&"patch".into()).expect("one patch");
+        assert_eq!(thread.entries().len(), 1);
+        let targets = tool
+            .locations
+            .iter()
+            .map(|location| location.path.as_path())
+            .collect::<Vec<_>>();
+        assert_eq!(targets, [Path::new("Order.java"), Path::new("Test.java")]);
+        assert_eq!(
+            projection.patches.get("patch").map(String::as_str),
+            Some("Order.java\n+1\nTest.java\n+2")
+        );
+    });
+}
+
+#[gpui::test]
+async fn order_replay_replaces_the_current_plan_without_stacking_notices(
+    cx: &mut gpui::TestAppContext,
+) {
+    let thread = order_replay_thread(cx).await;
+    let mut projection = codex::Projection::default();
+    thread.update(cx, |thread, cx| {
+        for status in ["inProgress", "completed"] {
+            let frame = json!({"turnId":"order","plan":[{"step":"Run tests","status":status}]});
+            projection
+                .notification("turn/plan/updated", &frame)
+                .expect("event")
+                .expect("plan")
+                .apply(thread, cx)
+                .expect("project plan");
+            let plan = thread.plan().expect("visible plan");
+            assert_eq!(plan.entries().len(), 1);
+            assert_eq!(plan.stats().completed, u32::from(status == "completed"));
+            assert!(thread.notices().is_empty());
+        }
+    });
+}
+
+#[gpui::test]
+async fn order_replay_keeps_extra_targets_relative_to_the_session_root(
+    cx: &mut gpui::TestAppContext,
+) {
+    let thread = order_replay_thread(cx).await;
+    let mut projection = codex::Projection::default();
+    let root = Path::new(util::path!("/project"));
+    let frame = json!({"item":{"id":"patch","type":"fileChange","changes":[
+        {"path":"main.rs","diff":"a"},
+        {"path":root.join("src/Order.java"),"diff":"b"},
+        {"path":root,"diff":"c"},
+        {"path":"../outside","diff":"d"},
+        {"path":util::path!("/other/Order.java"),"diff":"e"}
+    ]}});
+    thread.update(cx, |thread, cx| {
+        projection
+            .notification("item/completed", &frame)
+            .expect("completed")
+            .expect("patch")
+            .apply(thread, cx)
+            .expect("project patch");
+        let (_, tool) = thread.tool_call(&"patch".into()).expect("one patch");
+        assert_eq!(tool.locations.len(), 2);
+        assert_eq!(
+            tool.locations
+                .last()
+                .map(|location| location.path.as_path()),
+            Some(Path::new("src/Order.java"))
+        );
+    });
+    cx.run_until_parked();
+    thread.read_with(cx, |thread, _| {
+        let (_, tool) = thread.tool_call(&"patch".into()).expect("resolved patch");
+        assert_eq!(tool.resolved_locations.len(), 2);
+        assert!(tool.resolved_locations.iter().all(Option::is_none));
+    });
+}
+
+#[test]
+fn early_stop_and_slow_ui_cannot_cancel_the_next_submission() -> Result<()> {
+    use crate::session::{Execution, RequestKind};
+    smol::block_on(smol::future::or(
+        async {
+            for scenario in ["early-stop", "slow-ui"] {
+                let (driver, info) = open(scenario, false, false).await?;
+                let reader = driver.reader().context("facts")?;
+                let config = Config::new(NativeProvider::Codex, info);
+                let (commands, receiver) = async_channel::bounded(4);
+                let (updates, incoming) = async_channel::bounded(1);
+                let worker = smol::spawn(driver.run(receiver, updates, std::future::pending()));
+                let (reply, _receipt) = oneshot::channel();
+                commands
+                    .send(Command::Prompt {
+                        submission: 11,
+                        input: prompt(&config)?,
+                        reply,
+                    })
+                    .await?;
+                if scenario == "slow-ui" {
+                    // Do not poll the GPUI receiver. The queue is full before the first text delta.
+                    while !reader.with(|state| {
+                        state
+                            .pending
+                            .values()
+                            .any(|request| request.kind == RequestKind::Question)
+                    }) {
+                        executor().timer(Duration::from_millis(5)).await;
+                    }
+                }
+                commands.send(Command::Interrupt(11)).await?;
+                commands.send(Command::Interrupt(11)).await?;
+                while !reader.with(|state| {
+                    state
+                        .turns
+                        .last()
+                        .is_some_and(|turn| turn.state == Execution::Cancelled)
+                }) {
+                    executor().timer(Duration::from_millis(5)).await;
+                }
+                assert!(reader.with(|state| state.pending.is_empty()));
+                loop {
+                    if let Update::Settled(_, outcome) = incoming.recv().await? {
+                        assert_eq!(outcome?, v1::StopReason::Cancelled);
+                        break;
+                    }
+                }
+                if scenario == "early-stop" {
+                    let (reply, _receipt) = oneshot::channel();
+                    commands
+                        .send(Command::Prompt {
+                            submission: 12,
+                            input: prompt(&config)?,
+                            reply,
+                        })
+                        .await?;
+                    commands.send(Command::Interrupt(11)).await?;
+                    loop {
+                        if let Update::Settled(_, outcome) = incoming.recv().await? {
+                            assert_eq!(outcome?, v1::StopReason::EndTurn);
+                            break;
+                        }
+                    }
+                }
+                drop(commands);
+                worker.await?;
+            }
+            Ok(())
+        },
+        async {
+            executor().timer(Duration::from_secs(8)).await;
+            anyhow::bail!("control path blocked behind UI")
+        },
+    ))
+}
+
+#[test]
+fn move_only_patch_revision_invalidates_the_old_approval() -> Result<()> {
+    smol::block_on(smol::future::or(
+        async {
+            let (driver, info) = open("move", false, false).await?;
+            let config = Config::new(NativeProvider::Codex, info);
+            let (commands, receiver) = async_channel::bounded(8);
+            let (updates, incoming) = async_channel::bounded(8);
+            let worker = smol::spawn(driver.run(receiver, updates, std::future::pending()));
+            let (reply, _receipt) = oneshot::channel();
+            commands
+                .send(Command::Prompt {
+                    submission: 1,
+                    input: prompt(&config)?,
+                    reply,
+                })
+                .await?;
+            let mut old = None;
+            let mut reviewed = false;
+            loop {
+                match incoming.recv().await? {
+                    Update::Ask(ticket, runtime::Question::Permission { detail, .. })
+                        if old.is_none() =>
+                    {
+                        assert!(detail.contains("old.java"));
+                        old = Some(ticket);
+                    }
+                    Update::Withdraw(ticket) => {
+                        assert_eq!(old, Some(ticket));
+                        commands
+                            .send(Command::Answer {
+                                ticket,
+                                answer: json!(true),
+                            })
+                            .await?;
+                    }
+                    Update::Ask(ticket, runtime::Question::Permission { detail, .. }) => {
+                        assert_ne!(old, Some(ticket));
+                        assert!(detail.contains("new.java"));
+                        reviewed = true;
+                        commands
+                            .send(Command::Answer {
+                                ticket,
+                                answer: json!(false),
+                            })
+                            .await?;
+                    }
+                    Update::Settled(_, result) => {
+                        assert_eq!(result?, v1::StopReason::EndTurn);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(reviewed);
+            drop(commands);
+            worker.await
+        },
+        async {
+            executor().timer(Duration::from_secs(6)).await;
+            anyhow::bail!("replacement ticket timed out")
+        },
+    ))
+}
+
+#[test]
+fn native_reducer_keeps_plans_public_summaries_and_tool_identity() -> Result<()> {
+    use crate::session::{Content, MessageKind, ToolKind, ToolState};
+    let mut projection = codex::Projection::default();
+    let frames = [
+        (
+            "item/reasoning/textDelta",
+            json!({"itemId":"internal","delta":"hidden"}),
+        ),
+        (
+            "item/reasoning/summaryTextDelta",
+            json!({"itemId":"thought","delta":"visible"}),
+        ),
+        (
+            "item/completed",
+            json!({"item":{"id":"thought","type":"reasoning","summary":["visible"],"content":["hidden"]}}),
+        ),
+        ("item/plan/delta", json!({"itemId":"plan","delta":"old"})),
+        (
+            "item/completed",
+            json!({"item":{"id":"plan","type":"plan","text":"new"}}),
+        ),
+        (
+            "item/commandExecution/outputDelta",
+            json!({"itemId":"cmd","delta":"before header"}),
+        ),
+        (
+            "item/started",
+            json!({"item":{"id":"cmd","type":"commandExecution","command":"mvn test","cwd":"root"}}),
+        ),
+        (
+            "item/completed",
+            json!({"item":{"id":"cmd","type":"commandExecution","command":"mvn test","cwd":"root","exitCode":1,"durationMs":123}}),
+        ),
+        (
+            "item/mcpToolCall/progress",
+            json!({"itemId":"mcp","message":"working"}),
+        ),
+        (
+            "item/completed",
+            json!({"item":{"id":"mcp","type":"mcpToolCall","server":"demo","tool":"check","arguments":{"project":"one"}}}),
+        ),
+        (
+            "item/completed",
+            json!({"item":{"id":"child","type":"collabAgentToolCall","tool":"spawnAgent","receiverThreadIds":["child-a"],"agentsStates":{"child-a":{"status":"running"}}}}),
+        ),
+        (
+            "thread/tokenUsage/updated",
+            json!({"tokenUsage":{"last":{"totalTokens":20,"cachedInputTokens":4},"total":{"totalTokens":100}}}),
+        ),
+    ];
+    for (name, params) in frames {
+        projection.notification(name, &params)?;
+    }
+    projection.core.reader().with(|state|{
+        let turn=state.turns.last().expect("turn");
+        assert!(!turn.items.contains_key("internal"));
+        let content=|id:&str| &turn.items.get(id).expect("item").content;
+        assert!(matches!(content("thought"),Content::Text{kind:MessageKind::PublicSummary,text} if text=="visible"));
+        assert!(matches!(content("plan"),Content::Text{kind:MessageKind::Plan,text} if text=="new"));
+        assert!(matches!(content("cmd"),Content::Tool(tool) if tool.output.as_deref()==Some("before header") && tool.exit_code==Some(1)&&tool.duration_ms==Some(123)&&tool.status==ToolState::Failed));
+        assert!(matches!(content("mcp"),Content::Tool(tool) if matches!(&tool.kind,ToolKind::Mcp{server,..} if server=="demo")));
+        assert!(matches!(content("child"),Content::Tool(tool) if matches!(&tool.kind,ToolKind::Subagent{children,..} if children==&[("child-a".into(),"running".into())])));
+        let usage=turn.usage.as_ref().expect("usage");
+        assert_eq!((usage.last.cached,usage.overall.total),(Some(4),Some(100)));
+    });
+    Ok(())
+}
+
+#[test]
+fn withdrawn_before_start_receipt_never_reopens_a_request() -> Result<()> {
+    smol::block_on(smol::future::or(
+        async {
+            let (driver, info) = open("early-resolved", false, false).await?;
+            let config = Config::new(NativeProvider::Codex, info);
+            let (commands, receiver) = async_channel::bounded(4);
+            let (updates, incoming) = async_channel::bounded(8);
+            let worker = smol::spawn(driver.run(receiver, updates, std::future::pending()));
+            let (reply, _receipt) = oneshot::channel();
+            commands
+                .send(Command::Prompt {
+                    submission: 1,
+                    input: prompt(&config)?,
+                    reply,
+                })
+                .await?;
+            loop {
+                match incoming.recv().await? {
+                    Update::Configuration(_) => {}
+                    Update::Settled(_, result) => {
+                        assert_eq!(result?, v1::StopReason::EndTurn);
+                        break;
+                    }
+                    _ => anyhow::bail!("withdrawn request propagated to the UI"),
+                }
+            }
+            drop(commands);
+            worker.await
+        },
+        async {
+            executor().timer(Duration::from_secs(6)).await;
+            anyhow::bail!("start timed out")
+        },
+    ))
+}
+
+#[test]
+fn reconnect_pages_history_without_resubmitting_or_replaying_approval() -> Result<()> {
+    use crate::session::{Execution, Origin};
+    smol::block_on(smol::future::or(
+        async {
+            let directory = tempfile::tempdir()?;
+            let marker = directory.path().join("effects");
+            let open = |resume: bool| -> Result<_> {
+                let mut launch = launch("recover-write")?;
+                launch.command.arg(&marker);
+                Ok(runtime::Driver::open(
+                    NativeProvider::Codex,
+                    launch,
+                    resume.then(|| "thread-1".to_string()),
+                    false,
+                    "1".into(),
+                    false,
+                ))
+            };
+            let (driver, info) = open(false)?.await?;
+            let previous = driver.reader().context("writer")?;
+            let config = Config::new(NativeProvider::Codex, info);
+            let (commands, receiver) = async_channel::bounded(8);
+            let (updates, incoming) = async_channel::bounded(8);
+            let worker = smol::spawn(driver.run(receiver, updates, std::future::pending()));
+            let (reply, _receipt) = oneshot::channel();
+            commands
+                .send(Command::Prompt {
+                    submission: 1,
+                    input: prompt(&config)?,
+                    reply,
+                })
+                .await?;
+            let mut approval = false;
+            while let Ok(update) = incoming.recv().await {
+                match update {
+                    Update::Ask(..) => approval = true,
+                    Update::Settled(_, result) => assert!(result.is_err()),
+                    _ => {}
+                }
+            }
+            assert!(approval && worker.await.is_err());
+            let instance = previous.with(|state| {
+                assert!(state.pending.is_empty());
+                assert_eq!(state.execution(), Some(Execution::Unconfirmed));
+                state.scope.instance
+            });
+            let (driver, info) = open(true)?.await?;
+            assert!(
+                matches!(info.history.as_slice(),[Event::User{..},Event::Tool{additional_paths,..}] if additional_paths==&["Test.java"])
+            );
+            driver.reader().context("restored")?.with(|state| {
+                assert_ne!(state.scope.instance, instance);
+                assert!(state.pending.is_empty());
+                assert_eq!(state.execution(), Some(Execution::Succeeded));
+                assert!(matches!(state.turns.as_slice(),[turn] if turn.origin==Origin::History));
+            });
+            driver.shutdown().await;
+            assert_eq!(std::fs::read_to_string(marker)?, "write\n");
+            Ok(())
+        },
+        async {
+            executor().timer(Duration::from_secs(8)).await;
+            anyhow::bail!("replay timed out")
+        },
+    ))
+}
+
+#[test]
+fn experimental_decline_preserves_stable_chat_and_plan_is_one_turn_only() -> Result<()> {
+    smol::block_on(smol::future::or(
+        async {
+            let (stable, info) = open("stable", false, false).await?;
+            assert!(
+                !info
+                    .capabilities
+                    .iter()
+                    .any(|c| matches!(&**c, "ide-read" | "plan-mode" | "thread/sample"))
+            );
+            stable.shutdown().await;
+            let (driver, info) = open("plan-mode", false, false).await?;
+            let reader = driver.reader().context("plan reader")?;
+            let config = Config::new(NativeProvider::Codex, info);
+            let (commands, receiver) = async_channel::bounded(8);
+            let (updates, incoming) = async_channel::bounded(8);
+            let worker = smol::spawn(driver.run(receiver, updates, std::future::pending()));
+            for (submission, text) in [(1, "/plan question"), (2, "question")] {
+                let (reply, _receipt) = oneshot::channel();
+                let input = Input::from_blocks(&[text.into()], &config)?;
+                commands
+                    .send(Command::Prompt {
+                        submission,
+                        input,
+                        reply,
+                    })
+                    .await?;
+                loop {
+                    if let Update::Settled(_, result) = incoming.recv().await? {
+                        assert_eq!(result?, v1::StopReason::EndTurn);
+                        break;
+                    }
+                }
+            }
+            reader.with(|state|{
+            let first=state.turns.first().expect("plan");
+            assert_eq!(first.plan.as_ref().and_then(|plan|plan.explanation.as_deref()),Some("scope"));
+            assert!(matches!(&first.items.get("body").expect("formal plan").content,
+                crate::session::Content::Text{kind:crate::session::MessageKind::Plan,text} if text=="start and finish"));
+            assert!(state.turns.last().expect("next").plan.is_none());
+        });
+            drop(commands);
+            worker.await
+        },
+        async {
+            executor().timer(Duration::from_secs(8)).await;
+            anyhow::bail!("plan fixture timed out")
+        },
+    ))
+}
+
+#[test]
+fn concurrent_sessions_with_equal_ids_do_not_share_approval_or_revocation() -> Result<()> {
+    smol::block_on(smol::future::or(
+        async {
+            let mut instances = Vec::new();
+            for _ in 0..2 {
+                let (driver, info) = open("ide-calls", false, false).await?;
+                let config = Config::new(NativeProvider::Codex, info);
+                let authority = driver.authority.clone();
+                let reader = driver.reader().context("reader")?;
+                let (commands, receiver) = async_channel::bounded(8);
+                let (updates, incoming) = async_channel::bounded(8);
+                let worker = smol::spawn(driver.run(receiver, updates, std::future::pending()));
+                let (reply, _receipt) = oneshot::channel();
+                commands
+                    .send(Command::Prompt {
+                        submission: 1,
+                        input: prompt(&config)?,
+                        reply,
+                    })
+                    .await?;
+                assert!(matches!(incoming.recv().await?, Update::Configuration(_)));
+                let Update::Ide(ticket, _, permit) = incoming.recv().await? else {
+                    anyhow::bail!("expected IDE approval")
+                };
+                instances.push((
+                    authority, reader, commands, incoming, worker, ticket, permit,
+                ));
+            }
+            let [left, right] = instances.as_slice() else {
+                anyhow::bail!("two sessions")
+            };
+            let left_id = left.1.with(|state| state.scope.instance);
+            let right_id = right.1.with(|state| state.scope.instance);
+            assert_ne!(left_id, right_id);
+            assert!(!left.6.valid(right_id));
+            left.0.revoke();
+            assert!(!left.6.valid(left_id) && right.6.valid(right_id));
+            for (authority, reader, commands, incoming, worker, ticket, _) in instances {
+                authority.revoke();
+                commands.send(Command::AccessChanged).await?;
+                commands
+                    .send(Command::Answer {
+                        ticket,
+                        answer: json!(55),
+                    })
+                    .await?;
+                assert!(matches!(incoming.recv().await?,Update::Withdraw(id) if id==ticket));
+                let Update::Settled(_, result) = incoming.recv().await? else {
+                    anyhow::bail!("duplicate IDE prompt")
+                };
+                assert_eq!(result?, v1::StopReason::EndTurn);
+                assert!(reader.with(|state| state.pending.is_empty()));
+                drop(commands);
+                worker.await?;
+            }
+            Ok(())
+        },
+        async {
+            executor().timer(Duration::from_secs(8)).await;
+            anyhow::bail!("isolation timed out")
+        },
+    ))
+}
+
+#[test]
+fn fragmented_live_turn_and_repeated_history_snapshots_converge() -> Result<()> {
+    use crate::session::{Content, MessageKind, Origin};
+    let expected = "订单🦀订单🦀\n```rust\nlet total = 0;\n```";
+    let item = json!({"id":"text","type":"agentMessage","phase":"final_answer","text":expected});
+    for seed in 1..=24u64 {
+        let mut random = seed;
+        let mut projection = codex::Projection::default();
+        let mut remaining = expected;
+        let mut rendered = String::new();
+        while !remaining.is_empty() {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let boundary = remaining.ceil_char_boundary((random % 13 + 1) as usize);
+            let (delta, rest) = remaining.split_at(boundary);
+            if let Some(Event::Text { text, .. }) = projection.notification(
+                "item/agentMessage/delta",
+                &json!({"itemId":"text","delta":delta}),
+            )? {
+                rendered.push_str(&text);
+            }
+            remaining = rest;
+        }
+        for _ in 0..2 {
+            assert!(
+                projection
+                    .notification("item/completed", &json!({"item":item}))?
+                    .is_none()
+            );
+        }
+        assert_eq!(rendered, expected);
+        assert!(
+            projection
+                .notification(
+                    "item/agentMessage/delta",
+                    &json!({"itemId":"text","delta":"late"})
+                )?
+                .is_none()
+        );
+        let mut replay =
+            codex::Projection::new(uuid::Uuid::new_v4(), Path::new("demo"), "chat", None);
+        let mut history = Vec::new();
+        let turn = json!({"id":"test","status":"completed","items":[item]});
+        replay.replay(&turn, &mut history)?;
+        replay.replay(&turn, &mut history)?;
+        assert_eq!(history.len(), 1);
+        let content = |projection: &codex::Projection| {
+            projection.core.reader().with(|state| {
+                state
+                    .turns
+                    .first()
+                    .and_then(|turn| turn.items.get("text"))
+                    .map(|item| item.content.clone())
+            })
+        };
+        assert_eq!(content(&projection), content(&replay));
+        assert!(
+            matches!(content(&replay),Some(Content::Text{kind:MessageKind::Answer, text}) if text==expected)
+        );
+        assert!(replay.core.reader().with(|state| {
+            state
+                .turns
+                .first()
+                .is_some_and(|turn| turn.origin == Origin::History)
+        }));
+    }
+    Ok(())
+}
+
+#[test]
+fn diagnostic_window_never_contains_reasoning_bodies_or_tool_payloads() {
+    let journal = domain::Journal::new(NativeProvider::Codex, "test".into());
+    journal.record(
+        None,
+        &json!({"method":"item/reasoning/textDelta","params":{"delta":"private"}}),
+    );
+    journal.record(None,&json!({"method":"item/completed","params":{"item":{"type":"reasoning","content":["private"]}}}));
+    journal.record(None,&json!({"method":"item/completed","params":{"item":{"type":"commandExecution","command":"private","aggregatedOutput":"private"}}}));
+    let recent = journal.snapshot();
+    assert_eq!(recent.len(), 2);
+    assert!(
+        recent
+            .iter()
+            .all(|event| !event.payload.to_string().contains("private"))
+    );
+}
+
+#[test]
+fn claude_journal_never_retains_tool_payloads_or_prompts() {
+    let journal = domain::Journal::new(NativeProvider::Claude, "test".into());
+    journal.record(Some("one"), &json!({"method":"event","params":{
+        "type":"tool","output":"private marker","raw":{"message":"private marker"},"command":"private marker"
+    }}));
+    let events = journal.snapshot();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload["type"], "tool");
+    assert!(!events[0].payload.to_string().contains("private marker"));
+}
+
+#[cfg(all(target_os = "macos", feature = "e2e"))]
+mod sdk_ide;

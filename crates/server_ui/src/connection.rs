@@ -1,8 +1,22 @@
+mod aliases;
+mod probe;
+mod validation;
+mod view;
+
 use super::*;
 use gpui::{DismissEvent, PathPromptOptions};
+pub(super) use probe::show_challenge;
 use server_core::host::{Direction, Tunnel, parse_port, valid_host};
 use ui::{ContextMenu, PopoverMenu};
+pub(super) use validation::validate_jumps;
 use workspace::ModalView;
+
+pub(super) fn composing(editor: &Entity<Editor>, cx: &App) -> bool {
+    editor
+        .read(cx)
+        .text_highlights(editor::HighlightKey::InputComposition, cx)
+        .is_some_and(|(_, ranges)| !ranges.is_empty())
+}
 
 pub(super) fn field(text: &str, hint: &str, window: &mut Window, cx: &mut App) -> Entity<Editor> {
     cx.new(|cx| {
@@ -27,58 +41,14 @@ pub(super) fn input(editor: &Entity<Editor>, cx: &App) -> impl IntoElement + use
         .bg(cx.theme().colors().editor_background)
         .child(editor.clone())
 }
-fn row(label: &'static str, content: impl IntoElement) -> impl IntoElement {
-    h_flex()
-        .w_full()
-        .flex_none()
-        .gap_2()
-        .child(
-            div()
-                .flex_none()
-                .w(px(114.))
-                .child(Label::new(label).color(Color::Muted)),
-        )
-        .child(content)
-}
-fn pick(editor: &Entity<Editor>, id: &'static str, cx: &App) -> impl IntoElement + use<> {
-    let editor = editor.clone();
-    h_flex()
-        .flex_1()
-        .min_w_0()
-        .gap_1()
-        .child(input(&editor, cx))
-        .child(
-            IconButton::new(id, IconName::FolderOpen)
-                .tooltip(Tooltip::text(t("Choose file…")))
-                .on_click(move |_, window, cx| {
-                    let choice = cx.prompt_for_paths(PathPromptOptions {
-                        files: true,
-                        directories: false,
-                        multiple: false,
-                        prompt: Some(t("Choose file…").into()),
-                    });
-                    let editor = editor.downgrade();
-                    window
-                        .spawn(cx, async move |cx| {
-                            if let Some(paths) = choice.await??
-                                && let Some(path) = paths.first().and_then(|p| p.to_str())
-                            {
-                                editor.update_in(cx, |editor, window, cx| {
-                                    editor.set_text(path.to_owned(), window, cx)
-                                })?;
-                            }
-                            anyhow::Ok(())
-                        })
-                        .detach_and_log_err(cx);
-                }),
-        )
-}
 
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
     Connection,
+    Identity,
     Routing,
     Forwarding,
+    Agent,
 }
 struct ConnectionForm {
     panel: WeakEntity<ServerPanel>,
@@ -100,7 +70,11 @@ struct ConnectionForm {
     target: Entity<Editor>,
     target_port: Entity<Editor>,
     direction: Direction,
-    aliases: Vec<String>,
+    aliases: Vec<aliases::Alias>,
+    focus: FocusHandle,
+    probe: Option<probe::Probe>,
+    test_result: Option<(&'static str, Color)>,
+    challenge: Option<Entity<transport::Challenge>>,
     error: Option<String>,
 }
 pub(super) fn show(
@@ -161,8 +135,11 @@ fn show_form(
                     let draft = edit.unwrap_or_default();
                     let tunnel = draft.tunnel.as_ref();
                     let group = field(&draft.group, t("Group name"), window, cx);
-                    cx.observe(&group, |_, _, cx| cx.notify()).detach();
-                    ConnectionForm {
+                    let mut form = ConnectionForm {
+                        focus: cx.focus_handle(),
+                        probe: None,
+                        test_result: None,
+                        challenge: None,
                         name: field(&draft.name, t("Optional display name"), window, cx),
                         address: field(
                             &draft.address,
@@ -211,7 +188,9 @@ fn show_form(
                         aliases: Vec::new(),
                         page: Page::Connection,
                         error: None,
-                    }
+                    };
+                    form.observe_fields(cx);
+                    form
                 })
             })
             .log_err();
@@ -225,10 +204,64 @@ impl ModalView for ConnectionForm {
 impl EventEmitter<DismissEvent> for ConnectionForm {}
 impl Focusable for ConnectionForm {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.address.focus_handle(cx)
+        if let Some(challenge) = &self.challenge {
+            return challenge.focus_handle(cx);
+        }
+        match self.page {
+            Page::Connection => self.address.focus_handle(cx),
+            Page::Identity if matches!(self.draft.auth, Auth::Key | Auth::Certificate) => {
+                self.key.focus_handle(cx)
+            }
+            Page::Routing => self.via.focus_handle(cx),
+            Page::Forwarding => self.listen.focus_handle(cx),
+            Page::Agent | Page::Identity => self.focus.clone(),
+        }
     }
 }
 impl ConnectionForm {
+    fn fields(&self) -> [&Entity<Editor>; 13] {
+        [
+            &self.address,
+            &self.name,
+            &self.port,
+            &self.user,
+            &self.key,
+            &self.certificate,
+            &self.group,
+            &self.tags,
+            &self.directory,
+            &self.via,
+            &self.listen,
+            &self.target,
+            &self.target_port,
+        ]
+    }
+
+    fn observe_fields(&mut self, cx: &mut Context<Self>) {
+        for editor in self.fields() {
+            cx.subscribe(editor, |form, _, event, cx| {
+                if matches!(event, editor::EditorEvent::Edited { .. }) {
+                    form.reset_probe(cx);
+                }
+            })
+            .detach();
+        }
+        if let Some(panel) = self.panel.upgrade() {
+            let registry = panel.read(cx).registry.clone();
+            cx.observe(&registry, |form, _, cx| form.reset_probe(cx))
+                .detach();
+        }
+    }
+
+    fn needs_parsing(&self, cx: &App) -> bool {
+        let text = self.address.read(cx).text(cx);
+        let text = text.trim();
+        text.starts_with("ssh ")
+            || text.contains('@')
+            || text.starts_with("ssh://")
+            || (!valid_host(text) && text.contains(':'))
+    }
+
     fn populate(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
         for (field, value) in [
             (&self.address, host.address),
@@ -245,7 +278,25 @@ impl ConnectionForm {
         cx.notify()
     }
     fn parse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match Host::parse(self.address.read(cx).text(cx).trim()) {
+        let text = self.address.read(cx).text(cx);
+        let value = text.trim();
+        match Host::parse(value) {
+            Ok(host)
+                if !value.starts_with("ssh ")
+                    && !value.contains('@')
+                    && !value.starts_with("ssh://") =>
+            {
+                self.address
+                    .update(cx, |editor, cx| editor.set_text(host.address, window, cx));
+                self.port.update(cx, |editor, cx| {
+                    editor.set_text(host.port.to_string(), window, cx)
+                });
+                if self.user.read(cx).text(cx).trim().is_empty() {
+                    self.user
+                        .update(cx, |editor, cx| editor.set_text(host.user, window, cx));
+                }
+                self.reset_probe(cx);
+            }
             Ok(host) => self.populate(host, window, cx),
             Err(error) => {
                 self.error = Some(t(&error.to_string()).to_owned());
@@ -308,11 +359,24 @@ impl ConnectionForm {
             })
         };
         host.validate()?;
+        let mut effective = host.clone();
+        if effective.via.is_empty() {
+            effective.via = self.inherited(cx).unwrap_or_default();
+        }
+        effective.validate()?;
+        validate_jumps(&effective)?;
         Ok(host)
     }
     fn submit(&mut self, terminal: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.address.read(cx).text(cx);
-        if text.trim().starts_with("ssh ") || text.contains('@') || text.starts_with("ssh://") {
+        if self.probe.is_some()
+            || self
+                .fields()
+                .into_iter()
+                .any(|editor| composing(editor, cx))
+        {
+            return;
+        }
+        if self.needs_parsing(cx) {
             self.parse(window, cx);
             return;
         }
@@ -346,6 +410,11 @@ impl ConnectionForm {
             {
                 host.revision = Uuid::new_v4()
             }
+        }
+        if !quick && validation::duplicate(&host, catalog) {
+            self.error = Some(t(validation::DUPLICATE).to_owned());
+            cx.notify();
+            return;
         }
         if !quick && !host.group.is_empty() && !catalog.group_names().contains(&host.group) {
             self.error = Some(t("Group no longer exists").into());
@@ -396,6 +465,7 @@ impl ConnectionForm {
             panel.update(cx, |this, cx| {
                 this.connected_only = false;
                 this.recent = false;
+                this.interface.favorites = false;
                 this.search
                     .update(cx, |editor, cx| editor.clear(window, cx));
                 this.temporary.push(host.clone());
@@ -425,6 +495,16 @@ impl ConnectionForm {
                             "This server was edited in another window."
                         )
                     }
+                    ensure!(
+                        !validation::duplicate(&host, &registry.catalog),
+                        validation::DUPLICATE
+                    );
+                    ensure!(
+                        host.group.is_empty()
+                            || registry.catalog.group_names().contains(&host.group),
+                        "Group no longer exists"
+                    );
+                    validate_jumps(&registry.catalog.resolved(&host))?;
                     registry.change(
                         |book| {
                             if let Some(item) = book.hosts.iter_mut().find(|h| h.id == id) {
@@ -439,6 +519,7 @@ impl ConnectionForm {
                 if result.is_ok() {
                     if editing.is_none() {
                         panel.recent = false;
+                        panel.interface.favorites = false;
                         panel.connected_only = false;
                         panel
                             .search
@@ -459,6 +540,55 @@ impl ConnectionForm {
         }
         cx.emit(DismissEvent)
     }
+    fn permission_action(&mut self, revoke: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(panel), Some(id)) = (self.panel.upgrade(), self.original) else {
+            return;
+        };
+        if !revoke && !self.matches_saved(cx) {
+            self.error = Some(t("Save changes before configuring project diagnostics.").into());
+            cx.notify();
+            return;
+        }
+        let Some(saved) = panel.read(cx).host(id, cx) else {
+            return;
+        };
+        // Revocation uses a native prompt and does not need the modal slot.
+        // Keep any unsaved edits when removing access to the saved profile.
+        if !revoke {
+            cx.emit(DismissEvent);
+        }
+        window.defer(cx, move |window, cx| {
+            panel.update(cx, |panel, cx| {
+                if panel.host(id, cx).is_none_or(|current| {
+                    current.session_id() != saved.session_id() || current.name != saved.name
+                }) {
+                    panel.failed("Server list changed. Try again.", cx);
+                } else if revoke {
+                    panel.forget_diagnostics(id, window, cx);
+                } else {
+                    panel.configure_diagnostics(id, window, cx);
+                }
+            });
+        });
+    }
+
+    fn matches_saved(&self, cx: &App) -> bool {
+        let (Some(panel), Ok(host)) = (self.panel.upgrade(), self.collect(cx)) else {
+            return false;
+        };
+        let catalog = &panel.read(cx).registry.read(cx).catalog;
+        catalog.hosts.iter().any(|saved| {
+            Some(saved.id) == self.original
+                && saved.session_id() == host.session_id()
+                && saved.name == host.name
+                && saved.group == host.group
+                && saved.directory == host.directory
+                && saved.remember == host.remember
+                && saved.tunnel == host.tunnel
+                && saved.tags == host.tags
+        })
+    }
+
     fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let choice = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -483,24 +613,14 @@ impl ConnectionForm {
                     );
                     let file = std::fs::File::open(path)?;
                     ensure!(file.metadata()?.is_file(), "Select a config file");
-                    let mut text = String::new();
-                    file.take(1024 * 1024).read_to_string(&mut text)?;
-                    let mut names = std::collections::BTreeSet::new();
-                    for line in text.lines() {
-                        let mut parts = line
-                            .split('#')
-                            .next()
-                            .unwrap_or_default()
-                            .split([' ', '\t', '='])
-                            .filter(|p| !p.is_empty());
-                        if parts
-                            .next()
-                            .is_some_and(|part| part.eq_ignore_ascii_case("Host"))
-                        {
-                            names.extend(parts.filter(|name| valid_host(name)).map(str::to_owned));
-                        }
-                    }
-                    anyhow::Ok(names.into_iter().take(256).collect::<Vec<_>>())
+                    ensure!(
+                        file.metadata()?.len() <= 1024 * 1024,
+                        "Select a config file"
+                    );
+                    let mut text = zeroize::Zeroizing::new(String::new());
+                    file.take(1024 * 1024 + 1).read_to_string(&mut text)?;
+                    ensure!(text.len() <= 1024 * 1024, "Select a config file");
+                    anyhow::Ok(aliases::preview(&text))
                 })
                 .await;
             this.update(cx, |form, cx| {
@@ -514,334 +634,6 @@ impl ConnectionForm {
         })
         .detach_and_log_err(cx);
     }
-}
-
-impl Render for ConnectionForm {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut fields = v_flex().gap_2().w_full().min_w_0().flex_none();
-        let auth = self.draft.auth;
-        match self.page {
-            Page::Connection => {
-                if !self.quick {
-                    fields = fields.child(row(
-                        t("Group"),
-                        groups::picker(&self.panel, &self.group, cx),
-                    ));
-                }
-                if !self.quick {
-                    fields = fields.child(row(t("Name"), input(&self.name, cx)))
-                }
-                fields = fields.child(row(
-                    t("Host"),
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(input(&self.address, cx))
-                        .child(
-                            Button::new("parse", t("Parse"))
-                                .tooltip(Tooltip::text(t("Fill fields from an SSH command")))
-                                .on_click(
-                                    cx.listener(|form, _, window, cx| form.parse(window, cx)),
-                                ),
-                        ),
-                ));
-                fields = fields.child(row(
-                    t("Username"),
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_2()
-                        .child(input(&self.user, cx))
-                        .when(auth != Auth::Alias, |r| {
-                            r.child(Label::new(t("Port")).color(Color::Muted))
-                                .child(h_flex().w_20().child(input(&self.port, cx)))
-                        }),
-                ));
-                let mut options = h_flex().min_w_0().flex_1().flex_wrap().gap_1();
-                for (kind, name) in [
-                    (Auth::Automatic, t("Auto")),
-                    (Auth::Password, t("Password")),
-                    (Auth::Agent, t("SSH Agent")),
-                    (Auth::Key, t("Key file")),
-                    (Auth::Certificate, t("Certificate")),
-                    (Auth::Alias, t("SSH config")),
-                ] {
-                    options = options.child(
-                        Button::new(name, name)
-                            .label_size(LabelSize::Small)
-                            .toggle_state(auth == kind)
-                            .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                            .on_click(cx.listener(move |form, _, _, cx| {
-                                form.draft.auth = kind;
-                                form.error = None;
-                                cx.notify()
-                            })),
-                    )
-                }
-                fields = fields.child(row(t("Authentication"), options));
-                if matches!(auth, Auth::Key | Auth::Certificate) {
-                    fields = fields.child(row(t("Private key"), pick(&self.key, "choose-key", cx)))
-                }
-                if auth == Auth::Certificate {
-                    fields = fields.child(row(
-                        t("Certificate"),
-                        pick(&self.certificate, "choose-cert", cx),
-                    ))
-                }
-                if auth == Auth::Password {
-                    let direct = self.via.read(cx).text(cx).trim().is_empty()
-                        && self.inherited(cx).is_none();
-                    let prompt = if !direct && !self.quick {
-                        t("Only direct password authentication can use the keychain")
-                    } else if self.draft.remember && !self.quick {
-                        t("Use saved password when available")
-                    } else {
-                        t("Prompt on connection")
-                    };
-                    fields = fields.child(row(
-                        t("Password"),
-                        Label::new(prompt).size(LabelSize::Small),
-                    ));
-                    if direct && !self.quick {
-                        fields = fields.child(row(
-                            t("Keychain"),
-                            check(
-                                "remember-ssh",
-                                self.draft.remember,
-                                if cfg!(unix) {
-                                    t("Remember password after login")
-                                } else {
-                                    t("Remember after SFTP login")
-                                },
-                                cx.listener(|this, _, _, cx| {
-                                    this.draft.remember = !this.draft.remember;
-                                    cx.notify()
-                                }),
-                            ),
-                        ));
-                    }
-                }
-                if auth == Auth::Alias {
-                    fields = fields.child(row(
-                        t("SSH config"),
-                        Button::new("choose-config", t("Import host alias…"))
-                            .on_click(cx.listener(|this, _, window, cx| this.import(window, cx))),
-                    ));
-                    if !self.aliases.is_empty() {
-                        let editor = self.address.clone();
-                        let aliases = self.aliases.clone();
-                        fields = fields.child(row(
-                            t("Alias"),
-                            PopoverMenu::new("aliases")
-                                .trigger(
-                                    Button::new("choose-alias", t("Choose a host"))
-                                        .end_icon(Icon::new(IconName::ChevronDown)),
-                                )
-                                .menu(move |window, cx| {
-                                    let editor = editor.clone();
-                                    Some(ContextMenu::build(window, cx, |mut menu, _, _| {
-                                        for name in &aliases {
-                                            let name = name.clone();
-                                            let editor = editor.clone();
-                                            menu = menu.entry(
-                                                name.clone(),
-                                                None,
-                                                move |window, cx| {
-                                                    editor.update(cx, |editor, cx| {
-                                                        editor.set_text(name.clone(), window, cx)
-                                                    })
-                                                },
-                                            );
-                                        }
-                                        menu
-                                    }))
-                                }),
-                        ));
-                    }
-                }
-                fields = fields.child(row(t("Remote folder"), input(&self.directory, cx)));
-            }
-            Page::Routing => {
-                if !self.quick {
-                    fields = fields
-                        .child(row(t("Tags"), input(&self.tags, cx)))
-                        .child(row(
-                            t("Environment"),
-                            check(
-                                "production",
-                                self.draft.production,
-                                t("Production"),
-                                cx.listener(|this, _, _, cx| {
-                                    this.draft.production = !this.draft.production;
-                                    cx.notify()
-                                }),
-                            ),
-                        ));
-                }
-                let hint = t(
-                    "Jump hosts separated by commas, or a SOCKS5 / HTTP proxy URL without credentials.",
-                );
-                fields = fields
-                    .child(row(t("Route"), input(&self.via, cx)))
-                    .child(row(
-                        "",
-                        Label::new(hint).size(LabelSize::Small).color(Color::Muted),
-                    ));
-                if let Some(route) = self.inherited(cx) {
-                    fields = fields.child(row(t("Group route"), Label::new(route).truncate()));
-                }
-            }
-            Page::Forwarding => {
-                let mut choices = h_flex().gap_1();
-                for (direction, label) in [
-                    (Direction::Local, t("Local")),
-                    (Direction::Remote, t("Remote")),
-                    (Direction::Dynamic, t("Dynamic")),
-                ] {
-                    choices = choices.child(
-                        Button::new(label, label)
-                            .toggle_state(direction == self.direction)
-                            .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.direction = direction;
-                                cx.notify()
-                            })),
-                    );
-                }
-                fields = fields.child(row(t("Forwarding"), choices)).child(row(
-                    t("Listen port"),
-                    h_flex()
-                        .flex_1()
-                        .gap_2()
-                        .child(Label::new("127.0.0.1"))
-                        .child(input(&self.listen, cx)),
-                ));
-                if self.direction != Direction::Dynamic {
-                    fields = fields.child(row(
-                        t("Destination"),
-                        h_flex()
-                            .flex_1()
-                            .gap_2()
-                            .child(input(&self.target, cx))
-                            .child(h_flex().w_20().child(input(&self.target_port, cx))),
-                    ));
-                }
-                let hint = t(
-                    "Leave the listen port empty to disable. Start the tunnel from the server menu.",
-                );
-                fields = fields.child(row(
-                    "",
-                    Label::new(hint).size(LabelSize::Small).color(Color::Muted),
-                ));
-            }
-        }
-        let mut tabs = h_flex().gap_1();
-        for (page, label) in [
-            (Page::Connection, t("Connection")),
-            (Page::Routing, t("Group and routing")),
-            (Page::Forwarding, t("Port forwarding")),
-        ] {
-            if self.quick && page == Page::Forwarding {
-                continue;
-            }
-            tabs = tabs.child(
-                Button::new(label, label)
-                    .toggle_state(page == self.page)
-                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .on_click(cx.listener(move |form, _, _, cx| {
-                        form.page = page;
-                        cx.notify()
-                    })),
-            )
-        }
-        v_flex()
-            .elevation_3(cx)
-            .w(px(560.))
-            .max_w(relative(0.96))
-            .max_h(window.viewport_size().height * 0.82)
-            .gap_3()
-            .p_4()
-            .key_context("ServerConnection")
-            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
-            .on_action(
-                cx.listener(|this, _: &menu::Confirm, window, cx| this.submit(false, window, cx)),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(Icon::new(IconName::Server).color(Color::Accent))
-                    .child(
-                        Label::new(if self.quick {
-                            t("Quick connect")
-                        } else if self.original.is_some() {
-                            t("Edit server")
-                        } else {
-                            t("New server")
-                        })
-                        .weight(gpui::FontWeight::SEMIBOLD),
-                    ),
-            )
-            .child(tabs)
-            .child(
-                div()
-                    .min_h_0()
-                    .max_h((window.viewport_size().height * 0.82 - px(170.)).max(px(100.)))
-                    .id("server-fields")
-                    .overflow_y_scroll()
-                    .child(fields),
-            )
-            .when_some(self.error.as_ref(), |view, error| {
-                view.child(Label::new(error.clone()).color(Color::Error))
-            })
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("cancel", t("Cancel"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
-                    )
-                    .when(self.quick, |view| {
-                        view.child(Button::new("terminal", t("SSH terminal")).on_click(
-                            cx.listener(|this, _, window, cx| this.submit(true, window, cx)),
-                        ))
-                    })
-                    .child(
-                        Button::new(
-                            "save",
-                            if self.quick {
-                                t("Open files")
-                            } else {
-                                t("Save")
-                            },
-                        )
-                        .style(ButtonStyle::Tinted(TintColor::Accent))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.submit(false, window, cx)),
-                        ),
-                    ),
-            )
-    }
-}
-
-fn check(
-    id: &'static str,
-    value: bool,
-    label: &'static str,
-    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> Button {
-    Button::new(id, label)
-        .start_icon(
-            Icon::new(if value {
-                IconName::Check
-            } else {
-                IconName::Dash
-            })
-            .size(IconSize::Small),
-        )
-        .toggle_state(value)
-        .on_click(listener)
 }
 
 #[cfg(test)]
@@ -861,6 +653,8 @@ pub(super) async fn test_server_panel(
     let registry = cx.update(|cx| {
         let queue = cx.new(|cx| Queue::new_at(temp.path().join("history"), cx));
         let registry = cx.new(|_| Registry {
+            bindings: Vec::new(),
+            saving_bindings: false,
             queue,
             catalog: Catalog::default(),
             loaded: true,
@@ -891,7 +685,9 @@ pub(super) async fn test_server_panel(
 #[gpui::test]
 async fn click_ssh_group_button_opens_modal(cx: &mut gpui::TestAppContext) {
     let (workspace, _panel, registry, _temp, cx) = test_server_panel(cx).await;
-    let group = cx.debug_bounds("ICON-FolderAdd").expect("New group button");
+    let group = cx
+        .debug_bounds("new-group-button")
+        .expect("New group button");
     cx.simulate_click(group.center(), gpui::Modifiers::none());
     assert!(workspace.update_in(cx, |workspace, window, cx| {
         workspace.has_active_modal(window, cx)
@@ -902,7 +698,9 @@ async fn click_ssh_group_button_opens_modal(cx: &mut gpui::TestAppContext) {
     assert!(registry.read_with(cx, |registry, _| {
         registry.catalog.groups.contains("Staging")
     }));
-    let add = cx.debug_bounds("ICON-Plus").expect("Add to group");
+    let add = cx
+        .debug_bounds("create-server-in-Staging")
+        .expect("Add to group");
     cx.simulate_click(add.center(), gpui::Modifiers::none());
     let form = workspace
         .read_with(cx, |workspace, cx| {
@@ -923,12 +721,10 @@ async fn click_ssh_server_button_opens_modal(cx: &mut gpui::TestAppContext) {
         .debug_bounds("ICON-BoltOutlined")
         .expect("Quick connect")
         .center();
-    let group = cx
-        .debug_bounds("ICON-FolderAdd")
-        .expect("New group")
+    let new_server = cx
+        .debug_bounds("new-server-button")
+        .expect("New server")
         .center();
-    // The default group's + also matches ICON-Plus. Use the toolbar spacing.
-    let new_server = gpui::point(group.x + (group.x - quick.x), group.y);
     for (position, temporary) in [(new_server, false), (quick, true), (new_server, false)] {
         cx.simulate_click(position, gpui::Modifiers::none());
         let form = workspace
@@ -1003,3 +799,6 @@ async fn creating_servers_respects_the_selected_group_and_search(cx: &mut gpui::
         assert!(panel.is_folded("Staging", cx));
     });
 }
+
+#[cfg(test)]
+mod tests;

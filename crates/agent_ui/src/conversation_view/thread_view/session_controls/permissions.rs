@@ -1,8 +1,46 @@
 use super::*;
-use agent_servers::{NativePermissionMode, NativePermissions, NativeProvider};
+use agent_servers::{NativeCatalog, NativePermissionMode, NativePermissions, NativeProvider};
 
 impl PermissionChoice {
-    fn codex(mode: NativePermissionMode) -> Self {
+    fn claude(mode: &str) -> Option<Self> {
+        let (selector, icon, hint) = match mode {
+            "default" => (
+                "claude-permission-default",
+                IconName::AgentHand,
+                ui::t("Use Claude Code rules and ask before sensitive actions."),
+            ),
+            "plan" => (
+                "claude-permission-plan",
+                IconName::Lock,
+                ui::t("Explore and plan before making changes."),
+            ),
+            "acceptEdits" => (
+                "claude-permission-edits",
+                IconName::ToolPencil,
+                ui::t("Allow file edits without individual prompts."),
+            ),
+            "dontAsk" => (
+                "claude-permission-deny",
+                IconName::Lock,
+                ui::t("Deny actions that would need approval."),
+            ),
+            "auto" => (
+                "claude-permission-auto",
+                IconName::AgentShield,
+                ui::t("Let Claude Code review permission requests automatically."),
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            selector,
+            title: NativeCatalog::claude_mode_label(mode),
+            hint,
+            icon,
+            warning: matches!(mode, "acceptEdits" | "auto"),
+        })
+    }
+
+    pub(super) fn codex(mode: NativePermissionMode) -> Self {
         match mode {
             NativePermissionMode::ReadOnly => Self {
                 selector: "native-permission-read-only",
@@ -41,9 +79,7 @@ impl PermissionChoice {
         let (title, hint) = match provider {
             NativeProvider::Claude => (
                 ui::t("Managed by Claude"),
-                ui::t(
-                    "Claude Code uses its default permission mode. Review individual requests here.",
-                ),
+                ui::t("Claude Code has not reported any available permission modes."),
             ),
             NativeProvider::OpenCode => (
                 ui::t("Managed by OpenCode"),
@@ -75,26 +111,86 @@ impl ThreadView {
     pub(super) fn runtime_permission_picker(
         &self,
         provider: NativeProvider,
+        compact: bool,
         cx: &Context<Self>,
     ) -> PopoverMenu<ContextMenu> {
         let choice = NativePermissions::for_thread(&self.thread, cx)
             .map(|permissions| PermissionChoice::codex(permissions.selected()))
+            .or_else(|| {
+                if provider != NativeProvider::Claude {
+                    return None;
+                }
+                let catalog = NativeCatalog::for_thread(&self.thread, cx)?;
+                PermissionChoice::claude(catalog.claude_mode.as_deref()?)
+            })
             .unwrap_or_else(|| PermissionChoice::managed(provider));
         let thread = self.thread.entity_id();
         let owner = cx.weak_entity();
         let workspace = self.workspace.clone();
-        choice.picker().menu(move |window, cx| {
-            let (permissions, ready) = owner
+        choice.picker(compact, cx).menu(move |window, cx| {
+            let (permissions, claude, ready) = owner
                 .update(cx, |view, cx| {
                     (
                         NativePermissions::for_thread(&view.thread, cx),
+                        NativeCatalog::for_thread(&view.thread, cx)
+                            .filter(|catalog| catalog.claude_modes().next().is_some()),
                         view.can_change_runtime_permissions(thread, cx),
                     )
                 })
                 .ok()?;
             let width = (window.viewport_size().width - px(44.)).clamp(px(180.), px(330.));
-            Some(ContextMenu::build(window, cx, |menu, _, _| {
-                let mut menu = menu.header(ui::t("Permissions for this thread"));
+            Some(ContextMenu::build(window, cx, |menu, _, cx| {
+                let mut menu = menu.custom_row(|_, cx| {
+                    h_flex()
+                        .py_1()
+                        .child(
+                            Label::new(ui::t("Permissions for this thread"))
+                                .size(LabelSize::Small)
+                                .color(crate::ui::control_label(
+                                    cx.theme().colors().elevated_surface_background,
+                                    cx,
+                                )),
+                        )
+                        .into_any_element()
+                });
+                if let Some(catalog) = claude {
+                    let idle = ready && catalog.can_change_claude_mode(cx);
+                    menu = menu.label(if idle {
+                        ui::t("Applies next turn")
+                    } else {
+                        ui::t("Wait for the session and queue to finish.")
+                    });
+                    for mode in catalog.claude_modes() {
+                        let Some(choice) = PermissionChoice::claude(mode) else {
+                            continue;
+                        };
+                        let selected = catalog.claude_mode.as_deref() == Some(mode);
+                        let owner = owner.clone();
+                        let catalog = catalog.clone();
+                        let mode = mode.to_owned();
+                        menu = menu
+                            .custom_entry(
+                                move |_, cx| choice.row(selected, !idle, width, cx),
+                                move |_, cx| {
+                                    if selected || !idle {
+                                        return;
+                                    }
+                                    owner
+                                        .update(cx, |view, cx| {
+                                            if view.can_change_runtime_permissions(thread, cx)
+                                                && let Err(error) =
+                                                    catalog.set_claude_mode(&mode, cx)
+                                            {
+                                                view.handle_thread_error(error, cx);
+                                            }
+                                        })
+                                        .log_err();
+                                },
+                            )
+                            .selectable(idle);
+                    }
+                    return menu;
+                }
                 let Some(permissions) = permissions else {
                     let managed = PermissionChoice::managed(provider);
                     return menu
@@ -166,6 +262,18 @@ mod tests {
     use workspace::MultiWorkspace;
 
     #[gpui::test]
+    fn claude_choices_explain_automatic_edits_and_reject_unsafe_modes(cx: &mut TestAppContext) {
+        test_support::init_test(cx);
+        for mode in ["default", "plan", "dontAsk", "acceptEdits", "auto"] {
+            let choice = PermissionChoice::claude(mode).expect("supported mode");
+            assert_eq!(choice.warning, matches!(mode, "acceptEdits" | "auto"));
+            assert_eq!(choice.title, NativeCatalog::claude_mode_label(mode));
+        }
+        assert!(PermissionChoice::claude("bypassPermissions").is_none());
+        assert!(PermissionChoice::claude("unknown").is_none());
+    }
+
+    #[gpui::test]
     async fn runtime_permission_menu_never_grants_access_by_provider_id_alone(
         cx: &mut TestAppContext,
     ) {
@@ -173,7 +281,7 @@ mod tests {
         let fs = fs::FakeFs::new(cx.executor());
         cx.update(|cx| {
             ThreadMetadataStore::init_global(cx);
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
         });

@@ -1607,6 +1607,112 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn test_diff_file_navigation_and_source_location(cx: &mut TestAppContext) {
+        use crate::diff_header::{NextDiffFile, OpenDiffSource, PreviousDiffFile};
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let old = (0..60)
+            .map(|row| format!("line {row}\n"))
+            .collect::<String>();
+        let updated = old
+            .replace("line 2\n", "changed here\n")
+            .replace("line 55\n", "changed there\n");
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {}, "a.txt":updated, "b.txt": "first\nsecond modified\nthird\n"
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("a.txt", old), ("b.txt", "first\nsecond\nthird\n".into())],
+        );
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        cx.run_until_parked();
+        cx.focus(&workspace);
+        cx.dispatch_action(project_diff::Diff);
+        cx.run_until_parked();
+        let item = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item_as::<ProjectDiff>(cx)
+                .expect("comparison")
+        });
+        let paths = |cx: &mut gpui::VisualTestContext| {
+            item.read_with(cx, |item, cx| item.diff.read(cx).excerpt_file_paths(cx))
+        };
+        let current = |cx: &mut gpui::VisualTestContext| {
+            item.read_with(cx, |item, cx| {
+                item.active_project_path(cx)
+                    .expect("active path")
+                    .path
+                    .as_unix_str()
+                    .to_owned()
+            })
+        };
+        assert_eq!(paths(cx), ["a.txt", "b.txt"]);
+        let excerpt_count = |cx: &mut gpui::VisualTestContext| {
+            item.read_with(cx, |item, cx| {
+                item.multibuffer(cx)
+                    .read(cx)
+                    .snapshot(cx)
+                    .excerpts()
+                    .count()
+            })
+        };
+        assert_eq!(excerpt_count(cx), 3);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let context_toggle = cx
+            .debug_bounds("diff-toggle-file-context")
+            .expect("context toggle")
+            .center();
+        cx.simulate_click(context_toggle, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(excerpt_count(cx), 2);
+        cx.simulate_click(context_toggle, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(excerpt_count(cx), 3);
+        cx.dispatch_action(PreviousDiffFile);
+        assert_eq!(current(cx), "a.txt");
+        cx.dispatch_action(NextDiffFile);
+        cx.run_until_parked();
+        assert_eq!(current(cx), "b.txt");
+        cx.dispatch_action(NextDiffFile);
+        assert_eq!(current(cx), "b.txt");
+        cx.dispatch_action(PreviousDiffFile);
+        assert_eq!(current(cx), "a.txt");
+        cx.dispatch_action(NextDiffFile);
+        cx.dispatch_action(OpenDiffSource);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            let source = workspace
+                .active_item_as::<Editor>(cx)
+                .expect("source editor");
+            let editor = source.read(cx);
+            let buffer = editor.buffer().read(cx);
+            assert!(buffer.is_singleton());
+            assert_eq!(
+                editor
+                    .active_buffer(cx)
+                    .expect("source")
+                    .read(cx)
+                    .file()
+                    .expect("file")
+                    .path()
+                    .as_unix_str(),
+                "b.txt"
+            );
+            let (_, point) = buffer
+                .point_to_buffer_point(editor.selections.newest_anchor().head(), cx)
+                .expect("cursor");
+            assert_eq!(point.row, 1);
+        });
+    }
+
     #[gpui::test(iterations = 10)]
     async fn test_excerpts_are_ordered_by_path(cx: &mut TestAppContext) {
         init_test(cx);

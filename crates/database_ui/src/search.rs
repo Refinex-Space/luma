@@ -1,4 +1,8 @@
+mod contents;
+mod scope;
+
 use super::*;
+use database_core::SearchKind;
 use gpui::{KeyDownEvent, ScrollStrategy, Subscription, UniformListScrollHandle, uniform_list};
 use std::{collections::HashSet, ops::Range, time::Duration};
 use ui::{ListItem, SpinnerLabel};
@@ -9,19 +13,23 @@ const REDIS_BATCHES: usize = 8;
 
 fn placeholder(engine: Engine, regex: bool) -> &'static str {
     match engine {
-        Engine::Mysql | Engine::Mariadb => t("Search databases, tables, views and routines"),
+        Engine::Mysql | Engine::Mariadb => t("Database, object or column"),
         Engine::Redis if regex => t("Regular expression, e.g. ^user:[0-9]+$"),
         Engine::Redis => t("Key name or pattern, e.g. user:*"),
         Engine::Elasticsearch => t("Index name"),
-        _ => t("Object name"),
+        _ => t("Object or column name"),
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Hit {
     name: String,
     kind: String,
     database: Option<String>,
     detail: String,
+    schema: Option<String>,
+    parent: Option<String>,
+    active: bool,
 }
 
 impl Hit {
@@ -34,6 +42,9 @@ impl Hit {
         }
         let extra = values.next().flatten();
         let mut database = None;
+        let mut schema = None;
+        let mut parent = None;
+        let mut active = true;
         let detail = match engine {
             Engine::Redis => match extra.as_deref() {
                 None | Some("-1") => kind.clone(),
@@ -41,13 +52,29 @@ impl Hit {
             },
             Engine::Elasticsearch => extra.unwrap_or_default(),
             _ => {
-                if matches!(engine, Engine::Mysql | Engine::Mariadb) {
+                schema = values.next().flatten();
+                parent = values.next().flatten();
+                active = values.next().flatten().is_none_or(|value| value == "1");
+                if schema
+                    .iter()
+                    .chain(parent.iter())
+                    .any(|part| part.is_empty() || part.contains(char::is_control))
+                {
+                    return None;
+                }
+                if engine == Engine::Postgres {
+                    database = extra;
+                    if schema.is_none() {
+                        return None;
+                    }
+                } else if matches!(engine, Engine::Mysql | Engine::Mariadb) {
                     let target =
                         extra.filter(|db| !db.is_empty() && !db.contains(char::is_control))?;
                     database = Some(target);
                 }
                 match kind.as_str() {
                     "DATABASE" if database.as_ref() == Some(&name) => t("Database"),
+                    "COLUMN" if parent.is_some() => t("Column"),
                     "TABLE" => t("Table"),
                     "VIEW" => t("View"),
                     "PROCEDURE" => t("Procedure"),
@@ -62,6 +89,9 @@ impl Hit {
             kind,
             database,
             detail,
+            schema,
+            parent,
+            active,
         })
     }
 
@@ -77,6 +107,7 @@ impl Hit {
             Engine::Elasticsearch => IconName::ListTree,
             _ => match self.kind.as_str() {
                 "DATABASE" => IconName::Database,
+                "COLUMN" => IconName::Code,
                 "VIEW" => IconName::Eye,
                 "PROCEDURE" => IconName::Code,
                 "FUNCTION" => IconName::BoltOutlined,
@@ -86,18 +117,60 @@ impl Hit {
     }
 
     fn target(&self, session: &Session) -> Result<Source> {
-        if let Some(database) = &self.database {
+        if matches!(session.source().engine, Engine::Mysql | Engine::Mariadb)
+            && let Some(database) = &self.database
+        {
             return Ok(session.select_database(database.clone())?.source().clone());
         }
         Ok(session.source().clone())
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Origin {
+    session: Uuid,
+    branch: Option<Uuid>,
+    catalog: Uuid,
+    revision: Uuid,
+}
+
+impl Origin {
+    fn current(panel: &DatabasePanel) -> Option<Self> {
+        let id = panel.selected?;
+        let session = &panel.connections.get(&id)?.session;
+        Some(Self {
+            session: session.id,
+            branch: panel.active_generation(id),
+            catalog: panel.connections.get(&id)?.revision,
+            revision: panel.active_connection(id)?.revision,
+        })
+    }
+}
+
+struct Cached {
+    query: String,
+    kind: SearchKind,
+    database: Option<String>,
+    hits: Vec<Hit>,
+    at: std::time::Instant,
+}
+
 pub(super) struct Search {
+    view: gpui::EntityId,
+    origin: Origin,
+    request: Uuid,
+    kind: SearchKind,
+    database: Option<String>,
+    recent: Vec<Hit>,
+    displaying_recent: bool,
+    cache: Option<Cached>,
+    cached: bool,
+    return_focus: Option<FocusHandle>,
+    contents: Option<Entity<contents::Contents>>,
     panel: WeakEntity<DatabasePanel>,
     session: Session,
     credential: bool,
-    input: Entity<Editor>,
+    pub(super) input: Entity<Editor>,
     regex: bool,
     query: String,
     hits: Vec<Hit>,
@@ -106,7 +179,7 @@ pub(super) struct Search {
     selected: usize,
     next: Option<u64>,
     truncated: bool,
-    task: Option<Task<()>>,
+    pub(super) task: Option<Task<()>>,
     error: Option<String>,
     scroll: UniformListScrollHandle,
     _subscription: Subscription,
@@ -122,11 +195,20 @@ impl DatabasePanel {
             self.search = None;
             return;
         };
-        if self
-            .search
-            .as_ref()
-            .is_some_and(|search| search.read(cx).session.id == session.id)
+        let Some(origin) = Origin::current(self) else {
+            return;
+        };
+        if let Some(search) = &self.search
+            && search.read(cx).session.id == session.id
         {
+            if search.read(cx).origin != origin {
+                search.update(cx, |search, cx| {
+                    search.origin = origin;
+                    search.cache = None;
+                    search.contents = None;
+                    search.restart(window, cx);
+                });
+            }
             return;
         }
         let panel = cx.weak_entity();
@@ -137,13 +219,30 @@ impl DatabasePanel {
             input
         });
         let search = cx.new(|cx| {
-            let subscription =
-                cx.subscribe_in(&input, window, |this: &mut Search, _, event, window, cx| {
-                    if matches!(event, EditorEvent::BufferEdited) {
+            let subscription = cx.subscribe_in(
+                &input,
+                window,
+                |this: &mut Search, input, event, window, cx| {
+                    if matches!(event, EditorEvent::BufferEdited)
+                        && !composing(&input, cx)
+                        && !(this.displaying_recent && input.read(cx).text(cx).is_empty())
+                    {
                         this.restart(window, cx);
                     }
-                });
+                },
+            );
             Search {
+                view: cx.entity_id(),
+                origin,
+                request: Uuid::new_v4(),
+                kind: SearchKind::All,
+                database: None,
+                recent: Vec::new(),
+                displaying_recent: false,
+                cache: None,
+                cached: false,
+                return_focus: None,
+                contents: None,
                 panel,
                 session,
                 credential,
@@ -168,8 +267,22 @@ impl DatabasePanel {
 }
 
 impl Search {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn first_name(&self) -> Option<&str> {
+        self.hits.first().map(|hit| hit.name.as_str())
+    }
+
     pub(super) fn filtering(&self) -> bool {
-        !self.query.is_empty() || self.error.is_some()
+        !self.query.is_empty()
+            || self.error.is_some()
+            || self.displaying_recent
+            || self.contents.is_some()
+    }
+
+    pub(super) fn return_to_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.contents = None;
+        self.return_focus = None;
+        self.clear(window, cx);
     }
 
     fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -179,8 +292,10 @@ impl Search {
     }
 
     pub(super) fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.task = None;
+        self.interrupt();
         self.error = None;
+        self.cached = false;
+        self.displaying_recent = false;
         self.hits.clear();
         self.keys.clear();
         self.bytes = 0;
@@ -188,6 +303,10 @@ impl Search {
         self.next = None;
         self.selected = 0;
         self.scroll = UniformListScrollHandle::new();
+        if self.contents.is_some() {
+            cx.notify();
+            return;
+        }
         let input = self.input.read(cx);
         if input.buffer().read(cx).len(cx).0 > 256 {
             self.query.clear();
@@ -195,11 +314,39 @@ impl Search {
         } else {
             self.query = input.text(cx);
             if !self.query.is_empty() {
-                self.next = Some(0);
-                self.fetch(true, window, cx);
+                if let Some(cache) = self.cache.as_ref().filter(|cache| {
+                    cache.query == self.query
+                        && cache.kind == self.kind
+                        && cache.database == self.database
+                        && cache.at.elapsed() < Duration::from_secs(20)
+                }) {
+                    self.hits = cache.hits.clone();
+                    self.cached = true;
+                } else {
+                    self.next = Some(0);
+                    self.fetch(true, window, cx);
+                }
             }
         }
         cx.notify();
+    }
+
+    fn interrupt(&mut self) {
+        self.request = Uuid::new_v4();
+        self.task = None;
+    }
+
+    fn current(&self, request: Uuid, cx: &App) -> bool {
+        self.request == request
+            && self.session.active()
+            && self.panel.upgrade().is_some_and(|panel| {
+                let panel = panel.read(cx);
+                Origin::current(panel) == Some(self.origin)
+                    && panel
+                        .search
+                        .as_ref()
+                        .is_some_and(|search| search.entity_id() == self.view)
+            })
     }
 
     fn fetch(&mut self, wait: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -209,7 +356,11 @@ impl Search {
         let Some(mut cursor) = self.next else {
             return;
         };
+        let request = Uuid::new_v4();
+        self.request = request;
         let session = self.session.clone();
+        let kind = self.kind;
+        let database = self.database.clone();
         let credential = self.credential;
         let filter = self.query.clone();
         let regex = self.regex;
@@ -225,13 +376,25 @@ impl Search {
                 delay.await;
             }
             for _ in 0..batches {
-                if !session.active() {
+                if !this
+                    .read_with(cx, |this, cx| this.current(request, cx))
+                    .unwrap_or(false)
+                {
                     return;
                 }
-                let operation = Operation::Search {
-                    filter: filter.clone(),
-                    cursor,
-                    regex,
+                let operation = if session.source().engine.is_sql() {
+                    Operation::SearchObjects {
+                        filter: filter.clone(),
+                        cursor,
+                        kind,
+                        database: database.clone(),
+                    }
+                } else {
+                    Operation::Search {
+                        filter: filter.clone(),
+                        cursor,
+                        regex,
+                    }
                 };
                 let Ok(job) = cx.update(|window, cx| {
                     DatabasePanel::execute(
@@ -249,7 +412,7 @@ impl Search {
                 };
                 let result = job.await;
                 let Ok(Some(next)) = this.update(cx, |this, cx| {
-                    if !session.active()
+                    if !this.current(request, cx)
                         || this.query != filter
                         || this.regex != regex
                         || this.next != Some(cursor)
@@ -272,8 +435,22 @@ impl Search {
                 cursor = next;
             }
             this.update(cx, |this, cx| {
-                if this.query == filter && this.regex == regex {
+                if this.current(request, cx) {
                     this.task = None;
+                    if session.source().engine.is_sql()
+                        && this.error.is_none()
+                        && this.next.is_none()
+                        && !this.truncated
+                        && this.hits.len() <= database_core::MAX_ROWS
+                    {
+                        this.cache = Some(Cached {
+                            query: filter,
+                            database,
+                            kind,
+                            hits: this.hits.clone(),
+                            at: std::time::Instant::now(),
+                        });
+                    }
                     cx.notify();
                 }
             })
@@ -301,7 +478,9 @@ impl Search {
             let bytes = hit.name.len()
                 + hit.kind.len()
                 + hit.detail.len()
-                + hit.database.as_ref().map_or(0, String::len);
+                + hit.database.as_ref().map_or(0, String::len)
+                + hit.schema.as_ref().map_or(0, String::len)
+                + hit.parent.as_ref().map_or(0, String::len);
             if self.hits.len() >= MAX_RESULTS || self.bytes + bytes > MAX_RESULT_BYTES {
                 self.next = None;
                 self.truncated = true;
@@ -316,10 +495,21 @@ impl Search {
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hit) = self.hits.get(index) else {
+        self.open(index, false, false, window, cx);
+    }
+
+    fn open(
+        &mut self,
+        index: usize,
+        reveal: bool,
+        new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(hit) = self.hits.get(index).cloned() else {
             return;
         };
-        if !self.session.active() || self.input.read(cx).text(cx) != self.query {
+        if !self.current(self.request, cx) || self.input.read(cx).text(cx) != self.query {
             return;
         }
         let source = match hit.target(&self.session) {
@@ -330,34 +520,64 @@ impl Search {
                 return;
             }
         };
-        let (operation, kind) = match hit.kind.as_str() {
-            "DATABASE" if source.engine.is_sql() => (Operation::Query(String::new()), None),
-            "FUNCTION" | "PROCEDURE" if source.engine.is_sql() => {
-                (Operation::Routine(hit.name.clone()), Some(hit.kind.clone()))
-            }
-            _ => (
-                Operation::Browse {
-                    object: hit.name.clone(),
-                    offset: 0,
-                },
-                None,
-            ),
-        };
         let Some(panel) = self.panel.upgrade() else {
             return;
         };
+        if !hit.active && reveal {
+            self.error = Some(t("This schema is outside the current tree").into());
+            cx.notify();
+            return;
+        }
+        self.recent.retain(|value| value != &hit);
+        self.recent.insert(0, hit.clone());
+        self.recent.truncate(12);
         self.clear(window, cx);
-        if source.engine == Engine::Elasticsearch
-            && let Operation::Browse { object, .. } = &operation
-        {
-            elastic_view::open(panel, source, object.clone(), window, cx);
+        self.return_focus = None;
+        if reveal || !new_tab && hit.kind == "DATABASE" && source.engine.is_sql() {
+            panel.update(cx, |panel, cx| {
+                panel.reveal_object(source, &hit.kind, hit.parent, hit.name, window, cx);
+            });
             return;
         }
-        if matches!(operation, Operation::Query(_)) && source.engine.is_sql() {
-            panel.update(cx, |panel, cx| panel.reveal_database(source, window, cx));
+        if source.engine == Engine::Elasticsearch {
+            elastic_view::open(panel, source, hit.name, window, cx);
             return;
         }
-        console::open_search_hit(
+        let (operation, kind) = if hit.kind == "DATABASE" && source.engine.is_sql() {
+            (Operation::Query(String::new()), None)
+        } else if !hit.active && source.engine == Engine::Postgres {
+            // Browsing assumes current_schema(). A qualified draft cannot silently resolve a
+            // same-named relation on the current search path or inherit its write permissions.
+            (Operation::Query(hit.qualified_draft()), None)
+        } else if let Some(table) = hit.parent {
+            if !new_tab {
+                console::open_column(panel, source, table, hit.name, window, cx);
+                return;
+            }
+            (
+                Operation::Browse {
+                    object: table,
+                    offset: 0,
+                },
+                None,
+            )
+        } else if matches!(hit.kind.as_str(), "FUNCTION" | "PROCEDURE") && source.engine.is_sql() {
+            (Operation::Routine(hit.name), Some(hit.kind))
+        } else {
+            (
+                Operation::Browse {
+                    object: hit.name,
+                    offset: 0,
+                },
+                None,
+            )
+        };
+        let open = if new_tab {
+            console::open_search_hit_new
+        } else {
+            console::open_search_hit
+        };
+        open(
             panel,
             self.session.clone(),
             source,
@@ -369,10 +589,19 @@ impl Search {
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match event.keystroke.key.as_str() {
-            "escape" => self.clear(window, cx),
+        if !event.keystroke.modifiers.modified() {
+            self.command(&event.keystroke.key, window, cx);
+        }
+    }
+
+    fn command(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if composing(&self.input, cx) {
+            return;
+        }
+        match key {
+            "escape" => self.close(window, cx),
             "up" | "down" if !self.hits.is_empty() => {
-                self.selected = if event.keystroke.key == "up" {
+                self.selected = if key == "up" {
                     self.selected.saturating_sub(1)
                 } else {
                     (self.selected + 1).min(self.hits.len() - 1)
@@ -383,6 +612,7 @@ impl Search {
             }
             "enter" if !self.hits.is_empty() => self.activate(self.selected, window, cx),
             "enter" if self.next.is_some() => self.fetch(false, window, cx),
+            "up" | "down" | "enter" => {}
             _ => return,
         }
         cx.stop_propagation();
@@ -390,7 +620,11 @@ impl Search {
 }
 
 impl Render for Search {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(contents) = &self.contents {
+            return contents.clone().into_any_element();
+        }
+        let focused = self.input.focus_handle(cx).is_focused(window);
         let engine = self.session.source().engine;
         let count = self.hits.len();
         let busy = self.task.is_some();
@@ -402,14 +636,12 @@ impl Render for Search {
                     .filter_map(|index| {
                         let hit = this.hits.get(index)?;
                         let selected = this.selected == index;
-                        let title = match &hit.database {
-                            Some(database) => format!("{database} · {} · {}", hit.name, hit.detail),
-                            None => format!("{} · {}", hit.name, hit.detail),
-                        };
-                        let database = hit.database.as_ref().filter(|_| hit.kind != "DATABASE");
+                        let path = hit.path(this.session.source());
+                        let title = format!("{path} · {} · {}", hit.name, hit.detail);
+                        let database = this.session.source().engine.is_sql().then_some(path);
                         Some(
                             ListItem::new(("search-hit", index))
-                                .height(if hit.database.is_some() {
+                                .height(if database.is_some() {
                                     rems(2.95)
                                 } else {
                                     rems(2.)
@@ -436,7 +668,7 @@ impl Render for Search {
                                         )
                                         .when_some(database, |cell, name| {
                                             cell.child(
-                                                Label::new(name.clone())
+                                                Label::new(name)
                                                     .size(LabelSize::XSmall)
                                                     .color(if selected {
                                                         Color::Accent
@@ -479,6 +711,41 @@ impl Render for Search {
                 |this| this.flex_1().min_h(rems(7.)),
                 |this| this.flex_none(),
             )
+            .key_context("DatabaseObjectSearch")
+            .capture_action(
+                cx.listener(|search, _: &editor::actions::Cancel, window, cx| {
+                    search.command("escape", window, cx)
+                }),
+            )
+            .capture_action(
+                cx.listener(|search, _: &editor::actions::Newline, window, cx| {
+                    search.command("enter", window, cx)
+                }),
+            )
+            .capture_action(cx.listener(|search, _: &menu::Cancel, window, cx| {
+                search.command("escape", window, cx)
+            }))
+            .capture_action(cx.listener(|search, _: &menu::Confirm, window, cx| {
+                search.command("enter", window, cx)
+            }))
+            .capture_action(cx.listener(|search, _: &menu::SelectPrevious, window, cx| {
+                search.command("up", window, cx)
+            }))
+            .capture_action(cx.listener(|search, _: &menu::SelectNext, window, cx| {
+                search.command("down", window, cx)
+            }))
+            .on_action(cx.listener(|search, _: &RevealSearchResult, window, cx| {
+                if !composing(&search.input, cx) {
+                    search.open(search.selected, true, false, window, cx);
+                }
+            }))
+            .on_action(
+                cx.listener(|search, _: &OpenSearchResultInNewTab, window, cx| {
+                    if !composing(&search.input, cx) {
+                        search.open(search.selected, false, true, window, cx);
+                    }
+                }),
+            )
             .capture_key_down(cx.listener(Self::key))
             .child(
                 h_flex().w_full().flex_none().px_1().gap_1().child(
@@ -490,7 +757,11 @@ impl Render for Search {
                         .gap_1()
                         .rounded_md()
                         .border_1()
-                        .border_color(cx.theme().colors().border)
+                        .border_color(if focused {
+                            cx.theme().colors().border_focused
+                        } else {
+                            cx.theme().colors().border
+                        })
                         .bg(cx.theme().colors().editor_background)
                         .child(
                             Icon::new(IconName::MagnifyingGlass)
@@ -532,9 +803,26 @@ impl Render for Search {
                         }),
                 ),
             )
-            .when(count > 0, |view| view.child(scroll))
+            .when(filtering || focused, |view| view.child(self.scope_bar(cx)))
+            .when(count > 0, |view| {
+                view.child(scroll).child(self.hit_actions(cx))
+            })
             .when_some(self.error.clone(), |view, error| {
-                view.child(Label::new(error).color(Color::Error).size(LabelSize::Small))
+                view.child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Label::new(error)
+                                .color(Color::Error)
+                                .size(LabelSize::Small)
+                                .flex_1(),
+                        )
+                        .when(self.next.is_some(), |row| {
+                            row.child(Button::new("retry", t("Retry")).on_click(
+                                cx.listener(|this, _, window, cx| this.fetch(false, window, cx)),
+                            ))
+                        }),
+                )
             })
             .when(self.truncated, |view| {
                 view.child(
@@ -543,51 +831,65 @@ impl Render for Search {
                         .size(LabelSize::Small),
                 )
             })
-            .when(!self.query.is_empty() && self.error.is_none(), |view| {
-                view.child(
-                    h_flex()
-                        .px_1()
-                        .gap_1()
-                        .when(busy, |row| row.child(SpinnerLabel::new()))
-                        .child(
-                            Label::new(
-                                if count == 0
-                                    && !busy
-                                    && self.error.is_none()
-                                    && self.next.is_none()
-                                    && !self.truncated
-                                {
-                                    t("No matching objects").to_owned()
-                                } else {
-                                    format!("{} · {count}", t("Results"))
-                                },
-                            )
-                            .color(Color::Muted)
-                            .size(LabelSize::Small),
-                        )
-                        .child(div().flex_1())
-                        .when(busy, |row| {
-                            row.child(Button::new("cancel-search", t("Stop")).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.task = None;
-                                    cx.notify();
-                                }),
-                            ))
-                        })
-                        .when(
-                            !busy && self.next.is_some() && self.error.is_none(),
-                            |row| {
-                                row.child(
-                                    Button::new("continue-search", t("Continue search")).on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.fetch(false, window, cx)
-                                        }),
-                                    ),
+            .when(
+                !self.query.is_empty()
+                    && self.error.is_none()
+                    && (count == 0 || busy || self.next.is_some()),
+                |view| {
+                    view.child(
+                        h_flex()
+                            .px_1()
+                            .gap_1()
+                            .when(busy, |row| row.child(SpinnerLabel::new()))
+                            .child(
+                                Label::new(
+                                    if count == 0
+                                        && !busy
+                                        && self.error.is_none()
+                                        && self.next.is_none()
+                                        && !self.truncated
+                                    {
+                                        t("No matching objects").to_owned()
+                                    } else {
+                                        format!(
+                                            "{} · {count}",
+                                            if self.cached {
+                                                t("Cached")
+                                            } else if busy {
+                                                t("Server")
+                                            } else {
+                                                t("Results")
+                                            }
+                                        )
+                                    },
                                 )
-                            },
-                        ),
-                )
-            })
+                                .color(Color::Muted)
+                                .size(LabelSize::Small),
+                            )
+                            .child(div().flex_1())
+                            .when(busy, |row| {
+                                row.child(Button::new("cancel-search", t("Stop")).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.interrupt();
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .when(
+                                !busy && self.next.is_some() && self.error.is_none(),
+                                |row| {
+                                    row.child(
+                                        Button::new("continue-search", t("Continue search"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.fetch(false, window, cx)
+                                            })),
+                                    )
+                                },
+                            ),
+                    )
+                },
+            )
+            .into_any_element()
     }
 }
 

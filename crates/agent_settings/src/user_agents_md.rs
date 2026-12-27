@@ -1,17 +1,8 @@
 //! User-global `AGENTS.md` support.
 //!
-//! Loads `~/.config/zed/AGENTS.md` (or the platform equivalent) into an
-//! in-memory global, watches the file for changes, and surfaces read errors
-//! through a caller-supplied notifier (so the host application can present
-//! them with the same UI it uses for settings/keymap errors).
-//!
-//! Empty or whitespace-only files are treated as "no user `AGENTS.md`".
-//! Read errors are also treated as "no user `AGENTS.md`" for the purpose of
-//! the system prompt, but the error itself is exposed via
-//! [`UserAgentsMdState::Error`] and forwarded to the notifier.
-//!
-//! The file is read in full, mirroring how project rules / repo `AGENTS.md`
-//! files are loaded by the native agent today.
+//! Watches the platform-specific rules file for IDE features such as Git
+//! drafts. Missing and blank files supply no content. Read failures are
+//! reported separately so the caller can notify the user.
 
 use std::sync::Arc;
 

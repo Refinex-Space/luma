@@ -1125,6 +1125,7 @@ pub struct Editor {
     git_blame_inline_enabled: bool,
     buffer_serialization: Option<BufferSerialization>,
     markdown_writing_surface: bool,
+    markdown_document_menu: Option<WeakEntity<ContextMenu>>,
     markdown_cell_preedit: Option<String>,
     pub(crate) markdown_table_source: Option<(WeakEntity<Editor>, markdown_table::RevealSelection)>,
     markdown_slash_menu_enabled: bool,
@@ -1187,6 +1188,7 @@ pub struct Editor {
     language_detection_task: Task<()>,
     load_diff_task: Option<Shared<Task<()>>>,
     diff_hunk_renderer: Option<Arc<dyn DiffHunkRenderer>>,
+    git_comparison: bool,
     diff_hunk_action_target: Option<WeakEntity<Editor>>,
     selection_mark_mode: bool,
     toggle_fold_multiple_buffers: Task<()>,
@@ -1938,6 +1940,17 @@ impl Editor {
         Self::new(EditorMode::full(), buffer, project, window, cx)
     }
 
+    /// Bind an existing transaction to the first selection of a new results
+    /// editor. There was no visible caret before the batch started.
+    pub fn record_initial_transaction(&mut self, transaction: TransactionId) {
+        let selection = self.selections.disjoint_anchors_arc();
+        self.selection_history
+            .insert_transaction(transaction, selection.clone(), None);
+        if let Some(entry) = self.selection_history.transaction_mut(transaction) {
+            entry.redo = Some(selection);
+        }
+    }
+
     pub fn clone(&self, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut clone = Self::new(
             self.mode.clone(),
@@ -2566,6 +2579,7 @@ impl Editor {
             show_git_blame_gutter: false,
             show_git_blame_inline: false,
             markdown_writing_surface: false,
+            markdown_document_menu: None,
             markdown_table_source: None,
             markdown_cell_preedit: None,
             markdown_slash_menu_enabled: true,
@@ -2635,6 +2649,7 @@ impl Editor {
             text_style_refinement: None,
             load_diff_task: None,
             diff_hunk_renderer: None,
+            git_comparison: false,
             diff_hunk_action_target: None,
             minimap: None,
             change_list: ChangeList::new(),
@@ -12983,7 +12998,8 @@ impl Focusable for Editor {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let editor = EditorElement::new(&cx.entity(), self.create_style(cx));
+        let mut editor = EditorElement::new(&cx.entity(), self.create_style(cx));
+        editor.set_git_comparison(self.git_comparison);
         let mut overlays = self
             .addons
             .values()

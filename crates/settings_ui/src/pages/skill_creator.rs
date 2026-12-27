@@ -632,7 +632,7 @@ impl SkillCreatorPage {
                 }
                 SkillLocation::RemoteGlobal(project) => {
                     let create_task = cx.update(|_window, cx| {
-                        agent::create_remote_global_skill(
+                        ide_ai::create_remote_global_skill(
                             project,
                             &name,
                             &description,

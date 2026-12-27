@@ -1,0 +1,1000 @@
+use std::time::Duration;
+
+use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
+use serde_json::json;
+use util::{path, rel_path::rel_path};
+use workspace::MultiWorkspace;
+
+use super::*;
+
+async fn setup(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
+    let state = crate::file_finder_tests::init_test(cx);
+    cx.update(|cx| {
+        init_search_everywhere(cx, |action, _| match action.name() {
+            "editor::SelectAll" => Some("编辑器：全选  editor: select all".into()),
+            "search::FindClass" => Some("搜索：查找类  search: find class".into()),
+            "search::FindFile" => Some("搜索：查找文件  search: find file".into()),
+            _ => None,
+        });
+        let keymap = if cfg!(target_os = "macos") {
+            "keymaps/default-macos.json"
+        } else if cfg!(target_os = "windows") {
+            "keymaps/default-windows.json"
+        } else {
+            "keymaps/default-linux.json"
+        };
+        let bindings = settings::KeymapFile::load_asset_allow_partial_failure(keymap, cx)
+            .expect("default bindings");
+        cx.bind_keys(bindings);
+    });
+    state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/workspace"),
+            json!({
+                "src": {
+                    "search.rs": "pub struct Search;\nfn search_name() {}\n",
+                    "shipment.rs": "pub struct Shipment;\nfn send_goods() {}\n// struct ShipmentComment;\n",
+                    "reader.rs": "line one\nline two\nthird\n",
+                },
+                "notes.txt": "old\nneedle needle\n",
+                ".git": {},
+                ".gitignore": "hidden.txt",
+                "hidden.txt": "also needle"
+            }),
+        )
+        .await;
+    let project = Project::test(state.fs.clone(), [path!("/workspace").as_ref()], cx).await;
+    project.read_with(cx, |project, _| {
+        project.languages().add(language::rust_lang())
+    });
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+    let worktree_id = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .worktrees(cx)
+            .next()
+            .expect("project")
+            .read(cx)
+            .id()
+    });
+    for path in ["notes.txt", "src/search.rs"] {
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(
+                    ProjectPath {
+                        worktree_id,
+                        path: rel_path(path).into(),
+                    },
+                    None,
+                    true,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("opened a recent file");
+    }
+    cx.run_until_parked();
+    (workspace, cx)
+}
+
+fn modal(workspace: &Entity<Workspace>, cx: &VisualTestContext) -> Entity<SearchEverywhere> {
+    workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_modal::<SearchEverywhere>(cx)
+            .expect("search everywhere modal")
+    })
+}
+
+fn settle(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+}
+
+fn selection(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Range<Point> {
+    let editor = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_item_as::<Editor>(cx)
+            .expect("active editor")
+    });
+    editor.update(cx, |editor, cx| {
+        let selection = editor
+            .selections
+            .all_adjusted(&editor.display_snapshot(cx))
+            .into_iter()
+            .next()
+            .expect("editor selection");
+        selection.start..selection.end
+    })
+}
+
+#[gpui::test]
+async fn tabs_preserve_input_and_navigate_recent_files(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    cx.dispatch_action(search::SearchEverywhere);
+    let modal = modal(&workspace, cx);
+    modal.read_with(cx, |modal, _| {
+        assert_eq!(modal.tab, Tab::All);
+        assert_eq!(
+            modal.hits.first().map(|hit| hit.title.as_str()),
+            Some("notes.txt")
+        );
+    });
+    cx.simulate_keystrokes("down");
+    modal.read_with(cx, |modal, _| assert_eq!(modal.selected, 1));
+    cx.simulate_keystrokes("up tab");
+    cx.simulate_input("Sea");
+    settle(cx);
+    modal.read_with(cx, |modal, _| {
+        assert_eq!(modal.tab, Tab::Classes);
+        assert_eq!(modal.hits.len(), 1);
+        assert_eq!(
+            modal.hits.first().map(|hit| hit.title.as_str()),
+            Some("Search")
+        );
+    });
+    cx.simulate_keystrokes("tab");
+    modal.read_with(cx, |modal, _| {
+        assert_eq!(modal.tab, Tab::Files);
+        assert_eq!(modal.query, "Sea");
+    });
+    cx.simulate_resize(size(px(420.), px(480.)));
+    cx.run_until_parked();
+    let tab = cx
+        .debug_bounds("search-everywhere-tab-3")
+        .expect("symbols tab");
+    let bounds = cx.debug_bounds("search-everywhere").expect("modal");
+    assert!(bounds.contains(&tab.center()));
+    cx.simulate_click(tab.center(), Modifiers::none());
+    settle(cx);
+    modal.read_with(cx, |modal, _| {
+        assert_eq!(modal.tab, Tab::Symbols);
+        assert_eq!(modal.query, "Sea");
+        assert!(modal.hits.iter().any(|hit| hit.title == "search_name"));
+        assert!(modal.hits.iter().any(|hit| hit.title == "Search"));
+    });
+    cx.simulate_keystrokes("shift-tab escape");
+    workspace.read_with(cx, |workspace, cx| {
+        assert!(workspace.active_modal::<SearchEverywhere>(cx).is_none())
+    });
+}
+
+#[gpui::test]
+async fn fuzzy_file_position_opens_in_right_split(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    cx.dispatch_action(search::FindFile);
+    cx.simulate_input("src/rdr:2:3");
+    settle(cx);
+    let modal = modal(&workspace, cx);
+    modal.read_with(cx, |modal, _| {
+        assert_eq!(modal.hits.len(), 1);
+        assert_eq!(
+            modal.hits.first().map(|hit| hit.title.as_str()),
+            Some("reader.rs")
+        );
+    });
+    cx.simulate_keystrokes("alt-p");
+    modal.read_with(cx, |modal, _| assert!(modal.preview.is_some()));
+    cx.simulate_keystrokes("alt-enter");
+    settle(cx);
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.panes().len(), 2);
+        assert!(workspace.active_modal::<SearchEverywhere>(cx).is_none());
+    });
+    assert_eq!(
+        selection(&workspace, cx),
+        Point::new(1, 2)..Point::new(1, 2)
+    );
+}
+
+#[gpui::test]
+async fn all_combines_real_providers_and_keeps_explicit_selection(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    cx.dispatch_action(search::SearchEverywhere);
+    cx.simulate_input("search");
+    let modal = modal(&workspace, cx);
+    let chosen = modal.update_in(cx, |modal, window, cx| {
+        let index = modal
+            .hits
+            .iter()
+            .position(|hit| hit.tab == Tab::Actions)
+            .expect("commands available before text scan");
+        modal.select(index, window, cx);
+        modal.hits.get(index).expect("selected hit").key()
+    });
+    settle(cx);
+    modal.read_with(cx, |modal, _| {
+        assert!(!modal.search.pending());
+        for &source in Tab::TABS.iter().skip(1) {
+            assert!(
+                modal.hits.iter().any(|hit| hit.tab == source),
+                "missing {source:?}"
+            );
+        }
+        assert_eq!(modal.hits.get(modal.selected).map(Hit::key), Some(chosen));
+    });
+    cx.dispatch_action(search::FindSymbol);
+    settle(cx);
+    modal.read_with(cx, |modal, _| {
+        assert_eq!(modal.tab, Tab::Symbols);
+        assert_eq!(modal.query, "search");
+    });
+    cx.dispatch_action(search::FindClass);
+    settle(cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(
+        selection(&workspace, cx),
+        Point::new(0, 11)..Point::new(0, 17)
+    );
+}
+
+#[gpui::test]
+async fn slash_executes_bilingual_command_in_original_editor(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    for query in ["/全选", "/select all"] {
+        cx.dispatch_action(search::SearchEverywhere);
+        cx.simulate_input(query);
+        settle(cx);
+        let modal = modal(&workspace, cx);
+        modal.read_with(cx, |modal, _| {
+            assert_eq!(modal.hits.len(), 1);
+            assert_eq!(
+                modal.hits.first().map(|hit| hit.location.as_str()),
+                Some("editor::SelectAll")
+            );
+        });
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<SearchEverywhere>(cx).is_none());
+        });
+        assert_eq!(
+            selection(&workspace, cx),
+            Point::new(0, 0)..Point::new(2, 0)
+        );
+    }
+}
+
+#[gpui::test(iterations = 3)]
+async fn text_results_cancel_and_follow_edits(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    cx.dispatch_action(search::FindText);
+    cx.simulate_input("old");
+    let modal = modal(&workspace, cx);
+    let old = modal.read_with(cx, |modal, _| modal.search.cancelled.clone());
+    modal.update_in(cx, |modal, window, cx| {
+        modal
+            .input
+            .update(cx, |input, cx| input.set_text("needle", window, cx));
+    });
+    settle(cx);
+    assert!(old.load(Ordering::Acquire));
+    modal.update_in(cx, |modal, window, cx| {
+        let count = modal.search.completed;
+        modal.receive(&old, Vec::new(), true, window, cx);
+        assert_eq!(modal.search.completed, count);
+        assert_eq!(modal.hits.len(), 2);
+        assert!(modal.hits.iter().all(|hit| hit.title == "needle needle"));
+    });
+    cx.simulate_keystrokes("alt-n");
+    settle(cx);
+    modal.read_with(cx, |modal, _| assert_eq!(modal.hits.len(), 3));
+    cx.simulate_keystrokes("alt-n");
+    settle(cx);
+    cx.simulate_keystrokes("down");
+    modal.read_with(cx, |modal, _| {
+        assert_eq!(modal.selected, 1);
+        assert!(
+            modal
+                .hits
+                .get(1)
+                .is_some_and(|hit| hit.location.ends_with("notes.txt:2:8"))
+        );
+    });
+    let buffer = modal.read_with(cx, |modal, _| {
+        match &modal.hits.first().expect("match").target {
+            Target::Buffer { buffer, .. } => buffer.clone(),
+            _ => panic!("expected text result"),
+        }
+    });
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "inserted\n")], None, cx);
+    });
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(
+        selection(&workspace, cx),
+        Point::new(2, 7)..Point::new(2, 13)
+    );
+}
+
+#[gpui::test]
+async fn source_filters_do_not_leak_classes_into_symbols(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    cx.dispatch_action(search::SearchEverywhere);
+    cx.simulate_input("Search");
+    let modal = modal(&workspace, cx);
+    modal.update_in(cx, |modal, window, cx| {
+        modal
+            .filters
+            .disabled
+            .extend([Tab::Classes, Tab::Files, Tab::Actions, Tab::Text]);
+        modal.refresh(window, cx);
+    });
+    settle(cx);
+    modal.read_with(cx, |modal, _| {
+        assert_eq!(modal.hits.len(), 1);
+        assert_eq!(
+            modal.hits.first().map(|hit| hit.title.as_str()),
+            Some("search_name")
+        );
+    });
+}
+
+#[gpui::test]
+async fn escape_cancels_deferred_confirmation(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    cx.dispatch_action(search::FindText);
+    let modal = modal(&workspace, cx);
+    cx.simulate_input("needle");
+    let token = modal.read_with(cx, |modal, _| modal.search.cancelled.clone());
+    cx.simulate_keystrokes("enter escape");
+    settle(cx);
+    assert!(token.load(Ordering::Acquire));
+    workspace.read_with(cx, |workspace, cx| {
+        assert!(workspace.active_modal::<SearchEverywhere>(cx).is_none());
+        assert_eq!(
+            workspace
+                .active_project_path(cx)
+                .expect("current file")
+                .path
+                .file_name(),
+            Some("search.rs")
+        );
+    });
+}
+
+#[gpui::test]
+async fn regex_error_and_dense_unicode_line_are_bounded(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    let editor = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_item_as::<Editor>(cx)
+            .expect("active editor")
+    });
+    editor.update_in(cx, |editor, window, cx| {
+        editor.set_text("测试🙂 ".repeat(2_000), window, cx)
+    });
+    cx.dispatch_action(search::FindText);
+    let modal = modal(&workspace, cx);
+    modal.update(cx, |modal, _| modal.filters.regex = true);
+    cx.simulate_input("[");
+    settle(cx);
+    modal.read_with(cx, |modal, _| {
+        assert!(modal.error.is_some());
+        assert!(modal.hits.is_empty());
+    });
+    modal.update_in(cx, |modal, window, cx| {
+        modal
+            .input
+            .update(cx, |input, cx| input.set_text("测试.", window, cx));
+    });
+    settle(cx);
+    modal.read_with(cx, |modal, _| {
+        assert!(modal.error.is_none());
+        assert!(modal.truncated);
+        assert_eq!(modal.hits.len(), 300);
+        assert!(modal.hits.iter().all(|hit| {
+            hit.title.len() < 200
+                && hit.positions.len() == 3
+                && hit
+                    .positions
+                    .iter()
+                    .all(|position| hit.title.is_char_boundary(*position))
+        }));
+    });
+}
+
+#[test]
+fn file_line_and_range_syntax() {
+    for (input, row, column) in [
+        ("file.rs:2:5", 2, Some(5)),
+        ("file.rs#L3", 3, None),
+        ("file.rs(7,9)", 7, Some(9)),
+    ] {
+        let query = file_query(input);
+        assert_eq!(query.path_query(), "file.rs");
+        assert_eq!(query.path_position.row, Some(row));
+        assert_eq!(query.path_position.column, column);
+    }
+    assert_eq!(file_query("file.rs#L2-L5").line_range, Some(2..=5));
+}
+
+#[gpui::test]
+async fn pasted_absolute_path_is_not_a_slash_command(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    cx.dispatch_action(search::SearchEverywhere);
+    cx.simulate_input(path!("/workspace/src/reader.rs#L3"));
+    settle(cx);
+    let modal = modal(&workspace, cx);
+    modal.read_with(cx, |modal, _| {
+        assert_eq!(
+            modal.hits.first().map(|hit| hit.title.as_str()),
+            Some("reader.rs")
+        );
+    });
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(
+        selection(&workspace, cx),
+        Point::new(2, 0)..Point::new(2, 0)
+    );
+}
+
+#[gpui::test]
+async fn incremental_file_matching_ignores_cancelled_batches(cx: &mut TestAppContext) {
+    let state = crate::file_finder_tests::init_test(cx);
+    cx.update(|cx| init_search_everywhere(cx, |_, _| None));
+    let files = (0..2_000)
+        .map(|index| (format!("Reader{index:04}.rs"), json!("")))
+        .collect::<serde_json::Map<_, _>>();
+    state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/many"), serde_json::Value::Object(files))
+        .await;
+    let project = Project::test(state.fs.clone(), [path!("/many").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+    cx.run_until_parked();
+    cx.dispatch_action(search::FindFile);
+    let modal = modal(&workspace, cx);
+    cx.simulate_input("R");
+    modal.read_with(cx, |modal, _| assert_eq!(modal.hits.len(), 300));
+    modal.update_in(cx, |modal, window, cx| {
+        for query in ["reader0", "reader01", "Reader19", "Reader197", "Rdr1978"] {
+            modal.query = query.to_owned();
+            modal.refresh(window, cx);
+        }
+    });
+    settle(cx);
+    modal.read_with(cx, |modal, _| {
+        assert!(!modal.search.pending());
+        assert_eq!(modal.hits.len(), 1);
+        assert_eq!(
+            modal.hits.first().map(|hit| hit.title.as_str()),
+            Some("Reader1978.rs")
+        );
+    });
+}
+
+#[gpui::test]
+async fn history_restores_queries_and_mouse_opens_a_result(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    cx.dispatch_action(search::FindFile);
+    cx.simulate_input("reader.rs:2");
+    cx.simulate_keystrokes("escape");
+    cx.dispatch_action(search::SearchEverywhere);
+    let modal = modal(&workspace, cx);
+    modal.read_with(cx, |modal, cx| {
+        assert!(
+            modal
+                .history
+                .read(cx)
+                .iter()
+                .any(|(tab, query)| *tab == Tab::Files && query == "reader.rs:2")
+        );
+    });
+    let history = cx.debug_bounds("ICON-Clock").expect("history button");
+    cx.simulate_click(history.center(), Modifiers::none());
+    cx.run_until_parked();
+    let entry = cx
+        .debug_bounds("MENU_ITEM-reader.rs:2")
+        .expect("search history entry");
+    cx.simulate_click(entry.center(), Modifiers::none());
+    settle(cx);
+    modal.read_with(cx, |modal, _| assert_eq!(modal.query, "reader.rs:2"));
+    let row = cx
+        .debug_bounds("search-everywhere-row-0")
+        .expect("file result");
+    cx.simulate_click(row.center(), Modifiers::none());
+    settle(cx);
+    assert_eq!(
+        selection(&workspace, cx),
+        Point::new(1, 0)..Point::new(1, 0)
+    );
+}
+
+#[gpui::test]
+async fn double_shift_toggles_scope_in_the_open_modal(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    cx.simulate_keystrokes("shift shift");
+    let search = modal(&workspace, cx);
+    cx.simulate_input("hidden.txt");
+    settle(cx);
+    search.read_with(cx, |search, _| {
+        assert!(!search.filters.include_external);
+        assert!(
+            !search
+                .hits
+                .iter()
+                .any(|hit| hit.tab == Tab::Files && hit.title == "hidden.txt")
+        );
+        assert!(search.hits.iter().any(|hit| hit.tab == Tab::Text
+            && hit.title == "hidden.txt"
+            && hit.location.ends_with(".gitignore:1:1")));
+    });
+    cx.simulate_keystrokes("shift shift");
+    settle(cx);
+    assert_eq!(search, modal(&workspace, cx));
+    search.read_with(cx, |search, _| {
+        assert_eq!(search.query, "hidden.txt");
+        assert!(search.filters.include_external);
+        assert!(
+            search
+                .hits
+                .iter()
+                .any(|hit| hit.tab == Tab::Files && hit.title == "hidden.txt")
+        );
+    });
+    cx.dispatch_action(search::FindFile);
+    cx.simulate_keystrokes("shift shift");
+    settle(cx);
+    search.read_with(cx, |search, _| {
+        assert_eq!(search.tab, Tab::Files);
+        assert!(!search.filters.include_external);
+        assert!(search.hits.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn unopened_declarations_are_searchable_without_a_server(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("Shipment");
+    settle(cx);
+    let panel = modal(&workspace, cx);
+    panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.hits.len(), 1);
+        assert_eq!(
+            panel.hits.first().map(|hit| hit.title.as_str()),
+            Some("Shipment")
+        );
+    });
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(
+            workspace
+                .active_project_path(cx)
+                .expect("selected class")
+                .path
+                .as_unix_str(),
+            "src/shipment.rs"
+        );
+    });
+}
+
+#[gpui::test]
+#[ignore = "requires an isolated Luma source snapshot"]
+async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
+    use std::{path::PathBuf, time::Instant};
+    let root = PathBuf::from(
+        std::env::var_os("LUMA_SYMBOL_BENCH_ROOT").expect("set LUMA_SYMBOL_BENCH_ROOT"),
+    );
+    assert!(
+        root.is_absolute()
+            && root
+                .join("crates/file_finder/src/search_everywhere.rs")
+                .is_file()
+    );
+    let _state = crate::file_finder_tests::init_test(cx);
+    let cache = std::env::var_os("LUMA_SYMBOL_BENCH_CACHE").map(PathBuf::from);
+    cx.update(|cx| {
+        register_search(
+            cx,
+            |_, _| None,
+            move |project, cx| match cache.as_ref() {
+                Some(dir) => SymbolIndex::test_with_cache(project, dir.clone(), cx),
+                None => SymbolIndex::new(project, cx),
+            },
+        )
+    });
+    cx.background_executor.allow_parking();
+    cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.project.worktree.file_scan_depth = Some(0)
+        });
+    });
+    let fs = project::RealFs::new(None, cx.background_executor.clone());
+    let started = Instant::now();
+    let project = Project::test(fs, [root.as_path()], cx).await;
+    project.read_with(cx, |project, cx| {
+        project.languages().add(language::rust_lang());
+        let count: usize = project
+            .visible_worktrees(cx)
+            .map(|tree| tree.read(cx).snapshot().files(false, 0).count())
+            .sum();
+        assert!(count > 2_000, "only {count} source files scanned");
+        eprintln!(
+            "SYMBOL scan={:.2}ms files={count}",
+            started.elapsed().as_secs_f64() * 1000.
+        );
+    });
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let started = Instant::now();
+    cx.dispatch_action(search::FindClass);
+    let picker = modal(&workspace, cx);
+    let index = picker.read_with(cx, |picker, _| picker.index.clone());
+    let mut matched = false;
+    let _matches = cx.cx.update(|cx| {
+        cx.observe(&picker, move |picker, cx| {
+            let modal = picker.read(cx);
+            if !matched && modal.hits.iter().any(|hit| hit.title == "BufferSearchBar") {
+                eprintln!(
+                    "SYMBOL first_target_ms={:.2} building={}",
+                    started.elapsed().as_secs_f64() * 1000.,
+                    modal.index.read(cx).progress().building
+                );
+                matched = true;
+            }
+        })
+    });
+    cx.simulate_input("BSB");
+    let mut first = true;
+    let _subscription = picker.update(cx, |_, cx| {
+        cx.observe(&index, move |_, index, cx| {
+            let progress = index.read(cx).progress();
+            if progress.declarations > 0 && first {
+                eprintln!(
+                    "SYMBOL first_segment_ms={:.2} records={}",
+                    started.elapsed().as_secs_f64() * 1000.,
+                    progress.declarations
+                );
+                first = false;
+            }
+        })
+    });
+    settle(cx);
+    let progress = index.read_with(cx, |index, _| index.progress());
+    eprintln!("SYMBOL index={progress:?}");
+    assert!(!progress.building && progress.declarations > 10_000 && progress.skipped == 0);
+    eprintln!(
+        "SYMBOL initial={:.2}ms",
+        started.elapsed().as_secs_f64() * 1000.
+    );
+    let project_search = "crates/search/src/project_search.rs";
+    let find_dialog = "crates/search/src/find_in_files.rs";
+    let queries = [
+        (
+            Tab::Classes,
+            "BSB",
+            "BufferSearchBar",
+            "crates/search/src/buffer_search.rs",
+        ),
+        (
+            Tab::Classes,
+            "ProjectSearchView",
+            "ProjectSearchView",
+            project_search,
+        ),
+        (Tab::Classes, "FindDialog", "FindDialog", find_dialog),
+        (
+            Tab::Symbols,
+            "FindDialog::focus_next",
+            "focus_next",
+            find_dialog,
+        ),
+        (
+            Tab::Symbols,
+            "Project::open_buffer",
+            "open_buffer",
+            "crates/project/src/project.rs",
+        ),
+        (Tab::Classes, "PSV", "ProjectSearchView", project_search),
+    ];
+    for (tab, query, expected, path) in queries {
+        for round in 0..3 {
+            let tick = Instant::now();
+            picker.update_in(cx, |picker, window, cx| {
+                picker.switch_to(tab, window, cx);
+                picker
+                    .input
+                    .update(cx, |editor, cx| editor.set_text(query, window, cx));
+            });
+            settle(cx);
+            picker.read_with(cx, |picker, cx| {
+                let rank = picker.hits.iter().position(|hit| {
+                    matches!(&hit.target, Target::Indexed(symbol)
+                        if symbol.name == expected && symbol.path.path.as_unix_str() == path)
+                }).map(|rank| rank + 1);
+                let open = project.read(cx).opened_buffers(cx).len();
+                eprintln!("SYMBOL query={query} round={round} wall_ms={:.3} results={} expected_rank={rank:?} buffers={open}",
+                    tick.elapsed().as_secs_f64() * 1000., picker.hits.len());
+                assert!(!picker.search.pending(), "query still pending: {query}");
+                assert_eq!(open, 0);
+                assert_eq!(rank, Some(1), "{query}");
+            });
+        }
+    }
+    // Finish the unopened-file measurements before any navigation creates a buffer.
+    drop(picker);
+    for (ordinal, (tab, query, expected, path)) in queries.into_iter().rev().enumerate() {
+        if ordinal != 0 {
+            if tab == Tab::Classes {
+                cx.dispatch_action(search::FindClass);
+            } else {
+                cx.dispatch_action(search::FindSymbol);
+            }
+            modal(&workspace, cx).update_in(cx, |picker, window, cx| {
+                picker
+                    .input
+                    .update(cx, |editor, cx| editor.set_text(query, window, cx));
+            });
+            settle(cx);
+        }
+        let jump = Instant::now();
+        cx.dispatch_action(menu::Confirm);
+        settle(cx);
+        let editor = workspace.read_with(cx, |workspace, cx| {
+            let selected = workspace.active_project_path(cx).expect("selected file");
+            assert_eq!(selected.path.as_unix_str(), path);
+            workspace
+                .active_item_as::<Editor>(cx)
+                .expect("opened declaration")
+        });
+        editor.read_with(cx, |editor, cx| {
+            let selection = editor.selections.newest_anchor();
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let selected: String = snapshot
+                .text_for_range(selection.start..selection.end)
+                .collect();
+            assert_eq!(selected, expected);
+        });
+        eprintln!(
+            "SYMBOL jump_ms={:.2} query={query} path={path}",
+            jump.elapsed().as_secs_f64() * 1000.
+        );
+    }
+    cx.background_executor.forbid_parking();
+}
+
+#[gpui::test]
+async fn index_handles_short_names_and_qualified_members_without_opening_files(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, cx) = setup(cx).await;
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+    let mut files = serde_json::Map::new();
+    for number in 0..320 {
+        files.insert(
+            format!("noise-{number:03}.rs"),
+            json!("// RemoteCacheStore\nfn unrelated() {}"),
+        );
+    }
+    files.insert(
+        "z.rs".to_string(),
+        json!("// 中文\r\npub struct RemoteCacheStore;\r\nimpl RemoteCacheStore { fn invalidate(&self) {} }"),
+    );
+    files.insert(
+        "other.rs".to_string(),
+        json!("struct Another; impl Another { fn invalidate(&self) {} }"),
+    );
+    fs.insert_tree(path!("/workspace/other"), serde_json::Value::Object(files))
+        .await;
+    let before = project.read_with(cx, |project, cx| project.opened_buffers(cx).len());
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("RCS");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    picker.read_with(cx, |picker, cx| {
+        assert!(!picker.index.read(cx).progress().building);
+        assert_eq!(
+            picker.hits.first().expect("abbreviation").title,
+            "RemoteCacheStore"
+        );
+        assert_eq!(project.read(cx).opened_buffers(cx).len(), before);
+    });
+    cx.dispatch_action(search::FindSymbol);
+    picker.update_in(cx, |picker, window, cx| {
+        picker.input.update(cx, |editor, cx| {
+            editor.set_text("RemoteCacheStore::invalidate", window, cx)
+        })
+    });
+    settle(cx);
+    picker.read_with(cx, |picker, _| {
+        assert_eq!(picker.hits.len(), 1);
+        let matched = picker.hits.first().expect("qualified member");
+        assert!(matched.detail.contains("RemoteCacheStore"));
+        assert!(matched.location.ends_with("z.rs:3"));
+    });
+    cx.dispatch_action(menu::SecondaryConfirm);
+    settle(cx);
+    let editor = workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.panes().len(), 2);
+        workspace.active_item_as::<Editor>(cx).expect("editor")
+    });
+    editor.read_with(cx, |editor, cx| {
+        let selected = editor.selections.newest_anchor();
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        assert_eq!(
+            snapshot
+                .text_for_range(selected.start..selected.end)
+                .collect::<String>(),
+            "invalidate"
+        );
+    });
+}
+
+#[gpui::test]
+async fn dirty_removal_masks_disk_and_restores_live_results(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    let buffer = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_item_as::<Editor>(cx)
+            .expect("active editor")
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single file")
+    });
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("Search");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    assert!(picker.read_with(cx, |picker, _| {
+        picker.hits.iter().any(|hit| hit.title == "Search")
+    }));
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text("// struct Search;\n", cx);
+    });
+    settle(cx);
+    assert!(picker.read_with(cx, |picker, _| picker.hits.is_empty()));
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text("struct SearchRenamed;", cx);
+    });
+    settle(cx);
+    picker.read_with(cx, |picker, _| {
+        assert_eq!(picker.hits.len(), 1);
+        assert_eq!(picker.hits.first().expect("live").title, "SearchRenamed");
+    });
+}
+
+#[gpui::test]
+async fn index_tracks_rename_delete_and_ignored_entries(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    use project::Fs as _;
+    let fs = workspace.read_with(cx, |workspace, cx| {
+        workspace.project().read(cx).fs().as_fake()
+    });
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("Shipment");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    fs.rename(
+        path!("/workspace/src/shipment.rs").as_ref(),
+        path!("/workspace/src/renamed.rs").as_ref(),
+        Default::default(),
+    )
+    .await
+    .expect("rename");
+    settle(cx);
+    picker.read_with(cx, |picker, _| {
+        assert_eq!(picker.hits.len(), 1);
+        assert!(
+            picker
+                .hits
+                .first()
+                .expect("moved")
+                .location
+                .ends_with("renamed.rs:1")
+        );
+    });
+    fs.remove_file(
+        path!("/workspace/src/renamed.rs").as_ref(),
+        Default::default(),
+    )
+    .await
+    .expect("delete fixture");
+    settle(cx);
+    assert!(picker.read_with(cx, |picker, _| picker.hits.is_empty()));
+    fs.insert_file(
+        path!("/workspace/.gitignore"),
+        b"hidden.txt\nprivate.rs\n".to_vec(),
+    )
+    .await;
+    fs.insert_file(path!("/workspace/private.rs"), b"struct Shipment;".to_vec())
+        .await;
+    settle(cx);
+    assert!(picker.read_with(cx, |picker, _| picker.hits.is_empty()));
+    cx.dispatch_action(search::ToggleIncludeIgnored);
+    settle(cx);
+    assert_eq!(picker.read_with(cx, |picker, _| picker.hits.len()), 1);
+}
+
+#[gpui::test]
+async fn java_types_without_a_server_jump_to_unicode_name(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    let fs = workspace.read_with(cx, |workspace, cx| {
+        workspace.project().read(cx).fs().as_fake()
+    });
+    fs.insert_file(
+        path!("/workspace/Order.java"),
+        "package app;\r\n// class Duplicate {}\r\nclass Order { class 订单 { void refund() {} } }"
+            .as_bytes()
+            .to_vec(),
+    )
+    .await;
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("app.Order$订单");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    picker.read_with(cx, |picker, _| {
+        assert_eq!(picker.hits.first().expect("inner type").title, "订单")
+    });
+    cx.dispatch_action(menu::Confirm);
+    settle(cx);
+    let selected = selection(&workspace, cx);
+    assert_eq!(selected.start.row, 2);
+    assert_eq!(selected.end.column - selected.start.column, 6);
+}
+
+#[gpui::test]
+async fn same_line_overloads_stay_separate_and_cannot_jump_to_another_overload(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, cx) = setup(cx).await;
+    let fs = workspace.read_with(cx, |workspace, cx| {
+        workspace.project().read(cx).fs().as_fake()
+    });
+    fs.insert_file(
+        path!("/workspace/Api.java"),
+        b"class Api { void call(A bc) {} void call(Ab c) {} }".to_vec(),
+    )
+    .await;
+    cx.dispatch_action(search::FindSymbol);
+    cx.simulate_input("Api.call");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    let before = picker.read_with(cx, |picker, _| {
+        assert_eq!(picker.hits.len(), 2);
+        picker
+            .hits
+            .iter()
+            .map(|hit| match &hit.target {
+                Target::Indexed(symbol) => symbol.clone(),
+                _ => panic!("expected indexed overload"),
+            })
+            .collect::<Vec<_>>()
+    });
+    let newer = cx.new(|cx| Buffer::local("class Api { void call(Ab c) {} }", cx));
+    newer.read_with(cx, |buffer, _| {
+        let snapshot = buffer.snapshot();
+        assert!(
+            before
+                .first()
+                .expect("deleted overload")
+                .resolve(&snapshot)
+                .expect("resolve")
+                .is_none()
+        );
+        assert_eq!(
+            before
+                .last()
+                .expect("surviving overload")
+                .resolve(&snapshot)
+                .expect("resolve"),
+            Some(17..21)
+        );
+    });
+}

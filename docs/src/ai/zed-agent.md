@@ -1,41 +1,26 @@
 ---
-title: Zed Agent
-description: Use Zed's native AI agent with Zed-configured models, tools, profiles, skills, instructions, and MCP servers.
+title: Read-only history in Luma
+description: Find earlier built-in conversations, export Markdown and pass selected text to another agent.
 ---
 
-# Zed Agent
+# Read-only history
 
-Zed Agent is Zed's native agent path. It runs in the [Agent Panel](./agent-panel.md) and [Threads Sidebar](./parallel-agents.md#threads-sidebar), uses models configured through [LLM Providers](./llm-providers.md), and integrates with Zed's project, editor, terminal, and review surfaces.
+Open the original project and select a conversation marked **Legacy session · Read-only** in the Threads Sidebar or history. This includes saved conversations from the former Luma Agent, also known as Zed Agent. Opening one reads the local record. It never contacts a model, runs a tool or repeats an approval.
 
-Use Zed Agent when you want the agent to:
+## What's available {#what-zed-agent-uses}
 
-- read and search your project
-- edit files
-- run terminal commands
-- use Zed-managed MCP tools
-- follow [Agent Profiles](./agent-profiles.md)
-- use Zed [Skills](./skills.md) and [Instructions](./instructions.md)
-- show changes in Zed's review UI
+Review the saved messages, tool results, attachments, plan and verification notes. Missing attachments and damaged records can limit what Luma shows. An unsent **Original draft** appears separately from the conversation.
 
-## What Zed Agent Uses {#what-zed-agent-uses}
+Choose **Open as Markdown** to search the text in the editor. Use **Copy** or **Export Markdown…** to keep a copy. Check for sensitive information before sharing that file. An export can include text from a draft you never sent.
 
-| Capability                 | Source of truth                           |
-| -------------------------- | ----------------------------------------- |
-| Model access               | [LLM Providers](./llm-providers.md)       |
-| Panel workflow             | [Agent Panel](./agent-panel.md)           |
-| Tool availability          | [Agent Profiles](./agent-profiles.md)     |
-| Tool approval behavior     | [Tool Permissions](./tool-permissions.md) |
-| Built-in tools             | [Tools](./tools.md)                       |
-| External tools             | [MCP](./mcp.md)                           |
-| Reusable task instructions | [Skills](./skills.md)                     |
-| Always-on instructions     | [Instructions](./instructions.md)         |
+## Continue in another agent {#other-agent-paths}
 
-## How It Differs from Other Agent Paths {#other-agent-paths}
+1. Choose **Create handoff draft** for the last visible exchange. To transfer unsent text instead, choose **Hand off draft** next to the original you want.
+2. Choose a project and [agent](./agents.md). Check the recipient, folder and contents of the new draft. A handoff has a size limit and can omit attachments. Add missing details yourself.
+3. Edit or remove anything you don't want to share. Send the draft when ready.
 
-| Agent path                                | Main difference                                                                              |
-| ----------------------------------------- | -------------------------------------------------------------------------------------------- |
-| [Zed Agent](./zed-agent.md)               | Uses Zed's model, tool, profile, skill, instruction, and MCP configuration                   |
-| [External Agents](./external-agents.md)   | Use an ACP integration and often own auth, model, tool, and native instruction configuration |
-| [Terminal Threads](./terminal-threads.md) | Run a CLI/TUI in a terminal-backed thread; the CLI owns auth and configuration               |
+The original stays read-only. The recipient gets a new session and needs its own permissions. A handoff cannot resume the old work, fork the original, or recover an approval.
 
-See [Agents](./agents.md) for the full comparison.
+If a record won't open, check the project and worktree. Keep the original history files and any backups. Creating a new thread won't repair a damaged record.
+
+See [Profile migration](./agent-profiles.md) for retained restrictions and [AI assistance](./agent-settings.md#feature-specific-models) for independent model settings.

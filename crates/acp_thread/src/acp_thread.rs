@@ -56,6 +56,7 @@ use task::{Shell, ShellBuilder};
 pub use terminal::*;
 use text::Bias;
 use ui::App;
+use unicode_segmentation::UnicodeSegmentation as _;
 use util::markdown::{MarkdownCodeBlock, MarkdownEscaped};
 use util::path_list::PathList;
 use util::{ResultExt, paths::PathStyle};
@@ -1850,6 +1851,7 @@ impl ToolCall {
         language_registry: &Arc<LanguageRegistry>,
         cx: &mut App,
     ) {
+        let protect_json = self.kind() == &acp_v2::ToolKind::Other;
         match (self.structured_content.last_mut(), content) {
             (
                 Some(ToolCallContent::Text {
@@ -1858,9 +1860,18 @@ impl ToolCall {
                 }),
                 PreparedToolCallContent::Text(more),
             ) => {
-                markdown.update(cx, |markdown, cx| {
-                    markdown.append(&ToolCallText::join(&more), cx)
-                });
+                let structured = protect_json
+                    && fragments
+                        .iter()
+                        .chain(&more)
+                        .map(|fragment| fragment.content.text.trim_start())
+                        .find(|text| !text.is_empty())
+                        .is_some_and(|text| text.starts_with(['{', '[', '`']));
+                if !structured {
+                    markdown.update(cx, |markdown, cx| {
+                        markdown.append(&ToolCallText::join(&more), cx)
+                    });
+                }
                 fragments.extend(more);
             }
             (_, content) => self.structured_content.push(ToolCallContent::from_prepared(
@@ -1878,6 +1889,42 @@ impl ToolCall {
         cx: &mut App,
     ) {
         if !self.structured_content.is_empty() {
+            // Unknown ACP and SDK tools can carry an entire JSON result as a text
+            // block instead of rawOutput. Never rewrite command or patch bodies.
+            if self.kind() == &acp_v2::ToolKind::Other {
+                for content in &self.structured_content {
+                    let (markdown, text) = match content {
+                        ToolCallContent::Text {
+                            markdown,
+                            fragments,
+                        } => {
+                            if !fragments
+                                .iter()
+                                .map(|fragment| fragment.content.text.trim_start())
+                                .find(|text| !text.is_empty())
+                                .is_some_and(|text| text.starts_with(['{', '[', '`']))
+                            {
+                                continue;
+                            }
+                            (markdown, Cow::Owned(ToolCallText::join(fragments)))
+                        }
+                        ToolCallContent::ContentBlock { block, .. } => {
+                            let (Some(markdown), Some(acp_v2::ContentBlock::Text(text))) =
+                                (block.markdown(), block.source.as_ref())
+                            else {
+                                continue;
+                            };
+                            (markdown, Cow::Borrowed(text.text.as_str()))
+                        }
+                        _ => continue,
+                    };
+                    let display = tool_json_text(&text);
+                    let display = display.as_deref().unwrap_or(&text);
+                    if markdown.read(cx).source().as_ref() != display {
+                        update_markdown_in_place(markdown, display, cx);
+                    }
+                }
+            }
             self.raw_output_content = None;
             return;
         }
@@ -2247,6 +2294,7 @@ pub struct MessageContent {
     is_assistant_reply: bool,
     source_blocks: Vec<acp_v2::ContentBlock>,
     source_version: MessageContentVersion,
+    unrevealed_bytes: usize,
     blocks: Vec<RenderedMessageBlock>,
 }
 
@@ -2268,6 +2316,7 @@ impl Default for MessageContent {
             is_assistant_reply: false,
             source_blocks: Vec::new(),
             source_version: MessageContentVersion::next(),
+            unrevealed_bytes: 0,
             blocks: Vec::new(),
         }
     }
@@ -2352,10 +2401,35 @@ impl MessageContent {
     }
 
     pub fn to_markdown(&self, cx: &App) -> String {
-        self.blocks()
+        let mut markdown = self
+            .blocks()
             .map(|block| block.to_markdown(cx))
             .filter(|text| !text.is_empty())
-            .join("\n\n")
+            .join("\n\n");
+        // Only literal text is paced. Keep the rendered representation of links,
+        // attachments and unsupported blocks when copying the unrevealed suffix.
+        if self.unrevealed_bytes > 0 {
+            let mut remaining = self.unrevealed_bytes;
+            let suffix = self
+                .source_blocks
+                .iter()
+                .rev()
+                .map_while(|source| {
+                    let acp_v2::ContentBlock::Text(text) = source else {
+                        return None;
+                    };
+                    if remaining == 0 {
+                        return None;
+                    }
+                    let start = text.text.len().saturating_sub(remaining);
+                    remaining = remaining.saturating_sub(text.text.len());
+                    text.text.get(start..)
+                })
+                .collect::<Vec<_>>();
+            markdown.reserve(self.unrevealed_bytes);
+            markdown.extend(suffix.into_iter().rev());
+        }
+        markdown
     }
 
     fn trailing_text(&self) -> Option<&Entity<Markdown>> {
@@ -2485,11 +2559,15 @@ impl MessageContent {
         }
     }
 
-    fn append_deferred_text(&mut self, text: acp_v2::TextContent) -> usize {
+    fn append_deferred_text(
+        &mut self,
+        text: acp_v2::TextContent,
+    ) -> (usize, MessageContentVersion) {
         let index = self.source_blocks.len();
+        self.unrevealed_bytes += text.text.len();
         self.source_blocks.push(acp_v2::ContentBlock::Text(text));
         self.source_version = MessageContentVersion::next();
-        index
+        (index, self.source_version)
     }
 
     fn append_prompt(
@@ -2536,6 +2614,7 @@ impl MessageContent {
         prompt: bool,
         cx: &mut App,
     ) {
+        self.unrevealed_bytes = 0;
         if self.source_blocks != blocks {
             self.source_version = MessageContentVersion::next();
         }
@@ -2685,6 +2764,8 @@ impl MessageContent {
 pub struct ContentBlock {
     render: RenderBlock,
     source: Option<acp_v2::ContentBlock>,
+    // Only allocate a second resource when its display data differs from the wire value.
+    tool_display: Option<Box<acp_v2::ContentBlock>>,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -2716,6 +2797,7 @@ impl ContentBlock {
         Self {
             render: RenderBlock::Markdown { markdown },
             source: None,
+            tool_display: None,
         }
     }
 
@@ -2749,7 +2831,11 @@ impl ContentBlock {
                     | RenderBlock::Unsupported { .. } => Some(block),
                     RenderBlock::Markdown { .. } | RenderBlock::Image { .. } => None,
                 };
-                Self { render, source }
+                Self {
+                    render,
+                    source,
+                    tool_display: None,
+                }
             }
         }
     }
@@ -2759,10 +2845,16 @@ impl ContentBlock {
         language_registry: &Arc<LanguageRegistry>,
         cx: &mut App,
     ) -> Self {
-        let render = Self::render_from_source(&block, language_registry, cx);
+        let tool_display = tool_resource_display(&block);
+        let render = Self::render_from_source(
+            tool_display.as_deref().unwrap_or(&block),
+            language_registry,
+            cx,
+        );
         Self {
             render,
             source: Some(block),
+            tool_display,
         }
     }
 
@@ -2772,12 +2864,14 @@ impl ContentBlock {
         language_registry: &Arc<LanguageRegistry>,
         cx: &mut App,
     ) {
-        let reused = match (self.source.as_ref(), &block) {
+        let tool_display = tool_resource_display(&block);
+        let display = tool_display.as_deref().unwrap_or(&block);
+        let reused = match (self.as_view().source, display) {
             (Some(acp_v2::ContentBlock::Text(old)), acp_v2::ContentBlock::Text(new))
                 if matches!(self.render, RenderBlock::Markdown { .. }) =>
             {
                 if old.text != new.text {
-                    self.update_text_in_place(&block, cx);
+                    self.update_text_in_place(display, cx);
                 }
                 true
             }
@@ -2813,12 +2907,13 @@ impl ContentBlock {
             }
             (Some(acp_v2::ContentBlock::Audio(_)), acp_v2::ContentBlock::Audio(_))
             | (Some(acp_v2::ContentBlock::Other(_)), acp_v2::ContentBlock::Other(_)) => true,
-            (Some(previous), _) => previous == &block,
+            (Some(previous), _) => previous == display,
             _ => false,
         };
         if !reused {
-            self.render = Self::render_from_source(&block, language_registry, cx);
+            self.render = Self::render_from_source(display, language_registry, cx);
         }
+        self.tool_display = tool_display;
         self.source = Some(block);
     }
 
@@ -2960,6 +3055,7 @@ impl ContentBlock {
                 markdown: Self::create_markdown(content, language_registry, cx),
             },
             source: None,
+            tool_display: None,
         }
     }
 
@@ -2983,6 +3079,7 @@ impl ContentBlock {
                 Some(language_registry.clone()),
                 None,
                 MarkdownOptions {
+                    agent_content: true,
                     allow_cjk_strong: is_assistant_reply,
                     render_mermaid_diagrams: true,
                     render_metadata_blocks: true,
@@ -3020,7 +3117,7 @@ impl ContentBlock {
     pub fn as_view(&self) -> ContentBlockView<'_> {
         ContentBlockView {
             render: &self.render,
-            source: self.source.as_ref(),
+            source: self.tool_display.as_deref().or(self.source.as_ref()),
         }
     }
 
@@ -3994,6 +4091,7 @@ pub struct AcpThread {
     /// A cursor over retained source, rather than a second text store, lets the UI
     /// reveal text gradually without changing the authoritative message.
     streaming_text_buffer: Option<StreamingTextBuffer>,
+    streaming_paused: bool,
     idle_sleep_prevention: IdleSleepPrevention,
     /// One GPUI asset claim per image ID that has entered `entries`. Replaced images keep
     /// their claim until truncation or release.
@@ -4009,7 +4107,7 @@ enum IdleSleepPrevention {
     Failed,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct TextCursor {
     source_index: usize,
     byte_offset: usize,
@@ -4046,49 +4144,177 @@ struct StreamingTextTarget {
 }
 
 impl StreamingTextTarget {
-    fn content<'a>(&self, entries: &'a [AgentThreadEntry]) -> Option<&'a MessageContent> {
-        let AgentThreadEntry::AssistantMessage(message) = entries.get(self.entry_index)? else {
-            return None;
-        };
-        let (AssistantMessageChunk::Message { block, .. }
-        | AssistantMessageChunk::Thought { block, .. }) = message.chunks.get(self.chunk_index)?;
+    fn content_mut<'a>(
+        &self,
+        entries: &'a mut [AgentThreadEntry],
+    ) -> Option<&'a mut MessageContent> {
+        let (block, _) = MessageLocation::Assistant {
+            entry_index: self.entry_index,
+            chunk_index: self.chunk_index,
+        }
+        .fields_mut(entries)?;
         // A removed entry's position can be reused before the next reveal tick.
         (block.trailing_text()? == &self.markdown).then_some(block)
     }
 }
 
+#[derive(Default)]
+struct StreamingFence {
+    scanned_bytes: usize,
+    open: Option<(u8, usize)>,
+}
+
+impl StreamingFence {
+    fn marker(line: &str) -> Option<(u8, usize)> {
+        let trimmed = line.trim_start_matches(' ');
+        let byte = *trimmed.as_bytes().first()?;
+        if line.len() - trimmed.len() > 3 || !matches!(byte, b'`' | b'~') {
+            return None;
+        }
+        let width = trimmed
+            .bytes()
+            .take_while(|candidate| *candidate == byte)
+            .count();
+        (width >= 3).then_some((byte, width))
+    }
+
+    fn near_code(&mut self, visible: &str, pending: &str) -> bool {
+        // An opening or closing marker may span many protocol deltas. Only commit
+        // complete lines so a partial marker can still change length or meaning.
+        let mut rest = visible.get(self.scanned_bytes..).unwrap_or_default();
+        while let Some((line, tail)) = rest.split_once('\n') {
+            if let Some((byte, width)) = Self::marker(line) {
+                match self.open {
+                    None => self.open = Some((byte, width)),
+                    Some((marker, minimum))
+                        if byte == marker && width >= minimum && line.trim().len() == width =>
+                    {
+                        self.open = None
+                    }
+                    _ => {}
+                }
+            }
+            self.scanned_bytes += line.len() + 1;
+            rest = tail;
+        }
+        if self.open.is_some() || Self::marker(rest).is_some() {
+            return true;
+        }
+        if rest.len() <= 5 && !rest.is_empty() {
+            let prefix = pending
+                .get(..pending.floor_char_boundary(3))
+                .unwrap_or_default();
+            if Self::marker(&format!("{rest}{prefix}")).is_some() {
+                return true;
+            }
+        }
+        pending.lines().any(|line| Self::marker(line).is_some())
+    }
+}
+
 struct StreamingTextBuffer {
     cursor: TextCursor,
-    /// The number of bytes to reveal per timer turn.
-    bytes_to_reveal_per_tick: usize,
     target: StreamingTextTarget,
+    generation: MessageContentVersion,
+    source_version: MessageContentVersion,
+    deadline: Instant,
+    fence: StreamingFence,
     _reveal_task: Option<Task<()>>,
 }
 
 impl StreamingTextBuffer {
-    /// The number of milliseconds between each timer tick, controlling how quickly
-    /// text is revealed.
     const TASK_UPDATE_MS: u64 = 16;
-    fn reveal_budget(pending: usize) -> usize {
-        // Small deltas should not queue up behind a slow typewriter. Even a large
-        // burst should catch up within ten frames without dropping any source text.
-        pending.div_ceil(10).max(4)
+    // Leave room for the parser and the final layout/paint within the 220 ms target.
+    const CATCH_UP: Duration = Duration::from_millis(160);
+    const MAX_BACKLOG: usize = 16 * 1024;
+
+    fn reveal_budget(&mut self, visible: &str, pending: &str, now: Instant) -> usize {
+        let remaining = self.deadline.saturating_duration_since(now);
+        if remaining.is_zero() || pending.len() <= 16 {
+            return pending.len();
+        }
+        // Use the last visible cluster as context for a new combining mark, ZWJ
+        // sequence or regional indicator split across source blocks.
+        let context = visible.graphemes(true).next_back().unwrap_or_default();
+        let combined = [context, pending].concat();
+        let boundaries = combined
+            .grapheme_indices(true)
+            .filter_map(|(offset, cluster)| {
+                let end = (offset + cluster.len()).saturating_sub(context.len());
+                (end > 0).then_some((end, cluster))
+            });
+        let frames = 1 + remaining.as_millis().div_ceil(Self::TASK_UPDATE_MS as u128) as usize;
+        let count = boundaries.clone().count();
+        let target = count.div_ceil(frames).max(6);
+        if target >= count {
+            return pending.len();
+        }
+
+        let code = self.fence.near_code(visible, pending);
+        let tolerance = if code { 96 } else { (target / 3).clamp(2, 12) };
+        let mut fallback = pending.len();
+        let mut preferred = None;
+        for (index, (end, cluster)) in boundaries.take(target + tolerance).enumerate() {
+            let position = index + 1;
+            if position == target {
+                fallback = end;
+            }
+            let distance = position.abs_diff(target);
+            if distance > tolerance || (code && position < target / 2) {
+                continue;
+            }
+            let priority = match cluster {
+                "\n" | "\r\n" => 0,
+                "。" | "，" | "！" | "？" | "；" | "：" | "、" | "…" | "”" | "」" if !code => {
+                    1
+                }
+                " " | "\t" | "." | "," | "!" | "?" | ";" | ":" if !code => 2,
+                _ => continue,
+            };
+            let candidate = (priority, distance, end);
+            preferred = Some(preferred.map_or(candidate, |best| candidate.min(best)));
+        }
+        preferred.map_or(fallback, |(_, _, end)| end)
     }
 
-    fn reveal(&mut self, entries: &[AgentThreadEntry], max_bytes: usize, cx: &mut App) -> bool {
-        let Some(content) = self.target.content(entries) else {
+    fn reveal(&mut self, entries: &mut [AgentThreadEntry], flush: bool, cx: &mut App) -> bool {
+        let Some(content) = self.target.content_mut(entries) else {
             return false;
         };
-        let Some(revealed) = self.cursor.take(content.source_blocks(), max_bytes) else {
+        // A correction can reuse both the row and the Markdown entity.
+        if content.source_version() != self.source_version {
+            return false;
+        }
+        let mut preview = self.cursor;
+        let Some(pending) = preview.take(content.source_blocks(), usize::MAX) else {
             log::error!("Invalid source cursor for streaming agent text");
             return false;
         };
+        let budget = if flush {
+            pending.len()
+        } else {
+            let visible = self.target.markdown.read(cx).source();
+            self.reveal_budget(visible, &pending, cx.background_executor().now())
+        };
+        let revealed = if budget == pending.len() {
+            self.cursor = preview;
+            pending
+        } else if let Some(revealed) = self.cursor.take(content.source_blocks(), budget) {
+            revealed
+        } else {
+            log::error!("Invalid boundary for streaming agent text");
+            return false;
+        };
+        content.unrevealed_bytes = self.cursor.pending_bytes;
         if !revealed.is_empty() {
-            self.target
-                .markdown
-                .update(cx, |markdown, cx| markdown.append(&revealed, cx));
+            self.target.markdown.update(cx, |markdown, cx| {
+                markdown.append(&revealed, cx);
+                if markdown.options().defer_parsing {
+                    cx.notify();
+                }
+            });
         }
-        true
+        self.cursor.pending_bytes > 0
     }
 }
 
@@ -4409,6 +4635,7 @@ impl AcpThread {
             draft_prompt_revision: 0,
             ui_scroll_position: None,
             streaming_text_buffer: None,
+            streaming_paused: false,
             idle_sleep_prevention: IdleSleepPrevention::Inactive,
             image_claims: HashMap::default(),
             claimed_entry_count: 0,
@@ -4793,6 +5020,9 @@ impl AcpThread {
             && turn.progress != progress
         {
             turn.progress = progress;
+            if progress.is_some() {
+                self.flush_streaming_text(cx);
+            }
             cx.emit(AcpThreadEvent::StatusChanged);
             cx.notify();
         }
@@ -5027,6 +5257,7 @@ impl AcpThread {
     }
 
     fn invalidate_live_state(&mut self, cx: &mut Context<Self>) {
+        self.flush_streaming_text(cx);
         if matches!(
             self.submissions.transport(),
             SubmissionTransport::AgentOwned
@@ -5150,6 +5381,12 @@ impl AcpThread {
     }
 
     fn set_foreground_state(&mut self, state: acp_v2::StateUpdate, cx: &mut Context<Self>) {
+        if matches!(
+            state,
+            acp_v2::StateUpdate::Idle(_) | acp_v2::StateUpdate::RequiresAction(_)
+        ) {
+            self.flush_streaming_text(cx);
+        }
         let previous_generation = self.activity.generation();
         self.activity
             .update(state, self.entries.len().saturating_sub(1));
@@ -5243,7 +5480,6 @@ impl AcpThread {
                 }
             }
             if was_in_progress {
-                self.flush_streaming_text(cx);
                 self.shrink_message_source_capacity(self.activity.first_entry_index());
                 if self.parent_session_id.is_none() {
                     self.project
@@ -5840,7 +6076,7 @@ impl AcpThread {
                     && let Some(markdown) = content.trailing_text().cloned()
                 {
                     let text_len = text.text.len();
-                    let source_index = content.append_deferred_text(text);
+                    let (source_index, source_version) = content.append_deferred_text(text);
                     self.buffer_streaming_text(
                         StreamingTextTarget {
                             entry_index,
@@ -5848,6 +6084,7 @@ impl AcpThread {
                             markdown,
                         },
                         source_index,
+                        source_version,
                         text_len,
                         cx,
                     );
@@ -6178,9 +6415,9 @@ impl AcpThread {
                     self.streaming_content_target(message_id.as_ref(), is_thought, indented)
                 {
                     let text_len = text.text.len();
-                    let source_index = content.append_deferred_text(text);
+                    let (source_index, source_version) = content.append_deferred_text(text);
                     cx.emit(AcpThreadEvent::EntryUpdated(target.entry_index));
-                    self.buffer_streaming_text(target, source_index, text_len, cx);
+                    self.buffer_streaming_text(target, source_index, source_version, text_len, cx);
                     return;
                 }
                 acp_v2::ContentBlock::Text(text)
@@ -6334,16 +6571,21 @@ impl AcpThread {
         &mut self,
         target: StreamingTextTarget,
         source_index: usize,
+        source_version: MessageContentVersion,
         text_len: usize,
         cx: &mut Context<Self>,
     ) {
+        let now = cx.background_executor().now();
+        let immediate = self.streaming_paused || cx.reduce_motion();
         if let Some(buffer) = &mut self.streaming_text_buffer
             && buffer.target == target
         {
             buffer.cursor.pending_bytes += text_len;
-            buffer.bytes_to_reveal_per_tick =
-                StreamingTextBuffer::reveal_budget(buffer.cursor.pending_bytes);
-            if cx.reduce_motion() {
+            buffer.source_version = source_version;
+            if immediate
+                || now >= buffer.deadline
+                || buffer.cursor.pending_bytes >= StreamingTextBuffer::MAX_BACKLOG
+            {
                 self.flush_streaming_text(cx);
             }
             return;
@@ -6352,27 +6594,52 @@ impl AcpThread {
         if text_len == 0 {
             return;
         }
-        let _reveal_task = (!cx.reduce_motion()).then(|| self.start_streaming_reveal(cx));
-        let bytes_to_reveal = StreamingTextBuffer::reveal_budget(text_len);
+        let at_tail = target.entry_index + 1 == self.entries.len()
+            && matches!(self.entries.last(), Some(AgentThreadEntry::AssistantMessage(message))
+                if target.chunk_index + 1 == message.chunks.len());
+        let immediate = immediate
+            || !at_tail
+            || text_len >= StreamingTextBuffer::MAX_BACKLOG
+            || target.markdown.read(cx).source().trim().is_empty()
+            || (self.status() == ThreadStatus::Idle
+                && (self.received_session_state || self.activity_generation() > 0));
+        let _reveal_task = (!immediate).then(|| self.start_streaming_reveal(source_version, cx));
         self.streaming_text_buffer = Some(StreamingTextBuffer {
             cursor: TextCursor {
                 source_index,
                 byte_offset: 0,
                 pending_bytes: text_len,
             },
-            bytes_to_reveal_per_tick: bytes_to_reveal,
+            generation: source_version,
+            source_version,
+            deadline: now + StreamingTextBuffer::CATCH_UP,
+            fence: StreamingFence::default(),
             target,
             _reveal_task,
         });
-        if cx.reduce_motion() {
+        if immediate {
             self.flush_streaming_text(cx);
         }
     }
 
+    /// The display will be invalidated by the corresponding Markdown publication.
+    pub fn pending_text_entry(&self) -> Option<usize> {
+        self.streaming_text_buffer
+            .as_ref()
+            .map(|buffer| buffer.target.entry_index)
+    }
+
+    /// Suspend visual pacing while inspecting or switching conversations. Source
+    /// delivery continues normally, and neither transition replays a backlog.
+    pub fn set_streaming_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        self.streaming_paused = paused;
+        self.flush_streaming_text(cx);
+    }
+
     /// Flush all buffered streaming text into the Markdown entity immediately.
-    fn flush_streaming_text(&mut self, cx: &mut Context<Self>) {
+    pub fn flush_streaming_text(&mut self, cx: &mut Context<Self>) {
         if let Some(mut buffer) = self.streaming_text_buffer.take() {
-            buffer.reveal(&self.entries, usize::MAX, cx);
+            buffer.reveal(&mut self.entries, true, cx);
         }
     }
 
@@ -6393,7 +6660,11 @@ impl AcpThread {
     }
 
     /// Reveals retained source text gradually without changing its content.
-    fn start_streaming_reveal(&self, cx: &mut Context<Self>) -> Task<()> {
+    fn start_streaming_reveal(
+        &self,
+        generation: MessageContentVersion,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -6406,13 +6677,10 @@ impl AcpThread {
                             return false;
                         };
 
-                        let budget = if cx.reduce_motion() {
-                            usize::MAX
-                        } else {
-                            buffer.bytes_to_reveal_per_tick
-                        };
-                        let pending = buffer.reveal(&this.entries, budget, cx)
-                            && buffer.cursor.pending_bytes > 0;
+                        if buffer.generation != generation {
+                            return false;
+                        }
+                        let pending = buffer.reveal(&mut this.entries, cx.reduce_motion(), cx);
                         if !pending {
                             this.streaming_text_buffer.take();
                         }
@@ -6736,6 +7004,7 @@ impl AcpThread {
     }
 
     pub fn update_retry_status(&mut self, status: RetryStatus, cx: &mut Context<Self>) {
+        self.flush_streaming_text(cx);
         cx.emit(AcpThreadEvent::Retry(status));
     }
 
@@ -7239,6 +7508,7 @@ impl AcpThread {
             self.upsert_wire_tool_call(subject.tool_call.clone(), cx)?;
         }
 
+        self.flush_streaming_text(cx);
         let (respond_tx, receiver) = oneshot::channel();
         let id = PermissionRequestId(Uuid::new_v4());
         self.permission_requests.insert(
@@ -7371,6 +7641,7 @@ impl AcpThread {
         kind: AuthorizationKind,
         cx: &mut Context<Self>,
     ) -> Result<(PermissionRequestId, Task<RequestPermissionOutcome>)> {
+        self.flush_streaming_text(cx);
         let (tx, rx) = oneshot::channel();
         if let Some(id) = self
             .tool_call(&tool_call_id)
@@ -7545,6 +7816,7 @@ impl AcpThread {
         cx: &mut Context<Self>,
     ) -> Option<PermissionRequest> {
         let request = self.permission_requests.shift_remove(&id)?;
+        self.flush_streaming_text(cx);
         if let Some(tool_call_id) = request.legacy_tool_call_id()
             && let Some((index, call)) = self.tool_call_mut(tool_call_id)
             && call.authorization_id() == Some(id)
@@ -9023,6 +9295,7 @@ impl AcpThread {
     }
 
     pub fn emit_load_error(&mut self, error: LoadError, cx: &mut Context<Self>) {
+        self.flush_streaming_text(cx);
         cx.emit(AcpThreadEvent::LoadError(error));
     }
 
@@ -9243,8 +9516,180 @@ fn markdown_for_raw_output(
     Some(cx.new(|cx| Markdown::new_deferred(text, Some(language_registry.clone()), cx)))
 }
 
+fn tool_sensitive_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace(['_', '-', '.', ' '], "");
+    matches!(
+        key.as_str(),
+        "auth"
+            | "authurl"
+            | "headers"
+            | "env"
+            | "environment"
+            | "account"
+            | "email"
+            | "pass"
+            | "pwd"
+            | "signature"
+            | "bearer"
+            | "key"
+    ) || [
+        "token",
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "credentials",
+        "credential",
+        "authorization",
+        "cookie",
+        "cookies",
+        "privatekey",
+        "apikey",
+        "accesskey",
+        "connectionstring",
+    ]
+    .iter()
+    .any(|suffix| key.ends_with(suffix))
+}
+
+fn sensitive_tool_uri(uri: &str) -> bool {
+    let has_secret = |query: &str| {
+        url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| tool_sensitive_key(&key))
+    };
+    // Never turn a credential-bearing link into a different, clickable destination.
+    url::Url::parse(uri).is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+        || uri.split(['?', '#']).skip(1).any(has_secret)
+}
+
+// ACP may split a value anywhere, including immediately after a credential.
+// Hold incomplete JSON in the protocol fragments, outside the visible document.
+fn tool_json_text(source: &str) -> Option<String> {
+    redact_json_string(source, 0)
+}
+
+fn redact_json_string(source: &str, depth: usize) -> Option<String> {
+    let text = source.trim();
+    let text = if let Some(fenced) = text.strip_prefix("```json") {
+        fenced.trim().strip_suffix("```").unwrap_or(fenced).trim()
+    } else {
+        text
+    };
+    let object = text
+        .strip_prefix('{')
+        .map(str::trim_start)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('"'));
+    let array = text
+        .strip_prefix('[')
+        .map(str::trim_start)
+        .is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(['{', '[', '"', '-'])
+                || rest.starts_with("true")
+                || rest.starts_with("false")
+                || rest.starts_with("null")
+                || rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        });
+    if !object && !array {
+        return None;
+    }
+    // Serialised payloads can themselves contain more JSON. Bound the work
+    // across these strings as well as the ordinary serde nesting limit.
+    if depth >= 4 {
+        return Some("[REDACTED]".to_owned());
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Some("…".to_owned());
+    };
+    let mut display = value.clone();
+    redact_display_fields(&mut display, depth + 1);
+    (display != value).then(|| display.to_string())
+}
+
+fn tool_resource_display(source: &acp_v2::ContentBlock) -> Option<Box<acp_v2::ContentBlock>> {
+    use acp_v2::{ContentBlock as Block, EmbeddedResourceResource as Resource};
+    match source {
+        Block::ResourceLink(link) if sensitive_tool_uri(&link.uri) => {
+            Some(Box::new(Block::from("[REDACTED]")))
+        }
+        Block::Resource(resource) => {
+            let display = match &resource.resource {
+                Resource::TextResourceContents(text) => {
+                    let safe_text = tool_json_text(&text.text);
+                    let hide_uri = sensitive_tool_uri(&text.uri);
+                    if safe_text.is_none() && !hide_uri {
+                        return None;
+                    }
+                    let mut text = text.clone();
+                    if let Some(safe_text) = safe_text {
+                        text.text = safe_text;
+                    }
+                    if hide_uri {
+                        text.uri = "[REDACTED]".to_owned();
+                    }
+                    Resource::TextResourceContents(text)
+                }
+                Resource::BlobResourceContents(blob) if sensitive_tool_uri(&blob.uri) => {
+                    let mut blob = blob.clone();
+                    blob.uri = "[REDACTED]".to_owned();
+                    Resource::BlobResourceContents(blob)
+                }
+                _ => return None,
+            };
+            let mut resource = resource.clone();
+            resource.resource = display;
+            Some(Box::new(Block::Resource(resource)))
+        }
+        _ => None,
+    }
+}
+
+/// Redact the display copy before it can reach Markdown, transcript search, or export.
+/// Keep the original value intact for protocol updates and authorization.
+pub fn tool_display_value(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    // Some hosts put serialized JSON into a string result.
+    let mut display = match value {
+        Value::String(text) if text.trim_start().starts_with(['{', '[']) => {
+            serde_json::from_str(text).unwrap_or_else(|_| {
+                tool_json_text(text).map_or_else(|| value.clone(), Value::String)
+            })
+        }
+        _ => value.clone(),
+    };
+    redact_display_fields(&mut display, 0);
+    display
+}
+
+fn redact_display_fields(value: &mut serde_json::Value, depth: usize) {
+    use serde_json::Value;
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if tool_sensitive_key(key) {
+                    *value = Value::String("[REDACTED]".to_owned());
+                } else {
+                    redact_display_fields(value, depth);
+                }
+            }
+        }
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| redact_display_fields(value, depth)),
+        Value::String(text) => {
+            if let Some(safe) = redact_json_string(text, depth) {
+                *text = safe;
+            } else if text.starts_with("data:image/")
+                || (text.contains(['?', '#', '@']) && sensitive_tool_uri(text))
+            {
+                *text = "[REDACTED]".to_owned();
+            }
+        }
+        _ => {}
+    }
+}
+
 fn raw_output_text(raw_output: &serde_json::Value) -> Option<String> {
-    match raw_output {
+    match &tool_display_value(raw_output) {
         serde_json::Value::Null => None,
         serde_json::Value::Bool(value) => Some(value.to_string()),
         serde_json::Value::Number(value) => Some(value.to_string()),
@@ -11025,6 +11470,71 @@ mod tests {
                     .as_ref()
                     .and_then(|meta| meta.get("inner")),
                 Some(&serde_json::json!("second"))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn timeline_privacy_resource_content_and_links_preserve_protocol_source(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+            let resource = |text: &str, uri: &str| {
+                acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource::new(
+                    acp_v2::EmbeddedResourceResource::TextResourceContents(
+                        acp_v2::TextResourceContents::new(text, uri).mime_type("application/json"),
+                    ),
+                ))
+            };
+            let original = resource(
+                r#"{"query":"visible","secret":"synthetic-secret"}"#,
+                "tool://host/details?token=synthetic-secret",
+            );
+            let mut block = ContentBlock::new_tool_content(original.clone(), &languages, cx);
+            assert_eq!(block.source.as_ref(), Some(&original));
+            assert!(block.text_content(cx).expect("text").contains("visible"));
+            assert!(
+                !block
+                    .text_content(cx)
+                    .expect("copy")
+                    .contains("synthetic-secret")
+            );
+            assert!(!block.to_markdown(cx).contains("synthetic-secret"));
+            let updated = resource(
+                r#"{"nested":[{"password":"synthetic-updated"}]}"#,
+                "tool://demo/info",
+            );
+            block.update_tool_content(updated.clone(), &languages, cx);
+            assert_eq!(block.source.as_ref(), Some(&updated));
+            assert!(
+                !block
+                    .text_content(cx)
+                    .expect("copy")
+                    .contains("synthetic-updated")
+            );
+            assert!(!block.to_markdown(cx).contains("synthetic-updated"));
+            for uri in [
+                "https://demo:synthetic-secret@example.invalid/file",
+                "https://example.invalid/file?Api%5fKey=synthetic-secret",
+                "https://example.invalid/file#access_token=synthetic-secret",
+            ] {
+                let link =
+                    acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new("name", uri));
+                block.update_tool_content(link.clone(), &languages, cx);
+                assert_eq!(block.source.as_ref(), Some(&link));
+                assert!(block.as_view().resource_link().is_none());
+                assert!(!block.to_markdown(cx).contains("synthetic-secret"));
+            }
+            let safe = acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new(
+                "name",
+                "https://example.invalid/search?q=visible",
+            ));
+            block.update_tool_content(safe, &languages, cx);
+            assert_eq!(
+                block.as_view().resource_link().expect("link").uri,
+                "https://example.invalid/search?q=visible"
             );
         });
     }
@@ -15716,6 +16226,346 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_streaming_export_and_frame_updates_use_different_clocks(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let updates = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&thread, {
+                let updates = updates.clone();
+                move |_, event, _| {
+                    if let AcpThreadEvent::EntryUpdated(index) = event {
+                        updates.borrow_mut().push(*index);
+                    }
+                }
+            })
+        });
+        let expected = "订单，订单，订单，订单，订单，订单，订单，订单，订单，订单。";
+        let markdown = thread.update(cx, |thread, cx| {
+            thread.push_assistant_content_block("开始".into(), false, cx);
+            test_message_content(thread, 0)
+                .markdowns()
+                .next()
+                .expect("answer")
+                .clone()
+        });
+        let reveals = Rc::new(RefCell::new(Vec::new()));
+        let _reveals = cx.update(|cx| {
+            let reveals = reveals.clone();
+            cx.observe(&markdown, move |markdown, cx| {
+                reveals
+                    .borrow_mut()
+                    .push(markdown.read(cx).source().clone());
+            })
+        });
+        thread.update(cx, |thread, cx| {
+            for character in expected.chars() {
+                thread.push_assistant_content_block(character.to_string().into(), false, cx);
+            }
+            let content = test_message_content(thread, 0);
+            assert_eq!(markdown.read(cx).source(), "开始");
+            assert_eq!(content.to_markdown(cx), format!("开始{expected}"));
+        });
+        cx.run_until_parked();
+        assert_eq!(updates.borrow().len(), expected.chars().count());
+        assert!(reveals.borrow().is_empty());
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, cx| {
+            let visible = markdown.read(cx).source();
+            assert!(visible.ends_with('，'), "{visible}");
+            assert_eq!(
+                thread.to_markdown(cx),
+                format!("## Assistant\n\n开始{expected}\n\n")
+            );
+        });
+        assert_eq!(reveals.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_streaming_graphemes_span_source_blocks_and_catch_up(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let clusters = ["👩🏽‍💻", "e\u{301}", "🇨🇳", "家", "👨‍👩‍👧‍👦"];
+        let mut boundaries = vec![];
+        let mut expected = String::from("起");
+        for cluster in clusters.into_iter().cycle().take(60) {
+            expected.push_str(cluster);
+            boundaries.push(expected.len());
+        }
+        let markdown = thread.update(cx, |thread, cx| {
+            for character in expected.chars() {
+                thread
+                    .append_message_chunk(
+                        MessageKind::Assistant,
+                        acp_v2::ContentChunk::new(character.to_string().into(), "answer"),
+                        cx,
+                    )
+                    .expect("individual scalar");
+            }
+            test_message_content(thread, 0)
+                .markdowns()
+                .next()
+                .expect("answer")
+                .clone()
+        });
+        cx.run_until_parked();
+        let mut previous = "起".len();
+        for _ in 0..10 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.run_until_parked();
+            let length = markdown.read_with(cx, |markdown, _| {
+                let visible = markdown.source();
+                assert!(expected.starts_with(visible.as_ref()));
+                assert!(boundaries.contains(&visible.len()), "{visible}");
+                visible.len()
+            });
+            assert!(length > previous);
+            previous = length;
+            if previous == expected.len() {
+                break;
+            }
+        }
+        assert_eq!(previous, expected.len());
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.streaming_text_buffer.is_none())
+        });
+    }
+
+    #[gpui::test]
+    async fn test_streaming_code_lines_deadline_and_large_backlog(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let body = "let session = start_session();\n".repeat(36);
+        let markdown = thread.update(cx, |thread, cx| {
+            thread.push_assistant_content_block("```rust\n".into(), false, cx);
+            thread.push_assistant_content_block(body.clone().into(), false, cx);
+            test_message_content(thread, 0)
+                .markdowns()
+                .next()
+                .expect("code")
+                .clone()
+        });
+        cx.run_until_parked();
+        for _ in 0..8 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.run_until_parked();
+            markdown.read_with(cx, |markdown, _| {
+                assert!(markdown.source().ends_with('\n'), "{}", markdown.source());
+            });
+        }
+        thread.update(cx, |thread, cx| {
+            assert!(thread.streaming_text_buffer.is_some());
+            thread.push_assistant_content_block(body.clone().into(), false, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(80));
+        cx.run_until_parked();
+        thread.update(cx, |thread, cx| {
+            assert!(
+                thread.streaming_text_buffer.is_none(),
+                "a new delta must not restart the deadline"
+            );
+            assert_eq!(
+                markdown.read(cx).source().as_ref(),
+                format!("```rust\n{body}{body}")
+            );
+            let huge = "x".repeat(100 * 1024);
+            thread.push_assistant_content_block(huge.clone().into(), false, cx);
+            assert!(thread.streaming_text_buffer.is_none());
+            assert!(markdown.read(cx).source().ends_with(&huge));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_streaming_first_readable_text_after_whitespace(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            for text in ["\n", " ", "首段"] {
+                thread.push_assistant_content_block(text.into(), false, cx);
+            }
+            let markdown = test_message_content(thread, 0)
+                .markdowns()
+                .next()
+                .expect("answer");
+            assert_eq!(markdown.read(cx).source(), "\n 首段");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_streaming_pause_and_source_revision_preempt_old_ticks(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let markdown = thread.update(cx, |thread, cx| {
+            thread.push_assistant_content_block("1".into(), false, cx);
+            thread.push_assistant_content_block("2".into(), false, cx);
+            let markdown = test_message_content(thread, 0)
+                .markdowns()
+                .next()
+                .expect("answer")
+                .clone();
+            thread.set_streaming_paused(true, cx);
+            assert_eq!(markdown.read(cx).source(), "12");
+            thread.push_assistant_content_block("3".into(), false, cx);
+            assert_eq!(markdown.read(cx).source(), "123");
+            assert!(thread.streaming_text_buffer.is_none());
+            thread.set_streaming_paused(false, cx);
+            thread.push_assistant_content_block("4".into(), false, cx);
+            assert_eq!(markdown.read(cx).source(), "123");
+            markdown
+        });
+        cx.run_until_parked();
+        thread.update(cx, |thread, cx| {
+            let languages = thread.project.read(cx).languages().clone();
+            test_message_content_mut(thread, 0).replace(
+                vec!["corrected".into(), " snapshot".into()],
+                &languages,
+                PathStyle::local(),
+                cx,
+            );
+        });
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        thread.update(cx, |thread, cx| {
+            assert!(thread.streaming_text_buffer.is_none());
+            assert_eq!(markdown.read(cx).source(), "corrected snapshot");
+            thread.push_assistant_content_block(" today".into(), false, cx);
+            cx.set_reduce_motion(true);
+            thread.push_assistant_content_block("!".into(), false, cx);
+            assert_eq!(markdown.read(cx).source(), "corrected snapshot today!");
+            assert!(thread.streaming_text_buffer.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_streaming_generic_permission_and_disconnect_flush_text(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let response = thread.update(cx, |thread, cx| {
+            thread.push_assistant_content_block("请".into(), false, cx);
+            thread.push_assistant_content_block("确认".into(), false, cx);
+            let (id, response) = thread
+                .request_permission(test_generic_permission_request(thread, "choice"), cx)
+                .expect("permission");
+            let markdown = test_message_content(thread, 0)
+                .markdowns()
+                .next()
+                .expect("request")
+                .clone();
+            assert_eq!(markdown.read(cx).source(), "请确认");
+            assert!(thread.streaming_text_buffer.is_none());
+            thread.cancel_permission_request(id, cx);
+            thread.push_assistant_content_block("。".into(), false, cx);
+            thread.handle_connection_lost(cx);
+            assert!(thread.streaming_text_buffer.is_none());
+            assert_eq!(markdown.read(cx).source(), "请确认。");
+            response
+        });
+        assert!(matches!(
+            response.await,
+            acp_v2::RequestPermissionOutcome::Cancelled(_)
+        ));
+    }
+
+    #[gpui::test]
+    async fn test_streaming_fragmented_source_matches_history_and_repeated_snapshots(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let body = "订单，订单。👩🏽‍💻 e\u{301}\n~~~java\nassertEquals(1, count);\n~~~\n".repeat(8);
+        for seed in 0..4 {
+            let mut random = StdRng::seed_from_u64(seed);
+            let id = acp_v2::MessageId::new(format!("answer-{seed}"));
+            thread.update(cx, |thread, cx| {
+                let mut remaining = body.as_str();
+                while !remaining.is_empty() {
+                    let bytes = if seed == 0 {
+                        1
+                    } else {
+                        random.random_range(1..=29)
+                    };
+                    let (piece, rest) = remaining.split_at(remaining.ceil_char_boundary(bytes));
+                    thread
+                        .append_message_chunk(
+                            MessageKind::Assistant,
+                            acp_v2::ContentChunk::new(piece.into(), id.clone()),
+                            cx,
+                        )
+                        .expect("valid UTF-8 piece");
+                    remaining = rest;
+                }
+                let content = test_message_content(thread, 0);
+                assert_eq!(content.to_markdown(cx), body);
+                let snapshot = content.source_blocks().to_vec();
+                let version = content.source_version();
+                for _ in 0..2 {
+                    thread
+                        .upsert_assistant_message(
+                            acp_v2::AgentMessage::new(id.clone()).content(snapshot.clone()),
+                            cx,
+                        )
+                        .expect("snapshot");
+                    let content = test_message_content(thread, 0);
+                    assert_eq!(content.source_version(), version);
+                    assert_eq!(
+                        content
+                            .markdowns()
+                            .next()
+                            .expect("answer")
+                            .read(cx)
+                            .source()
+                            .as_ref(),
+                        body
+                    );
+                    assert!(thread.streaming_text_buffer.is_none());
+                }
+            });
+        }
+        thread.update(cx, |thread, cx| {
+            thread
+                .append_message_chunk(
+                    MessageKind::Assistant,
+                    acp_v2::ContentChunk::new(" historical".into(), "answer-0"),
+                    cx,
+                )
+                .expect("late historical content");
+            assert!(thread.streaming_text_buffer.is_none());
+            assert_eq!(
+                thread.to_markdown(cx),
+                format!("## Assistant\n\n{body} historical\n\n{body}\n\n{body}\n\n{body}\n\n")
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_short_chinese_delta_reaches_markdown_on_next_tick(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            for text in ["订单", "计算金额。"] {
+                thread
+                    .append_message_chunk(
+                        MessageKind::Assistant,
+                        acp_v2::ContentChunk::new(text.into(), "answer"),
+                        cx,
+                    )
+                    .expect("stream message");
+            }
+        });
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(Duration::from_millis(StreamingTextBuffer::TASK_UPDATE_MS));
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, cx| {
+            let content = only_keyed_message(thread).1;
+            let markdown = content.markdowns().next().expect("answer body");
+            assert_eq!(markdown.read(cx).source(), "订单计算金额。");
+            assert!(thread.streaming_text_buffer.is_none());
+        });
+    }
+
+    #[gpui::test]
     async fn test_keyed_snapshots_supersede_only_their_own_buffered_text(cx: &mut TestAppContext) {
         init_test(cx);
         let thread = new_test_thread(cx).await;
@@ -19504,6 +20354,118 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn timeline_privacy_json_chunks_never_expose_an_unclosed_secret(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+            let mut call = ToolCall::from_acp(
+                acp_v1::ToolCall::new("tool", "Unknown"),
+                Some(ToolCallStatus::InProgress),
+                languages.clone(),
+                &HashMap::default(),
+                cx,
+            )
+            .expect("tool");
+            let chunk = |text: &str| {
+                PreparedToolCallContent::Text(vec![ToolCallText {
+                    content: acp_v2::TextContent::new(text),
+                    meta: None,
+                }])
+            };
+            for text in [
+                r#"{"data":[{"api_key":"synthetic-secret""#,
+                r#","token":"synthetic-secret"}]"#,
+            ] {
+                call.append_content(chunk(text), &languages, cx);
+                assert!(!call.to_markdown(cx).contains("synthetic-secret"));
+                assert!(
+                    !call
+                        .content()
+                        .first()
+                        .expect("fragment")
+                        .text_content(cx)
+                        .expect("copy")
+                        .contains("synthetic-secret")
+                );
+            }
+            call.append_content(chunk(r#","query":"visible"}"#), &languages, cx);
+            assert!(call.to_markdown(cx).contains("visible"));
+            assert!(!call.to_markdown(cx).contains("synthetic-secret"));
+        });
+    }
+
+    #[gpui::test]
+    fn timeline_privacy_json_embedded_in_a_tool_text_block(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+            let result =
+                json!({"nested":[{"API-Key":"synthetic-secret","query":"visible"}]}).to_string();
+            let call = ToolCall::from_acp(
+                acp_v1::ToolCall::new("tool", "Unknown").content(vec![result.as_str().into()]),
+                Some(ToolCallStatus::Completed),
+                languages,
+                &HashMap::default(),
+                cx,
+            )
+            .expect("tool");
+            let text = call.to_markdown(cx);
+            assert!(text.contains("visible"));
+            assert!(!text.contains("synthetic-secret"));
+        });
+    }
+
+    #[gpui::test]
+    fn timeline_privacy_tool_details_updates_and_export(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+            let params = json!({"nested":[{"API-Key":"synthetic-secret","query":"visible",
+                "url":"https://example.invalid/path?access_token=synthetic-secret",
+                "endpoint":"https://synthetic-secret@example.invalid/doc"}]});
+            let mut call = ToolCall::from_acp(
+                acp_v1::ToolCall::new("tool", "Tool")
+                    .raw_input(params.clone())
+                    .content(vec!["structured".into()]),
+                Some(ToolCallStatus::Pending),
+                languages.clone(),
+                &HashMap::default(),
+                cx,
+            )
+            .expect("tool");
+            assert_eq!(call.raw_input.as_ref(), Some(&params));
+            let input = call.raw_input_markdown.clone().expect("input");
+            assert!(!input.read(cx).source().contains("synthetic-secret"));
+            assert!(input.read(cx).source().contains("visible"));
+            let updated = json!({"data":{"access_token":"synthetic-updated","count":7,
+                "url":"https://example.invalid/path?Api-Key=synthetic-updated"}});
+            call.apply_patch(
+                ToolCallPatch::legacy(
+                    acp_v1::ToolCallUpdateFields::new()
+                        .raw_input(updated.clone())
+                        .raw_output(updated.clone()),
+                    None,
+                ),
+                languages.clone(),
+                ToolTerminalResolver::registered(&HashMap::default()),
+                cx,
+            )
+            .expect("replace");
+            call.apply_patch(
+                ToolCallPatch::legacy(acp_v1::ToolCallUpdateFields::new().content(vec![]), None),
+                languages,
+                ToolTerminalResolver::registered(&HashMap::default()),
+                cx,
+            )
+            .expect("restore raw output");
+            assert_eq!(call.raw_output.as_ref(), Some(&updated));
+            assert!(!input.read(cx).source().contains("synthetic-updated"));
+            assert!(call.to_markdown(cx).contains("count"));
+            assert!(!call.to_markdown(cx).contains("synthetic-updated"));
+        });
     }
 
     #[gpui::test]

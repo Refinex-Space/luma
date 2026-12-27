@@ -1723,6 +1723,7 @@ pub struct Workspace {
     center: PaneGroup,
     left_dock: Entity<Dock>,
     tool_bars: workbench::ToolBars,
+    project_gradient: Option<Rc<workbench::ProjectGradient>>,
     left_dock_buttons: Entity<PanelButtons>,
     bottom_dock: Entity<Dock>,
     right_dock: Entity<Dock>,
@@ -2269,6 +2270,7 @@ impl Workspace {
             suppressed_notifications: HashSet::default(),
             left_dock,
             tool_bars,
+            project_gradient: None,
             left_dock_buttons,
             bottom_dock,
             right_dock,
@@ -4191,6 +4193,19 @@ impl Workspace {
         let project = self.project.clone();
         cx.spawn_in(window, async move |workspace, cx| {
             let dirty_items = if save_intent == SaveIntent::Close && !dirty_items.is_empty() {
+                let mut files = Vec::new();
+                for (pane, item) in dirty_items {
+                    if let Some(decision) =
+                        cx.update(|window, cx| item.confirm_close(window, cx))?
+                    {
+                        if !decision.await {
+                            return Ok(false);
+                        }
+                    } else {
+                        files.push((pane, item));
+                    }
+                }
+                let dirty_items = files;
                 let mut serialize_tasks = Vec::new();
                 let mut remaining_dirty_items = Vec::new();
                 if allow_hot_exit_serialization {
@@ -4948,7 +4963,7 @@ impl Workspace {
         dock.update(cx, |dock, cx| {
             dock.set_open(!was_visible, window, cx);
 
-            if dock.active_panel().is_none() {
+            if dock.active_panel().is_none_or(|panel| !panel.enabled(cx)) {
                 let Some(panel_ix) = dock
                     .first_enabled_panel_idx(cx)
                     .log_with_level(log::Level::Info)
@@ -8078,6 +8093,9 @@ impl Workspace {
     }
 
     pub fn on_window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_project_gradient() {
+            cx.notify();
+        }
         if window.is_window_active() {
             if let Some(database_id) = self.database_id {
                 let db = WorkspaceDb::global(cx);
@@ -9459,7 +9477,11 @@ impl Workspace {
                     DockPosition::Right => this.ml(gap),
                     DockPosition::Bottom => this.mt(gap),
                 }
-                .child(workbench::frame(self.tool_bars_visible(cx), cx))
+                .child(workbench::frame(
+                    self.tool_bars_visible(cx),
+                    self.project_gradient.clone(),
+                    cx,
+                ))
             })
             .children(leader_border);
 
@@ -9678,7 +9700,11 @@ impl Workspace {
                 cx,
             ))
             .when(!self.is_agent_mode(), |this| {
-                this.child(workbench::frame(self.tool_bars_visible(cx), cx))
+                this.child(workbench::frame(
+                    self.tool_bars_visible(cx),
+                    self.project_gradient.clone(),
+                    cx,
+                ))
             })
     }
 
@@ -10614,6 +10640,8 @@ impl Render for Workspace {
             .map(|(_, notification)| notification.entity_id())
             .collect::<Vec<_>>();
         let bottom_dock_layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
+        self.project_gradient = self.create_project_gradient(window, cx);
+        let frame_background = self.frame_background(cx);
 
         let pane_render_context = PaneRenderContext {
             follower_states: &self.follower_states,
@@ -10635,6 +10663,9 @@ impl Render for Workspace {
             .items_start()
             .text_color(colors.text)
             .overflow_hidden()
+            .when_some(self.project_gradient.clone(), |root, gradient| {
+                root.bg(colors.background).child(gradient.render())
+            })
             // Expose the title bar as an ARIA toolbar so region navigation
             // (FocusNextPart) can reach the top bar's controls and assistive
             // technology announces it as a toolbar. The contained controls form
@@ -10693,7 +10724,7 @@ impl Render for Workspace {
                     .child(
                         div()
                             .id("workspace")
-                            .bg(colors.background)
+                            .bg(frame_background)
                             .relative()
                             .flex_1()
                             .h_full()
@@ -11089,7 +11120,7 @@ impl Render for Workspace {
                                         .w_full()
                                         .flex_1()
                                         .min_h_0()
-                                        .bg(colors.background)
+                                        .bg(frame_background)
                                         .px(workbench::TOOL_BAR_INSET)
                                         .pt(dock::SIDE_GAP)
                                         .child(self.tool_bars.sidebar(true, navigation))
@@ -11100,7 +11131,7 @@ impl Render for Workspace {
                                     .w_full()
                                     .flex_1()
                                     .min_h_0()
-                                    .bg(colors.background)
+                                    .bg(frame_background)
                                     .when(self.status_bar_visible(cx), |this| {
                                         let navigation =
                                             self.status_bar.read(cx).navigation_items(cx);

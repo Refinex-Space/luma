@@ -118,9 +118,7 @@ pub(super) trait OutlineHost: Sized + 'static {
     fn navigate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> bool;
 
     fn open_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !MarkdownPreviewSettings::get_global(cx).show_table_of_contents
-            || self.outline().headings.is_empty()
-        {
+        if self.outline().headings.is_empty() {
             return;
         }
         self.set_outline_open(true, cx);
@@ -250,9 +248,6 @@ pub(super) trait OutlineHost: Sized + 'static {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !MarkdownPreviewSettings::get_global(cx).show_table_of_contents {
-            return None;
-        }
         let headings = self.headings(cx);
         if !Arc::ptr_eq(&headings, &self.outline().headings) {
             self.outline_mut().headings = headings.clone();
@@ -649,9 +644,6 @@ impl Render for SourceOutline {
                 });
             }))
         });
-        if !MarkdownPreviewSettings::get_global(cx).show_table_of_contents {
-            return controls.into_any_element();
-        }
         let revision = buffer.edit_count();
         if self.revision != Some(revision) {
             let initial = self.revision.is_none();

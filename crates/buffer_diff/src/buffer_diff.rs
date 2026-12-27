@@ -1,8 +1,10 @@
+mod whitespace;
+
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task};
 use imara_diff::{Algorithm, Diff, InternedInput, sources::lines};
 use language::{
     Capability, DiffOptions, Language, LanguageName, LanguageRegistry,
-    language_settings::LanguageSettings, word_diff_ranges,
+    language_settings::LanguageSettings,
 };
 use rope::Rope;
 use std::{
@@ -16,6 +18,7 @@ use text::{
     Anchor, Bias, BufferId, Edit, OffsetRangeExt, Patch, Point, ToOffset as _, ToPoint as _,
 };
 use util::{ResultExt, debug_panic};
+pub use whitespace::WhitespacePolicy;
 
 pub const MAX_WORD_DIFF_LINE_COUNT: usize = 5;
 
@@ -1216,6 +1219,15 @@ fn compute_hunks(
     buffer: &text::BufferSnapshot,
     diff_options: Option<DiffOptions>,
 ) -> SumTree<InternalDiffHunk> {
+    compute_comparison_hunks(diff_base, buffer, diff_options, WhitespacePolicy::Exact)
+}
+
+fn compute_comparison_hunks(
+    diff_base: Option<(Arc<str>, Rope)>,
+    buffer: &text::BufferSnapshot,
+    diff_options: Option<DiffOptions>,
+    whitespace: WhitespacePolicy,
+) -> SumTree<InternalDiffHunk> {
     let mut tree = SumTree::new(buffer);
 
     if let Some((diff_base, diff_base_rope)) = diff_base {
@@ -1224,7 +1236,11 @@ fn compute_hunks(
         // A common case in Zed is that the empty buffer is represented as just a newline,
         // but if we just compute a naive diff you get a "preserved" line in the middle,
         // which is a bit odd.
-        if buffer_text == "\n" && diff_base.ends_with("\n") && diff_base.len() > 1 {
+        if whitespace == WhitespacePolicy::Exact
+            && buffer_text == "\n"
+            && diff_base.ends_with("\n")
+            && diff_base.len() > 1
+        {
             tree.push(
                 InternalDiffHunk {
                     buffer_range: buffer.anchor_before(0)..buffer.anchor_before(0),
@@ -1239,10 +1255,10 @@ fn compute_hunks(
             return tree;
         }
 
-        let diff = diff_lines(diff_base.as_ref(), buffer_text.as_str());
+        let diff = whitespace.diff(diff_base.as_ref(), buffer_text.as_str());
         let mut sink = HunkSink::new(&diff_base, &diff_base_rope, buffer, diff_options.as_ref());
         for hunk in diff.hunks() {
-            sink.process_change(hunk.before, hunk.after);
+            sink.process_change(hunk.before, hunk.after, whitespace);
         }
         for hunk in sink.finish() {
             tree.push(hunk, buffer);
@@ -1321,7 +1337,12 @@ impl<'a> HunkSink<'a> {
 }
 
 impl HunkSink<'_> {
-    fn process_change(&mut self, before: Range<u32>, after: Range<u32>) {
+    fn process_change(
+        &mut self,
+        before: Range<u32>,
+        after: Range<u32>,
+        whitespace: WhitespacePolicy,
+    ) {
         let old_start = before.start as usize;
         let old_end = before.end as usize;
         let new_start = after.start as usize;
@@ -1349,7 +1370,7 @@ impl HunkSink<'_> {
                 .collect();
             let buffer_text: String = self.buffer.text_for_range(buffer_range.clone()).collect();
 
-            let (base_word_diffs, buffer_word_diffs_relative) = word_diff_ranges(
+            let (base_word_diffs, buffer_word_diffs_relative) = whitespace.word_ranges(
                 &base_text,
                 &buffer_text,
                 DiffOptions {
@@ -1619,6 +1640,59 @@ pub enum BufferDiffEvent {
 impl EventEmitter<BufferDiffEvent> for BufferDiff {}
 
 impl BufferDiff {
+    /// Computes a display-only diff for a detached buffer, without attaching Git
+    /// operations or sharing a mutable base buffer with the source comparison.
+    pub fn new_read_only_comparison(
+        buffer: &Entity<language::Buffer>,
+        base_text: Option<Rope>,
+        whitespace: WhitespacePolicy,
+        cx: &mut App,
+    ) -> Task<Entity<Self>> {
+        let buffer = buffer.read(cx);
+        let language = buffer.language().cloned();
+        let language_registry = buffer.language_registry();
+        let buffer_snapshot = buffer.snapshot().text;
+        let options = build_diff_options(
+            language.as_ref().map(|language| language.name()),
+            language.as_ref().map(|language| language.default_scope()),
+            cx,
+        );
+        let base_text_exists = base_text.is_some();
+        let base = cx.new(|cx| {
+            let mut base = language::Buffer::local_normalized(
+                base_text.unwrap_or_default(),
+                Default::default(),
+                cx,
+            );
+            base.set_capability(Capability::ReadOnly, cx);
+            if let Some(registry) = language_registry {
+                base.set_language_registry(registry);
+            }
+            base.set_language_async(language, cx);
+            base
+        });
+        let base_text = base.read(cx).snapshot();
+        let task = cx.background_spawn(async move {
+            let original = base_text_exists
+                .then(|| (Arc::from(base_text.text()), base_text.as_rope().clone()));
+            let hunks = compute_comparison_hunks(original, &buffer_snapshot, options, whitespace);
+            BufferDiffUpdate {
+                hunks,
+                base_text,
+                base_text_exists,
+                buffer_snapshot,
+            }
+        });
+        cx.spawn(async move |cx| {
+            let update = task.await;
+            cx.new(|cx| {
+                let mut diff = Self::new_with_base_text_buffer(&update.buffer_snapshot, base, cx);
+                diff.set_snapshot(update, cx);
+                diff
+            })
+        })
+    }
+
     pub fn new(
         buffer: &text::BufferSnapshot,
         language: Option<Arc<Language>>,
@@ -2482,6 +2556,98 @@ mod tests {
     #[ctor::ctor(unsafe)]
     fn init_logger() {
         zlog::init_test();
+    }
+
+    #[gpui::test]
+    async fn whitespace_comparisons_keep_original_text_and_offsets(cx: &mut TestAppContext) {
+        let before = "  女王  \nlet x = 1;\n\tprice = 43;\n end\n";
+        let after = "女王\t\nlet x=1;\nprice  = 65;  \nend  \n";
+        let buffer = cx.new(|cx| {
+            let mut buffer = language::Buffer::local(after, cx);
+            buffer.set_capability(Capability::ReadOnly, cx);
+            buffer
+        });
+        for (policy, expected) in [
+            (WhitespacePolicy::Exact, 0..4),
+            (WhitespacePolicy::TrimEdges, 1..3),
+            (WhitespacePolicy::IgnoreAll, 2..3),
+        ] {
+            let diff = cx
+                .update(|cx| {
+                    BufferDiff::new_read_only_comparison(
+                        &buffer,
+                        Some(Rope::from(before)),
+                        policy,
+                        cx,
+                    )
+                })
+                .await;
+            cx.read(|cx| {
+                let source = buffer.read(cx).snapshot();
+                let diff = diff.read(cx);
+                assert!(diff.operations().is_none());
+                assert!(diff.base_text_buffer().read(cx).read_only());
+                let snapshot = diff.snapshot(cx);
+                assert_eq!(snapshot.base_text().text(), before);
+                assert_eq!(source.text(), after);
+                let mut hunks = snapshot.hunks(&source);
+                let hunk = hunks.next().expect("changed rows");
+                assert!(hunks.next().is_none());
+                assert_eq!(hunk.range.start.row..hunk.range.end.row, expected);
+                if policy == WhitespacePolicy::IgnoreAll {
+                    let original = before.get(hunk.diff_base_byte_range).expect("base range");
+                    assert_eq!(original, "\tprice = 43;\n");
+                    assert_eq!(
+                        source.text_for_range(hunk.buffer_range).collect::<String>(),
+                        "price  = 65;  \n"
+                    );
+                    let old_words = hunk
+                        .base_word_diffs
+                        .into_iter()
+                        .map(|range| original.get(range).expect("word"))
+                        .collect::<String>();
+                    let new_words = hunk
+                        .buffer_word_diffs
+                        .into_iter()
+                        .flat_map(|range| source.text_for_range(range))
+                        .collect::<String>();
+                    assert_eq!(old_words, "43");
+                    assert_eq!(new_words, "65");
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn whitespace_normalization_keeps_lines_and_splits_mixed_hunks(cx: &mut TestAppContext) {
+        for (before, after, expected) in [
+            ("a b\n\tc\n", "ab \n c \n", vec![]),
+            ("a\n b\nc\n", "A\nb\nC\n", vec![0..1, 2..3]),
+            ("x\n", " x \n\t\n", vec![1..2]),
+            ("\t\n", "\n", vec![]),
+            ("\u{3000}ab　\n", "a b\n", vec![]),
+        ] {
+            let buffer = cx.new(|cx| language::Buffer::local(after, cx));
+            let diff = cx
+                .update(|cx| {
+                    BufferDiff::new_read_only_comparison(
+                        &buffer,
+                        Some(Rope::from(before)),
+                        WhitespacePolicy::IgnoreAll,
+                        cx,
+                    )
+                })
+                .await;
+            cx.read(|cx| {
+                let snapshot = diff.read(cx).snapshot(cx);
+                let source = buffer.read(cx).snapshot();
+                let actual = snapshot
+                    .hunks(&source)
+                    .map(|hunk| hunk.range.start.row..hunk.range.end.row)
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected);
+            });
+        }
     }
 
     #[gpui::test]

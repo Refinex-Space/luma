@@ -250,9 +250,176 @@ pub(super) fn edit_stats(
     })
 }
 
+pub(super) fn plain_output(output: &str) -> std::borrow::Cow<'_, str> {
+    if !output.contains(['\r', '\x1b', '\x08']) {
+        return output.into();
+    }
+    // The terminal parser truncates the current line on CR, including the CR of CRLF.
+    let normalized = output.replace("\r\n", "\n");
+    terminal::strip_ansi_text(normalized.as_bytes()).into()
+}
+
+pub(super) fn output_preview(output: &str) -> (String, bool) {
+    let output = plain_output(output);
+    let start = output.ceil_char_boundary(output.len().saturating_sub(16 * 1024));
+    let tail = output.get(start..).unwrap_or_default();
+    let line = tail
+        .rmatch_indices('\n')
+        .nth(99)
+        .map_or(0, |(index, _)| index + 1);
+    (
+        tail.get(line..).unwrap_or_default().to_owned(),
+        start > 0 || line > 0,
+    )
+}
+
+// Use an error prefix only as an editor bookmark. An exit status or test
+// result must still come from the runtime, never from output text.
+pub(super) fn error_row(output: &str) -> Option<u32> {
+    output
+        .lines()
+        .position(|line| {
+            let line = line.trim_start();
+            [
+                "[ERROR]",
+                "error:",
+                "error[",
+                "ERROR:",
+                "FAIL ",
+                "FAILED ",
+                "Traceback (",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        })?
+        .try_into()
+        .ok()
+}
+
+pub(super) struct PatchSummary<'a> {
+    pub counts: Option<(usize, usize)>,
+    pub hunks: Vec<PatchHunk<'a>>,
+    pub binary: bool,
+    pub truncated: bool,
+}
+
+pub(super) struct PatchHunk<'a> {
+    pub line: Option<u32>,
+    pub text: &'a str,
+}
+
+pub(super) fn patch_summary<'a>(operation: &str, patch: &'a str) -> PatchSummary<'a> {
+    let binary = patch.contains('\0')
+        || patch.lines().take(8).any(|line| {
+            line == "GIT binary patch"
+                || line.starts_with("Binary files ") && line.ends_with(" differ")
+        });
+    let mut summary = PatchSummary {
+        counts: None,
+        hunks: Vec::new(),
+        binary,
+        truncated: false,
+    };
+    if binary || patch.is_empty() {
+        return summary;
+    }
+    let mut added = 0;
+    let mut removed = 0;
+    let mut valid = true;
+    let mut start = None;
+    let mut offset = 0;
+    let mut finish = |start: usize, end: usize, line: Option<u32>| {
+        if summary.hunks.len() == 8 {
+            summary.truncated = true;
+        } else if let Some(text) = patch.get(start..end) {
+            summary.hunks.push(PatchHunk { line, text });
+        }
+    };
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("@@") {
+            if let Some((previous, line)) = start {
+                finish(previous, offset, line);
+            }
+            let target = line
+                .strip_prefix("@@ -")
+                .and_then(|rest| rest.split_once(" @@"))
+                .and_then(|(ranges, _)| ranges.split_once(" +"))
+                .and_then(|(_, new)| new.split(',').next()?.parse::<u32>().ok());
+            valid &= target.is_some();
+            start = Some((offset, target.map(|line| line.max(1))));
+        } else if start.is_none() && (line.starts_with("+++ ") || line.starts_with("--- ")) {
+            // Git metadata has no line counts. Inside a hunk, +++ and --- are actual edits.
+        } else if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            removed += 1;
+        }
+        offset += line.len();
+    }
+    if let Some((previous, line)) = start {
+        finish(previous, patch.len(), line);
+    } else {
+        finish(
+            0,
+            patch.len(),
+            matches!(operation, "add" | "create").then_some(1),
+        );
+        // Codex sends the complete contents for file creation and removal.
+        match operation {
+            "add" | "create" => (added, removed) = (patch.lines().count(), 0),
+            "delete" | "remove" => (added, removed) = (0, patch.lines().count()),
+            _ => {}
+        }
+    }
+    summary.counts = (valid && added + removed > 0).then_some((added, removed));
+    summary
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeline_output_retains_crlf_and_the_last_progress_line() {
+        assert_eq!(
+            plain_output("line 1\r\n\x1b[32mold\x1b[0m\r最新\r\nend"),
+            "line 1\n最新\nend"
+        );
+        let long = "🦀".repeat(50_000) + "\nfinal";
+        let (preview, shortened) = output_preview(&long);
+        assert!(shortened);
+        assert!(preview.ends_with("final"));
+        assert!(preview.len() <= 16384);
+        assert_eq!(plain_output(&long), long);
+        assert_eq!(
+            error_row("success\n[INFO] normal\n[ERROR] line 1\n[ERROR] line 2"),
+            Some(2)
+        );
+        assert_eq!(error_row("errors: 0\nno errors\n"), None);
+        assert_eq!(error_row("build\nerror[E0277]: missing trait"), Some(1));
+    }
+
+    #[test]
+    fn timeline_patch_marks_real_lines_and_keeps_hunks_distinct() {
+        let patch = "--- a/main\n+++ b/main\n@@ -2,2 +3,2 @@ note\n text\n--- gone\n+++ new\n@@ -10 +11 @@\n-old\n+new";
+        let summary = patch_summary("update", patch);
+        assert_eq!(summary.counts, Some((2, 2)));
+        let [first, second] = &summary.hunks[..] else {
+            panic!("two hunks")
+        };
+        assert_eq!(first.line, Some(3));
+        assert!(first.text.ends_with("+++ new\n"));
+        assert_eq!(second.line, Some(11));
+        assert_eq!(second.text, "@@ -10 +11 @@\n-old\n+new");
+        assert_eq!(patch_summary("add", "first\nsecond").counts, Some((2, 0)));
+        assert_eq!(patch_summary("delete", "old\n").counts, Some((0, 1)));
+        assert_eq!(patch_summary("update", "opaque").counts, None);
+        assert!(patch_summary("update", "GIT binary patch\nliteral 3").binary);
+        assert_eq!(
+            patch_summary("update", "@@ malformed @@\n+line").counts,
+            None
+        );
+    }
 
     #[test]
     fn test_semantic_subjects_support_native_and_windows_titles() {

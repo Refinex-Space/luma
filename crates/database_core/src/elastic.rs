@@ -298,7 +298,9 @@ fn request(source: &Source, op: &Operation) -> Result<Request> {
         | Operation::CallRoutine(_)
         | Operation::Routine(_)
         | Operation::RoutineUses(_)
-        | Operation::Edit { .. } => {
+        | Operation::Edit { .. }
+        | Operation::EditBatch(_)
+        | Operation::SearchObjects { .. } => {
             bail!("Unsupported row edit")
         }
         Operation::Test => Ok(Request::get("/", Risk::Metadata)),
@@ -511,17 +513,27 @@ fn documents(bytes: &[u8], offset: Option<u64>) -> Result<Page> {
     Ok(page)
 }
 
-pub(super) async fn execute(
+#[cfg(test)]
+async fn execute(source: &Source, secret: &str, op: &Operation, risk: Risk) -> Result<Page> {
+    execute_checked(source, secret, op, risk, None).await
+}
+
+pub(super) async fn execute_checked(
     source: &Source,
     secret: &str,
     op: &Operation,
     risk: Risk,
+    shared: Option<&crate::Session>,
 ) -> Result<Page> {
     let request = request(source, op)?;
     ensure!(request.risk == risk, "Elasticsearch operation changed");
     let search = request.path.ends_with("/_search") && request.method == Method::POST;
     let route = crate::transport::open(source).await?;
     let client = client(&route.source).await?;
+    ensure!(
+        shared.is_none_or(crate::Session::target_is_current),
+        "Database session closed"
+    );
     let bytes = send(&client, &route.source, secret, request, MAX_BYTES).await?;
     match op {
         Operation::Catalog { filter, cursor } | Operation::Search { filter, cursor, .. } => {

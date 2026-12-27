@@ -32,6 +32,30 @@ pub enum JavaProjectKind {
     Container,
 }
 
+// A sample build should remain accessible when opened directly, without advertising
+// Java tools for the repository that embeds it. Only inspect worktree-relative paths.
+pub(crate) fn is_project_directory(relative: &Path) -> bool {
+    !relative.iter().any(|component| {
+        matches!(
+            component.to_str(),
+            Some(
+                "fixtures"
+                    | "__fixtures__"
+                    | "testdata"
+                    | "testData"
+                    | "examples"
+                    | "samples"
+                    | "vendor"
+                    | "node_modules"
+                    | "target"
+                    | ".gradle"
+                    | ".m2"
+                    | ".git"
+            )
+        )
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum JavaRootKind {
     Source,

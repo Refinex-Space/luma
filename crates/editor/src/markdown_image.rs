@@ -169,6 +169,28 @@ impl Editor {
             .unwrap_or_else(|| <dyn Fs>::global(cx));
         let task = cx.spawn_in(window, async move |editor, cx| {
             let input = selection.await?;
+            if matches!(&input, ImageInput::Files(paths) if paths.is_empty()) {
+                return Ok(());
+            }
+            let validate = |editor: &mut Editor, cx: &mut Context<Editor>| {
+                let snapshot = editor.buffer.read(cx).snapshot(cx);
+                anyhow::ensure!(
+                    !editor.read_only(cx)
+                        && editor.active_buffer(cx) == buffer
+                        && editor.target_file_abs_path(cx).as_ref() == Some(&document)
+                        && snapshot.can_resolve(&insertion.start)
+                        && snapshot.can_resolve(&insertion.end)
+                        && snapshot
+                            .text_for_range(insertion.clone())
+                            .collect::<String>()
+                            == selected,
+                    ui::t("The target text changed while choosing the image. Select it again.")
+                );
+                anyhow::Ok(())
+            };
+            // The picker can outlive its document's write permission. Check before creating
+            // any assets, then check again before committing the link after asynchronous I/O.
+            editor.update(cx, validate)??;
             let target = document.clone();
             let reference = cx
                 .background_spawn(async move {
@@ -209,21 +231,9 @@ impl Editor {
                 return Ok(());
             }
             editor.update_in(cx, |editor, window, cx| {
-                let snapshot = editor.buffer.read(cx).snapshot(cx);
-                anyhow::ensure!(
-                    !editor.read_only(cx)
-                        && editor.active_buffer(cx) == buffer
-                        && editor.target_file_abs_path(cx).as_ref() == Some(&document)
-                        && snapshot.can_resolve(&insertion.start)
-                        && snapshot.can_resolve(&insertion.end)
-                        && snapshot
-                            .text_for_range(insertion.clone())
-                            .collect::<String>()
-                            == selected,
-                    ui::t("The target text changed while choosing the image. Select it again.")
-                );
+                validate(editor, cx)?;
                 editor.apply_markdown_insertion(transaction, window, cx, |editor, _, cx| {
-                    editor.edit([(insertion, reference)], cx)
+                    editor.edit([(insertion.clone(), reference)], cx)
                 });
                 anyhow::Ok(())
             })?
@@ -512,6 +522,41 @@ mod tests {
                 .await
                 .expect("dropped image"),
             image.bytes
+        );
+    }
+
+    #[gpui::test]
+    async fn markdown_image_picker_rechecks_read_only_before_copy(cx: &mut gpui::TestAppContext) {
+        use crate::{editor_tests::init_test, test::editor_test_context::EditorTestContext};
+
+        init_test(cx, |_| {});
+        let mut view = EditorTestContext::new(cx).await;
+        view.set_state("ˇ");
+        let (fs, document) = view.update_editor(|editor, window, cx| {
+            let buffer = editor.active_buffer(cx).expect("document");
+            buffer.update(cx, |buffer, cx| {
+                buffer.set_language(Some(language::markdown_lang()), cx)
+            });
+            editor.choose_markdown_image(
+                editor.selections.newest_anchor().range(),
+                None,
+                window,
+                cx,
+            );
+            editor.set_read_only(true);
+            (
+                editor.project().expect("project").read(cx).fs().clone(),
+                editor.target_file_abs_path(cx).expect("document path"),
+            )
+        });
+        let image = document.with_file_name("photo.png");
+        fs.write(&image, &[1, 2, 3]).await.expect("image");
+        cx.simulate_path_prompt_response(|_| Some(vec![image]));
+        view.run_until_parked();
+        assert_eq!(view.buffer_text(), "");
+        assert!(
+            !fs.is_file(&document.with_file_name("assert").join("photo.png"))
+                .await
         );
     }
 

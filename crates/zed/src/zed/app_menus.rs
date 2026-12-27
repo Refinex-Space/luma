@@ -199,7 +199,16 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::os_action(ui::t("Paste"), editor::actions::Paste, OsAction::Paste),
                 MenuItem::separator(),
                 MenuItem::action(ui::t("Find"), search::buffer_search::Deploy::find()),
-                MenuItem::action(ui::t("Find in Project"), workspace::DeploySearch::default()),
+                MenuItem::action(ui::t("Replace"), zed_actions::buffer_search::DeployReplace),
+                MenuItem::action(ui::t("Find in Files"), zed_actions::search::FindInFiles),
+                MenuItem::action(
+                    ui::t("Replace in Files"),
+                    zed_actions::search::ReplaceInFiles,
+                ),
+                MenuItem::action(
+                    ui::t("Find Tool Window"),
+                    zed_actions::search::ToggleFindPanel,
+                ),
                 MenuItem::separator(),
                 MenuItem::action(
                     ui::t("Toggle Line Comment"),
@@ -291,7 +300,15 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     ui::t("Go to File..."),
                     workspace::ToggleFileFinder::default(),
                 ),
-                // MenuItem::action(ui::t("Go to Symbol in Project"), project_symbols::Toggle),
+                MenuItem::action(
+                    ui::t("Search Everywhere"),
+                    zed_actions::search::SearchEverywhere,
+                ),
+                MenuItem::action(ui::t("Go to Class"), zed_actions::search::FindClass),
+                MenuItem::action(
+                    ui::t("Go to Symbol in Project"),
+                    zed_actions::search::FindSymbol,
+                ),
                 MenuItem::action(
                     ui::t("Go to Symbol in Editor..."),
                     zed_actions::outline::ToggleOutline,

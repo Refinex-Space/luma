@@ -577,6 +577,7 @@ impl Render for Splitter {
 // Keep the gutters inside each resizable slot so a splitter stays centered on
 // the pointer. The frame must paint above cached panels and the editor.
 fn agent_surface(
+    workspace: &Workspace,
     name: &'static str,
     background: gpui::Hsla,
     content: impl IntoElement,
@@ -590,7 +591,11 @@ fn agent_surface(
             .overflow_hidden()
             .bg(background)
             .child(content)
-            .child(workbench::frame(false, cx)),
+            .child(workbench::frame(
+                false,
+                workspace.project_gradient.clone(),
+                cx,
+            )),
     )
 }
 
@@ -673,7 +678,7 @@ impl Workspace {
             AgentTool {
                 label: ui::t("Project Search"),
                 icon: IconName::FolderSearch,
-                action: Box::new(crate::DeploySearch::default()),
+                action: Box::new(zed_actions::search::FindInFiles),
                 target: AgentToolTarget::Command("idle-search"),
             },
             AgentTool {
@@ -727,7 +732,7 @@ impl Workspace {
                         .action_with_icon(
                             ui::t("Search Symbols"),
                             IconName::Code,
-                            Box::new(crate::ToggleProjectSymbols),
+                            Box::new(zed_actions::search::FindSymbol),
                         )
                         .action_with_icon(
                             ui::t("New Terminal"),
@@ -864,6 +869,7 @@ impl Workspace {
             .w(layout.navigation_width)
             .flex_none()
             .child(agent_surface(
+                self,
                 "agent-navigation-surface",
                 cx.theme().colors().editor_background,
                 div().size_full().children(threads),
@@ -901,13 +907,14 @@ impl Workspace {
         let colors = cx.theme().colors();
         let border = colors.border_variant;
         let background = colors.editor_background;
+        let frame_background = self.frame_background(cx);
         let mut row = h_flex()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .bg(colors.background)
+            .bg(frame_background)
             .when(layout.drawer && layout.navigation, |row| {
                 row.on_key_down(
                     cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -954,6 +961,7 @@ impl Workspace {
                     })
                     .when(!layout.editor, |area| area.flex_1())
                     .child(agent_surface(
+                        self,
                         "agent-conversation-surface",
                         background,
                         panel.to_any(),
@@ -995,6 +1003,7 @@ impl Workspace {
                     .min_w_0()
                     .h_full()
                     .child(agent_surface(
+                        self,
                         "agent-editor-surface",
                         background,
                         editor,
@@ -1024,7 +1033,7 @@ impl Workspace {
         v_flex()
             .size_full()
             .py(DOCK_GAP)
-            .bg(cx.theme().colors().background)
+            .bg(frame_background)
             .child(row)
     }
 }

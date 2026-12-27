@@ -2,14 +2,14 @@ pub mod admin;
 pub mod completion;
 pub(crate) mod console;
 pub mod dump;
-mod edit;
+pub(crate) mod edit;
 pub(crate) mod export;
 pub(crate) mod import;
 pub mod language;
 mod policy;
 pub(crate) mod routine;
 pub(crate) mod schema_change;
-mod search;
+pub(crate) mod search;
 pub(crate) mod table_view;
 
 use std::{
@@ -35,8 +35,11 @@ pub(super) fn classify(source: &Source, operation: &Operation) -> Result<Risk> {
         | Operation::Routines
         | Operation::Routine(_)
         | Operation::RoutineUses(_) => Ok(Risk::Metadata),
-        Operation::Search { regex, cursor, .. } => {
-            ensure!(!regex, "Regular expressions require Redis");
+        Operation::Search { cursor, .. } | Operation::SearchObjects { cursor, .. } => {
+            ensure!(
+                !matches!(operation, Operation::Search { regex: true, .. }),
+                "Regular expressions require Redis"
+            );
             ensure!(
                 i64::try_from(*cursor).is_ok(),
                 "Invalid or oversized request"
@@ -64,6 +67,10 @@ pub(super) fn classify(source: &Source, operation: &Operation) -> Result<Risk> {
             })
         }
         Operation::Query(sql) => policy::classify(source.engine, sql),
+        Operation::EditBatch(batch) => {
+            ensure!(batch.engine() == source.engine, "Invalid edit");
+            Ok(Risk::Write)
+        }
         Operation::Edit { .. } => {
             edit::validate(operation)?;
             Ok(Risk::Write)
@@ -166,7 +173,14 @@ const POSTGRES_COLUMNS: &str = "SELECT 'column' AS kind, a.attname::text AS name
       pg_catalog.md5(coalesce((SELECT pg_catalog.string_agg(d.adbin::text, ',' ORDER BY d.adnum)
           FROM pg_catalog.pg_attrdef d WHERE d.adrelid=t.oid), ''))
       FROM pg_catalog.pg_class t JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
-      WHERE t.relname=$1 AND n.nspname=current_schema()";
+      WHERE t.relname=$1 AND n.nspname=current_schema()
+    UNION ALL SELECT 'column comment', a.attname::text, d.description
+      FROM pg_catalog.pg_description d JOIN pg_catalog.pg_attribute a
+        ON d.objoid=a.attrelid AND d.objsubid=a.attnum
+      JOIN pg_catalog.pg_class t ON t.oid=a.attrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+      WHERE d.classoid='pg_catalog.pg_class'::regclass AND d.description<>''
+        AND t.relname=$1 AND n.nspname=current_schema() AND a.attnum>0 AND NOT a.attisdropped";
 const MYSQL_COLUMNS: &str = "SELECT kind, name, definition FROM (
     SELECT 'column' AS kind, COLUMN_NAME AS name,
     CONCAT(COLUMN_TYPE, IF(IS_NULLABLE = 'NO', ' NOT NULL', ''), IF(COLUMN_KEY='PRI', ' PRIMARY KEY', '')) AS definition, 1 AS section_id, ORDINAL_POSITION AS entry_id
@@ -192,6 +206,9 @@ const MYSQL_COLUMNS: &str = "SELECT kind, name, definition FROM (
     UNION ALL SELECT 'default', COLUMN_NAME, COLUMN_DEFAULT, 8, ORDINAL_POSITION FROM information_schema.COLUMNS
       WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_DEFAULT IS NOT NULL
     UNION ALL SELECT 'version', 'server', VERSION(), 9, 0
+    UNION ALL SELECT 'column comment', COLUMN_NAME, COLUMN_COMMENT, 10, ORDINAL_POSITION
+      FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
+        AND COLUMN_COMMENT<>''
     ) AS descriptors ORDER BY section_id, entry_id, name";
 
 const SQLITE_KEYS: &str = "SELECT name FROM pragma_table_info(?1) WHERE pk>0 ORDER BY pk LIMIT 64";
@@ -396,9 +413,9 @@ where
             let offset = match operation {
                 Operation::Browse { offset, .. } => Some(*offset),
                 Operation::Query(_) if console_page => Some(0),
-                Operation::Catalog { cursor, .. } | Operation::Search { cursor, .. } => {
-                    Some(*cursor)
-                }
+                Operation::Catalog { cursor, .. }
+                | Operation::Search { cursor, .. }
+                | Operation::SearchObjects { cursor, .. } => Some(*cursor),
                 _ => None,
             };
             if !page.rows.is_empty() {
@@ -497,6 +514,7 @@ async fn mysql_description(
         .bind(name)
         .bind(name)
         .bind(name)
+        .bind(name)
         .fetch(&mut *connection);
     let mut page = collect(rows, operation, Vec::new(), mysql_metadata_cell).await?;
     let show = format!("SHOW CREATE TABLE {}", quote(Engine::Mysql, name)?);
@@ -520,7 +538,7 @@ async fn mysql_description(
 // Prepare reads first to verify a single statement and get empty-result headers. Fetch in text
 // format to preserve exact DECIMAL, date/time, JSON and database-specific representations.
 macro_rules! run_sql {
-    ($connection:ident, $source:ident, $operation:ident, $risk:ident, $view:ident, $cell:ident, $metadata:ident,
+    ($connection:ident, $source:ident, $operation:ident, $risk:ident, $view:ident, $session:ident, $cell:ident, $metadata:ident,
       $test:literal, $catalog:ident, $description:ident, $keys:ident, $schema:ident, $edit:ident) => {{
         let mut plan = None;
         let sql = match $operation {
@@ -533,16 +551,20 @@ macro_rules! run_sql {
             | Operation::CallRoutine(_) => {
                 bail!("Unsupported routine operation")
             }
-            Operation::Search { filter, cursor, .. } => {
-                let (sql, bindings) = search::statement($source.engine, filter, *cursor)?;
+            Operation::Search { .. } | Operation::SearchObjects { .. } => {
+                let (sql, bindings) = search::statement($source.engine, $operation)?;
                 let mut query = sqlx::query(&sql);
                 for value in bindings {
                     query = query.bind(value);
                 }
+                let mut columns = vec!["name".into(), "kind".into(), "database".into()];
+                if matches!($operation, Operation::SearchObjects { .. }) {
+                    columns.extend(["schema".into(), "parent".into(), "active".into()]);
+                }
                 return collect(
                     query.fetch(&mut $connection),
                     $operation,
-                    vec!["name".into(), "kind".into(), "database".into()],
+                    columns,
                     $metadata,
                 )
                 .await;
@@ -565,6 +587,13 @@ macro_rules! run_sql {
                 let mut selection =
                     table_view::Plan::$schema(&mut $connection, $source.engine, object, view)
                         .await?;
+                if let Some(origin) = &request.count_origin {
+                    origin.check_schema(&selection)?;
+                    selection.sql = std::mem::take(&mut selection.count_sql);
+                    let columns = headers($connection.prepare(&selection.sql).await?.columns())?;
+                    let rows = table_view::fetch!($connection, selection);
+                    return collect_page(rows, $operation, columns, $cell, 1, false).await;
+                }
                 selection
                     .sql
                     .push_str(&format!(" LIMIT {} OFFSET {offset}", view.page_size + 1));
@@ -579,10 +608,10 @@ macro_rules! run_sql {
                     .await?;
                 browse($source.engine, object, keys, *offset)?
             }
-            Operation::Edit { object, .. } => {
-                edit::$edit(&mut $connection, object, $operation).await?;
+            Operation::Edit { .. } | Operation::EditBatch(_) => {
+                let affected = edit::$edit(&mut $connection, $operation, $session).await?;
                 return Ok(Page {
-                    affected: 1,
+                    affected,
                     ..Page::default()
                 });
             }
@@ -610,12 +639,121 @@ macro_rules! run_sql {
             && !$source.production
             && !page.truncated
             && let Operation::Browse { object, .. } = $operation
-            && let Some(schema) = edit::$schema(&mut $connection, object).await?
         {
-            page.editable = schema.editable(&page);
+            edit::$schema(&mut $connection, object)
+                .await?
+                .attach(&mut page, $source.engine);
         }
         Ok(page)
     }};
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SqliteFile {
+    volume: u64,
+    index: u64,
+    created: Option<std::time::SystemTime>,
+}
+
+impl SqliteFile {
+    pub(super) fn capture(source: &Source) -> Option<Self> {
+        if source.engine != Engine::Sqlite || source.validate().is_err() {
+            return None;
+        }
+        Self::from_path(std::path::Path::new(&source.database))
+    }
+
+    fn from_path(path: &std::path::Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let file = std::fs::metadata(path).ok()?;
+            (file.is_file() && file.ino() != 0).then(|| Self {
+                volume: file.dev(),
+                index: file.ino(),
+                created: file.created().ok(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle as _;
+            use windows::Win32::{
+                Foundation::HANDLE,
+                Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+            };
+            let file = std::fs::File::open(path).ok()?;
+            let metadata = file.metadata().ok()?;
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // The file keeps this handle open for the duration of the synchronous lookup.
+            unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+            let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+            (metadata.is_file() && index != 0).then(|| Self {
+                volume: info.dwVolumeSerialNumber.into(),
+                index,
+                created: metadata.created().ok(),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn verify_sqlite_handle(
+    connection: &mut sqlx::SqliteConnection,
+    session: &crate::Session,
+) -> Result<()> {
+    use libsqlite3_sys::{
+        SQLITE_FCNTL_HAS_MOVED, SQLITE_OK, sqlite3_db_filename, sqlite3_file_control,
+    };
+    use std::{
+        ffi::{CStr, OsStr},
+        os::unix::ffi::OsStrExt as _,
+        path::Path,
+    };
+
+    // The Unix VFS resolves symlinks before opening a file. Compare its resolved
+    // path to the grant and ask the VFS whether the open file still occupies it.
+    let mut handle = connection.lock_handle().await?;
+    let database = handle.as_raw_handle().as_ptr();
+    // SQLx holds the handle exclusively here. SQLite owns this NUL-terminated
+    // pointer for as long as the main database remains attached.
+    let name = unsafe { sqlite3_db_filename(database, c"main".as_ptr()) };
+    ensure!(!name.is_null(), "Database session closed");
+    let path = Path::new(OsStr::from_bytes(
+        unsafe { CStr::from_ptr(name) }.to_bytes(),
+    ));
+    ensure!(
+        session.sqlite_file.is_some() && SqliteFile::from_path(path) == session.sqlite_file,
+        "Database session closed"
+    );
+    let mut moved = 1_i32;
+    // SQLITE_FCNTL_HAS_MOVED requires an output pointer to a writable C int.
+    let status = unsafe {
+        sqlite3_file_control(
+            database,
+            c"main".as_ptr(),
+            SQLITE_FCNTL_HAS_MOVED,
+            std::ptr::from_mut(&mut moved).cast(),
+        )
+    };
+    ensure!(status == SQLITE_OK && moved == 0, "Database session closed");
+    Ok(())
+}
+
+pub(super) async fn check_sqlite_target(
+    _connection: &mut sqlx::SqliteConnection,
+    session: &crate::Session,
+) -> Result<()> {
+    ensure!(session.target_is_current(), "Database session closed");
+    #[cfg(unix)]
+    if let Err(error) = verify_sqlite_handle(_connection, session).await {
+        session.close();
+        return Err(error);
+    }
+    Ok(())
 }
 
 async fn open_sqlite(source: &Source, write: bool) -> Result<sqlx::SqliteConnection> {
@@ -772,13 +910,14 @@ async fn mysql_routines(connection: &mut sqlx::MySqlConnection, op: &Operation) 
     collect(query.fetch(connection), op, vec![], mysql_metadata_cell).await
 }
 
+#[cfg(test)]
 pub(super) async fn execute(
     source: &Source,
     secret: &str,
     operation: &Operation,
     risk: Risk,
 ) -> Result<Page> {
-    execute_with_view(source, secret, operation, risk, None).await
+    execute_with_view(source, secret, operation, risk, None, None).await
 }
 
 pub(super) async fn execute_with_view(
@@ -787,6 +926,7 @@ pub(super) async fn execute_with_view(
     operation: &Operation,
     risk: Risk,
     view: Option<(&crate::Request, &crate::TableView)>,
+    shared: Option<&crate::Session>,
 ) -> Result<Page> {
     ensure!(
         source.risk(operation)? == risk,
@@ -794,9 +934,18 @@ pub(super) async fn execute_with_view(
     );
     let endpoint = crate::transport::open(source).await?;
     let source = &endpoint.source;
+    let verify = || {
+        ensure!(
+            shared.is_none_or(crate::Session::target_is_current),
+            "Database session closed"
+        );
+        anyhow::Ok(())
+    };
+    verify()?;
     match source.engine {
         Engine::Sqlite => {
             let mut connection = open_sqlite(source, risk.changes()).await?;
+            verify()?;
             if view.is_some() {
                 connection.execute("BEGIN").await?;
             }
@@ -804,18 +953,26 @@ pub(super) async fn execute_with_view(
             let owner = Arc::new(());
             let running = Arc::downgrade(&owner);
             let start = Instant::now();
+            let session = shared.cloned();
             connection
                 .lock_handle()
                 .await?
                 .set_progress_handler(1000, move || {
-                    running.strong_count() != 0 && start.elapsed() < Duration::from_secs(14)
+                    running.strong_count() != 0
+                        && start.elapsed() < Duration::from_secs(14)
+                        && session.as_ref().is_none_or(crate::Session::active)
                 });
+            if let Some(session) = shared {
+                check_sqlite_target(&mut connection, session).await?;
+            }
+            verify()?;
             run_sql!(
                 connection,
                 source,
                 operation,
                 risk,
                 view,
+                shared,
                 sqlite_cell,
                 sqlite_cell,
                 "SELECT sqlite_version() AS version, count(*) AS objects FROM main.sqlite_schema",
@@ -831,6 +988,7 @@ pub(super) async fn execute_with_view(
             if !risk.changes() {
                 connection.execute("BEGIN READ ONLY").await?;
             }
+            verify()?;
             if matches!(
                 operation,
                 Operation::Routines | Operation::Routine(_) | Operation::RoutineUses(_)
@@ -843,6 +1001,7 @@ pub(super) async fn execute_with_view(
                 operation,
                 risk,
                 view,
+                shared,
                 postgres_cell,
                 postgres_cell,
                 "SELECT version() AS version, current_schema() AS schema",
@@ -865,6 +1024,7 @@ pub(super) async fn execute_with_view(
                     .await?;
                 connection.execute("START TRANSACTION READ ONLY").await?;
             }
+            verify()?;
             if matches!(
                 operation,
                 Operation::Routines | Operation::Routine(_) | Operation::RoutineUses(_)
@@ -882,6 +1042,7 @@ pub(super) async fn execute_with_view(
                 operation,
                 risk,
                 view,
+                shared,
                 mysql_cell,
                 mysql_metadata_cell,
                 "SELECT VERSION() AS version, DATABASE() AS current_database",
@@ -921,6 +1082,35 @@ mod tests {
     async fn query(source: &Source, sql: &str) -> Result<Page> {
         let op = Operation::Query(sql.to_string());
         execute(source, "", &op, source.risk(&op)?).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sqlite_rejects_a_different_file_behind_a_restored_link() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir()?;
+        let original = tempfile::NamedTempFile::new_in(directory.path())?;
+        let other = tempfile::NamedTempFile::new_in(directory.path())?;
+        let link = directory.path().join("shared.sqlite");
+        let replace = |path: &std::path::Path| {
+            let next = directory.path().join("next");
+            symlink(path, &next)?;
+            std::fs::rename(next, &link)
+        };
+        replace(original.path())?;
+        let mut source = local_source(&original);
+        source.database = link.to_string_lossy().into_owned();
+        let session = crate::Session::new(source.clone(), crate::Grant::Data);
+        replace(other.path())?;
+        let mut connection = open_sqlite(&source, true).await?;
+        replace(original.path())?;
+        assert!(session.target_is_current());
+        assert!(
+            verify_sqlite_handle(&mut connection, &session)
+                .await
+                .is_err()
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -1416,6 +1606,20 @@ mod tests {
             "CREATE TABLE {table} (id BIGINT PRIMARY KEY, label VARCHAR(128), amount DECIMAL(32,8), marker DATE)"
         );
         network_query(&source, &secret, &create).await?;
+        let endpoint = crate::transport::open(&source).await?;
+        if engine == Engine::Postgres {
+            open_postgres(&endpoint, &secret, "Luma metadata test")
+                .await?
+                .execute(
+                    format!("COMMENT ON COLUMN {table}.label IS 'fixture description'").as_str(),
+                )
+                .await?;
+        } else {
+            open_mysql(&endpoint, &secret)
+                .await?
+                .execute(format!("ALTER TABLE {table} MODIFY label VARCHAR(128) COMMENT 'fixture description'").as_str())
+                .await?;
+        }
         let insert = format!(
             "INSERT INTO {table} (id, label, amount, marker) VALUES (9223372036854775807, '原生 🚀', 123456789012345678901234.56780000, '2026-09-15')"
         );
@@ -1456,6 +1660,15 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(fields, ["id", "label", "amount", "marker"]);
+        assert!(details.rows.iter().any(|row| matches!(row.as_slice(),
+            [Some(kind), Some(name), Some(comment)] if kind == "column comment" && name == "label" && comment == "fixture description"
+        )));
+        assert!(
+            !details
+                .agent_summary(true)
+                .to_string()
+                .contains("fixture description")
+        );
         assert!(
             details
                 .rows

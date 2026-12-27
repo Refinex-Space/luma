@@ -2,6 +2,9 @@
 mod file_finder_tests;
 #[cfg(test)]
 mod multi_select_tests;
+mod search_everywhere;
+
+pub use search_everywhere::init_search_everywhere;
 
 use futures::future::join_all;
 pub use open_path_prompt::OpenPathDelegate;

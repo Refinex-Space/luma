@@ -1,7 +1,6 @@
 use std::{ops::Range, sync::Arc};
 
 use acp_thread::{AcpThread, AgentThreadEntry, AssistantMessageChunk, ToolCall};
-use agent::ThreadStore;
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::AgentSettings;
 use collections::{HashMap, HashSet};
@@ -13,6 +12,7 @@ use gpui::{
     AnyEntity, App, AppContext as _, Corners, Entity, EntityId, EventEmitter, FocusHandle,
     Focusable, ScrollHandle, TextStyleRefinement, WeakEntity, Window,
 };
+use ide_ai::ThreadStore;
 use language::language_settings::SoftWrap;
 use multi_buffer::MultiBuffer;
 use project::{AgentId, Project, project_settings::DiagnosticSeverity};
@@ -252,6 +252,13 @@ impl EntryViewState {
         }
     }
 
+    pub(crate) fn tool_start_time(&self, index: usize) -> Option<std::time::Instant> {
+        let Entry::ToolCall(tool) = self.entry(index)? else {
+            return None;
+        };
+        tool.started_at
+    }
+
     pub(crate) fn tool_detail_scroll(&self, index: usize) -> Option<ScrollHandle> {
         let Entry::ToolCall(tool) = self.entry(index)? else {
             return None;
@@ -301,6 +308,19 @@ impl EntryViewState {
         self.sync_entry_inner(index, thread, window, ToolCallSync::Materialize, cx);
     }
 
+    pub(crate) fn needs_editor(&self, index: usize) -> bool {
+        matches!(self.entries.get(index), Some(Entry::DeferredUser(_)))
+    }
+
+    pub(crate) fn editor_container_focus(&self, index: usize) -> Option<FocusHandle> {
+        match self.entries.get(index)? {
+            Entry::UserMessage {
+                container_focus, ..
+            } => container_focus.clone(),
+            _ => None,
+        }
+    }
+
     fn sync_entry_inner(
         &mut self,
         index: usize,
@@ -321,6 +341,22 @@ impl EntryViewState {
 
         match thread_entry {
             AgentThreadEntry::UserMessage(message) => {
+                // A history page may arrive in one notification. Don't create a
+                // buffer, multibuffer, completion provider and subscriptions for
+                // every plain prompt before GPUI asks to measure its first rows.
+                if !matches!(tool_call_sync, ToolCallSync::Materialize)
+                    && index.saturating_add(32) < thread.read(cx).entries().len()
+                    && self
+                        .entries
+                        .get(index)
+                        .is_none_or(|entry| matches!(entry, Entry::DeferredUser(_)))
+                    && matches!(message.content.source_blocks(),[acp_v2::ContentBlock::Text(text)] if text.meta.is_none() && !text.text.contains('\r'))
+                {
+                    if self.entries.get(index).is_none() {
+                        self.set_entry(index, Entry::DeferredUser(cx.focus_handle()));
+                    }
+                    return;
+                }
                 let can_rewind = thread
                     .read(cx)
                     .can_rewind_to(message.client_id.as_ref(), cx);
@@ -333,6 +369,7 @@ impl EntryViewState {
                 if let Some(Entry::UserMessage {
                     editor,
                     synced_source_version,
+                    ..
                 }) = self.entries.get_mut(index)
                 {
                     // Read-only messages cannot hold drafts, so focus must not
@@ -380,9 +417,14 @@ impl EntryViewState {
                         })
                     })
                     .detach();
+                    let container_focus = match self.entries.get(index) {
+                        Some(Entry::DeferredUser(handle)) => Some(handle.clone()),
+                        _ => None,
+                    };
                     self.set_entry(
                         index,
                         Entry::UserMessage {
+                            container_focus,
                             editor: message_editor,
                             synced_source_version: source_version,
                         },
@@ -419,6 +461,7 @@ impl EntryViewState {
                         self.set_entry(
                             index,
                             Entry::ToolCall(ToolCallEntry {
+                                started_at: None,
                                 detail_scroll: Default::default(),
                                 content: HashMap::default(),
                                 patch_hunk_ids: HashSet::default(),
@@ -431,6 +474,13 @@ impl EntryViewState {
                         };
                         tool_call
                     };
+                if tool_call.status() == acp_thread::ToolCallStatus::InProgress {
+                    tool_call_entry
+                        .started_at
+                        .get_or_insert_with(|| cx.background_executor().now());
+                } else {
+                    tool_call_entry.started_at = None;
+                }
                 let ToolCallEntry {
                     content: views,
                     restored_view_ids,
@@ -653,6 +703,7 @@ impl EntryViewState {
         for entry in self.entries.iter() {
             match entry {
                 Entry::UserMessage { .. }
+                | Entry::DeferredUser(_)
                 | Entry::AssistantMessage { .. }
                 | Entry::SessionMessage { .. }
                 | Entry::Elicitation { .. }
@@ -720,6 +771,7 @@ impl AssistantMessageEntry {
 
 #[derive(Debug)]
 pub struct ToolCallEntry {
+    started_at: Option<std::time::Instant>,
     detail_scroll: std::cell::OnceCell<ScrollHandle>,
     content: HashMap<EntityId, AnyEntity>,
     patch_hunk_ids: HashSet<EntityId>,
@@ -729,7 +781,9 @@ pub struct ToolCallEntry {
 
 #[derive(Debug)]
 pub enum Entry {
+    DeferredUser(FocusHandle),
     UserMessage {
+        container_focus: Option<FocusHandle>,
         editor: Entity<MessageEditor>,
         synced_source_version: acp_thread::MessageContentVersion,
     },
@@ -747,7 +801,16 @@ pub enum Entry {
 impl Entry {
     pub fn focus_handle(&self, cx: &App) -> Option<FocusHandle> {
         match self {
-            Self::UserMessage { editor, .. } => Some(editor.read(cx).focus_handle(cx)),
+            Self::DeferredUser(handle) => Some(handle.clone()),
+            Self::UserMessage {
+                editor,
+                container_focus,
+                ..
+            } => Some(
+                container_focus
+                    .clone()
+                    .unwrap_or_else(|| editor.read(cx).focus_handle(cx)),
+            ),
             Self::AssistantMessage(message) => Some(message.focus_handle.clone()),
             Self::SessionMessage { focus_handle } => Some(focus_handle.clone()),
             Self::ToolCall(tool_call) => Some(tool_call.focus_handle.clone()),
@@ -759,6 +822,7 @@ impl Entry {
     pub fn message_editor(&self) -> Option<&Entity<MessageEditor>> {
         match self {
             Self::UserMessage { editor, .. } => Some(editor),
+            Self::DeferredUser(_) => None,
             Self::AssistantMessage(_)
             | Self::SessionMessage { .. }
             | Self::ToolCall(_)
@@ -798,6 +862,7 @@ impl Entry {
         match self {
             Self::AssistantMessage(message) => message.scroll_handle_for_chunk(chunk_ix),
             Self::UserMessage { .. }
+            | Self::DeferredUser(_)
             | Self::SessionMessage { .. }
             | Self::ToolCall(_)
             | Self::Elicitation { .. }
@@ -817,6 +882,7 @@ impl Entry {
         match self {
             Self::ToolCall(ToolCallEntry { content, .. }) => !content.is_empty(),
             Self::UserMessage { .. }
+            | Self::DeferredUser(_)
             | Self::AssistantMessage(_)
             | Self::SessionMessage { .. }
             | Self::Elicitation { .. }
@@ -834,6 +900,7 @@ impl Focusable for ToolCallEntry {
 impl Focusable for Entry {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match self {
+            Self::DeferredUser(handle) => handle.clone(),
             Self::UserMessage { editor, .. } => editor.read(cx).focus_handle(cx),
             Self::AssistantMessage(message) => message.focus_handle.clone(),
             Self::SessionMessage { focus_handle } => focus_handle.clone(),

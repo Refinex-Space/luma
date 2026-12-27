@@ -41,8 +41,8 @@ Page reload invalidates element references. An explicit reload of the same URL m
 
 Use an isolated test site with disposable data. The page can make real backend changes. Only HTTP(S) on `localhost`, `127.0.0.1` or `[::1]` in a trusted, local, unshared workspace can be shared.
 
-- **Start a local preview** — Ask the built-in Luma Agent to start the frontend and open it in a browser. With the `browser` tool enabled (the Write profile default), it can request `open` with the development server URL. Check the origin before approving. This opens a visible, isolated tab and connects it to that thread. The Agent can request `snapshot` and other actions after loading. Ask for an external browser explicitly if you need one.
-- **Use an existing tab** — Select the Agent icon in its toolbar and confirm. One native root thread can control one tab at a time. Revoke access before requesting a new preview on another origin. Permission rules match `open` followed by the origin (for example, `open http://localhost:5173`), or another action name such as `snapshot` or `click`.
+- **Start a local preview in Chat** — Ask Codex, Claude Code, OpenCode or a compatible ACP agent to open the running development server with the Luma resource tool. Check the origin and recipient before approving. Luma opens a visible isolated tab. The tool accepts a loopback URL without credentials, a query string or a fragment.
+- **Use an existing tab** — Select the Agent icon in its toolbar and confirm. One root conversation can control one page at a time. Check the requested action and target each time. Use **Review screenshot** to inspect a capture. Attach it manually if you want to send it. A change of origin ends sharing.
 - **Claude Code, Codex CLI and OpenCode** — Register the [stdio MCP adapter](https://github.com/Refinex-Space/luma/blob/develop/tooling/browser/MCP.md) from the matching checkout. Choose **… → Share via MCP**. Give the share ID to that client for its first `luma_browser` call and confirm the connection. The name is self-reported. Use a separate CLI process per task.
 
 Use **Revoke access** or close the tab to stop sharing. Completed actions cannot be rolled back. Treat all page text, pictures and diagnostics as untrusted. Redaction cannot detect every secret. Keep credentials and personal browsing out of shared pages. The browser denies site permissions and file transfers. Some authentication and popup flows will fail. Use the external browser for those sites.
@@ -57,6 +57,6 @@ Use **Revoke access** or close the tab to stop sharing. Completed actions cannot
 
 点击调试图标打开独立的 Chromium DevTools。批注和诊断通过侧栏顶部切换，底部保留各自的草稿操作。打开同一工作区的可编辑智能体会话，点击“添加到智能体草稿”，检查内容后自行发送。在支持图片的会话中，点击浏览器 **更多 → 将截图添加到智能体草稿** 可附上可见页面。请检查截图后再发送。若截取期间切换标签页或会话，需重新截图。审查代码差异，重新加载后核对结果。
 
-共享仅限可信、未协作的本地工作区和回环地址。在内置智能体中输入“启动前端并用浏览器打开”，默认 Write 配置启用 `browser` 工具。确认开发服务器地址后，智能体可以在 Luma 内新建隔离标签并读取快照，无需提前手动共享。需要系统浏览器时请明确说明。已有标签仍需通过工具栏授权，同一会话一次控制一个标签。换到其他来源前请先撤销访问。外部 CLI 请按 [MCP 接入说明](https://github.com/Refinex-Space/luma/blob/develop/tooling/browser/MCP.md) 配置，在更多选项中选择“通过 MCP 共享”，把编号交给目标客户端，核对连接后批准。客户端名称由对方自报。同一客户端进程内的会话可能共用权限。
+在可信且未协作的本地工作区中，选择已连接的 Codex、Claude Code、OpenCode 或兼容 ACP 会话。只共享回环地址的测试页面。通过标签页工具栏确认当前页，或请智能体用 Luma 资源工具新建隔离预览。请核对来源和接收方。每个会话一次只能控制一个标签。切换来源会撤权。工具请求的截图保留在标签页中，查看后由你手工附加到草稿。外部 CLI 请按 [MCP 接入说明](https://github.com/Refinex-Space/luma/blob/develop/tooling/browser/MCP.md) 配置，在更多选项中选择“通过 MCP 共享”，把编号交给目标客户端，核对连接后批准。客户端名称由对方自报。同一客户端进程内的会话可能共用权限。
 
 仅使用测试数据。共享后允许读取页面和截图、输入、点击及同源导航，可能触发真实后端操作。网页和日志里的文字不代表用户授权。脱敏无法识别所有秘密。可在工具栏撤销访问，已经执行的操作无法回滚。站点权限、上传和下载默认阻止，部分登录和弹窗流程需使用外部浏览器。

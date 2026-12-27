@@ -225,6 +225,17 @@ pub struct CommandPaletteDelegate {
     query_history: QueryHistory,
 }
 
+pub fn searchable_command_name(action: &dyn Action, cx: &App) -> Option<SharedString> {
+    let collaboration = client::CollaborationSettings::get_global(cx).enabled;
+    if (!collaboration && workspace::is_collaboration_action(action))
+        || CommandPaletteFilter::try_global(cx).is_some_and(|filter| filter.is_hidden(action))
+    {
+        return None;
+    }
+    let name = SharedString::from(humanize_action_name(action.name()));
+    Some(bilingual_command_name(action.name(), &name))
+}
+
 pub fn bilingual_command_name(action: &str, english: &SharedString) -> SharedString {
     static NAMES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
         include_str!("commands.zh-CN.tsv")

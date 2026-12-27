@@ -28,6 +28,7 @@ A SQL query is required	请输入 SQL 查询
 A SQL statement exceeds 16 KiB. No SQL file was created.	单条 SQL 超过 16 KiB，未生成文件。
 A client secret is required to connect this server	连接此服务器需要客户端密钥
 A custom endpoint is configured.	已配置自定义端点。
+A jump host cannot be the destination.	跳板机不能同时作为目标主机。
 A key with that name already exists	已存在同名键
 A mapping from languages to files and file extensions that should be treated as that language.	将文件名和扩展名关联到相应的编程语言。
 A newer version of Luma changed the database.	更新版本的应用更改了数据库。
@@ -35,6 +36,8 @@ A pattern with that name already exists in this rule list.	此规则列表中已
 A primary key cannot be nullable	主键列不能允许 NULL
 A private file is included in the changes. Unstage it before generating a commit message.	变更中包含私有文件，请将其排除后再生成提交信息。
 A remote operation is already in progress	已有远程操作正在进行
+A remote-tracking branch already contains these commits.	远端跟踪分支已包含所选提交。
+A selected terminal changed. Nothing was inserted.	所选终端已变更，未插入任何内容。
 A unique name used to identify this provider.	用于标识此提供商的唯一名称。
 A worktree creation is already in progress	正在创建工作树
 A worktree with this name already exists	已存在同名工作树
@@ -54,9 +57,15 @@ API URL	API 地址
 API URL cannot be empty	API 地址不能为空
 API key	API 密钥
 API key configured	已配置 API 密钥
+Abort Interactive Rebase…	中止交互式变基…
+Abort Rebase	中止变基
+Abort this interactive rebase?	中止本次交互式变基？
 About Luma	关于 Luma
 Absolute	绝对
 Accept	接受
+Accept Both	两者都接受
+Accept Left	接受左侧
+Accept Right	接受右侧
 Accept Terms of Service	接受服务条款
 Accept invite	接受邀请
 Access	访问权限
@@ -77,6 +86,8 @@ Active Language Button	当前语言按钮
 Active Line Width	当前参考线宽度
 Active Provider	当前服务商
 Active repository changed. Reopen the menu.	当前仓库已变化，请重新打开菜单。
+Active services	运行中的服务
+Active terminals	活动终端
 Activity unconfirmed	活动状态未确认
 Activity unknown	活动状态未知
 Add	添加
@@ -172,10 +183,15 @@ Agent Review	智能体审阅
 Agent Servers	智能体服务器
 Agent Setup	配置智能体
 Agent Update Available	智能体有可用更新
+Agent Workspace Width	智能体工作台宽度
+Agent access can be requested again	已恢复智能体请求，后续操作将重新核验
 Agent access · Includes data	智能体权限 · 包含业务数据
 Agent access · Metadata only	智能体权限 · 仅元数据
 Agent connection lost. Reconnect to restore the conversation.	与智能体的连接已断开。请重新连接以恢复对话。
+Agent connections	智能体连接
 Agent name is required.	请输入智能体名称。
+Agent paused. Verify any remote work already sent.	已暂停智能体，请核实已发出的远端操作。
+Agent permissions	智能体权限
 Agent refused to respond to this request	智能体拒绝响应此请求
 Agent sharing	正在与智能体共享
 Agent stopped at the output token limit	智能体已达到输出词元上限并停止
@@ -195,6 +211,7 @@ All Components	所有组件
 All Editors	所有编辑器
 All Files	所有文件
 All Options	所有选项
+All Repositories	所有仓库
 All Servers Operational	所有服务器运行正常
 All conflicts marked as resolved	所有冲突均已标记为已解决
 All data sources	所有数据源
@@ -202,18 +219,20 @@ All databases	所有数据库
 All domains (unrestricted)	所有域名（无限制）
 All highlights are filtered out	已筛除所有高亮项
 All matching rows · re-run read	所有匹配行 · 重新读取
-All native Agent threads in this workspace can use this source until disconnect. Metadata or sampled data can be sent to your model provider. Changes require separate approval.	此工作区的所有内置智能体会话都可使用该数据源，直至断开。元数据或抽样数据可能发送给模型服务商。每次变更均需单独审批。
 All paths except protected Git metadata	受保护的 Git 元数据以外的所有路径
 All pending changes will be committed.	将提交该事务中所有未提交的变更。
 All rows · re-run read	全部行 · 重新读取
+All times	所有时段
 All visible InnoDB base tables	当前账号可见的所有 InnoDB 基表
 Allow	允许
 Allow All Domains	允许访问所有域名
 Allow All File System Writes	允许写入整个文件系统
 Allow NULL	允许 NULL
 Allow Rewrap	允许重新换行
+Allow read-only SSH diagnostics?	允许只读 SSH 诊断？
 Allow reading text, screenshots and diagnostics, entering data and clicking controls. Actions can change server data. Revoke access from the toolbar.	允许读取文本、截图和诊断信息，输入数据和点击控件。操作可能改变服务器数据。可在工具栏撤销访问。
 Allow sending requests to Anthropic models that cannot be offered with Zero Data Retention.	允许向不支持零数据保留的 Anthropic 模型发送请求。
+Allow this Agent to connect and receive system diagnostics and selected logs in future conversations. Commands and changes still require review.	允许此智能体在后续对话中自动连接，读取系统诊断信息和所选日志。命令与变更仍需审批。
 Allowed	允许
 Allowed Domains	允许的域名
 Allowed for this thread:	本次会话允许的权限：
@@ -233,6 +252,7 @@ Always for selected commands	始终允许所选命令
 Ambiguous column	列名不明确
 Amend	修订提交
 Amend Tracked	修订已跟踪的更改
+Amend and Push…	修订并推送…
 Amount of data lost during transfer	传输过程中丢失的数据量
 Amount of indentation for nested items.	嵌套条目的缩进量。
 Amount of time to wait before changing focus.	切换焦点前的等待时间。
@@ -260,8 +280,12 @@ Append entry	追加条目
 Append this issue and its code to a draft for review	将此问题及其代码附加到草稿，以供审阅
 Append value	追加值
 Application menu	应用菜单
+Applies to the agent workspace and panel unless the IDE has its own size.	用于智能体工作台和未单独设置字号的 IDE 面板。
 Apply	应用
 Apply Quick Fix	应用快速修复
+Apply changes	应用更改
+Apply configuration	应用配置
+Apply merge result?	应用合并结果？
 Apply once	仅执行本次
 Apply viewport size	应用视口尺寸
 Applying change…	正在应用更改…
@@ -273,6 +297,7 @@ Arguments	参数
 As a multi-root folder	作为多根文件夹
 Ascending	升序
 Ask Agent to Fix	让智能体修复
+Ask every time	每次询问
 Asks the agent to stop this process. Its output stays here.	请求智能体停止此进程。已生成的输出将保留。
 Assign Keybinding	指定快捷键
 Attach	附加
@@ -292,6 +317,8 @@ Authentication Required	需要验证身份
 Authentication failed. Check user and credentials	身份验证失败，请检查用户名和凭据
 Authentication method is configured in settings. Edit settings.json to change.	已在设置中配置身份验证方式。请编辑 settings.json 进行更改。
 Author	作者
+Author Date	作者日期
+Authorize selected servers	授权所选服务器
 Authorized	已授权
 Auto	自动
 Auto Compact	自动压缩
@@ -315,6 +342,7 @@ Auto increment	自增
 Auto increment requires the first primary key column to be an integer	只有主键的第一列可自增，且该列必须为整数类型
 Auto-Generate Thread Titles	自动生成会话标题
 Auto-detect	自动检测
+Auto-diagnose this project for 30 days	此项目自动诊断 30 天
 Autoclose	自动闭合
 Automate Setup	自动配置
 Automate Worktree Setup	自动配置工作树
@@ -337,7 +365,9 @@ Back to Issues	返回问题列表
 Back to top	返回顶部
 Background	背景
 Background Coloring	背景着色
+Backup	备份
 Backup and Update	备份并更新
+Backup reference	备份引用
 Bad Prediction	预测不准确
 Bar	竖线
 Base	基础
@@ -374,6 +404,7 @@ Boundary	边界
 Bounded	限制宽度
 Branch	分支
 Branch & Stash	分支与贮藏
+Branch Actions	分支操作
 Branch Changes	分支更改
 Branch Diff	分支差异
 Branch Picker	分支选择器
@@ -399,11 +430,13 @@ Business	企业版
 Busy	忙碌
 But first, to access models on AWS, you need to:	要访问 AWS 模型，请先完成以下步骤。
 Button Layout	按钮布局
+By default, messages use the reply font and code uses the editor font.	默认情况下，消息使用回复字体，代码使用编辑器字体。
 C support is built-in to Luma!	Luma 已内置 C 语言支持！
 C++ support is built-in to Luma!	Luma 已内置 C++ 支持！
 CA certificate	CA 证书
 CHECK expression	CHECK 表达式
 CLI Default Open Behavior	命令行默认打开方式
+CPU	CPU
 CSS property	CSS 属性
 CSS value	CSS 值
 CSV	CSV
@@ -423,9 +456,11 @@ Cancel Restore	取消恢复
 Cancel export	取消导出
 Cancel invite	取消邀请
 Cancel request not accepted	取消请求未被接受
+Cancellation requested · verify state	已请求取消 · 待核实
 Cancelled	已取消
 Cancelling…	正在取消…
 Cannot clear query history	无法清除查询历史
+Cannot compare both text versions. Open the file to resolve it manually.	无法比较双方的文本版本，请打开文件手动解决冲突。
 Cannot connect to database	无法连接数据库
 Cannot connect to the selected database	无法连接到所选数据库
 Cannot create a named worktree in a project with multiple repositories	包含多个仓库的项目无法创建命名工作树
@@ -458,8 +493,10 @@ Cannot start OpenSSH	无法启动 OpenSSH
 Cannot start database transaction	无法启动数据库事务
 Cannot store system credentials	无法保存系统凭据
 Cannot switch databases	无法切换数据库
+Cannot verify a single push destination. Check the remote configuration.	无法确认唯一的推送地址，请检查远端配置。
 Cannot verify a unique routine signature and definition	无法确认唯一的例程签名与定义
 Cannot verify import target. Refresh and preview again	无法确认导入目标，请刷新后重新预览
+Cannot verify local Git history.	无法核对本地 Git 历史。
 Cannot verify schema change	无法确认结构变更结果
 Cannot write database audit log	无法写入数据库审计日志
 Caps lock is on.	大写锁定已开启。
@@ -468,8 +505,10 @@ Categories	分类
 Caution	注意
 Center	居中
 Center on Match	居中显示匹配项
+Center the conversation. Turn off to fill the available width.	将对话居中显示。关闭后铺满可用宽度。
 Centered Layout Left Padding	居中布局左边距
 Centered Layout Right Padding	居中布局右边距
+Change Actions	更改操作
 Change Address of Currently Viewed Memory	更改当前查看的内存地址
 Change Keybinding…	更改快捷键…
 Change Mode	更改模式
@@ -477,6 +516,11 @@ Change Model	更改模型
 Change Profile	更改配置
 Change Scope	更改范围
 Change Thinking Effort	更改思考强度
+Change line endings	更改换行符
+Change text encoding	更改文本编码
+Changelist Name	变更列表名称
+Changelists	变更列表
+Changes updated	更改已更新
 Changing access closes this database's query sessions, rolls back open transactions and stops exports.	更改授权将关闭该库的查询会话，回滚未提交的事务并停止导出。
 Change code language	更改代码语言
 Change data type	修改数据类型
@@ -487,14 +531,19 @@ Channels	频道
 Character counts at which to show wrap guides in the editor.	指定在编辑器的哪些字符列显示换行参考线。
 Character counts at which to show wrap guides.	指定在哪些字符列显示换行参考线。
 Character set	字符集
+Chat Appearance	对话外观
 Chat about anything with no tools.	不使用工具的自由对话。
 Chat about your codebase.	讨论你的代码库。
 Check OpenSSH, the trusted host key, SSH agent and database port	请检查 OpenSSH、受信任的主机密钥、SSH 代理和数据库端口
 Check Out Tracking Branch	检出跟踪分支
 Check TTL	查询剩余生存时间
+Check Whitespace and Conflict Markers	检查空白与冲突标记
+Check changed files	检查更改文件
+Check connected servers only. No connections will be opened.	仅检查已连接的服务器，不会新建连接。
 Check constraint	检查约束
 Check for Updates	检查更新
 Check the filter value and column type	请检查筛选值和列类型
+Check the service, log paths and limits. Use a project subfolder for downloads.	请核对服务、日志路径和范围。下载位置须为项目子目录。
 Check your payment status or contact us at billing-support@zed.dev to continue using this feature.	请检查付款状态或联系 billing-support@zed.dev 以继续使用此功能。
 Checking SQL file…	正在检查 SQL 文件…
 Checking for Luma Updates…	正在检查 Luma 更新…
@@ -536,6 +585,7 @@ Choose file…	选择文件…
 Choose format	选择格式
 Choose from Local Folders	从本地文件夹中选择
 Choose one of the following authentication options:	选择以下身份验证方式之一：
+Choose the SSH target	选择 SSH 目标
 Choose whether to use the selected light or dark icon theme or to follow your OS appearance configuration.	使用选定的浅色或深色图标主题，或跟随系统外观。
 Choose whether to use the selected light or dark theme or to follow your OS appearance configuration.	使用选定的浅色或深色主题，或跟随系统外观。
 Class	类
@@ -545,6 +595,7 @@ Claude Agent support is built-in to Luma!	Luma 已内置 Claude Agent 支持！
 Clear	清除
 Clear All	全部清除
 Clear All Breakpoints	清除所有断点
+Clear All Filters	清除全部筛选
 Clear Branch Filter	清除分支筛选
 Clear Commit Search	清空提交搜索
 Clear Events	清空事件
@@ -552,6 +603,7 @@ Clear Filter	清空筛选
 Clear Keystrokes	清空按键
 Clear Messages	清空消息
 Clear Outputs	清空输出
+Clear Path Filter	清除路径筛选
 Clear Plan	清除计划
 Clear Run Status	清除运行状态
 Clear Search	清空搜索
@@ -633,6 +685,7 @@ Collapse All Groups	折叠所有分组
 Collapse All Search Results	折叠所有搜索结果
 Collapse Commit Editor	折叠提交编辑器
 Collapse Subchannels	折叠子频道
+Collapse Unchanged Fragments	折叠未更改的部分
 Collapse Untracked Diff	折叠未跟踪文件的差异
 Collapsed	折叠
 Collation	排序规则
@@ -660,24 +713,37 @@ Command to automatically run when Luma creates a Terminal Thread shell in the ag
 Commands	命令
 Commands executed in the terminal	在终端中执行的命令
 Commit	提交
+Commit Date	提交日期
+Commit Details	提交详细信息
 Commit Editor	提交信息编辑器
+Commit IDs may change. Dropped changes and fixup messages will be removed from this branch. Nothing will be pushed.	提交 ID 可能改变。此分支将移除已丢弃的更改和被合并提交的说明。不会推送到远端。
 Commit Message	提交信息
+Commit Options	提交选项
 Commit SHA	提交 SHA
 Commit SHA Copied!	已复制提交 SHA
+Commit Staged	提交已暂存的更改
 Commit Title Max Length	提交标题长度上限
 Commit Tracked	提交已跟踪的更改
+Commit and Push requires a local repository	提交并推送需要本地仓库
+Commit and Push…	提交并推送…
 Commit in progress	正在提交
+Commit or stash all changes before rebasing.	变基前请提交或储藏所有更改。
 Commit transaction?	提交事务？
 Committing…	正在提交…
 Compact	紧凑
+Compact Empty Middle Directories	压缩空的中间目录
 Compacting Context…	正在压缩上下文…
 Compaction Canceled	已取消压缩
 Compaction Failed	压缩失败
 Compare	比较
 Compare Against Base	与基准分支比较
 Compare Marked Files	比较标记的文件
+Compare configuration	比较配置
+Compare file trees	比较文件树
+Compare revisions	比较版本
 Compare schemas	比较数据库结构
 Compare with Current Branch	与当前分支比较
+Comparison Settings	比较设置
 Compatible APIs	兼容的 API
 Completion Detail Alignment	补全详情对齐方式
 Completion Menu Item Kind	补全项类型
@@ -705,6 +771,7 @@ Configure an LLM provider to generate commit messages.	配置大语言模型提�
 Configure an available model in Git AI Generation.	请在 Git AI 生成设置中选择可用模型。
 Configure authentication in settings or enter static credentials. Luma lists inference profiles in your Region. If AWS listing is unavailable, Luma keeps earlier results or offers models from models.dev. A custom endpoint uses the models.dev list and your settings.	请在设置中配置身份验证，或输入静态凭据。Luma 会列出当前区域的推理配置。如果无法从 AWS 获取列表，Luma 将保留之前的结果或提供 models.dev 中的模型。自定义端点使用 models.dev 列表和你的设置。
 Configure natively-included model providers.	配置内置的模型提供商。
+Configure project diagnostics…	配置项目诊断…
 Configure the model, language, rules, and prompt for Git commit messages.	设置生成 Git 提交信息时使用的模型、语言、规则和提示词。
 Configure the model, language, rules, and prompt for pull request titles and descriptions.	设置生成 PR 标题和描述时使用的模型、语言、规则和提示词。
 Configure unicode confusables warning	配置 Unicode 易混淆字符警告
@@ -712,7 +779,9 @@ Configured Servers	已配置的服务器
 Confirm	确认
 Confirm Selections	确认选择
 Confirm the connection risk before testing or saving	请先确认连接风险，再测试或保存
+Conflict file changed. Reopen the merge editor.	冲突文件或版本已变化，请重新打开合并编辑器。
 Conflict marked as resolved	冲突已标记为已解决
+Conflict markers remain in the result.	合并结果中仍有冲突标记。
 Conflict with Accept Keybinding	与接受建议的快捷键冲突
 Conflicts	冲突
 Conflicts marked as resolved	冲突已标记为已解决
@@ -735,6 +804,7 @@ Connection failed. Check host and port	连接失败，请检查主机和端口
 Connection failed. Check host, port and TLS mode	连接失败，请检查主机、端口和 TLS 模式
 Connection lost	连接已断开
 Connection successful	连接成功
+Connection test failed. Check the route, identity and SFTP subsystem.	测试失败，请检查路由、身份与 SFTP 子系统。
 Console	控制台
 Constant	常量
 Constraint	约束
@@ -752,15 +822,21 @@ Context Compaction	上下文压缩
 Context Too Large	上下文过大
 Context Variables	上下文变量
 Context Window	上下文窗口
+Context ±2 lines	上下各 2 行
 Continue	继续
+Continue Interactive Rebase	继续交互式变基
 Continue Iterating	继续迭代
 Continue Program	继续运行程序
 Continue Thread	继续执行线程
 Continue the conversation, @ to include files	继续对话，@ 引用文件
 Continue the conversation, @ to include files, / for commands	继续对话，@ 引用文件，/ 使用命令
+Continue this interactive rebase?	继续本次交互式变基？
+Conversation Width	对话宽度
+Conversation authorization	对话授权
 Conversation changes	会话更改
 Copied	已复制
 Copies all rows without foreign keys or triggers. If copying fails the new table may remain.	复制全部数据，不含外键和触发器。若复制失败，已创建的新表可能保留。
+Copy Backup Reference	复制备份引用
 Copy column name	复制列名
 Copy column values	复制整列数据
 Copy original JSON	复制原始 JSON
@@ -769,8 +845,15 @@ Copy row as INSERT	将此行复制为 INSERT
 Copy table structure	复制表结构
 Copy table structure and data	复制表结构和数据
 Copying data requires permission to inspect destination triggers	复制数据需要查看目标表触发器的权限
+Could not apply filters. Check the regular expression.	无法应用筛选，请检查正则表达式。
 Could not close the Elasticsearch snapshot	无法关闭 Elasticsearch 搜索快照
+Could not create the backup reference.	无法创建备份引用。
+Could not load Git history	无法加载 Git 历史
+Could not load changes	无法加载更改
+Could not load commit changes	无法加载本次提交的更改
+Could not load commit details	无法加载提交详情
 Could not open an Elasticsearch snapshot	无法创建 Elasticsearch 搜索快照
+Could not save Agent permissions. Check before restarting.	智能体权限保存失败，请在重启前核实。
 Could not write the SQL file. Check the connection, permissions and disk space.	无法写入 SQL 文件。请检查连接、权限和磁盘空间。
 Create index	创建索引
 Creates a new SQL file for an existing database. Excludes views, routines, triggers and events. For external restores, use UTC and utf8mb4. Enable STRICT_ALL_TABLES and NO_AUTO_VALUE_ON_ZERO to preserve zero IDs.	生成新文件，恢复到已有数据库。不含视图、存储过程、函数、触发器和事件。使用外部客户端恢复时，请设置 UTC 时区和 utf8mb4 字符集，并启用 STRICT_ALL_TABLES 和 NO_AUTO_VALUE_ON_ZERO，以保留值为 0 的自增主键。
@@ -791,27 +874,40 @@ Decimal places	小数位
 Default database	默认数据库
 Default value	默认值
 Definition	定义
+Delete Changelist…	删除变更列表…
+Delete changelist?	删除变更列表？
 Delete database…	删除数据库…
 Delete entry	删除条目
 Delete field	删除字段
 Delete query window	删除查询窗口
 Delete query window?	删除查询窗口？
 Delete table…	删除表…
+Deleted	已删除
+Deleted file	已删除文件
 Deleting a referenced row will also delete matching rows here.	删除被引用行时，本表中匹配的行也会被删除。
 Descending	降序
 Describe a task, @ to include files	描述任务，@ 引用文件
 Describe a task, @ to include files, / for commands	描述任务，@ 引用文件，/ 使用命令
 Deselect all	取消全选
 Design table…	设计表…
+Destination newer	目标较新
+Difference in Current File	当前文件中的差异位置
 Disabled · Plain TCP	关闭 · 普通 TCP
+Discard the resolutions and return to the original commit.	将丢弃本次冲突解决结果并回到原始提交。
+Disk	磁盘
+Do Not Ignore Whitespace	保留空白
+Docked Panel	停靠面板
 Document exceeds the preview limit. Copy is disabled.	文档超出预览上限，已禁用复制。
 Document source is unavailable	无法获取文档原文
 Documents	文档
+Download redacted log	下载脱敏日志
+Draft kept. Compare it against the current version before writing.	已保留草稿。写入前请先与当前版本比较。
 Drop column	删除列
 Drop constraint	删除约束
 Drop database	删除数据库
 Drop default	移除默认值
 Drop table	删除表
+Drop this commit	移除此提交
 Dropping a column permanently deletes its data.	删除列将永久删除该列的数据。
 Dump SQL file	转储 SQL 文件
 Dump structure and data	转储结构和数据
@@ -820,13 +916,16 @@ Duplicate column name	列名重复
 Duplicate index column	索引列重复
 Duplicate query	创建查询副本
 Duplicate table	复制表
+Duration	耗时
 Edit database	编辑数据库
 Edit database…	编辑数据库…
 Edit score	编辑分数
+Editable	可编辑
 Elasticsearch export requires a single concrete index with metadata access	请选择一个可读取元数据的实体索引
 Elasticsearch export requires an index or search result	仅能导出 Elasticsearch 索引或搜索结果
 Elasticsearch export response exceeds 8 MiB	Elasticsearch 单批响应超过 8 MiB，导出已中止
 Elasticsearch result window exceeds 10000	Elasticsearch 结果窗口不能超过 10000 条
+Empty Revision	空版本
 Enter 1 to 2147483647 seconds	请输入 1 到 2147483647 之间的秒数
 Enter a Redis ACL username	请输入 Redis ACL 用户名
 Enter a Redis password or select No auth	请输入 Redis 密码，或选择无认证
@@ -835,15 +934,22 @@ Enter a filter value	请输入筛选值
 Enter a finite Redis score	请输入有限数值作为分数
 Enter a name of up to 80 characters	请输入不超过 80 个字符的名称
 Enter a new field or member name	请输入未使用的字段或成员名称
+Enter a repository-relative path	请输入仓库内的相对路径
+Enter a search term of up to 256 bytes.	请输入不超过 256 字节的搜索词。
+Enter a unique changelist name.	请输入不重复的变更列表名称。
 Enter a user name	请输入用户名
 Enter a valid number	请输入有效数字
+Enter one line without credentials or control characters.	请输入不含凭据或控制字符的单行内容。
 Enter one unqualified table name	请输入单个表名，不含库名或架构名
 Enter the exact Redis key to confirm deletion	输入完整键名确认删除
 Enter the exact target	请输入完整目标名称
 Enter true or false	请输入 true 或 false
+Entire file	完整文件
+Exclude Merge Commits	排除合并提交
 Existing rows violate the new SQLite constraints	现有数据不符合新的 SQLite 约束
 Existing tables and stored routines keep their character sets.	已有表和存储例程的字符集保持不变。
 Exists	存在
+Expires in days	有效期（天）
 Explain current file	解释当前文件
 Explain the purpose and main logic of this file.	请解释这个文件的用途和主要逻辑。
 Explore documents	浏览文档
@@ -858,28 +964,51 @@ Export timed out	导出超时
 Export wizard…	导出向导…
 Export writer stopped	导出写入已停止
 Exporting rows	正在导出行
+Failed services	异常服务
 Fields	字段
 File column	文件列
+File not present in this revision	此版本中没有该文件
 File saved, but the export audit could not be completed.	文件已保存，但未能完成导出审计。
+Filter Git history	筛选 Git 历史
 Filter and sort	筛选与排序
 Filter by this field	按此字段筛选
 Filter by this value	按此值筛选
 Filter databases	筛选数据库
 Filter value	筛选值
 Find fields	搜索字段
+Find in loaded text	在已加载内容中查找
 Find in this page	在本页查找
+Finish the current Git operation first.	请先完成当前 Git 操作。
+First Parent	父提交
 First page	第一页
+Fixup	合并到前一项
 Focus conversation	专注会话
+Focus this pane	聚焦此栏
+Fold into the previous commit	合并到前一个提交
+Folder exceeds 250,000 entries. Partial listing is read-only.	目录超过 25 万项。当前仅列出部分内容，已切换至只读。
+Font size for the input, your messages and code blocks.	用于输入框、你发送的消息和代码块。
+Fonts, text sizes and conversation width.	设置对话字体、字号和阅读宽度。
 Foreign key	外键
 Foreign keys require other tables or form a cycle. No SQL file was created.	外键依赖未包含的表或存在循环依赖，未生成 SQL 文件。
+Git could not complete the rebase. Check repository status.	Git 未能完成变基，请检查仓库状态。
+Git environment overrides the repository or index.	Git 环境覆盖了仓库或索引路径。
+Git operation in progress	Git 操作正在进行
+Go to Parent Commit	跳转到父提交
 Grid editing requires a base table with a primary key, supported columns and verifiable original values.	编辑需要带主键的普通表、受支持的列类型和可核验的原始值。触发器或元数据权限也可能限制编辑。
+Hex preview · Up to 4 KiB	十六进制预览 · 最多 4 KiB
 Hide Editor	收起编辑器
+Hide Git Tool Window	隐藏 Git 工具窗口
 Hide Navigation	收起导航栏
 Hide SQL editor	隐藏 SQL 编辑器
 I accept connecting without certificate verification	我接受不验证服务器证书的风险
 I accept sending credentials and data in plaintext	我接受凭据和数据可能以明文传输的风险
 I accept skipping hostname verification	我接受不验证服务器主机名的风险
 I accept that TLS may fall back to plaintext	我接受 TLS 不可用时使用明文连接
+IDE Chat Width	IDE 对话宽度
+IDE Reply Size	IDE 面板回复字号
+Identity	身份
+Ignore All Whitespace	忽略全部空白
+Ignore Leading and Trailing Whitespace	忽略行首和行尾空白
 Import up to 10000 rows with 64 columns	请选择 1 至 10,000 行且不超过 64 列的数据
 Import wizard…	导入向导…
 Incomplete Elasticsearch export. Run the search again.	Elasticsearch 导出结果不完整，请重新执行搜索。
@@ -888,6 +1017,13 @@ Incomplete search results	检索结果不完整
 Index	索引
 Index name	索引名
 Indices	索引
+Insert into multiple terminals…	插入多个终端…
+Insert into the selected terminals?	插入所选终端？
+Interactive Rebase	交互式变基
+Interactive Rebase from Here…	从此提交开始交互式变基…
+Interactive rebase aborted	已中止交互式变基
+Interactive rebase completed	交互式变基已完成
+Interactive rebase paused	交互式变基已暂停
 Invalid CHECK expression	CHECK 表达式无效
 Invalid VARCHAR length for this character set	VARCHAR 长度不符合当前字符集限制
 Invalid change for this Redis key	此 Redis 键不支持该变更
@@ -900,27 +1036,62 @@ Invalid or oversized routine arguments	例程参数无效或过大
 Invalid schema change	结构变更无效
 Invalid table view	表格筛选、排序或分页设置无效
 JSON array	JSON 数组
+Jump to Branch Tip	跳转到分支最新提交
+Jump to Source	跳转到源文件
+Jump to end	跳到末尾
+Keep draft against current version	对照当前版本保留草稿
 Keeps the current expiration. This change may be irreversible.	保留当前过期时间。此变更可能无法撤销。
 Key details	键详情
 Keys	键
 Kind	种类
+Last 15 minutes	最近 15 分钟
+Last Commit	上次提交
 Legacy protection	旧版保护
 Length	长度
+Lines	行
+List remotes	读取远端列表
+List stashes	读取储藏列表
+Load	负载
+Load Merge Versions	读取合并版本
+Load Older Commits	加载更早的提交
+Load commit template	读取提交模板
+Load comparison revisions	读取比较版本
+Loaded excerpt only	仅已加载片段
 Loading metadata…	正在加载元数据…
 Loading parameters…	正在加载参数…
+Local commits, oldest first	本地提交，最早的在前
+Locate Current Branch	定位当前分支
+Lock Editing	锁定编辑
+Log files (comma separated)	日志文件（逗号分隔）
+Log window (minutes)	日志时段（分钟）
 Manage key…	管理键…
 Map or skip each source column	请为每个源字段选择目标列或跳过
 Mapping changed. Reset the filters and sort.	字段映射已变化，请重置筛选与排序。
+Mark Resolved	标记为已解决
 Mark as viewed	标为已阅
 Match	匹配
 Match all conditions	满足所有条件
 Match phrase	短语匹配
 Maximize Editor	放大编辑器
+Maximum reading width in the IDE panel, including when expanded. Minimum 320 px.	IDE 面板及其放大视图中的最大阅读宽度，最小为 320 像素。
+Maximum width of messages and the input in the full-screen agent workspace. Minimum 320 px.	全屏智能体工作台中消息与输入框的最大宽度，最小为 320 像素。
+Memory	内存
+Merge Base	合并基点
+Merge cancelled. Your draft is still open.	合并已取消，草稿仍保留在当前标签页。
+Message and Code Font	输入与代码字体
+Message and Code Size	输入与代码字号
 Missing	缺失
 Modify column	修改列
 Modify table	修改表
 Modify table…	修改表…
+More affected paths are listed in Details.	其余受影响路径见详情。
+Move Earlier	上移
+Move Later	下移
+Move to Changelist	移至变更列表
 Navigation	导航栏
+New Changelist…	新建变更列表…
+New Log Tab	新建日志标签页
+New SSH terminal	新建 SSH 终端
 New column name	新列名
 New command	新建命令
 New database	新建数据库
@@ -934,26 +1105,42 @@ New table	新建表
 New table name	新表名
 New table…	新建表…
 New type	新类型
+Next Conflict	下一个冲突
+Next File	下一个文件
 Next document	下一条文档
 Next file	下一个文件
+No Enter key will be sent.	不会发送回车键。
+No Git tasks yet	暂无 Git 任务
 No auth	无认证
+No automatic rollback.	不自动回退。
+No changes for this file	此文件没有更改
 No documents found	未找到文档
 No expiration	永不过期
+No favorites	暂无收藏
 No fields found	未找到字段
+No matching items	无匹配项
 No parameters	无参数
 No pending changes in this conversation	此会话暂无待审查的更改
 No removable constraints	没有可移除的约束
+No text differences	没有文本差异
 No writable columns to copy	没有可复制的可写列
+Non-production	非生产
+Not applied	未应用
 Not null	非空
 Number	数字
 On delete	删除时
+On failure, restore the unchanged previous version, reload it and check again.	如检查失败且文件未再次变化，恢复上个版本，重新加载并复查。
 On update	更新时
+One-way sync · Destination-only files are kept.	单向同步 · 保留仅在目标中存在的文件
 Only InnoDB tables can be dumped consistently	仅支持对 InnoDB 表进行一致性转储
+Only affects replies in the IDE panel. Defaults to a compact size unless you set the reply size.	只影响 IDE 面板中的回复。未指定回复字号时使用较小的默认字号。
 Only changes tracked in this conversation are shown. They may include manual edits.	仅显示此会话跟踪的更改，可能包含手动编辑。
 Only lossless type widening is supported	仅支持可无损扩大的列类型
 Only read-only results can be exported in full	仅只读结果支持全量导出
+Only the grouping will be removed. Files and staged changes will be kept.	只移除分组，文件和已暂存的更改都会保留。
 Open DSL in console	在控制台打开 DSL
 Open SQL as draft…	打开 SQL 草稿…
+Open a compatible Agent conversation in this project first.	请先在此项目中打开支持 IDE 工具的智能体对话。
 Open a file to explain it	请先打开要解释的文件
 Open a local preview or control a shared browser tab	打开本地预览或控制已共享的浏览器标签页
 Control characters are not supported in imports	导入数据不能包含控制字符
@@ -1108,9 +1295,131 @@ Cursors	光标位置
 Custom	自定义
 Custom answer	自填答案
 Enter a custom answer	请输入自填答案
+Open or focus terminal	打开或聚焦终端
+Other files are staged. Unstage them before continuing.	还有其他文件已暂存，请先取消暂存。
+Ours	当前版本
+PROD	生产
+Parents	父提交
+Paste blocked. Remove control characters or use a smaller selection.	已阻止粘贴，请移除控制字符或缩短所选内容。
+Paste multiple lines into this terminal?	将多行内容粘贴到此终端？
+Pasting may immediately run commands.	粘贴后可能立即执行命令。
+Pick	保留
+Prepare commit message	准备提交信息
+Preview one-way sync	预览单向同步
+Previous Conflict	上一个冲突
+Previous File	上一个文件
+Project alias	项目别名
+Project authorization	项目授权
+Project diagnostics	项目诊断
+Project diagnostics enabled	已启用项目诊断
+Project diagnostics revoked	已撤销项目诊断授权
+Publication check uses local remote-tracking refs only.	发布状态仅根据本地远端跟踪引用判断。
+Push all outgoing commits?	推送此分支所有待推送的提交？
+Push is unavailable in a shared session	协作会话中无法推送
+Queue Time	排队时间
+Read Only	只读
+Read commit details	读取提交详情
+Read current revision	读取当前版本
+Read only	只读
+Read remote configuration	读取远端配置
+Read-only diagnostics · changes require approval	只读诊断 · 变更须审批
+Read-only directory	只读目录
+Recent Commit Messages	近期提交信息
+Redact credentials and addresses before saving. Existing files are never replaced.	保存前将隐藏凭据与地址，不覆盖已有文件。
+Redacted logs · project folder	脱敏日志 · 项目子目录
+Refresh comparison revisions	刷新比较版本
+Refresh repository status	刷新仓库状态
+Regular Expression	正则表达式
+Remove from Changelist	移出变更列表
+Rename Changelist…	重命名变更列表…
+Replace conflict markers in the open file. Review the result, then save and stage it separately.	将替换当前文件中的冲突标记。请检查合并结果，再保存并暂存文件。
+Replace this file and verify its contents. Reload and rollback require separate approval.	替换文件并核验内容。重载和回退需另行审批。
+Reply Font	回复字体
+Reply Font Size	回复字号
+Repository, author, subject or hash…	仓库、作者、提交标题或哈希…
+Repository-relative file or folder…	仓库内的文件或目录…
+Requires a trusted local repository with write access.	仅支持可信且可写的本地仓库。
+Reset Conflict	重置当前冲突
+Reset columns	重置列
+Resize the side panel with the window. Turn off to choose a fixed default width.	侧栏宽度随窗口调整。关闭后可设置固定的默认宽度。
+Resolve Conflicts…	解决冲突…
+Resolve all conflicts before applying.	请先解决所有冲突。
+Resolve and stage the conflicts, then right-click a log entry to continue or abort.	解决冲突并暂存后，右键单击日志中的提交以继续或中止。
+Restore this commit	恢复此提交
+Result	合并结果
+Resume Agent requests	恢复智能体请求
+Resumed from	续传起点
+Return to original folder	回到原目录
+Revoke diagnostics for this host in all projects?	撤销所有项目对此主机的诊断授权？
+Revoke project diagnostics	撤销项目诊断授权
+Rewrite local history?	改写本地提交历史？
+Route override	覆盖分组路由
+Run Git hook	运行 Git 钩子
+Run Time	运行时间
+Running jobs	运行中的任务
+SSH and SFTP connected	SSH 与 SFTP 已连接
+SSH authentication failed. Check the host key and account.	SSH 认证失败，请检查主机公钥和账号。
+SSH connected · SFTP unavailable	SSH 已连接 · SFTP 不可用
+SSH connected, SFTP unavailable	SSH 已连接，SFTP 不可用
+SSH diagnostics	SSH 诊断
+SSH disconnected	SSH 已断开
+SSH identity changed. Verify the host before authorizing again.	SSH 身份已变化，请核实主机后重新授权。
+SSH task details	SSH 任务详情
+Same name	同名
+Save a named server with an explicit SSH account first.	请先保存服务器名称并指定 SSH 账号。
+Save changes before configuring project diagnostics.	请先保存修改，再配置项目诊断。
+Save changes in this repository before rebasing.	变基前请保存该仓库中编辑的文件。
+Save copy	保存副本
+Save the selected files and resolve conflicts before continuing.	请先保存所选文件并解决冲突。
+Save the server before configuring project diagnostics.	请先保存服务器，再配置项目诊断。
+Search history	查找历史
+Search stopped. Partial results.	已停止搜索，保留部分结果。
+Search terminal	在终端中搜索
+Select Diff Base	选择比较基准
+Select a commit to see changes	选择要查看更改的提交
 Select an answer	请选择一项
 Select at least one answer	请至少选择一项
 Interactive questions	交互式提问
+Select at least two terminals.	请至少选择两个终端。
+Select changed files first.	请先选择有更改的文件。
+Select differences	仅选差异
+Select eligible	选择所有可传输项
+Select up to 32 linear commits on the current branch, excluding the root.	请选择当前分支上不含根提交的线性历史，最多 32 个提交。
+Server overview	服务器概览
+Service or container	服务或容器
+Shallow clone boundary	已到浅克隆历史边界
+Shared with Agent	已与智能体共享
+Shelve	搁置
+Shelve Selected Changes…	搁置所选更改…
+Shelve selected files?	搁置所选文件？
+Show Merge Base	显示共同基线
+Show Project Diff	查看项目差异
+Show both panes	显示双栏
+Show in Repository Log	在仓库日志中显示
+Side by Side	并排
+Some files could not be compared	部分文件无法比较
+Source newer	源文件较新
+Stage Changelist	暂存此列表
+Stage all changes in these files?	暂存这些文件中的全部更改？
+Stage all resolutions and remove unrelated changes first.	请先暂存所有解决结果，并移除无关的暂存项。
+Stage files before committing a changelist.	提交变更列表前请先暂存文件。
+Staged changes check failed. Review whitespace and conflict markers.	已暂存更改检查失败，请检查空白和冲突标记。
+Staging Area	暂存区
+Stale	已过期
+Start Rebase	开始变基
+Started · verify state	已启动 · 待核实
+Starting directory	起始目录
+Swap panes	交换两栏
+Synchronize Scrolling	同步滚动
+System diagnostics only	仅系统诊断
+System information unavailable	无法读取系统信息
+System only	仅系统信息
+Take over · pause Agent	接手 · 暂停智能体
+Text only · validate the service separately	仅检查文本 · 需另行验证服务
+The local listening port is unavailable.	本地监听端口不可用。
+The rebase plan is invalid or out of date.	变基计划无效或已过期。
+The repository or selection changed. Check the selected files and try again.	仓库或选择已变化，请核对所选文件后重试。
+The repository, branch or remote changed. Push cancelled.	仓库、分支或远端已变更，已取消推送。
 The runtime requested an unsupported interaction. No access was granted.	运行时请求了暂不支持的交互，未授予任何权限。
 Custom Button Layout	自定义按钮布局
 Custom Commands	自定义命令
@@ -1195,7 +1504,6 @@ Enable full access for this thread	为当前会话开启完整权限
 Enable full access for this thread?	为当前会话开启完整权限？
 Restore default permissions for this thread	恢复当前会话的默认权限
 Full access requires a trusted local project that is not shared.	仅可在受信任且未共享的本地项目中开启完整权限。
-Luma Agent can run commands, change or delete files, and use MCP tools to send data or change external systems. It can access specific hosts and write to selected folders outside the project, including their contents. Without a sandbox, commands can have wider access.\n\nOnly new tool calls in this thread are affected. Deny rules, required confirmations and requests to remove sandbox limits still apply.	Luma Agent 可以执行命令、修改或删除文件，也能通过 MCP 工具发送数据或写入外部系统。它可自行访问指定网站，并写入项目外的指定目录及其子目录。未启用沙箱时，命令的访问范围可能更大。\n\n仅对当前会话后续的工具调用生效。拒绝规则和强制确认仍然有效，解除沙箱限制仍需审批。
 Default Prettier options, in the format as in package.json section for Prettier.	Prettier 的默认选项，格式与 package.json 中的 Prettier 配置相同。
 Default Speed and Usage	默认速度和用量
 Default Width	默认宽度
@@ -1566,7 +1874,6 @@ Expand Outlines With Depth	大纲展开深度
 Expand Selection	扩大选区
 Expand Subchannels	展开子频道
 Expand Terminal Card	展开终端卡片
-Expand document pane	展开文档窗格
 Expand image	放大图片
 Expanded	展开
 Expected METHOD /path followed by optional JSON on the next line	请输入请求方法和路径，下一行可填写 JSON
@@ -2626,7 +2933,6 @@ Not attached to an editor	未关联到编辑器
 Not authenticated	未验证身份
 Not supported on this platform	当前平台不支持
 Note	说明
-Note: custom tool permissions only apply to the Luma native agent and don’t extend to external agents connected through the Agent Client Protocol (ACP).	自定义工具权限仅适用于内置智能体，不适用于通过智能体客户端协议（ACP）连接的外部智能体。
 Nothing configured	尚未配置
 Nothing running	没有正在运行的任务
 Nothing staged	尚未暂存任何更改
@@ -2720,6 +3026,32 @@ Test resources	测试资源
 Inferred from path	按路径推断
 Build model	构建模型
 Generated	自动生成
+The selected files will be stored in Git stash, including staged and unstaged changes.	所选文件的已暂存和未暂存更改都会移入 Git 储藏。
+The staged resolutions will be committed.	将提交已暂存的冲突解决结果。
+The upstream is missing, changed or has diverged.	上游分支缺失、已变更或已分叉。
+Theirs	传入版本
+This branch is protected.	此分支受保护。
+This conversation	当前对话
+This folder	当前目录
+This listening port is already used by another tunnel.	其他隧道已占用此监听端口。
+This push will not set an upstream. Use Publish to set one.	这次推送不会设置上游分支。可通过“发布”设置上游。
+This rebase was started elsewhere or its state changed.	变基由其他操作发起，或其状态已变化。
+This target already exists in this group. Use a different name or edit the existing server.	组内已有相同目标，请修改名称或编辑已有服务器。
+Toggle Soft Wrap	切换自动换行
+Topological Order	拓扑顺序
+Type	类型
+Undated lines skipped	已跳过无时间戳的行
+Unreadable item skipped	已跳过无法读取的项
+Unrecognized conflict markers. Resolve this file manually.	无法识别冲突标记，请手动解决此文件的冲突。
+Update staged files	更新暂存文件
+Update the index	更新暂存区
+Use an absolute Linux path without traversal or controls.	请使用 Linux 绝对路径，不能包含目录跳转或控制字符。
+Use local time for timestamps without a time zone.	无时区的时间戳按本地时间处理。
+Uses the interface font by default.	默认使用界面字体。
+Verified servers	已验证服务器
+Verify and authorize	验证并授权
+Verify the SSH identity before granting access.	请先验证 SSH 身份，再授权。
+Verifying SSH identity…	正在验证 SSH 身份…
 Waiting for build synchronization.	正在等待构建工具同步。
 Unresolved classpath entries	未解析的类路径条目
 Unresolved module	未解析的模块
@@ -2785,14 +3117,12 @@ Open Threads Sidebar	打开会话侧栏
 Open WebUI	打开 WebUI
 Open Worktrees	打开工作树
 Open a directory first	请先打开目录
-Open a native Agent conversation to share this tab.	请先打开内置智能体会话，再共享此标签页。
 Open a project to load a thread	请先打开项目以加载会话
 Open a site or local development server	打开网站或本地开发服务器
 Open a trusted local workspace first.	请先打开受信任的本地工作区。
 Open an Agent thread to add this issue. Terminal sessions do not support drafts.	请打开智能体会话以添加此问题。终端会话不支持草稿。
 Open an editable Agent conversation in this trusted local workspace.	请先在此受信任的本地工作区中打开可编辑的智能体会话。
 Open an editable Agent draft to add this issue.	请打开可编辑的智能体草稿以添加此问题。
-Open an editable native Agent thread first	请先打开可编辑的内置智能体会话
 Open an idle, editable external ACP conversation in this trusted workspace first	请先在受信任的工作区中打开空闲且可编辑的外部 ACP 会话
 Open and reanalyze the file before applying this fix	请先打开并重新分析文件，再应用此修复
 Open as Tab	在标签页中打开
@@ -3289,7 +3619,6 @@ Restore Panels	还原面板
 Restore Selected Hunks	还原所选差异块
 Restore Tracked Files	还原已跟踪的文件
 Restore Unsaved Buffers	恢复未保存的缓冲区
-Restore document pane	还原文档窗格
 Restore previous file state when reopening.	重新打开文件时恢复上次的状态。
 Restore the default prompt?	恢复默认提示词？
 Restore window size	恢复窗口大小
@@ -3704,6 +4033,7 @@ Show Completion Documentation	显示补全文档
 Show Completions On Input	输入时显示补全
 Show Count Badge	显示数量徽标
 Show Diagnostics	显示诊断
+Show Each Directory Level	逐级显示目录
 Show Edit Predictions	显示编辑预测
 Show Edit Predictions For	显示编辑预测的范围
 Show Edit Predictions in Normal Mode	普通模式下显示编辑预测
@@ -3749,7 +4079,6 @@ Show Symbol Outline	显示符号大纲
 Show Symbols	显示符号
 Show Tab Bar	显示标签栏
 Show Tab Bar Buttons	显示标签栏按钮
-Show Table of Contents	显示目录
 Show Thread History	显示会话历史
 Show Title Bar	显示标题栏
 Show Tree View	显示树形视图
@@ -3825,7 +4154,6 @@ Show the cursor position button in the status bar.	在状态栏中显示光标�
 Show the debugger button in the status bar.	在状态栏中显示调试器按钮。
 Show the edit prediction button in the status bar.	在状态栏中显示编辑预测按钮。
 Show the file icon for a tab.	在标签页上显示文件图标。
-Show the heading navigator along the right edge of a Markdown document.	在 Markdown 文档右侧显示标题导航。
 Show the informational hover box when moving the mouse over symbols in the editor.	鼠标悬停在编辑器中的符号上时显示信息提示框。
 Show the menus in the titlebar.	在标题栏中显示菜单。
 Show the name of the active file in the status bar.	在状态栏中显示当前文件的名称。
@@ -4765,7 +5093,6 @@ Whether to allow horizontal scrolling in the project panel. When disabled, the v
 Whether to always use cmd-enter (or ctrl-enter on Linux or Windows) to send messages.	始终使用 Cmd+Enter 发送消息，在 Linux 或 Windows 上使用 Ctrl+Enter。
 Whether to automatically close JSX tags.	自动补齐 JSX 闭合标签。
 Whether to automatically enable case-sensitive search based on the search query.	根据搜索词自动决定是否区分大小写。
-Whether to automatically generate a title for Luma Agent threads using the summary model. When disabled, titles are only created when manually requested.	使用摘要模型为内置智能体会话自动生成标题。关闭后仅在手动请求时生成标题。
 Whether to automatically open Markdown files in the preview.	自动以预览模式打开 Markdown 文件。
 Whether to automatically open files after pasting or duplicating them.	粘贴文件或创建副本后自动打开文件。
 Whether to automatically open files dropped from external sources.	自动打开从外部拖入的文件。
@@ -4783,7 +5110,7 @@ Whether to enable automatic language detection in unsaved buffers.	自动检测�
 Whether to enable drag-and-drop operations in the project panel.	在项目面板中启用拖放操作。
 Whether to enable word diff highlighting in the editor. When enabled, changed words within modified lines are highlighted to show exactly what changed.	在编辑器中高亮显示修改行内发生变化的单词，便于准确查看改动。
 Whether to fetch LSP completions or not.	从语言服务器获取补全项。
-Whether to fold directories automatically and show compact folders when a directory has only one subdirectory inside.	目录内只有一个子目录时自动折叠，以紧凑形式显示文件夹。
+Show directories that contain only one subdirectory and no files in a single row, such as src/main/java. Turn this off to show each level separately.	将只有一个子目录且没有文件的中间目录合并为一行，例如 src/main/java。关闭后逐级显示目录。
 Whether to fold directories automatically when a directory contains only one subdirectory.	目录内只有一个子目录时自动折叠。
 Whether to follow-up empty Go to definition responses from the language server.	语言服务器未返回定义时，是否继续尝试查找。
 Whether to format DAP messages when adding them to debug adapter logger.	将 DAP 消息写入调试适配器日志时进行格式化。
@@ -4856,6 +5183,7 @@ Words	单词
 Words Min Length	单词最小长度
 Work with your team in realtime with collaborative editing, voice, shared notes and more.	与团队实时协作，支持共同编辑、语音通话和共享笔记等功能。
 Working Directory	工作目录
+Working Tree	工作区
 Workspace	工作区
 Workspace Layout	工作区布局
 Workspace Restoration	恢复工作区
@@ -4863,6 +5191,7 @@ Workspace closed	工作区已关闭
 Worktree	工作树
 Worktree creation is not supported in collaborative projects	协作项目不支持创建工作树
 Worktree creation was canceled	已取消创建工作树
+Worktrees	工作树
 Wrap Content	自动换行
 Wrap Guides	换行参考线
 Wrap agent-run terminal commands in an OS-level sandbox. When off, commands run with Luma's own permissions.	在操作系统级沙箱中运行智能体的终端命令。关闭后，命令将以应用自身的权限运行。
@@ -5011,9 +5340,7 @@ Remaining	剩余
 Limit	上限
 Available	可用
 Resets	重置时间
-Sign in to use ChatGPT models with Luma Agent. For the Codex runtime, choose Codex · ChatGPT in New Thread.	登录后，Luma 智能体可使用 ChatGPT 模型。要使用 Codex 原生运行时，请在新建会话时选择 Codex · ChatGPT。
 Signed in as {}	已登录为 {}
-ChatGPT models for Luma Agent	供 Luma 智能体使用的 ChatGPT 模型
 Using built-in models while loading your account’s list…	正在加载账号模型列表，暂用内置列表…
 Using the built-in model list. Availability may vary.	正在使用内置模型列表，实际可用性取决于账号。
 Sign in to ChatGPT again.	请重新登录 ChatGPT。
@@ -5159,7 +5486,6 @@ Finish typing or add text to enhance this draft.	请先完成输入或添加正�
 Remove sensitive information before enhancing.	请移除敏感信息后再强化。
 Shorten the draft and try again.	请缩短草稿后重试。
 Prompt Enhancement Model	提示词强化模型
-Choose a model to enhance drafts across threads. When unset, Luma Agent uses the current model and external agents ask you to choose one.	所有会话共用此强化模型。未指定时，内置智能体使用当前模型，外部智能体会提示你选择模型。
 No dedicated model	不指定独立模型
 The model returned an unexpected format. Original kept.	模型返回的格式不正确，已保留原稿。
 The model did not finish the rewrite. Original kept.	模型未完整返回强化结果，已保留原稿。
@@ -5912,7 +6238,7 @@ Check connections and setup for Codex, Claude Code, and OpenCode.	查看 Codex�
 Connections across all Luma windows	所有 Luma 窗口的连接状态
 Check local dependencies without starting a runtime.	只检查本地依赖，不启动运行时。
 Start a thread in a trusted local folder to connect.	在受信任的本地文件夹中新建会话即可连接。
-Codex · ChatGPT	Codex · ChatGPT
+Codex · App Server	Codex · App Server
 Claude Code · SDK	Claude Code · SDK
 OpenCode · Server	OpenCode · Server
 Codex CLI	Codex CLI
@@ -5988,7 +6314,6 @@ Composer Predictions	下一步提示词预测
 Enable Prompt Suggestions	启用提示词预测
 Show an editable suggestion after replies. Tab or Right accepts without sending. Predictions may use plan allowance or incur API charges.	回复结束后显示一条建议。按 Tab 或右方向键填入草稿，不会发送。预测可能消耗套餐额度或产生 API 费用。
 Prediction Model	预测模型
-Send recent text to this model for Luma predictions. Leave unset to use the current Luma Agent model and prevent external fallback.	选择后，Luma 会将近期对话文本交给该模型预测。留空时沿用 Luma Agent 当前模型，并停用外部会话回退。
 Prediction Reasoning Effort	预测思考强度
 Request this reasoning effort for Luma and Codex predictions when supported.	Luma 和 Codex 预测在模型支持时使用此思考强度。
 ACP Prompt Suggestions	ACP 原生预测
@@ -7158,3 +7483,732 @@ Fail never	忽略失败退出码
 Set in Maven project settings	已在 Maven 项目设置中指定
 Use a thread count such as 4, 1C or 1.5C.	请输入有效线程数，如 4、1C 或 1.5C。
 Edit Maven home	编辑 Maven 安装目录
+Use a device code	使用设备码
+Use Codex API key	使用 Codex API 密钥
+Uses the API key already configured in the Codex CLI. API usage is billed separately.	使用已在 Codex CLI 中配置的 API 密钥。API 用量单独计费。
+A Codex account change is already in progress.	正在更改 Codex 账号，请稍候。
+The Codex account changed. Reopen the session.	Codex 账号已更改，请重新打开会话。
+Codex could not verify the signed-in ChatGPT user.	Codex 无法核实当前登录的 ChatGPT 用户。
+Sign in with ChatGPT or use an API key configured in the Codex CLI. API usage is billed separately.	请使用 ChatGPT 登录，或使用已在 Codex CLI 中配置的 API 密钥。API 用量单独计费。
+Codex could not verify the ChatGPT workspace.	Codex 无法核实 ChatGPT 工作区。
+Set up an API key in the Codex CLI, then retry. API usage is billed separately.	请在 Codex CLI 中配置 API 密钥后重试。API 用量单独计费。
+Codex could not confirm sign-out. Check your account in the Codex CLI.	Codex 无法确认是否已退出登录，请在 Codex CLI 中检查账号状态。
+Codex could not confirm cancellation. Check your account in the Codex CLI.	Codex 无法确认登录是否已取消，请在 Codex CLI 中检查账号状态。
+Codex rejected device sign-in. Try signing in with your browser.	Codex 拒绝了设备码登录，请尝试通过浏览器登录。
+Codex sign-in canceled.	已取消 Codex 登录。
+Codex sign-in timed out.	Codex 登录超时。
+Codex could not verify ChatGPT sign-in.	Codex 无法验证 ChatGPT 登录状态。
+Codex could not complete ChatGPT sign-in.	Codex 未能完成 ChatGPT 登录。
+Sign in to the shared Codex account?	要登录共享的 Codex 账号吗？
+Sign out of the shared Codex account?	要退出共享的 Codex 账号吗？
+Changing sign-in affects the Codex CLI and other clients that share CODEX_HOME. Open Codex sessions may need to be reopened.	更改登录状态会影响共用 CODEX_HOME 的 Codex CLI 和其他客户端。可能需要重新打开当前的 Codex 会话。
+Enter this code only at auth.openai.com. Never share it.	请只在 auth.openai.com 输入此设备码，切勿向他人透露。
+Codex sign-in	Codex 登录
+Response speed	响应速度
+Applies next turn	下一轮应用
+Requested	已请求
+Not yet confirmed	尚未确认
+Adjusted by the runtime	运行时已调整
+Last reported	上次回报
+Rerouted to	实际改用
+Some choices were reset for this model.	已重置此模型不支持的选项。
+Next turn only	仅下一轮
+Included usage	套餐内用量
+Reset credits	可用重置次数
+Spending limit reached	已达支出上限
+Spending	支出
+IDE project overview	IDE 项目概览
+Share only the indexed file count for this project with this session. No names or file contents.	仅向本会话提供当前项目的索引文件数，不提供文件名或内容。
+Result unconfirmed	结果待核实
+Temporary output may be unavailable	临时输出可能不可用
+Ask again	重新允许询问
+Each read requires approval. Access ends when the session closes.	每次读取都需要批准，关闭会话后访问权限失效。
+Current turn	当前轮次
+Plan mode	计划模式
+Sending	正在发送
+Stopping	正在停止
+The session changed. Open session details again.	会话状态已变化，请重新打开会话详情。
+Usage limit reached	已达到用量上限
+Goal budget reached	已达到目标预算
+Codex cannot verify ownership of API key history.	Codex 无法核实 API 密钥对应的历史会话归属。
+Signed out	未登录
+Review uncommitted changes?	审查未提交的更改？
+Codex will start a read-only review in this session. Model usage may be billed.	Codex 将在本会话中启动只读审查，使用模型可能产生费用。
+Restore archived thread?	恢复已归档的会话？
+Archive this thread?	归档此会话？
+Archiving closes the current Codex session.	归档将关闭当前 Codex 会话。
+Remove the last turn from Codex history?	从 Codex 历史中移除最后一轮对话？
+The last turn will be permanently removed from this conversation. Files on disk stay unchanged. Reopen the session to continue.	最后一轮对话将从本会话中永久移除。磁盘上的文件保持不变。重新打开会话后可继续。
+Remove last turn	移除最后一轮
+Save this goal in paused mode?	将此目标保存为暂停状态？
+Clear this session goal?	清除本会话的目标？
+Choose read-only permissions to start a review.	请先将权限设为只读，再启动审查。
+Session goal	会话目标
+Thread archived.	会话已归档。
+Session actions	会话操作
+Archived threads	已归档会话
+Review with Codex	用 Codex 审查
+Save paused	保存为暂停状态
+Could not load tools.	无法加载工具列表。
+Some plugin catalogs are unavailable.	部分插件目录不可用。
+Saved	已保存
+History changed. Reopen this session.	历史已变更，请重新打开此会话。
+Result unconfirmed. Reopen and verify before retrying.	操作结果尚未确认，请重新打开会话并核实后再重试。
+Signing out…	正在退出登录…
+Completion unconfirmed. Check the original session before retrying.	尚未确认本轮是否完成，请核对原会话后再重试。
+Agent commands	智能体命令
+Already attached	已包含在附件中
+Attached text exceeds 64 KiB. Select a smaller excerpt or remove an attachment.	附件文本超过 64 KiB，请缩小选区或移除附件。
+Choose the agent command, skill or IDE action from the slash menu.	请在斜杠菜单中选择智能体命令、技能或 IDE 操作。
+Collapse context preview	收起上下文预览
+Complete	完整
+Context requires one local, unshared workspace folder.	仅可在单个未共享的本地工作区目录中添加上下文。
+Finish composing text before sending.	请先确认输入法候选词再发送。
+Follow active editor	跟随当前编辑器
+IDE actions	IDE 操作
+Include editor text	附带编辑器正文
+Near cursor	光标附近
+No diagnostic details are available yet. Refresh after analysis finishes.	暂无可用的诊断详情，请在分析完成后刷新。
+Open a file in this workspace to include editor context.	请先打开此工作区中的文件，再添加编辑器上下文。
+Open a workspace folder to share context.	请先打开工作区目录再共享上下文。
+Path only	仅路径
+Pin this snapshot	固定当前快照
+Preview editor context	预览编辑器上下文
+Remove editor context	移除编辑器上下文
+Send relative path only	仅发送相对路径
+The context budget is full. Remove an attachment or use path only.	上下文预算已用完，请移除附件或仅发送路径。
+The draft changed. Review it before sending.	草稿有变动，请核对后重新发送。
+This attachment may contain credentials. Remove it before sending.	附件可能包含凭据，请移除后再发送。
+This context is private, outside the workspace or no longer available. Remove it before sending.	上下文涉及私有文件、超出工作区或已失效，请移除后再发送。
+This model cannot receive the attached content. Switch models or remove the attachment.	当前模型不支持所附内容，请切换模型或移除附件。
+Trust this workspace before sharing context.	请先信任此工作区再共享上下文。
+Unsaved	未保存
+Other sign-in methods	其他登录方式
+Local draft · Not sent	本地草稿 · 尚未发送
+Choose an agent	选择智能体
+Claude Code subscriptions use Terminal. Chat uses the configured SDK account.	个人订阅请用终端。聊天使用已配置的 SDK 账户。
+Editor context	编辑器上下文
+Turn off editor context	关闭编辑器上下文
+Include editor context	附加编辑器上下文
+Message · @ files · / commands	输入消息，@ 文件，/ 命令
+Message · @ files	输入消息，@ 文件
+Tools and connections	工具与连接
+Changes and checks	变更与检查
+Follow agent	跟随智能体
+Runtime permissions	运行时权限
+IDE tools	IDE 工具
+Ask each time	逐次询问
+Only the indexed file count can be shared. Each read needs approval, even with Full Access.	仅共享已索引文件数。即使有完全访问权限，每次读取也要单独批准。
+Last approved read	上次获准读取
+Check connection	检查连接
+Project access restricted	项目访问受限
+This account cannot read usage limits.	当前账户无权查询用量限制。
+Expired · refresh to check	已过期，请刷新
+in {minutes} min	{minutes} 分钟后
+in {hours} h	{hours} 小时后
+Latest request	最近一次请求
+Session total	会话累计
+Cached input	缓存输入
+Cache writes	写入缓存
+Last successful query	上次查询成功
+New terminal session	新建终端会话
+Agent Connections	智能体连接
+More Agents	更多智能体
+AI Assistance	AI 辅助功能
+Configure model providers for IDE assistance.	配置 IDE 辅助功能使用的模型提供商。
+Choose the model the IDE uses to improve drafts. The original text remains available.	选择用于优化草稿的模型。可以随时还原原文。
+Choose the model for IDE predictions. Leave unset to prevent external fallback.	选择 IDE 输入预测使用的模型。留空则禁用外部回退。
+Request this reasoning effort for IDE and Codex predictions when supported.	在支持时为 IDE 和 Codex 输入预测请求此推理强度。
+Run this command in new ordinary Shell threads. Agent terminals start their CLI directly.	在新建的普通 Shell 会话中运行此命令。智能体终端会直接启动命令行程序。
+Open a local project to test the connection.	打开本地项目后即可测试连接。
+Handshake succeeded	握手成功
+Test Connection	测试连接
+Check the runtime and model catalog without sending a prompt.	检查运行时和模型目录，不发送提示词。
+Chat	对话
+Codex CLI · Check sign-in	Codex CLI · 待检查登录状态
+ANTHROPIC_API_KEY · API billing	ANTHROPIC_API_KEY · 按 API 计费
+Identity and billing	身份与计费
+Runtime version	运行时版本
+Default model	默认模型
+Runtime default	运行时默认值
+Models in catalog	目录中的模型数
+Project overview · Approve each request in Chat	项目概览 · 在对话中逐次授权
+Check support on connection	连接时检查支持情况
+Project overview unavailable	项目概览不可用
+Terminal · PATH	终端 · PATH
+Terminal arguments	终端参数
+None · Direct launch	无参数 · 直接启动
+Personal subscription	个人订阅
+Use Claude Code in Terminal	请在终端中使用 Claude Code
+AI is disabled for this project.	此项目已禁用 AI。
+Install Codex CLI and add it to PATH.	请安装 Codex CLI 并加入 PATH。
+Set CODEX_HOME outside the project.	请将 CODEX_HOME 设为项目外的目录。
+Set ANTHROPIC_API_KEY to use Chat.	设置 ANTHROPIC_API_KEY 后即可使用对话。
+Install OpenCode 2 and add it to PATH.	请安装 OpenCode 2 并加入 PATH。
+Open Chat to finish SDK setup first.	请先打开对话完成 SDK 安装。
+Open a local, unshared project.	请打开未共享的本地项目。
+Open a single project folder.	请仅打开一个项目文件夹。
+Trust this project before testing the connection.	信任此项目后才能测试连接。
+Check the installation and refresh dependencies.	请检查安装情况并刷新依赖。
+Handshake failed. Check the runtime version and sign-in.	握手失败。请检查运行时版本和登录状态。
+The connection test timed out. Retry when the runtime is available.	连接测试超时。请在运行时可用后重试。
+ChatGPT · Account plan	ChatGPT · 账号套餐
+Codex API key · API billing	Codex API 密钥 · 按 API 计费
+Tests read the model catalog without sending a prompt. Manage IDE access in each Chat session.	测试只读取模型目录，不发送提示词。请在各对话中管理 IDE 访问权限。
+Read-only history	只读历史
+Unread completion	已完成，未读
+Luma Agent history is read-only. Choose an agent to start a chat.	Luma Agent 历史仅供查看。请选择智能体开始对话。
+Open a local project outside the shared session.	请在共享会话之外打开本地项目。
+Open a single project folder to use this agent.	请单独打开一个项目文件夹以使用此智能体。
+Trust this folder before connecting an agent.	连接智能体前，请先信任此文件夹。
+Personal subscription? Use Terminal.	个人订阅请使用终端。
+Install the CLI to use Terminal.	请先安装命令行工具，再使用终端。
+Advanced connections	高级连接
+Project restricted	项目受限
+Sign in required	需登录
+Connection failed	连接失败
+Install required	需安装
+Check settings	检查设置
+API key required	需 API 密钥
+No matching local history was found for this project.	没有找到与此项目匹配的本地记录。
+Workspace trust is unavailable	无法确认工作区是否可信
+An interactive terminal is required.	需要交互式终端。
+The agent terminal path must be valid Unicode.	智能体终端路径必须是有效的 Unicode 文本。
+The project changed. Open the agent terminal again.	项目已更改。请重新打开智能体终端。
+Exited with code {code}	已退出，退出码为 {code}
+Process exited	进程已退出
+This connection is no longer installed. Reinstall it or choose another agent.	此连接已卸载。请重新安装或选择其他智能体。
+Fork from the end · {folder}	从会话末尾分叉 · {folder}
+Fork after message {index} · {folder}	从第 {index} 条消息后分叉 · {folder}
+This draft is too large to hand off. Shorten it to 16 KiB or less.	交接草稿过大。请将内容缩减到 16 KiB 以内。
+Tools	工具
+Total	合计
+Input	输入
+Output	输出
+Not supported	不支持
+Read 1 file	读取 1 个文件
+Read {count} files	读取 {count} 个文件
+Review 1 file	审阅 1 个文件
+Review {count} files	审阅 {count} 个文件
+Reserved agent ID	保留的智能体标识
+Start this agent and negotiate ACP without creating a session.	启动所选智能体并协商 ACP，不创建会话。
+Snapshot	快照
+Preview attachments	预览附件
+Attachments	附件
+Custom connections	自定义连接
+Pinned	已置顶
+Unread	未读
+Agent terminal	智能体终端
+Quote in draft	引用到草稿
+View sent message	查看发送时的消息
+Edit in a new draft	在新草稿中编辑
+Working note	工作说明
+Final response	最终答复
+Copy plan	复制计划
+Test report unavailable	未提供测试报告
+Open original output	打开原始输出
+The agent did not report any checks.	智能体未上报检查结果。
+Confirm access	确认授权
+Confirm elevated access?	确认授予更高权限吗？
+Question {index} of {count}	第 {index} 题，共 {count} 题
+The agent will remember this permission for future actions.	智能体将记住这项授权，后续匹配的操作可直接执行。
+This action requests elevated access.	该操作需要更高权限。
+This address cannot be opened safely. Use the provider’s official client.	无法安全打开此地址，请使用服务商的官方客户端。
+This form is unsupported. For sign-in, use /login or the provider’s official client.	不支持此表单。登录请使用 /login 或服务商的官方客户端。
+This grant covers subsequent actions in this turn.	授权范围包含本轮后续操作。
+Use the provider’s sign-in flow. Never enter credentials in a form.	请通过服务商的官方流程登录，切勿在表单中输入凭据。
+Write access to all files	写入所有文件
+Edit in a fork	在派生会话中编辑
+Thinking summary	思考摘要
+Choose a message range	选择一段消息
+Copy through this reply	复制至此回复
+Quote through this reply	引用至此回复
+Clear message selection	清除消息选择
+No test report	没有测试报告
+Original size	原始尺寸
+Previous image	上一张图片
+Next image	下一张图片
+Copy image	复制图片
+No checks reported	未上报检查
+Reported tests	已上报的测试
+Copy safe diagnostics	复制脱敏诊断
+Clear cell selection	清除单元格选区
+Collapse code block	收起代码块
+Copy Mermaid source	复制 Mermaid 源码
+Copy as TSV	复制为 TSV
+Diagram exceeds the preview limits	图表超出预览限制
+Diagram unavailable	图表不可用
+Enlarge table	放大表格
+Expand code block	展开代码块
+Open code in editor	在编辑器中打开代码
+Restore table size	还原表格大小
+Select cells	选择单元格
+Unsupported diagram content	不支持的图表内容
+Applied	已应用
+Binary file	二进制文件
+Combined output	合并输出
+Diff preview shortened	仅预览部分差异
+File unavailable in this worktree	此工作树中无法打开该文件
+Open full output	打开完整输出
+Proposed	拟议更改
+Reverted	已撤销
+Showing the end of the output	仅显示末尾输出
+Back to latest	回到最新
+New output · Back to latest	有新内容 · 回到最新
+Unavailable on this plan	当前套餐不支持
+Disabled in preferences	偏好设置已禁用
+Extra usage is disabled	额外用量已禁用
+Network error	网络错误
+Requires a first-party API account	需要官方 API 账号
+Disabled by the runtime environment	运行环境已禁用
+Unavailable for this model	当前模型不支持
+SDK opt-in required	需在 SDK 中显式启用
+Checking availability	正在检查可用性
+Cooling down after a rate limit	触发限流，正在冷却
+Accept edits	自动接受编辑
+Deny unapproved	拒绝未批准操作
+Use Claude Code rules and ask before sensitive actions.	遵循 Claude Code 规则，执行敏感操作前询问。
+Explore and plan before making changes.	先查看项目并制定计划，暂不修改。
+Allow file edits without individual prompts.	允许修改文件，无需逐次确认。
+Deny actions that would need approval.	直接拒绝需要审批的操作。
+Let Claude Code review permission requests automatically.	由 Claude Code 自动审核权限请求。
+Claude Code has not reported any available permission modes.	Claude Code 未报告可用的权限模式。
+Reported cost	已报告费用
+Latest turn	最近一轮
+Usage by model	各模型用量
+Observed rate limit	最近观测到的限流状态
+Allowed with warning	允许使用，已触发预警
+Only reported events are shown. Personal subscription balances cannot be queried.	仅显示已上报的事件。无法查询个人订阅剩余额度。
+Claude did not submit your message. Check the model and permissions before retrying.	Claude 未发送消息。请检查模型和权限后再试。
+Dedicated user settings	专用用户设置
+Isolated	隔离
+SDK configuration	SDK 配置
+Choose which settings new Claude chats load.	选择新 Claude 对话加载的配置。
+Choose the configuration for new Claude chats	选择新 Claude 对话的配置
+Isolated ignores user and project settings. Dedicated user settings can run hooks, plugins and MCP servers, and load rules, skills and subagents from this API profile. Only enable configurations you trust. Existing chats and Terminal keep their settings.	隔离模式忽略用户和项目设置。专用用户设置可以运行钩子、插件和 MCP 服务器，也能加载此 API 身份下的规则、技能和子智能体。请只启用可信配置。已有对话和终端保持原设置。
+New terminal with IDE pairing	新建终端并配对 IDE
+IDE overview · Ask every time	IDE 概览 · 逐次询问
+Revoke pairing	撤销配对
+Share the indexed file count with Claude Terminal?	允许向 Claude 终端提供索引文件数吗？
+Variant	变体
+Agents	智能体
+Model default	模型默认值
+Model ID	模型 ID
+Input types	输入类型
+Output types	输出类型
+Faster	更快
+Slower	更慢
+Delivery	送达状态
+Delivered	已送达
+Checking delivery	正在核对送达状态
+Latest step	最近一步
+Reasoning tokens	推理令牌
+OpenCode Go · Workspace	OpenCode Go · 工作区
+OpenCode Console · Monthly budgets	OpenCode 控制台 · 每月预算
+Rolling window	滚动周期
+Monthly	每月
+Per member	每位成员
+Pooled	合并计费
+Per model	按模型
+Model set	模型合计
+All services	全部服务
+Selected models	指定模型
+Shared budget	共享预算
+Third-party plan limits are not reported by OpenCode.	OpenCode 未提供第三方套餐额度。
+This OpenCode version does not report workspace limits.	此版本的 OpenCode 未提供工作区额度。
+OpenCode workspace limits	OpenCode 工作区额度
+Wait for OpenCode to finish before changing settings.	请等待 OpenCode 完成本轮任务后再更改设置。
+Choose an available OpenCode model before sending.	请先选择可用的 OpenCode 模型再发送。
+Choose an available OpenCode agent before sending.	请先选择可用的 OpenCode 智能体再发送。
+OpenCode did not submit your message. Check the agent, model and variant before retrying.	OpenCode 未发送消息。请检查智能体、模型和变体后再试。
+Share the indexed file count with OpenCode Terminal?	允许向 OpenCode 终端提供索引文件数吗？
+OpenCode configuration is already set. Start an unpaired terminal to keep it.	已设置 OpenCode 配置。请新建普通终端会话以保留原配置。
+Not discovered	未发现
+Discovered	已发现
+Unknown session	会话来源不明
+The agent has not discovered this tool. You can preview and attach context instead.	智能体尚未发现此工具。你可以预览并附加上下文。
+The agent did not identify the calling session. Preview and attach context instead.	无法确认调用方的会话。你可以预览并附加上下文。
+Reopen this session in a trusted local folder to reconnect.	在可信的本地文件夹中重新打开会话即可重连。
+No compatible IDE connection. Preview and attach context instead.	当前连接不支持 IDE 工具。你可以预览并附加上下文。
+Change settings when the session is idle.	会话空闲时可以更改设置。
+Use current settings	使用当前设置
+Review agent settings before sending.	请先核对智能体设置，再发送消息。
+A terminal is already starting.	终端正在启动，请稍候。
+New chat session	新建对话
+Draft for {agent}	草稿发给 {agent}
+Agent chooses the fork point · {folder}	由智能体选择分叉点 · {folder}
+Share the indexed file count with Codex Terminal?	向 Codex 终端共享已索引文件数？
+This Windows launcher is not supported. Install the agent's native .exe on PATH.	无法验证此 Windows 启动器。请安装智能体原生 .exe 并将其所在目录加入 PATH。
+Session options	会话选项
+This session only	仅限本次会话
+IDE pairing is unavailable on this system.	当前系统不支持 IDE 配对。
+The CLI location changed. Open the agent terminal again.	命令行程序路径已更改。请重新打开智能体终端。
+Run project task	运行项目任务
+Review editor changes	审阅编辑器修改
+Share editor results	共享编辑器结果
+This runs project code against saved files. Unsaved changes are not included.	将运行项目代码，仅检查磁盘文件，不含未保存的修改。
+Workspace unavailable	工作区不可用
+Select code in an open editor first.	请先在编辑器中选择代码。
+Choose one selection to share.	请只选择一段代码。
+Selection unavailable	选区不可用
+Select between 1 byte and 8 KiB of code.	请选择一段不超过 8 KiB 的代码。
+Editor tools	编辑器工具
+Share one selection with this session. Review each request before it runs.	仅向此会话共享当前选区。每次请求都需确认。
+Share read-only	只读共享
+Review edits	允许提出修改
+Allow requests for text edits. Each change needs a separate approval.	允许请求修改文本，逐次预览并确认。
+Allow requests to read this selection and related symbols.	允许请求读取选区和相关符号。
+Review each change	逐次确认修改
+Block task requests	禁止请求任务
+Allow task requests	允许请求任务
+Builds and tests run project code. Each request needs separate approval.	构建和测试会执行项目代码，每次请求均需单独批准。
+Stop sharing	停止共享
+The document changed. Compare the preview and share the new selection.	文档已更改，未覆盖输入。请对比预览并重新共享。
+Recent IDE requests	最近的 IDE 请求
+Add result to draft	将结果加入草稿
+Open Git diff	打开 Git 差异
+Project overview shares only the indexed file count. Each read requires approval.	项目概览只共享已索引文件数，每次读取均需批准。
+Undo IDE edit	撤销 IDE 修改
+Undo this editor change?	撤销这次编辑器修改？
+Awaiting index	等待索引
+Editor change applied	编辑器修改已应用
+Editor change undone	编辑器修改已撤销
+Selection changed. Share it again.	选区已更改，请重新共享。
+Not available in this mode	当前模式不可用
+Task execution requires a verified unrestricted runtime.	只有运行时明确允许执行项目代码时才可请求任务。
+Review staged changes	审阅暂存变更
+Review unstaged changes	审阅未暂存变更
+Test failure	测试失败
+IDE edit	IDE 编辑
+External change	外部更改
+Latest published diagnostics	最近发布的诊断
+Shared resources	共享资源
+Review resource request	确认资源请求
+Nothing shared with this session.	此会话尚未共享资源。
+Resource request in progress	正在处理资源请求
+min left	分钟后到期
+Check the target before retrying. The operation may have completed.	操作可能已完成，请核对目标后再重试。
+Verify the outcome	请核对结果
+Check the target and operation before allowing this request.	请核对目标和操作内容，再决定是否允许本次请求。
+Browse, read, and review each command or upload	可浏览和读取，命令与上传须逐次确认
+Cannot share this tab. Check the conversation and revoke any previous browser share.	无法共享此标签页。请检查当前会话，并先撤销该会话原有的浏览器共享。
+Review screenshot	查看截图
+Only this conversation can use this share. Metadata or samples may be sent to the model provider. Changes require separate approval.	仅向此会话共享。元数据或样本可能会发送给模型服务商。每次变更均需单独确认。
+The database or conversation changed. Review access again.	数据库或会话已更改，请重新确认共享权限。
+Remove sensitive values before sharing database context.	请先移除敏感信息，再共享数据库上下文。
+Read only · Set an SSH user for commands and uploads.	只读 · 请指定 SSH 用户后再执行命令或上传文件。
+Allow requests to read text and diagnostics, enter data and click controls. Actions can change server data. Screenshots stay in this tab until you add them to a draft.	允许此会话申请读取页面文本和诊断、输入内容及点击控件。这些操作可能改变服务器数据。截图保留在此标签页，需你手动添加到草稿。
+List shared resources	列出共享资源
+Browse catalog	浏览目录
+Browse	浏览
+Run query	运行查询
+Open console	打开控制台
+Read result page	读取结果页
+Page snapshot	页面快照
+Open preview	打开预览
+Access restricted	权限受限
+Not shared	未共享
+Remote SSH file	SSH 远程文件
+Source for local review	来源仅供本机核对
+View result	查看结果
+The result is no longer available.	结果已过期，请重新获取。
+Saved result · Read-only	结果快照 · 只读
+Cancel summary	取消摘要
+Choose a target for this draft	选择草稿的接收方
+Choose an agent for new chats	为新对话选择智能体
+No safe message text is available to hand off.	没有可安全交接的消息文本。
+Review the draft before sending. No files, tool results or permissions are shared.	发送前请检查草稿。不会分享文件、工具结果或权限。
+Summarize last exchange…	总结最近一轮对话…
+Use Codex	使用 Codex
+Your previous conversations are in read-only history.	以往的会话可在只读历史中查看。
+Choose an available context summary model in AI Assistance.	请在「AI 辅助功能」中选择可用的上下文摘要模型。
+Context summary	上下文摘要
+Send the text below to {model} for a summary? Your provider may charge for this request.	将以下文本发送给 {model} 生成摘要？服务商可能会收费。
+Summarize	生成摘要
+Summary timed out. Please try again.	生成摘要超时，请重试。
+The model did not return a complete text summary.	模型未返回完整的文本摘要。
+Choose a mode offered by the connected agent.	选择已连接的智能体提供的会话模式。
+Keep a goal for this session without starting a task.	记录本次会话的目标，不启动任务。
+Maintain steps, dependencies and verification notes here.	手动维护步骤、依赖关系和验证笔记。
+Work plan	工作计划
+IDE Assistance Model	IDE 辅助模型
+Context Summary Model	上下文摘要模型
+Git Commit Message Model	Git 提交信息模型
+Choose a model in AI Assistance to use this feature.	请在「AI 辅助功能」中选择模型后使用此功能。
+Used for inline assistance and as the default for summaries and commit messages. Your provider may charge for requests.	用于行内辅助，也是摘要和提交信息的默认模型。服务商可能会收费。
+Summarize reviewed text on request. Leave unset to use the IDE assistance model.	经你确认后总结所选文本。留空时使用 IDE 辅助模型。
+Generate a commit message from the selected changes. Leave unset to use the IDE assistance model.	根据所选更改生成提交信息。留空时使用 IDE 辅助模型。
+Command restrictions inherited by shared SSH tools	共享 SSH 工具遵循的命令限制
+These rules limit shared IDE tools. Each agent controls its own tools. Sharing a resource still requires your approval.	这些规则限制共享的 IDE 工具。各智能体自行管理其工具，共享资源仍需你批准。
+Legacy session · Read-only	旧版会话 · 只读
+Original draft	原草稿
+Export Markdown…	导出 Markdown…
+Hand off draft	交接原草稿
+Tool result	工具结果
+Parent session	父会话
+Could not read the saved draft. The original was kept.	无法读取已保存的草稿，原稿已保留。
+Could not read the saved history. The original was kept.	无法读取已保存的历史，原记录已保留。
+Attach project memory to the {agent} draft?	将项目记忆添加到 {agent} 的草稿？
+Clear plan	清除计划
+Clear this plan?	清除这份计划？
+Copy this step into the empty composer for review.	将此步骤复制到空白输入框，检查后再发送。
+Could not save this plan. Keep the conversation open and try again.	计划保存失败。请保持会话打开，稍后再试。
+Create draft	创建草稿
+Edit goal	编辑目标
+Edit project memory. Share notes from a preview when needed.	编辑项目记忆。需要分享时，先预览笔记。
+Goal	目标
+Legacy conversation · Read-only	旧版会话 · 只读
+Only the draft text is shared. Provider charges may apply.	仅分享草稿文本。服务商可能会收费。
+Preview project memory	预览项目记忆
+Project memory exceeds 8 KB. Open the file and share a selection.	项目记忆超过 8 KB。请打开文件并选择要分享的内容。
+Review empty or sensitive project memory before sharing.	项目记忆为空或含敏感信息，请检查后再分享。
+The draft or memory changed. Preview it again.	草稿或项目记忆已更改，请重新预览。
+This plan is unavailable. Its saved copy has been kept.	此计划暂不可用，已保留保存的副本。
+This removes the steps and your verification notes from this conversation.	这会删除本次会话中的计划步骤和验证笔记。
+Choose Codex, Claude Code, OpenCode or an ACP connection in the workbench.	在工作台选择 Codex、Claude Code、OpenCode 或 ACP 连接。
+Open Agent Workbench	打开智能体工作台
+Read-only history is unavailable in this project.	此项目无法读取旧版会话。
+Sign in here for IDE assistance. To chat with Codex, choose Codex in New Thread.	在此登录以使用 IDE 辅助功能。要与 Codex 对话，请在新建会话时选择 Codex。
+ChatGPT models for IDE assistance	用于 IDE 辅助功能的 ChatGPT 模型
+Sensitive content hidden	已隐藏敏感内容
+8 columns · 25 rows each · 2 MiB · 15 s	8 列 · 每列 25 行 · 2 MiB · 15 秒
+A column type cannot be compared exactly in the grid.	有字段类型无法在网格中精确比较。
+Add row	新增行
+All schemas	全部架构
+All types	全部类型
+Any time	不限时间
+Auto-commit	自动提交
+Block changes and Agent access	禁止写入和智能体访问
+Block changes through this connection	禁止通过此连接写入
+CSV with headers	带表头的 CSV
+Cannot read query history	无法读取查询历史
+Cannot verify trigger permissions for grid editing.	无法验证表的触发器权限，暂不可编辑。
+Change rejected. All changes rolled back. Correct the draft or compare live values.	该行修改失败，整批已回滚。请修正草稿或比对最新数据。
+Changes committed. Refresh the page before editing again.	更改已提交，请刷新页面后再编辑。
+Check the clipboard delimiter and column count.	请检查剪贴板中的分隔符和列数。
+Check the quoted database object name	检查数据库对象名称及引号
+Choose columns	选择列
+Choose table	选择表
+Clipboard row	剪贴板行
+Close or unpin results before running this script	请先关闭结果或取消固定，再执行脚本
+Close result	关闭结果
+Commit or roll back the transaction before closing.	请先提交或回滚事务，再关闭标签。
+Committed	已提交
+Connection test canceled	连接测试已取消
+Copy error message	复制错误信息
+Copy original SQL	复制原始 SQL
+Copy selection as	复制选区为
+Copy status	复制状态
+Correct filter	修正筛选条件
+Could not copy selection	无法复制选区
+Could not count matching rows	无法统计匹配的行数
+Count matching rows on server	在服务器上统计匹配的行数
+Database, object or column	库、对象或列名
+Disabled in production	生产环境已禁用
+Discard all grid changes?	放弃网格中的全部更改？
+Discard unsent grid changes?	放弃尚未发送的表格改动？
+Duplicate row	复制为新行
+Enter all required values before review.	请先填写所有必填字段。
+Executed successfully · no result set	执行成功 · 无结果集
+Execution messages · stop on first error	执行消息 · 出错即停
+Filter history	筛选历史
+Filter query history	筛选查询历史
+Find in table contents	跨表查找内容
+Find loaded objects	查找已加载对象
+Find text is too long	查找文本过长
+Fit column to data	按内容调整列宽
+Generated, hidden or read-only columns prevent safe grid edits.	表中含有生成列、隐藏列或只读列，无法安全编辑。
+Go to SQL	定位到 SQL
+Grid changes	网格更改
+Grid changes exceed the size limit.	网格更改超过大小限制。
+Grid editing requires a base table without triggers or cascading writes.	网格编辑需要没有触发器和级联写入的基础表。
+Grid editing supports up to 64 columns for original value checks.	为核对原值，网格编辑最多支持 64 列。
+Hide column	隐藏此列
+History is disabled for production sources	生产数据源不记录查询历史
+Invalid edit	无效的编辑
+Invalid or overly complex regular expression	正则表达式无效或过于复杂
+Invalid value for this column or key.	输入值不符合列或键的约束。
+JSON with column names	带列名的 JSON
+Just now	刚刚
+Keep in draft	暂存
+Keep this draft and start a new session without running SQL	保留草稿并开启新会话，不执行 SQL
+Last 24 hours	最近 24 小时
+Last hour	最近 1 小时
+Loaded tables · May scan entire tables	已加载的表 · 可能扫描全表
+Local changes	本地更改
+Mark for deletion	标记删除
+Maximize or restore results	最大化或还原查询结果
+Next data source	下一个数据源
+No matching queries	没有匹配的查询
+Object is outside the loaded tree	对象不在已加载的目录中
+Object or column name	对象或列名
+Open matching rows	打开匹配行
+Open qualified SQL draft	打开带限定名的 SQL 草稿
+Original key not found on the reloaded page.	重新加载的页面中未找到原主键。
+Original → live · draft	原值 → 最新值 · 草稿
+Partial result	部分结果
+Paste mapping	粘贴映射
+Paste runs past this page. Add new rows explicitly.	粘贴范围超出本页，请先手动添加新行。
+Pending commit	等待提交
+Pin column	固定此列
+Pin result	固定结果
+Preview paste	预览粘贴
+Previous data source	上一个数据源
+Query completed before cancellation	取消生效前查询已完成
+Recent objects	最近使用的对象
+Reconnect console	重新连接控制台
+Redo grid change	重做网格更改
+Reload and compare	重新加载并比对
+Reloaded page	重新加载的页面
+Rename result…	重命名结果…
+Requires a separate session grant	需另行授权当前会话
+Restore column layout	恢复全部列及原顺序
+Restore in a new console without running	在新控制台中恢复，不执行查询
+Restore row	取消删除标记
+Restore this row before editing.	请先取消该行的删除标记。
+Result limit reached · Partial results	已达结果上限 · 部分结果
+Reveal in database tree	在数据库树中定位
+Revert row	还原该行
+Review account permissions on the General tab	请在常规选项卡中核对账户权限
+Review changes…	审阅更改…
+Review is too large. Stage fewer rows.	审阅内容过大，请减少暂存行数。
+Rolled back	已回滚
+Routines	函数与过程
+SQL draft	SQL 草稿
+Script stopped	脚本已中止
+Search complete	搜索完成
+Search database objects	搜索数据库对象
+Select a connected SQL database first	请先选择已连接的 SQL 数据库
+Select up to 8 columns	最多选择 8 列
+Selection · new file only	选区 · 仅新建文件
+Stop counting	停止计数
+Stop test	停止测试
+Stopped · Partial results	已停止 · 部分结果
+Submitting grid changes…	正在提交网格更改…
+Submit…	提交…
+TSV	TSV
+TSV with headers	带表头的 TSV
+Table definition changed. All changes rolled back.	表结构已变更，整批已回滚。
+The submission is still running. Wait for its outcome before making another change.	正在提交，请等待结果后再修改。
+This draft has changed. Review it before deleting.	草稿已更改，请检查后再删除。
+This page contains values that cannot be verified exactly.	本页含有无法精确核对的原值。
+This removes the local drafts and their undo history.	将移除本地草稿和撤销记录。
+This schema is outside the current tree	此架构不在当前树中
+This table has no verifiable primary key.	该表没有可验证的主键。
+Time limit reached · Partial results	已超时 · 部分结果
+Toggle multiline editor	切换多行编辑器
+Toggle query output	折叠或显示查询结果
+Transaction started	事务已开启
+Undo grid change	撤销网格更改
+Unpin column	取消固定列
+Unpin result	取消固定结果
+Use live originals	按最新原值更新草稿
+Value contains…	值包含…
+Verified · clear draft	已核对，清除草稿
+Wait for the database operation to finish before closing.	数据库操作仍在进行，请等待完成后再关闭。
+Write outcome unknown. Close without checking?	写入结果未知。未核对就关闭？
+Write outcome unknown. Reload and verify before editing.	写入结果未知，请重新加载并核对后再编辑。
+d ago	天前
+h ago	小时前
+min ago	分钟前
+Add sanitized error to Agent	将脱敏错误添加到智能体
+Another edited row already uses this key.	另一条待修改的记录已使用该主键。
+Apply filter and sort	应用筛选与排序
+Check column names and values. Use AND for up to four conditions and up to three sort columns.	请检查列名和值。用 AND 连接最多 4 个条件，可按最多 3 列排序。
+Copy original value	复制原始值
+Duplicate primary key in grid changes.	网格更改中有重复的主键。
+Empty string	空字符串
+No grid changes were sent. Check the connection and try again.	未发送网格更改，请检查连接后重试。
+Open table in new tab	在新标签页中打开表
+Preview table data	预览表数据
+Server filter · Enter to apply, Tab to complete a column, Esc to reset	服务端筛选 · Enter 应用，Tab 补全列名，Esc 还原
+Server sort · column ASC, column DESC	服务端排序 · 列名 ASC，列名 DESC
+Toggle formatted JSON	切换 JSON 格式化视图
+Use DEFAULT instead of zero for an auto-increment column.	自增列请用 DEFAULT 代替 0。
+Writing	写作
+Choose how newly opened Markdown files are displayed.	选择打开 Markdown 文件时使用的模式。
+Selected text	所选文本
+Markdown commands	Markdown 命令
+Diagrams	图表
+View and edit the Markdown source	查看和编辑 Markdown 源码
+Writing is unavailable for read-only files	只读文件无法进入写作模式
+Edit blocks in the rendered document	在排版后的文档中直接编辑段落
+Read the rendered document	阅读排版后的文档
+Show selection in source	在源码中定位选区
+Open Markdown preview to the side	在侧边打开 Markdown 预览
+File name or path:line:column	文件名或路径:行:列
+Find in Files	在文件中查找
+Include non-project items	包括非项目条目
+More results in Find in Files	在文件中查找更多结果
+No recent files	暂无最近文件
+Open in Right Split	在右侧拆分中打开
+Search Everywhere	随处搜索
+Search actions	搜索操作
+Search classes	搜索类
+Search results	搜索结果
+Search symbols	搜索符号
+Search text	搜索文本
+Select a search category	请选择搜索分类
+Text	文本
+This action is no longer available	当前无法执行此操作
+Type / to see commands	输入 / 以查看命令
+Clear history	清空历史记录
+Clear replacement	清空替换内容
+Exclude	排除
+Include	包含
+Include all	全部包含
+Insert newline	插入换行符
+Invalid regex	正则表达式无效
+No history	暂无历史记录
+No selection	未选择文本
+Preserve case	保留大小写
+Replace all	全部替换
+Replacement history	替换历史
+{} excluded	已排除 {} 处
+*.rs, *.toml, !**/target/**	*.rs, *.toml, !**/target/**
+Check the search pattern and filters	请检查搜索表达式和筛选条件
+Choose a project root	选择项目根目录
+Enter text to search	输入要查找的文本
+Except comments	排除注释
+Except comments and strings	排除注释和字符串
+Except string literals	排除字符串
+File mask	文件掩码
+Files changed. Refresh the search.	文件已变动，请刷新搜索结果。
+Go to Class	转到类
+In comments	仅注释
+In string literals	仅字符串
+Include in replacement	包含在替换范围内
+Invalid replacement	替换表达式无效
+Missing exclusion pattern	请在 ! 后输入要排除的文件模式
+No recent searches	暂无搜索记录
+Open Results in Editor	在编辑器中打开结果
+Preparing matches…	正在核对匹配项…
+Read-only or conflicting files. No replacements made.	存在只读文件或文件冲突，未执行替换。
+Read-only project	项目只读
+Remote results may be incomplete. Replace in open files.	无法确认远程结果是否完整，请在已打开的文件中替换。
+Replace in Files	在文件中替换
+Replace {count} occurrences in {files} files?	替换 {files} 个文件中的 {count} 处匹配项？
+Reset Filters	重置筛选条件
+Result limit reached. Narrow the search to replace.	已达结果上限，请缩小查找范围后再替换。
+Search stopped	搜索已停止
+Some files could not be searched. Replacement is disabled.	部分文件无法搜索，已停用替换。
+Stop searching	停止搜索
+Toggle Preview	切换预览
+{count} matches in {files} files	{files} 个文件中有 {count} 处匹配
+A case modifier requires a pattern	请在大小写修饰符后输入查找内容
+Replace in Folder…	在文件夹中替换…
+Show in Find Window	在查找窗口中显示
+No matching symbols in language servers or open files	在语言服务和已打开的文件中找不到匹配符号
+Classes, files, actions and text	类、文件、操作和文本
+Clear Search Results	清除搜索结果
+Edit Search	编辑搜索
+Find Usages	查找用法
+Maximize Panel	最大化面板
+Preview changes across files	预览多个文件中的更改
+References to the symbol at the cursor	光标所在符号的引用
+Text in the project	项目中的文本
+Find Tool Window	查找工具窗口
+Use a project-relative file mask	文件掩码请使用项目相对路径
+Indexing symbols…	正在索引符号…
+Indexing symbols {done}/{total}	正在索引符号 {done}/{total}
+Declaration changed. Search again.	声明已变动，请重新搜索。

@@ -531,6 +531,7 @@ pub struct SplittableEditor {
     workspace: WeakEntity<Workspace>,
     split_state: Entity<SplitEditorState>,
     searched_side: Option<SplitSide>,
+    pub(crate) git_comparison: bool,
     /// The preferred diff style.
     diff_view_style: DiffViewStyle,
     /// True when the current width is below the minimum threshold for split
@@ -544,6 +545,7 @@ struct LhsEditor {
     multibuffer: Entity<MultiBuffer>,
     editor: Entity<Editor>,
     was_last_focused: bool,
+    previous_gutter: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -575,12 +577,23 @@ impl SplittableEditor {
         self.lhs.is_some()
     }
 
+    pub fn with_git_comparison(mut self) -> Self {
+        self.git_comparison = true;
+        self
+    }
+
+    pub fn split_ratio(&self, cx: &App) -> Option<f32> {
+        self.is_split()
+            .then(|| self.split_state.read(cx).left_ratio())
+    }
+
     pub fn set_diff_hunk_renderer(
         &self,
         renderer: Option<Arc<dyn DiffHunkRenderer>>,
         cx: &mut Context<Self>,
     ) {
         self.rhs_editor.update(cx, |editor, cx| {
+            editor.git_comparison = self.git_comparison;
             editor.set_diff_hunk_renderer(renderer, cx);
         });
     }
@@ -625,6 +638,7 @@ impl SplittableEditor {
             editor
         });
         // TODO(split-diff) we might want to tag editor events with whether they came from rhs/lhs
+        let mut previous_preference = EditorSettings::get_global(cx).diff_view_style;
         let subscriptions = vec![
             cx.subscribe(
                 &rhs_editor,
@@ -651,6 +665,10 @@ impl SplittableEditor {
             }),
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
                 let diff_view_style = EditorSettings::get_global(cx).diff_view_style;
+                if this.git_comparison && previous_preference == diff_view_style {
+                    return;
+                }
+                previous_preference = diff_view_style;
                 if this.diff_view_style() != diff_view_style {
                     this.toggle_split(&ToggleSplitDiff, window, cx);
                     cx.notify();
@@ -681,7 +699,7 @@ impl SplittableEditor {
                     .ok();
                 if style == DiffViewStyle::Split {
                     this.update(cx, |this, cx| {
-                        this.split(window, cx);
+                        this.split_if_wide(window, cx);
                     })
                     .ok();
                 }
@@ -696,9 +714,16 @@ impl SplittableEditor {
             workspace: workspace.downgrade(),
             split_state,
             searched_side: None,
+            git_comparison: false,
             too_narrow_for_split: false,
             last_width: None,
             _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn split_if_wide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.diff_view_style == DiffViewStyle::Split && !self.too_narrow_for_split {
+            self.split(window, cx);
         }
     }
 
@@ -732,6 +757,10 @@ impl SplittableEditor {
         let lhs_editor = cx.new(|cx| {
             let mut editor =
                 Editor::for_multibuffer(lhs_multibuffer.clone(), Some(project.clone()), window, cx);
+            if self.git_comparison {
+                editor.git_comparison = true;
+                editor.set_show_gutter(false, cx);
+            }
             editor.set_number_deleted_lines(true, cx);
             editor.set_delegate_expand_excerpts(true);
             editor.set_diff_hunk_renderer(
@@ -852,11 +881,15 @@ impl SplittableEditor {
             editor: lhs_editor,
             multibuffer: lhs_multibuffer,
             was_last_focused: false,
+            previous_gutter: self.rhs_editor.read(cx).show_gutter,
             _subscriptions: subscriptions,
         };
 
         self.rhs_editor.update(cx, |editor, cx| {
             editor.set_delegate_expand_excerpts(true);
+            if self.git_comparison {
+                editor.set_show_gutter(false, cx);
+            }
             editor.buffer().update(cx, |rhs_multibuffer, cx| {
                 rhs_multibuffer.set_show_deleted_hunks(false, cx);
                 rhs_multibuffer.set_use_extended_diff_range(true, cx);
@@ -1014,6 +1047,27 @@ impl SplittableEditor {
         });
     }
 
+    pub fn set_comparison_mode(
+        &mut self,
+        split: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.diff_view_style = if split {
+            DiffViewStyle::Split
+        } else {
+            DiffViewStyle::Unified
+        };
+        if split {
+            // An explicit choice in the viewer may override the automatic
+            // narrow-window fallback until its width changes again.
+            self.split(window, cx);
+        } else {
+            self.unsplit(window, cx);
+        }
+        cx.notify();
+    }
+
     pub fn toggle_split(
         &mut self,
         _: &ToggleSplitDiff,
@@ -1155,6 +1209,9 @@ impl SplittableEditor {
         self.rhs_editor.update(cx, |rhs, cx| {
             rhs.set_on_local_selections_changed(None);
             rhs.set_delegate_expand_excerpts(false);
+            if self.git_comparison {
+                rhs.set_show_gutter(lhs.previous_gutter, cx);
+            }
             rhs.buffer().update(cx, |buffer, cx| {
                 buffer.set_show_deleted_hunks(true, cx);
                 buffer.set_use_extended_diff_range(false, cx);
@@ -4191,7 +4248,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[ignore]
     async fn test_joining_added_line_with_unmodified_line(cx: &mut gpui::TestAppContext) {
         use rope::Point;
         use unindent::Unindent as _;
@@ -4230,9 +4286,16 @@ mod tests {
 
         cx.run_until_parked();
 
-        assert_split_content(
-            &editor,
-            "
+        let before = "
+            § <no file>
+            § -----
+            aaa
+            bbb
+            ccc
+            ddd
+            eee"
+        .unindent();
+        let separate = "
             § <no file>
             § -----
             aaa
@@ -4240,58 +4303,8 @@ mod tests {
             § spacer
             § spacer
             eee"
-            .unindent(),
-            "
-            § <no file>
-            § -----
-            aaa
-            bbb
-            ccc
-            ddd
-            eee"
-            .unindent(),
-            &mut cx,
-        );
-
-        buffer.update(cx, |buffer, cx| {
-            buffer.edit([(Point::new(1, 3)..Point::new(2, 0), "")], None, cx);
-        });
-
-        cx.run_until_parked();
-
-        assert_split_content(
-            &editor,
-            "
-            § <no file>
-            § -----
-            aaa
-            § spacer
-            § spacer
-            § spacer
-            NEWeee"
-                .unindent(),
-            "
-            § <no file>
-            § -----
-            aaa
-            bbb
-            ccc
-            ddd
-            eee"
-            .unindent(),
-            &mut cx,
-        );
-
-        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
-        diff.update(cx, |diff, cx| {
-            diff.recalculate_diff_sync(&buffer_snapshot, cx);
-        });
-
-        cx.run_until_parked();
-
-        assert_split_content(
-            &editor,
-            "
+        .unindent();
+        let joined = "
             § <no file>
             § -----
             aaa
@@ -4299,18 +4312,32 @@ mod tests {
             § spacer
             § spacer
             § spacer"
-                .unindent(),
-            "
-            § <no file>
-            § -----
-            aaa
-            bbb
-            ccc
-            ddd
-            eee"
-            .unindent(),
-            &mut cx,
-        );
+            .unindent();
+        assert_split_content(&editor, separate.clone(), before.clone(), &mut cx);
+
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::new(1, 3)..Point::new(2, 0), "")], None, cx);
+        });
+        cx.run_until_parked();
+
+        // The line being edited must stay aligned with the start of the
+        // replacement while the new diff is pending and when it arrives.
+        assert_split_content(&editor, joined.clone(), before.clone(), &mut cx);
+        let recalculate = |cx: &mut VisualTestContext| {
+            let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+            diff.update(cx, |diff, cx| {
+                diff.recalculate_diff_sync(&snapshot, cx);
+            });
+            cx.run_until_parked();
+        };
+        recalculate(&mut cx);
+        assert_split_content(&editor, joined, before.clone(), &mut cx);
+
+        buffer.update(cx, |buffer, cx| {
+            assert!(buffer.undo(cx).is_some());
+        });
+        recalculate(&mut cx);
+        assert_split_content(&editor, separate, before, &mut cx);
     }
 
     #[gpui::test]

@@ -87,7 +87,7 @@ pub(super) fn spawn_stdio(
     let builder = ShellBuilder::new(&Shell::System, cfg!(windows))
         .non_interactive()
         .literal_args();
-    let mut child = builder.build_std_command(Some(path.clone()), &arguments);
+    let mut child = builder.build_std_command(Some(path), &arguments);
     if let Some(cwd) = project.read_with(cx, |project, cx| {
         client::LocalProxy::apply_to_env(project.is_local(), &mut environment, cx);
         if project.is_local() {
@@ -104,11 +104,7 @@ pub(super) fn spawn_stdio(
     let stdout = child.stdout.take().context("Failed to take stdout")?;
     let stdin = child.stdin.take().context("Failed to take stdin")?;
     let stderr = child.stderr.take().context("Failed to take stderr")?;
-    log::debug!(
-        "Spawning external agent server: {:?}, {:?}",
-        path,
-        arguments
-    );
+    log::debug!("Spawning external agent server");
     log::trace!("Spawned (pid: {})", child.id());
 
     let debug_log = AcpDebugLog::default();

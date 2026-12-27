@@ -474,7 +474,9 @@ impl Request {
                         .is_some_and(|version| version.starts_with("3.")),
                 "Disabling maven.config requires an installed Apache Maven 3 distribution"
             );
-            command.env("MAVEN_BASEDIR", home.to_owned());
+            // get_program borrows the same command that env needs to mutate.
+            let launcher_base = home.to_path_buf();
+            command.env("MAVEN_BASEDIR", launcher_base);
         } else {
             command.env("MAVEN_BASEDIR", base);
         }

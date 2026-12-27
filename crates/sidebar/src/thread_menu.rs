@@ -11,8 +11,7 @@ enum MarkdownDestination {
 struct ThreadMarkdown {
     target: ThreadMenuTarget,
     workspace: WeakEntity<Workspace>,
-    closed_project: Option<ProjectGroupKey>,
-    live_thread: Option<WeakEntity<AcpThread>>,
+    live_thread: WeakEntity<AcpThread>,
 }
 
 impl ThreadMarkdown {
@@ -29,20 +28,11 @@ impl ThreadMarkdown {
             return;
         };
         let title = metadata.display_title().to_string();
-        let markdown = if let Some(thread) = self.live_thread.as_ref().and_then(WeakEntity::upgrade)
+        let markdown = if let Some(thread) = self.live_thread.upgrade()
             && thread.read(cx).session_id() == &self.target.session_id
+            && !is_legacy_thread(&metadata)
         {
-            Task::ready(anyhow::Ok(thread.read(cx).to_markdown(cx)))
-        } else if metadata.agent_id.as_ref() == ZED_AGENT_ID.as_ref() {
-            let load = ThreadStore::global(cx).update(cx, |store, cx| {
-                store.load_thread(self.target.session_id.clone(), cx)
-            });
-            cx.background_spawn(async move {
-                let Some(thread) = load.await? else {
-                    anyhow::bail!(ui::t("The thread is no longer available."));
-                };
-                Ok(thread.to_markdown())
-            })
+            thread.read(cx).to_markdown(cx)
         } else {
             Sidebar::show_thread_title_toast(
                 workspace,
@@ -52,10 +42,8 @@ impl ThreadMarkdown {
             return;
         };
         let target = workspace.downgrade();
-        let closed_project = self.closed_project.clone();
         window
             .spawn(cx, async move |cx| {
-                let markdown = markdown.await?;
                 anyhow::ensure!(
                     !markdown.trim().is_empty(),
                     ui::t("No messages recorded yet")
@@ -64,27 +52,6 @@ impl ThreadMarkdown {
                     cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(markdown)))?;
                     return Ok(());
                 }
-                // A saved conversation may belong to a closed worktree or a different host.
-                // Never put its contents into the unrelated project that happens to be active.
-                let workspace = if let Some(project) = closed_project {
-                    cx.update(|window, cx| {
-                        let Some(multi) = window.root::<MultiWorkspace>().flatten() else {
-                            return Task::ready(Err(anyhow::anyhow!(ui::t(
-                                "The thread is no longer available."
-                            ))));
-                        };
-                        Sidebar::open_thread_workspace(
-                            &multi,
-                            metadata.folder_paths().clone(),
-                            &project,
-                            window,
-                            cx,
-                        )
-                    })?
-                    .await?
-                } else {
-                    workspace
-                };
                 cx.update(|window, cx| {
                     if let Some(multi) = window.root::<MultiWorkspace>().flatten() {
                         if !multi
@@ -172,7 +139,25 @@ impl Sidebar {
                 sidebar,
                 thread_id,
                 session_id,
+                agent_id: metadata.agent_id.clone(),
             };
+            if is_legacy_thread(metadata) {
+                let title = metadata.display_title();
+                let paths = metadata.folder_paths().clone();
+                return menu
+                    .context(owner.read(cx).focus_handle.clone())
+                    .header(ui::t("Read-only history"))
+                    .item(
+                        ContextMenuEntry::new(ui::t("Open Thread as Markdown"))
+                            .icon(IconName::FileMarkdown)
+                            .handler(target.handler(move |sidebar, metadata, window, cx| {
+                                sidebar.open_thread_entry(metadata, &thread_workspace, window, cx);
+                            })),
+                    )
+                    .submenu_with_icon(ui::t("Copy"), IconName::Copy, move |menu, _, _| {
+                        copy_menu(menu, title.clone(), &paths, None)
+                    });
+            }
             let workspace = match &thread_workspace {
                 ThreadEntryWorkspace::Open(workspace) => Some(workspace.clone()),
                 ThreadEntryWorkspace::Closed { .. } => None,
@@ -185,25 +170,17 @@ impl Sidebar {
                 .and_then(|panel| panel.read(cx).conversation_view_for_id(&thread_id, cx));
             let root = view.and_then(|view| view.read(cx).root_thread_view());
             let live_thread = root.as_ref().map(|root| root.read(cx).thread.downgrade());
-            let is_native = metadata.agent_id.as_ref() == ZED_AGENT_ID.as_ref();
             let title = metadata
                 .title_override
                 .clone()
                 .or_else(|| root.as_ref()?.read(cx).thread.read(cx).title())
                 .unwrap_or_else(|| metadata.display_title());
             let markdown = workspace
-                .clone()
-                .or_else(|| owner.read(cx).active_workspace(cx))
-                .filter(|_| live_thread.is_some() || is_native)
-                .map(|workspace| ThreadMarkdown {
+                .as_ref()
+                .zip(live_thread)
+                .map(|(workspace, live_thread)| ThreadMarkdown {
                     target: target.clone(),
                     workspace: workspace.downgrade(),
-                    closed_project: match &thread_workspace {
-                        ThreadEntryWorkspace::Closed {
-                            project_group_key, ..
-                        } => Some(project_group_key.clone()),
-                        ThreadEntryWorkspace::Open(_) => None,
-                    },
                     live_thread,
                 });
             let owner = owner.read(cx);
@@ -222,23 +199,6 @@ impl Sidebar {
                         RenameTarget::Thread(thread_id),
                     ));
                 }
-            }
-            if is_native {
-                let workspace = workspace.as_ref().map(Entity::downgrade);
-                let session_id = target.session_id.clone();
-                menu = menu.item(
-                    ContextMenuEntry::new(ui::t("Regenerate Thread Title"))
-                        .icon(IconName::RefreshTitle)
-                        .handler(target.handler(move |sidebar, metadata, _, cx| {
-                            sidebar.regenerate_thread_title(
-                                &session_id,
-                                thread_id,
-                                metadata.folder_paths().clone(),
-                                workspace.as_ref().and_then(WeakEntity::upgrade),
-                                cx,
-                            );
-                        })),
-                );
             }
             menu = menu
                 .submenu_with_icon(ui::t("Copy"), IconName::Copy, {
@@ -322,6 +282,7 @@ struct ThreadMenuTarget {
     sidebar: WeakEntity<Sidebar>,
     thread_id: ThreadId,
     session_id: acp::SessionId,
+    agent_id: AgentId,
 }
 
 impl ThreadMenuTarget {
@@ -330,7 +291,9 @@ impl ThreadMenuTarget {
             .read(cx)
             .entry(self.thread_id)
             .filter(|metadata| {
-                !metadata.archived && metadata.session_id.as_ref() == Some(&self.session_id)
+                !metadata.archived
+                    && metadata.agent_id == self.agent_id
+                    && metadata.session_id.as_ref() == Some(&self.session_id)
             })
             .cloned()
     }

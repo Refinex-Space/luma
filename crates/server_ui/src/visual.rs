@@ -10,24 +10,45 @@ use std::{
 #[test]
 #[ignore = "requires macOS Metal, LUMA_SSH_FIXTURE_DIR and VISUAL_TEST_OUTPUT_DIR"]
 fn servers_visual() -> Result<()> {
-    run_preview(false)
+    run_preview(Preview::Files)
 }
 
 #[test]
-#[ignore = "requires an isolated loopback SSH fixture accepting random UUIDs for Bearer and LUMA_SSH_ASKPASS_EXE"]
+#[ignore = "requires an isolated loopback SSH fixture with a random password for Bearer and LUMA_SSH_ASKPASS_EXE"]
 fn password_login_and_agent_access() -> Result<()> {
-    run_preview(true)
+    run_preview(Preview::Password)
 }
 
-fn run_preview(password_login: bool) -> Result<()> {
-    let fixture = PathBuf::from(env::var("LUMA_SSH_FIXTURE_DIR")?);
+#[test]
+#[ignore = "requires macOS Metal and VISUAL_TEST_OUTPUT_DIR"]
+fn isolated_ssh_resource_review() -> Result<()> {
+    run_preview(Preview::Subsystem)
+}
+
+enum Preview {
+    Files,
+    Password,
+    Subsystem,
+}
+
+fn run_preview(preview: Preview) -> Result<()> {
     let output = PathBuf::from(env::var("VISUAL_TEST_OUTPUT_DIR")?);
     std::fs::create_dir_all(&output)?;
     let directory = tempfile::Builder::new()
         .prefix("luma-preview-")
         .tempdir_in("/tmp")?;
     let root = directory.path().canonicalize()?;
-    let mut host = ops_integration::fixture_host(&fixture, &root)?;
+    let fixture = match preview {
+        Preview::Subsystem => None,
+        _ => Some(PathBuf::from(env::var("LUMA_SSH_FIXTURE_DIR")?)),
+    };
+    let mut host = if let Some(fixture) = &fixture {
+        ops_integration::fixture_host(fixture, &root)?
+    } else {
+        let data = root.join("data");
+        ensure!(paths::set_custom_data_dir(data.to_str().context("test data")?) == &data);
+        Host::parse("deploy@isolated.example")?
+    };
     host.name = "Web API".into();
     host.directory = "/home/deploy/logs".into();
     host.group = "Staging".into();
@@ -104,9 +125,9 @@ fn run_preview(password_login: bool) -> Result<()> {
     });
     cx.foreground_executor().block_test(load)?;
     let viewport = if narrow {
-        size(px(860.), px(620.))
+        size(px(1280.), px(800.))
     } else {
-        size(px(1480.), px(900.))
+        size(px(1920.), px(1080.))
     };
     let window = cx.open_window(viewport, |window, cx| {
         let workspace = cx.new(|cx| Workspace::new(None, project, app, window, cx));
@@ -117,11 +138,24 @@ fn run_preview(password_login: bool) -> Result<()> {
         workspace.update(cx, |workspace, cx| {
             add_to_workspace(workspace, window, cx);
             workspace.focus_panel::<ServerPanel>(window, cx);
+            workspace.left_dock().update(cx, |dock, cx| {
+                dock.resize_panel_sizes(
+                    Some(px(if narrow { 260. } else { 360. })),
+                    None,
+                    window,
+                    cx,
+                );
+            });
         });
         workspace
     })?;
     let handle = window.into();
-    cx.simulate_window_scale_factor_change(handle, 1.);
+    let scale = if env::var_os("LUMA_SSH_VISUAL_HIDPI").is_some() {
+        2.
+    } else {
+        1.
+    };
+    cx.simulate_window_scale_factor_change(handle, scale);
     let screenshot = |cx: &mut HeadlessAppContext, name: &str| {
         capture(cx, handle, &output.join(format!("{prefix}-{name}.png")))
     };
@@ -132,7 +166,115 @@ fn run_preview(password_login: bool) -> Result<()> {
     pump(&mut cx, |cx| registry.read(cx).loaded)?;
     ensure!(cx.update(|cx| cx.theme().appearance.is_light()) == light);
     ensure!(panel.read_with(&cx, |panel, cx| panel.initial_local(cx)) == local);
-    if password_login {
+    if matches!(preview, Preview::Subsystem) {
+        let directory = root.join("staging");
+        std::fs::create_dir(&directory)?;
+        let mut command = tokio::process::Command::new("/usr/libexec/sftp-server");
+        command.current_dir(&directory).env_clear();
+        let endpoint = cx.foreground_executor().block_test(Tokio::spawn_result(
+            &cx,
+            Endpoint::connect(command, host.session_id(), "fixture".into()),
+        ))?;
+        ensure!(endpoint.home() == directory);
+        panel.update(&mut cx, |panel, cx| {
+            panel.temporary.push(host.clone());
+            panel.links.insert(
+                host.id,
+                Link {
+                    host: host.clone(),
+                    configuration: host.session_id(),
+                    generation: Uuid::new_v4(),
+                    session: transport::Session::subsystem_fixture()?,
+                    endpoint,
+                },
+            );
+            cx.notify();
+            anyhow::Ok(())
+        })?;
+        let agent = init_agent(&mut cx, handle, &workspace)?;
+        let target = cx.update(|cx| agent_ui::resource_target(&workspace, cx))?;
+        screenshot(&mut cx, "before-share")?;
+        cx.update_window(handle, |_, window, cx| {
+            ops_integration::choose_server(&workspace, target.thread_id(), window, cx)
+        })?;
+        cx.run_until_parked();
+        let list = cx.update(|cx| {
+            ops_integration::dispatch_fixture(&target, serde_json::json!({"action":"list"}), cx)
+        });
+        let servers = cx.foreground_executor().block_test(list)?;
+        let reference = servers["resources"][0]["reference"]
+            .as_str()
+            .context("missing reference")?;
+        let draft = agent
+            .read_with(&cx, |panel, cx| {
+                panel.editor_text(panel.active_thread_id(cx)?, cx)
+            })
+            .context("missing draft")?;
+        ensure!(draft.contains(reference) && !draft.contains(&host.target()));
+        screenshot(&mut cx, "shared")?;
+        for (name, request) in [
+            (
+                "command",
+                serde_json::json!({"action":"execute","command":"uptime","reference":reference}),
+            ),
+            (
+                "upload",
+                serde_json::json!({"action":"upload","local_path":"release","reference":reference}),
+            ),
+        ] {
+            let task = cx.update(|cx| ops_integration::dispatch_fixture(&target, request, cx));
+            pump(&mut cx, |cx| ops::review_text(&workspace, cx).is_some())?;
+            screenshot(&mut cx, name)?;
+            ensure!(cx.update(|cx| ops::answer_review(&workspace, false, cx)));
+            ensure!(
+                cx.foreground_executor()
+                    .block_test(task)
+                    .expect_err("declined")
+                    .to_string()
+                    == "denied"
+            );
+        }
+        ensure!(!directory.join("release").exists());
+        cx.update_window(handle, |_, window, cx| {
+            share_selection(
+                workspace.downgrade(),
+                ops::SelectionSource::File {
+                    server: host.target(),
+                    path: "/srv/web-api/logs/events.log".into(),
+                },
+                "worker ready\npassword=synthetic\nrequest complete".into(),
+                window,
+                cx,
+            );
+        })?;
+        cx.run_until_parked();
+        let body = cx
+            .update(|cx| ops::review_text(&workspace, cx))
+            .context("selection review")?;
+        ensure!(
+            body.contains("worker ready")
+                && !body.contains(&host.target())
+                && !body.contains("synthetic")
+                && !body.contains("/srv/")
+        );
+        screenshot(&mut cx, "selection")?;
+        ensure!(cx.update(|cx| ops::answer_review(&workspace, true, cx)));
+        cx.run_until_parked();
+        let attached = agent
+            .read_with(&cx, |agent, cx| {
+                agent.editor_text(agent.active_thread_id(cx)?, cx)
+            })
+            .context("approved selection")?;
+        ensure!(
+            attached.contains(&body)
+                && !attached.contains(&host.target())
+                && !attached.contains("/srv/")
+        );
+        panel.update(&mut cx, |panel, cx| panel.disconnect(host.id, cx));
+        return Ok(());
+    }
+    let fixture = fixture.context("missing fixture")?;
+    if matches!(preview, Preview::Password) {
         return password_preview(&mut cx, handle, workspace, panel, host, screenshot);
     }
     screenshot(&mut cx, "empty")?;
@@ -155,6 +297,27 @@ fn run_preview(password_login: bool) -> Result<()> {
     pump(&mut cx, |cx| !registry.read(cx).saving)?;
     ensure!(registry.read_with(&cx, |registry, _| registry.catalog.hosts.len()) == 2);
     screenshot(&mut cx, "groups")?;
+    if env::var_os("LUMA_SSH_VISUAL_SCALE").is_some() {
+        registry.update(&mut cx, |state, cx| {
+            state.catalog.hosts.extend((0..1000).map(|number| Host {
+                name: format!("knowledge-{number:04}"),
+                address: format!("service-{number}.invalid"),
+                group: "Staging".into(),
+                user: "deploy".into(),
+                production: number % 5 == 0,
+                ..Host::default()
+            }));
+            cx.notify();
+        });
+        screenshot(&mut cx, "thousand")?;
+        cx.update_window(handle, |_, window, cx| {
+            panel.read(cx).search.clone().update(cx, |editor, cx| {
+                editor.set_text("knowledge-0950", window, cx)
+            });
+        })?;
+        screenshot(&mut cx, "search")?;
+        return Ok(());
+    }
     panel.update(&mut cx, |panel, cx| {
         panel.folded.insert(host.group.clone());
         cx.notify();
@@ -313,6 +476,11 @@ fn run_preview(password_login: bool) -> Result<()> {
     })
     .context("First session did not list its home folder")?;
     screenshot(&mut cx, "terminal")?;
+    tab.update(&mut cx, |tab, cx| tab.toggle_overview(cx));
+    let begin = Instant::now();
+    pump(&mut cx, |_| begin.elapsed() >= Duration::from_millis(1800))?;
+    screenshot(&mut cx, "overview")?;
+    tab.update(&mut cx, |tab, cx| tab.toggle_overview(cx));
     let initial = tab.read_with(&cx, |tab, _| tab.generation);
     tab.update(&mut cx, |tab, cx| tab.disconnect(cx));
     screenshot(&mut cx, "disconnected")?;
@@ -430,6 +598,18 @@ fn run_preview(password_login: bool) -> Result<()> {
     pump(&mut cx, |_| ready.get())?;
     ensure!(queue.read_with(&cx, |queue, _| queue.active_for(&host.session_id())));
     screenshot(&mut cx, "queue")?;
+    if env::var_os("LUMA_SSH_VISUAL_TRANSFERS").is_some() {
+        let preview_id = Queue::visual_submit(&queue, &root, &mut cx)?;
+        pump(&mut cx, |cx| queue.read(cx).visual_scanned(preview_id))?;
+        screenshot(&mut cx, "queue-conflicts")?;
+        queue.update(&mut cx, |queue, cx| {
+            queue.visual_select_differences(preview_id, cx)
+        })?;
+        screenshot(&mut cx, "queue-differences")?;
+        let recovered_id = Queue::visual_restore(&queue, preview_id, &root, &mut cx)?;
+        screenshot(&mut cx, "queue-recovery")?;
+        queue.update(&mut cx, |queue, cx| queue.visual_clear(recovered_id, cx));
+    }
     review_operation(
         &mut cx,
         handle,
@@ -447,7 +627,7 @@ fn run_preview(password_login: bool) -> Result<()> {
     cx.update_window(handle, |_, window, cx| {
         let menu = ServerPanel::host_menu(panel.clone(), host.id, window, cx)
             .context("Missing host menu")?;
-        ensure!(panel.read(cx).grants.contains_key(&host.id));
+        ensure!(panel.read(cx).grants.keys().any(|(id, _)| *id == host.id));
         menu.update(cx, |menu, cx| {
             menu.select_first(&menu::SelectFirst, window, cx);
             for _ in 0..6 {
@@ -470,6 +650,84 @@ fn run_preview(password_login: bool) -> Result<()> {
         "Reused existing file tab: {}. Stale revoke kept access revoked: {revoked}",
         first == reopened
     );
+    if env::var_os("LUMA_SSH_VISUAL_WORKSPACE").is_some() {
+        cx.update_window(handle, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.configure_diagnostics(host.id, window, cx)
+            });
+        })?;
+        cx.run_until_parked();
+        ensure!(
+            cx.update_window(handle, |_, window, cx| workspace
+                .update(cx, |workspace, cx| workspace.has_active_modal(window, cx)))?,
+            "project access dialog missing"
+        );
+        screenshot(&mut cx, "diagnostics")?;
+        cx.update_window(handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.hide_modal(window, cx));
+            ops::permissions::show_verified(panel.clone(), window, cx);
+        })?;
+        screenshot(&mut cx, "verified")?;
+        cx.update_window(handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.hide_modal(window, cx);
+                workspace.set_agent_mode(false, window, cx);
+            });
+            panel.update(cx, |panel, cx| {
+                panel.terminal(host.clone(), None, false, window, cx)
+            });
+        })?;
+        pump(&mut cx, |cx| !panel.read(cx).terminal_pending(host.id))?;
+        let first_shell = panel
+            .read_with(&cx, |state, cx| {
+                state.live_terminals(host.id, cx).into_iter().next()
+            })
+            .context("first live shell")?;
+        cx.update_window(handle, |_, window, cx| {
+            first_shell.update(cx, |tab, cx| tab.new_tab(true, window, cx));
+        })?;
+        pump(&mut cx, |cx| !panel.read(cx).terminal_pending(host.id))?;
+        let second_shell = panel
+            .read_with(&cx, |state, cx| {
+                state
+                    .live_terminals(host.id, cx)
+                    .into_iter()
+                    .find(|other| other != &first_shell)
+            })
+            .context("second live shell")?;
+        ensure!(
+            workspace.read_with(&cx, |state, _| state
+                .pane_for_item_id(first_shell.entity_id())
+                != state.pane_for_item_id(second_shell.entity_id())),
+            "shells must be in separate panes"
+        );
+        first_shell.update(&mut cx, |tab, cx| {
+            tab.test_input("printf 'first-session\\n'\r", cx)
+        });
+        second_shell.update(&mut cx, |tab, cx| {
+            tab.test_input("printf 'second-session\\n'\r", cx)
+        });
+        pump(&mut cx, |cx| {
+            first_shell
+                .read(cx)
+                .test_output(cx)
+                .contains("first-session")
+                && second_shell
+                    .read(cx)
+                    .test_output(cx)
+                    .contains("second-session")
+        })?;
+        ensure!(first_shell.read_with(&cx, |tab, cx| {
+            !tab.test_output(cx).contains("second-session")
+        }));
+        screenshot(&mut cx, "split")?;
+        cx.update_window(handle, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.connect(host.clone(), true, window, cx)
+            });
+        })?;
+        screenshot(&mut cx, "terminal-files")?;
+    }
     panel.update(&mut cx, |panel, cx| panel.disconnect(host.id, cx));
     Ok(())
 }
@@ -526,7 +784,9 @@ fn password_preview(
         })?
     };
     let key = host.credential_key();
-    let value = Uuid::new_v4().to_string();
+    let value = zeroize::Zeroizing::new(std::fs::read_to_string(
+        PathBuf::from(env::var_os("LUMA_SSH_FIXTURE_DIR").context("fixture")?).join("password"),
+    )?);
     respond(cx, &value)?;
     pump(cx, |cx| {
         panel.read(cx).terminals.iter().any(|(id, tab)| {
@@ -612,22 +872,13 @@ fn password_preview(
     ensure!(panel.read_with(cx, |panel, _| panel.links.is_empty()
         && panel.grants.is_empty()
         && panel.pending.is_empty()));
+    let target = cx.update(|cx| agent_ui::resource_target(&workspace, cx))?;
     let submit = |input, cx: &mut HeadlessAppContext| {
-        cx.update(|cx| {
-            let (events, _) = agent::ToolCallEventStream::test();
-            let project = workspace.read(cx).project().entity_id();
-            (cx.global::<agent::SshBridge>().0)(
-                project,
-                thread,
-                serde_json::from_value(input).expect("SSH input"),
-                events,
-                cx,
-            )
-        })
+        cx.update(|cx| ops_integration::dispatch_fixture(&target, input, cx))
     };
     let list = serde_json::json!({"action":"list"});
     let before = submit(list.clone(), cx);
-    ensure!(cx.foreground_executor().block_test(before).is_err());
+    ensure!(cx.foreground_executor().block_test(before)?["resources"] == serde_json::json!([]));
     dispatch(cx, Box::new(menu::Confirm))?;
     ensure!(
         panel.read_with(cx, |panel, _| panel.pending.contains_key(&host.id)
@@ -637,16 +888,13 @@ fn password_preview(
     pump(cx, |cx| !panel.read(cx).pending.contains_key(&host.id))?;
     cx.run_until_parked();
     ensure!(
-        panel.read_with(cx, |panel, _| panel.grants.contains_key(&host.id)),
+        panel.read_with(cx, |panel, _| panel.grants.contains_key(&(host.id, thread))),
         "No access granted"
     );
     let after = submit(list.clone(), cx);
-    let output = cx
-        .foreground_executor()
-        .block_test(after)
-        .map_err(anyhow::Error::msg)?;
-    let servers: serde_json::Value = serde_json::from_str(&output)?;
-    let id = servers["untrusted_servers"][0]["server_id"]
+    let servers = cx.foreground_executor().block_test(after)?;
+    ensure!(!servers.to_string().contains(&host.target()));
+    let id = servers["resources"][0]["reference"]
         .as_str()
         .context("Missing grant")?;
     let draft = agent
@@ -654,23 +902,24 @@ fn password_preview(
             panel.editor_text(panel.active_thread_id(cx)?, cx)
         })
         .context("Missing draft")?;
-    ensure!(draft.contains(id) && draft.contains(&host.target()) && !draft.contains(&value));
+    ensure!(
+        draft.contains(id) && !draft.contains(&host.target()) && !draft.contains(value.as_str())
+    );
     let command = submit(
-        serde_json::json!({"action":"execute","server_id":id,"command":"whoami"}),
+        serde_json::json!({"action":"execute","reference":id,"command":"whoami"}),
         cx,
     );
-    let output = cx
-        .foreground_executor()
-        .block_test(command)
-        .map_err(anyhow::Error::msg)?;
-    ensure!(serde_json::from_str::<serde_json::Value>(&output)?["untrusted_stdout"] == "Bearer\n");
+    pump(cx, |cx| ops::review_text(&workspace, cx).is_some())?;
+    ensure!(cx.update(|cx| ops::answer_review(&workspace, true, cx)));
+    let output = cx.foreground_executor().block_test(command)?;
+    ensure!(output["untrusted_stdout"] == "Bearer\n");
     keychain.assert_reads(&[&key, &key, &key, &key]);
     screenshot(cx, "server-added")?;
     cx.update_window(handle, |_, window, cx| {
         ops_integration::choose_server(&workspace, thread, window, cx)
     })?;
     let revoked = submit(list, cx);
-    ensure!(cx.foreground_executor().block_test(revoked).is_err());
+    ensure!(cx.foreground_executor().block_test(revoked)?["resources"] == serde_json::json!([]));
     panel.update(cx, |panel, cx| panel.disconnect(host.id, cx));
 
     let waiting = keychain.defer_read(&key);
@@ -680,7 +929,7 @@ fn password_preview(
     pump(cx, |_| keychain.state.lock().reads.len() == 5)?;
     cx.update_window(handle, |_, window, cx| {
         agent.update(cx, |agent, cx| {
-            agent.activate_new_thread(true, agent_ui::AgentThreadSource::AgentPanel, window, cx)
+            ops_integration::open_fixture_thread(agent, window, cx)
         })
     })?;
     cx.run_until_parked();
@@ -700,12 +949,11 @@ fn init_agent(
     handle: AnyWindowHandle,
     workspace: &Entity<Workspace>,
 ) -> Result<Entity<agent_ui::AgentPanel>> {
-    use agent_ui::{AgentPanel, AgentThreadSource};
+    use agent_ui::AgentPanel;
     let agent = cx.update_window(handle, |_, window, cx| {
-        agent::ThreadStore::init_global(cx);
-        agent_ui::thread_metadata_store::ThreadMetadataStore::init_global(cx);
+        agent_ui::test_support::init_resource_draft(cx);
         agent_ui::terminal_thread_metadata_store::TerminalThreadMetadataStore::init_global(cx);
-        language_model::LanguageModelRegistry::test(cx);
+
         workspace.update(cx, |workspace, cx| {
             workspace.set_random_database_id();
             let agent = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
@@ -715,7 +963,7 @@ fn init_agent(
     })?;
     cx.update_window(handle, |_, window, cx| {
         agent.update(cx, |panel, cx| {
-            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx)
+            ops_integration::open_fixture_thread(panel, window, cx)
         });
     })?;
     cx.run_until_parked();
@@ -729,10 +977,11 @@ fn review_operation(
     file: &Path,
 ) -> Result<()> {
     use agent_ui::AgentPanel;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     init_agent(cx, handle, workspace)?;
     let thread = cx.update(|cx| agent_ui::ssh_thread_id(workspace, cx))?;
+    let target = cx.update(|cx| agent_ui::resource_target(workspace, cx))?;
     cx.update_window(handle, |_, window, cx| {
         ops_integration::choose_server(workspace, thread, window, cx)
     })?;
@@ -742,24 +991,15 @@ fn review_operation(
             workspace.close_panel::<AgentPanel>(window, cx);
         })
     })?;
-    let submit = |input: Value, cx: &mut HeadlessAppContext| {
-        let input = serde_json::from_value(input).expect("valid SSH input");
-        cx.update(|cx| {
-            let (events, _) = agent::ToolCallEventStream::test();
-            let project = workspace.read(cx).project().entity_id();
-            (cx.global::<agent::SshBridge>().0)(project, thread, input, events, cx)
-        })
+    let submit = |input, cx: &mut HeadlessAppContext| {
+        cx.update(|cx| ops_integration::dispatch_fixture(&target, input, cx))
     };
     let list = submit(json!({"action":"list"}), cx);
-    let response = cx
-        .foreground_executor()
-        .block_test(list)
-        .map_err(anyhow::Error::msg)?;
-    let servers: Value = serde_json::from_str(&response)?;
+    let servers = cx.foreground_executor().block_test(list)?;
     let command = format!("mkdir -m 700 /home/deploy/preview-{}", Uuid::new_v4());
     let task = submit(
         json!({
-            "action":"execute","server_id":servers["untrusted_servers"][0]["server_id"],"command":command
+            "action":"execute","reference":servers["resources"][0]["reference"],"command":command
         }),
         cx,
     );
@@ -775,6 +1015,7 @@ fn review_operation(
 }
 
 fn capture(cx: &mut HeadlessAppContext, handle: AnyWindowHandle, file: &Path) -> Result<()> {
+    let start = Instant::now();
     for _ in 0..3 {
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
@@ -783,6 +1024,11 @@ fn capture(cx: &mut HeadlessAppContext, handle: AnyWindowHandle, file: &Path) ->
             window.simulate_next_frame(cx);
         })?;
     }
+    eprintln!(
+        "{} three frames {:?} (including GPUI dispatch)",
+        file.display(),
+        start.elapsed()
+    );
     cx.capture_screenshot(handle)?.save(file)?;
     Ok(())
 }

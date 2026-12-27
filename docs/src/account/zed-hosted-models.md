@@ -238,4 +238,4 @@ Start a new thread for each distinct task to keep context focused.
 
 ## Tool Calls {#tool-calls}
 
-Models can use [tools](../ai/tools.md) to interface with your code, search the web, and perform other useful functions.
+Selecting a hosted model for [IDE assistance](../ai/agent-settings.md#feature-specific-models) doesn't give it access to [IDE tools](../ai/tools.md). Choose a [chat runtime](../ai/native-runtimes.md) to request a project operation and review its permissions.

@@ -22,7 +22,7 @@ struct Signal {
 
 impl Signal {
     fn check(&self, session: &Session) -> TransferResult<()> {
-        if !session.active() {
+        if !session.target_is_current() {
             return Err(t(STALE));
         }
         if self.cancelled.load(Ordering::Acquire) {
@@ -512,6 +512,21 @@ impl Console {
     }
 
     pub(super) fn export_page(&mut self, format: Format, cx: &mut Context<Self>) {
+        self.export_cells(format, None, cx)
+    }
+
+    pub(super) fn export_selection(&mut self, format: Format, cx: &mut Context<Self>) {
+        if let Some(area) = self.selected_area() {
+            self.export_cells(format, Some(area), cx);
+        }
+    }
+
+    fn export_cells(
+        &mut self,
+        format: Format,
+        area: Option<crate::console::grid::Area>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(page) = self.page.clone().filter(|page| self.current_page(page, cx)) else {
             return;
         };
@@ -530,10 +545,17 @@ impl Console {
         cx.spawn(async move |view, cx| {
             let result = async {
                 let name = file_name(&format);
-                let bytes = cx
+                let (bytes, count) = cx
                     .background_spawn({
                         let page = page.clone();
-                        async move { file_bytes(&page, engine, &format) }
+                        async move {
+                            let selected = area
+                                .map(|area| area.project(&page, false).ok_or_else(|| t(STALE)))
+                                .transpose()?;
+                            let export = selected.as_ref().unwrap_or(&page);
+                            file_bytes(export, engine, &format)
+                                .map(|bytes| (bytes, export.rows.len() as u64))
+                        }
                     })
                     .await?;
                 signal.check(&session)?;
@@ -564,7 +586,7 @@ impl Console {
                     publish(file, &path, &signal, &session)
                 })
                 .await?;
-                Ok(Some(page.rows.len() as u64))
+                Ok(Some(count))
             }
             .await;
             view.update(cx, |view, cx| view.finish_export(result, cx))

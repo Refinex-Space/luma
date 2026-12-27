@@ -1,13 +1,13 @@
-use agent::{
-    ToolPermissionDecision,
-    java_mcp::{Client, Grant, LIFE, Listener, PAIR_TIMEOUT},
-};
 use agent_settings::AgentSettings;
 use anyhow::{Result, ensure};
 use futures::FutureExt as _;
 use gpui::{
     App, AsyncWindowContext, ClipboardItem, Context, PromptButton, PromptLevel, Task, WeakEntity,
     actions,
+};
+use ide_ai::{
+    ToolPermissionDecision,
+    java_mcp::{Client, Grant, LIFE, Listener, PAIR_TIMEOUT},
 };
 use project::trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent};
 use settings::{Settings as _, SettingsStore};

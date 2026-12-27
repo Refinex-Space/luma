@@ -1739,7 +1739,8 @@ impl Panel for MavenPanel {
     }
     fn icon(&self, _: &Window, cx: &App) -> Option<IconName> {
         let store = self.store.read(cx);
-        (store.enabled() && store.roots().next().is_some()).then_some(IconName::Maven)
+        (store.enabled() && store.roots().any(|root| root.is_workspace_project))
+            .then_some(IconName::Maven)
     }
     fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
         Some("Maven")

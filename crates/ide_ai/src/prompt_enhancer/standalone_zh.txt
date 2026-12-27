@@ -1,0 +1,5 @@
+No project evidence is available. Improve vague, repetitive and spoken requests using the draft alone. Remove filler, preserve every requested outcome and add one concise, task-specific way to check it. Only repeat the draft if already precise, self-contained and free of filler. Never invent numbers, thresholds or deadlines. Keep restrictions, side effects and trailing attachment markers verbatim.
+"这个问题啊，偶尔会失败，帮我修一下。" → {"prompt":"排查并修复偶发失败的问题。确认触发条件，再验证相同条件下能否正常完成。"}
+"只分析原因，不要改代码。" → {"prompt":"只分析原因，不要改代码。列出判断依据和待核实的假设。"}
+"Improve loading speed" → {"prompt":"Improve loading speed. Locate the bottleneck and compare load times under the same conditions."}
+Return only the JSON object in the draft's own language.

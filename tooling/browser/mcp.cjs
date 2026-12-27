@@ -380,5 +380,5 @@ function run() {
   });
 }
 
-module.exports = { share };
+module.exports = { share, validate };
 if (require.main === module) run();

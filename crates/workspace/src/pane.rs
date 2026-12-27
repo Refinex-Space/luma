@@ -1,7 +1,7 @@
 use crate::{
     CloseWindow, NewCenterTerminal, NewFile, NewTerminal, OpenInTerminal, OpenOptions,
-    OpenTerminal, OpenVisible, SplitDirection, ToggleFileFinder, ToggleProjectSymbols, ToggleZoom,
-    Workspace, WorkspaceItemBuilder, ZoomIn, ZoomOut,
+    OpenTerminal, OpenVisible, SplitDirection, ToggleFileFinder, ToggleZoom, Workspace,
+    WorkspaceItemBuilder, ZoomIn, ZoomOut,
     agent_workspace::AgentToolTab,
     focus_follows_mouse::FocusFollowsMouse as _,
     invalid_item_view::InvalidItemView,
@@ -2073,6 +2073,19 @@ impl Pane {
             }
 
             for item_to_close in items_to_close {
+                if let Some(decision) = cx.update(|window, cx| {
+                    item_to_close
+                        .is_dirty(cx)
+                        .then(|| item_to_close.confirm_close(window, cx))
+                        .flatten()
+                })? {
+                    if decision.await {
+                        pane.update_in(cx, |pane, window, cx| {
+                            pane.remove_item(item_to_close.item_id(), false, true, window, cx);
+                        })?;
+                    }
+                    continue;
+                }
                 let mut should_close = true;
                 let mut should_save = true;
                 if save_intent == SaveIntent::Close {
@@ -2899,6 +2912,14 @@ impl Pane {
         self.activate_item(index, true, true, window, cx);
     }
 
+    fn tab_background(&self, selected: bool, window: &Window, cx: &App) -> Option<gpui::Hsla> {
+        if cx.theme().is_luma() {
+            (selected && !self.has_focus(window, cx)).then_some(cx.theme().colors().background)
+        } else {
+            Workspace::agent_surface_background(&self.workspace, cx)
+        }
+    }
+
     fn tab_icon_element(
         &self,
         item: &dyn ItemHandle,
@@ -2924,7 +2945,7 @@ impl Pane {
         };
 
         let knockout_item_color =
-            if let Some(background) = Workspace::agent_surface_background(&self.workspace, cx) {
+            if let Some(background) = self.tab_background(is_active, window, cx) {
                 background
             } else if is_active {
                 cx.theme().colors().tab_active_background
@@ -2974,7 +2995,7 @@ impl Pane {
                 detail: Some(detail),
                 selected: is_active,
                 preview: is_preview,
-                deemphasized: !self.has_focus(window, cx),
+                deemphasized: !cx.theme().is_luma() && !self.has_focus(window, cx),
                 max_title_len: Some(MAX_TAB_TITLE_CHARS),
                 truncate_title_middle: false,
             },
@@ -3031,7 +3052,7 @@ impl Pane {
         let capability = item.capability(cx);
         let can_toggle_read_only = item.read_only_toggle_buffer(cx).is_some();
         let tab = Tab::new(ix)
-            .background(Workspace::agent_surface_background(&self.workspace, cx))
+            .background(self.tab_background(is_active, window, cx))
             .position(if is_first_item {
                 TabPosition::First
             } else if is_last_item {
@@ -4569,9 +4590,12 @@ fn default_render_tab_bar_buttons(
                             .separator()
                             .action(
                                 ui::t("Search Project"),
-                                DeploySearch::default().boxed_clone(),
+                                zed_actions::search::FindInFiles.boxed_clone(),
                             )
-                            .action(ui::t("Search Symbols"), ToggleProjectSymbols.boxed_clone())
+                            .action(
+                                ui::t("Search Symbols"),
+                                zed_actions::search::FindSymbol.boxed_clone(),
+                            )
                             .separator()
                             .action(ui::t("New browser tab"), OpenBrowser.boxed_clone())
                             .action(ui::t("New Terminal"), NewTerminal::default().boxed_clone())

@@ -155,6 +155,160 @@ async fn identical_names_never_select_or_authorize_another_source() -> Result<()
 }
 
 #[tokio::test]
+async fn agent_call_and_share_end_independently_of_the_ide_connection() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let directory = tempdir()?;
+    let target = sqlite(&directory.path().join("session.sqlite"))?;
+    let parent = Session::new(target, Grant::None);
+    let first = parent.share(Grant::Data)?;
+    let second = parent.share(Grant::Metadata)?;
+    let audit = directory.path().join("audit");
+    let live = Arc::new(AtomicBool::new(true));
+    let call = first.for_call(Arc::new({
+        let live = live.clone();
+        move || live.load(Ordering::Acquire)
+    }))?;
+    let pending = Request::prepare(
+        call,
+        agent(1),
+        Operation::Query("CREATE TABLE stale_write(id INTEGER)".into()),
+        audit.clone(),
+    )
+    .await?;
+    live.store(false, Ordering::Release);
+    assert!(pending.execute(Zeroizing::default(), true).await.is_err());
+    let events = fs::read_to_string(&audit)?;
+    assert!(events.lines().any(|line| line.ends_with("revoked")));
+    assert!(!events.contains("approved-dispatch"));
+    assert!(first.active() && second.active() && parent.active());
+    first.close();
+    assert!(!first.active() && second.active() && parent.active());
+    let objects = Request::prepare(
+        second.clone(),
+        agent(2),
+        Operation::Catalog {
+            filter: String::new(),
+            cursor: 0,
+        },
+        audit,
+    )
+    .await?
+    .execute(Zeroizing::default(), false)
+    .await?;
+    assert!(objects.rows.is_empty());
+    parent.close();
+    assert!(!second.active());
+    Ok(())
+}
+
+#[test]
+fn sharing_a_database_branch_tracks_both_connections_without_granting_its_peers() -> Result<()> {
+    for engine in [Engine::Mysql, Engine::Mariadb] {
+        let root = Session::new(source(engine, String::new()), Grant::None);
+        assert!(root.share(Grant::Data).is_err());
+        let branch = root.database_probe("first".into())?;
+        let grant = branch.share(Grant::Data)?;
+        assert_eq!(grant.source().database, "first");
+        assert_eq!(grant.configured_source(), root.source());
+        assert_eq!(branch.grant(), Grant::None);
+        branch.close();
+        assert!(root.active() && !grant.active());
+        let second = root.database_probe("second".into())?;
+        assert_eq!(second.grant(), Grant::None);
+        let second_share = second.share(Grant::Metadata)?;
+        root.close();
+        assert!(!second.active() && !second_share.active());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn redis_metadata_never_authorizes_keys_even_via_catalog() -> Result<()> {
+    let directory = tempdir()?;
+    let parent = Session::new(source(Engine::Redis, "0".into()), Grant::None);
+    let metadata = parent.share(Grant::Metadata)?;
+    let audit = directory.path().join("audit");
+    for operation in [
+        Operation::Catalog {
+            filter: "books:*".into(),
+            cursor: 0,
+        },
+        Operation::Describe("books:1".into()),
+        Operation::Browse {
+            object: "books:1".into(),
+            offset: 0,
+        },
+        Operation::Query("SCAN 0".into()),
+        Operation::Query("GET books:1".into()),
+        Operation::Query("SET books:1 example".into()),
+    ] {
+        assert!(
+            Request::prepare(metadata.clone(), agent(1), operation, audit.clone())
+                .await
+                .is_err()
+        );
+    }
+    Request::prepare(metadata, agent(1), Operation::Query("DBSIZE".into()), audit).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_replacement_invalidates_grant_and_pending_approval() -> Result<()> {
+    let directory = tempdir()?;
+    let target = directory.path().join("shared.sqlite");
+    let retained = directory.path().join("original.sqlite");
+    let replacement = directory.path().join("other.sqlite");
+    let open = |path| -> Result<Service> {
+        Ok(Service {
+            session: Session::new(sqlite(path)?, Grant::Data),
+            secret: Zeroizing::default(),
+            audit: directory.path().join("audit"),
+        })
+    };
+    let original = open(&target)?;
+    let other = open(&replacement)?;
+    for database in [&original, &other] {
+        database
+            .manual("CREATE TABLE probe (marker INTEGER)")
+            .await?;
+    }
+    let pending = original
+        .prepare(
+            agent(1),
+            Operation::Query("INSERT INTO probe VALUES (73)".into()),
+        )
+        .await?;
+    fs::rename(&target, &retained)?;
+    fs::rename(&replacement, &target)?;
+    let result = pending.execute(Zeroizing::default(), true).await;
+    let read = Operation::Query("SELECT marker FROM probe".into());
+    let stale_read = original.prepare(agent(1), read.clone()).await;
+    for path in [&target, &retained] {
+        let current = Session::new(
+            source(Engine::Sqlite, path.to_string_lossy().into_owned()),
+            Grant::None,
+        );
+        let rows = Request::prepare(current, Actor::User, read.clone(), original.audit.clone())
+            .await?
+            .execute(Zeroizing::default(), false)
+            .await?;
+        assert!(
+            rows.rows.is_empty(),
+            "a different database received the approved write"
+        );
+    }
+    assert!(result.is_err() && stale_read.is_err());
+    fs::rename(&target, &replacement)?;
+    fs::rename(&retained, &target)?;
+    assert!(!original.session.target_is_current());
+    Ok(())
+}
+
+#[tokio::test]
 async fn loss_of_audit_storage_blocks_an_already_prepared_write() -> Result<()> {
     let directory = tempdir()?;
     let service = Service {
@@ -489,7 +643,7 @@ async fn sqlite_large_catalog_and_result_budget() -> Result<()> {
     )
     .await?;
     seed.execute("BEGIN").await?;
-    for index in 0..1000 {
+    for index in 0..10_000 {
         seed.execute(format!("CREATE VIEW view_{index:04} AS SELECT * FROM books").as_str())
             .await?;
     }
@@ -558,7 +712,7 @@ async fn sqlite_large_catalog_and_result_budget() -> Result<()> {
     }
     samples.sort();
     println!(
-        "SQLite, 1001 objects, 100000 rows, 200/page, 10 reads. Catalog {catalog_time:?}, median {:?}, max {:?}, largest first Agent sample {max_context} bytes",
+        "SQLite, 10001 objects, 100000 rows, 200/page, 10 reads. Catalog {catalog_time:?}, median {:?}, max {:?}, largest first Agent sample {max_context} bytes",
         samples
             .get(4)
             .zip(samples.get(5))

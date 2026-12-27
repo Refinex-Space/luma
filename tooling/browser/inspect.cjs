@@ -4,13 +4,26 @@ const { createHash, randomUUID } = require('node:crypto');
 
 // These functions are also installed in a private Chromium world. Keep them
 // self-contained and pass user data only as CDP arguments, never as source.
-function redact(text, limit = 256) {
+function redact(text, limit = 256, preserveSyntax = false) {
   if (typeof text !== 'string') return '';
-  const sample = text.slice(0, limit + 256);
-  if (/password|passwd|cookie|secret|authorization|token|api[_-]?key|bearer|private key|[a-z0-9_+-]{24,}|(?:\d[ -]?){13,}|https?:\/\/[^\s/]*@/i.test(sample)) {
+  const sample = text.slice(0, limit + 256).replace(/[\0-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
+  if (/password|passwd|cookie|secret|authorization|token|api[_-]?key|bearer|private key|[a-z0-9_+-]{24,}|(?:\d[ -]?){13,}|[a-z][a-z\d+.-]*:\/\/[^\s/]*@/i.test(sample)) {
     return '[redacted]';
   }
-  return sample.replace(/[?#][^\s]*/g, '').replace(/\s+/g, ' ').trim().slice(0, limit);
+  return (preserveSyntax ? sample : sample.replace(/[?#][^\s]*/g, '')).replace(/\s+/g, ' ').trim().slice(0, limit);
+}
+
+// User-authored notes and development paths stay intact in the IDE. Only
+// project their safe fields when responding to a shared client.
+function sharedResult(value, key) {
+  if (Array.isArray(value)) return value.map(item => sharedResult(item));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, sharedResult(item, name)]));
+  }
+  if (typeof value !== 'string') return value;
+  if (key === 'ref' && /^[0-9a-f-]{36}-\d+$/.test(value)) return value;
+  if (key === 'file' && /^(?:[A-Za-z]:)?\//.test(value)) value = value.split('/').at(-1);
+  return redact(value, 2048, key === 'selector');
 }
 
 function safeUrl(raw) {
@@ -998,7 +1011,8 @@ module.exports = function createInspector(contents) {
         if (start !== documentId) throw new Error('Page changed.');
         return value;
       };
-      return authorized ? perform() : feedback.handle(request, perform);
+      if (!authorized) return feedback.handle(request, perform);
+      return request.action === 'screenshot' ? perform() : perform().then(sharedResult);
     });
     previous = result.then(() => {}, () => {});
     return result;

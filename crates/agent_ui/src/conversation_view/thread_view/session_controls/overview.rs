@@ -174,16 +174,22 @@ impl ThreadView {
     ) -> Stateful<Div> {
         let thread = self.thread.read(cx);
         let connection = thread.connection();
-        let native = self.as_native_thread(cx);
         let selected = |category| {
             self.config_options_view
                 .as_ref()
                 .and_then(|config| config.read(cx).selected_label(category))
         };
         let capabilities = self.session_capabilities.read();
+        let catalog = agent_servers::NativeCatalog::for_thread(&self.thread, cx);
+        let open_code = catalog
+            .as_ref()
+            .and_then(|catalog| catalog.open_code.as_ref());
         let mode = selected(acp_v2::SessionConfigOptionCategory::Mode)
+            .or_else(|| {
+                let mode = catalog.as_ref()?.claude_mode.as_deref()?;
+                Some(agent_servers::NativeCatalog::claude_mode_label(mode).to_owned())
+            })
             .or_else(|| self.current_mode_id(cx).map(|mode| mode.to_string()));
-        let changed = thread.action_log().read(cx).changed_buffers(cx).count();
         let pending = self.message_queue.len();
         let mut panel = content
             .child(self.session_identity(cx))
@@ -192,20 +198,78 @@ impl ThreadView {
                 |panel, effort| panel.child(Self::session_row(ui::t("Reasoning"), effort)),
             )
             .when_some(mode, |panel, mode| {
-                let profile = native.as_ref().and_then(|_| {
-                    let id = agent_settings::AgentProfileId(mode.as_str().into());
-                    AgentSettings::get_global(cx)
-                        .profiles
-                        .get(&id)
-                        .map(|profile| {
-                            crate::profile_selector::profile_display_name(&id, &profile.name)
-                                .to_string()
-                        })
-                });
-                panel.child(Self::session_row(ui::t("Mode"), profile.unwrap_or(mode)))
+                if open_code.is_some() {
+                    return panel.child(Self::labeled_session_row(
+                        "session-agent",
+                        ui::t("Agent"),
+                        mode,
+                    ));
+                }
+                panel.child(Self::session_row(ui::t("Mode"), mode))
             })
+            .when_some(
+                catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.open_code_model.as_ref()),
+                |panel, model| {
+                    panel
+                        .child(Self::labeled_session_row(
+                            "session-provider",
+                            ui::t("Provider"),
+                            model.provider_id.clone(),
+                        ))
+                        .when_some(model.model_id.as_ref(), |panel, id| {
+                            panel.child(Self::labeled_session_row(
+                                "session-model-id",
+                                ui::t("Model ID"),
+                                id.clone(),
+                            ))
+                        })
+                        .when_some(
+                            selected(acp_v2::SessionConfigOptionCategory::ModelConfig),
+                            |panel, variant| {
+                                panel.child(Self::labeled_session_row(
+                                    "session-variant",
+                                    ui::t("Variant"),
+                                    variant,
+                                ))
+                            },
+                        )
+                        .when_some(model.context_window, |panel, size| {
+                            panel.child(Self::labeled_session_row(
+                                "session-window",
+                                ui::t("Context window"),
+                                ui::utils::format_number_with_commas(size.into()),
+                            ))
+                        })
+                        .when(!model.input.is_empty(), |panel| {
+                            panel.child(Self::labeled_session_row(
+                                "session-input",
+                                ui::t("Input types"),
+                                model.input.join(", "),
+                            ))
+                        })
+                        .when(!model.output.is_empty(), |panel| {
+                            panel.child(Self::labeled_session_row(
+                                "session-output",
+                                ui::t("Output types"),
+                                model.output.join(", "),
+                            ))
+                        })
+                },
+            )
+            .when_some(
+                catalog.as_ref().and_then(|catalog| catalog.delivery),
+                |panel, delivery| {
+                    panel.child(Self::labeled_session_row(
+                        "session-delivery",
+                        ui::t("Delivery"),
+                        delivery.to_owned(),
+                    ))
+                },
+            )
             .child(div().px_1p5().child(self.render_enhancement_settings(cx)));
-        if native.is_none() && agent_servers::NativeProvider::from_id(&self.agent_id).is_none() {
+        if agent_servers::NativeProvider::from_id(&self.agent_id).is_none() {
             let features = [
                 (connection.supports_load_session(), ui::t("History")),
                 (connection.supports_resume_session(), ui::t("Resume")),
@@ -235,18 +299,31 @@ impl ThreadView {
         };
         panel
             .children(self.session_workspace(cx))
-            .when(changed > 0, |panel| {
-                panel.child(
-                    Self::detail_action(
-                        "session-changes",
-                        IconName::FileDiff,
-                        ui::t("Review Changes"),
-                        changed.to_string(),
-                        IconName::ArrowUpRight,
+            .child(
+                h_flex()
+                    .px_1p5()
+                    .justify_between()
+                    .child(
+                        Label::new(ui::t("Follow agent"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
                     )
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenAgentDiff), cx)),
+                    .child(self.render_follow_toggle(cx)),
+            )
+            .when_some(
+                selected(acp_v2::SessionConfigOptionCategory::Speed),
+                |panel, speed| panel.child(Self::session_row(ui::t("Response speed"), speed)),
+            )
+            .when_some(catalog, |panel, catalog| {
+                panel.child(
+                    div()
+                        .px_1p5()
+                        .text_ui_sm(cx)
+                        .text_color(cx.theme().colors().text_muted)
+                        .child(gpui::text!(catalog.configuration)),
                 )
             })
+            .children(self.session_operations(&details.operations, cx))
             .when(pending > 0, |panel| {
                 panel.child(
                     Self::detail_action(
@@ -312,6 +389,32 @@ impl ThreadView {
                     }))
             })
             .children(self.session_sources(details, cx))
+    }
+
+    pub(super) fn render_change_actions(
+        &self,
+        content: Stateful<Div>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let capabilities = self.session_capabilities.read();
+        let thread = self.thread.read(cx);
+        let changed = thread.action_log().read(cx).changed_buffers(cx).count();
+        content
+            .child(Self::section_heading(ui::t("Changes and checks"), cx))
+            .children(self.session_workspace(cx))
+            .children(self.session_facts(cx))
+            .when(changed > 0, |panel| {
+                panel.child(
+                    Self::detail_action(
+                        "session-changes",
+                        IconName::FileDiff,
+                        ui::t("Review Changes"),
+                        changed.to_string(),
+                        IconName::ArrowUpRight,
+                    )
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenAgentDiff), cx)),
+                )
+            })
             .child(Self::section_heading(ui::t("Quick actions"), cx))
             .children(
                 [

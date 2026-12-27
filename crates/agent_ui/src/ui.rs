@@ -1,23 +1,72 @@
-mod end_trial_upsell;
 mod mention_crease;
-mod sandbox_status_tooltip;
 mod session_notice;
 mod terminal_tool_header;
 mod undo_reject_toast;
 
-pub use end_trial_upsell::*;
 pub use language_model_selector::{
     ModelSelectorFooter, ModelSelectorHeader, ModelSelectorListItem, ModelSelectorTooltip,
 };
 pub use mention_crease::*;
-pub use sandbox_status_tooltip::*;
 pub use session_notice::*;
 pub use terminal_tool_header::*;
 pub use undo_reject_toast::*;
 
 use acp_thread::AgentDescriptionFormat;
-use gpui::{App, ElementId, SharedString};
-use ui::{ButtonLike, IconButton, TintColor, Tooltip, prelude::*};
+use editor::{Editor, EditorElement, EditorStyle};
+use gpui::{App, ElementId, Entity, SharedString, TextStyle};
+use settings::Settings as _;
+use theme_settings::ThemeSettings;
+use ui::{IconButton, Tooltip, prelude::*};
+
+pub(crate) fn placeholder_color(background: gpui::Hsla, cx: &App) -> gpui::Hsla {
+    ui::utils::ensure_minimum_contrast(cx.theme().colors().text_placeholder, background, 60.)
+}
+
+pub(crate) fn render_query_input(
+    editor: &Entity<Editor>,
+    has_error: bool,
+    background: gpui::Hsla,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme().colors();
+    let (color, use_syntax) = if has_error {
+        (Color::Error.color(cx), false)
+    } else {
+        (theme.text, true)
+    };
+
+    let settings = ThemeSettings::get_global(cx);
+
+    let text_style = TextStyle {
+        color,
+        font_family: settings.ui_font.family.clone(),
+        font_features: settings.ui_font.features.clone(),
+        font_fallbacks: settings.ui_font.fallbacks.clone(),
+        font_size: rems(0.875).into(),
+        font_weight: settings.ui_font.weight,
+        line_height: relative(1.3),
+        ..TextStyle::default()
+    };
+    let mut style = EditorStyle {
+        background,
+        local_player: cx.theme().players().local(),
+        text: text_style,
+        ..EditorStyle::default()
+    };
+    if use_syntax {
+        style.syntax = cx.theme().syntax().clone();
+    }
+    EditorElement::new(editor, style).with_placeholder_color(placeholder_color(background, cx))
+}
+
+pub(crate) fn control_label(background: gpui::Hsla, cx: &App) -> Color {
+    let muted = cx.theme().colors().text_muted;
+    if ui::utils::calculate_contrast_ratio(muted, background) >= 4.5 {
+        Color::Muted
+    } else {
+        Color::Default
+    }
+}
 
 pub(crate) fn tool_status_color(color: Color, cx: &App) -> Color {
     Color::Custom(ui::utils::ensure_minimum_contrast(
@@ -59,42 +108,6 @@ pub(crate) fn fast_mode_button(id: impl Into<ElementId>, enabled: bool, cx: &App
         .size(ButtonSize::Medium)
         .tab_index(0isize)
         .icon_color(color)
-}
-
-pub(crate) fn thinking_effort_trigger(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    menu_open: bool,
-    standalone: bool,
-) -> ButtonLike {
-    let (label_color, icon) = if menu_open {
-        (Color::Accent, IconName::ChevronUp)
-    } else {
-        (Color::Muted, IconName::ChevronDown)
-    };
-    let label = Label::new(label).size(LabelSize::Small).color(label_color);
-    let chevron = Icon::new(icon).size(IconSize::XSmall).color(Color::Muted);
-    let trigger = if standalone {
-        ButtonLike::new(id).child(
-            h_flex()
-                .gap_1()
-                .child(
-                    Icon::new(IconName::ThinkingMode)
-                        .size(IconSize::Small)
-                        .color(Color::Accent),
-                )
-                .child(label)
-                .child(chevron),
-        )
-    } else {
-        ButtonLike::new_rounded_right(id)
-            .child(label)
-            .child(chevron)
-    };
-    trigger
-        .size(ButtonSize::Medium)
-        .tab_index(0isize)
-        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
 }
 
 /// Returns the appropriate [`DocumentationSide`] for documentation asides

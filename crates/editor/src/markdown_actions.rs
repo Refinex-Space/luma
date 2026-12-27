@@ -1,6 +1,30 @@
 use super::*;
 
 impl Editor {
+    pub fn is_markdown_document(&self, cx: &App) -> bool {
+        let Some(buffer) = self.buffer().read(cx).as_singleton() else {
+            return false;
+        };
+        let buffer = buffer.read(cx);
+        if !self.mode().is_full() {
+            return false;
+        }
+        if let Some(language) = buffer.language() {
+            return language.name() == "Markdown";
+        }
+        let Some(file) = buffer.file() else {
+            return false;
+        };
+        let Some(project) = self.project() else {
+            return false;
+        };
+        let languages = project.read(cx).languages();
+        let Some(markdown) = languages.available_language_for_name("Markdown") else {
+            return false;
+        };
+        languages.language_for_file(file, None, cx) == Some(markdown.id())
+    }
+
     pub fn toggle_markdown_block_quote(
         &mut self,
         _: &ToggleBlockQuote,
@@ -57,6 +81,7 @@ impl Editor {
 
 pub(super) struct SlashMenu {
     start: Anchor,
+    end: Anchor,
     selected: usize,
     scroll: ScrollHandle,
     transaction: Option<SlashTransaction>,
@@ -69,7 +94,7 @@ pub(super) struct SlashTransaction {
 
 #[derive(Clone, Copy)]
 enum MarkdownFormat {
-    Inline(&'static str, &'static str),
+    Inline(&'static str, &'static str, Option<ToggleFormat>),
     Lines(&'static str),
     Snippet(&'static str),
     Image,
@@ -77,20 +102,20 @@ enum MarkdownFormat {
 
 pub(super) struct WritingCommand {
     name: &'static str,
-    hint: &'static str,
+    icon: IconName,
     aliases: &'static str,
     format: MarkdownFormat,
 }
 
 const fn command(
     name: &'static str,
-    hint: &'static str,
+    icon: IconName,
     aliases: &'static str,
     format: MarkdownFormat,
 ) -> WritingCommand {
     WritingCommand {
         name,
-        hint,
+        icon,
         aliases,
         format,
     }
@@ -99,146 +124,207 @@ const fn command(
 use MarkdownFormat::{Inline, Lines, Snippet as Template};
 
 const WRITING_COMMANDS: &[WritingCommand] = &[
-    command("Bold", "B", "strong jiacu jc 加粗", Inline("**", "**")),
-    command("Italic", "I", "emphasis xieti xt 斜体", Inline("*", "*")),
     command(
-        "Strikethrough",
-        "S̶",
-        "delete shanchuxian scx 删除线",
-        Inline("~~", "~~"),
+        "Bold",
+        IconName::FontWeight,
+        "b strong jiacu jc 加粗",
+        Inline("**", "**", Some(ToggleFormat::Bold)),
     ),
     command(
-        "Inline Code",
-        "</>",
-        "monospace hangneidaima dm 行内代码",
-        Inline("`", "`"),
-    ),
-    command(
-        "Link",
-        "↗",
-        "url href lianjie lj 链接",
-        Inline("[", "](url)"),
+        "Italic",
+        IconName::FontItalic,
+        "i emphasis xieti xt 斜体",
+        Inline("*", "*", Some(ToggleFormat::Italic)),
     ),
     command(
         "Underline",
-        "U̲",
-        "xiahuaxian xhx 下划线",
-        Inline("<u>", "</u>"),
+        IconName::FontUnderline,
+        "u xiahuaxian xhx 下划线",
+        Inline("<u>", "</u>", Some(ToggleFormat::Underline)),
+    ),
+    command(
+        "Strikethrough",
+        IconName::FontStrikethrough,
+        "s delete shanchuxian scx 删除线",
+        Inline("~~", "~~", Some(ToggleFormat::Strikethrough)),
     ),
     command(
         "Highlight",
-        "A̲",
-        "mark gaoliang gl 高亮",
-        Inline("==", "=="),
+        IconName::TextHighlight,
+        "a mark gaoliang gl 高亮",
+        Inline("==", "==", Some(ToggleFormat::Highlight)),
     ),
-    command("Superscript", "x²", "shangbiao sb 上标", Inline("^", "^")),
-    command("Subscript", "x₂", "xiabiao xb 下标", Inline("~", "~")),
+    command(
+        "Inline Code",
+        IconName::Code,
+        "monospace hangneidaima dm 行内代码 inlinecode",
+        Inline("`", "`", Some(ToggleFormat::InlineCode)),
+    ),
+    command(
+        "Link",
+        IconName::Link,
+        "url href lianjie lj 链接",
+        Inline("[", "](url)", None),
+    ),
+    command(
+        "Superscript",
+        IconName::TextSuperscript,
+        "x² shangbiao sb 上标",
+        Inline("^", "^", Some(ToggleFormat::Superscript)),
+    ),
+    command(
+        "Subscript",
+        IconName::TextSubscript,
+        "x₂ xiabiao xb 下标",
+        Inline("~", "~", Some(ToggleFormat::Subscript)),
+    ),
     command(
         "Inline Math",
-        "ƒ",
-        "latex equation gongshi 公式",
-        Inline("$", "$"),
+        IconName::Math,
+        "ƒ latex equation gongshi 公式 inlinemath",
+        Inline("$", "$", Some(ToggleFormat::InlineMath)),
     ),
-    command("Heading 1", "H1", "title biaoti bt 标题", Lines("# ")),
-    command("Heading 2", "H2", "subtitle biaoti bt 标题", Lines("## ")),
-    command("Heading 3", "H3", "biaoti bt 标题", Lines("### ")),
-    command("Heading 4", "H4", "biaoti bt 标题", Lines("#### ")),
-    command("Heading 5", "H5", "biaoti bt 标题", Lines("##### ")),
-    command("Heading 6", "H6", "biaoti bt 标题", Lines("###### ")),
     command(
         "Paragraph",
-        "¶",
+        IconName::Paragraph,
         "text zhengwen duanluo zw dl 正文 段落",
         Lines(""),
     ),
     command(
+        "Heading 1",
+        IconName::Heading1,
+        "h1 title biaoti bt 标题 标题1 bt1 biaoti1",
+        Lines("# "),
+    ),
+    command(
+        "Heading 2",
+        IconName::Heading2,
+        "h2 subtitle biaoti bt 标题 标题2 bt2 biaoti2",
+        Lines("## "),
+    ),
+    command(
+        "Heading 3",
+        IconName::Heading3,
+        "h3 biaoti bt 标题 标题3 bt3 biaoti3",
+        Lines("### "),
+    ),
+    command(
+        "Heading 4",
+        IconName::Heading4,
+        "h4 biaoti bt 标题 标题4 bt4 biaoti4",
+        Lines("#### "),
+    ),
+    command(
+        "Heading 5",
+        IconName::Heading5,
+        "h5 biaoti bt 标题 标题5 bt5 biaoti5",
+        Lines("##### "),
+    ),
+    command(
+        "Heading 6",
+        IconName::Heading6,
+        "h6 biaoti bt 标题 标题6 bt6 biaoti6",
+        Lines("###### "),
+    ),
+    command(
         "Bullet List",
-        "•",
-        "unordered wuxuliebiao liebiao lb 无序列表",
+        IconName::ListBullet,
+        "unordered wuxuliebiao liebiao lb 无序列表 bulletlist",
         Lines("- "),
     ),
     command(
         "Numbered List",
-        "1.",
-        "ordered youxuliebiao liebiao lb 有序列表",
+        IconName::ListNumbered,
+        "1 ordered youxuliebiao liebiao lb 有序列表 numberedlist",
         Lines("1. "),
     ),
     command(
         "Task List",
-        "☐",
-        "checkbox todo checklist renwu daiban qingdan rw db 任务 清单",
+        IconName::ListTodo,
+        "checkbox todo checklist renwu daiban qingdan rw db 任务 清单 tasklist",
         Lines("- [ ] "),
     ),
     command(
         "Block Quote",
-        "❝",
+        IconName::Quote,
         "blockquote yinyong yy 引用",
         Lines("> "),
     ),
     command(
         "Table",
-        "▦",
+        IconName::Table,
         "grid biaoge 表格",
         Template("| ${1:Column} | ${2:Column} |\n| --- | --- |\n| $3 | $4 |$0"),
     ),
     command(
         "Code Block",
-        "{}",
-        "fence daimakuai daima dmk 代码块",
+        IconName::FileCode,
+        "fence daimakuai daima dmk 代码块 codeblock",
         Template("```$1\n$2\n```$0"),
     ),
-    command("Image", "▣", "picture tupian 图片", MarkdownFormat::Image),
+    command(
+        "Image",
+        IconName::Image,
+        "picture tupian 图片",
+        MarkdownFormat::Image,
+    ),
     command(
         "Divider",
-        "―",
+        IconName::Dash,
         "rule separator fengexian fgx 分隔线",
         Template("---\n$0"),
     ),
     command(
         "Math Block",
-        "ƒ",
-        "latex equation gongshi shuxue gs 公式 数学",
+        IconName::Math,
+        "ƒ latex equation gongshi shuxue gs 公式 数学 mathblock",
         Template("\\$\\$\n$1\n\\$\\$$0"),
     ),
     command(
-        "Mermaid Diagram",
-        "◇",
-        "flowchart tubiao liuchengtu lct 图表 流程图",
-        Template("```mermaid\nflowchart LR\n    ${1:A} --> ${2:B}\n```$0"),
-    ),
-    command(
         "Callout",
-        "!",
+        IconName::Info,
         "alert note tishi jinggao ts 提示 警告",
         Template("> [!${1|NOTE,TIP,IMPORTANT,WARNING,CAUTION|}]\n> $2$0"),
     ),
     command(
+        "Footnote",
+        IconName::Footnote,
+        "¹ reference jiaozhu jz 脚注",
+        Template("[^${1:1}]\n\n[^$1]: $2$0"),
+    ),
+    command(
+        "Mermaid Diagram",
+        IconName::Flowchart,
+        "flowchart tubiao liuchengtu lct 图表 流程图",
+        Template("```mermaid\nflowchart LR\n    ${1:A} --> ${2:B}\n```$0"),
+    ),
+    command(
         "Sequence Diagram",
-        "◇",
+        IconName::ArrowRightLeft,
         "mermaid shixutu 时序图",
         Template("```mermaid\nsequenceDiagram\n    ${1:Client}->>${2:Server}: ${3:Request}\n```$0"),
     ),
     command(
         "Class Diagram",
-        "◇",
+        IconName::Blocks,
         "mermaid uml leitu 类图",
         Template("```mermaid\nclassDiagram\n    class ${1:Document}\n```$0"),
     ),
     command(
         "State Diagram",
-        "◇",
+        IconName::Flowchart,
         "mermaid zhuangtaitu 状态图",
         Template("```mermaid\nstateDiagram-v2\n    [*] --> ${1:Ready}\n```$0"),
     ),
     command(
         "Entity Relationship Diagram",
-        "◇",
+        IconName::Database,
         "mermaid er database shitiguanxi 实体关系",
         Template("```mermaid\nerDiagram\n    ${1:AUTHOR} ||--o{ ${2:BOOK} : writes\n```$0"),
     ),
     command(
         "Gantt Chart",
-        "◇",
+        IconName::ChartGantt,
         "mermaid gantetu 甘特图",
         Template(
             "```mermaid\ngantt\n    dateFormat YYYY-MM-DD\n    ${1:Task} :a1, ${2:2026-01-01}, 1d\n```$0",
@@ -246,29 +332,46 @@ const WRITING_COMMANDS: &[WritingCommand] = &[
     ),
     command(
         "Pie Chart",
-        "◇",
+        IconName::ChartPie,
         "mermaid bingtu 饼图",
         Template("```mermaid\npie\n    \"${1:Item}\" : 1\n```$0"),
     ),
     command(
         "Mind Map",
-        "◇",
+        IconName::ListTree,
         "mermaid siweidaotu 思维导图",
         Template("```mermaid\nmindmap\n    root((${1:Topic}))\n        ${2:Idea}\n```$0"),
-    ),
-    command(
-        "Footnote",
-        "¹",
-        "reference jiaozhu jz 脚注",
-        Template("[^${1:1}]\n\n[^$1]: $2$0"),
     ),
 ];
 
 impl WritingCommand {
+    fn active(
+        &self,
+        snapshot: &MultiBufferSnapshot,
+        range: &Range<MultiBufferOffset>,
+    ) -> Option<bool> {
+        let Inline(left, right, _) = self.format else {
+            return None;
+        };
+        Some(
+            inline_selection(snapshot, range.clone(), left, right)
+                .1
+                .is_some(),
+        )
+    }
+
+    fn action(&self) -> Option<ToggleFormat> {
+        match self.format {
+            Inline(_, _, action) => action,
+            _ => None,
+        }
+    }
+
     fn group(&self) -> &'static str {
         match self.format {
             Inline(..) => "Format Text",
             Lines(..) => "Turn Into",
+            Template(template) if template.starts_with("```mermaid") => "Diagrams",
             Template(..) | MarkdownFormat::Image => "Insert",
         }
     }
@@ -276,22 +379,17 @@ impl WritingCommand {
     fn match_rank(&self, query: &str) -> Option<(u8, usize)> {
         let name = self.name.to_ascii_lowercase();
         let localized_name = ui::t(self.name).to_ascii_lowercase();
-        let hint = self.hint.to_ascii_lowercase();
         let mut aliases = self.aliases.split_whitespace();
-        let rank = if name == query || localized_name == query || hint == query {
+        let rank = if name == query || localized_name == query {
             0
         } else if aliases.clone().any(|alias| alias == query) {
             1
-        } else if name.starts_with(query)
-            || localized_name.starts_with(query)
-            || hint.starts_with(query)
-        {
+        } else if name.starts_with(query) || localized_name.starts_with(query) {
             2
         } else if aliases.any(|alias| alias.starts_with(query)) {
             3
         } else if name.contains(query)
             || localized_name.contains(query)
-            || hint.contains(query)
             || self.aliases.contains(query)
         {
             4
@@ -309,18 +407,10 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name = match action {
-            ToggleFormat::Bold => "Bold",
-            ToggleFormat::Italic => "Italic",
-            ToggleFormat::Underline => "Underline",
-            ToggleFormat::Strikethrough => "Strikethrough",
-            ToggleFormat::InlineCode => "Inline Code",
-            ToggleFormat::InlineMath => "Inline Math",
-            ToggleFormat::Highlight => "Highlight",
-            ToggleFormat::Superscript => "Superscript",
-            ToggleFormat::Subscript => "Subscript",
-        };
-        if let Some(command) = WRITING_COMMANDS.iter().find(|command| command.name == name) {
+        if let Some(command) = WRITING_COMMANDS
+            .iter()
+            .find(|command| command.action() == Some(*action))
+        {
             self.apply_writing_command(command, false, window, cx);
         }
     }
@@ -356,17 +446,12 @@ impl Editor {
     }
 
     pub(super) fn prepare_markdown_slash_input(&mut self, text: &str, cx: &mut Context<Self>) {
-        if !matches!(text, "/" | "、") || !self.can_use_markdown_slash_menu(cx) {
+        if !matches!(text, "/" | "、" | "／") || !self.can_use_markdown_slash_menu(cx) {
             return;
         }
         let snapshot = self.buffer.read(cx).read(cx);
         let start = self.selections.newest_anchor().start.to_offset(&snapshot);
-        if snapshot
-            .reversed_chars_at(start)
-            .next()
-            .is_none_or(char::is_whitespace)
-            && !in_markdown_literal(&snapshot, start)
-        {
+        if can_start_markdown_slash(&snapshot, start) {
             drop(snapshot);
             self.finalize_last_transaction(cx);
         }
@@ -378,26 +463,16 @@ impl Editor {
         previous_edit_count: usize,
         cx: &App,
     ) -> bool {
-        if matches!(text, "/" | "、") && self.can_use_markdown_slash_menu(cx) {
+        if matches!(text, "/" | "、" | "／") && self.can_use_markdown_slash_menu(cx) {
             let snapshot = self.buffer.read(cx).read(cx);
-            let head = self.selections.newest_anchor().head().to_point(&snapshot);
-            let line = snapshot
-                .text_for_range(Point::new(head.row, 0)..head)
-                .collect::<String>();
-            if let Some(before) = line.strip_suffix(text)
-                && (before.is_empty() || before.ends_with(char::is_whitespace))
-                && !(before.trim().is_empty() && (before.contains('\t') || before.len() >= 4))
+            let head = self.selections.newest_anchor().head().to_offset(&snapshot);
+            if let Some(start) = head.0.checked_sub(text.len()).map(MultiBufferOffset)
+                && snapshot.contains_str_at(start, text)
+                && can_start_markdown_slash(&snapshot, start)
             {
-                let start = multi_buffer::ToOffset::to_offset(
-                    &Point::new(head.row, head.column - text.len() as u32),
-                    &snapshot,
-                );
-                if in_markdown_literal(&snapshot, start) {
-                    self.markdown_slash_menu = None;
-                    return false;
-                }
                 self.markdown_slash_menu = Some(SlashMenu {
                     start: snapshot.anchor_before(start),
+                    end: snapshot.anchor_after(head),
                     selected: 0,
                     scroll: ScrollHandle::new(),
                     transaction: self.buffer.read(cx).last_transaction_id(cx).map(|id| {
@@ -448,19 +523,20 @@ impl Editor {
         if selection.start.to_offset(&snapshot) != selection.end.to_offset(&snapshot) {
             return None;
         }
-        if !menu.start.is_valid(&snapshot) {
+        if !menu.start.is_valid(&snapshot) || !menu.end.is_valid(&snapshot) {
             return None;
         }
         let start = menu.start.to_offset(&snapshot);
         let end = selection.head().to_offset(&snapshot);
-        if end <= start
+        if end != menu.end.to_offset(&snapshot)
+            || end <= start
             || end.0 - start.0 > 100
             || start.to_point(&snapshot).row != end.to_point(&snapshot).row
         {
             return None;
         }
         let typed = snapshot.text_for_range(start..end).collect::<String>();
-        let query = typed.strip_prefix(['/', '、'])?;
+        let query = typed.strip_prefix(['/', '、', '／'])?;
         if !query
             .chars()
             .all(|c| c.is_alphanumeric() || c == ' ' || c == '-')
@@ -590,12 +666,15 @@ impl Editor {
             return;
         }
         let snapshot = self.buffer.read(cx).snapshot(cx);
-        let selection = self.selections.newest_anchor();
+        let selection = *self.selections.newest_anchor();
         let mut range = selection.start.to_offset(&snapshot)..selection.end.to_offset(&snapshot);
         if slash {
-            let Some((typed, _, _)) = self.markdown_slash_state(cx) else {
+            let Some((typed, matches, _)) = self.markdown_slash_state(cx) else {
                 return;
             };
+            if !matches.iter().any(|item| item.name == command.name) {
+                return;
+            }
             let transaction = self
                 .markdown_slash_menu
                 .take()
@@ -625,12 +704,17 @@ impl Editor {
             return;
         }
         self.markdown_slash_menu = None;
-        let mut selected: String = snapshot.text_for_range(range.clone()).collect();
         let (new_text, after) = match command.format {
-            Inline(left, right) => {
+            Inline(left, right, _) => {
+                let (body, marks) = inline_selection(&snapshot, range.clone(), left, right);
+                if body.is_empty() && !range.is_empty() {
+                    return;
+                }
+                range = body;
+                let selected: String = snapshot.text_for_range(range.clone()).collect();
                 let start = range.start.0;
                 let end = range.end.0;
-                if let Some((before, after)) = mark_widths(&snapshot, &range, left, right) {
+                if let Some((before, after)) = marks {
                     range = MultiBufferOffset(start - before)..MultiBufferOffset(end + after);
                     let len = selected.len();
                     (selected, 0..len)
@@ -677,16 +761,20 @@ impl Editor {
                         &Point::new(last_row, snapshot.line_len(MultiBufferRow(last_row))),
                         &snapshot,
                     );
-                selected = snapshot.text_for_range(range.clone()).collect();
+                let selected: String = snapshot.text_for_range(range.clone()).collect();
                 let lines = selected
                     .split('\n')
                     .enumerate()
                     .map(|(index, line)| {
                         let body = line.trim_start_matches([' ', '\t']);
                         let indent = &line[..line.len() - body.len()];
-                        let body = markdown_line_body(body);
+                        let (body, task) = markdown_line_body(body);
                         if prefix == "1. " {
                             format!("{indent}{}. {body}", index + 1)
+                        } else if prefix == "- [ ] "
+                            && let Some(task) = task
+                        {
+                            format!("{indent}- {task} {body}")
                         } else {
                             format!("{indent}{prefix}{body}")
                         }
@@ -706,6 +794,7 @@ impl Editor {
                 return;
             }
             Template(template) => {
+                let selected: String = snapshot.text_for_range(range.clone()).collect();
                 let content = match (command.name, selected.is_empty()) {
                     ("Code Block" | "Math Block", false) => {
                         let fence = if command.name == "Code Block" {
@@ -754,11 +843,24 @@ impl Editor {
         self.transact(window, cx, |editor, window, cx| {
             editor.edit([(range, new_text)], cx);
             editor.change_selections(Default::default(), window, cx, |s| {
-                s.select_ranges([
-                    MultiBufferOffset(start + after.start)..MultiBufferOffset(start + after.end)
-                ])
+                let first = MultiBufferOffset(start + after.start);
+                let last = MultiBufferOffset(start + after.end);
+                s.select_ranges([if selection.reversed {
+                    last..first
+                } else {
+                    first..last
+                }])
             });
         });
+    }
+
+    fn writing_command_target(&self, cx: &App) -> (Anchor, Anchor, usize) {
+        let selection = self.selections.newest_anchor();
+        (
+            selection.start,
+            selection.end,
+            self.buffer.read(cx).read(cx).edit_count(),
+        )
     }
 
     pub(super) fn markdown_submenus(
@@ -769,27 +871,49 @@ impl Editor {
     ) -> ContextMenu {
         let menu =
             crate::markdown_table::append_markdown_table_menu(self, editor.clone(), menu, cx);
-        ["Format Text", "Turn Into", "Insert"]
-            .into_iter()
-            .fold(menu, |menu, group| {
-                let editor = editor.clone();
-                menu.submenu(ui::t(group), move |mut menu, _, _| {
-                    for command in WRITING_COMMANDS
-                        .iter()
-                        .filter(|command| command.group() == group)
-                    {
-                        let editor = editor.clone();
-                        menu = menu.entry(ui::t(command.name), None, move |window, cx| {
-                            if let Some(editor) = editor.upgrade() {
-                                editor.update(cx, |editor, cx| {
-                                    editor.apply_writing_command(command, false, window, cx)
-                                });
-                            }
-                        });
+        let target = self.writing_command_target(cx);
+        let snapshot = self.buffer.read(cx).read(cx);
+        let range = target.0.to_offset(&snapshot)..target.1.to_offset(&snapshot);
+        [
+            ("Format Text", IconName::Font),
+            ("Turn Into", IconName::ArrowRightLeft),
+            ("Insert", IconName::Plus),
+            ("Diagrams", IconName::Flowchart),
+        ]
+        .into_iter()
+        .fold(menu, |menu, (group, icon)| {
+            let editor = editor.clone();
+            let commands = WRITING_COMMANDS
+                .iter()
+                .filter(|command| command.group() == group)
+                .map(|command| (command, command.active(&snapshot, &range)))
+                .collect::<Vec<_>>();
+            menu.submenu_with_icon(ui::t(group), icon, move |mut menu, _, _| {
+                for &(command, active) in &commands {
+                    let editor = editor.clone();
+                    let mut entry =
+                        ui::ContextMenuEntry::new(ui::t(command.name)).icon(command.icon);
+                    if let Some(active) = active {
+                        entry = entry.toggle(IconPosition::End, active);
                     }
-                    menu
-                })
+                    let apply = move |window: &mut Window, cx: &mut App| {
+                        if let Some(editor) = editor.upgrade() {
+                            editor.update(cx, |editor, cx| {
+                                if editor.writing_command_target(cx) == target {
+                                    editor.apply_writing_command(command, false, window, cx);
+                                }
+                            });
+                        }
+                    };
+                    menu = menu.item(if let Some(action) = command.action() {
+                        entry.handler_for_action(Box::new(action), apply)
+                    } else {
+                        entry.handler(apply)
+                    });
+                }
+                menu
             })
+        })
     }
 
     pub(super) fn markdown_context_menu(
@@ -808,6 +932,17 @@ impl Editor {
         })
     }
 
+    pub fn track_markdown_document_menu(
+        &mut self,
+        menu: &Entity<ContextMenu>,
+        cx: &mut Context<Self>,
+    ) {
+        // The owning document opens its menu outside this excerpt's dispatch tree.
+        // Do not wait for the menu to take keyboard focus two frames later.
+        self.markdown_document_menu = Some(menu.downgrade());
+        cx.notify();
+    }
+
     pub(super) fn render_markdown_tools(
         &self,
         window: &Window,
@@ -815,52 +950,101 @@ impl Editor {
     ) -> Option<(AnyElement, bool)> {
         if !self.is_focused(window)
             || self.mouse_context_menu.is_some()
+            || self
+                .markdown_document_menu
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .is_some()
             || !self.can_use_markdown_tools(cx)
         {
             return None;
         }
+        let target = self.writing_command_target(cx);
+        let focus = self.focus_handle(cx);
         if let Some((_, commands, index)) = self.markdown_slash_state(cx) {
             let mut menu = v_flex()
                 .id("markdown-slash-menu")
+                .role(gpui::Role::ListBox)
+                .aria_label(ui::t("Markdown commands"))
                 .occlude()
                 .p_1()
-                .w(px(218.))
-                .max_h(px(224.))
+                .w(px(264.).min((window.viewport_size().width - px(16.)).max(px(1.))))
+                .max_h(px(268.).min(window.viewport_size().height * 0.7))
                 .overflow_y_scroll()
                 .track_scroll(&self.markdown_slash_menu.as_ref()?.scroll)
                 .elevation_2(cx);
             if commands.is_empty() {
-                menu = menu.child(Label::new(ui::t("No matching commands")).color(Color::Muted));
-            }
-            for (row, command) in commands.into_iter().enumerate() {
                 menu = menu.child(
-                    h_flex()
-                        .id(command.name)
-                        .debug_selector(move || format!("markdown-slash-{}", command.name))
-                        .flex_none()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .when(row == index, |row| {
-                            row.bg(cx.theme().colors().element_selected)
-                        })
-                        .hover(|row| row.bg(cx.theme().colors().element_hover))
-                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(move |editor, _, window, cx| {
-                            editor.apply_writing_command(command, true, window, cx)
-                        }))
-                        .child(
-                            div()
-                                .w(px(26.))
-                                .child(Label::new(command.hint).color(Color::Muted)),
-                        )
-                        .child(Label::new(ui::t(command.name))),
+                    div()
+                        .p_2()
+                        .child(Label::new(ui::t("No matching commands")).color(Color::Muted)),
                 );
+            }
+            let grouped = commands.len() == WRITING_COMMANDS.len();
+            let mut last_group = None;
+            for (row, command) in commands.into_iter().enumerate() {
+                let group = command.group();
+                let selected = row == index;
+                let item = h_flex()
+                    .id(command.name)
+                    .debug_selector(move || format!("markdown-slash-{}", command.name))
+                    .role(gpui::Role::ListBoxOption)
+                    .aria_label(ui::t(command.name))
+                    .aria_selected(selected)
+                    .flex_none()
+                    .min_w_0()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .when(selected, |row| {
+                        row.aria_active_descendant()
+                            .bg(cx.theme().colors().element_selected)
+                    })
+                    .when(!selected, |row| {
+                        row.hover(|row| row.bg(cx.theme().colors().element_hover))
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |editor, _, window, cx| {
+                        if editor.is_focused(window) && editor.writing_command_target(cx) == target
+                        {
+                            editor.apply_writing_command(command, true, window, cx);
+                        }
+                    }))
+                    .child(Icon::new(command.icon).color(if selected {
+                        Color::Accent
+                    } else {
+                        Color::Muted
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(Label::new(ui::t(command.name)).truncate()),
+                    )
+                    .when(selected && KeyBinding::default_visibility(cx), |row| {
+                        row.child(KeyBinding::for_action_in(&Newline, &focus, cx))
+                    });
+                // ScrollHandle indexes direct children. Keep a header with its first command.
+                menu = menu.child(
+                    v_flex()
+                        .flex_none()
+                        .when(grouped && last_group != Some(group), |row| {
+                            row.child(
+                                div().px_2().py_1().child(
+                                    Label::new(ui::t(group))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                ),
+                            )
+                        })
+                        .child(item),
+                );
+                last_group = Some(group);
             }
             return Some((menu.into_any_element(), false));
         }
@@ -884,22 +1068,48 @@ impl Editor {
             .max_w((surface_width - px(16.)).max(px(1.)))
             .flex_wrap()
             .id("markdown-selection-toolbar")
+            .role(gpui::Role::Toolbar)
+            .aria_label(ui::t("Format Text"))
             .debug_selector(|| "markdown-selection-toolbar".into())
             .occlude()
+            .gap(px(2.))
             .p_1()
             .elevation_2(cx);
-        for command in WRITING_COMMANDS
-            .iter()
-            .filter(|command| matches!(command.format, Inline(..)))
-        {
+        for command in WRITING_COMMANDS {
+            let Inline(left, right, action) = command.format else {
+                continue;
+            };
+            if matches!(
+                action,
+                Some(ToggleFormat::InlineCode | ToggleFormat::Superscript)
+            ) {
+                toolbar = toolbar.child(div().mx_0p5().h_4().child(ui::Divider::vertical()));
+            }
+            let focus = focus.clone();
             toolbar = toolbar.child(
-                Button::new(command.name, command.hint)
-                    .size(ui::ButtonSize::Compact)
+                IconButton::new(command.name, command.icon)
+                    .shape(IconButtonShape::Square)
+                    .icon_size(IconSize::Medium)
                     .aria_label(ui::t(command.name))
-                    .toggle_state(matches!(command.format, Inline(left, right) if mark_widths(&snapshot, &range, left, right).is_some()))
-                    .tooltip(Tooltip::text(ui::t(command.name)))
+                    .toggle_state(command.active(&snapshot, &range).unwrap_or(false))
+                    .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                    .tooltip(move |_, cx| {
+                        let example = format!("{left}{}{right}", ui::t("Selected text"));
+                        Tooltip::with_meta_in(
+                            ui::t(command.name),
+                            action.as_ref().map(|action| action as &dyn Action),
+                            example,
+                            &focus,
+                            cx,
+                        )
+                    })
                     .on_click(cx.listener(move |editor, _, window, cx| {
-                        editor.apply_writing_command(command, false, window, cx)
+                        if editor.is_focused(window)
+                            && editor.selections.pending_anchor().is_none()
+                            && editor.writing_command_target(cx) == target
+                        {
+                            editor.apply_writing_command(command, false, window, cx);
+                        }
                     })),
             );
         }
@@ -911,6 +1121,43 @@ fn escape_snippet_literal(text: &str) -> String {
     text.replace('\\', "\\\\")
         .replace('$', "\\$")
         .replace('}', "\\}")
+}
+
+fn can_start_markdown_slash(snapshot: &MultiBufferSnapshot, start: MultiBufferOffset) -> bool {
+    if snapshot
+        .reversed_chars_at(start)
+        .next()
+        .is_some_and(|c| !c.is_whitespace())
+        || in_markdown_literal(snapshot, start)
+    {
+        return false;
+    }
+    let point = start.to_point(snapshot);
+    let prefix = snapshot
+        .text_for_range(Point::new(point.row, 0)..point)
+        .collect::<String>();
+    if prefix.trim().is_empty() && (prefix.contains('\t') || prefix.len() >= 4) {
+        return false;
+    }
+    // The inline Markdown grammar can still be loading when the block grammar is ready.
+    let mut bytes = prefix.bytes().peekable();
+    let mut fence = 0;
+    while let Some(byte) = bytes.next() {
+        if byte == b'\\' && fence == 0 {
+            bytes.next();
+        } else if byte == b'`' {
+            let mut width = 1;
+            while bytes.next_if_eq(&b'`').is_some() {
+                width += 1;
+            }
+            if fence == 0 {
+                fence = width;
+            } else if width == fence {
+                fence = 0;
+            }
+        }
+    }
+    fence == 0
 }
 
 fn in_markdown_literal(snapshot: &MultiBufferSnapshot, position: MultiBufferOffset) -> bool {
@@ -935,6 +1182,49 @@ fn in_markdown_literal(snapshot: &MultiBufferSnapshot, position: MultiBufferOffs
         range = ancestor;
     }
     false
+}
+
+fn inline_selection(
+    snapshot: &MultiBufferSnapshot,
+    mut range: Range<MultiBufferOffset>,
+    left: &str,
+    right: &str,
+) -> (Range<MultiBufferOffset>, Option<(usize, usize)>) {
+    if left != "`" && !range.is_empty() {
+        // Emphasis adjacent to whitespace does not delimit text in CommonMark.
+        for character in snapshot.chars_at(range.start) {
+            if range.is_empty() || !character.is_whitespace() {
+                break;
+            }
+            range.start += character.len_utf8();
+        }
+        for character in snapshot.reversed_chars_at(range.end) {
+            if range.is_empty() || !character.is_whitespace() {
+                break;
+            }
+            range.end -= character.len_utf8();
+        }
+    }
+    if let Some(widths) = mark_widths(snapshot, &range, left, right) {
+        return (range, Some(widths));
+    }
+    // Source selections may include the delimiters. Keep adjacent runs such as
+    // **one** and **two** intact when they form two separate spans.
+    if range.end.0 - range.start.0 > left.len() + right.len()
+        && snapshot.contains_str_at(range.start, left)
+        && snapshot.contains_str_at(range.end - right.len(), right)
+    {
+        let inner = range.start + left.len()..range.end - right.len();
+        if let Some(widths) = mark_widths(snapshot, &inner, left, right)
+            && !snapshot
+                .text_for_range(inner.clone())
+                .collect::<String>()
+                .contains(left)
+        {
+            return (inner, Some(widths));
+        }
+    }
+    (range, None)
 }
 
 fn mark_widths(
@@ -964,6 +1254,12 @@ fn mark_widths(
     if range.start.0 < left.len()
         || !snapshot.contains_str_at(MultiBufferOffset(range.start.0 - left.len()), left)
         || !snapshot.contains_str_at(range.end, right)
+        || snapshot
+            .reversed_chars_at(range.start - left.len())
+            .take_while(|c| *c == '\\')
+            .count()
+            % 2
+            == 1
     {
         return None;
     }
@@ -984,27 +1280,33 @@ fn mark_widths(
     Some((left.len(), right.len()))
 }
 
-fn markdown_line_body(line: &str) -> &str {
+fn markdown_line_body(line: &str) -> (&str, Option<&str>) {
     let hashes = line.bytes().take_while(|b| *b == b'#').count();
     if (1..=6).contains(&hashes)
-        && let Some(rest) = line[hashes..].strip_prefix(' ')
+        && let Some(rest) = line[hashes..].strip_prefix([' ', '\t'])
     {
-        return rest;
+        return (rest, None);
     }
-    for prefix in [
-        "- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "- ", "* ", "+ ", "> ",
-    ] {
-        if let Some(rest) = line.strip_prefix(prefix) {
-            return rest;
-        }
+    if let Some(rest) = line.strip_prefix('>') {
+        return (rest.strip_prefix([' ', '\t']).unwrap_or(rest), None);
     }
     let digits = line.bytes().take_while(u8::is_ascii_digit).count();
-    if (1..=9).contains(&digits)
-        && let Some(rest) = line[digits..].strip_prefix(". ")
-    {
-        return rest;
+    let list = if (1..=9).contains(&digits) {
+        line[digits..].strip_prefix(['.', ')'])
+    } else {
+        line.strip_prefix(['-', '*', '+'])
+    };
+    let Some(body) = list.and_then(|text| text.strip_prefix([' ', '\t'])) else {
+        return (line, None);
+    };
+    for task in ["[ ]", "[x]", "[X]"] {
+        if let Some(rest) = body.strip_prefix(task)
+            && let Some(text) = rest.strip_prefix([' ', '\t'])
+        {
+            return (text, Some(task));
+        }
     }
-    line
+    (body, None)
 }
 
 #[cfg(test)]
@@ -1018,6 +1320,99 @@ mod tests {
             .iter()
             .find(|command| command.name == name)
             .expect("writing command")
+    }
+
+    #[gpui::test]
+    async fn test_markdown_slash_requires_a_complete_query(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorTestContext::new(cx).await;
+        cx.update_editor(|editor, window, cx| {
+            editor.set_markdown_writing_surface(true);
+            editor.handle_input("/", window, cx);
+            editor.handle_input("table", window, cx);
+        });
+        cx.set_selections_state("/taˇble");
+        cx.update_editor(|editor, window, cx| {
+            assert!(!editor.markdown_slash_accept(window, cx));
+        });
+        cx.assert_editor_state("/taˇble");
+
+        cx.set_state("ˇ");
+        cx.update_editor(|editor, window, cx| {
+            editor.handle_input("/", window, cx);
+            editor.handle_input("无结果", window, cx);
+            let (_, commands, _) = editor.markdown_slash_state(cx).expect("empty menu");
+            assert!(commands.is_empty());
+            assert!(!editor.markdown_slash_accept(window, cx));
+            assert!(editor.markdown_slash_state(cx).is_none());
+        });
+        cx.assert_editor_state("/无结果ˇ");
+    }
+
+    #[gpui::test]
+    async fn test_markdown_slash_skips_code_and_paths(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorTestContext::new(cx).await;
+        cx.update_buffer(|buffer, cx| buffer.set_language(Some(language::markdown_lang()), cx));
+        for text in [
+            "https:ˇ",
+            "目录ˇ",
+            "    ˇ",
+            "```rust\nˇ\n```",
+            "命令 `echo ˇ`",
+            "命令 ``echo ` ˇ``",
+        ] {
+            cx.set_state(text);
+            cx.run_until_parked();
+            cx.update_editor(|editor, window, cx| {
+                editor.handle_input("/", window, cx);
+                editor.handle_input("h2", window, cx);
+                assert!(editor.markdown_slash_state(cx).is_none(), "{text}");
+            });
+            cx.assert_editor_state(&text.replace('ˇ', "/h2ˇ"));
+        }
+    }
+
+    #[gpui::test]
+    async fn test_markdown_inline_boundaries_and_direction(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorTestContext::new(cx).await;
+        for (initial, bold, plain) in [
+            ("«ˇ 中文🦀  »", " **«ˇ中文🦀»**  ", " «ˇ中文🦀»  "),
+            ("«中文\nˇ»", "**«中文ˇ»**\n", "«中文ˇ»\n"),
+            ("«**中文**ˇ»", "«中文ˇ»", "**«中文ˇ»**"),
+            ("*«中文ˇ»*", "***«中文ˇ»***", "*«中文ˇ»*"),
+        ] {
+            cx.set_state(initial);
+            cx.update_editor(|editor, window, cx| {
+                editor.set_markdown_writing_surface(true);
+                editor.toggle_markdown_format(&ToggleFormat::Bold, window, cx);
+            });
+            cx.assert_editor_state(bold);
+            cx.update_editor(|editor, window, cx| {
+                editor.toggle_markdown_format(&ToggleFormat::Bold, window, cx);
+            });
+            cx.assert_editor_state(plain);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_markdown_list_conversion_preserves_tasks(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorTestContext::new(cx).await;
+        cx.set_state("«* [x] 完成\n  + [ ] 待办\n3) [X] 校对\nˇ»后文");
+        cx.update_editor(|editor, window, cx| {
+            editor.set_markdown_writing_surface(true);
+            editor.apply_writing_command(named("Task List"), false, window, cx);
+        });
+        cx.assert_editor_state("- [x] 完成\n  - [ ] 待办\n- [X] 校对ˇ\n后文");
+        cx.set_state("«* [x] 完成\n  + [ ] 待办\n3) [X] 校对\nˇ»后文");
+        cx.update_editor(|editor, window, cx| {
+            editor.apply_writing_command(named("Numbered List"), false, window, cx);
+        });
+        cx.assert_editor_state("1. 完成\n  2. 待办\n3. 校对ˇ\n后文");
+        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+        cx.assert_editor_state("«* [x] 完成\n  + [ ] 待办\n3) [X] 校对\nˇ»后文");
     }
 
     #[gpui::test]
@@ -1227,6 +1622,15 @@ mod tests {
             editor.newline(&Newline, window, cx);
         });
         cx.assert_editor_state("## ˇ");
+        for query in ["标题2", "bt2", "H2"] {
+            cx.set_state("ˇ");
+            cx.update_editor(|editor, window, cx| {
+                editor.handle_input("／", window, cx);
+                editor.handle_input(query, window, cx);
+                editor.tab(&Tab, window, cx);
+            });
+            cx.assert_editor_state("## ˇ");
+        }
         cx.set_state("ˇ");
         cx.update_editor(|editor, window, cx| {
             editor.handle_input("/", window, cx);
@@ -1307,6 +1711,29 @@ mod tests {
             .debug_bounds("markdown-selection-toolbar")
             .expect("selection toolbar should render");
         assert!(toolbar.size.width > px(20.));
+        let bold = cx.debug_bounds("ICON-FontWeight").expect("bold button");
+        cx.simulate_click(bold.center(), gpui::Modifiers::none());
+        cx.assert_editor_state("**«一段文字ˇ»**");
+
+        let point = cx.display_point("**一ˇ段文字**");
+        let menu = cx.update_editor(|editor, window, cx| {
+            crate::mouse_context_menu::deploy_context_menu(editor, None, point, window, cx);
+            editor
+                .mouse_context_menu
+                .as_ref()
+                .expect("writing menu")
+                .context_menu
+                .clone()
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("markdown-selection-toolbar").is_none());
+        menu.update_in(&mut *cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx);
+            menu.select_submenu_child(&menu::SelectChild, window, cx);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(menu::Confirm);
+        cx.assert_editor_state("«一段文字ˇ»");
 
         let mut origins = Vec::new();
         for selected in ["«one two threeˇ»", "«ˇone two three»"] {

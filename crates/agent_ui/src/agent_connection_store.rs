@@ -203,6 +203,37 @@ impl AgentConnectionStore {
         server: Rc<dyn AgentServer>,
         cx: &mut Context<Self>,
     ) -> Entity<AgentConnectionEntry> {
+        if crate::agent_panel::ai_disabled(self.project.read(cx), cx) {
+            return cx.new(|_| AgentConnectionEntry::Error {
+                error: LoadError::Other(ui::t("AI is disabled for this project.").into()),
+            });
+        }
+        // Legacy links and old settings can still carry an executable-shaped
+        // key. Reject before touching either the cache or the server delegate.
+        if key.id() == *ide_ai::LEGACY_AGENT_ID || server.agent_id() == *ide_ai::LEGACY_AGENT_ID {
+            return cx.new(|_| AgentConnectionEntry::Error {
+                error: LoadError::Other(
+                    ui::t("Luma Agent history is read-only. Choose an agent to start a chat.")
+                        .into(),
+                ),
+            });
+        }
+        if let Agent::Custom { id } = &key
+            && agent_servers::NativeProvider::from_id(id).is_some()
+            && server
+                .clone()
+                .downcast::<agent_servers::CustomAgentServer>()
+                .is_some()
+        {
+            return cx.new(|_| AgentConnectionEntry::Error {
+                error: LoadError::Other(
+                    ui::t("Reserved agent ID · {id}")
+                        .replace("{id}", id.as_ref())
+                        .into(),
+                ),
+            });
+        }
+
         if let Some(entry) = self.entries.get(&key) {
             return entry.clone();
         }
@@ -330,7 +361,8 @@ impl AgentConnectionStore {
     ) {
         let store = store.read(cx);
         self.entries.retain(|key, _| match key {
-            Agent::NativeAgent | Agent::NativeRuntime(_) => true,
+            Agent::LegacyHistory => false,
+            Agent::NativeRuntime(_) => true,
             Agent::Custom { id } => store.external_agents.contains_key(id),
             #[cfg(any(test, feature = "test-support"))]
             Agent::Stub => true,

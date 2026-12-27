@@ -1,25 +1,25 @@
-use std::{
-    cell::Cell,
-    fmt,
-    path::PathBuf,
-    rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+mod entry;
+mod legacy_history;
+mod local_drafts;
+mod summary;
+mod terminal_entry;
+
+pub use entry::NewThreadChoice;
+use entry::native_runtime_available;
+pub(crate) use entry::{ai_disabled, project_restriction};
+
+use std::{fmt, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use acp_thread::{
     AcpThread, AcpThreadEvent, AgentThreadEntry, AssistantMessageChunk, MentionUri,
     line_range_suffix,
 };
-use agent::{ContextServerRegistry, SharedThread, ThreadStore};
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_servers::{AgentServer, NativeProvider};
 use agent_settings::UserAgentsMd;
 use collections::HashSet;
-use db::kvp::{Dismissable, KeyValueStore};
+use db::kvp::KeyValueStore;
+use ide_ai::ThreadStore;
 use itertools::Itertools;
 use project::agent_server_store::AllAgentServersSettings;
 use project::{AgentId, ProjectItem};
@@ -39,7 +39,6 @@ use zed_actions::{
 };
 
 use crate::ExpandMessageEditor;
-use crate::ManageProfiles;
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
 use crate::message_editor::QualityContext;
@@ -51,30 +50,22 @@ use crate::terminal_thread_metadata_store::{
 use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore, ThreadMetadataStoreEvent};
 use crate::{
     Agent, AgentInitialContent, AgentThreadSource, ExternalSourcePrompt, NewExternalAgentThread,
-    NewNativeAgentThreadFromSummary,
+    OpenLegacyHistory,
 };
 use crate::{
     AgentDiffPane, ConversationView, CopyThreadToClipboard, Follow, LoadThreadFromClipboard,
     NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff, RenameSelectedThread,
-    ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell, ShowAllSidebarThreadMetadata,
-    ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
-    conversation_view::{
-        AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
-    },
-    ui::EndTrialUpsell,
+    ShowAllSidebarThreadMetadata, ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
+    conversation_view::{AcpThreadViewEvent, ThreadView},
 };
 use agent_settings::AgentSettings;
-use ai_onboarding::AgentPanelOnboarding;
 use anyhow::{Context as _, Result, anyhow};
 #[cfg(feature = "audio")]
 use audio::{Audio, Sound};
 use chrono::{DateTime, Utc};
-use client::UserStore;
-use cloud_api_types::Plan;
 use collections::HashMap;
 use editor::{Editor, MultiBuffer};
 use extension_host::ExtensionStore;
-use feature_flags::{AcpBetaFeatureFlag, CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 
 use fs::Fs;
 use futures::FutureExt as _;
@@ -84,8 +75,8 @@ use gpui::{
     Task, TaskExt, WeakEntity, prelude::*, pulsating_between,
 };
 use language::LanguageRegistry;
+#[cfg(test)]
 use language_model::LanguageModelRegistry;
-use notifications::status_toast::StatusToast;
 use project::{Project, ProjectPath, Worktree};
 use settings::{NotifyWhenAgentWaiting, Settings, SettingsStore, update_settings_file};
 
@@ -98,7 +89,7 @@ use text::OffsetRangeExt;
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, ContextMenuEntry, GradientFade, IconButton, Indicator, KeyBinding, PopoverMenu,
-    PopoverMenuHandle, ProjectEmptyState, Tab, Tooltip, prelude::*, utils::WithRemSize,
+    PopoverMenuHandle, ProjectEmptyState, Tooltip, prelude::*, utils::WithRemSize,
 };
 use util::ResultExt as _;
 use workspace::{
@@ -247,6 +238,7 @@ impl fmt::Display for TerminalId {
 
 #[derive(Clone, Debug)]
 pub struct AgentPanelTerminalInfo {
+    pub agent: Option<Agent>,
     pub id: TerminalId,
     pub title: SharedString,
     pub created_at: DateTime<Utc>,
@@ -432,252 +424,33 @@ fn read_legacy_serialized_panel(kvp: &KeyValueStore) -> Option<SerializedAgentPa
         .and_then(|json| serde_json::from_str::<SerializedAgentPanel>(&json).log_err())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ThreadTitleRegenerationResult {
-    NotOpen,
-    Started,
-    NoModel,
-    AlreadyGenerating,
-}
-
-#[derive(Clone)]
-pub enum NewThreadChoice {
-    Native,
-    NativeRuntime(NativeProvider),
-    Terminal,
-    External(AgentId),
-    AddMoreAgents,
-}
-
-impl NewThreadChoice {
-    pub fn menu(
-        menu: ContextMenu,
-        workspace: &Workspace,
-        source: AgentThreadSource,
-        cx: &App,
-        select: impl Fn(Self, &mut Window, &mut App) + Clone + 'static,
-    ) -> ContextMenu {
-        Self::choices(menu, workspace, Some(source), cx, select)
-    }
-
-    fn choices(
-        mut menu: ContextMenu,
-        workspace: &Workspace,
-        source: Option<AgentThreadSource>,
-        cx: &App,
-        select: impl Fn(Self, &mut Window, &mut App) + Clone + 'static,
-    ) -> ContextMenu {
-        let handler = |choice: Self| {
-            let select = select.clone();
-            move |window: &mut Window, cx: &mut App| select(choice.clone(), window, cx)
-        };
-        // ContextMenu redispatches shortcuts to the focused workspace. A project
-        // header can target a different workspace, so only advertise them in the panel.
-        let panel = workspace.panel::<AgentPanel>(cx);
-        let toolbar = panel
-            .as_ref()
-            .filter(|_| source == Some(AgentThreadSource::AgentPanel))
-            .map(|panel| panel.read(cx));
-        let showing_terminal = toolbar
-            .is_some_and(|panel| matches!(panel.visible_surface(), VisibleSurface::Terminal(_)));
-        let selected = |agent: Agent| {
-            !showing_terminal && toolbar.is_some_and(|panel| panel.selected_agent == agent)
-        };
-        if let Some(panel) = toolbar {
-            menu = menu.context(panel.focus_handle(cx));
-        }
-        menu = menu.item(
-            ContextMenuEntry::new(agent::NATIVE_AGENT_NAME)
-                .when(selected(Agent::NativeAgent), |entry| {
-                    entry.action(Box::new(NewThread))
-                })
-                .icon(IconName::LumaAgent)
-                .icon_color(Color::Muted)
-                .handler(handler(Self::Native)),
-        );
-        if source.is_some()
-            && panel
-                .as_ref()
-                .is_some_and(|panel| panel.read(cx).supports_terminal(cx))
-        {
-            menu = menu.item(
-                ContextMenuEntry::new(ui::t("Terminal"))
-                    .when(showing_terminal, |entry| entry.action(Box::new(NewThread)))
-                    .when(toolbar.is_some() && !showing_terminal, |entry| {
-                        entry.action(Box::new(NewTerminalThread))
-                    })
-                    .icon(IconName::Terminal)
-                    .icon_color(Color::Muted)
-                    .handler(handler(Self::Terminal)),
-            );
-        }
-
-        let project = workspace.project().read(cx);
-        let can_use_runtime = native_runtime_available(project, cx);
-        menu = menu.separator().header(if can_use_runtime {
-            ui::t("Native runtimes")
-        } else {
-            ui::t("Open one trusted, unshared local folder to use native runtimes")
-        });
-        for provider in NativeProvider::ALL {
-            menu = menu.item(
-                ContextMenuEntry::new(provider.label())
-                    .when(selected(Agent::NativeRuntime(provider)), |entry| {
-                        entry.action(Box::new(NewThread))
-                    })
-                    .icon(provider.logo())
-                    .icon_color(Color::Muted)
-                    .disabled(!can_use_runtime)
-                    .handler(handler(Self::NativeRuntime(provider))),
-            );
-        }
-        let store = project.agent_server_store().read(cx);
-        let registry = project::AgentRegistryStore::try_global(cx);
-        let registry = registry.as_ref().map(|registry| registry.read(cx));
-        let agents = store
-            .external_agents()
-            .filter(|_| toolbar.is_some() || !project.is_via_collab())
-            .map(|id| {
-                let registered = registry.and_then(|registry| registry.agent(id));
-                let name = store
-                    .agent_display_name(id)
-                    .or_else(|| registered.map(|agent| agent.name().clone()))
-                    .unwrap_or_else(|| id.0.clone());
-                let icon = store
-                    .agent_icon(id)
-                    .or_else(|| registered.and_then(|agent| agent.icon_path().cloned()));
-                (id, name, icon)
-            })
-            .sorted_unstable_by_key(|(_, name, _)| name.to_lowercase());
-        if agents.len() > 0 {
-            menu = menu.separator().header(ui::t("ACP agents"));
-        }
-        for (id, name, icon) in agents {
-            if NativeProvider::from_id(id).is_some() {
-                menu = menu.item(
-                    ContextMenuEntry::new(
-                        ui::t("Reserved agent ID · {id}").replace("{id}", id.as_ref()),
-                    )
-                    .disabled(true),
-                );
-                continue;
-            }
-            let entry = ContextMenuEntry::new(Agent::external_label(name));
-            let entry = match icon {
-                Some(path) => entry.custom_icon_svg(path),
-                None => entry.icon(IconName::Sparkle),
-            };
-            menu = menu.item(
-                entry
-                    .when(selected(Agent::Custom { id: id.clone() }), |entry| {
-                        entry.action(Box::new(NewThread))
-                    })
-                    .icon_color(Color::Muted)
-                    .disabled(project.is_via_collab())
-                    .handler(handler(Self::External(id.clone()))),
-            );
-        }
-        if source.is_none() {
-            return menu;
-        }
-        menu.separator().item(
-            ContextMenuEntry::new(ui::t("Add More Agents"))
-                .icon(IconName::Plus)
-                .icon_color(Color::Muted)
-                .handler(handler(Self::AddMoreAgents)),
-        )
-    }
-
-    pub fn available_in(&self, workspace: &Workspace, cx: &App) -> bool {
-        let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
-            return false;
-        };
-        let panel = panel.read(cx);
-        if !panel.has_open_project(cx) {
-            return false;
-        }
-        let project = workspace.project().read(cx);
-        match self {
-            Self::Native | Self::AddMoreAgents => true,
-            Self::NativeRuntime(_) => native_runtime_available(project, cx),
-            Self::Terminal => panel.supports_terminal(cx),
-            Self::External(id) => {
-                NativeProvider::from_id(id).is_none()
-                    && !project.is_via_collab()
-                    && project
-                        .agent_server_store()
-                        .read(cx)
-                        .external_agents()
-                        .any(|agent| agent == id)
-            }
-        }
-    }
-
-    pub fn open(
-        self,
-        workspace: &mut Workspace,
-        source: AgentThreadSource,
-        window: &mut Window,
-        cx: &mut Context<Workspace>,
-    ) {
-        if !self.available_in(workspace, cx) {
-            return;
-        }
-        if matches!(self, Self::AddMoreAgents) {
-            crate::open_agent_registry(workspace, &zed_actions::AcpRegistry, window, cx);
-            return;
-        }
-        if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
-            panel.update(cx, |panel, cx| {
-                panel.selected_agent = match self {
-                    Self::Native => Agent::NativeAgent,
-                    Self::NativeRuntime(provider) => Agent::NativeRuntime(provider),
-                    Self::External(id) => Agent::Custom { id },
-                    Self::Terminal => {
-                        return panel.new_terminal(Some(workspace), source, window, cx);
-                    }
-                    Self::AddMoreAgents => return,
-                };
-                panel.activate_new_thread(true, source, window, cx);
-            });
-            if source == AgentThreadSource::Sidebar {
-                workspace.focus_panel::<AgentPanel>(window, cx);
-            }
-        }
-    }
-}
-
-fn native_runtime_available(project: &Project, cx: &App) -> bool {
-    let mut trees = project.visible_worktrees(cx);
-    project.is_local()
-        && !project.is_shared()
-        && trees
-            .next()
-            .is_some_and(|tree| !tree.read(cx).is_single_file())
-        && trees.next().is_none()
-        && !project::trusted_worktrees::TrustedWorktrees::has_restricted_worktrees(
-            &project.worktree_store(),
-            cx,
-        )
-}
-
 fn handoff_content(thread: &AcpThread) -> Option<AgentInitialContent> {
     // Send only the last exchange as editable text. Never copy tool I/O, reasoning,
     // attachments, permission requests or an unsent draft to a different runtime.
+    if thread.status() != acp_thread::ThreadStatus::Idle {
+        return None;
+    }
     let entries = thread.entries();
     let start = entries
         .iter()
         .rposition(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))?;
     let mut content = String::new();
+    let mut task_heading = Some(ui::t("Task"));
+    let mut response_heading = Some(ui::t("Previous response"));
     for entry in entries.get(start..)? {
         match entry {
-            AgentThreadEntry::UserMessage(message) => {
-                append_handoff_text(&mut content, ui::t("Task"), &message.content);
+            AgentThreadEntry::UserMessage(message)
+                if !message
+                    .meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.contains_key("luma.dev/replayed-input")) =>
+            {
+                append_handoff_text(&mut content, &mut task_heading, &message.content)?;
             }
             AgentThreadEntry::AssistantMessage(message) if !message.is_subagent_output => {
                 for chunk in &message.chunks {
                     if let AssistantMessageChunk::Message { block, .. } = chunk {
-                        append_handoff_text(&mut content, ui::t("Previous response"), block);
+                        append_handoff_text(&mut content, &mut response_heading, block)?;
                     }
                 }
             }
@@ -687,8 +460,16 @@ fn handoff_content(thread: &AcpThread) -> Option<AgentInitialContent> {
             break;
         }
     }
-    if content.is_empty() {
+    editable_handoff(content)
+}
+
+fn editable_handoff(mut content: String) -> Option<AgentInitialContent> {
+    if content.trim().is_empty() || crate::message_editor::context::check_text(&content).is_err() {
         return None;
+    }
+    if content.len() > HANDOFF_TEXT_LIMIT {
+        content.truncate(content.floor_char_boundary(HANDOFF_TEXT_LIMIT - '…'.len_utf8()));
+        content.push('…');
     }
     Some(AgentInitialContent::ContentBlock {
         blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
@@ -700,21 +481,44 @@ fn handoff_content(thread: &AcpThread) -> Option<AgentInitialContent> {
 
 const HANDOFF_TEXT_LIMIT: usize = 16 * 1024;
 
-fn append_handoff_text(output: &mut String, heading: &str, message: &acp_thread::MessageContent) {
+fn visible_handoff_text(text: &acp_v2::TextContent) -> bool {
+    text.annotations
+        .as_ref()
+        .and_then(|annotations| annotations.audience.as_ref())
+        .is_none_or(|audience| audience.contains(&acp_v2::Role::User))
+}
+
+fn append_handoff_text(
+    output: &mut String,
+    heading: &mut Option<&str>,
+    message: &acp_thread::MessageContent,
+) -> Option<()> {
     let mut first = true;
-    for block in message.source_blocks() {
+    for block in
+        crate::message_editor::MessageEditor::without_editor_context(message.source_blocks())
+    {
         let acp_v2::ContentBlock::Text(text) = block else {
             continue;
         };
-        if text.text.is_empty() || output.len() >= HANDOFF_TEXT_LIMIT {
+        if text.text.is_empty()
+            || output.len() >= HANDOFF_TEXT_LIMIT
+            || !visible_handoff_text(&text)
+        {
             continue;
         }
+        // Check before cutting a block: a partial credential can be shorter
+        // than the detection threshold once the 16 KiB limit is applied.
+        crate::message_editor::context::check_text(&text.text).ok()?;
         if first {
-            if !output.is_empty() {
-                output.push_str("\n\n");
+            if let Some(heading) = heading.take() {
+                if !output.is_empty() {
+                    output.push_str("\n\n");
+                }
+                output.push_str(heading);
+                output.push('\n');
+            } else if !output.ends_with('\n') && !text.text.starts_with('\n') {
+                output.push('\n');
             }
-            output.push_str(heading);
-            output.push('\n');
             first = false;
         }
         let remaining = HANDOFF_TEXT_LIMIT.saturating_sub(output.len());
@@ -724,6 +528,7 @@ fn append_handoff_text(output: &mut String, heading: &str, message: &acp_thread:
             break;
         }
     }
+    Some(())
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -738,6 +543,12 @@ struct SerializedAgentPanel {
     selected_agent: Option<Agent>,
     #[serde(default)]
     last_created_entry_kind: AgentPanelEntryKind,
+    #[serde(default)]
+    terminal_preferences: HashSet<NativeProvider>,
+    #[serde(default)]
+    local_drafts: HashMap<ThreadId, local_drafts::LocalDraft>,
+    #[serde(default)]
+    active_local_draft: Option<ThreadId>,
     #[serde(default)]
     last_active_thread: Option<SerializedActiveThread>,
     #[serde(default)]
@@ -783,21 +594,22 @@ pub fn init(cx: &mut App) {
                         workspace.focus_panel::<AgentPanel>(window, cx);
                     }
                 })
-                .register_action(
-                    |workspace, action: &NewNativeAgentThreadFromSummary, window, cx| {
-                        if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
-                            panel.update(cx, |panel, cx| {
-                                panel.new_native_agent_thread_from_summary(action, window, cx)
-                            });
-                            workspace.focus_panel::<AgentPanel>(window, cx);
-                        }
-                    },
-                )
+                .register_action(|workspace, action: &OpenLegacyHistory, window, cx| {
+                    if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                        panel.update(cx, |panel, cx| {
+                            panel.open_legacy_from_action(action, window, cx)
+                        });
+                        workspace.focus_panel::<AgentPanel>(window, cx);
+                    }
+                })
                 .register_action(|workspace, _: &ExpandMessageEditor, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         workspace.focus_panel::<AgentPanel>(window, cx);
                         panel.update(cx, |panel, cx| panel.expand_message_editor(window, cx));
                     }
+                })
+                .register_action(|_workspace, _: &crate::ManageProfiles, window, cx| {
+                    window.dispatch_action(Box::new(OpenSettings), cx);
                 })
                 .register_action(|workspace, _: &OpenSettings, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
@@ -873,22 +685,6 @@ pub fn init(cx: &mut App) {
                     window.dispatch_action(workspace::RestoreBanner.boxed_clone(), cx);
                     window.refresh();
                 })
-                .register_action(|workspace, _: &ResetTrialUpsell, _window, cx| {
-                    if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
-                        panel.update(cx, |panel, _| {
-                            panel
-                                .new_user_onboarding_upsell_dismissed
-                                .store(false, Ordering::Release);
-                        });
-                    }
-                    OnboardingUpsell::set_dismissed(false, cx);
-                })
-                .register_action(|_workspace, _: &ResetTrialEndUpsell, _window, cx| {
-                    TrialEndUpsell::set_dismissed(false, cx);
-                })
-                .register_action(|_workspace, _: &ResetFastModeWarnings, _window, cx| {
-                    reset_fast_mode_warnings(cx);
-                })
                 .register_action(|workspace, _: &ResetAgentZoom, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         panel.update(cx, |panel, cx| {
@@ -934,6 +730,14 @@ pub fn init(cx: &mut App) {
                         return;
                     };
 
+                    if let Err(error) = crate::message_editor::context::check_git_diff(
+                        workspace.project(),
+                        &action.diff_text,
+                        cx,
+                    ) {
+                        workspace.show_error(error, cx);
+                        return;
+                    }
                     let mention_uri = MentionUri::GitDiff {
                         base_ref: action.base_ref.to_string(),
                     };
@@ -965,7 +769,7 @@ pub fn init(cx: &mut App) {
                             None,
                             Some(AgentInitialContent::ContentBlock {
                                 blocks: content_blocks,
-                                auto_submit: true,
+                                auto_submit: false,
                             }),
                             true,
                             AgentThreadSource::GitPanel,
@@ -992,7 +796,7 @@ pub fn init(cx: &mut App) {
                                 None,
                                 Some(AgentInitialContent::ContentBlock {
                                     blocks: content_blocks,
-                                    auto_submit: true,
+                                    auto_submit: false,
                                 }),
                                 true,
                                 AgentThreadSource::GitPanel,
@@ -1021,7 +825,7 @@ pub fn init(cx: &mut App) {
                                 None,
                                 Some(AgentInitialContent::ContentBlock {
                                     blocks: content_blocks,
-                                    auto_submit: true,
+                                    auto_submit: false,
                                 }),
                                 true,
                                 AgentThreadSource::GitPanel,
@@ -1058,7 +862,7 @@ pub fn init(cx: &mut App) {
                         }
 
                         agent_panel.update(cx, |panel, cx| {
-                            panel.last_context_source = Some(source);
+                            panel.last_context_source = Some(source.clone());
                             if let Some(conversation_view) = panel.active_conversation_view() {
                                 conversation_view.update(cx, |conversation_view, cx| {
                                     if conversation_view.active_thread().is_some() {
@@ -1076,33 +880,43 @@ pub fn init(cx: &mut App) {
                                 return;
                             }
 
+                            let Some(id) = panel.active_terminal_id() else {
+                                return;
+                            };
+                            let Some(target) = panel.terminals.get(&id) else {
+                                return;
+                            };
+                            let original = target.view.entity_id();
                             cx.defer_in(window, move |panel, window, cx| {
-                                if let Some(terminal_id) = panel.active_terminal_id()
-                                    && let Some(agent_terminal) = panel.terminals.get(&terminal_id)
-                                {
-                                    // Resolve mentions against the cwd: live cwd, else spawn dir.
-                                    let working_directory = agent_terminal
-                                        .view
-                                        .read(cx)
-                                        .terminal()
-                                        .read(cx)
-                                        .working_directory()
-                                        .or_else(|| agent_terminal.working_directory.clone());
-                                    let text = format_selection_for_terminal(
-                                        &selection,
-                                        &panel.project,
-                                        working_directory.as_deref(),
-                                        cx,
-                                    );
-                                    if !text.is_empty() {
-                                        let view = agent_terminal.view.clone();
-                                        view.update(cx, |view, cx| {
-                                            view.terminal().update(cx, |terminal, _| {
-                                                terminal.paste(&text);
-                                            });
+                                if panel.active_terminal_id() != Some(id) {
+                                    return;
+                                }
+                                let Some(target) = panel
+                                    .terminals
+                                    .get(&id)
+                                    .filter(|terminal| terminal.view.entity_id() == original)
+                                else {
+                                    return;
+                                };
+                                match target.checked_selection(
+                                    &source,
+                                    &selection,
+                                    &panel.project,
+                                    cx,
+                                ) {
+                                    Ok(text) if !text.is_empty() => {
+                                        target.view.update(cx, |view, cx| {
+                                            view.terminal()
+                                                .update(cx, |terminal, _| terminal.paste(&text));
                                             window.focus(&view.focus_handle(cx), cx);
                                         });
                                     }
+                                    Ok(_) => {}
+                                    Err(error) => AgentPanel::show_deferred_toast(
+                                        &panel.workspace,
+                                        error.to_string(),
+                                        cx,
+                                    ),
                                 }
                             });
                         });
@@ -1317,36 +1131,18 @@ fn thread_metadata_to_debug_json(
 ) -> serde_json::Value {
     serde_json::json!({
         "thread_id": metadata.thread_id,
-        "session_id": metadata.session_id.as_ref().map(|s| s.0.to_string()),
-        "agent_id": metadata.agent_id.0.to_string(),
-        "title": metadata.title.as_ref().map(|t| t.to_string()),
-        "title_override": metadata.title_override.as_ref().map(|t| t.to_string()),
+        "has_session": metadata.session_id.is_some(),
+        "agent": match Agent::from(metadata.agent_id.clone()) {
+            Agent::LegacyHistory => "legacy",
+            Agent::NativeRuntime(provider) => provider.brand(),
+            _ => "ACP"
+        },
         "updated_at": format_timestamp_human(&metadata.updated_at),
         "created_at": metadata.created_at.as_ref().map(format_timestamp_human),
         "interacted_at": metadata.interacted_at.as_ref().map(format_timestamp_human),
-        "worktree_paths": format!("{:?}", metadata.worktree_paths),
+        "worktree_count": metadata.folder_paths().paths().len(),
         "archived": metadata.archived,
     })
-}
-
-/// Optional parameters for `AgentPanel::create_thread_with_options`. All
-/// fields default to the panel's current selection so the agent tool only
-/// needs to override what it actually cares about.
-#[derive(Default)]
-pub struct CreateThreadOptions {
-    /// Title to assign to the new thread up front.
-    pub title: Option<SharedString>,
-    /// Initial content to populate in the thread (optionally auto-submitted).
-    pub initial_content: Option<AgentInitialContent>,
-    /// Agent to use. Defaults to the panel's selected agent.
-    pub agent: Option<Agent>,
-    /// Model override, as `provider/model-id`. Only applied when the thread
-    /// uses the native Zed agent.
-    pub model: Option<String>,
-    /// Working directories to attach to the new thread (e.g., the path of a
-    /// freshly-created sibling worktree). When `None`, the thread inherits
-    /// the project's default path list.
-    pub work_dirs: Option<PathList>,
 }
 
 pub(crate) struct AgentThread {
@@ -1354,6 +1150,10 @@ pub(crate) struct AgentThread {
 }
 
 struct AgentTerminal {
+    pairing: Option<(String, Task<()>)>,
+    provider: Option<NativeProvider>,
+    target: Option<terminal_entry::TerminalTarget>,
+    exit_status: Option<SharedString>,
     view: Entity<TerminalView>,
     title_editor: Option<Entity<Editor>>,
     title_editor_initial_title: Option<String>,
@@ -1402,10 +1202,15 @@ impl AgentTerminal {
     fn title(&self, cx: &App) -> SharedString {
         let terminal_title = self.terminal_title(cx);
         let custom_title = self.custom_title(cx);
-        compose_terminal_thread_title(
+        let title = compose_terminal_thread_title(
             terminal_title.as_ref(),
             custom_title.as_ref().map(|title| title.as_ref()),
-        )
+        );
+        if let Some(status) = &self.exit_status {
+            format!("{title} · {status}").into()
+        } else {
+            title
+        }
     }
 
     fn editable_title(&self, cx: &App) -> SharedString {
@@ -1520,20 +1325,25 @@ pub struct AgentPanel {
     workspace: WeakEntity<Workspace>,
     /// Workspace id is used as a database key
     workspace_id: Option<WorkspaceId>,
-    user_store: Entity<UserStore>,
     project: Entity<Project>,
     fs: Arc<dyn Fs>,
     language_registry: Arc<LanguageRegistry>,
     thread_store: Entity<ThreadStore>,
     connection_store: Entity<AgentConnectionStore>,
-    context_server_registry: Entity<ContextServerRegistry>,
     focus_handle: FocusHandle,
     base_view: BaseView,
     last_created_entry_kind: AgentPanelEntryKind,
+    terminal_preferences: HashSet<NativeProvider>,
+    runtime_dependencies: Option<agent_servers::NativeRuntimeDependencies>,
+    local_drafts: HashMap<ThreadId, local_drafts::LocalDraft>,
+    local_editors: HashMap<ThreadId, local_drafts::LocalEditor>,
+    dependency_check: Task<()>,
     draft_thread: Option<Entity<ConversationView>>,
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
     terminals: HashMap<TerminalId, AgentTerminal>,
     pending_terminal_spawn: Option<TerminalId>,
+    context_summary: Option<Task<()>>,
+    directory_generation: u64,
     #[cfg(test)]
     test_terminal_spawn_gate: Option<futures::channel::oneshot::Receiver<()>>,
     new_thread_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1544,8 +1354,6 @@ pub struct AgentPanel {
     zoomed: bool,
     pending_serialization: Option<Task<Result<()>>>,
     persist_selected_agent_task: Task<()>,
-    new_user_onboarding: Entity<AgentPanelOnboarding>,
-    new_user_onboarding_upsell_dismissed: AtomicBool,
     selected_agent: Agent,
     _thread_view_subscription: Option<Subscription>,
     _active_thread_focus_subscription: Option<Subscription>,
@@ -1570,8 +1378,18 @@ impl AgentPanel {
 
         let selected_agent = self.selected_agent.clone();
         let last_created_entry_kind = self.last_created_entry_kind;
+        let terminal_preferences = self.terminal_preferences.clone();
+        let local_drafts = self.local_drafts.clone();
+        let active_local_draft = self
+            .active_thread_id(cx)
+            .filter(|id| local_drafts.contains_key(id));
         let last_active_terminal_id = self
             .active_terminal_id()
+            .filter(|id| {
+                self.terminals
+                    .get(id)
+                    .is_some_and(|terminal| terminal.provider.is_none())
+            })
             .map(|terminal_id| terminal_id.to_key_string());
 
         let last_active_thread = if last_active_terminal_id.is_some() {
@@ -1608,8 +1426,16 @@ impl AgentPanel {
                     }
                     let conversation_view = self.active_conversation_view()?;
                     let session_id = conversation_view.read(cx).root_session_id.clone()?;
-                    let metadata = ThreadMetadataStore::try_global(cx)
-                        .and_then(|store| store.read(cx).entry_by_session(&session_id).cloned());
+                    let metadata = ThreadMetadataStore::try_global(cx).and_then(|store| {
+                        store
+                            .read(cx)
+                            .entry(conversation_view.read(cx).thread_id)
+                            .filter(|entry| {
+                                entry.agent_id == active_thread_agent.id()
+                                    && entry.session_id.as_ref() == Some(&session_id)
+                            })
+                            .cloned()
+                    });
                     Some(SerializedActiveThread {
                         session_id: Some(session_id.0.to_string()),
                         thread_id: active_thread_id,
@@ -1635,6 +1461,9 @@ impl AgentPanel {
                 SerializedAgentPanel {
                     selected_agent: Some(selected_agent),
                     last_created_entry_kind,
+                    terminal_preferences,
+                    local_drafts,
+                    active_local_draft,
                     last_active_thread,
                     last_active_terminal_id,
                     new_draft_thread_id,
@@ -1742,12 +1571,13 @@ impl AgentPanel {
                             let thread_id = store.read_with(cx, |store, _cx| {
                                 let primary = info.thread_id.and_then(|tid| store.entry(tid));
                                 let fallback = info.session_id.as_ref().and_then(|sid| {
-                                    store.entry_by_session(&acp_v2::SessionId::new(sid.clone()))
+                                    store.entry_by_agent_session(&info.agent_type.id(),&acp_v2::SessionId::new(sid.clone()))
                                 });
-                                primary
-                                    .or(fallback)
-                                    .filter(|entry| !entry.archived)
-                                    .map(|entry| entry.thread_id)
+                                primary.or(fallback).filter(|entry| {
+                                    !entry.archived
+                                        && entry.agent_id == info.agent_type.id()
+                                        && entry.session_id.as_ref().map(|id| id.0.as_ref()) == info.session_id.as_deref()
+                                }).map(|entry| entry.thread_id)
                             });
                             match thread_id {
                                 Some(thread_id) => Some((info, thread_id)),
@@ -1776,91 +1606,80 @@ impl AgentPanel {
             };
 
             let panel = workspace.update_in(cx, |workspace, window, cx| {
-                let panel = cx.new(|cx| Self::new(workspace, window, cx));
+                cx.new(|cx| Self::new(workspace, window, cx))
+            })?;
 
-                panel.update(cx, |panel, cx| {
-                    let is_via_collab = panel.project.read(cx).is_via_collab();
-                    // Collab workspaces only support NativeAgent; clamp any
-                    // non-native choice so `set_active` can't bypass the
-                    // collab guard in `external_thread`.
-                    let clamp = |agent: Agent| {
-                        if is_via_collab && !agent.is_native() {
-                            Agent::NativeAgent
-                        } else {
-                            agent
-                        }
-                    };
-                    let global_fallback =
-                        global_last_used_agent.filter(|agent| !is_via_collab || agent.is_native());
-
-                    if let Some(serialized_panel) = &serialized_panel {
-                        panel.last_created_entry_kind = serialized_panel.last_created_entry_kind;
-                    } else if let Some(entry_kind) = global_last_created_entry_kind {
-                        panel.last_created_entry_kind = entry_kind;
-                    }
-
-                    // The thread being restored may have been bound to an
-                    // agent different from the panel's last selected one
-                    // (e.g. a draft created while a different agent was
-                    // active). When restoring a thread, prefer its agent
-                    // so the draft survives reload bound to the right
-                    // backend; otherwise fall back to the serialized
-                    // selection, then the global last-used agent.
-                    // Keep a session's agent so users can resume it after reinstalling the agent.
-                    let restored_thread_agent = thread_to_restore.as_ref().and_then(|(info, _)| {
-                        let agent = clamp(info.agent_type.clone());
-                        (info.session_id.is_some() || panel.should_restore_agent(&agent, cx))
-                            .then_some(agent)
-                    });
-                    let initial_agent = restored_thread_agent.or_else(|| {
-                        serialized_panel
-                            .as_ref()
-                            .and_then(|p| p.selected_agent.clone())
-                            .map(clamp)
-                            .filter(|agent| panel.should_restore_agent(agent, cx))
-                            .or_else(|| {
-                                global_fallback
-                                    .filter(|agent| panel.should_restore_agent(agent, cx))
-                            })
-                    });
-                    if let Some(agent) = initial_agent {
-                        panel.selected_agent = agent;
-                    }
-
-                    if let Some(metadata) = terminal_to_restore {
-                        panel.restore_terminal_for_panel_load(
-                            metadata,
-                            false,
-                            AgentThreadSource::AgentPanel,
-                            Some(workspace),
-                            window,
-                            cx,
-                        );
-                    } else if let Some((info, thread_id)) = thread_to_restore
-                        && !matches!(info.agent_type, Agent::NativeRuntime(_))
-                    {
-                        let agent = panel.selected_agent.clone();
-                        panel.load_agent_thread(
-                            agent,
-                            thread_id,
-                            info.work_dirs.as_ref().map(PathList::deserialize),
-                            info.title.clone().map(Into::into),
-                            false,
-                            AgentThreadSource::AgentPanel,
-                            window,
-                            cx,
-                        );
-                    }
-                    if let Some(new_draft_thread_id) = serialized_panel
-                        .as_ref()
-                        .and_then(|p| p.new_draft_thread_id)
-                    {
-                        panel.restore_new_draft(new_draft_thread_id, window, cx);
-                    }
-                    cx.notify();
+            // Restoring a draft builds its editor, which may read the workspace.
+            panel.update_in(cx, |panel, window, cx| {
+                let thread_to_restore=thread_to_restore.and_then(|(info,id)|{
+                    let store=ThreadMetadataStore::try_global(cx)?;
+                    let entry=store.read(cx).entry(id)?;
+                    (panel.metadata_matches_project(entry,cx)
+                        && entry.agent_id==info.agent_type.id()
+                        && entry.session_id.as_ref().map(|id|id.0.as_ref())==info.session_id.as_deref()
+                        && !entry.archived)
+                        .then(||(info,id,entry.folder_paths().clone()))
                 });
+                let terminal_to_restore=terminal_to_restore.filter(|metadata|{
+                    let project=panel.project.read(cx);
+                    metadata.remote_connection.as_ref().map(|connection|connection.identity()) == project.remote_connection_options(cx).map(|connection|connection.identity())
+                       && metadata.folder_paths().paths()==project.default_path_list(cx).paths()
+                });
+                if let Some(serialized) = &serialized_panel {
+                    panel.last_created_entry_kind = serialized.last_created_entry_kind;
+                    panel.terminal_preferences = serialized.terminal_preferences.clone();
+                } else if let Some(kind) = global_last_created_entry_kind {
+                    panel.last_created_entry_kind = kind;
+                }
 
-                panel
+                // A missing connection is a reason to ask for a choice, not
+                // permission to send an existing draft to another identity.
+                panel.selected_agent = thread_to_restore
+                    .as_ref()
+                    .map(|(info, _, _)| info.agent_type.clone())
+                    .or_else(|| {
+                        serialized_panel.as_ref().and_then(|panel| panel.selected_agent.clone())
+                    })
+                    .or(global_last_used_agent)
+                    .unwrap_or_default();
+
+                if let Some(metadata) = terminal_to_restore {
+                    panel.restore_terminal_for_panel_load(
+                        metadata,
+                        false,
+                        AgentThreadSource::AgentPanel,
+                        None,
+                        window,
+                        cx,
+                    );
+                } else if let Some((info, thread_id, indexed_dirs)) = thread_to_restore
+                    && !info.agent_type.is_legacy_history()
+                    && (!matches!(info.agent_type, Agent::NativeRuntime(_))
+                        || info.session_id.is_none())
+                {
+                    let agent = info.agent_type.clone();
+                    panel.load_agent_thread(
+                        agent,
+                        thread_id,
+                        Some(indexed_dirs),
+                        info.title.clone().map(Into::into),
+                        false,
+                        if info.session_id.is_none() && matches!(info.agent_type, Agent::NativeRuntime(_) | Agent::Custom { .. }) {
+                            AgentThreadSource::Handoff
+                        } else {
+                            AgentThreadSource::AgentPanel
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                if let Some(serialized) = &serialized_panel {
+                    panel.restore_local_drafts(serialized, window, cx);
+                    if let Some(id) = serialized.new_draft_thread_id && panel.draft_thread.is_none() {
+                        panel.restore_new_draft(id, window, cx);
+                    }
+                }
+                cx.notify();
             })?;
 
             Ok(panel)
@@ -1869,10 +1688,8 @@ impl AgentPanel {
 
     pub(crate) fn new(workspace: &Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let fs = workspace.app_state().fs.clone();
-        let user_store = workspace.app_state().user_store.clone();
         let project = workspace.project();
         let language_registry = project.read(cx).languages().clone();
-        let client = workspace.client().clone();
         let workspace_id = workspace.database_id();
         if let Some(multi) = workspace.multi_workspace().and_then(WeakEntity::upgrade) {
             cx.observe_in(&multi, window, Self::sync_thread_history)
@@ -1883,28 +1700,9 @@ impl AgentPanel {
         }
         let workspace = workspace.weak_handle();
 
-        let context_server_registry =
-            cx.new(|cx| ContextServerRegistry::new(project.read(cx).context_server_store(), cx));
-
         let thread_store = ThreadStore::global(cx);
 
         let base_view = BaseView::Uninitialized;
-
-        let weak_panel = cx.entity().downgrade();
-        let onboarding = cx.new(|cx| {
-            AgentPanelOnboarding::new(
-                user_store.clone(),
-                client,
-                move |_window, cx| {
-                    weak_panel
-                        .update(cx, |panel, cx| {
-                            panel.dismiss_ai_onboarding(cx);
-                        })
-                        .ok();
-                },
-                cx,
-            )
-        });
 
         // Subscribe to extension events to sync agent servers when extensions change
         let extension_subscription = ExtensionStore::try_global(cx).map(|store| {
@@ -1917,6 +1715,16 @@ impl AgentPanel {
         });
 
         let connection_store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+        // Reinstallation can reuse an id and a label. Keep a revision for
+        // open menus without retaining a copy of the command or its environment.
+        let agent_servers = project.read(cx).agent_server_store().clone();
+        cx.subscribe(
+            &agent_servers,
+            |panel, _, _: &project::AgentServersUpdated, _| {
+                panel.directory_generation += 1;
+            },
+        )
+        .detach();
         let _project_subscription = cx.subscribe_in(
             &project,
             window,
@@ -1925,7 +1733,8 @@ impl AgentPanel {
                 | project::Event::WorktreeRemoved(_)
                 | project::Event::WorktreeOrderChanged
                 | project::Event::WorktreePathsChanged { .. } => {
-                    this.ensure_native_agent_connection(cx);
+                    this.directory_generation += 1;
+                    this.check_dependencies(cx);
                     this.update_thread_work_dirs(cx);
                     this.persist_all_terminal_metadata(cx);
                     if this.agent_workspace_active
@@ -1958,23 +1767,28 @@ impl AgentPanel {
         })
         .detach();
 
-        let panel = Self {
+        let mut panel = Self {
             workspace_id,
             base_view,
             last_created_entry_kind: AgentPanelEntryKind::Thread,
+            terminal_preferences: HashSet::default(),
+            runtime_dependencies: None,
+            local_drafts: HashMap::default(),
+            local_editors: HashMap::default(),
+            dependency_check: Task::ready(()),
             workspace,
-            user_store,
             project: project.clone(),
             fs: fs.clone(),
             language_registry,
             connection_store,
             focus_handle: cx.focus_handle(),
-            context_server_registry,
             draft_thread: None,
             persist_selected_agent_task: Task::ready(()),
             retained_threads: HashMap::default(),
             terminals: HashMap::default(),
             pending_terminal_spawn: None,
+            context_summary: None,
+            directory_generation: 0,
             #[cfg(test)]
             test_terminal_spawn_gate: None,
             new_thread_menu_handle: PopoverMenuHandle::default(),
@@ -1985,12 +1799,10 @@ impl AgentPanel {
             _project_subscription,
             zoomed: false,
             pending_serialization: None,
-            new_user_onboarding: onboarding,
             thread_store,
             selected_agent: Agent::default(),
             _thread_view_subscription: None,
             _active_thread_focus_subscription: None,
-            new_user_onboarding_upsell_dismissed: AtomicBool::new(OnboardingUpsell::dismissed(cx)),
             _base_view_observation: None,
             _draft_editor_observation: None,
             _active_draft_reclaim_observation: None,
@@ -2003,7 +1815,7 @@ impl AgentPanel {
             showing_history: false,
         };
 
-        panel.ensure_native_agent_connection(cx);
+        panel.check_dependencies(cx);
         panel
     }
 
@@ -2059,15 +1871,14 @@ impl AgentPanel {
         &self.connection_store
     }
 
-    pub fn selected_agent(&self, cx: &App) -> Agent {
-        if self.project.read(cx).is_via_collab() {
-            Agent::NativeAgent
-        } else {
-            self.selected_agent.clone()
-        }
+    pub fn selected_agent(&self, _cx: &App) -> Agent {
+        self.selected_agent.clone()
     }
 
     fn should_restore_agent(&self, agent: &Agent, cx: &App) -> bool {
+        if agent.id() == *ide_ai::LEGACY_AGENT_ID || self.project.read(cx).is_via_collab() {
+            return false;
+        }
         if matches!(agent, Agent::NativeRuntime(_)) {
             return native_runtime_available(self.project.read(cx), cx);
         }
@@ -2083,15 +1894,6 @@ impl AgentPanel {
             || AllAgentServersSettings::get_global(cx).contains_key(id.0.as_ref())
     }
 
-    fn restorable_agent_selection(&self, cx: &App) -> Agent {
-        let agent = self.selected_agent(cx);
-        if self.should_restore_agent(&agent, cx) {
-            agent
-        } else {
-            Agent::NativeAgent
-        }
-    }
-
     pub fn open_thread(
         &mut self,
         session_id: acp_v2::SessionId,
@@ -2100,18 +1902,20 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Share links / clipboard imports enter with only a session id. If
-        // this machine already has a metadata row for the session, route
-        // through the normal thread-id path.
-        let existing_thread_id = ThreadMetadataStore::try_global(cx).and_then(|store| {
+        let existing = ThreadMetadataStore::try_global(cx).and_then(|store| {
             store
                 .read(cx)
-                .entry_by_session(&session_id)
-                .map(|m| m.thread_id)
+                .entries()
+                .find(|entry| {
+                    self.metadata_matches_project(entry, cx)
+                        && entry.agent_id == *ide_ai::LEGACY_AGENT_ID
+                        && entry.session_id.as_ref() == Some(&session_id)
+                })
+                .map(|entry| entry.thread_id)
         });
-        if let Some(thread_id) = existing_thread_id {
+        if let Some(thread_id) = existing {
             self.load_agent_thread(
-                crate::Agent::NativeAgent,
+                Agent::LegacyHistory,
                 thread_id,
                 work_dirs,
                 title,
@@ -2121,20 +1925,15 @@ impl AgentPanel {
                 cx,
             );
         } else {
-            self.external_thread_by_session(
-                crate::Agent::NativeAgent,
-                session_id,
-                work_dirs,
-                title,
-                true,
-                AgentThreadSource::AgentPanel,
-                window,
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("No matching local history was found for this project."),
                 cx,
             );
         }
     }
 
-    fn external_thread_by_session(
+    pub(crate) fn external_thread_by_session(
         &mut self,
         agent: Agent,
         session_id: acp_v2::SessionId,
@@ -2145,14 +1944,15 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let thread = self.create_agent_thread_with_server_for_external_session(
+        if agent.id() == *ide_ai::LEGACY_AGENT_ID {
+            return self.open_thread(session_id, work_dirs, title, window, cx);
+        }
+        let Some(thread) = self.create_agent_thread_with_server_for_external_session(
             agent, None, session_id, work_dirs, title, None, source, window, cx,
-        );
+        ) else {
+            return;
+        };
         self.set_base_view(thread.into(), focus, window, cx);
-    }
-
-    pub(crate) fn context_server_registry(&self) -> &Entity<ContextServerRegistry> {
-        &self.context_server_registry
     }
 
     pub fn is_visible(workspace: &Entity<Workspace>, cx: &App) -> bool {
@@ -2196,15 +1996,11 @@ impl AgentPanel {
 
     fn new_thread_with_workspace(
         &mut self,
-        workspace: Option<&Workspace>,
+        _workspace: Option<&Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.should_create_terminal_for_new_entry(cx) {
-            self.new_terminal(workspace, AgentThreadSource::AgentPanel, window, cx);
-        } else {
-            self.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
-        }
+        self.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
     }
 
     pub fn activate_new_thread(
@@ -2218,11 +2014,28 @@ impl AgentPanel {
             return;
         }
 
-        self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Thread, cx);
-
-        if let Some(draft) = self.draft_thread.clone() {
-            self.reset_empty_thread_only_draft(&draft, cx);
+        if self.selected_agent.is_legacy_history() {
+            self.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx);
+            return;
         }
+        if let Agent::NativeRuntime(provider) = self.selected_agent
+            && self.terminal_preferences.contains(&provider)
+        {
+            self.new_agent_terminal(provider, source, window, cx);
+            return;
+        }
+        self.activate_new_chat(focus, source, window, cx);
+    }
+
+    fn activate_new_chat(
+        &mut self,
+        focus: bool,
+        source: AgentThreadSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_terminal_spawn = None;
+        self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Thread, cx);
 
         // If the user is viewing a *parked* draft and the ephemeral
         // new-draft slot is occupied, pressing `+` should just focus the
@@ -2254,9 +2067,7 @@ impl AgentPanel {
                 self.insert_retained_thread(draft_id, draft, cx);
             } else if *draft.read(cx).agent_key() != self.selected_agent {
                 let old_draft_id = draft.read(cx).thread_id;
-                ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                    store.delete(old_draft_id, cx);
-                });
+                self.discard_empty_draft(old_draft_id, cx);
                 self.draft_thread = None;
                 self._draft_editor_observation = None;
             }
@@ -2264,26 +2075,26 @@ impl AgentPanel {
         self.activate_draft(focus, source, window, cx);
     }
 
-    /// An empty draft holds nothing worth keeping thread-only, and a new thread
-    /// should start on the defaults.
-    fn reset_empty_thread_only_draft(
-        &self,
-        draft: &Entity<ConversationView>,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.draft_has_content(draft, cx)
-            && let Some(thread) = draft.read(cx).as_native_thread(cx)
-        {
-            thread.update(cx, |thread, cx| {
-                thread.revoke_full_access(cx);
-                thread.reset_to_defaults(cx);
-            });
-        }
+    fn discard_empty_draft(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        self.local_editors.remove(&id);
+        self.local_drafts.remove(&id);
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            if store
+                .entry(id)
+                .is_some_and(|row| row.is_draft() && row.agent_id != *ide_ai::LEGACY_AGENT_ID)
+            {
+                store.delete(id, cx);
+            }
+        });
     }
 
     fn draft_has_content(&self, draft: &Entity<ConversationView>, cx: &App) -> bool {
         let cv = draft.read(cx);
-        if cv.has_pending_selections() || cv.has_saved_input() || cv.has_local_draft(cx) {
+        if cv.has_work_plan(cx)
+            || cv.has_pending_selections()
+            || cv.has_saved_input()
+            || cv.has_local_draft(cx)
+        {
             return true;
         }
         if let Some(thread_view) = cv.active_thread() {
@@ -2340,44 +2151,47 @@ impl AgentPanel {
 
         let Some(metadata) = ThreadMetadataStore::try_global(cx)
             .and_then(|store| store.read(cx).entry(thread_id).cloned())
-            .filter(|m| m.is_draft())
+            .filter(|m| m.is_draft() && m.agent_id != *ide_ai::LEGACY_AGENT_ID)
         else {
             return;
         };
 
-        // Native sessions and drafts are reopened explicitly from history.
-        if NativeProvider::from_id(&metadata.agent_id).is_some() {
+        if !self.metadata_matches_project(&metadata, cx) {
             return;
         }
-        let agent = if self.project.read(cx).is_via_collab() {
-            Agent::NativeAgent
+        let agent = Agent::from(metadata.agent_id.clone());
+        let source = if matches!(agent, Agent::NativeRuntime(_) | Agent::Custom { .. })
+            || !self.should_restore_agent(&agent, cx)
+        {
+            AgentThreadSource::Handoff
         } else {
-            // Draft text is stored locally, so use the selected agent if the original was uninstalled.
-            let agent = Agent::from(metadata.agent_id.clone());
-            if self.should_restore_agent(&agent, cx) {
-                agent
-            } else {
-                self.restorable_agent_selection(cx)
-            }
+            AgentThreadSource::AgentPanel
         };
-        let initial_content = crate::draft_prompt_store::read(thread_id, cx).map(|blocks| {
-            AgentInitialContent::ContentBlock {
-                blocks,
-                auto_submit: false,
-            }
+        let Ok(saved) = crate::draft_prompt_store::read_checked(thread_id, cx) else {
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("Could not read the saved draft. The original was kept."),
+                cx,
+            );
+            return;
+        };
+        let initial_content = saved.map(|blocks| AgentInitialContent::ContentBlock {
+            blocks,
+            auto_submit: false,
         });
-        let thread = self.create_agent_thread_with_server(
+        let Some(thread) = self.create_agent_thread_with_server(
             agent,
             None,
             Some(thread_id),
             Some(metadata.folder_paths().clone()),
             metadata.title.clone(),
             initial_content,
-            None,
-            AgentThreadSource::AgentPanel,
+            source,
             window,
             cx,
-        );
+        ) else {
+            return;
+        };
         self.observe_draft_editor(&thread.conversation_view, cx);
         self.draft_thread = Some(thread.conversation_view);
     }
@@ -2395,11 +2209,22 @@ impl AgentPanel {
         if NativeProvider::from_id(&action.agent).is_some() {
             return;
         }
-        self.selected_agent = action.agent.clone().into();
-        self.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+        if action.agent == *ide_ai::LEGACY_AGENT_ID {
+            self.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx);
+            return;
+        }
+        self.choose_chat(
+            action.agent.clone().into(),
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
     }
 
     fn set_selected_agent_and_persist(&mut self, agent: Agent, cx: &mut Context<Self>) {
+        if agent.id() == *ide_ai::LEGACY_AGENT_ID {
+            return;
+        }
         if self.selected_agent != agent {
             self.selected_agent = agent.clone();
             self.serialize(cx);
@@ -2418,7 +2243,8 @@ impl AgentPanel {
     /// right away, if the panel is already showing the empty new-thread
     /// draft).
     pub fn select_agent(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.project.read(cx).is_via_collab() && !agent.is_native() {
+        if agent.id() == *ide_ai::LEGACY_AGENT_ID {
+            self.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx);
             return;
         }
 
@@ -2428,9 +2254,9 @@ impl AgentPanel {
                 if conversation_view.entity_id() == draft.entity_id()
         );
 
-        if matches!(self.base_view, BaseView::AgentThread { .. }) && showing_new_draft {
+        if showing_new_draft && self.selected_agent != agent {
             self.set_selected_agent_and_persist(agent, cx);
-            self.activate_draft(false, AgentThreadSource::AgentPanel, window, cx);
+            self.activate_new_chat(false, AgentThreadSource::AgentPanel, window, cx);
             cx.notify();
         }
     }
@@ -2554,6 +2380,7 @@ impl AgentPanel {
                 });
                 this.insert_terminal(
                     terminal_id,
+                    None,
                     terminal_view,
                     terminal_working_directory,
                     custom_title,
@@ -2659,6 +2486,7 @@ impl AgentPanel {
     fn insert_terminal(
         &mut self,
         terminal_id: TerminalId,
+        provider: Option<NativeProvider>,
         terminal_view: Entity<TerminalView>,
         working_directory: Option<PathBuf>,
         custom_title: Option<SharedString>,
@@ -2712,7 +2540,13 @@ impl AgentPanel {
         let last_known_terminal_title = initial_title
             .map(|title| title.to_string())
             .unwrap_or_default();
+        let target =
+            provider.and_then(|_| terminal_entry::TerminalTarget::snapshot(&self.project, cx));
         let mut terminal = AgentTerminal {
+            pairing: None,
+            provider,
+            target,
+            exit_status: None,
             view: terminal_view,
             title_editor: None,
             title_editor_initial_title: None,
@@ -2796,10 +2630,12 @@ impl AgentPanel {
             self.pending_terminal_spawn = None;
         }
         self.dismiss_terminal_notifications(terminal_id, cx);
-        if self.terminals.remove(&terminal_id).is_none() {
+        let Some(terminal) = self.terminals.remove(&terminal_id) else {
             return;
-        }
-        if let Some(store) = TerminalThreadMetadataStore::try_global(cx) {
+        };
+        if terminal.provider.is_none()
+            && let Some(store) = TerminalThreadMetadataStore::try_global(cx)
+        {
             store.update(cx, |store, cx| {
                 store.delete(terminal_id, cx);
             });
@@ -2888,6 +2724,11 @@ impl AgentPanel {
         cx: &App,
     ) -> Option<TerminalThreadMetadata> {
         let terminal = self.terminals.get(&terminal_id)?;
+        // The existing restore contract starts a shell and replays its init
+        // command. An interactive CLI has no verified resume contract here.
+        if terminal.provider.is_some() {
+            return None;
+        }
         let project = self.project.read(cx);
         Some(TerminalThreadMetadata {
             terminal_id,
@@ -2909,6 +2750,9 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_terminal_spawn == Some(metadata.terminal_id) {
+            return;
+        }
         if self.has_terminal(metadata.terminal_id) {
             self.activate_terminal(metadata.terminal_id, focus, window, cx);
             return;
@@ -3379,22 +3223,6 @@ impl AgentPanel {
         self.project.read(cx).visible_worktrees(cx).next().is_some()
     }
 
-    fn ensure_native_agent_connection(&self, cx: &mut Context<Self>) {
-        if !self.has_open_project(cx) {
-            return;
-        }
-
-        let fs = self.fs.clone();
-        let thread_store = self.thread_store.clone();
-        self.connection_store.update(cx, |store, cx| {
-            store.request_connection(
-                Agent::NativeAgent,
-                Agent::NativeAgent.server(fs, thread_store),
-                cx,
-            );
-        });
-    }
-
     pub fn activate_draft(
         &mut self,
         focus: bool,
@@ -3406,7 +3234,9 @@ impl AgentPanel {
             return;
         }
 
-        let draft = self.ensure_draft(source, window, cx);
+        let Some(draft) = self.ensure_draft(source, window, cx) else {
+            return;
+        };
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
             if conversation_view.entity_id() == draft.entity_id() {
                 if focus {
@@ -3430,8 +3260,11 @@ impl AgentPanel {
         source: AgentThreadSource,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<ConversationView> {
+    ) -> Option<Entity<ConversationView>> {
         let desired_agent = self.selected_agent(cx);
+        if desired_agent.id() == *ide_ai::LEGACY_AGENT_ID {
+            return None;
+        }
         if let Some(draft) = &self.draft_thread {
             let draft_entity = draft.entity_id();
             let agent_matches = *draft.read(cx).agent_key() == desired_agent;
@@ -3462,24 +3295,25 @@ impl AgentPanel {
                 || draft.read(cx).has_pending_selections()
                 || !draft_is_active
             {
-                return draft.clone();
+                return Some(draft.clone());
             }
 
             // Clean up the old empty draft's metadata so it doesn't
             // linger as a ghost entry in the sidebar.
             let old_draft_id = draft.read(cx).thread_id;
-            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                store.delete(old_draft_id, cx);
-            });
+            self.discard_empty_draft(old_draft_id, cx);
 
             self.draft_thread = None;
             self._draft_editor_observation = None;
         }
 
         // A local draft has no server session or sidebar entry until the user connects.
+        let active = self.active_conversation_view();
+        let carry_over = active.is_none_or(|view| view.read(cx).agent_key() != &desired_agent);
         let parked_draft = self.retained_threads.iter().find_map(|(id, view)| {
             let view = view.read(cx);
-            (view.agent_key() == &desired_agent && view.has_local_draft(cx)).then_some(*id)
+            (carry_over && view.agent_key() == &desired_agent && view.has_local_draft(cx))
+                .then_some(*id)
         });
         let draft =
             if let Some(draft) = parked_draft.and_then(|id| self.remove_retained_thread(&id)) {
@@ -3492,17 +3326,16 @@ impl AgentPanel {
                     None,
                     None,
                     None,
-                    None,
                     source,
                     window,
                     cx,
-                )
+                )?
                 .conversation_view
             };
 
         self.draft_thread = Some(draft.clone());
         self.observe_draft_editor(&draft, cx);
-        draft
+        Some(draft)
     }
 
     fn observe_draft_editor(
@@ -3651,58 +3484,13 @@ impl AgentPanel {
             let old_id = old_draft.read(cx).thread_id;
             let new_id = conversation_view.read(cx).thread_id;
             if old_id != new_id {
-                ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                    store.delete(old_id, cx);
-                });
+                self.discard_empty_draft(old_id, cx);
             }
             self._draft_editor_observation = None;
         }
         self.draft_thread = Some(conversation_view.clone());
         self.observe_draft_editor(&conversation_view, cx);
         self.serialize(cx);
-    }
-
-    /// Creates a new retained thread and inserts it into the sidebar without
-    /// switching the active view to it. Used by the `create_thread` agent tool,
-    /// which passes an initial prompt, and optionally an agent and model
-    /// override.
-    pub fn create_thread_with_options(
-        &mut self,
-        options: CreateThreadOptions,
-        source: AgentThreadSource,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> ThreadId {
-        let (agent, override_used) = if self.project.read(cx).is_via_collab() {
-            (Agent::NativeAgent, false)
-        } else if let Some(override_agent) = options.agent {
-            (override_agent, true)
-        } else {
-            (self.selected_agent.clone(), false)
-        };
-        // If the caller explicitly overrode the agent (e.g., the `create_thread`
-        // tool wants to spawn a sibling thread using a specific agent), we
-        // shouldn't let that change the panel's selected_agent or the
-        // last-used-agent preference. Snapshot and restore both.
-        let saved_selected_agent = override_used.then(|| self.selected_agent.clone());
-        let thread = self.create_agent_thread_with_server(
-            agent,
-            None,
-            None,
-            options.work_dirs,
-            options.title.clone(),
-            options.initial_content,
-            options.model,
-            source,
-            window,
-            cx,
-        );
-        if let Some(original) = saved_selected_agent {
-            self.set_selected_agent_and_persist(original, cx);
-        }
-        let thread_id = thread.conversation_view.read(cx).thread_id;
-        self.insert_retained_thread(thread_id, thread.conversation_view, cx);
-        thread_id
     }
 
     pub fn active_thread_id(&self, cx: &App) -> Option<ThreadId> {
@@ -3856,7 +3644,16 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry(id)
+            .is_some_and(|entry| entry.agent_id == *ide_ai::LEGACY_AGENT_ID)
+        {
+            return;
+        }
         self.remove_retained_thread(&id);
+        self.local_drafts.remove(&id);
+        self.local_editors.remove(&id);
         ThreadMetadataStore::global(cx).update(cx, |store, cx| {
             store.delete(id, cx);
         });
@@ -3887,10 +3684,11 @@ impl AgentPanel {
     pub fn ephemeral_draft_thread_id(&self, cx: &App) -> Option<ThreadId> {
         let draft = self.draft_thread.as_ref()?;
         let draft = draft.read(cx);
-        draft
-            .root_thread(cx)
-            .is_some_and(|thread| thread.read(cx).is_draft_thread())
-            .then_some(draft.thread_id)
+        (draft.local_draft_editor().is_some()
+            || draft
+                .root_thread(cx)
+                .is_some_and(|thread| thread.read(cx).is_draft_thread()))
+        .then_some(draft.thread_id)
     }
 
     pub fn active_terminal_id(&self) -> Option<TerminalId> {
@@ -3928,6 +3726,7 @@ impl AgentPanel {
         self.terminals
             .iter()
             .map(|(id, terminal)| AgentPanelTerminalInfo {
+                agent: terminal.provider.map(Agent::NativeRuntime),
                 id: *id,
                 title: terminal.title(cx),
                 created_at: terminal.created_at,
@@ -3959,8 +3758,12 @@ impl AgentPanel {
                 }
                 _ => None,
             })?;
-        let tv = cv.read(cx).root_thread_view()?;
-        let text = tv.read(cx).message_editor.read(cx).text(cx);
+        let editor = cv.read(cx).local_draft_editor().cloned().or_else(|| {
+            cv.read(cx)
+                .root_thread_view()
+                .map(|view| view.read(cx).message_editor.clone())
+        })?;
+        let text = editor.read(cx).text(cx);
         if text.trim().is_empty() {
             Some(None)
         } else {
@@ -3989,6 +3792,9 @@ impl AgentPanel {
                 }
                 _ => None,
             })?;
+        if let Some(editor) = cv.read(cx).local_draft_editor() {
+            return Some(editor.read(cx).draft_content_blocks_snapshot(cx));
+        }
         let thread_view = cv.read(cx).root_thread_view()?;
         let thread_view = thread_view.read(cx);
         if thread_view
@@ -4015,36 +3821,23 @@ impl AgentPanel {
         )
     }
 
-    fn new_native_agent_thread_from_summary(
+    fn open_legacy_from_action(
         &mut self,
-        action: &NewNativeAgentThreadFromSummary,
+        action: &OpenLegacyHistory,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let session_id = action.from_session_id.clone();
-
-        let Some(content) = Self::initial_content_for_thread_summary(session_id.clone(), cx) else {
-            log::error!("No session found for summarization with id {}", session_id);
-            return;
-        };
-
-        cx.spawn_in(window, async move |this, cx| {
-            this.update_in(cx, |this, window, cx| {
-                this.external_thread(
-                    Some(Agent::NativeAgent),
-                    None,
-                    None,
-                    None,
-                    Some(content),
-                    true,
-                    AgentThreadSource::AgentPanel,
-                    window,
-                    cx,
-                );
-                anyhow::Ok(())
-            })
-        })
-        .detach_and_log_err(cx);
+        if let Some(AgentInitialContent::ThreadSummary { session_id, title }) =
+            Self::initial_content_for_thread_summary(action.from_session_id.clone(), cx)
+        {
+            self.open_thread(session_id, None, title, window, cx);
+        } else {
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("No matching local history was found for this project."),
+                cx,
+            );
+        }
     }
 
     fn initial_content_for_thread_summary(
@@ -4055,10 +3848,17 @@ impl AgentPanel {
             .read(cx)
             .entries()
             .find(|t| t.id == session_id)?;
-        // The native thread store has no title for threads whose title was
-        // never generated, e.g. with `auto_generate_thread_titles` off.
         let title = ThreadMetadataStore::try_global(cx)
-            .and_then(|store| store.read(cx).entry_by_session(&session_id)?.title())
+            .and_then(|store| {
+                store
+                    .read(cx)
+                    .entries()
+                    .find(|entry| {
+                        entry.agent_id == *ide_ai::LEGACY_AGENT_ID
+                            && entry.session_id.as_ref() == Some(&session_id)
+                    })?
+                    .title()
+            })
             .unwrap_or(thread.title);
 
         Some(AgentInitialContent::ThreadSummary {
@@ -4084,18 +3884,52 @@ impl AgentPanel {
         }
 
         let agent = agent_choice.unwrap_or_else(|| self.selected_agent(cx));
-        let thread = self.create_agent_thread_with_server(
+        if agent.id() == *ide_ai::LEGACY_AGENT_ID {
+            self.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx);
+            return;
+        }
+        if source == AgentThreadSource::GitPanel {
+            // Git actions still hold the workspace. MessageEditor may consult
+            // its active item while materializing the editable attachment.
+            let roots = self.project.read(cx).default_path_list(cx);
+            cx.defer_in(window, move |this, window, cx| {
+                if this.selected_agent != agent
+                    || this.project.read(cx).default_path_list(cx) != roots
+                {
+                    Self::show_deferred_toast(
+                        &this.workspace,
+                        ui::t("The selected project or agent is no longer available."),
+                        cx,
+                    );
+                    return;
+                }
+                this.external_thread(
+                    Some(agent),
+                    None,
+                    Some(roots),
+                    title,
+                    initial_content,
+                    focus,
+                    AgentThreadSource::Handoff,
+                    window,
+                    cx,
+                );
+            });
+            return;
+        }
+        let Some(thread) = self.create_agent_thread_with_server(
             agent,
             None,
             resume_thread_id,
             work_dirs,
             title,
             initial_content,
-            None,
             source,
             window,
             cx,
-        );
+        ) else {
+            return;
+        };
         self.set_base_view(thread.into(), focus, window, cx);
     }
 
@@ -4114,32 +3948,8 @@ impl AgentPanel {
         );
     }
 
-    /// Refresh the native agent's view of available skills
     pub fn refresh_skills(&mut self, cx: &mut Context<Self>) {
-        if !self.has_open_project(cx) {
-            return;
-        }
-
-        self.ensure_native_agent_connection(cx);
-        let Some(connect_task) = self.connection_store.update(cx, |store, cx| {
-            store
-                .entry(&Agent::NativeAgent)
-                .map(|entry| entry.read(cx).wait_for_connection())
-        }) else {
-            return;
-        };
-        let project = self.project.clone();
-        cx.spawn(async move |_this, cx| -> Result<()> {
-            let connected = connect_task.await?;
-            if let Some(native_connection) = connected
-                .connection
-                .downcast::<agent::NativeAgentConnection>()
-            {
-                cx.update(|cx| native_connection.refresh_skills_for_project(project, cx));
-            }
-            Ok(())
-        })
-        .detach_and_log_err(cx);
+        cx.notify();
     }
 
     fn expand_message_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4164,7 +3974,10 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
-        self.agent_panel_menu_handle.toggle(window, cx);
+        // A conversation with a fork action reads the panel's current worktree
+        // while building the menu. Release the action handler's lease first.
+        let handle = self.agent_panel_menu_handle.clone();
+        window.defer(cx, move |window, cx| handle.toggle(window, cx));
     }
 
     pub fn toggle_new_thread_menu(
@@ -4205,15 +4018,24 @@ impl AgentPanel {
         match self.visible_font_size() {
             WhichFontSize::AgentFont => {
                 if persist {
+                    let in_panel = !self.agent_workspace_active;
                     update_settings_file(self.fs.clone(), cx, move |settings, cx| {
                         let agent_ui_font_size =
                             ThemeSettings::get_global(cx).agent_ui_font_size(cx) + delta;
                         let agent_buffer_font_size =
                             ThemeSettings::get_global(cx).agent_buffer_font_size(cx) + delta;
 
-                        let _ = settings.theme.agent_ui_font_size.insert(
-                            f32::from(theme_settings::clamp_font_size(agent_ui_font_size)).into(),
-                        );
+                        if in_panel {
+                            let size =
+                                ThemeSettings::get_global(cx).agent_panel_font_size(cx) + delta;
+                            settings.theme.agent_panel_font_size =
+                                Some(f32::from(theme_settings::clamp_font_size(size)).into());
+                        } else {
+                            settings.theme.agent_ui_font_size = Some(
+                                f32::from(theme_settings::clamp_font_size(agent_ui_font_size))
+                                    .into(),
+                            );
+                        }
                         let _ = settings.theme.agent_buffer_font_size.insert(
                             f32::from(theme_settings::clamp_font_size(agent_buffer_font_size))
                                 .into(),
@@ -4243,8 +4065,13 @@ impl AgentPanel {
         match self.visible_font_size() {
             WhichFontSize::AgentFont => {
                 if action.persist {
+                    let in_panel = !self.agent_workspace_active;
                     update_settings_file(self.fs.clone(), cx, move |settings, _| {
-                        settings.theme.agent_ui_font_size = None;
+                        if in_panel {
+                            settings.theme.agent_panel_font_size = None;
+                        } else {
+                            settings.theme.agent_ui_font_size = None;
+                        }
                         settings.theme.agent_buffer_font_size = None;
                     });
                 } else {
@@ -4339,45 +4166,16 @@ impl AgentPanel {
         true
     }
 
-    fn copy_thread_to_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread) = self.active_native_agent_thread(cx) else {
+    fn copy_thread_to_clipboard(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.active_agent_thread(cx) else {
             Self::show_deferred_toast(
                 &self.workspace,
-                ui::t("No active native thread to copy"),
+                ui::t("No message text is available to hand off."),
                 cx,
             );
             return;
         };
-
-        let workspace = self.workspace.clone();
-        let load_task = thread.read(cx).to_db(cx);
-
-        cx.spawn_in(window, async move |_this, cx| {
-            let db_thread = load_task.await;
-            let shared_thread = SharedThread::from_db_thread(&db_thread);
-            let thread_data = shared_thread.to_bytes()?;
-            let encoded = base64::Engine::encode(&base64::prelude::BASE64_STANDARD, &thread_data);
-
-            cx.update(|_window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(encoded));
-                if let Some(workspace) = workspace.upgrade() {
-                    workspace.update(cx, |workspace, cx| {
-                        struct ThreadCopiedToast;
-                        workspace.show_toast(
-                            workspace::Toast::new(
-                                workspace::notifications::NotificationId::unique::<ThreadCopiedToast>(),
-                                ui::t("Thread copied to clipboard (base64 encoded)"),
-                            )
-                            .autohide(),
-                            cx,
-                        );
-                    });
-                }
-            })?;
-
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+        cx.write_to_clipboard(ClipboardItem::new_string(thread.read(cx).to_markdown(cx)));
     }
 
     pub(super) fn show_deferred_toast(
@@ -4427,6 +4225,14 @@ impl AgentPanel {
             return;
         };
 
+        if encoded.len() > 32 * 1024 * 1024 {
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("Failed to parse thread data from clipboard"),
+                cx,
+            );
+            return;
+        }
         let thread_data = match base64::Engine::decode(&base64::prelude::BASE64_STANDARD, &encoded)
         {
             Ok(data) => data,
@@ -4440,7 +4246,7 @@ impl AgentPanel {
             }
         };
 
-        let shared_thread = match SharedThread::from_bytes(&thread_data) {
+        let thread = match ide_ai::DbThread::from_shared_bytes(&thread_data) {
             Ok(thread) => thread,
             Err(_) => {
                 Self::show_deferred_toast(
@@ -4452,42 +4258,8 @@ impl AgentPanel {
             }
         };
 
-        let db_thread = shared_thread.to_db_thread();
-        let session_id = acp_v2::SessionId::new(uuid::Uuid::new_v4().to_string());
-        let thread_store = self.thread_store.clone();
-        let title = db_thread.title.clone();
-        let workspace = self.workspace.clone();
-
-        cx.spawn_in(window, async move |this, cx| {
-            thread_store
-                .update(cx, |store, cx| {
-                    store.save_thread(session_id.clone(), db_thread, Default::default(), cx)
-                })
-                .await?;
-
-            this.update_in(cx, |this, window, cx| {
-                this.open_thread(session_id, None, Some(title), window, cx);
-            })?;
-
-            this.update_in(cx, |_, _window, cx| {
-                if let Some(workspace) = workspace.upgrade() {
-                    workspace.update(cx, |workspace, cx| {
-                        struct ThreadLoadedToast;
-                        workspace.show_toast(
-                            workspace::Toast::new(
-                                workspace::notifications::NotificationId::unique::<ThreadLoadedToast>(),
-                                ui::t("Thread loaded from clipboard"),
-                            )
-                            .autohide(),
-                            cx,
-                        );
-                    });
-                }
-            })?;
-
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+        let text = Agent::legacy_history_text(&thread);
+        self.open_history_buffer(thread.title, text, window, cx);
     }
 
     fn show_thread_metadata(
@@ -4521,7 +4293,7 @@ impl AgentPanel {
 
         let json = thread_metadata_to_debug_json(&metadata);
         let text = serde_json::to_string_pretty(&json).unwrap_or_default();
-        let title = format!("Thread Metadata: {}", metadata.display_title());
+        let title = "Thread Metadata".to_owned();
 
         self.open_json_buffer(title, text, window, cx);
     }
@@ -4544,7 +4316,12 @@ impl AgentPanel {
         let entries: Vec<serde_json::Value> = store
             .read(cx)
             .entries()
-            .filter(|t| !t.archived)
+            .filter(|t| {
+                !t.archived
+                    && t.agent_id != *ide_ai::LEGACY_AGENT_ID
+                    && self.metadata_matches_project(t, cx)
+            })
+            .take(256)
             .map(thread_metadata_to_debug_json)
             .collect();
 
@@ -4562,22 +4339,17 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         let json_language = self.language_registry.language_for_name("JSON");
-        let project = self.project.clone();
         let workspace = self.workspace.clone();
 
         window
             .spawn(cx, async move |cx| {
                 let json_language = json_language.await.ok();
 
-                let buffer = project
-                    .update(cx, |project, cx| {
-                        project.create_buffer(json_language, false, cx)
-                    })
-                    .await?;
-
-                buffer.update(cx, |buffer, cx| {
-                    buffer.set_text(text, cx);
-                    buffer.set_capability(language::Capability::ReadWrite, cx);
+                let buffer = cx.new(|cx| {
+                    let mut buffer = language::Buffer::local(text, cx);
+                    buffer.set_language(json_language, cx);
+                    buffer.set_capability(language::Capability::ReadOnly, cx);
+                    buffer
                 });
 
                 workspace.update_in(cx, |workspace, window, cx| {
@@ -4586,8 +4358,8 @@ impl AgentPanel {
 
                     workspace.add_item_to_active_pane(
                         Box::new(cx.new(|cx| {
-                            let mut editor =
-                                Editor::for_multibuffer(buffer, Some(project.clone()), window, cx);
+                            let mut editor = Editor::for_multibuffer(buffer, None, window, cx);
+                            editor.set_read_only(true);
                             editor.set_breadcrumb_header(title);
                             editor.disable_mouse_wheel_zoom();
                             editor
@@ -4745,42 +4517,6 @@ impl AgentPanel {
         })
     }
 
-    pub fn regenerate_thread_title(
-        &mut self,
-        thread_id: ThreadId,
-        cx: &mut Context<Self>,
-    ) -> ThreadTitleRegenerationResult {
-        let Some(conversation_view) = self.conversation_view_for_id(&thread_id, cx).cloned() else {
-            return ThreadTitleRegenerationResult::NotOpen;
-        };
-        Self::regenerate_conversation_thread_title(conversation_view, cx)
-    }
-
-    fn regenerate_conversation_thread_title(
-        conversation_view: Entity<ConversationView>,
-        cx: &mut App,
-    ) -> ThreadTitleRegenerationResult {
-        let Some(thread) = conversation_view.read(cx).as_native_thread(cx) else {
-            return ThreadTitleRegenerationResult::NotOpen;
-        };
-        let thread_id = conversation_view.read(cx).parent_id();
-        thread.update(cx, |thread, cx| {
-            if thread.is_generating_title() {
-                ThreadTitleRegenerationResult::AlreadyGenerating
-            } else if thread.summarization_model().is_none() {
-                ThreadTitleRegenerationResult::NoModel
-            } else if thread.regenerate_title_with_callback(cx, move |title, cx| {
-                ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                    store.set_generated_title(thread_id, title, cx);
-                });
-            }) {
-                ThreadTitleRegenerationResult::Started
-            } else {
-                ThreadTitleRegenerationResult::AlreadyGenerating
-            }
-        })
-    }
-
     pub fn conversation_views(&self) -> Vec<Entity<ConversationView>> {
         self.active_conversation_view()
             .into_iter()
@@ -4837,7 +4573,10 @@ impl AgentPanel {
             // The runtime binds a session to its original cwd. A changed workspace
             // must not rewrite its history to point at a different project.
             let conversation = conversation_view.read(cx);
-            if matches!(conversation.agent_key(), Agent::NativeRuntime(_)) {
+            if matches!(
+                conversation.agent_key(),
+                Agent::NativeRuntime(_) | Agent::LegacyHistory
+            ) {
                 continue;
             }
             thread_ids.push(conversation.thread_id);
@@ -4973,15 +4712,6 @@ impl AgentPanel {
         }
     }
 
-    pub(crate) fn active_native_agent_thread(&self, cx: &App) -> Option<Entity<agent::Thread>> {
-        match &self.base_view {
-            BaseView::AgentThread { conversation_view } => {
-                conversation_view.read(cx).as_native_thread(cx)
-            }
-            _ => None,
-        }
-    }
-
     fn set_base_view(
         &mut self,
         new_view: BaseView,
@@ -4989,16 +4719,35 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_terminal_spawn = None;
+        self.context_summary = None;
         let old_view = std::mem::replace(&mut self.base_view, new_view);
+        if let BaseView::AgentThread { conversation_view } = &old_view
+            && let Some(view) = conversation_view.read(cx).active_thread().cloned()
+        {
+            view.update(cx, |view, cx| view.set_transcript_hidden(true, cx));
+        }
         self.retain_running_thread(old_view, cx);
 
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
             let conversation_view = conversation_view.read(cx);
             let thread_agent = conversation_view.agent_key().clone();
+            if let Some(view) = conversation_view.active_thread().cloned() {
+                view.update(cx, |view, cx| view.set_transcript_hidden(false, cx));
+            }
             if self.selected_agent != thread_agent {
                 self.selected_agent = thread_agent;
                 self.serialize(cx);
             }
+        } else if let BaseView::Terminal { terminal_id } = &self.base_view
+            && let Some(provider) = self
+                .terminals
+                .get(terminal_id)
+                .and_then(|terminal| terminal.provider)
+        {
+            self.selected_agent = Agent::NativeRuntime(provider);
+            self.terminal_preferences.insert(provider);
+            self.last_created_entry_kind = AgentPanelEntryKind::Thread;
         }
 
         self.refresh_base_view_subscriptions(window, cx);
@@ -5150,11 +4899,25 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let stored = ThreadMetadataStore::try_global(cx)
+            .and_then(|store| store.read(cx).entry(thread_id).cloned());
+        if agent.id() == *ide_ai::LEGACY_AGENT_ID {
+            if let Some(metadata) =
+                stored.filter(|entry| entry.agent_id == *ide_ai::LEGACY_AGENT_ID)
+            {
+                self.read_legacy_history(metadata, window, cx);
+            } else {
+                Self::show_deferred_toast(
+                    &self.workspace,
+                    ui::t("No matching local history was found for this project."),
+                    cx,
+                );
+            }
+            return;
+        }
         if let Some(store) = ThreadMetadataStore::try_global(cx) {
-            if let Some(metadata) = store.read(cx).entry(thread_id)
-                && (matches!(agent, Agent::NativeRuntime(_))
-                    || NativeProvider::from_id(&metadata.agent_id).is_some())
-                && Agent::from(metadata.agent_id.clone()) != agent
+            if let Some(metadata) = stored.as_ref()
+                && (metadata.agent_id != agent.id() || !self.metadata_matches_project(metadata, cx))
             {
                 Self::show_deferred_toast(
                     &self.workspace,
@@ -5213,7 +4976,7 @@ impl AgentPanel {
                 .entry(thread_id)
                 .map(|metadata| (metadata.is_draft(), metadata.title.clone()))
         });
-        if saved.is_none() && matches!(agent, Agent::NativeRuntime(_)) {
+        if saved.is_none() && matches!(agent, Agent::NativeRuntime(_) | Agent::Custom { .. }) {
             Self::show_deferred_toast(
                 &self.workspace,
                 ui::t("The agent could not restore this session. Retry or start a new thread."),
@@ -5221,13 +4984,27 @@ impl AgentPanel {
             );
             return;
         }
+        let work_dirs = stored
+            .as_ref()
+            .map(|row| row.folder_paths().clone())
+            .or(work_dirs);
         let (is_draft, saved_title) = saved.unwrap_or((false, None));
         // Callers such as thread mentions pass a title captured when they were
         // created, which can be stale or the default title. Restoring that on
         // load would overwrite the title this thread last showed.
         let title = saved_title.or(title);
-        let initial_content = is_draft
-            .then(|| crate::draft_prompt_store::read(thread_id, cx))
+        let Ok(saved) = is_draft
+            .then(|| crate::draft_prompt_store::read_checked(thread_id, cx))
+            .transpose()
+        else {
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("Could not read the saved draft. The original was kept."),
+                cx,
+            );
+            return;
+        };
+        let initial_content = saved
             .flatten()
             .map(|blocks| AgentInitialContent::ContentBlock {
                 blocks,
@@ -5255,11 +5032,10 @@ impl AgentPanel {
         work_dirs: Option<PathList>,
         title: Option<SharedString>,
         initial_content: Option<AgentInitialContent>,
-        model_override: Option<String>,
         source: AgentThreadSource,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AgentThread {
+    ) -> Option<AgentThread> {
         let resume_session_id = resume_thread_id.and_then(|tid| {
             ThreadMetadataStore::try_global(cx)
                 .and_then(|store| store.read(cx).entry(tid).and_then(|m| m.session_id.clone()))
@@ -5272,7 +5048,6 @@ impl AgentPanel {
             work_dirs,
             title,
             initial_content,
-            model_override,
             source,
             window,
             cx,
@@ -5298,7 +5073,7 @@ impl AgentPanel {
         source: AgentThreadSource,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AgentThread {
+    ) -> Option<AgentThread> {
         self.create_agent_thread_inner(
             agent,
             server_override,
@@ -5307,7 +5082,6 @@ impl AgentPanel {
             work_dirs,
             title,
             initial_content,
-            None,
             source,
             window,
             cx,
@@ -5323,26 +5097,26 @@ impl AgentPanel {
         work_dirs: Option<PathList>,
         title: Option<SharedString>,
         initial_content: Option<AgentInitialContent>,
-        model_override: Option<String>,
         source: AgentThreadSource,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AgentThread {
+    ) -> Option<AgentThread> {
+        if agent.id() == *ide_ai::LEGACY_AGENT_ID {
+            return None;
+        }
+        let server = server_override.or_else(|| agent.server())?;
         let thread_id = resume_thread_id.unwrap_or_else(ThreadId::new);
         let workspace = self.workspace.clone();
         let project = self.project.clone();
 
-        if source != AgentThreadSource::AgentWorkspace {
+        if source != AgentThreadSource::AgentWorkspace
+            && source != AgentThreadSource::Handoff
+            && resume_thread_id.is_none()
+            && resume_session_id.is_none()
+            && self.should_restore_agent(&agent, cx)
+        {
             self.set_selected_agent_and_persist(agent.clone(), cx);
         }
-
-        let server = server_override
-            .unwrap_or_else(|| agent.server(self.fs.clone(), self.thread_store.clone()));
-        let thread_store = server
-            .clone()
-            .downcast::<agent::NativeAgentServer>()
-            .is_some()
-            .then(|| self.thread_store.clone());
 
         let connection_store = self.connection_store.clone();
 
@@ -5358,17 +5132,19 @@ impl AgentPanel {
                 initial_content,
                 workspace.clone(),
                 project,
-                thread_store,
+                Some(self.thread_store.clone()),
                 source,
                 window,
                 cx,
             )
         });
 
+        self.track_local_editor(&conversation_view, cx);
         cx.observe_in(
             &conversation_view,
             window,
-            |this, server_view, window, cx| {
+            |this, server_view, _window, cx| {
+                this.track_local_editor(&server_view, cx);
                 let is_active = this
                     .active_conversation_view()
                     .is_some_and(|active| active.entity_id() == server_view.entity_id());
@@ -5378,59 +5154,12 @@ impl AgentPanel {
                 } else {
                     cx.emit(AgentPanelEvent::EntryChanged);
                 }
-                this.ensure_sibling_host_installed(&server_view, window, cx);
                 cx.notify();
             },
         )
         .detach();
 
-        // Try installing the host eagerly as well, in case the connection is
-        // already established by the time the observe fires.
-        self.ensure_sibling_host_installed(&conversation_view, window, cx);
-
-        if let Some(model) = model_override {
-            // The native thread is constructed asynchronously after the
-            // connection establishes. Wait for the first `RootThreadUpdated`
-            // event that yields a native thread, then apply the override once.
-            let applied = Cell::new(false);
-            cx.subscribe(
-                &conversation_view,
-                move |_this, view, _event: &RootThreadUpdated, cx| {
-                    if applied.get() {
-                        return;
-                    }
-                    let Some(native_thread) = view.read(cx).as_native_thread(cx) else {
-                        return;
-                    };
-                    apply_native_model_override(&native_thread, &model, cx);
-                    applied.set(true);
-                },
-            )
-            .detach();
-        }
-
-        AgentThread { conversation_view }
-    }
-
-    fn ensure_sibling_host_installed(
-        &self,
-        conversation_view: &Entity<ConversationView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !cx.has_flag::<CreateThreadToolFeatureFlag>() {
-            return;
-        }
-        let Some(native_connection) = conversation_view.read(cx).as_native_connection(cx) else {
-            return;
-        };
-        let host = Rc::new(AgentPanelSiblingHost::new(
-            cx.weak_entity(),
-            window.window_handle(),
-        )) as Rc<dyn agent::SiblingThreadHost>;
-        native_connection.0.update(cx, |native_agent, _cx| {
-            native_agent.set_sibling_thread_host(host);
-        });
+        Some(AgentThread { conversation_view })
     }
 
     fn active_thread_has_messages(&self, cx: &App) -> bool {
@@ -5440,299 +5169,18 @@ impl AgentPanel {
 
     /// Whether the active view is in the **ephemeral** new-draft slot
     pub fn active_view_is_new_draft(&self, cx: &App) -> bool {
-        self.draft_thread.as_ref().is_some_and(|draft| {
-            draft
-                .read(cx)
-                .root_thread(cx)
-                .is_some_and(|thread| thread.read(cx).is_draft_thread())
-                && self
-                    .active_conversation_view()
-                    .is_some_and(|active| active.entity_id() == draft.entity_id())
-        })
+        self.ephemeral_draft_thread_id(cx)
+            .is_some_and(|id| self.active_thread_id(cx) == Some(id))
     }
-    /// Whether the active thread is any kind of draft
+
     pub fn active_thread_is_draft(&self, cx: &App) -> bool {
-        self.active_agent_thread(cx)
-            .is_some_and(|thread| thread.read(cx).is_draft_thread())
-    }
-}
-
-/// Apply a `provider/model-id` model override to a freshly-created native thread.
-/// Best-effort: logs an error and leaves the default model in place if the
-/// string can't be parsed or the model isn't registered.
-pub(crate) fn apply_native_model_override(
-    thread: &Entity<agent::Thread>,
-    model_id: &str,
-    cx: &mut App,
-) {
-    let Some(selected) = parse_provider_slash_model(model_id) else {
-        log::warn!(
-            "create_thread: could not parse model override {model_id:?}; expected `provider/model-id`"
-        );
-        return;
-    };
-    let model = LanguageModelRegistry::global(cx)
-        .update(cx, |registry, cx| registry.select_model(&selected, cx));
-    let Some(model) = model else {
-        log::warn!(
-            "create_thread: no model registered for {model_id:?}; using thread's default model"
-        );
-        return;
-    };
-    thread.update(cx, |thread, cx| {
-        thread.set_model(model, cx);
-    });
-}
-
-fn parse_provider_slash_model(input: &str) -> Option<language_model::SelectedModel> {
-    let (provider, model) = input.split_once('/')?;
-    if provider.is_empty() || model.is_empty() {
-        return None;
-    }
-    Some(language_model::SelectedModel {
-        provider: language_model::LanguageModelProviderId::from(provider.to_string()),
-        model: language_model::LanguageModelId::from(model.to_string()),
-    })
-}
-
-/// Bridges agent-side `SiblingThreadHost` calls to `AgentPanel`. Constructed
-/// and installed on a `NativeAgent` by the agent panel when a native-agent
-/// thread is created.
-pub(crate) struct AgentPanelSiblingHost {
-    panel: WeakEntity<AgentPanel>,
-    window: gpui::AnyWindowHandle,
-}
-
-impl AgentPanelSiblingHost {
-    pub(crate) fn new(panel: WeakEntity<AgentPanel>, window: gpui::AnyWindowHandle) -> Self {
-        Self { panel, window }
-    }
-
-    fn target(panel: &AgentPanel, id: Option<&str>, cx: &App) -> Result<Agent> {
-        let agent = id
-            .map(|id| Agent::from(AgentId::new(id.to_owned())))
-            .unwrap_or_else(|| panel.selected_agent(cx));
-        let project = panel.project.read(cx);
-        let available = match &agent {
-            Agent::NativeAgent => true,
-            Agent::NativeRuntime(_) => native_runtime_available(project, cx),
-            Agent::Custom { id } => {
-                !project.is_via_collab()
-                    && NativeProvider::from_id(id).is_none()
-                    && project
-                        .agent_server_store()
-                        .read(cx)
-                        .external_agents()
-                        .any(|candidate| candidate == id)
-            }
-            #[cfg(any(test, feature = "test-support"))]
-            Agent::Stub => true,
-        };
-        anyhow::ensure!(
-            available,
-            "Unavailable agent id {:?}. Call `list_agents_and_models` to see the agents available for `create_thread`.",
-            agent.id()
-        );
-        Ok(agent)
-    }
-}
-
-impl agent::SiblingThreadHost for AgentPanelSiblingHost {
-    fn create_sibling_thread(
-        &self,
-        request: agent::SiblingThreadRequest,
-        cx: &mut gpui::AsyncApp,
-    ) -> Task<Result<agent::SiblingThreadInfo>> {
-        let panel = self.panel.clone();
-        let window = self.window;
-        cx.spawn(async move |cx| {
-            // Resolve unspecified agents once so a worktree opening in another
-            // panel cannot replace the user's choice with its own default.
-            let agent_choice = panel.read_with(cx, |panel, cx| {
-                Self::target(panel, request.agent_id.as_deref(), cx)
-            })??;
-            let handoff = matches!(agent_choice, Agent::NativeRuntime(_));
-            anyhow::ensure!(
-                !handoff || request.model.is_none(),
-                "Select the model in the native runtime draft"
-            );
-
-            let initial_content = AgentInitialContent::ContentBlock {
-                blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
-                    request.prompt.clone(),
-                ))],
-                auto_submit: !handoff,
-            };
-
-            let title: SharedString = request.title.clone();
-            let options = CreateThreadOptions {
-                title: Some(title.clone()),
-                initial_content: Some(initial_content),
-                agent: Some(agent_choice.clone()),
-                model: request.model.clone(),
-                work_dirs: None,
-            };
-
-            // If the caller asked for a fresh worktree, open a new workspace
-            // backed by a linked git worktree of each git repo in the parent
-            // project — the same flow the user gets when they pick "Create
-            // worktree" from the worktree picker. The sibling thread is then
-            // created inside the new workspace's agent panel, so it lives
-            // alongside any threads the user would create there manually.
-            let mut worktree_warning: Option<String> = None;
-            let target_panel = if request.use_new_worktree {
-                let workspace = panel.read_with(cx, |panel, _cx| panel.workspace.clone())?;
-                let workspace = workspace
-                    .upgrade()
-                    .ok_or_else(|| anyhow!("Source workspace is no longer available"))?;
-                // The branch target follows the existing UI semantics: when
-                // `base_ref` is set, treat it as the ref to base off of
-                // (resolved like `git switch --detach <ref>`); otherwise base
-                // off the current HEAD. Either way the new worktrees are in
-                // detached HEAD state — the agent can attach to a branch via
-                // git afterwards.
-                let branch_target = match request.base_ref.as_ref() {
-                    Some(ref_name) => zed_actions::NewWorktreeBranchTarget::ExistingBranch {
-                        name: ref_name.clone(),
-                    },
-                    None => zed_actions::NewWorktreeBranchTarget::CurrentBranch,
-                };
-                let action = zed_actions::CreateWorktree {
-                    worktree_name: request.worktree_name.clone(),
-                    branch_target,
-                };
-                let creation = window.update(cx, |_root, window, cx| {
-                    workspace.update(cx, |workspace, cx| {
-                        git_ui_core::worktree_service::create_worktree_workspace(
-                            workspace, &action, window, None, cx,
-                        )
-                    })
-                })?;
-                let created = creation
-                    .await
-                    .context("failed to create worktree workspace")?;
-                // The creation flow tells us when the project had multiple
-                // worktrees of the same underlying repo, which it consolidates
-                // into one new worktree — flag it so the calling agent knows
-                // the result may not reflect every source worktree's state.
-                if created.consolidated_worktrees {
-                    worktree_warning = Some(
-                        "The project contained multiple worktrees backed by the same git \
-                         repository, so they were consolidated into a single new worktree. \
-                         The new thread's worktree is based on one of them and may not \
-                         reflect the exact state of the others."
-                            .to_string(),
-                    );
-                }
-                // Locate the agent panel on the new workspace. We rely on
-                // the panel having registered by the time
-                // `create_worktree_workspace` returns — `open_worktree_workspace`
-                // explicitly awaits `take_panels_task` and the initial scan.
-                created
-                    .workspace
-                    .read_with(cx, |workspace, cx| workspace.panel::<AgentPanel>(cx))
-                    .ok_or_else(|| anyhow!("new workspace did not register an agent panel"))?
-                    .downgrade()
-            } else {
-                panel.clone()
-            };
-            // Both the source panel and any newly-opened worktree workspace
-            // live in the same OS window (the new workspace is a tab on the
-            // existing MultiWorkspace), so the original window handle is
-            // still the right context for the `create_thread_with_options`
-            // call regardless of which panel ends up the target.
-            let target_window = window;
-
-            // We deliberately don't wait for the new thread's session to
-            // become available here: there are currently no agent tools that
-            // operate on sibling threads by session ID, so requiring one would
-            // just introduce a race for no benefit.
-            let resolved_agent_id = target_window.update(cx, |_root, window, cx| {
-                target_panel.update(cx, |panel, cx| -> Result<AgentId> {
-                    let resolved = Self::target(panel, Some(agent_choice.id().as_ref()), cx)?;
-                    if handoff {
-                        panel.external_thread(
-                            Some(resolved.clone()),
-                            None,
-                            None,
-                            options.title,
-                            options.initial_content,
-                            true,
-                            AgentThreadSource::Handoff,
-                            window,
-                            cx,
-                        );
-                        return Ok(resolved.id());
-                    }
-                    panel.create_thread_with_options(
-                        options,
-                        AgentThreadSource::AgentPanel,
-                        window,
-                        cx,
-                    );
-                    Ok(resolved.id())
-                })
-            })???;
-
-            if handoff {
-                let note =
-                    "An editable handoff draft was opened. The user must review and send it.";
-                worktree_warning = Some(
-                    worktree_warning
-                        .map_or_else(|| note.to_owned(), |warning| format!("{warning} {note}")),
-                );
-            }
-
-            Ok(agent::SiblingThreadInfo {
-                title,
-                agent_id: resolved_agent_id.0.to_string(),
-                model: request.model,
-                warning: worktree_warning,
-            })
+        self.active_conversation_view().is_some_and(|view| {
+            let view = view.read(cx);
+            view.local_draft_editor().is_some()
+                || view
+                    .root_thread(cx)
+                    .is_some_and(|thread| thread.read(cx).is_draft_thread())
         })
-    }
-
-    fn list_available_agents(&self, cx: &mut App) -> Result<agent::AvailableAgents> {
-        let panel = self
-            .panel
-            .upgrade()
-            .ok_or_else(|| anyhow!("Agent panel is no longer available"))?;
-
-        let mut agents = vec![agent::available_native_agent(cx)];
-
-        let project = panel.read(cx).project.clone();
-        if native_runtime_available(project.read(cx), cx) {
-            agents.extend(
-                NativeProvider::ALL
-                    .into_iter()
-                    .map(|provider| agent::AvailableAgent {
-                        id: provider.id().to_string(),
-                        name: provider.label().into(),
-                        is_native: false,
-                        models: Vec::new(),
-                    }),
-            );
-        }
-        let agent_server_store = project.read(cx).agent_server_store().clone();
-        let store = agent_server_store.read(cx);
-        for agent_id in store
-            .external_agents()
-            .filter(|id| !project.read(cx).is_via_collab() && NativeProvider::from_id(id).is_none())
-        {
-            let display = store
-                .agent_display_name(agent_id)
-                .unwrap_or_else(|| agent_id.0.clone());
-            agents.push(agent::AvailableAgent {
-                id: agent_id.0.to_string(),
-                name: display,
-                is_native: false,
-                // External agents pick their own models dynamically; we don't
-                // try to enumerate them ahead of time.
-                models: Vec::new(),
-            });
-        }
-
-        Ok(agent::AvailableAgents { agents })
     }
 }
 
@@ -5981,12 +5429,7 @@ impl AgentPanel {
     }
 
     fn activate_default_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let source = if matches!(self.selected_agent, Agent::NativeRuntime(_)) {
-            AgentThreadSource::AgentWorkspace
-        } else {
-            AgentThreadSource::AgentPanel
-        };
-        self.activate_draft(false, source, window, cx);
+        self.activate_draft(false, AgentThreadSource::AgentWorkspace, window, cx);
     }
 
     fn create_initial_terminal(
@@ -6041,6 +5484,7 @@ impl AgentPanel {
     ) {
         if let Err(error) = self.insert_display_only_terminal(
             terminal_id,
+            None,
             working_directory,
             None,
             None,
@@ -6069,6 +5513,9 @@ impl AgentPanel {
             BaseView::Uninitialized => false,
             BaseView::Terminal { .. } => true,
             BaseView::AgentThread { conversation_view } => {
+                if conversation_view.read(cx).has_local_draft(cx) {
+                    return true;
+                }
                 let has_entries = conversation_view
                     .read(cx)
                     .root_thread_view()
@@ -6099,6 +5546,17 @@ impl AgentPanel {
     }
 
     fn active_initial_content(&self, cx: &App) -> Option<AgentInitialContent> {
+        if let Some(view) = self.active_conversation_view()
+            && let Some(editor) = view.read(cx).local_draft_editor()
+            && !editor.read(cx).is_empty(cx)
+        {
+            return Some(AgentInitialContent::ContentBlock {
+                blocks: crate::message_editor::MessageEditor::without_editor_context(
+                    &editor.read(cx).draft_content_blocks_snapshot(cx),
+                ),
+                auto_submit: false,
+            });
+        }
         let thread_view = self.active_thread_view(cx)?;
         let thread_view = thread_view.read(cx);
         let saved = thread_view
@@ -6113,6 +5571,7 @@ impl AgentPanel {
                 .read(cx)
                 .draft_content_blocks_snapshot(cx)
         });
+        let blocks = crate::message_editor::MessageEditor::without_editor_context(&blocks);
         if blocks.is_empty() {
             return None;
         }
@@ -6130,7 +5589,7 @@ impl AgentPanel {
         let source_panel = source_workspace.read(cx).panel::<AgentPanel>(cx)?;
         let source_panel = source_panel.read(cx);
         Some(SourcePanelInitialization {
-            agent: source_panel.restorable_agent_selection(cx),
+            agent: source_panel.selected_agent(cx),
             initial_content: source_panel.active_initial_content(cx),
         })
     }
@@ -6161,18 +5620,19 @@ impl AgentPanel {
         }
 
         if let Some(initial_content) = initialization.initial_content {
-            let thread = self.create_agent_thread_with_server(
+            let Some(thread) = self.create_agent_thread_with_server(
                 initialization.agent,
                 None,
                 None,
                 None,
                 None,
                 Some(initial_content),
-                None,
                 AgentThreadSource::AgentPanel,
                 window,
                 cx,
-            );
+            ) else {
+                return false;
+            };
             self.draft_thread = Some(thread.conversation_view.clone());
             self.observe_draft_editor(&thread.conversation_view, cx);
             self.set_base_view(thread.into(), false, window, cx);
@@ -6231,91 +5691,37 @@ impl AgentPanel {
         let content = match self.visible_surface() {
             VisibleSurface::AgentThread(conversation_view) => {
                 let server_view_ref = conversation_view.read(cx);
-                let native_thread = server_view_ref.as_native_thread(cx);
-                let is_generating_title = native_thread
-                    .as_ref()
-                    .is_some_and(|thread| thread.read(cx).is_generating_title());
-                let title_generation_error = native_thread
-                    .as_ref()
-                    .and_then(|thread| thread.read(cx).title_generation_error());
-
                 if let Some(title_editor) = server_view_ref
                     .root_thread_view()
                     .map(|r| r.read(cx).title_editor.clone())
                 {
-                    if is_generating_title {
-                        Label::new(server_view_ref.title(cx))
-                            .color(Color::Muted)
-                            .truncate()
-                            .with_animation(
-                                "generating_title",
-                                Animation::new(Duration::from_secs(2))
-                                    .repeat()
-                                    .with_easing(pulsating_between(0.4, 0.8)),
-                                |label, delta| label.alpha(delta),
-                            )
-                            .into_any_element()
-                    } else {
-                        let editable_title = div()
-                            .flex_1()
-                            .on_action({
-                                let conversation_view = conversation_view.downgrade();
-                                move |_: &menu::Confirm, window, cx| {
-                                    if let Some(conversation_view) = conversation_view.upgrade() {
-                                        conversation_view
-                                            .read(cx)
-                                            .activation_focus_handle(cx)
-                                            .focus(window, cx);
-                                    }
+                    let editable_title = div()
+                        .flex_1()
+                        .on_action({
+                            let conversation_view = conversation_view.downgrade();
+                            move |_: &menu::Confirm, window, cx| {
+                                if let Some(conversation_view) = conversation_view.upgrade() {
+                                    conversation_view
+                                        .read(cx)
+                                        .activation_focus_handle(cx)
+                                        .focus(window, cx);
                                 }
-                            })
-                            .on_action({
-                                let conversation_view = conversation_view.downgrade();
-                                move |_: &editor::actions::Cancel, window, cx| {
-                                    if let Some(conversation_view) = conversation_view.upgrade() {
-                                        conversation_view
-                                            .read(cx)
-                                            .activation_focus_handle(cx)
-                                            .focus(window, cx);
-                                    }
+                            }
+                        })
+                        .on_action({
+                            let conversation_view = conversation_view.downgrade();
+                            move |_: &editor::actions::Cancel, window, cx| {
+                                if let Some(conversation_view) = conversation_view.upgrade() {
+                                    conversation_view
+                                        .read(cx)
+                                        .activation_focus_handle(cx)
+                                        .focus(window, cx);
                                 }
-                            })
-                            .child(title_editor);
+                            }
+                        })
+                        .child(title_editor);
 
-                        if let Some(title_generation_error) = title_generation_error {
-                            h_flex()
-                                .w_full()
-                                .gap_1()
-                                .child(editable_title)
-                                .child(
-                                    IconButton::new("retry-thread-title", IconName::XCircle)
-                                        .icon_color(Color::Error)
-                                        .icon_size(IconSize::Small)
-                                        .tooltip(move |_window, cx| {
-                                            Tooltip::with_meta(
-                                                ui::t("Title generation failed. Click to retry."),
-                                                None,
-                                                title_generation_error.clone(),
-                                                cx,
-                                            )
-                                        })
-                                        .on_click({
-                                            let conversation_view = conversation_view.clone();
-                                            let workspace = self.workspace.clone();
-                                            move |_event, _window, cx| {
-                                                Self::handle_regenerate_thread_title(
-                                                    conversation_view.clone(),
-                                                    workspace.clone(),
-                                                    cx,
-                                                );
-                                            }
-                                        }),
-                                )
-                                .into_any_element()
-                        } else {
-                            editable_title.w_full().into_any_element()
-                        }
-                    }
+                    editable_title.w_full().into_any_element()
                 } else {
                     Label::new(conversation_view.read(cx).title(cx))
                         .color(Color::Muted)
@@ -6381,30 +5787,11 @@ impl AgentPanel {
         {
             let thread_id = view.read(cx).parent_id();
             let title: SharedString = root.read(cx).title_editor.read(cx).text(cx).into();
-            // Single-line editors expand to fill the toolbar. Keep the chevron beside short
-            // titles, leaving the editor its full width when the user starts typing.
-            let font = &ThemeSettings::get_global(cx).ui_font;
-            let style = gpui::TextStyle {
-                font_family: font.family.clone(),
-                font_features: font.features.clone(),
-                font_fallbacks: font.fallbacks.clone(),
-                font_weight: font.weight,
-                ..Default::default()
-            };
-            let width = if title.is_empty() || title.len() > 2048 {
-                window.viewport_size().width
+            let title_editor = root.read(cx).title_editor.clone();
+            let title = if title.is_empty() {
+                view.read(cx).title(cx)
             } else {
-                window
-                    .text_system()
-                    .shape_line(
-                        title.clone(),
-                        rems(0.875).to_pixels(window.rem_size()),
-                        &[style.to_run(title.len())],
-                        None,
-                    )
-                    .width
-                    .ceil()
-                    + rems(0.75).to_pixels(window.rem_size())
+                title
             };
             let menu = PopoverMenu::new(("thread-title-menu", view.entity_id()))
                 .trigger_with_tooltip(
@@ -6421,12 +5808,16 @@ impl AgentPanel {
                 .min_w_0()
                 .max_w_full()
                 .child(
-                    h_flex()
-                        .key_context("TitleEditor")
+                    div()
+                        .id("thread-title-label")
                         .min_w_0()
-                        .w(width)
-                        .overflow_x_hidden()
-                        .child(content),
+                        .cursor_text()
+                        .tooltip(Tooltip::text(title.clone()))
+                        .child(Label::new(title).truncate())
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            title_editor.focus_handle(cx).focus(window, cx);
+                            cx.notify();
+                        })),
                 )
                 .child(
                     div()
@@ -6479,41 +5870,6 @@ impl AgentPanel {
             .into_any()
     }
 
-    fn show_no_thread_summary_model_toast(workspace: Entity<Workspace>, cx: &mut App) {
-        workspace.update(cx, |workspace, cx| {
-            let toast = StatusToast::new(
-                ui::t("No model is configured for summarizing thread titles."),
-                cx,
-                |this, _cx| {
-                    this.icon(
-                        Icon::new(IconName::Warning)
-                            .size(IconSize::Small)
-                            .color(Color::Warning),
-                    )
-                    .dismiss_button(true)
-                },
-            );
-            workspace.toggle_status_toast(toast, cx);
-        });
-    }
-
-    fn handle_regenerate_thread_title(
-        conversation_view: Entity<ConversationView>,
-        workspace: WeakEntity<Workspace>,
-        cx: &mut App,
-    ) {
-        match Self::regenerate_conversation_thread_title(conversation_view, cx) {
-            ThreadTitleRegenerationResult::NoModel => {
-                if let Some(workspace) = workspace.upgrade() {
-                    Self::show_no_thread_summary_model_toast(workspace, cx);
-                }
-            }
-            ThreadTitleRegenerationResult::NotOpen
-            | ThreadTitleRegenerationResult::Started
-            | ThreadTitleRegenerationResult::AlreadyGenerating => {}
-        }
-    }
-
     pub fn thread_has_pending_work_or_input(&self, thread_id: ThreadId, cx: &App) -> bool {
         self.conversation_view_for_id(&thread_id, cx)
             .is_some_and(|view| view.read(cx).has_pending_work_or_input(cx))
@@ -6530,15 +5886,28 @@ impl AgentPanel {
             return menu;
         };
         let thread = root.read(cx);
-        if !conversation.has_user_submitted_prompt(cx) {
+        if !conversation.has_user_submitted_prompt(cx)
+            || thread.status() != acp_thread::ThreadStatus::Idle
+            || conversation.agent_key().is_legacy_history()
+        {
             return menu;
         }
-        let can_handoff = native_runtime_available(thread.project().read(cx), cx);
-        let can_fork = (matches!(conversation.agent_key(), Agent::NativeRuntime(_))
-            || cx.has_flag::<AcpBetaFeatureFlag>())
-            && thread
-                .connection()
-                .supports_session_fork(thread.session_id());
+        let project = thread.project().read(cx);
+        let roots = project.default_path_list(cx);
+        if conversation
+            .agent_key()
+            .unavailable_reason(project, cx)
+            .is_some()
+            || thread
+                .work_dirs()
+                .is_some_and(|directories| *directories != roots)
+        {
+            return menu;
+        }
+        let can_handoff = native_runtime_available(project, cx);
+        let can_fork = thread
+            .connection()
+            .supports_session_fork(thread.session_id());
         if can_handoff || can_fork {
             menu = menu.separator();
         }
@@ -6551,18 +5920,73 @@ impl AgentPanel {
             );
         }
         if can_fork {
+            let work_dirs = thread
+                .work_dirs()
+                .cloned()
+                .unwrap_or_else(|| thread.project().read(cx).default_path_list(cx));
+            let folders = work_dirs
+                .ordered_paths()
+                .map(|path| path.display().to_string())
+                .join(" · ");
+            let names = work_dirs
+                .ordered_paths()
+                .map(|path| {
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                })
+                .join(", ");
+            let cursor = thread.fork_cursor_at_end();
+            let position = if cursor.is_some()
+                || matches!(conversation.agent_key(), Agent::NativeRuntime(_))
+            {
+                ui::t("Fork from the end · {folder}")
+            } else {
+                ui::t("Agent chooses the fork point · {folder}")
+            };
+            let summary = position.replace("{folder}", &folders);
+            let revision = panel
+                .upgrade()
+                .map(|panel| panel.read(cx).directory_generation);
+            let original = root.downgrade();
+            let entries = thread.entries().len();
             let thread_id = conversation.parent_id();
             let source = view.downgrade();
             menu = menu.item(
-                ContextMenuEntry::new(ui::t("Fork Thread"))
+                ContextMenuEntry::new(position.replace("{folder}", &names))
+                    .documentation_aside(ui::DocumentationSide::Left, move |_| {
+                        div()
+                            .p_2()
+                            .max_w(px(300.))
+                            .child(Label::new(summary.clone()).size(LabelSize::Small))
+                            .into_any_element()
+                    })
                     .icon(IconName::GitBranch)
                     .handler(move |window, cx| {
                         let Some(panel) = panel.upgrade() else { return };
-                        if panel
-                            .read(cx)
-                            .conversation_view_for_id(&thread_id, cx)
-                            .is_none_or(|view| view.entity_id() != source.entity_id())
+                        if revision != Some(panel.read(cx).directory_generation)
+                            || panel
+                                .read(cx)
+                                .conversation_view_for_id(&thread_id, cx)
+                                .is_none_or(|view| {
+                                    view.entity_id() != source.entity_id()
+                                        || view.read(cx).root_thread(cx).is_none_or(|root| {
+                                            let thread = root.read(cx);
+                                            root.entity_id() != original.entity_id()
+                                                || thread.entries().len() != entries
+                                                || thread.fork_cursor_at_end() != cursor
+                                                || !thread
+                                                    .connection()
+                                                    .supports_session_fork(thread.session_id())
+                                        })
+                                })
                         {
+                            let workspace = panel.read(cx).workspace.clone();
+                            Self::show_deferred_toast(
+                                &workspace,
+                                ui::t("The selected project or agent is no longer available."),
+                                cx,
+                            );
                             return;
                         }
                         if let Some(multi) = window.root::<MultiWorkspace>().flatten() {
@@ -6589,42 +6013,193 @@ impl AgentPanel {
         menu
     }
 
+    pub(crate) fn branch_from_entry(
+        &mut self,
+        thread_id: ThreadId,
+        original: Entity<AcpThread>,
+        index: usize,
+        draft: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.active_conversation_view() else {
+            return;
+        };
+        let source = source.read(cx);
+        let agent = source.agent_key().clone();
+        let roots = self.project.read(cx).default_path_list(cx);
+        if source.parent_id() != thread_id
+            || source.root_thread(cx).as_ref() != Some(&original)
+            || agent.is_legacy_history()
+            || agent
+                .unavailable_reason(self.project.read(cx), cx)
+                .is_some()
+            || original.read(cx).project() != &self.project
+            || original
+                .read(cx)
+                .work_dirs()
+                .is_some_and(|dirs| *dirs != roots)
+            || ai_disabled(self.project.read(cx), cx)
+        {
+            return;
+        }
+        if let Some(text) = draft {
+            if text.len() > HANDOFF_TEXT_LIMIT {
+                Self::show_deferred_toast(
+                    &self.workspace,
+                    ui::t("This draft is too large to hand off. Shorten it to 16 KiB or less."),
+                    cx,
+                );
+                return;
+            }
+            let folders = original.read(cx).work_dirs().cloned();
+            let content = AgentInitialContent::ContentBlock {
+                blocks: vec![text.into()],
+                auto_submit: false,
+            };
+            let connection = original.read(cx).connection().clone();
+            let session = original.read(cx).session_id().clone();
+            if matches!(agent, Agent::Custom { .. })
+                && connection.supports_session_fork(&session)
+                && let Some(cursor) = original.read(cx).fork_cursor_before_entry(index)
+            {
+                let revision = self.directory_generation;
+                let dirs = folders.unwrap_or_else(|| roots.clone());
+                let fork = connection.fork_session(
+                    session.clone(),
+                    Some(cursor),
+                    self.project.clone(),
+                    dirs.clone(),
+                    cx,
+                );
+                let workspace = self.workspace.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let forked = fork.await?;
+                    this.update_in(cx, |this, window, cx| {
+                        anyhow::ensure!(
+                            forked != session
+                                && this.directory_generation == revision
+                                && this.active_agent_thread(cx).as_ref() == Some(&original)
+                                && this.project.read(cx).default_path_list(cx) == roots
+                                && original
+                                    .read(cx)
+                                    .work_dirs()
+                                    .is_none_or(|folders| *folders == roots)
+                                && agent
+                                    .unavailable_reason(this.project.read(cx), cx)
+                                    .is_none(),
+                            ui::t("The selected project or agent is no longer available.")
+                        );
+                        let next = this
+                            .create_agent_thread_with_server_for_external_session(
+                                agent,
+                                None,
+                                forked,
+                                Some(dirs),
+                                None,
+                                Some(content),
+                                AgentThreadSource::AgentPanel,
+                                window,
+                                cx,
+                            )
+                            .context(ui::t(
+                                "The selected project or agent is no longer available.",
+                            ))?;
+                        this.set_base_view(next.into(), true, window, cx);
+                        anyhow::Ok(())
+                    })?
+                })
+                .detach_and_notify_err(workspace, window, cx);
+            } else {
+                self.external_thread(
+                    Some(agent),
+                    None,
+                    folders,
+                    None,
+                    Some(content),
+                    true,
+                    AgentThreadSource::Handoff,
+                    window,
+                    cx,
+                );
+            }
+        } else if original.read(cx).entries().len() == index + 1
+            && original.read(cx).status() == acp_thread::ThreadStatus::Idle
+            && original
+                .read(cx)
+                .connection()
+                .supports_session_fork(original.read(cx).session_id())
+        {
+            self.fork_thread(thread_id, window, cx);
+        }
+    }
+
     fn fork_thread(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conversation_view) = self.conversation_view_for_id(&thread_id, cx) else {
             return;
         };
         let conversation_view = conversation_view.read(cx);
-        let Some(thread) = conversation_view.root_thread(cx) else {
+        let Some(original) = conversation_view.root_thread(cx) else {
             return;
         };
         let agent = conversation_view.agent_key().clone();
-        let thread = thread.read(cx);
+        let thread = original.read(cx);
         let connection = thread.connection().clone();
         let session_id = thread.session_id().clone();
-        if matches!(agent, Agent::NativeRuntime(_))
-            && !connection.supports_session_fork(&session_id)
+        let work_dirs = self.project.read(cx).default_path_list(cx);
+        if agent
+            .unavailable_reason(self.project.read(cx), cx)
+            .is_some()
+            || thread.status() != acp_thread::ThreadStatus::Idle
+            || thread.project() != &self.project
+            || thread
+                .work_dirs()
+                .is_some_and(|folders| *folders != work_dirs)
+            || (matches!(agent, Agent::NativeRuntime(_))
+                && !connection.supports_session_fork(&session_id))
         {
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("The selected project or agent is no longer available."),
+                cx,
+            );
             return;
         }
         let cursor_id = thread.fork_cursor_at_end();
         let title = thread.title();
-        let work_dirs = thread
-            .work_dirs()
-            .cloned()
-            .unwrap_or_else(|| self.project.read(cx).default_path_list(cx));
+        let revision = self.directory_generation;
         let fork = connection.fork_session(
-            session_id,
+            session_id.clone(),
             cursor_id,
             self.project.clone(),
             work_dirs.clone(),
             cx,
         );
         let workspace = self.workspace.clone();
-        cx.spawn_in(window, async move |this, cx| match fork.await {
-            Ok(session_id) => this.update_in(cx, |this, window, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            let forked = fork.await?;
+            this.update_in(cx, |this, window, cx| {
+                anyhow::ensure!(
+                    forked != session_id
+                        && this.directory_generation == revision
+                        && this
+                            .conversation_view_for_id(&thread_id, cx)
+                            .is_some_and(|view| view.read(cx).root_thread(cx).as_ref()
+                                == Some(&original)
+                                && view.read(cx).agent_key() == &agent)
+                        && this.project.read(cx).default_path_list(cx) == work_dirs
+                        && original
+                            .read(cx)
+                            .work_dirs()
+                            .is_none_or(|folders| *folders == work_dirs)
+                        && agent
+                            .unavailable_reason(this.project.read(cx), cx)
+                            .is_none(),
+                    ui::t("The selected project or agent is no longer available.")
+                );
                 this.external_thread_by_session(
                     agent,
-                    session_id,
+                    forked,
                     Some(work_dirs),
                     title,
                     true,
@@ -6632,10 +6207,99 @@ impl AgentPanel {
                     window,
                     cx,
                 );
-            }),
-            Err(error) => workspace.update(cx, |workspace, cx| workspace.show_error(error, cx)),
+                anyhow::Ok(())
+            })?
         })
-        .detach_and_log_err(cx);
+        .detach_and_notify_err(workspace, window, cx);
+    }
+
+    pub(super) fn handoff_legacy(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(content) = editable_handoff(text) else {
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("No safe message text is available to hand off."),
+                cx,
+            );
+            return;
+        };
+        let project = self.project.read(cx);
+        if let Some(reason) = entry::project_restriction(project, cx) {
+            Self::show_deferred_toast(&self.workspace, reason, cx);
+            return;
+        }
+        let roots = project.default_path_list(cx);
+        let targets = NativeProvider::ALL
+            .into_iter()
+            .map(Agent::NativeRuntime)
+            .chain(
+                project
+                    .agent_server_store()
+                    .read(cx)
+                    .external_agents()
+                    .cloned()
+                    .map(|id| Agent::Custom { id }),
+            )
+            .filter(|agent| agent.unavailable_reason(project, cx).is_none())
+            .collect::<Vec<_>>();
+        let mut buttons = vec![gpui::PromptButton::cancel(ui::t("Cancel"))];
+        buttons.extend(targets.iter().map(|agent| {
+            gpui::PromptButton::new(match agent {
+                Agent::Custom { id } => format!("ACP · {}", id.as_ref()),
+                _ => agent.label().to_string(),
+            })
+        }));
+        let answer = window.prompt(gpui::PromptLevel::Info,ui::t("Choose a target for this draft"),
+            Some(ui::t("Review the draft before sending. No files, tool results or permissions are shared.")),&buttons,cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(agent) = answer
+                .await
+                .ok()
+                .and_then(|index| index.checked_sub(1))
+                .and_then(|index| targets.get(index))
+                .cloned()
+            else {
+                return;
+            };
+            this.update_in(cx, |panel, window, cx| {
+                let project = panel.project.read(cx);
+                if !native_runtime_available(project, cx)
+                    || project.default_path_list(cx) != roots
+                    || agent.unavailable_reason(project, cx).is_some()
+                {
+                    Self::show_deferred_toast(
+                        &panel.workspace,
+                        ui::t("The selected project or agent is no longer available."),
+                        cx,
+                    );
+                    return;
+                }
+                panel.external_thread(
+                    Some(agent),
+                    None,
+                    Some(roots),
+                    None,
+                    Some(content),
+                    true,
+                    AgentThreadSource::Handoff,
+                    window,
+                    cx,
+                );
+                if let Some(workspace) = panel.workspace.upgrade() {
+                    window.defer(cx, move |window, cx| {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.focus_panel::<AgentPanel>(window, cx)
+                        });
+                    });
+                }
+            })
+            .log_err();
+        })
+        .detach();
     }
 
     fn handoff_menu(
@@ -6647,10 +6311,11 @@ impl AgentPanel {
         let Some(source_view) = source.upgrade() else {
             return menu;
         };
-        let source_project = source_view
-            .read(cx)
-            .root_thread(cx)
-            .map(|thread| thread.read(cx).project().clone());
+        let Some(origin) = source_view.read(cx).root_thread(cx) else {
+            return menu;
+        };
+        let source_project = origin.read(cx).project().clone();
+        let entry_count = origin.read(cx).entries().len();
         let workspaces = window
             .root::<MultiWorkspace>()
             .flatten()
@@ -6663,7 +6328,7 @@ impl AgentPanel {
             {
                 continue;
             }
-            let dirs = if source_project.as_ref() == Some(workspace.project()) {
+            let dirs = if &source_project == workspace.project() {
                 source_view
                     .read(cx)
                     .root_thread(cx)
@@ -6678,11 +6343,13 @@ impl AgentPanel {
                 .join(" · ");
             let target = target.downgrade();
             let source = source.clone();
+            let origin = origin.downgrade();
             let choices = move |menu, _window: &mut Window, cx: &mut Context<ContextMenu>| {
                 let Some(workspace) = target.upgrade() else {
                     return menu;
                 };
                 let source = source.clone();
+                let origin = origin.clone();
                 let target = target.clone();
                 let dirs = dirs.clone();
                 NewThreadChoice::choices(
@@ -6694,6 +6361,21 @@ impl AgentPanel {
                         let Some(target) = target.upgrade() else {
                             return;
                         };
+                        if source
+                            .upgrade()
+                            .and_then(|view| view.read(cx).root_thread(cx))
+                            .is_none_or(|thread| {
+                                thread.entity_id() != origin.entity_id()
+                                    || thread.read(cx).entries().len() != entry_count
+                            })
+                        {
+                            Self::show_deferred_toast(
+                                &target.downgrade(),
+                                ui::t("The selected project or agent is no longer available."),
+                                cx,
+                            );
+                            return;
+                        }
                         let result =
                             Self::handoff(&source, &target, choice, dirs.clone(), window, cx);
                         if let Err(error) = result {
@@ -6722,6 +6404,7 @@ impl AgentPanel {
             .context(unavailable)?;
         let source = source.upgrade().context(unavailable)?;
         let thread_id = source.read(cx).parent_id();
+        let thread = source.read(cx).root_thread(cx).context(unavailable)?;
         // A sidebar menu may refer to a retained conversation in another open project.
         // Resolve by both the stable id and the original view before moving any text.
         let source_available = multi.read(cx).workspaces().any(|workspace| {
@@ -6730,8 +6413,19 @@ impl AgentPanel {
                 .panel::<AgentPanel>(cx)
                 .is_some_and(|panel| {
                     let panel = panel.read(cx);
+                    let project = panel.project.read(cx);
                     panel.conversation_view_for_id(&thread_id, cx) == Some(&source)
-                        && native_runtime_available(panel.project.read(cx), cx)
+                        && thread.read(cx).project() == &panel.project
+                        && thread
+                            .read(cx)
+                            .work_dirs()
+                            .is_none_or(|dirs| *dirs == project.default_path_list(cx))
+                        && source
+                            .read(cx)
+                            .agent_key()
+                            .unavailable_reason(project, cx)
+                            .is_none()
+                        && native_runtime_available(project, cx)
                 })
         });
         let workspace = target.read(cx);
@@ -6743,21 +6437,15 @@ impl AgentPanel {
                     .workspaces()
                     .any(|workspace| workspace == target)
                 && native_runtime_available(project, cx)
-                && !dirs.is_empty()
-                && dirs
-                    .paths()
-                    .iter()
-                    .all(|path| project.default_path_list(cx).paths().contains(path))
+                && dirs == project.default_path_list(cx)
                 && choice.available_in(workspace, cx),
             unavailable
         );
         let agent = match choice {
-            NewThreadChoice::Native => Agent::NativeAgent,
             NewThreadChoice::NativeRuntime(provider) => Agent::NativeRuntime(provider),
             NewThreadChoice::External(id) => Agent::Custom { id },
             _ => return Err(anyhow!(unavailable)),
         };
-        let thread = source.read(cx).root_thread(cx).context(unavailable)?;
         let content = handoff_content(thread.read(cx))
             .context(ui::t("No message text is available to hand off."))?;
         let panel = workspace.panel::<AgentPanel>(cx).context(unavailable)?;
@@ -6806,19 +6494,11 @@ impl AgentPanel {
             _ => None,
         };
 
-        let can_regenerate_thread_title =
-            conversation_view.as_ref().is_some_and(|conversation_view| {
-                let conversation_view = conversation_view.read(cx);
-                conversation_view.has_user_submitted_prompt(cx)
-                    && conversation_view
-                        .as_native_thread(cx)
-                        .is_some_and(|thread| !thread.read(cx).is_generating_title())
-            });
-
         let has_thread_messages = conversation_view.as_ref().is_some_and(|conversation_view| {
             conversation_view.read(cx).has_user_submitted_prompt(cx)
         });
 
+        let summarizing = self.context_summary.is_some();
         let runtime = matches!(self.selected_agent, Agent::NativeRuntime(_));
         let agent_panel = cx.weak_entity();
 
@@ -6872,26 +6552,28 @@ impl AgentPanel {
                         });
                         if has_thread_messages || close_thread.is_some() {
                             menu = menu.header(ui::t("Current Thread"));
+                            if has_thread_messages {
+                                let panel = agent_panel.clone();
+                                menu = menu.item(
+                                    ContextMenuEntry::new(if summarizing {
+                                        ui::t("Cancel summary")
+                                    } else {
+                                        ui::t("Summarize last exchange…")
+                                    })
+                                    .icon(IconName::FileMarkdown)
+                                    .handler(
+                                        move |window, cx| {
+                                            panel
+                                                .update(cx, |panel, cx| {
+                                                    panel.toggle_summary(window, cx)
+                                                })
+                                                .log_err();
+                                        },
+                                    ),
+                                );
+                            }
 
                             if let Some(conversation_view) = conversation_view.as_ref() {
-                                if can_regenerate_thread_title {
-                                    menu = menu.item(
-                                        ContextMenuEntry::new(ui::t("Regenerate Thread Title"))
-                                            .icon(IconName::RefreshTitle)
-                                            .handler({
-                                                let conversation_view = conversation_view.clone();
-                                                let workspace = workspace.clone();
-                                                move |_, cx| {
-                                                    Self::handle_regenerate_thread_title(
-                                                        conversation_view.clone(),
-                                                        workspace.clone(),
-                                                        cx,
-                                                    );
-                                                }
-                                            }),
-                                    );
-                                }
-
                                 let root_thread_view =
                                     conversation_view.read(cx).root_thread_view();
                                 if let Some(thread_view) = root_thread_view {
@@ -7037,15 +6719,19 @@ impl AgentPanel {
                                     );
                                 }
                             }
-
-                            menu = menu.separator().action_with_icon(
-                                ui::t("Profiles"),
-                                IconName::UserGroup,
-                                Box::new(ManageProfiles::default()),
-                            );
                         }
 
                         menu = menu
+                            .when(!showing_terminal, |menu| {
+                                menu.action_with_icon(
+                                    ui::t("Chat Appearance"),
+                                    IconName::FontSize,
+                                    Box::new(zed_actions::OpenSettingsAt {
+                                        path: agent_settings::CHAT_APPEARANCE_SETTINGS_PATH.into(),
+                                        target: Some(zed_actions::OpenSettingsAtTarget::User),
+                                    }),
+                                )
+                            })
                             .action_with_icon(
                                 ui::t("Settings"),
                                 IconName::Settings,
@@ -7191,7 +6877,12 @@ impl AgentPanel {
         )
     }
 
-    fn render_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(
+        &self,
+        compact: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let agent_server_store = self.project.read(cx).agent_server_store().clone();
 
         let focus_handle = self.focus_handle(cx);
@@ -7199,8 +6890,19 @@ impl AgentPanel {
         let can_create_entries = self.has_open_project(cx);
         let showing_terminal = matches!(self.visible_surface(), VisibleSurface::Terminal(_));
 
+        let active_cli = self
+            .active_terminal_id()
+            .and_then(|id| self.terminals.get(&id))
+            .and_then(|terminal| terminal.provider);
         let (selected_agent_custom_icon, selected_agent_label) = if showing_terminal {
-            (None, SharedString::from(ui::t("Terminal")))
+            (
+                None,
+                SharedString::from(
+                    active_cli
+                        .map(NativeProvider::brand)
+                        .unwrap_or_else(|| ui::t("Terminal")),
+                ),
+            )
         } else if let Agent::Custom { id, .. } = &self.selected_agent {
             let store = agent_server_store.read(cx);
             let icon = store.agent_icon(&id);
@@ -7208,6 +6910,7 @@ impl AgentPanel {
             let label = store
                 .agent_display_name(&id)
                 .map(Agent::external_label)
+                .map(|label| entry::connection_label(id, label))
                 .unwrap_or_else(|| self.selected_agent.label());
             (icon, label)
         } else {
@@ -7242,7 +6945,9 @@ impl AgentPanel {
 
         let has_custom_icon = selected_agent_custom_icon.is_some();
         let selected_agent_builtin_icon = if showing_terminal {
-            IconName::Terminal
+            active_cli
+                .map(|provider| provider.logo())
+                .unwrap_or(IconName::Terminal)
         } else {
             self.selected_agent.icon().unwrap_or(IconName::Sparkle)
         };
@@ -7331,46 +7036,89 @@ impl AgentPanel {
             .justify_between();
 
         let empty_thread_title = matches!(mode, ToolbarMode::EmptyThread).then(|| {
-            Label::new(if agent_workspace && self.selected_agent.is_native() {
-                ui::t("New Thread").into()
+            if self
+                .active_conversation_view()
+                .is_some_and(|view| view.read(cx).has_local_draft(cx))
+                && !self.selected_agent.is_legacy_history()
+            {
+                let label = ui::t("Draft for {agent}").replace("{agent}", &selected_agent_label);
+                return div()
+                    .id("handoff-recipient")
+                    .debug_selector(|| "handoff-recipient".into())
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        Label::new(label.clone())
+                            .weight(gpui::FontWeight::MEDIUM)
+                            .truncate_middle(),
+                    )
+                    .tooltip(Tooltip::text(label))
+                    .into_any_element();
+            }
+            Label::new(if self.selected_agent.is_legacy_history() {
+                ui::t("Choose an agent").into()
             } else {
-                crate::draft_prompt_store::new_thread_label(&selected_agent_label)
+                selected_agent_label.clone()
             })
             .weight(gpui::FontWeight::MEDIUM)
             .truncate()
             .into_any_element()
         });
-
+        let paths = self
+            .active_agent_thread(cx)
+            .and_then(|thread| thread.read(cx).work_dirs().cloned())
+            .or_else(|| {
+                self.active_thread_id(cx)
+                    .and_then(|id| self.local_drafts.get(&id))
+                    .map(|draft| PathList::deserialize(&draft.folders))
+            })
+            .unwrap_or_else(|| self.project.read(cx).default_path_list(cx));
+        let path_label = paths
+            .ordered_paths()
+            .map(|path| {
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+            })
+            .join(", ");
+        let full_path = paths
+            .ordered_paths()
+            .map(|path| path.display().to_string())
+            .join("\n");
+        let worktree = div()
+            .id("agent-worktree")
+            .debug_selector(|| "agent-worktree".into())
+            .flex_none()
+            .max_w(gpui::relative(if compact { 0.40 } else { 0.36 }))
+            .overflow_hidden()
+            .child(
+                div().max_w(px(144.)).overflow_hidden().child(
+                    Label::new(path_label)
+                        .size(LabelSize::Small)
+                        .truncate_middle(),
+                ),
+            )
+            .tooltip(Tooltip::text(full_path));
         let toolbar_content = {
-            // The shortcut still needs a mounted menu handle when the project
-            // sidebar owns the visible new-thread button.
             let new_thread_menu = PopoverMenu::new("new_thread_menu")
-                .when(!agent_workspace, |menu| {
-                    menu.trigger_with_tooltip(
-                        IconButton::new("new_thread_menu_btn", IconName::Plus)
-                            .aria_label(ui::t("New Thread"))
-                            .icon_color(Color::Muted)
-                            .icon_size(IconSize::Small),
-                        move |_window, cx| {
-                            Tooltip::for_action_in(
-                                format!("{}…", ui::t("New Thread")),
-                                &ToggleNewThreadMenu,
-                                &focus_handle,
-                                cx,
-                            )
-                        },
-                    )
-                })
+                .trigger_with_tooltip(
+                    IconButton::new("new_thread_menu_btn", IconName::Plus)
+                        .aria_label(ui::t("New Thread"))
+                        .tab_index(0isize)
+                        .icon_color(Color::Muted)
+                        .icon_size(IconSize::Small),
+                    move |_window, cx| {
+                        Tooltip::for_action_in(
+                            format!("{}…", ui::t("New Thread")),
+                            &ToggleNewThreadMenu,
+                            &focus_handle,
+                            cx,
+                        )
+                    },
+                )
                 .anchor(Anchor::TopRight)
                 .with_handle(self.new_thread_menu_handle.clone())
                 .menu(new_thread_menu_builder);
-
-            let sandbox_status = self
-                .active_conversation_view()
-                .and_then(|conversation_view| conversation_view.read(cx).root_thread_view())
-                .and_then(|thread_view| {
-                    thread_view.update(cx, |thread_view, cx| thread_view.render_sandbox_status(cx))
-                });
 
             base_container
                 .child(
@@ -7382,30 +7130,47 @@ impl AgentPanel {
                         .overflow_hidden()
                         .gap(DynamicSpacing::Base06.rems(cx))
                         .pl(DynamicSpacing::Base08.rems(cx))
+                        .when(compact, |this| this.gap(px(3.)).pl(px(6.)))
                         .when(agent_workspace, |this| this.pl_4().gap_2())
                         .child(selected_agent.into_any_element())
-                        .child(match empty_thread_title {
-                            Some(title) => title,
-                            None => self.render_title_view(window, cx),
-                        }),
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1p5()
+                                .when(compact, |this| this.gap(px(3.)))
+                                .overflow_hidden()
+                                .child(h_flex().min_w_0().flex_initial().overflow_hidden().child(
+                                    match empty_thread_title {
+                                        Some(title) => title,
+                                        None => self.render_title_view(window, cx),
+                                    },
+                                ))
+                                .child(Label::new("·").size(LabelSize::Small).color(Color::Muted))
+                                .child(worktree),
+                        ),
                 )
                 .child(
                     h_flex()
+                        .debug_selector(|| "agent-header-actions".into())
                         .px_1()
                         .h_full()
                         .flex_none()
                         .gap_1()
-                        .children(sandbox_status)
+                        .when(compact, |this| this.gap(px(0.)).px(px(2.)))
+                        .children(self.render_thread_history_button(window, cx))
                         .when(can_create_entries, |this| {
-                            if agent_workspace {
-                                this.child(div().absolute().child(new_thread_menu))
-                            } else {
-                                this.child(new_thread_menu)
-                            }
+                            this.child(
+                                div()
+                                    .debug_selector(|| "agent-new-thread".into())
+                                    .child(new_thread_menu),
+                            )
                         })
                         .when(!agent_workspace, |this| {
-                            this.children(self.render_thread_history_button(window, cx))
-                                .child(full_screen_button)
+                            this.children(self.active_thread_view(cx).map(|view| {
+                                view.update(cx, |view, cx| view.render_details_toggle(cx))
+                            }))
+                            .child(full_screen_button)
                         })
                         .child(self.render_panel_options_menu(window, cx)),
                 )
@@ -7415,142 +7180,19 @@ impl AgentPanel {
         h_flex()
             .id("agent-panel-toolbar")
             .debug_selector(|| "agent-chat-toolbar".into())
-            .h(Tab::container_height(cx))
+            .w_full()
+            .h(px(40.))
             .flex_shrink_0()
             .max_w_full()
             .bg(cx.theme().colors().panel_background)
             .when(agent_workspace, |this| {
-                this.h(px(44.)).bg(cx.theme().colors().editor_background)
+                this.h(px(40.)).bg(cx.theme().colors().editor_background)
             })
             .when(!agent_workspace, |this| {
                 this.border_b_1()
                     .border_color(cx.theme().colors().border_variant)
             })
             .child(toolbar_content)
-    }
-
-    fn should_render_trial_end_upsell(&self, cx: &mut Context<Self>) -> bool {
-        if TrialEndUpsell::dismissed(cx) {
-            return false;
-        }
-
-        match &self.base_view {
-            BaseView::AgentThread { .. } => {
-                if LanguageModelRegistry::global(cx)
-                    .read(cx)
-                    .default_model()
-                    .is_some_and(|model| model.provider_id != language_model::ZED_CLOUD_PROVIDER_ID)
-                {
-                    return false;
-                }
-            }
-            BaseView::Terminal { .. } | BaseView::Uninitialized => {
-                return false;
-            }
-        }
-
-        let plan = self.user_store.read(cx).plan();
-        let has_previous_trial = self.user_store.read(cx).trial_started_at().is_some();
-
-        plan.is_some_and(|plan| plan == Plan::ZedFree) && has_previous_trial
-    }
-
-    fn dismiss_ai_onboarding(&mut self, cx: &mut Context<Self>) {
-        self.new_user_onboarding_upsell_dismissed
-            .store(true, Ordering::Release);
-        OnboardingUpsell::set_dismissed(true, cx);
-        cx.notify();
-    }
-
-    fn should_render_new_user_onboarding(&mut self, cx: &mut Context<Self>) -> bool {
-        if self
-            .new_user_onboarding_upsell_dismissed
-            .load(Ordering::Acquire)
-        {
-            return false;
-        }
-
-        let user_store = self.user_store.read(cx);
-
-        if user_store.plan().is_some_and(|plan| plan == Plan::ZedPro)
-            && user_store
-                .subscription_period()
-                .and_then(|period| period.0.checked_add_days(chrono::Days::new(1)))
-                .is_some_and(|date| date < chrono::Utc::now())
-        {
-            if !self
-                .new_user_onboarding_upsell_dismissed
-                .load(Ordering::Acquire)
-            {
-                self.dismiss_ai_onboarding(cx);
-            }
-            return false;
-        }
-
-        let has_configured_non_zed_providers = LanguageModelRegistry::read_global(cx)
-            .providers()
-            .iter()
-            .any(|provider| {
-                provider.is_authenticated(cx)
-                    && provider.id() != language_model::ZED_CLOUD_PROVIDER_ID
-            });
-
-        match &self.base_view {
-            BaseView::Uninitialized | BaseView::Terminal { .. } => false,
-            BaseView::AgentThread { conversation_view } => {
-                if conversation_view.read(cx).as_native_thread(cx).is_some() {
-                    let history_is_empty = ThreadStore::global(cx).read(cx).is_empty();
-                    history_is_empty || !has_configured_non_zed_providers
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    fn render_new_user_onboarding(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        if self.agent_workspace_active || !self.should_render_new_user_onboarding(cx) {
-            return None;
-        }
-
-        Some(
-            div()
-                .bg(cx.theme().colors().panel_background)
-                .child(self.new_user_onboarding.clone()),
-        )
-    }
-
-    fn render_trial_end_upsell(
-        &self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        if !self.should_render_trial_end_upsell(cx) {
-            return None;
-        }
-
-        Some(
-            v_flex()
-                .absolute()
-                .inset_0()
-                .size_full()
-                .bg(cx.theme().colors().panel_background)
-                .opacity(0.85)
-                .block_mouse_except_scroll()
-                .child(EndTrialUpsell::new(Arc::new({
-                    let this = cx.entity();
-                    move |_, cx| {
-                        this.update(cx, |_this, cx| {
-                            TrialEndUpsell::set_dismissed(true, cx);
-                            cx.notify();
-                        });
-                    }
-                }))),
-        )
     }
 
     fn render_drag_target(&self, cx: &Context<Self>) -> Div {
@@ -7650,17 +7292,26 @@ impl AgentPanel {
             return;
         }
 
-        let Some(terminal_view) = self
-            .terminals
-            .get(terminal_id)
-            .map(|terminal| terminal.view.clone())
-        else {
+        self.paste_paths(*terminal_id, paths.paths(), window, cx);
+    }
+
+    fn paste_paths(
+        &self,
+        id: TerminalId,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(terminal) = self.terminals.get(&id) else {
             return;
         };
-
-        terminal_view.update(cx, |terminal_view, cx| {
-            terminal_view.add_paths_to_terminal(paths.paths(), window, cx);
-        });
+        if let Err(error) = terminal.validate_drop(paths, &self.project, cx) {
+            Self::show_deferred_toast(&self.workspace, error.to_string(), cx);
+            return;
+        }
+        terminal
+            .view
+            .update(cx, |view, cx| view.add_paths_to_terminal(paths, window, cx));
     }
 
     fn handle_dragged_terminal_tab(
@@ -7714,6 +7365,7 @@ impl AgentPanel {
         self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Terminal, cx);
         self.insert_terminal(
             terminal_id,
+            None,
             terminal_view,
             working_directory,
             custom_title,
@@ -7742,26 +7394,25 @@ impl AgentPanel {
                 });
             }
             BaseView::Terminal { terminal_id } => {
-                let paths = {
-                    let project = self.project.read(cx);
-                    paths
-                        .iter()
-                        .filter_map(|project_path| project.absolute_path(project_path, cx))
-                        .collect::<Vec<_>>()
-                };
-
-                if paths.is_empty() {
-                    return;
-                }
-
-                if let Some(terminal_view) = self
+                let resolved = paths
+                    .iter()
+                    .filter_map(|path| self.project.read(cx).absolute_path(path, cx))
+                    .collect::<Vec<_>>();
+                if self
                     .terminals
                     .get(terminal_id)
-                    .map(|terminal| terminal.view.clone())
+                    .is_some_and(|terminal| terminal.provider.is_some())
+                    && resolved.len() != paths.len()
                 {
-                    terminal_view.update(cx, |terminal_view, cx| {
-                        terminal_view.add_paths_to_terminal(&paths, window, cx);
-                    });
+                    Self::show_deferred_toast(
+                        &self.workspace,
+                        crate::message_editor::context::unavailable(),
+                        cx,
+                    );
+                    return;
+                }
+                if !resolved.is_empty() {
+                    self.paste_paths(*terminal_id, &resolved, window, cx);
                 }
             }
             BaseView::Uninitialized => {}
@@ -7848,9 +7499,19 @@ impl Render for AgentPanel {
                 }))
                 .map(|parent| {
                     if !self.agent_workspace_active {
-                        return parent.child(self.render_toolbar(window, cx));
+                        return parent.child(div().w_full().flex_none().h(px(40.)).child(
+                            gpui::container_query(cx.processor(
+                                |panel, size: gpui::Size<Pixels>, window, cx| {
+                                    div().w(size.width).h_full().child(panel.render_toolbar(
+                                        size.width < window.rem_size() * 23.,
+                                        window,
+                                        cx,
+                                    ))
+                                },
+                            )),
+                        ));
                     }
-                    parent.child(div().w_full().flex_none().h(px(44.)).child(
+                    parent.child(div().w_full().flex_none().h(px(40.)).child(
                         gpui::container_query(cx.processor(
                             |panel, size: gpui::Size<Pixels>, window, cx| {
                                 let view =
@@ -7891,17 +7552,62 @@ impl Render for AgentPanel {
                                             .h_full()
                                             .min_w_0()
                                             .flex_1()
-                                            .child(panel.render_toolbar(window, cx)),
+                                            .child(panel.render_toolbar(false, window, cx)),
                                     )
                                     .child(controls)
                             },
                         )),
                     ))
                 })
-                .children(self.render_new_user_onboarding(window, cx))
                 .map(|parent| match self.visible_surface() {
                     VisibleSurface::Uninitialized if !self.has_open_project(cx) => {
                         parent.child(self.render_no_project_state(cx))
+                    }
+                    VisibleSurface::Uninitialized if self.selected_agent.is_legacy_history() => {
+                        let recommended = entry::codex_ready(self, cx);
+                        parent.child(
+                            v_flex()
+                                .size_full()
+                                .items_center()
+                                .justify_center()
+                                .gap_3()
+                                .px_4()
+                                .child(Label::new(ui::t("Choose an agent for new chats")))
+                                .child(
+                                    Label::new(ui::t(
+                                        "Your previous conversations are in read-only history.",
+                                    ))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                                )
+                                .when(recommended, |this| {
+                                    this.child(
+                                        Button::new("recommended-codex", ui::t("Use Codex"))
+                                            .style(ButtonStyle::Filled)
+                                            .on_click(cx.listener(|panel, _, window, cx| {
+                                                if entry::codex_ready(panel, cx) {
+                                                    panel.choose_chat(
+                                                        Agent::NativeRuntime(NativeProvider::Codex),
+                                                        AgentThreadSource::AgentWorkspace,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("pick-agent", ui::t("Choose an agent")).on_click(
+                                        cx.listener(|panel, _, window, cx| {
+                                            panel.toggle_new_thread_menu(
+                                                &ToggleNewThreadMenu,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                                ),
+                        )
                     }
                     VisibleSurface::Uninitialized => parent,
                     VisibleSurface::AgentThread(conversation_view) => parent
@@ -7912,31 +7618,72 @@ impl Render for AgentPanel {
                             .active_terminal_id()
                             .and_then(|terminal_id| self.terminals.get(&terminal_id))
                             .and_then(|terminal| terminal.search_bar.clone());
-                        let terminal_content = v_flex()
-                            .size_full()
-                            .when_some(search_bar, |this, search_bar| {
-                                this.when(!search_bar.read(cx).is_dismissed(), |this| {
+                        let paired = self.active_terminal_id().and_then(|id| {
+                            self.terminals
+                                .get(&id)?
+                                .pairing
+                                .as_ref()
+                                .map(|(label, _)| (id, label.clone()))
+                        });
+                        let terminal_content =
+                            v_flex()
+                                .size_full()
+                                .when_some(paired, |this, (id, label)| {
                                     this.child(
-                                        v_flex()
-                                            .group("toolbar")
-                                            .relative()
-                                            .py(DynamicSpacing::Base06.rems(cx))
-                                            .px(DynamicSpacing::Base08.rems(cx))
-                                            .border_b_1()
-                                            .border_color(cx.theme().colors().border_variant)
-                                            .bg(cx.theme().colors().toolbar_background)
-                                            .child(search_bar),
+                                        h_flex()
+                                            .justify_between()
+                                            .flex_wrap()
+                                            .px_2()
+                                            .py_1()
+                                            .gap_1()
+                                            .child(
+                                                Label::new(format!(
+                                                    "{} · {label}",
+                                                    ui::t("IDE overview · Ask every time")
+                                                ))
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                            )
+                                            .child(
+                                                Button::new(
+                                                    "revoke-claude-terminal",
+                                                    ui::t("Revoke pairing"),
+                                                )
+                                                .size(ButtonSize::Compact)
+                                                .tab_index(0isize)
+                                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                                    if let Some(terminal) =
+                                                        panel.terminals.get_mut(&id)
+                                                    {
+                                                        terminal.pairing.take();
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                            ),
                                     )
                                 })
-                            })
-                            .child(terminal_view.clone());
+                                .when_some(search_bar, |this, search_bar| {
+                                    this.when(!search_bar.read(cx).is_dismissed(), |this| {
+                                        this.child(
+                                            v_flex()
+                                                .group("toolbar")
+                                                .relative()
+                                                .py(DynamicSpacing::Base06.rems(cx))
+                                                .px(DynamicSpacing::Base08.rems(cx))
+                                                .border_b_1()
+                                                .border_color(cx.theme().colors().border_variant)
+                                                .bg(cx.theme().colors().toolbar_background)
+                                                .child(search_bar),
+                                        )
+                                    })
+                                })
+                                .child(terminal_view.clone());
 
                         parent
                             .child(terminal_content)
                             .child(self.render_drag_target(cx))
                     }
-                })
-                .children(self.render_trial_end_upsell(window, cx));
+                });
 
         match self.visible_font_size() {
             WhichFontSize::AgentFont => {
@@ -7952,23 +7699,26 @@ impl Render for AgentPanel {
     }
 }
 
-struct OnboardingUpsell;
-
-impl Dismissable for OnboardingUpsell {
-    const KEY: &'static str = "dismissed-trial-upsell";
-}
-
-struct TrialEndUpsell;
-
-impl Dismissable for TrialEndUpsell {
-    const KEY: &'static str = "dismissed-trial-end-upsell";
-}
-
 /// Test-only helper methods
 #[cfg(any(test, feature = "test-support"))]
 impl AgentPanel {
     pub fn test_new(workspace: &Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new(workspace, window, cx)
+    }
+
+    pub fn test_retired_default(&mut self, cx: &mut Context<Self>) {
+        self.selected_agent = Agent::LegacyHistory;
+        self.check_dependencies(cx);
+        cx.notify();
+    }
+
+    pub fn test_close_external_thread(
+        &mut self,
+        id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_external_thread(id, window, cx);
     }
 
     pub fn test_handoff(
@@ -8003,10 +7753,9 @@ impl AgentPanel {
             id: server.agent_id(),
         };
 
-        let thread = self.create_agent_thread_with_server(
+        let Some(thread) = self.create_agent_thread_with_server(
             ext_agent,
             Some(server),
-            None,
             None,
             None,
             None,
@@ -8014,7 +7763,9 @@ impl AgentPanel {
             AgentThreadSource::AgentPanel,
             window,
             cx,
-        );
+        ) else {
+            return;
+        };
         self.set_base_view(thread.into(), true, window, cx);
     }
 
@@ -8043,18 +7794,19 @@ impl AgentPanel {
                 .map(|m| m.thread_id)
         });
 
-        let thread = self.create_agent_thread_with_server(
+        let Some(thread) = self.create_agent_thread_with_server(
             ext_agent,
             Some(server),
             resume_thread_id,
             None,
             None,
             None,
-            None,
             AgentThreadSource::AgentPanel,
             window,
             cx,
-        );
+        ) else {
+            return;
+        };
         self.set_base_view(thread.into(), true, window, cx);
     }
 
@@ -8077,10 +7829,9 @@ impl AgentPanel {
         let ext_agent = Agent::Custom {
             id: server.agent_id(),
         };
-        let thread = self.create_agent_thread_with_server(
+        let Some(thread) = self.create_agent_thread_with_server(
             ext_agent,
             Some(server),
-            None,
             None,
             None,
             None,
@@ -8088,7 +7839,9 @@ impl AgentPanel {
             AgentThreadSource::AgentPanel,
             window,
             cx,
-        );
+        ) else {
+            return;
+        };
         self.draft_thread = Some(thread.conversation_view.clone());
         self.set_base_view(thread.into(), true, window, cx);
     }
@@ -8106,6 +7859,7 @@ impl AgentPanel {
         self.insert_display_only_terminal(
             terminal_id,
             None,
+            None,
             Some(SharedString::from(title.into())),
             None,
             None,
@@ -8117,6 +7871,35 @@ impl AgentPanel {
             cx,
         )?;
         Ok(terminal_id)
+    }
+
+    pub fn insert_test_agent_terminal(
+        &mut self,
+        agent: Agent,
+        title: impl Into<String>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<TerminalId> {
+        let Agent::NativeRuntime(provider) = agent else {
+            anyhow::bail!("Agent terminal fixtures require a CLI provider")
+        };
+        let id = TerminalId::new();
+        self.insert_display_only_terminal(
+            id,
+            Some(provider),
+            self.project.read(cx).first_project_directory(cx),
+            Some(SharedString::from(title.into())),
+            None,
+            None,
+            focus,
+            focus,
+            false,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        )?;
+        Ok(id)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -8142,6 +7925,7 @@ impl AgentPanel {
         let initial_title = Self::terminal_restore_initial_title(&metadata);
         self.insert_display_only_terminal(
             metadata.terminal_id,
+            None,
             working_directory,
             metadata.custom_title.clone(),
             initial_title,
@@ -8174,6 +7958,7 @@ impl AgentPanel {
     fn insert_display_only_terminal(
         &mut self,
         terminal_id: TerminalId,
+        provider: Option<NativeProvider>,
         working_directory: Option<PathBuf>,
         custom_title: Option<SharedString>,
         initial_title: Option<SharedString>,
@@ -8202,6 +7987,7 @@ impl AgentPanel {
         });
         self.insert_terminal(
             terminal_id,
+            provider,
             terminal_view,
             working_directory,
             custom_title,
@@ -8247,7 +8033,7 @@ impl AgentPanel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::NewWorktreeBranchTarget;
     use crate::conversation_view::tests::{StubAgentServer, init_test};
@@ -8390,7 +8176,7 @@ mod tests {
 
     impl AgentConnection for SessionTrackingConnection {
         fn agent_id(&self) -> AgentId {
-            agent::ZED_AGENT_ID.clone()
+            ide_ai::LEGACY_AGENT_ID.clone()
         }
 
         fn telemetry_id(&self) -> SharedString {
@@ -8503,7 +8289,7 @@ mod tests {
     ) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -8618,7 +8404,7 @@ mod tests {
     ) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -8699,7 +8485,7 @@ mod tests {
     async fn test_active_thread_serialize_and_load_round_trip(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -8843,7 +8629,7 @@ mod tests {
     async fn test_active_terminal_serialize_and_load_round_trip(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             TerminalThreadMetadataStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
@@ -8930,7 +8716,7 @@ mod tests {
     ) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
 
             SettingsStore::update_global(cx, |store, cx| {
@@ -9013,46 +8799,660 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_native_runtime_menu_and_legacy_name_collision(cx: &mut TestAppContext) {
-        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
-        let provider = NativeProvider::Codex;
-        let id = provider.id();
-        cx.update(|_, cx| install_custom_agent(id.as_ref(), cx));
-        workspace.update_in(&mut cx, |workspace, window, cx| {
-            workspace.set_agent_mode(true, window, cx)
-        });
-        cx.run_until_parked();
+    async fn terminal_request_stays_unique_until_resolved(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        trust_fixture(&mut cx);
         panel.update_in(&mut cx, |panel, window, cx| {
-            assert!(panel.should_restore_agent(&Agent::NativeRuntime(provider), cx));
-            assert!(!panel.should_restore_agent(&Agent::Custom { id: id.clone() }, cx));
-            panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx);
+            let provider = NativeProvider::Codex;
+            panel.new_agent_terminal(provider, AgentThreadSource::AgentPanel, window, cx);
+            let request = panel.pending_terminal_spawn.expect("first launch");
+            panel.new_agent_terminal(provider, AgentThreadSource::AgentPanel, window, cx);
+            assert_eq!(panel.pending_terminal_spawn, Some(request));
+            // Keep the competing Chat action on GPUI's test executor. A native
+            // Chat would resolve the fake project path on a real filesystem worker.
+            panel.selected_agent = Agent::Stub;
+            panel.activate_new_chat(true, AgentThreadSource::AgentPanel, window, cx);
+            assert!(panel.pending_terminal_spawn.is_none());
         });
         cx.run_until_parked();
-        workspace.read_with(&cx, |workspace, cx| {
-            assert!(!NewThreadChoice::External(id.clone()).available_in(workspace, cx));
-            assert!(NewThreadChoice::NativeRuntime(provider).available_in(workspace, cx));
-        });
-        for label in [
-            "MENU_ITEM-Codex · ChatGPT",
-            "MENU_ITEM-Claude Code · SDK",
-            "MENU_ITEM-OpenCode · Server",
-        ] {
-            assert!(cx.debug_bounds(label).is_some(), "{label}");
-        }
         panel.read_with(&cx, |panel, cx| {
+            assert!(panel.terminals(cx).is_empty());
+            assert!(panel.terminal_preferences.is_empty());
+            assert_eq!(panel.selected_agent(cx), Agent::Stub);
             assert!(
                 panel
                     .connection_store
                     .read(cx)
-                    .entry(&Agent::NativeRuntime(provider))
+                    .entry(&Agent::default())
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn editable_handoff_preserves_utf8_boundaries_and_checks_before_truncation() {
+        for length in [
+            HANDOFF_TEXT_LIMIT - 1,
+            HANDOFF_TEXT_LIMIT,
+            HANDOFF_TEXT_LIMIT + 1,
+        ] {
+            let prefix = "确认下一步📝";
+            let input = format!(
+                "{prefix}{}📝",
+                "x".repeat(length - prefix.len() - '📝'.len_utf8())
+            );
+            let Some(AgentInitialContent::ContentBlock {
+                blocks,
+                auto_submit: false,
+            }) = editable_handoff(input.clone())
+            else {
+                panic!("expected unsent text")
+            };
+            let [acp_v2::ContentBlock::Text(block)] = blocks.as_slice() else {
+                panic!("text only")
+            };
+            if length <= HANDOFF_TEXT_LIMIT {
+                assert_eq!(block.text, input);
+            } else {
+                assert_eq!(block.text, format!("{}…", input.trim_end_matches('📝')));
+            }
+            assert!(block.text.len() <= HANDOFF_TEXT_LIMIT);
+        }
+        let sensitive = format!("{}\npassword=fixture-only", "x".repeat(HANDOFF_TEXT_LIMIT));
+        assert!(editable_handoff(sensitive).is_none());
+    }
+
+    #[gpui::test]
+    async fn handoff_excludes_assistant_only_text_and_rejects_binary_text(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let thread = panel.read_with(&cx, |panel, cx| {
+            panel.active_agent_thread(cx).expect("source")
+        });
+        thread.update(&mut cx, |thread, cx| {
+            thread
+                .upsert_user_message(
+                    acp_v2::UserMessage::new("private").content(vec![acp_v2::ContentBlock::Text(
+                        acp_v2::TextContent::new("for the model alone").annotations(
+                            acp_v2::Annotations::new().audience(vec![acp_v2::Role::Assistant]),
+                        ),
+                    )]),
+                    cx,
+                )
+                .expect("assistant only");
+            assert!(handoff_content(thread).is_none());
+            thread
+                .upsert_user_message(
+                    acp_v2::UserMessage::new("binary").content(vec!["a\0b".into()]),
+                    cx,
+                )
+                .expect("binary");
+            assert!(handoff_content(thread).is_none());
+            let large = "多".repeat(HANDOFF_TEXT_LIMIT);
+            thread
+                .upsert_user_message(
+                    acp_v2::UserMessage::new("long").content(vec![large.clone().into()]),
+                    cx,
+                )
+                .expect("long visible input");
+            let Some(AgentInitialContent::ContentBlock {
+                blocks,
+                auto_submit: false,
+            }) = handoff_content(thread)
+            else {
+                panic!("expected an editable truncated draft");
+            };
+            let [acp_v2::ContentBlock::Text(block)] = blocks.as_slice() else {
+                panic!("expected plain text");
+            };
+            assert!(block.text.len() <= HANDOFF_TEXT_LIMIT && block.text.ends_with('…'));
+            thread
+                .upsert_user_message(
+                    acp_v2::UserMessage::new("sensitive")
+                        .content(vec![format!("{large}\npassword=fixture").into()]),
+                    cx,
+                )
+                .expect("sensitive suffix");
+            assert!(handoff_content(thread).is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn selecting_an_open_cli_restores_its_brand_without_restarting_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        panel.update_in(&mut cx, |panel, window, cx| {
+            let first = panel
+                .insert_test_agent_terminal(
+                    Agent::NativeRuntime(NativeProvider::Claude),
+                    "Claude Code",
+                    true,
+                    window,
+                    cx,
+                )
+                .expect("first terminal");
+            panel
+                .insert_test_agent_terminal(
+                    Agent::NativeRuntime(NativeProvider::OpenCode),
+                    "OpenCode",
+                    true,
+                    window,
+                    cx,
+                )
+                .expect("second terminal");
+            panel.activate_terminal(first, true, window, cx);
+            assert_eq!(
+                panel.selected_agent(cx),
+                Agent::NativeRuntime(NativeProvider::Claude)
+            );
+            assert!(panel.terminal_preferences.contains(&NativeProvider::Claude));
+            assert!(
+                panel
+                    .terminals
+                    .get(&first)
+                    .expect("first terminal")
+                    .pairing
+                    .is_none()
+            );
+            assert_eq!(panel.terminals(cx).len(), 2);
+            assert!(panel.pending_terminal_spawn.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn terminal_menu_offers_new_sessions_and_separates_the_advanced_id(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.update(|_, cx| install_custom_agent(agent_servers::CODEX_ID, cx));
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx);
+        });
+        cx.run_until_parked();
+        let id = panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.insert_test_agent_terminal(Agent::default(), "Codex", true, window, cx)
+            })
+            .expect("active terminal");
+        cx.run_until_parked();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(panel.active_terminal_id(), Some(id))
+        });
+        let trigger = cx.debug_bounds("MENU_ITEM-Codex").expect("Codex menu");
+        assert!(cx.debug_bounds("MENU_ITEM-codex-acp").is_none());
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        for _ in 0..2 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        for label in if ui::is_chinese() {
+            [
+                "MENU_ITEM-新建对话",
+                "MENU_ITEM-新建终端会话",
+                "MENU_ITEM-ACP · codex-acp",
+            ]
+        } else {
+            [
+                "MENU_ITEM-New chat session",
+                "MENU_ITEM-New terminal session",
+                "MENU_ITEM-ACP · codex-acp",
+            ]
+        } {
+            assert!(cx.debug_bounds(label).is_some(), "{label}");
+        }
+        panel.read_with(&cx, |panel, cx| {
+            let store = panel.connection_store.read(cx);
+            assert!(store.entry(&Agent::default()).is_none());
+            assert!(
+                store
+                    .entry(&Agent::Custom {
+                        id: agent_servers::CODEX_ID.into()
+                    })
+                    .is_none()
+            );
+            assert_eq!(panel.active_terminal_id(), Some(id));
+            assert_eq!(panel.terminals(cx).len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    async fn same_id_reinstalled_while_the_menu_is_open_requires_another_choice(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.update(|_, cx| install_custom_agent("company", cx));
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx)
+        });
+        cx.run_until_parked();
+        let previous = panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx);
+            panel.selected_agent(cx)
+        });
+        cx.run_until_parked();
+        let entry = cx
+            .debug_bounds("MENU_ITEM-company")
+            .expect("original agent");
+        cx.update(|_, cx| uninstall_custom_agent("company", cx));
+        cx.run_until_parked();
+        cx.update(|_, cx| install_custom_agent("company", cx));
+        cx.run_until_parked();
+        cx.simulate_click(entry.center(), Modifiers::none());
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.selected_agent(cx), previous);
+            assert!(
+                panel
+                    .connection_store
+                    .read(cx)
+                    .entry(&Agent::Custom {
+                        id: "company".into()
+                    })
                     .is_none()
             );
         });
     }
 
     #[gpui::test]
+    async fn fork_rejects_an_unrelated_worktree(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        cx.update(|_, cx| install_custom_agent("stub", cx));
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        let (_, thread_id) =
+            open_idle_thread_with_non_loadable_connection(&panel, &connection, &mut cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel
+                .active_agent_thread(cx)
+                .expect("source")
+                .update(cx, |thread, cx| {
+                    thread.set_work_dirs(PathList::new(&["/other-worktree"]), cx);
+                });
+            panel.fork_thread(thread_id, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(connection.fork_session_calls().is_empty());
+        assert_eq!(active_thread_id(&panel, &cx), thread_id);
+    }
+
+    #[gpui::test]
+    async fn classic_toolbar_keeps_actions_at_the_panel_edge(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.update(|_, cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.flexible = false;
+            AgentSettings::override_global(settings, cx);
+        });
+        cx.simulate_resize(size(px(1420.), px(860.)));
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(false, window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        open_external_fixture(&panel, &mut cx);
+        let resize = |width, cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.set_panel_size_state::<AgentPanel>(
+                    workspace::dock::PanelSizeState {
+                        size: Some(px(width)),
+                        flex: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            let toolbar = cx.debug_bounds("agent-chat-toolbar").expect("toolbar");
+            let actions = cx.debug_bounds("agent-header-actions").expect("controls");
+            let project = cx.debug_bounds("agent-worktree").expect("worktree");
+            assert!(
+                (toolbar.size.width - px(width)).abs() <= px(3.),
+                "{toolbar:?}"
+            );
+            assert!((toolbar.right() - actions.right()).abs() <= px(1.));
+            assert!(project.right() <= actions.left() && project.size.width > px(0.));
+            assert!(cx.debug_bounds("agent-new-thread").is_some());
+            actions
+        };
+        let before = resize(320., &mut cx);
+        let view = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).expect("view"));
+        crate::test_support::type_draft_prompt(
+            &panel,
+            "检查空订单金额和服务端重试的测试以及共享的会话上下文",
+            &mut cx,
+        );
+        view.update_in(&mut cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert_eq!(resize(320., &mut cx), before);
+        for width in [420., 640.] {
+            resize(width, &mut cx);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_native_runtime_menu_and_legacy_name_collision(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        let id = NativeProvider::Codex.id();
+        let enterprise = AgentId::new("company-codex");
+        cx.update(|_, cx| {
+            install_custom_agent(id.as_ref(), cx);
+            install_custom_agent(enterprise.as_ref(), cx);
+            install_custom_agent("codex", cx);
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx)
+        });
+        cx.run_until_parked();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            assert!(!panel.should_restore_agent(&Agent::Custom { id: id.clone() }, cx));
+            panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(&cx, |workspace, cx| {
+            assert!(!NewThreadChoice::External(id.clone()).available_in(workspace, cx));
+            assert!(NewThreadChoice::External(enterprise.clone()).available_in(workspace, cx));
+            assert!(NewThreadChoice::External("codex".into()).available_in(workspace, cx));
+            assert!(
+                Agent::LegacyHistory
+                    .unavailable_reason(workspace.project().read(cx), cx)
+                    .is_some()
+            );
+        });
+        for label in [
+            "MENU_ITEM-Codex",
+            "MENU_ITEM-Claude Code",
+            "MENU_ITEM-OpenCode",
+            "MENU_ITEM-company-codex",
+        ] {
+            assert!(cx.debug_bounds(label).is_some(), "{label}");
+        }
+        for label in [
+            "MENU_ITEM-Codex · App Server",
+            "MENU_ITEM-Claude Code · SDK",
+            "MENU_ITEM-OpenCode · Server",
+            "MENU_ITEM-Luma Agent",
+        ] {
+            assert!(cx.debug_bounds(label).is_none());
+        }
+        panel.read_with(&cx, |panel, cx| {
+            let store = panel.connection_store.read(cx);
+            for provider in NativeProvider::ALL {
+                assert!(store.entry(&Agent::NativeRuntime(provider)).is_none());
+            }
+            assert!(store.entry(&Agent::LegacyHistory).is_none());
+            assert!(store.entry(&Agent::Custom { id: enterprise }).is_none());
+            assert!(store.entry(&Agent::Custom { id: "codex".into() }).is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn legacy_history_never_unarchives_connects_or_retargets(cx: &mut TestAppContext) {
+        let (_workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        let thread_id = ThreadId::new();
+        let session = acp_v2::SessionId::new("missing-legacy-record");
+        let metadata = crate::thread_metadata_store::ThreadMetadata {
+            thread_id,
+            session_id: Some(session.clone()),
+            agent_id: Agent::LegacyHistory.id(),
+            title: Some("Read only".into()),
+            title_override: None,
+            updated_at: Utc::now(),
+            created_at: Some(Utc::now()),
+            interacted_at: None,
+            worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
+                "/project",
+            )])),
+            remote_connection: None,
+            archived: true,
+        };
+        panel.update_in(&mut cx, |panel, window, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(metadata.clone(), cx);
+            });
+            panel.selected_agent = Agent::Stub;
+            panel.load_agent_thread(
+                Agent::LegacyHistory,
+                thread_id,
+                None,
+                None,
+                true,
+                AgentThreadSource::Sidebar,
+                window,
+                cx,
+            );
+            panel.open_thread(session, None, None, window, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(
+                ThreadMetadataStore::global(cx).read(cx).entry(thread_id),
+                Some(&metadata)
+            );
+            assert_eq!(panel.selected_agent(cx), Agent::Stub);
+            assert!(
+                panel
+                    .connection_store
+                    .read(cx)
+                    .entry(&Agent::LegacyHistory)
+                    .is_none()
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn git_actions_open_local_drafts_without_starting_a_connection(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) =
+            setup_workspace_with_files(cx, json!({".git": {}, "file.txt": "one"})).await;
+        trust_fixture(&mut cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        panel.update(&mut cx, |panel, cx| {
+            let repository = panel
+                .project
+                .read(cx)
+                .repositories(cx)
+                .values()
+                .next()
+                .expect("Git fixture")
+                .clone();
+            repository.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        });
+        let actions = [
+            ReviewBranchDiff {
+                base_ref: "main".into(),
+                diff_text: "diff --git a/file.txt b/file.txt\n+one".into(),
+            }
+            .boxed_clone(),
+            ResolveConflictsWithAgent {
+                conflicts: vec![ConflictContent {
+                    file_path: "/project/file.txt".into(),
+                    conflict_text: "<<<<<<< A\none\n=======\ntwo\n>>>>>>> B".into(),
+                    ours_branch_name: "A".into(),
+                    theirs_branch_name: "B".into(),
+                }],
+            }
+            .boxed_clone(),
+            ResolveConflictedFilesWithAgent {
+                conflicted_file_paths: vec!["/project/file.txt".into()],
+            }
+            .boxed_clone(),
+        ];
+        let mut drafts = HashSet::default();
+        for (index, action) in actions.into_iter().enumerate() {
+            workspace.update_in(&mut cx, |_, window, cx| window.dispatch_action(action, cx));
+            cx.run_until_parked();
+            panel.read_with(&cx, |panel, cx| {
+                let conversation = panel
+                    .active_conversation_view()
+                    .expect("Git draft")
+                    .read(cx);
+                assert_eq!(conversation.agent_key(), &Agent::default());
+                assert!(conversation.root_thread(cx).is_none());
+                let editor = conversation.local_draft_editor().expect("editable draft");
+                assert!(!editor.read(cx).editor().read(cx).read_only(cx));
+                assert!(!editor.read(cx).is_empty(cx));
+                if index == 0 {
+                    let blocks = editor.read(cx).draft_content_blocks_snapshot(cx);
+                    assert!(blocks.iter().any(|block| matches!(block,
+                        acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource { resource: acp_v2::EmbeddedResourceResource::TextResourceContents(content), .. }) if content.text.contains("+one")
+                    )), "the Git diff must stay attached before connecting");
+                }
+                assert!(drafts.insert(conversation.thread_id));
+                for key in [Agent::LegacyHistory, Agent::default()] {
+                    assert!(panel.connection_store.read(cx).entry(&key).is_none());
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn offline_draft_preserves_recipient_text_and_terminal_preference_on_reload(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        let workspace_id = workspace.update(&mut cx, |workspace, _| {
+            workspace.set_random_database_id();
+            workspace.database_id()
+        });
+        let agent = Agent::Custom {
+            id: "missing-enterprise-connection".into(),
+        };
+        let (thread_id, editor) = panel.update_in(&mut cx, |panel, window, cx| {
+            panel.workspace_id = workspace_id;
+            panel.terminal_preferences.insert(NativeProvider::Claude);
+            panel.selected_agent = agent.clone();
+            panel.activate_draft(true, AgentThreadSource::AgentWorkspace, window, cx);
+            let view = panel
+                .active_conversation_view()
+                .expect("local draft")
+                .read(cx);
+            (
+                view.thread_id,
+                view.local_draft_editor().cloned().expect("local editor"),
+            )
+        });
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("工作树中的草稿", window, cx)
+        });
+        cx.run_until_parked();
+        let context = cx.update(|window, cx| window.to_async(cx));
+        let restored = AgentPanel::load(workspace.downgrade(), context)
+            .await
+            .expect("reload");
+        cx.run_until_parked();
+        restored.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.selected_agent(cx), agent);
+            assert_eq!(panel.active_thread_id(cx), Some(thread_id));
+            assert_eq!(
+                panel.editor_text(thread_id, cx).as_deref(),
+                Some("工作树中的草稿")
+            );
+            assert_eq!(panel.terminal_preferences.len(), 1);
+            assert!(panel.terminal_preferences.contains(&NativeProvider::Claude));
+            assert!(panel.connection_store.read(cx).entry(&agent).is_none());
+            assert!(
+                panel
+                    .connection_store
+                    .read(cx)
+                    .entry(&Agent::LegacyHistory)
+                    .is_none()
+            );
+            assert!(panel.terminals(cx).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn handoff_to_same_name_acp_is_editable_and_never_reaches_a_terminal(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.update(|_, cx| {
+            install_custom_agent("Test", cx);
+            install_custom_agent("codex", cx);
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx)
+        });
+        cx.run_until_parked();
+        let terminal = panel.update_in(&mut cx, |panel, window, cx| {
+            let id = panel
+                .insert_test_agent_terminal(Agent::default(), "Codex", true, window, cx)
+                .expect("terminal");
+            panel
+                .terminals
+                .get(&id)
+                .expect("terminal")
+                .view
+                .read(cx)
+                .terminal()
+                .clone()
+        });
+        let connection = StubAgentConnection::new();
+        open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new("visible reply".into()),
+        )]);
+        send_message(&panel, &mut cx);
+        let source = panel.read_with(&cx, |panel, _| {
+            panel.active_conversation_view().expect("source").clone()
+        });
+        let target = Agent::Custom { id: "codex".into() };
+        cx.update(|window, cx| {
+            for choice in [
+                NewThreadChoice::Terminal,
+                NewThreadChoice::AgentTerminal(NativeProvider::Codex),
+                NewThreadChoice::PairedCodexTerminal,
+                NewThreadChoice::External(NativeProvider::Codex.id()),
+            ] {
+                assert!(AgentPanel::test_handoff(&source, &workspace, choice, window, cx).is_err());
+            }
+            AgentPanel::test_handoff(
+                &source,
+                &workspace,
+                NewThreadChoice::External(target.id()),
+                window,
+                cx,
+            )
+            .expect("same-name ACP draft");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("handoff-recipient").is_some());
+        assert!(cx.debug_bounds("agent-worktree").is_some());
+        let editor = panel.read_with(&cx, |panel, cx| {
+            let draft = panel.active_conversation_view().expect("draft").read(cx);
+            assert_eq!(draft.agent_key(), &target);
+            let editor = draft.local_draft_editor().expect("draft editor").clone();
+            assert!(editor.read(cx).text(cx).contains("visible reply"));
+            editor
+        });
+        for text in ["只给选定的接收方", ""] {
+            editor.update_in(&mut cx, |editor, window, cx| {
+                editor.set_text(text, window, cx)
+            });
+            cx.run_until_parked();
+            panel.read_with(&cx, |panel, cx| {
+                assert_eq!(editor.read(cx).text(cx), text);
+                assert_eq!(panel.selected_agent(cx), target);
+                let store = panel.connection_store.read(cx);
+                assert!(store.entry(&target).is_none() && store.entry(&Agent::default()).is_none());
+                assert!(panel.active_agent_thread(cx).is_none());
+                assert_eq!(panel.terminals(cx).len(), 1);
+            });
+        }
+        terminal.update(&mut cx, |terminal, _| {
+            assert!(terminal.take_input_log().is_empty())
+        });
+    }
+
+    #[gpui::test]
     async fn test_handoff_keeps_only_visible_text_and_waits_for_user(cx: &mut TestAppContext) {
         let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.update(|_, cx| install_custom_agent("Test", cx));
         open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
         let (source, thread) = panel.read_with(&cx, |panel, cx| {
             let source = panel.active_conversation_view().expect("source");
@@ -9064,13 +9464,34 @@ mod tests {
         thread.update(&mut cx, |thread, cx| {
             thread
                 .upsert_user_message(
+                    acp_v2::UserMessage::new("flattened")
+                        .content(vec!["original task and private context".into()])
+                        .meta(acp_v2::Meta::from_iter([(
+                            "luma.dev/replayed-input".into(),
+                            json!(true),
+                        )])),
+                    cx,
+                )
+                .expect("replayed user content");
+            assert!(handoff_content(thread).is_none());
+            thread
+                .upsert_user_message(
                     acp_v2::UserMessage::new("old").content(vec!["old task".into()]),
                     cx,
                 )
                 .expect("previous task");
             thread
                 .upsert_user_message(
-                    acp_v2::UserMessage::new("request").content(vec!["new task".into()]),
+                    acp_v2::UserMessage::new("request").content(vec![
+                        "new task".into(),
+                        acp_v2::ContentBlock::Text(
+                            acp_v2::TextContent::new("/project/hidden.rs\nunsaved editor snapshot")
+                                .meta(acp_v2::Meta::from_iter([(
+                                    "luma.dev/editor-context".into(),
+                                    json!({"path": "hidden.rs"}),
+                                )])),
+                        ),
+                    ]),
                     cx,
                 )
                 .expect("task");
@@ -9086,6 +9507,22 @@ mod tests {
                     cx,
                 )
                 .expect("reply");
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("hidden").content(vec![acp_v2::ContentBlock::Text(
+                        acp_v2::TextContent::new("private to model").annotations(
+                            acp_v2::Annotations::new().audience(vec![acp_v2::Role::Assistant]),
+                        ),
+                    )]),
+                    cx,
+                )
+                .expect("hidden reply");
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("final").content(vec!["and this".into()]),
+                    cx,
+                )
+                .expect("last paragraph");
             let Some(AgentInitialContent::ContentBlock {
                 blocks,
                 auto_submit: false,
@@ -9098,8 +9535,12 @@ mod tests {
             };
             assert!(text.text.contains("new task"));
             assert!(text.text.contains("use this"));
+            assert_eq!(text.text.matches(ui::t("Previous response")).count(), 1);
+            assert!(text.text.contains("use this\nand this"));
             assert!(!text.text.contains("old task"));
             assert!(!text.text.contains("private"));
+            assert!(!text.text.contains("hidden.rs"));
+            assert!(!text.text.contains("unsaved editor snapshot"));
         });
         cx.run_until_parked();
         let provider = NativeProvider::OpenCode;
@@ -9133,16 +9574,13 @@ mod tests {
             assert_eq!(target.agent_key(), &agent);
             assert!(target.has_local_draft(cx));
             assert!(panel.connection_store.read(cx).entry(&agent).is_none());
-            assert_eq!(
-                AgentPanelSiblingHost::target(panel, None, cx).expect("selected runtime"),
-                agent
-            );
         });
     }
 
     #[gpui::test]
     async fn thread_menu_handoff_requires_the_original_retained_view(cx: &mut TestAppContext) {
         let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.update(|_, cx| install_custom_agent("Test", cx));
         let connection = StubAgentConnection::new().with_supports_load_session(true);
         open_thread_with_connection(&panel, connection.clone(), &mut cx);
         connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
@@ -9200,18 +9638,19 @@ mod tests {
             (target, panel)
         });
         let original = source.update_in(&mut visual, |panel, window, cx| {
-            let thread = panel.create_agent_thread_with_server(
-                Agent::NativeRuntime(NativeProvider::Codex),
-                Some(Rc::new(StubAgentServer::default_response())),
-                None,
-                None,
-                None,
-                None,
-                None,
-                AgentThreadSource::AgentPanel,
-                window,
-                cx,
-            );
+            let thread = panel
+                .create_agent_thread_with_server(
+                    Agent::NativeRuntime(NativeProvider::Codex),
+                    Some(Rc::new(StubAgentServer::default_response())),
+                    None,
+                    None,
+                    None,
+                    None,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+                .expect("runtime fixture");
             let original = thread.conversation_view.downgrade();
             panel.set_base_view(thread.into(), true, window, cx);
             original
@@ -9272,8 +9711,18 @@ mod tests {
             assert_eq!(panel.selected_agent(cx), external);
             assert!(panel.connection_store.read(cx).entry(&external).is_none());
         });
-        workspace.update_in(&mut cx, |workspace, window, cx| {
-            NewThreadChoice::Native.open(workspace, AgentThreadSource::Sidebar, window, cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.external_thread(
+                Some(Agent::LegacyHistory),
+                None,
+                None,
+                None,
+                None,
+                true,
+                AgentThreadSource::Sidebar,
+                window,
+                cx,
+            );
         });
         cx.update(|_, cx| uninstall_custom_agent("test-external", cx));
         cx.run_until_parked();
@@ -9281,7 +9730,14 @@ mod tests {
             NewThreadChoice::External(id).open(workspace, AgentThreadSource::Sidebar, window, cx);
         });
         panel.read_with(&cx, |panel, cx| {
-            assert_eq!(panel.selected_agent(cx), Agent::NativeAgent);
+            assert_eq!(panel.selected_agent(cx), external);
+            assert!(
+                panel
+                    .connection_store
+                    .read(cx)
+                    .entry(&Agent::LegacyHistory)
+                    .is_none()
+            );
             assert!(panel.connection_store.read(cx).entry(&external).is_none());
         });
     }
@@ -9364,7 +9820,7 @@ mod tests {
             assert!(draft.read(cx).has_local_draft(cx));
             draft.read(cx).thread_id
         });
-        for agent in [Agent::NativeAgent, Agent::Stub] {
+        for agent in [Agent::NativeRuntime(NativeProvider::Claude), Agent::Stub] {
             panel.update_in(&mut cx, |panel, window, cx| {
                 panel.selected_agent = agent;
                 panel.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
@@ -9403,6 +9859,8 @@ mod tests {
             })
             .await
             .expect("open buffer");
+        open_external_fixture(&panel, &mut cx);
+        trust_fixture(&mut cx);
         cx.simulate_resize(size(px(1440.), px(900.)));
         workspace.update_in(&mut cx, |workspace, window, cx| {
             let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
@@ -9434,10 +9892,10 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn classic_composer_has_double_horizontal_inset(cx: &mut TestAppContext) {
-        let (_panel, mut cx) = setup_visible_panel_with_sidebar(cx, false).await;
-        cx.run_until_parked();
-        let expected = cx.update(|_, cx| ui::DynamicSpacing::Base08.px(cx) * 2.);
+    async fn classic_composer_has_compact_horizontal_inset(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel_with_sidebar(cx, false).await;
+        open_external_fixture(&panel, &mut cx);
+        let expected = px(12.);
         let frame = cx.debug_bounds("agent-composer").expect("composer");
         let field = cx
             .debug_bounds("agent-composer-field")
@@ -9451,6 +9909,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        open_external_fixture(&panel, &mut cx);
         cx.simulate_resize(size(px(1440.), px(900.)));
         workspace.update_in(&mut cx, |workspace, window, cx| {
             workspace.set_agent_mode(true, window, cx);
@@ -9488,6 +9947,9 @@ mod tests {
         let tabs = cx.debug_bounds("session-tabs").expect("session tabs");
         assert!((surface.top() - tabs.top()).abs() <= px(2.));
         assert!((tabs.left() - inspector.left()).abs() <= px(1.));
+        let checks = cx.debug_bounds("session-checks").expect("checks");
+        cx.simulate_click(checks.center(), Modifiers::none());
+        cx.run_until_parked();
         let review = cx.debug_bounds("session-action-review").expect("review");
         let tasks = cx.debug_bounds("session-action-test").expect("tasks");
         assert!(review.bottom() <= tasks.top());
@@ -9557,9 +10019,22 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("session-details-side").is_none());
-        let inline = cx.debug_bounds("session-details").expect("inline details");
+        let drawer = cx.debug_bounds("session-details").expect("details drawer");
         let field = cx.debug_bounds("agent-composer-field").expect("input");
-        assert!(inline.bottom() <= field.top());
+        let surface = cx
+            .debug_bounds("agent-conversation-surface")
+            .expect("surface");
+        assert!((drawer.bottom() - surface.bottom()).abs() <= px(2.));
+        assert!((drawer.right() - surface.right()).abs() <= px(2.));
+        assert!(drawer.left() >= surface.left() && drawer.top() >= surface.top());
+        let close = cx.debug_bounds("session-close").expect("close drawer");
+        cx.simulate_click(close.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("session-details").is_none());
+        assert_eq!(cx.debug_bounds("agent-composer-field"), Some(field));
+        editor.update_in(&mut cx, |editor, window, cx| {
+            assert!(editor.focus_handle(cx).is_focused(window));
+        });
         assert_eq!(
             editor.read_with(&cx, |editor, cx| editor.text(cx)),
             "Keep this draft"
@@ -9569,6 +10044,7 @@ mod tests {
     #[gpui::test]
     async fn session_inspector_filter_and_usage_do_not_change_the_draft(cx: &mut TestAppContext) {
         let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        open_external_fixture(&panel, &mut cx);
         cx.simulate_resize(size(px(1440.), px(900.)));
         workspace.update_in(&mut cx, |ws, window, cx| {
             ws.set_agent_mode(true, window, cx)
@@ -9659,6 +10135,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        open_external_fixture(&panel, &mut cx);
         cx.simulate_resize(size(px(1960.), px(880.)));
         workspace.update_in(&mut cx, |workspace, window, cx| {
             workspace.set_agent_mode(true, window, cx)
@@ -9713,8 +10190,96 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn chat_workspace_width_can_grow_or_fill_without_changing_the_panel(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        open_external_fixture(&panel, &mut cx);
+        cx.simulate_resize(size(px(1920.), px(900.)));
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx)
+        });
+        cx.run_until_parked();
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("thread")
+        });
+        let thread = view.read_with(&cx, |view, _| view.thread.clone());
+        thread.update(&mut cx, |thread, cx| {
+            thread
+                .upsert_local_user_message(
+                    acp_thread::ClientUserMessageId::new(),
+                    vec!["Check the total".into()],
+                    cx,
+                )
+                .expect("message");
+        });
+        for width in [Some(1060.), Some(520.), None] {
+            cx.update(|window, cx| {
+                let mut settings = AgentSettings::get_global(cx).clone();
+                settings.max_content_width = width.map(|_| px(680.));
+                settings.workspace_content_width = px(width.unwrap_or(788.));
+                AgentSettings::override_global(settings, cx);
+                window.refresh();
+            });
+            cx.run_until_parked();
+            let viewport = view.read_with(&cx, |view, _| view.list_state.viewport_bounds());
+            let composer = cx.debug_bounds("agent-composer").expect("composer");
+            let message = cx.debug_bounds("user-message-row-0").expect("message");
+            let target = width.map(px).unwrap_or(viewport.size.width);
+            assert!(
+                (composer.size.width - target).abs() < px(2.),
+                "{composer:?} - {target:?}"
+            );
+            assert!(
+                (message.size.width - target).abs() < px(2.),
+                "{message:?} - {target:?}"
+            );
+            assert!((composer.center().x - viewport.center().x).abs() < px(2.));
+            assert!((message.center().x - composer.center().x).abs() < px(2.));
+        }
+    }
+
+    #[gpui::test]
+    async fn chat_panel_font_inherits_overrides_and_keeps_workspace_zoom(cx: &mut TestAppContext) {
+        let (_panel, mut cx) = setup_panel(cx).await;
+        for (workspace, panel, expected) in [
+            (None, None, 14.),
+            (Some(18.), None, 18.),
+            (Some(18.), Some(13.), 13.),
+            (None, Some(15.), 15.),
+        ] {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |content| {
+                        content.theme.ui_font_size = Some(16_f32.into());
+                        content.theme.agent_ui_font_size = workspace.map(settings::FontSize);
+                        content.theme.agent_panel_font_size = panel.map(settings::FontSize);
+                    });
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let fonts = ThemeSettings::get_global(cx);
+                assert_eq!(fonts.agent_panel_font_size(cx), px(expected));
+                assert_eq!(fonts.agent_ui_font_size(cx), px(workspace.unwrap_or(16.)));
+                theme_settings::adjust_agent_ui_font_size(cx, |size| size + px(1.));
+                assert_eq!(
+                    ThemeSettings::get_global(cx).agent_panel_font_size(cx),
+                    px(expected + 1.)
+                );
+                theme_settings::reset_agent_ui_font_size(cx);
+                assert_eq!(
+                    ThemeSettings::get_global(cx).agent_panel_font_size(cx),
+                    px(expected)
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     async fn test_agent_workspace_centered_composer_and_editor_round_trip(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
+        open_external_fixture(&panel, &mut cx);
         cx.simulate_resize(size(px(1440.), px(900.)));
         let workspace = panel.read_with(&cx, |panel, _| {
             panel.workspace.upgrade().expect("workspace")
@@ -10090,6 +10655,131 @@ mod tests {
         );
     }
 
+    #[cfg(any(unix, windows))]
+    #[gpui::test]
+    async fn agent_cli_uses_one_real_pty_with_literal_arguments_and_exit_status(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        cx.executor().allow_parking();
+        let root = tempfile::tempdir().expect("isolated directory");
+        let root = root.path().canonicalize().expect("fixture root");
+        let cwd = root.join("工作树 & tests");
+        std::fs::create_dir(&cwd).expect("worktree");
+        #[cfg(unix)]
+        let program = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let program = root.join("agent cli");
+            std::fs::write(
+                &program,
+                r#"#!/bin/sh
+test -t 0 && test -t 1 || exit 3
+printf '%s\n' "$PWD" "$#" "$1" >> received
+exit 37
+"#,
+            )
+            .expect("write CLI");
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+            program
+        };
+        #[cfg(windows)]
+        let program = {
+            // An executable is needed to exercise ConPTY. Going through a batch
+            // file would change the quoting rules of the production launch.
+            let source = root.join("probe.rs");
+            let binary = root.join("agent cli.exe");
+            std::fs::write(&source,r#"use std::{env,io::{self,IsTerminal},fs::OpenOptions,io::Write};
+fn main() -> io::Result<()> {
+    assert!(io::stdin().is_terminal() && io::stdout().is_terminal());
+    let arguments=env::args().skip(1).collect::<Vec<_>>();
+    let mut record=OpenOptions::new().create_new(true).write(true).open("received")?;
+    writeln!(record,"{}\n{}\n{}",env::current_dir()?.canonicalize()?.display(),arguments.len(),arguments.join("\n"))?;
+    record.sync_all()?;
+    std::process::exit(37);
+}"#).expect("write fixture");
+            let status = std::process::Command::new("rustc")
+                .arg("--edition=2024")
+                .arg(&source)
+                .arg("-o")
+                .arg(&binary)
+                .status()
+                .expect("compile isolated CLI");
+            assert!(status.success());
+            binary
+        };
+        let argument = "中文 ; $(echo must-not-evaluate)";
+        let mut command = std::process::Command::new(&program);
+        command.current_dir(&cwd).arg(argument);
+        let (builder, exit) = panel
+            .read_with(&cx, |panel, cx| {
+                super::terminal_entry::launch_pty(command, "Agent", &panel.project, cx)
+            })
+            .expect("prepare PTY");
+        let builder = builder.await.expect("real PTY");
+        let terminal = cx.update(|_, cx| cx.new(|cx| builder.subscribe(cx)));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            cx.run_until_parked();
+            if let Ok(exit) = exit.try_recv() {
+                break exit;
+            }
+            assert!(Instant::now() < deadline, "CLI did not exit");
+            cx.executor().timer(Duration::from_millis(25)).await;
+        };
+        assert_eq!(status.and_then(|exit| exit.code()), Some(37));
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("received")).expect("record"),
+            format!(
+                "{}\n1\n{argument}\n",
+                cwd.canonicalize().expect("absolute worktree").display()
+            )
+        );
+        assert!(terminal.read_with(&cx, |terminal, _| terminal.is_pty()));
+        assert!(
+            terminal
+                .update(&mut cx, |terminal, _| terminal.take_input_log())
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    async fn agent_terminal_never_becomes_a_shell_restore_target(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        cx.update(|_, cx| TerminalThreadMetadataStore::init_global(cx));
+        let provider = NativeProvider::Claude;
+        let id = panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.insert_test_agent_terminal(
+                    Agent::NativeRuntime(provider),
+                    "Claude Code",
+                    true,
+                    window,
+                    cx,
+                )
+            })
+            .expect("CLI terminal");
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            let terminals = panel.terminals(cx);
+            assert_eq!(terminals.len(), 1);
+            assert_eq!(
+                terminals
+                    .first()
+                    .and_then(|terminal| terminal.agent.clone()),
+                Some(Agent::NativeRuntime(provider))
+            );
+            assert!(panel.terminal_metadata(id, cx).is_none());
+            assert!(
+                TerminalThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(id)
+                    .is_none()
+            );
+            assert!(!panel.should_create_terminal_for_new_entry(cx));
+        });
+    }
+
     #[gpui::test]
     async fn test_restored_terminal_does_not_update_global_entry_kind(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
@@ -10146,7 +10836,7 @@ mod tests {
     async fn test_new_workspace_load_uses_global_terminal_entry_kind(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             TerminalThreadMetadataStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
@@ -10225,10 +10915,76 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn legacy_global_record_cannot_start_another_projects_acp_session(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, _, mut cx) = setup_workspace_panel(cx).await;
+        let id = ThreadId::new();
+        let paths = PathList::new(&[PathBuf::from("/other")]);
+        let agent = Agent::Custom {
+            id: "custom-acp".into(),
+        };
+        let saved = crate::thread_metadata_store::ThreadMetadata {
+            thread_id: id,
+            session_id: Some(acp_v2::SessionId::new("other-session")),
+            agent_id: agent.id(),
+            title: Some("Other".into()),
+            title_override: None,
+            updated_at: Utc::now(),
+            created_at: None,
+            interacted_at: None,
+            archived: false,
+            remote_connection: None,
+            worktree_paths: project::WorktreePaths::from_folder_paths(&paths),
+        };
+        let diagnostic = thread_metadata_to_debug_json(&saved).to_string();
+        for private in ["other-session", "Other", "/other", "custom-acp"] {
+            assert!(!diagnostic.contains(private));
+        }
+        let store = cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(saved, cx));
+            KeyValueStore::global(cx)
+        });
+        store
+            .write_kvp(
+                AGENT_PANEL_KEY.to_string(),
+                json!({"last_active_thread":{
+                    "agent_type":agent,"thread_id":id,"session_id":"other-session","title":"Other"
+                }})
+                .to_string(),
+            )
+            .await
+            .expect("global record");
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let loaded = AgentPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .expect("open project");
+        cx.run_until_parked();
+        loaded.read_with(&cx, |panel, cx| {
+            assert!(panel.active_conversation_view().is_none());
+            assert!(panel.connection_store.read(cx).entry(&agent).is_none());
+        });
+        loaded.update_in(&mut cx, |panel, window, cx| {
+            panel.load_agent_thread(
+                agent,
+                id,
+                None,
+                None,
+                true,
+                AgentThreadSource::Sidebar,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(loaded.read_with(&cx, |panel, _| panel.active_conversation_view().is_none()));
+    }
+
+    #[gpui::test]
     async fn test_non_native_thread_without_metadata_is_not_restored(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -10298,7 +11054,7 @@ mod tests {
 
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -10425,7 +11181,7 @@ mod tests {
     async fn test_draft_prompt_blocks_use_current_editor_snapshot(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -10515,17 +11271,16 @@ mod tests {
     async fn test_draft_has_user_content_checks_all_live_copies(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree("/project_a", json!({ "file.txt": "" }))
             .await;
-        fs.insert_tree("/project_b", json!({ "file.txt": "" }))
-            .await;
         let project_a = Project::test(fs.clone(), [Path::new("/project_a")], cx).await;
-        let project_b = Project::test(fs.clone(), [Path::new("/project_b")], cx).await;
+        // Two panels can share a draft only when they point to the same worktree.
+        let project_b = Project::test(fs.clone(), [Path::new("/project_a")], cx).await;
 
         let multi_workspace =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
@@ -10565,7 +11320,7 @@ mod tests {
             panel.load_agent_thread(
                 Agent::Stub,
                 thread_id,
-                Some(PathList::new(&[PathBuf::from("/project_b")])),
+                Some(PathList::new(&[PathBuf::from("/project_a")])),
                 None,
                 false,
                 AgentThreadSource::AgentPanel,
@@ -10897,6 +11652,7 @@ mod tests {
     #[gpui::test]
     async fn thread_menu_forks_the_retained_source_without_retargeting(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
+        cx.update(|_, cx| install_custom_agent("stub", cx));
         let connection = StubAgentConnection::new().with_supports_load_session(true);
         let (source, thread_id) =
             open_idle_thread_with_non_loadable_connection(&panel, &connection, &mut cx);
@@ -10912,6 +11668,7 @@ mod tests {
     #[gpui::test]
     async fn test_fork_thread_opens_a_fork_at_the_end_cursor(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
+        cx.update(|_, cx| install_custom_agent("stub", cx));
         let connection = StubAgentConnection::new().with_supports_load_session(true);
         open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
         let source_session_id = active_session_id(&panel, &cx);
@@ -10953,7 +11710,7 @@ mod tests {
     ) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -11145,7 +11902,7 @@ mod tests {
     async fn test_new_draft_survives_reload_when_real_thread_is_active(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -11374,7 +12131,7 @@ mod tests {
     async fn test_reloaded_ephemeral_draft_preserves_original_agent(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -11461,7 +12218,7 @@ mod tests {
     async fn test_empty_workspace_does_not_create_agent_entries(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -11487,7 +12244,7 @@ mod tests {
                 panel
                     .connection_store()
                     .read(cx)
-                    .connection_status(&Agent::NativeAgent, cx),
+                    .connection_status(&Agent::LegacyHistory, cx),
                 crate::agent_connection_store::AgentConnectionStatus::Disconnected,
                 "empty workspaces should not start the native agent connection"
             );
@@ -11538,7 +12295,7 @@ mod tests {
                 panel
                     .connection_store()
                     .read(cx)
-                    .connection_status(&Agent::NativeAgent, cx),
+                    .connection_status(&Agent::LegacyHistory, cx),
                 crate::agent_connection_store::AgentConnectionStatus::Disconnected,
                 "empty workspace actions should not start the native agent connection"
             );
@@ -11579,6 +12336,7 @@ mod tests {
     #[gpui::test]
     async fn test_quality_context_appends_issue_snapshot_to_draft(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_visible_panel(cx).await;
+        trust_fixture(&mut cx);
         let (workspace, project) = panel.read_with(&cx, |panel, _| {
             (
                 panel.workspace.upgrade().expect("workspace"),
@@ -11682,6 +12440,7 @@ mod tests {
     #[gpui::test]
     async fn test_add_selection_to_loading_thread(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_visible_panel(cx).await;
+        trust_fixture(&mut cx);
         open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
         let (workspace, project, previous) = panel.read_with(&cx, |panel, _cx| {
             (
@@ -11730,6 +12489,7 @@ mod tests {
             panel.set_selected_agent_and_persist(agent, cx);
             panel.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Thread, cx);
         });
+        trust_fixture(&mut cx);
         cx.update(|_, cx| {
             cx.bind_keys([gpui::KeyBinding::new(
                 "ctrl-alt-q",
@@ -11839,7 +12599,9 @@ mod tests {
                 );
             });
             panel.selected_agent = Agent::Stub;
-            let draft = panel.ensure_draft(AgentThreadSource::AgentPanel, window, cx);
+            let draft = panel
+                .ensure_draft(AgentThreadSource::AgentPanel, window, cx)
+                .expect("active draft");
             assert_eq!(draft.entity_id(), conversation.entity_id());
             assert!(panel.draft_has_content(&conversation, cx));
             AgentSettings::override_global(
@@ -11910,7 +12672,7 @@ mod tests {
     async fn test_add_selection_to_terminal_thread_pastes_mention(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -11943,6 +12705,7 @@ mod tests {
             .update_in(&mut cx, |panel, window, cx| {
                 panel.insert_display_only_terminal(
                     terminal_id,
+                    None,
                     Some(PathBuf::from("/project")),
                     Some("Terminal".into()),
                     None,
@@ -12038,10 +12801,162 @@ mod tests {
         assert_eq!(pasted, "file.rs:2-3 ");
     }
 
+    #[gpui::test]
+    async fn disabled_worktree_blocks_native_external_and_terminal_startup(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::BorrowAppContext as _;
+        use settings::{LocalSettingsKind, LocalSettingsPath};
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        trust_fixture(&mut cx);
+        cx.update(|_, cx| {
+            install_custom_agent("external-disabled", cx);
+            let tree = panel
+                .read(cx)
+                .project
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()
+                .expect("project")
+                .read(cx)
+                .id();
+            cx.update_global::<SettingsStore, _>(|settings, cx| {
+                settings
+                    .set_local_settings(
+                        tree,
+                        LocalSettingsPath::InWorktree(util::rel_path::RelPath::empty().into()),
+                        LocalSettingsKind::Settings,
+                        Some(r#"{"disable_ai":true}"#),
+                        cx,
+                    )
+                    .expect("worktree AI policy");
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            // SettingsStore saturates the global switch with every local opt-out.
+            // Also check the worktree gate independently of the merged value.
+            assert!(project::DisableAiSettings::get_global(cx).disable_ai);
+            assert!(ai_disabled(panel.read(cx).project.read(cx), cx));
+            project::DisableAiSettings::override_global(
+                project::DisableAiSettings { disable_ai: false },
+                cx,
+            );
+        });
+        workspace.read_with(&cx, |workspace, cx| {
+            assert!(!project::DisableAiSettings::get_global(cx).disable_ai);
+            for choice in [
+                NewThreadChoice::NativeRuntime(NativeProvider::Codex),
+                NewThreadChoice::AgentTerminal(NativeProvider::Claude),
+                NewThreadChoice::External("external-disabled".into()),
+            ] {
+                assert!(!choice.available_in(workspace, cx));
+            }
+            assert!(NewThreadChoice::Terminal.available_in(workspace, cx));
+        });
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.new_agent_terminal(
+                NativeProvider::Claude,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
+            assert!(panel.pending_terminal_spawn.is_none());
+            assert!(panel.terminals(cx).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn agent_terminal_refuses_unverified_selection_and_external_path_pastes(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, mut cx) = setup_workspace_with_files(
+            cx,
+            json!({"file.txt":"hello", "credentials.json":"private"}),
+        )
+        .await;
+        let id = panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.insert_test_agent_terminal(Agent::default(), "CLI", true, window, cx)
+            })
+            .expect("agent terminal");
+        let terminal = panel.read_with(&cx, |panel, cx| {
+            panel
+                .terminals
+                .get(&id)
+                .expect("CLI")
+                .view
+                .read(cx)
+                .terminal()
+                .clone()
+        });
+        workspace
+            .update_in(&mut cx, |workspace, window, cx| {
+                workspace.open_paths(
+                    vec![PathBuf::from("/project/file.txt")],
+                    workspace::OpenOptions::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            })
+            .await;
+        cx.run_until_parked();
+        let editor = workspace.read_with(&cx, |workspace, cx| {
+            workspace
+                .active_item(cx)
+                .and_then(|item| item.act_as::<Editor>(cx))
+                .expect("editor")
+        });
+        cx.focus(&editor);
+        cx.run_until_parked();
+        terminal.update(&mut cx, |terminal, _| terminal.take_input_log());
+        workspace.update_in(&mut cx, |_, window, cx| {
+            window.dispatch_action(AddSelectionToThread.boxed_clone(), cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            terminal
+                .update(&mut cx, |terminal, _| terminal.take_input_log())
+                .is_empty(),
+            "unverified target received an editor path"
+        );
+        panel.update_in(&mut cx, |panel, window, cx| {
+            let path = panel
+                .project
+                .read(cx)
+                .find_project_path("credentials.json", cx)
+                .expect("sensitive file");
+            panel.handle_drop(vec![path], vec![], window, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            terminal
+                .update(&mut cx, |terminal, _| terminal.take_input_log())
+                .is_empty(),
+            "CLI received an internal restricted path"
+        );
+        trust_fixture(&mut cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.handle_external_paths_drop(
+                &ExternalPaths(vec![PathBuf::from("/other/file.rs")].into()),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            terminal
+                .update(&mut cx, |terminal, _| terminal.take_input_log())
+                .is_empty(),
+            "CLI received an out-of-project path"
+        );
+    }
+
     async fn setup_panel(cx: &mut TestAppContext) -> (Entity<AgentPanel>, VisualTestContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -12078,7 +12993,7 @@ mod tests {
     ) -> (Entity<AgentPanel>, VisualTestContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             AgentSettings::override_global(
                 AgentSettings {
@@ -12308,7 +13223,7 @@ mod tests {
     ) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             cx.update_flags(true, vec!["agent-panel-terminal".to_string()]);
         });
@@ -12327,6 +13242,7 @@ mod tests {
             })
             .unwrap();
         let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        trust_fixture(&mut cx);
 
         let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
             let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
@@ -12417,18 +13333,19 @@ mod tests {
     async fn native_actions_hide_luma_profile_and_tool_configuration(cx: &mut TestAppContext) {
         let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
         panel.update_in(&mut cx, |panel, window, cx| {
-            let thread = panel.create_agent_thread_with_server(
-                Agent::NativeRuntime(NativeProvider::Codex),
-                Some(Rc::new(StubAgentServer::default_response())),
-                None,
-                None,
-                None,
-                None,
-                None,
-                AgentThreadSource::AgentPanel,
-                window,
-                cx,
-            );
+            let thread = panel
+                .create_agent_thread_with_server(
+                    Agent::NativeRuntime(NativeProvider::Codex),
+                    Some(Rc::new(StubAgentServer::default_response())),
+                    None,
+                    None,
+                    None,
+                    None,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+                .expect("runtime fixture");
             panel.set_base_view(thread.into(), true, window, cx);
         });
         workspace.update_in(&mut cx, |workspace, window, cx| {
@@ -12440,6 +13357,7 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("MENU_ITEM-Settings").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Chat Appearance").is_some());
         for label in [
             "MENU_ITEM-Skills",
             "MENU_ITEM-Profiles",
@@ -12460,7 +13378,7 @@ mod tests {
             )
             .unwrap();
             cx.bind_keys(default_key_bindings);
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -13638,7 +14556,7 @@ mod tests {
     async fn test_terminal_notification_view_activates_terminal_workspace(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             cx.update_flags(true, vec!["agent-panel-terminal".to_string()]);
             AgentSettings::override_global(
@@ -14003,7 +14921,7 @@ mod tests {
         panel.update(&mut cx, |panel, cx| {
             panel.connection_store.update(cx, |store, cx| {
                 store.restart_connection(
-                    Agent::NativeAgent,
+                    Agent::Stub,
                     Rc::new(StubAgentServer::new(SessionTrackingConnection::new())),
                     cx,
                 );
@@ -14013,7 +14931,7 @@ mod tests {
 
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.external_thread(
-                Some(Agent::NativeAgent),
+                Some(Agent::Stub),
                 None,
                 None,
                 None,
@@ -14027,10 +14945,19 @@ mod tests {
         cx.run_until_parked();
         send_message(&panel, &mut cx);
 
-        let session_id = active_session_id(&panel, &cx);
+        let thread_id = active_thread_id(&panel, &cx);
 
         panel.update_in(&mut cx, |panel, window, cx| {
-            panel.open_thread(session_id.clone(), None, None, window, cx);
+            panel.load_agent_thread(
+                Agent::Stub,
+                thread_id,
+                None,
+                None,
+                true,
+                AgentThreadSource::Sidebar,
+                window,
+                cx,
+            );
         });
         cx.run_until_parked();
 
@@ -14071,6 +14998,9 @@ mod tests {
         });
         cx.run_until_parked();
 
+        let paths = panel.read_with(&cx, |panel, cx| {
+            panel.project.read(cx).default_path_list(cx)
+        });
         let thread_id = ThreadId::new();
         cx.update(|_window, cx| {
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
@@ -14084,7 +15014,7 @@ mod tests {
                         updated_at: Utc::now(),
                         created_at: Some(Utc::now()),
                         interacted_at: None,
-                        worktree_paths: WorktreePaths::from_folder_paths(&PathList::default()),
+                        worktree_paths: WorktreePaths::from_folder_paths(&paths),
                         remote_connection: None,
                         archived: false,
                     },
@@ -14127,39 +15057,31 @@ mod tests {
     async fn test_initial_content_for_thread_summary_uses_own_session_id(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
         let source_session_id = acp_v2::SessionId::new("source-thread-session");
         let source_title: SharedString = "Source Thread Title".into();
-        let db_thread = agent::DbThread {
-            title: source_title.clone(),
-            messages: Vec::new(),
-            updated_at: Utc::now(),
-            detailed_summary: None,
-            initial_project_snapshot: None,
-            cumulative_token_usage: Default::default(),
-            request_token_usage: HashMap::default(),
-            model: None,
-            profile: None,
-            subagent_context: None,
-            speed: None,
-            thinking_enabled: false,
-            thinking_effort: None,
-            thread_only: false,
-            profile_downgraded_for_restricted_workspace: false,
-            draft_prompt: None,
-            ui_scroll_position: None,
-            sandboxed_terminal_temp_dir: None,
-            sandbox_grants: Default::default(),
-            work_plan: None,
-        };
-
+        let db_thread = ide_ai::DbThread::from_json(
+            &serde_json::to_vec(&json!({
+                "version":"0.3.0","updated_at":Utc::now(),"title":source_title,
+                "messages":[{"Agent":{"content":[
+                    { "Thinking": { "text": "hidden reasoning", "signature": null } },
+                    { "Text": "Only the visible response" },
+                    { "RedactedThinking": "hidden payload" }
+                ],"tool_results":{},"reasoning_details":null}}]
+            }))
+            .expect("encode historical reply"),
+        )
+        .expect("read historical reply");
+        let transcript = Agent::legacy_history_text(&db_thread);
+        assert!(transcript.contains("Only the visible response"));
+        assert!(!transcript.contains("hidden"));
         let thread_store = cx.update(|cx| ThreadStore::global(cx));
         thread_store
             .update(cx, |store, cx| {
-                store.save_thread(
+                store.seed_for_test(
                     source_session_id.clone(),
                     db_thread,
                     PathList::default(),
@@ -14203,7 +15125,7 @@ mod tests {
                     crate::thread_metadata_store::ThreadMetadata {
                         thread_id: ThreadId::new(),
                         session_id: Some(source_session_id.clone()),
-                        agent_id: Agent::NativeAgent.id(),
+                        agent_id: Agent::LegacyHistory.id(),
                         title: Some("Sidebar title".into()),
                         title_override: None,
                         updated_at: Utc::now(),
@@ -14543,7 +15465,7 @@ mod tests {
         // PascalCase (legacy AgentType format, persisted in panel state)
         assert_eq!(
             serde_json::from_str::<Agent>(r#""NativeAgent""#).unwrap(),
-            Agent::NativeAgent,
+            Agent::LegacyHistory,
         );
         assert_eq!(
             serde_json::from_str::<Agent>(r#"{"Custom":{"name":"my-agent"}}"#).unwrap(),
@@ -14552,16 +15474,16 @@ mod tests {
             },
         );
 
-        // Legacy TextThread variant deserializes to NativeAgent
+        // Both historical forms resolve to the read-only identity.
         assert_eq!(
             serde_json::from_str::<Agent>(r#""TextThread""#).unwrap(),
-            Agent::NativeAgent,
+            Agent::LegacyHistory,
         );
 
         // snake_case (canonical format)
         assert_eq!(
             serde_json::from_str::<Agent>(r#""native_agent""#).unwrap(),
-            Agent::NativeAgent,
+            Agent::LegacyHistory,
         );
         assert_eq!(
             serde_json::from_str::<Agent>(r#"{"custom":{"name":"my-agent"}}"#).unwrap(),
@@ -14572,7 +15494,7 @@ mod tests {
 
         // Serialization uses snake_case
         assert_eq!(
-            serde_json::to_string(&Agent::NativeAgent).unwrap(),
+            serde_json::to_string(&Agent::LegacyHistory).unwrap(),
             r#""native_agent""#,
         );
         assert_eq!(
@@ -14613,7 +15535,7 @@ mod tests {
 
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -14803,10 +15725,86 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn retired_default_waits_for_user_choice_and_keeps_that_identity(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            ide_ai::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+            cx.set_global(db::AppDatabase::test_new());
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+        });
+        let store = cx.update(|cx| KeyValueStore::global(cx));
+        store
+            .write_kvp(
+                LAST_USED_AGENT_KEY.to_owned(),
+                r#"{"agent":"TextThread"}"#.to_string(),
+            )
+            .await
+            .expect("old preference");
+        fs.insert_tree("/project", json!({"lib.rs":""})).await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let multi = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .expect("workspace");
+        workspace.update(cx, |workspace, _| workspace.set_random_database_id());
+        let cx = &mut VisualTestContext::from_window(multi.into(), cx);
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let panel = AgentPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .expect("load old user");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.set_agent_mode(true, window, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.selected_agent(cx), Agent::LegacyHistory);
+            assert!(panel.active_conversation_view().is_none());
+            assert!(panel.selected_agent(cx).server().is_none());
+            for provider in NativeProvider::ALL {
+                assert!(
+                    panel
+                        .connection_store
+                        .read(cx)
+                        .entry(&Agent::NativeRuntime(provider))
+                        .is_none()
+                );
+            }
+        });
+        let chosen = Agent::NativeRuntime(NativeProvider::OpenCode);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.choose_chat(
+                chosen.clone(),
+                AgentThreadSource::AgentWorkspace,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.selected_agent(cx), chosen);
+            assert_eq!(
+                panel
+                    .active_conversation_view()
+                    .expect("editable local draft")
+                    .read(cx)
+                    .agent_key(),
+                &chosen
+            );
+            assert!(panel.connection_store.read(cx).entry(&chosen).is_none());
+        });
+        assert_eq!(read_global_last_used_agent(&store), Some(chosen));
+    }
+
+    #[gpui::test]
     async fn test_new_workspace_inherits_global_last_used_agent(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             // Use an isolated DB so parallel tests can't overwrite our global key.
             cx.set_global(db::AppDatabase::test_new());
@@ -14857,12 +15855,12 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_new_workspace_ignores_uninstalled_global_last_used_agent(
+    async fn test_new_workspace_preserves_uninstalled_global_agent_without_launch(
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             // Use an isolated DB so parallel tests can't overwrite our global key.
             cx.set_global(db::AppDatabase::test_new());
@@ -14904,19 +15902,21 @@ mod tests {
         panel.read_with(cx, |panel, _cx| {
             assert_eq!(
                 panel.selected_agent,
-                Agent::NativeAgent,
-                "a workspace should not inherit a last-used agent that is no longer installed"
+                Agent::Custom {
+                    id: "uninstalled-agent".into()
+                },
+                "a missing default remains selected for local drafting"
             );
         });
     }
 
     #[gpui::test]
-    async fn test_reopened_workspace_uses_installed_global_agent_when_selected_agent_was_uninstalled(
+    async fn test_reopened_workspace_preserves_uninstalled_selection_over_global_agent(
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             install_custom_agent("workspace-agent", cx);
             install_custom_agent("global-agent", cx);
@@ -14965,19 +15965,22 @@ mod tests {
 
         reloaded_panel.read_with(cx, |panel, _cx| {
             assert_eq!(
-                panel.selected_agent, global_agent,
-                "an installed global agent should be used when the workspace agent was uninstalled"
+                panel.selected_agent,
+                Agent::Custom {
+                    id: "workspace-agent".into()
+                },
+                "an installed global agent cannot take over a workspace selection"
             );
         });
     }
 
     #[gpui::test]
-    async fn test_opened_workspace_does_not_inherit_uninstalled_agent_from_source(
+    async fn test_opened_workspace_does_not_replace_uninstalled_agent_from_source(
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             install_custom_agent("my-custom-agent", cx);
         });
@@ -15028,8 +16031,10 @@ mod tests {
         panel_b.read_with(cx, |panel, _cx| {
             assert_eq!(
                 panel.selected_agent,
-                Agent::NativeAgent,
-                "a newly opened project should not inherit an uninstalled agent"
+                Agent::Custom {
+                    id: "my-custom-agent".into()
+                },
+                "a workspace transfer preserves the exact unavailable target"
             );
         });
     }
@@ -15038,7 +16043,7 @@ mod tests {
     async fn test_restored_thread_keeps_uninstalled_agent(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -15101,13 +16106,12 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_restored_draft_drops_uninstalled_agent_but_keeps_text(cx: &mut TestAppContext) {
+    async fn test_restored_draft_keeps_uninstalled_agent_and_text(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
-            // Building the native fallback requires a global `Fs`.
             <dyn fs::Fs>::set_global(fs.clone(), cx);
         });
 
@@ -15161,13 +16165,33 @@ mod tests {
             );
             assert_eq!(
                 *draft.read(cx).agent_key(),
-                Agent::NativeAgent,
-                "a restored draft should drop an uninstalled agent"
+                Agent::Custom {
+                    id: external_agent_id.clone()
+                },
+                "a restored draft should keep the original recipient"
             );
             assert_eq!(
                 panel.selected_agent,
-                Agent::NativeAgent,
-                "the panel should not stay selected on the uninstalled agent"
+                Agent::Custom {
+                    id: external_agent_id.clone()
+                },
+                "the panel should preserve the uninstalled target"
+            );
+            assert!(
+                panel
+                    .connection_store
+                    .read(cx)
+                    .entry(&panel.selected_agent)
+                    .is_none()
+            );
+            assert_eq!(
+                draft
+                    .read(cx)
+                    .local_draft_editor()
+                    .expect("unconnected editor")
+                    .read(cx)
+                    .text(cx),
+                "Unsent draft"
             );
         });
 
@@ -15184,7 +16208,7 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
         });
@@ -15237,7 +16261,7 @@ mod tests {
     async fn test_workspaces_maintain_independent_agent_selection(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -15333,7 +16357,7 @@ mod tests {
     async fn test_new_thread_uses_workspace_selected_agent(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -15394,7 +16418,7 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
         });
@@ -15423,21 +16447,21 @@ mod tests {
             panel
         });
 
-        // Create a draft with the default NativeAgent.
+        // Opening the default draft does not start an agent.
         panel.update_in(cx, |panel, window, cx| {
             panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
         });
 
         let first_draft_id = panel.read_with(cx, |panel, cx| {
             assert!(panel.draft_thread.is_some());
-            assert_eq!(panel.selected_agent, Agent::NativeAgent);
+            assert_eq!(panel.selected_agent, Agent::default());
             let draft = panel.draft_thread.as_ref().unwrap();
-            assert_eq!(*draft.read(cx).agent_key(), Agent::NativeAgent);
+            assert_eq!(*draft.read(cx).agent_key(), Agent::default());
             draft.entity_id()
         });
 
         // Switch selected_agent to a custom agent, then activate_draft again.
-        // The stale NativeAgent draft should be replaced.
+        // The empty draft should be replaced.
         let custom_agent = Agent::Custom {
             id: "my-custom-agent".into(),
         };
@@ -15484,7 +16508,7 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
         });
@@ -15579,7 +16603,7 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
         });
@@ -15689,7 +16713,7 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
         });
@@ -15754,13 +16778,10 @@ mod tests {
             parked_thread_id,
         );
 
-        // Now switch to NativeAgent (simulates selecting a different
-        // agent from the toolbar dropdown). This should NOT reuse the
-        // Stub ephemeral draft — it should replace it with one bound to
-        // NativeAgent.
+        trust_fixture(cx);
         panel.update_in(cx, |panel, window, cx| {
-            panel.selected_agent = Agent::NativeAgent;
-            panel.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+            panel.selected_agent = Agent::NativeRuntime(NativeProvider::Codex);
+            panel.activate_new_thread(true, AgentThreadSource::AgentWorkspace, window, cx);
         });
         cx.run_until_parked();
 
@@ -15768,8 +16789,15 @@ mod tests {
             let draft = panel.draft_thread.as_ref().expect("draft should exist");
             assert_eq!(
                 draft.read(cx).agent_key(),
-                &Agent::NativeAgent,
-                "ephemeral draft should be bound to NativeAgent, not Stub"
+                &Agent::NativeRuntime(NativeProvider::Codex),
+                "ephemeral draft should be bound to the selected runtime"
+            );
+            assert!(
+                panel
+                    .connection_store
+                    .read(cx)
+                    .entry(draft.read(cx).agent_key())
+                    .is_none()
             );
             let active_id = panel.active_thread_id(cx).unwrap();
             assert_ne!(
@@ -15788,7 +16816,7 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
         });
@@ -15891,7 +16919,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
             cx.update_flags(true, vec!["agent-v2".to_string()]);
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
         });
@@ -15953,7 +16981,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
             cx.update_flags(true, vec!["agent-v2".to_string()]);
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
         });
@@ -16055,7 +17083,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
             cx.update_flags(true, vec!["agent-v2".to_string()]);
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
         });
@@ -16119,7 +17147,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
             cx.update_flags(true, vec!["agent-v2".to_string()]);
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
         });
@@ -16254,7 +17282,7 @@ mod tests {
     async fn test_classify_worktrees_skips_non_git_root_with_nested_repo(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -16352,7 +17380,7 @@ mod tests {
     async fn test_vim_search_does_not_steal_focus_from_agent_panel(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             vim::init(cx);
             search::init(cx);
@@ -16495,7 +17523,7 @@ mod tests {
 
     impl AgentConnection for DisassociationTrackingConnection {
         fn agent_id(&self) -> AgentId {
-            agent::ZED_AGENT_ID.clone()
+            ide_ai::LEGACY_AGENT_ID.clone()
         }
 
         fn telemetry_id(&self) -> SharedString {
@@ -16604,17 +17632,24 @@ mod tests {
         }
     }
 
-    async fn setup_workspace_panel(
+    pub(crate) async fn setup_workspace_panel(
         cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, Entity<AgentPanel>, VisualTestContext) {
+        setup_workspace_with_files(cx, json!({ "file.txt": "" })).await
+    }
+
+    async fn setup_workspace_with_files(
+        cx: &mut TestAppContext,
+        files: serde_json::Value,
     ) -> (Entity<Workspace>, Entity<AgentPanel>, VisualTestContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        fs.insert_tree("/project", files).await;
         cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
         let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
 
@@ -16767,12 +17802,21 @@ mod tests {
         // Loading state (reset ran synchronously), but its async reload
         // task hasn't executed yet.
 
-        // Step 5: Immediately open thread X via open_thread, BEFORE
+        // Step 5: Immediately open thread X by its original identity, BEFORE
         // the retained view's async reload completes. load_agent_thread
         // checks retained A's has_session → returns false (state is
         // Loading) → creates a NEW ConversationView C for session X.
         panel.update_in(&mut cx, |panel, window, cx| {
-            panel.open_thread(session_id_a.clone(), None, None, window, cx);
+            panel.load_agent_thread(
+                Agent::Stub,
+                _thread_id_a,
+                None,
+                None,
+                true,
+                AgentThreadSource::Sidebar,
+                window,
+                cx,
+            );
         });
 
         // NOW settle everything: both async tasks (A's reload and C's load)
@@ -16836,7 +17880,7 @@ mod tests {
     async fn test_initialize_from_source_transfers_draft_to_fresh_panel(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -16937,7 +17981,7 @@ mod tests {
     ) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -17007,7 +18051,7 @@ mod tests {
     ) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -17058,7 +18102,7 @@ mod tests {
             let draft = panel.draft_thread.as_ref().expect("draft should exist");
             assert_eq!(
                 *draft.read(cx).agent_key(),
-                Agent::NativeAgent,
+                Agent::default(),
                 "destination draft should start on the default agent"
             );
             draft.entity_id()
@@ -17093,7 +18137,7 @@ mod tests {
     ) {
         init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
 
@@ -17191,80 +18235,45 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    async fn test_create_thread_with_options_retains_thread_and_restores_agent(
-        cx: &mut TestAppContext,
-    ) {
-        let (panel, mut cx) = setup_panel(cx).await;
-        let _stub_connection =
-            crate::test_support::set_stub_agent_connection(StubAgentConnection::new());
-
-        // Baseline: panel's selected_agent is the stub.
-        panel.update(&mut cx, |panel, _cx| {
-            panel.selected_agent = Agent::Stub;
+    fn open_external_fixture(panel: &Entity<AgentPanel>, cx: &mut VisualTestContext) {
+        trust_fixture(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new("A local fixture response.".into()),
+        )]);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.open_draft_with_server(Rc::new(StubAgentServer::new(connection)), window, cx);
         });
+        cx.run_until_parked();
+    }
 
-        // Case 1: no agent override. The new thread should land in
-        // `retained_threads` and `selected_agent` should be unchanged.
-        let no_override_id = panel.update_in(&mut cx, |panel, window, cx| {
-            panel.create_thread_with_options(
-                CreateThreadOptions::default(),
-                AgentThreadSource::AgentPanel,
-                window,
-                cx,
-            )
+    fn select_enhancer(model: &language_model::LanguageModel, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.prompt_enhancer_model = Some(settings::LanguageModelSelection {
+                provider: model.provider_id().0.to_string().into(),
+                model: model.id().0.to_string(),
+                enable_thinking: false,
+                speed: None,
+                effort: None,
+            });
+            AgentSettings::override_global(settings, cx);
         });
+        cx.run_until_parked();
+    }
 
-        panel.read_with(&cx, |panel, _cx| {
-            assert!(
-                panel.retained_threads.contains_key(&no_override_id),
-                "thread created via create_thread_with_options should be retained"
-            );
-            assert_eq!(
-                panel.selected_agent,
-                Agent::Stub,
-                "selected_agent should be unchanged when no agent override is requested"
-            );
-        });
-
-        // Case 2: an explicit agent override that differs from the panel's
-        // selection. `create_agent_thread_inner` updates `selected_agent` as a
-        // side effect; `create_thread_with_options` must restore it so the
-        // user's last-used agent isn't silently flipped by an agent-initiated
-        // call.
-        let override_agent = Agent::Custom {
-            id: "override-agent".into(),
-        };
-        let override_id = panel.update_in(&mut cx, |panel, window, cx| {
-            panel.create_thread_with_options(
-                CreateThreadOptions {
-                    agent: Some(override_agent.clone()),
-                    ..CreateThreadOptions::default()
-                },
-                AgentThreadSource::AgentPanel,
-                window,
-                cx,
-            )
-        });
-
-        panel.read_with(&cx, |panel, _cx| {
-            assert!(
-                panel.retained_threads.contains_key(&override_id),
-                "thread created with an agent override should also be retained"
-            );
-            assert_ne!(
-                no_override_id, override_id,
-                "each call should produce a distinct ThreadId"
-            );
-            assert_eq!(
-                panel.selected_agent,
-                Agent::Stub,
-                "selected_agent should be restored to the original after an agent override"
-            );
+    pub(super) fn trust_fixture(cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            if project::trusted_worktrees::TrustedWorktrees::try_get_global(cx).is_none() {
+                project::trusted_worktrees::init(Default::default(), cx);
+            }
+            let mut settings = project::project_settings::ProjectSettings::get_global(cx).clone();
+            settings.session.trust_all_worktrees = true;
+            project::project_settings::ProjectSettings::override_global(settings, cx);
         });
     }
 
-    async fn open_draft(
+    pub(super) async fn open_draft(
         cx: &mut TestAppContext,
     ) -> (
         Entity<AgentPanel>,
@@ -17274,7 +18283,7 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let fake_provider = cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
             language_model::LanguageModelRegistry::test(cx)
         });
@@ -17298,200 +18307,20 @@ mod tests {
             workspace.add_panel(panel.clone(), window, cx);
             panel
         });
-        panel.update_in(&mut cx, |panel, window, cx| {
-            panel.selected_agent = Agent::NativeAgent;
-            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
-        });
-        cx.run_until_parked();
+        open_external_fixture(&panel, &mut cx);
         (panel, fake_provider, cx)
-    }
-
-    #[gpui::test]
-    async fn subscription_quota_only_loads_in_usage_and_clears_after_account_change(
-        cx: &mut TestAppContext,
-    ) {
-        let (panel, provider, mut cx) = open_draft(cx).await;
-        let workspace = panel.read_with(&cx, |panel, _| {
-            panel.workspace.upgrade().expect("workspace")
-        });
-        workspace.update_in(&mut cx, |workspace, window, cx| {
-            workspace.focus_panel::<AgentPanel>(window, cx)
-        });
-        provider.set_account_quota(Some(language_model::AccountQuota {
-            windows: vec![language_model::QuotaWindow {
-                name: Some("Studio".into()),
-                duration_seconds: Some(3600),
-                used_percent: 72.,
-                resets_at: None,
-            }],
-            ..Default::default()
-        }));
-        let native = panel.read_with(&cx, |panel, cx| {
-            panel.active_native_agent_thread(cx).expect("native")
-        });
-        native.update(&mut cx, |thread, cx| {
-            thread.set_model(provider.model("fake"), cx)
-        });
-        cx.run_until_parked();
-        let tray = cx.debug_bounds("agent-composer-tray").expect("tray");
-        cx.simulate_click(
-            gpui::point(tray.left() + px(22.), tray.center().y),
-            Modifiers::default(),
-        );
-        cx.run_until_parked();
-        assert_eq!(provider.quota_requests(), 0);
-        let usage = cx.debug_bounds("session-usage").expect("usage");
-        cx.simulate_click(usage.center(), Modifiers::default());
-        cx.run_until_parked();
-        assert_eq!(provider.quota_requests(), 1);
-        assert!(cx.debug_bounds("quota-window-Studio · 1h").is_some());
-        for mode in ["quota-mode-true", "quota-mode-false"] {
-            let button = cx.debug_bounds(mode).expect(mode);
-            cx.simulate_click(button.center(), Modifiers::none());
-            cx.run_until_parked();
-            assert_eq!(provider.quota_requests(), 1);
-        }
-        provider.set_account_quota(None);
-        native.update(&mut cx, |thread, cx| {
-            thread.set_model(provider.model("fake"), cx)
-        });
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("quota-window-Studio · 1h").is_none());
-        assert_eq!(provider.quota_requests(), 1);
-    }
-
-    #[gpui::test]
-    async fn permission_picker_requires_confirmation_before_granting(cx: &mut TestAppContext) {
-        use project::project_settings::ProjectSettings;
-        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
-        cx.simulate_resize(size(px(1280.), px(840.)));
-        cx.update(|_, cx| {
-            project::trusted_worktrees::init(Default::default(), cx);
-            let mut settings = ProjectSettings::get_global(cx).clone();
-            settings.session.trust_all_worktrees = true;
-            ProjectSettings::override_global(settings, cx);
-        });
-        workspace.update_in(&mut cx, |workspace, window, cx| {
-            workspace.set_agent_mode(true, window, cx);
-        });
-        cx.run_until_parked();
-        let native = panel.read_with(&cx, |panel, cx| {
-            panel.active_native_agent_thread(cx).expect("native thread")
-        });
-        for (target, before, after) in [
-            ("access-full", false, true),
-            ("access-default", true, false),
-        ] {
-            let picker = cx
-                .debug_bounds("composer-permissions")
-                .expect("permissions");
-            cx.simulate_click(picker.center(), Modifiers::default());
-            cx.run_until_parked();
-            let option = cx.debug_bounds(target).expect("permission option");
-            assert_eq!(
-                native.read_with(&cx, |thread, cx| thread.full_access_enabled(cx)),
-                before
-            );
-            cx.simulate_click(option.center(), Modifiers::default());
-            cx.run_until_parked();
-            if after {
-                assert!(cx.has_pending_prompt());
-                assert!(!native.read_with(&cx, |thread, cx| thread.full_access_enabled(cx)));
-                cx.simulate_prompt_answer(ui::t("Enable Full Access"));
-                cx.run_until_parked();
-            }
-            assert_eq!(
-                native.read_with(&cx, |thread, cx| thread.full_access_enabled(cx)),
-                after
-            );
-            assert!(!cx.has_pending_prompt());
-        }
-    }
-
-    #[gpui::test]
-    async fn full_access_requires_the_original_active_native_thread(cx: &mut TestAppContext) {
-        use project::project_settings::ProjectSettings;
-        let (panel, _, mut cx) = open_draft(cx).await;
-        cx.update(|_, cx| {
-            project::trusted_worktrees::init(Default::default(), cx);
-            let mut settings = ProjectSettings::get_global(cx).clone();
-            settings.session.trust_all_worktrees = true;
-            ProjectSettings::override_global(settings, cx);
-        });
-        let (view, native) = panel.read_with(&cx, |panel, cx| {
-            (
-                panel.active_thread_view(cx).expect("draft"),
-                panel.active_native_agent_thread(cx).expect("native"),
-            )
-        });
-        let toggle = |cx: &mut VisualTestContext| {
-            view.update_in(cx, |view, window, cx| view.toggle_full_access(window, cx));
-            cx.run_until_parked();
-        };
-        let enabled = |cx: &VisualTestContext| {
-            native.read_with(cx, |thread, cx| thread.full_access_enabled(cx))
-        };
-        toggle(&mut cx);
-        let (_, detail) = cx.pending_prompt().expect("warning before enabling");
-        assert!(detail.contains("MCP"));
-        assert!(!enabled(&cx));
-        cx.simulate_prompt_answer(ui::t("Cancel"));
-        cx.run_until_parked();
-        assert!(!enabled(&cx));
-        toggle(&mut cx);
-        cx.simulate_prompt_answer(ui::t("Enable Full Access"));
-        cx.run_until_parked();
-        assert!(enabled(&cx));
-        toggle(&mut cx);
-        assert!(!enabled(&cx));
-        assert!(!cx.has_pending_prompt());
-
-        toggle(&mut cx);
-        cx.simulate_prompt_answer(ui::t("Enable Full Access"));
-        cx.run_until_parked();
-        assert!(enabled(&cx));
-        panel.update_in(&mut cx, |panel, window, cx| {
-            panel.new_thread(&NewThread, window, cx)
-        });
-        cx.run_until_parked();
-        assert!(
-            !enabled(&cx),
-            "a reused empty draft starts with default permissions"
-        );
-
-        toggle(&mut cx);
-        panel.update_in(&mut cx, |panel, window, cx| {
-            panel.select_agent(Agent::Stub, window, cx)
-        });
-        cx.run_until_parked();
-        cx.simulate_prompt_answer(ui::t("Enable Full Access"));
-        cx.run_until_parked();
-        assert!(!enabled(&cx));
-        let other = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).expect("stub"));
-        other.update_in(&mut cx, |view, window, cx| {
-            assert!(view.as_native_thread(cx).is_none());
-            view.toggle_full_access(window, cx);
-        });
-        assert!(!cx.has_pending_prompt());
     }
 
     #[gpui::test]
     async fn browser_screenshot_targets_only_the_selected_visual_draft(cx: &mut TestAppContext) {
         let (panel, provider, mut cx) = open_draft(cx).await;
-        let (workspace, view, native) = panel.read_with(&cx, |panel, cx| {
+        let (workspace, view) = panel.read_with(&cx, |panel, cx| {
             (
                 panel.workspace.upgrade().expect("workspace"),
                 panel.active_thread_view(cx).expect("draft"),
-                panel.active_native_agent_thread(cx).expect("thread"),
             )
         });
         let editor = view.read_with(&cx, |view, _| view.message_editor.clone());
-        native.update(&mut cx, |thread, cx| {
-            thread.set_model(
-                provider.update_model("fake", |model| model.supports_images = true),
-                cx,
-            )
-        });
         cx.simulate_resize(size(px(1440.), px(900.)));
         workspace.update_in(&mut cx, |workspace, window, cx| {
             workspace.set_agent_mode(true, window, cx);
@@ -17527,92 +18356,10 @@ mod tests {
                 .count(),
             1
         );
-        native.update(&mut cx, |thread, cx| {
-            thread.set_model(
-                provider.update_model("text", |model| model.supports_images = false),
-                cx,
-            )
-        });
-        cx.run_until_parked();
+        let text_only = StubAgentConnection::new()
+            .with_prompt_capabilities(watch::Receiver::constant(acp_v2::PromptCapabilities::new()));
+        open_thread_with_custom_connection(&panel, text_only, &mut cx);
         cx.update(|_, cx| assert!(crate::browser_image_target(&workspace, cx).is_err()));
-    }
-
-    #[gpui::test]
-    async fn browser_native_tool_round_trip_from_agent_panel(cx: &mut TestAppContext) {
-        use language_model::{
-            LanguageModelCompletionEvent, LanguageModelToolUse, LanguageModelToolUseInput,
-            MessageContent,
-        };
-
-        let (panel, provider, mut cx) = open_draft(cx).await;
-        let (workspace, view, thread) = panel.read_with(&cx, |panel, cx| {
-            (
-                panel.workspace.upgrade().expect("workspace"),
-                panel.active_thread_view(cx).expect("draft"),
-                panel.active_native_agent_thread(cx).expect("native thread"),
-            )
-        });
-        let model = provider.model("fake");
-        thread.update(&mut cx, |thread, cx| {
-            thread.set_model(model.clone(), cx);
-            let mut settings = AgentSettings::get_global(cx).clone();
-            settings.tool_permissions.default = settings::ToolPermissionMode::Allow;
-            AgentSettings::override_global(settings, cx);
-        });
-        let share = cx.update(|window, cx| {
-            assert_eq!(
-                crate::browser_thread_id(&workspace, cx).expect("recipient"),
-                thread.entity_id()
-            );
-            crate::append_browser_context(&workspace, "Check the header", window, cx)
-                .expect("append feedback");
-            crate::share_browser_tab(
-                &workspace,
-                |request, _| {
-                    assert_eq!(request, json!({"action":"snapshot"}));
-                    Task::ready(Ok(json!({"title":"test page"})))
-                },
-                cx,
-            )
-            .expect("share with current native thread")
-        });
-        cx.run_until_parked();
-        assert!(share.is_active());
-        assert!(provider.pending_completions().is_empty());
-        view.update_in(&mut cx, |view, window, cx| view.send(window, cx));
-        cx.run_until_parked();
-        let request = provider
-            .pending_completions_for(&model)
-            .into_iter()
-            .find(|request| request.tools.iter().any(|tool| tool.name == "browser"))
-            .expect("browser tool available in the default Write profile");
-        assert!(
-            request
-                .messages
-                .iter()
-                .any(|message| message.string_contents().contains("Check the header"))
-        );
-        let input = json!({"action":"snapshot"});
-        provider.send_event(
-            &model,
-            &request,
-            LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
-                id: "browser-test".into(),
-                name: "browser".into(),
-                raw_input: input.to_string(),
-                input: LanguageModelToolUseInput::Json(input),
-                is_input_complete: true,
-                thought_signature: None,
-            }),
-        );
-        provider.end_stream(&model, &request);
-        cx.run_until_parked();
-        assert!(provider.pending_completions_for(&model).iter().any(|request| {
-            request.messages.iter().flat_map(|message| &message.content).any(|part| {
-                matches!(part, MessageContent::ToolResult(result) if !result.is_error
-                    && result.text_contents() == r#"{"untrusted_browser_content":{"title":"test page"}}"#)
-            })
-        }));
     }
 
     fn enable_test_predictions(model: &language_model::LanguageModel, cx: &mut VisualTestContext) {
@@ -17849,48 +18596,35 @@ mod tests {
         use language_model::{LanguageModelCompletionEvent as Event, StopReason};
 
         let (panel, provider, mut cx) = open_draft(cx).await;
-        let (workspace, view, thread) = panel.read_with(&cx, |panel, cx| {
+        let connection =
+            StubAgentConnection::new().with_agent_id(project::AgentId::new("offer-fixture"));
+        open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
+        let (workspace, view) = panel.read_with(&cx, |panel, cx| {
             (
                 panel.workspace.upgrade().expect("workspace"),
                 panel.active_thread_view(cx).expect("draft"),
-                panel.active_native_agent_thread(cx).expect("native"),
             )
         });
         let editor = view.read_with(&cx, |view, _| view.message_editor.clone());
         let model = provider.model("fake");
-        thread.update(&mut cx, |thread, cx| {
-            thread.set_model(model.clone(), cx);
-            let mut settings = AgentSettings::get_global(cx).clone();
-            settings.prompt_predictions.enabled = Some(true);
-            AgentSettings::override_global(settings, cx);
-        });
+        enable_test_predictions(&model, &mut cx);
         workspace.update_in(&mut cx, |workspace, window, cx| {
             workspace.set_agent_mode(true, window, cx);
         });
         cx.run_until_parked();
         let sample = |cx: &mut VisualTestContext, prompt: &str| {
+            connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+                acp::ContentChunk::new("图片导入接口已修复，但还没有验证异常格式。".into()),
+            )]);
             crate::test_support::type_draft_prompt(&panel, prompt, cx);
             view.update_in(cx, |view, window, cx| view.send(window, cx));
             cx.run_until_parked();
             let request = provider
                 .pending_completions_for(&model)
                 .into_iter()
-                .find(|request| !request.tools.is_empty())
-                .expect("main request");
-            provider.send_text(
-                &model,
-                &request,
-                "图片导入接口已修复，但还没有验证异常格式。",
-            );
-            provider.send_event(&model, &request, Event::Stop(StopReason::EndTurn));
-            provider.end_stream(&model, &request);
-            cx.run_until_parked();
-            let request = provider
-                .pending_completions_for(&model)
-                .into_iter()
                 .find(|request| {
                     request.messages.first().is_some_and(|message| {
-                        message.string_contents() == agent::prompt_prediction::INSTRUCTION
+                        message.string_contents() == ide_ai::prompt_prediction::INSTRUCTION
                     })
                 })
                 .expect("isolated prediction");
@@ -17918,8 +18652,13 @@ mod tests {
                 continue;
             }
             if action == "switch" {
+                let previous = panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx));
                 cx.dispatch_action(NewThread);
                 cx.run_until_parked();
+                assert_ne!(
+                    panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx)),
+                    previous
+                );
                 assert!(provider.is_stream_closed(&model, &request));
                 provider.end_stream(&model, &request);
                 break;
@@ -17987,14 +18726,9 @@ mod tests {
         let view = panel.read_with(&cx, |panel, cx| {
             panel.active_thread_view(cx).expect("draft")
         });
-        let (editor, native) = view.read_with(&cx, |view, cx| {
-            (
-                view.message_editor.clone(),
-                view.as_native_thread(cx).expect("native"),
-            )
-        });
+        let editor = view.read_with(&cx, |view, _| view.message_editor.clone());
         let model = provider.model("fake");
-        native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+        select_enhancer(&model, &mut cx);
         let original = "修复登录失败的问题";
         let replacement =
             "修复登录失败的问题，先复现并确认原因，再验证正常登录和拒绝错误密码的行为。";
@@ -18036,13 +18770,100 @@ mod tests {
         );
         view.read_with(&cx, |view, cx| {
             assert!(view.thread.read(cx).entries().is_empty());
-            assert!(
-                native
-                    .read(cx)
-                    .model()
-                    .is_some_and(|selected| selected.is_same_as(&model))
+            assert_eq!(
+                AgentSettings::get_global(cx)
+                    .prompt_enhancer_model
+                    .as_ref()
+                    .map(|model| model.model.as_str()),
+                Some("fake")
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_prompt_enhancer_preserves_same_login_during_refresh(cx: &mut TestAppContext) {
+        use language_model::{AccountQuota, LanguageModelCompletionEvent, StopReason};
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("draft")
+        });
+        let model = provider.model("fake");
+        provider.set_account_quota(Some(AccountQuota::default()));
+        select_enhancer(&model, &mut cx);
+        let original = "修复登录问题";
+        for changed_login in [true, false] {
+            crate::test_support::type_draft_prompt(&panel, original, &mut cx);
+            view.update_in(&mut cx, |view, window, cx| view.enhance_prompt(window, cx));
+            cx.run_until_parked();
+            let request = provider
+                .pending_completions_for(&model)
+                .pop()
+                .expect("request");
+            if changed_login {
+                provider.set_account_quota(Some(AccountQuota::default()));
+            }
+            cx.update(|_, cx| {
+                LanguageModelRegistry::global(cx).update(cx, |_, cx| {
+                    cx.emit(language_model::Event::ProviderStateChanged(
+                        model.provider_id(),
+                    ));
+                });
+            });
+            cx.run_until_parked();
+            assert_eq!(provider.is_stream_closed(&model, &request), changed_login);
+            if !changed_login {
+                provider.send_last_text(&model, r#"{"prompt":"修复登录问题并验证。"}"#);
+                provider.send_last_event(
+                    &model,
+                    LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
+                );
+            }
+            provider.end_stream(&model, &request);
+            cx.run_until_parked();
+            let actual = view.read_with(&cx, |view, cx| view.message_editor.read(cx).text(cx));
+            assert_eq!(
+                actual,
+                if changed_login {
+                    original
+                } else {
+                    "修复登录问题并验证。"
+                }
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_prompt_enhancer_small_context_is_not_a_byte_limit(cx: &mut TestAppContext) {
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("draft")
+        });
+        let model = provider.update_model("fake", |model| model.max_input_tokens = 2048);
+        select_enhancer(&model, &mut cx);
+        crate::test_support::type_draft_prompt(&panel, "检查登录流程", &mut cx);
+        view.update_in(&mut cx, |view, window, cx| view.enhance_prompt(window, cx));
+        cx.run_until_parked();
+        assert_eq!(provider.pending_completions_for(&model).len(), 1);
+        assert!(provider.input_token_count_requests().is_empty());
+        provider.end_last(&model);
+    }
+
+    #[gpui::test]
+    async fn test_prompt_enhancer_survives_queued_edit_event(cx: &mut TestAppContext) {
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("draft")
+        });
+        let model = provider.model("fake");
+        select_enhancer(&model, &mut cx);
+        cx.run_until_parked();
+        view.update_in(&mut cx, |view, window, cx| {
+            view.message_editor
+                .update(cx, |editor, cx| editor.set_text("检查登录流程", window, cx));
+            view.enhance_prompt(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(view.update(&mut cx, |view, cx| view.cancel_enhancement(cx)));
     }
 
     #[gpui::test]
@@ -18051,14 +18872,9 @@ mod tests {
         let view = panel.read_with(&cx, |panel, cx| {
             panel.active_thread_view(cx).expect("draft")
         });
-        let (editor, native) = view.read_with(&cx, |view, cx| {
-            (
-                view.message_editor.clone(),
-                view.as_native_thread(cx).expect("native"),
-            )
-        });
+        let editor = view.read_with(&cx, |view, _| view.message_editor.clone());
         let model = provider.model("fake");
-        native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+        select_enhancer(&model, &mut cx);
         let original = "Investigate the login issue";
         crate::test_support::type_draft_prompt(&panel, original, &mut cx);
         for action in ["cancel", "edit", "model", "timeout", "switch"] {
@@ -18082,10 +18898,8 @@ mod tests {
                     crate::test_support::type_draft_prompt(&panel, original, &mut cx);
                 }
                 "model" => {
-                    native.update(&mut cx, |thread, cx| {
-                        thread.set_model(provider.model("second"), cx);
-                        thread.set_model(model.clone(), cx);
-                    });
+                    select_enhancer(&provider.model("second"), &mut cx);
+                    select_enhancer(&model, &mut cx);
                 }
                 "timeout" => cx
                     .executor()
@@ -18110,9 +18924,8 @@ mod tests {
         let view = panel.read_with(&cx, |panel, cx| {
             panel.active_thread_view(cx).expect("draft")
         });
-        let native = view.read_with(&cx, |view, cx| view.as_native_thread(cx).expect("native"));
         let model = provider.model("fake");
-        native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+        select_enhancer(&model, &mut cx);
         for (draft, expect_path) in [("Review file.txt", true), ("What is a queue?", false)] {
             crate::test_support::type_draft_prompt(&panel, draft, &mut cx);
             view.update_in(&mut cx, |view, window, cx| view.enhance_prompt(window, cx));
@@ -18146,9 +18959,8 @@ mod tests {
         let view = panel.read_with(&cx, |panel, cx| {
             panel.active_thread_view(cx).expect("draft")
         });
-        let native = view.read_with(&cx, |view, cx| view.as_native_thread(cx).expect("native"));
         let model = provider.model("fake");
-        native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+        select_enhancer(&model, &mut cx);
         let draft = "Fix login";
         crate::test_support::type_draft_prompt(&panel, draft, &mut cx);
         view.update_in(&mut cx, |view, window, cx| view.enhance_prompt(window, cx));
@@ -18179,14 +18991,9 @@ mod tests {
         let view = panel.read_with(&cx, |panel, cx| {
             panel.active_thread_view(cx).expect("draft")
         });
-        let (thread, native) = view.read_with(&cx, |view, cx| {
-            (
-                view.thread.clone(),
-                view.as_native_thread(cx).expect("native"),
-            )
-        });
+        let thread = view.read_with(&cx, |view, _| view.thread.clone());
         let model = provider.model("fake");
-        native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+        select_enhancer(&model, &mut cx);
         thread.update(&mut cx, |thread, cx| {
             thread
                 .upsert_local_user_message(
@@ -18218,12 +19025,12 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_prompt_enhancer_history_is_bound_to_the_original_provider(
+    async fn test_prompt_enhancer_never_sends_external_chat_history_even_to_the_selected_provider(
         cx: &mut TestAppContext,
     ) {
         use language_model::{
-            LanguageModelCompletionEvent, LanguageModelProviderId, LanguageModelProviderName,
-            LanguageModelRegistry, StopReason, fake_provider::FakeLanguageModelProvider,
+            LanguageModelProviderId, LanguageModelProviderName, LanguageModelRegistry,
+            fake_provider::FakeLanguageModelProvider,
         };
         let (panel, first, mut cx) = open_draft(cx).await;
         let second = Arc::new(FakeLanguageModelProvider::new(
@@ -18238,35 +19045,19 @@ mod tests {
         let view = panel.read_with(&cx, |panel, cx| {
             panel.active_thread_view(cx).expect("draft")
         });
-        let native = view.read_with(&cx, |view, cx| view.as_native_thread(cx).expect("native"));
         let model = first.model("fake");
-        native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+        select_enhancer(&model, &mut cx);
         let previous = "Check PREVIOUS_ACCOUNT_MARKER";
         crate::test_support::type_draft_prompt(&panel, previous, &mut cx);
         view.update_in(&mut cx, |view, window, cx| view.send(window, cx));
         cx.run_until_parked();
-        let prompt = first
-            .pending_completions_for(&model)
-            .into_iter()
-            .find(|request| !request.tools.is_empty())
-            .expect("native agent call");
-        first.send_text(&model, &prompt, "done");
-        first.send_event(
-            &model,
-            &prompt,
-            LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
-        );
-        first.end_stream(&model, &prompt);
-        cx.run_until_parked();
+        assert!(first.pending_completions().is_empty());
         view.read_with(&cx, |view, cx| {
             let thread = view.thread.read(cx);
             let submission = thread.latest_submission_id().expect("submission");
             let record = thread.submission(submission).expect("record");
             assert!(
-                matches!(
-                    record.state,
-                    acp_thread::SubmissionState::Accepted { echoed: true, .. }
-                ),
+                matches!(record.state, acp_thread::SubmissionState::Completed),
                 "{:?}",
                 record.state
             );
@@ -18279,12 +19070,12 @@ mod tests {
             assert_eq!(last.content.source_blocks(), record.content.as_ref());
         });
         for (provider, follow_up, include) in [
-            (&first, "Continue the investigation", true),
+            (&first, "Continue the investigation", false),
             (&first, "Test against a fixture", false),
             (&second, "Continue the investigation", false),
         ] {
             let model = provider.model("fake");
-            native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+            select_enhancer(&model, &mut cx);
             crate::test_support::type_draft_prompt(&panel, follow_up, &mut cx);
             view.update_in(&mut cx, |view, window, cx| view.enhance_prompt(window, cx));
             cx.run_until_parked();
@@ -18298,227 +19089,5 @@ mod tests {
             view.update(&mut cx, |view, cx| assert!(view.cancel_enhancement(cx)));
             provider.end_stream(&model, &request);
         }
-    }
-
-    #[gpui::test]
-    async fn test_local_title_edit_cancels_native_regeneration(cx: &mut TestAppContext) {
-        let (panel, provider, mut cx) = open_draft(cx).await;
-        let view = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).unwrap());
-        let (thread_id, thread) = view.read_with(&cx, |view, cx| {
-            (view.root_thread_id, view.as_native_thread(cx).unwrap())
-        });
-        let model = provider.model("summary");
-        thread.update(&mut cx, |thread, cx| {
-            thread.set_summarization_model(Some(model.clone()), cx);
-        });
-        panel.update(&mut cx, |panel, cx| {
-            assert!(matches!(
-                panel.regenerate_thread_title(thread_id, cx),
-                ThreadTitleRegenerationResult::Started
-            ));
-        });
-        cx.run_until_parked();
-        let request = provider
-            .pending_completions_for(&model)
-            .pop()
-            .expect("title generation is in flight");
-
-        let store = cx.read(ThreadMetadataStore::global);
-        store.update(&mut cx, |store, cx| {
-            store.set_title_override(thread_id, "Manual title".into(), cx);
-        });
-        cx.run_until_parked();
-        assert!(provider.is_stream_closed(&model, &request));
-        view.update_in(&mut cx, |view, window, cx| {
-            view.sync_renamed_title("Manual title".into(), window, cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            thread.read_with(&cx, |thread, _| thread.title()).as_deref(),
-            Some("Manual title")
-        );
-        store.read_with(&cx, |store, _| {
-            assert_eq!(
-                store.entry(thread_id).unwrap().display_title(),
-                "Manual title"
-            );
-        });
-    }
-
-    fn active_thread_options(
-        panel: &Entity<AgentPanel>,
-        cx: &mut VisualTestContext,
-    ) -> (
-        agent_settings::AgentProfileId,
-        Option<String>,
-        Option<String>,
-        Option<acp_thread::AgentModelId>,
-    ) {
-        panel.read_with(cx, |panel, cx| {
-            let thread_view = panel.active_thread_view(cx).unwrap().read(cx);
-            let thread = thread_view.as_native_thread(cx).unwrap().read(cx);
-            (
-                thread.profile().clone(),
-                thread.model().map(|model| model.id().0.to_string()),
-                thread.thinking_effort().cloned(),
-                thread_view
-                    .model_selector
-                    .as_ref()
-                    .and_then(|selector| selector.read(cx).active_model(cx))
-                    .map(|model| model.id.clone()),
-            )
-        })
-    }
-
-    fn change_active_thread_options(
-        panel: &Entity<AgentPanel>,
-        fake_provider: &language_model::fake_provider::FakeLanguageModelProvider,
-        cx: &mut VisualTestContext,
-    ) {
-        let thread = panel.read_with(cx, |panel, cx| {
-            panel
-                .active_thread_view(cx)
-                .unwrap()
-                .read(cx)
-                .as_native_thread(cx)
-                .unwrap()
-        });
-        thread.update(cx, |thread, cx| {
-            thread.set_profile(agent_settings::AgentProfileId("ask".into()), cx);
-            thread.set_model(fake_provider.model("other"), cx);
-            thread.set_thinking_effort(Some("high".to_string()), cx);
-        });
-        cx.run_until_parked();
-    }
-
-    fn mark_active_thread_thread_only(panel: &Entity<AgentPanel>, cx: &mut VisualTestContext) {
-        let thread = panel.read_with(cx, |panel, cx| {
-            panel
-                .active_thread_view(cx)
-                .unwrap()
-                .read(cx)
-                .as_native_thread(cx)
-                .unwrap()
-        });
-        thread.update(cx, |thread, cx| thread.mark_thread_only(cx));
-        cx.run_until_parked();
-    }
-
-    fn active_draft_state(
-        panel: &Entity<AgentPanel>,
-        cx: &mut VisualTestContext,
-    ) -> (ThreadId, acp_v2::SessionId, bool) {
-        panel.read_with(cx, |panel, cx| {
-            let conversation_view = panel.active_conversation_view().unwrap().read(cx);
-            let thread_view = conversation_view.root_thread_view().unwrap().read(cx);
-            (
-                conversation_view.thread_id,
-                thread_view.thread.read(cx).session_id().clone(),
-                thread_view
-                    .as_native_thread(cx)
-                    .unwrap()
-                    .read(cx)
-                    .is_thread_only(),
-            )
-        })
-    }
-
-    #[gpui::test]
-    async fn test_new_thread_resets_empty_thread_only_draft_in_place(cx: &mut TestAppContext) {
-        let (panel, fake_provider, mut cx) = open_draft(cx).await;
-        let cx = &mut cx;
-
-        let (thread_id, session_id, _) = active_draft_state(&panel, cx);
-        let defaults = active_thread_options(&panel, cx);
-        change_active_thread_options(&panel, &fake_provider, cx);
-        assert_ne!(active_thread_options(&panel, cx), defaults);
-        mark_active_thread_thread_only(&panel, cx);
-
-        cx.dispatch_action(NewThread);
-        cx.run_until_parked();
-
-        let (new_thread_id, new_session_id, thread_only) = active_draft_state(&panel, cx);
-        assert_eq!(new_thread_id, thread_id);
-        assert_eq!(new_session_id, session_id);
-        assert!(!thread_only);
-        assert_eq!(active_thread_options(&panel, cx), defaults);
-    }
-
-    #[gpui::test]
-    async fn test_new_thread_from_parked_draft_resets_empty_thread_only_draft(
-        cx: &mut TestAppContext,
-    ) {
-        let (panel, fake_provider, mut cx) = open_draft(cx).await;
-        let cx = &mut cx;
-
-        let parked_thread_id = crate::test_support::active_thread_id(&panel, cx);
-        crate::test_support::type_draft_prompt(&panel, "parked draft prompt", cx);
-        cx.dispatch_action(NewThread);
-        cx.run_until_parked();
-
-        let (empty_thread_id, _, _) = active_draft_state(&panel, cx);
-        assert_ne!(empty_thread_id, parked_thread_id);
-        let defaults = active_thread_options(&panel, cx);
-        change_active_thread_options(&panel, &fake_provider, cx);
-        mark_active_thread_thread_only(&panel, cx);
-
-        panel.update_in(cx, |panel, window, cx| {
-            panel.load_agent_thread(
-                Agent::NativeAgent,
-                parked_thread_id,
-                None,
-                None,
-                true,
-                AgentThreadSource::Sidebar,
-                window,
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            crate::test_support::active_thread_id(&panel, cx),
-            parked_thread_id
-        );
-
-        cx.dispatch_action(NewThread);
-        cx.run_until_parked();
-
-        let (thread_id, _, thread_only) = active_draft_state(&panel, cx);
-        assert_eq!(thread_id, empty_thread_id);
-        assert!(!thread_only);
-        assert_eq!(active_thread_options(&panel, cx), defaults);
-    }
-
-    #[gpui::test]
-    async fn test_new_thread_keeps_typed_thread_only_draft(cx: &mut TestAppContext) {
-        let (panel, _fake_provider, mut cx) = open_draft(cx).await;
-        let cx = &mut cx;
-
-        let thread_view = panel.read_with(cx, |panel, cx| panel.active_thread_view(cx).unwrap());
-        let message_editor = thread_view.read_with(cx, |view, _cx| view.message_editor.clone());
-        message_editor.update_in(cx, |editor, window, cx| {
-            editor.set_text("Still thread-only", window, cx);
-        });
-        cx.run_until_parked();
-        let (thread_id, session_id, _) = active_draft_state(&panel, cx);
-        mark_active_thread_thread_only(&panel, cx);
-
-        cx.dispatch_action(NewThread);
-        cx.run_until_parked();
-
-        panel.read_with(cx, |panel, cx| {
-            let parked = panel.retained_threads.get(&thread_id).unwrap().read(cx);
-            assert!(
-                parked
-                    .as_native_thread(cx)
-                    .unwrap()
-                    .read(cx)
-                    .is_thread_only()
-            );
-            assert_eq!(
-                parked.root_thread(cx).unwrap().read(cx).session_id(),
-                &session_id
-            );
-        });
     }
 }

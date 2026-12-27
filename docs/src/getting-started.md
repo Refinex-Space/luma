@@ -71,9 +71,9 @@ See [Languages](./languages.md) for language-specific setup instructions.
 
 ### 5. Try AI Features
 
-Luma includes built-in AI assistance. Open the Agent Panel with {#kb agent::ToggleFocus} to start a conversation.
+Open the Agent Panel with {#kb agent::ToggleFocus}. Choose **New Thread**, then select [Codex, Claude Code, OpenCode or an ACP connection](./ai/agents.md). You can write a local draft while you set up the connection.
 
-See [AI Overview](./ai/overview.md) to configure providers and learn what's possible.
+For prompt enhancement, context summaries or Git messages, [choose an IDE assistance model](./ai/agent-settings.md#feature-specific-models) separately. See [AI Overview](./ai/overview.md).
 
 ## Coming from Another Editor?
 

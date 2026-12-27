@@ -34,7 +34,7 @@ struct CustomAnswer {
 
 enum ElicitationFieldState {
     Text(Entity<Editor>),
-    Boolean(bool),
+    Boolean(Option<bool>),
     SingleSelect { value: Option<String> },
     MultiSelect(HashSet<String>),
 }
@@ -42,7 +42,7 @@ enum ElicitationFieldState {
 #[derive(PartialEq, Eq)]
 enum ElicitationFieldValue {
     Text(String),
-    Boolean(bool),
+    Boolean(Option<bool>),
     SingleSelect { value: Option<String> },
     MultiSelect(HashSet<String>),
 }
@@ -76,7 +76,6 @@ impl ElicitationFormState {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let required = schema.required.as_deref().unwrap_or_default();
         let mut fields = HashMap::default();
         let native = native_provider && has_flag(&schema.meta, "luma.native");
         let mut custom_answers = HashMap::default();
@@ -87,7 +86,6 @@ impl ElicitationFormState {
             if !acp_thread::is_renderable_elicitation_property(property) {
                 continue;
             }
-            let is_required = required.iter().any(|required| required == name);
             let title = property_title(name, property);
             let field = match property {
                 acp::ElicitationPropertySchema::String(schema) => {
@@ -106,11 +104,7 @@ impl ElicitationFormState {
                         });
                         ElicitationFieldState::Text(editor)
                     } else {
-                        let value = single_select_default_value(schema, &options).or_else(|| {
-                            (is_required && !native)
-                                .then(|| options.first().map(|option| option.value.clone()))
-                                .flatten()
-                        });
+                        let value = single_select_default_value(schema, &options);
                         ElicitationFieldState::SingleSelect { value }
                     }
                 }
@@ -149,7 +143,7 @@ impl ElicitationFormState {
                     ElicitationFieldState::Text(editor)
                 }
                 acp::ElicitationPropertySchema::Boolean(schema) => {
-                    ElicitationFieldState::Boolean(schema.default.unwrap_or(false))
+                    ElicitationFieldState::Boolean(schema.default)
                 }
                 acp::ElicitationPropertySchema::Array(schema) => {
                     ElicitationFieldState::MultiSelect(
@@ -279,7 +273,7 @@ impl ElicitationFormState {
 
     pub(crate) fn set_boolean(&mut self, field_name: &str, value: bool) {
         if let Some(ElicitationFieldState::Boolean(field)) = self.fields.get_mut(field_name) {
-            *field = value;
+            *field = Some(value);
             self.field_errors.remove(field_name);
         }
     }
@@ -387,10 +381,8 @@ impl ElicitationFormSubmission {
                                 )
                             })
                             .map(|()| Some(value.clone().into()))
-                    } else if is_required && self.native {
-                        Err(ui::t("Select an answer").into())
                     } else if is_required {
-                        Err(format!("{} is required", property_title(name, property)).into())
+                        Err(ui::t("Select an answer").into())
                     } else {
                         Ok(None)
                     }
@@ -428,15 +420,13 @@ impl ElicitationFormSubmission {
                     }
                 }
                 (
-                    acp::ElicitationPropertySchema::Boolean(schema),
+                    acp::ElicitationPropertySchema::Boolean(_),
                     ElicitationFieldValue::Boolean(value),
-                ) => {
-                    if is_required || *value || schema.default.is_some() {
-                        Ok(Some((*value).into()))
-                    } else {
-                        Ok(None)
-                    }
-                }
+                ) => match value {
+                    Some(answer) => Ok(Some((*answer).into())),
+                    None if is_required => Err(ui::t("Select an answer").into()),
+                    None => Ok(None),
+                },
                 (
                     acp::ElicitationPropertySchema::Array(schema),
                     ElicitationFieldValue::MultiSelect(selected),
@@ -458,7 +448,7 @@ impl ElicitationFormSubmission {
                     }
                     if values.is_empty() && !is_required {
                         Ok(None)
-                    } else if values.is_empty() && self.native {
+                    } else if values.is_empty() {
                         Err(ui::t("Select at least one answer").into())
                     } else if schema
                         .min_items
@@ -550,6 +540,7 @@ mod tests {
                 })
             };
             let handlers = ElicitationCardHandlers {
+                on_sign_in: None,
                 on_submit: response_handler("submit"),
                 on_decline: response_handler("decline"),
                 on_cancel: response_handler("cancel"),
@@ -778,6 +769,87 @@ mod tests {
     }
 
     #[gpui::test]
+    fn form_boolean_requires_a_choice_and_escape_cancels(cx: &mut TestAppContext) {
+        init_keyboard_test(cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            TestElicitationView::new(
+                acp::ElicitationSchema::new()
+                    .string("other", false)
+                    .property("enabled", acp::BooleanPropertySchema::new(), true),
+                window,
+                cx,
+            )
+        });
+        let (editor, events) =
+            view.read_with(cx, |view, _| (view.editor("other"), view.events.clone()));
+        cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+        press_keys(cx, "tab tab space shift-tab enter");
+        assert_eq!(*events.borrow(), ["enabled: false", "enabled: true"]);
+        press_keys(cx, "escape");
+        assert_eq!(
+            *events.borrow(),
+            ["enabled: false", "enabled: true", "cancel"]
+        );
+    }
+
+    #[gpui::test]
+    fn credential_forms_hide_fields_and_reject_submission(cx: &mut TestAppContext) {
+        init_keyboard_test(cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            TestElicitationView::new(
+                acp::ElicitationSchema::new().string("api_key", true),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("blocked-credential-form").is_some());
+        assert!(cx.debug_bounds("elicitation-field-api_key").is_none());
+        assert!(!view.read_with(cx, |view, _| can_submit(&view.elicitation)));
+        view.update(cx, |view, _| {
+            let field = acp::StringPropertySchema::new().one_of(vec![
+                acp::EnumOption::new("auth", "Other").description("Enter your password"),
+            ]);
+            view.elicitation.request.mode = acp::ElicitationFormMode::new(
+                preview_request_scope(1),
+                acp::ElicitationSchema::new().property("choice", field, true),
+            )
+            .into();
+            assert!(!can_submit(&view.elicitation));
+        });
+    }
+
+    #[test]
+    fn sign_in_urls_are_bound_to_live_requests_and_safe_destinations() {
+        for (candidate, accepted) in [
+            ("https://example.test/device", true),
+            ("http://127.0.0.1:9000/device", true),
+            ("http://example.test/insecure", false),
+            ("https://wrong@fake.test", false),
+            ("file:///tmp/login", false),
+        ] {
+            let mut item = Elicitation {
+                id: ElicitationEntryId("sign-in-test".into()),
+                request: acp::CreateElicitationRequest::new(
+                    acp::ElicitationUrlMode::new(
+                        preview_request_scope(0),
+                        acp::ElicitationId::new("device"),
+                        candidate,
+                    ),
+                    "Authorize this request",
+                ),
+                v1_string_patterns: BTreeMap::new(),
+                status: pending_status(),
+            };
+            assert_eq!(can_open_url(&item, candidate), accepted);
+            assert_eq!(can_submit(&item), accepted);
+            assert!(!can_open_url(&item, "https://other.test/device"));
+            item.status = ElicitationStatus::Canceled;
+            assert!(!can_open_url(&item, candidate));
+        }
+    }
+
+    #[gpui::test]
     fn tab_navigation_between_form_and_url_cards(cx: &mut TestAppContext) {
         struct Cards {
             form: Entity<TestElicitationView>,
@@ -853,6 +925,42 @@ mod tests {
             ]
         );
         assert_eq!(*form_events.borrow(), ["cancel", "cancel", "submit"]);
+    }
+
+    #[test]
+    fn answer_summary_includes_only_public_option_labels() {
+        let schema = acp::ElicitationSchema::new()
+            .property(
+                "flavor",
+                acp::StringPropertySchema::new()
+                    .title("Build")
+                    .one_of(vec![acp::EnumOption::new("prod-id", "Release")]),
+                true,
+            )
+            .property(
+                "tools",
+                acp::MultiSelectPropertySchema::titled(vec![acp::EnumOption::new(
+                    "fmt-id", "Format",
+                )]),
+                true,
+            )
+            .string("note", false);
+        let content = IndexMap::from([
+            ("flavor".to_owned(), "prod-id".into()),
+            (
+                "tools".to_owned(),
+                vec!["fmt-id".to_owned(), "Unlisted".to_owned()].into(),
+            ),
+            ("note".to_owned(), "Free-form input".into()),
+        ]);
+        let summary = answer_summary(&schema, &content);
+        assert_eq!(
+            summary
+                .iter()
+                .map(|line| line.as_ref())
+                .collect::<Vec<&str>>(),
+            ["Build · Release", "tools · Format"]
+        );
     }
 
     #[test]
@@ -1236,6 +1344,7 @@ mod tests {
                 form_state.fields.get("token"),
                 Some(ElicitationFieldState::Text(_))
             ));
+            form_state.set_single_select("environment", "production".to_owned());
             let submission = form_state
                 .begin_submission(cx)
                 .expect("submission should start");
@@ -1373,6 +1482,35 @@ mod tests {
 
             assert!(content.is_empty(), "{content:?}");
 
+            Editor::single_line(window, cx)
+        });
+    }
+
+    #[gpui::test]
+    fn unanswered_choices_require_explicit_input_in_acp_forms(cx: &mut TestAppContext) {
+        crate::conversation_view::tests::init_test(cx);
+        cx.add_window(|window, cx| {
+            let schema = acp::ElicitationSchema::new()
+                .property(
+                    "account",
+                    acp::StringPropertySchema::new()
+                        .enum_values(vec!["work".into(), "personal".into()]),
+                    true,
+                )
+                .property("enabled", acp::BooleanPropertySchema::new(), true)
+                .property(
+                    "tools",
+                    acp::MultiSelectPropertySchema::new(vec!["check".into()]),
+                    true,
+                );
+            let mut state = ElicitationFormState::new(&schema, window, cx);
+            let errors = state.collect(&schema, cx).expect_err("missing answers");
+            assert_eq!(errors.len(), 3);
+            state.set_boolean("enabled", false);
+            state.set_single_select("account", "personal".into());
+            state.set_multi_select("tools", "check".into(), true);
+            let content = state.collect(&schema, cx).expect("explicit choices");
+            assert_eq!(content.get("enabled"), Some(&false.into()));
             Editor::single_line(window, cx)
         });
     }
@@ -1520,9 +1658,14 @@ mod tests {
             );
             acp_form.set_multi_select("scope", "unit".into(), true);
             acp_form.set_multi_select("scope", "integration".into(), true);
+            let missing = acp_form
+                .collect(&schema, cx)
+                .expect_err("no preset was supplied");
+            assert!(missing.contains_key("route"));
+            acp_form.set_single_select("route", "test-1".into());
             let values = acp_form
                 .collect(&schema, cx)
-                .expect("ACP default is unchanged");
+                .expect("explicit ACP option without the native custom input");
             assert_eq!(
                 values.get("route"),
                 Some(&acp::ElicitationContentValue::from("test-1"))
@@ -1532,7 +1675,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn form_state_replaces_invalid_required_single_select_default(cx: &mut TestAppContext) {
+    fn form_state_rejects_invalid_required_single_select_default(cx: &mut TestAppContext) {
         crate::conversation_view::tests::init_test(cx);
 
         cx.add_window(|window, cx| {
@@ -1544,10 +1687,15 @@ mod tests {
                     .default_value("development"),
                 true,
             );
-            let form_state = ElicitationFormState::new(&schema, window, cx);
+            let mut form_state = ElicitationFormState::new(&schema, window, cx);
+            let errors = form_state
+                .collect(&schema, cx)
+                .expect_err("invalid preset requires an explicit choice");
+            assert!(errors.contains_key("environment"));
+            form_state.set_single_select("environment", "production".into());
             let content = form_state
                 .collect(&schema, cx)
-                .expect("required select should use the first valid choice");
+                .expect("explicit choice is valid");
 
             assert_eq!(
                 content.get("environment"),
@@ -2150,6 +2298,7 @@ type MultiSelectHandler = Rc<dyn Fn(ElicitationEntryId, String, String, bool, &m
 
 #[derive(Clone)]
 pub(crate) struct ElicitationCardHandlers {
+    on_sign_in: Option<RespondHandler>,
     on_submit: RespondHandler,
     on_decline: RespondHandler,
     on_cancel: RespondHandler,
@@ -2173,6 +2322,7 @@ impl ElicitationCardHandlers {
         on_multi_select_change: impl Fn(ElicitationEntryId, String, String, bool, &mut App) + 'static,
     ) -> Self {
         Self {
+            on_sign_in: None,
             on_submit: Rc::new(on_submit),
             on_decline: Rc::new(on_decline),
             on_cancel: Rc::new(on_cancel),
@@ -2183,6 +2333,14 @@ impl ElicitationCardHandlers {
             on_multi_select_change: Rc::new(on_multi_select_change),
             on_custom_answer_change: Rc::new(|_, _, _, _| {}),
         }
+    }
+
+    pub(crate) fn with_sign_in(
+        mut self,
+        handler: impl Fn(ElicitationEntryId, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_sign_in = Some(Rc::new(handler));
+        self
     }
 
     pub(crate) fn with_custom_answer_change(
@@ -2219,6 +2377,150 @@ pub(crate) fn should_render_elicitation(elicitation: &Elicitation) -> bool {
 
 pub(super) fn is_native_form(elicitation: &Elicitation) -> bool {
     matches!(&elicitation.request.mode, acp::ElicitationMode::Form(mode) if has_flag(&mode.requested_schema.meta, "luma.native"))
+}
+
+fn requests_credentials(value: &str) -> bool {
+    let folded = value.to_ascii_lowercase();
+    let normalized = folded.replace([' ', '-', '_'], "");
+    [
+        "password",
+        "passphrase",
+        "apikey",
+        "accesstoken",
+        "refreshtoken",
+        "clientsecret",
+        "privatekey",
+        "onetimecode",
+        "密码",
+        "密钥",
+        "口令",
+        "私钥",
+        "验证码",
+        "令牌",
+    ]
+    .iter()
+    .any(|term| normalized.contains(term))
+        || folded
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|word| matches!(word, "secret" | "otp" | "pin"))
+}
+
+pub(super) fn requires_sign_in(elicitation: &Elicitation) -> bool {
+    let acp::ElicitationMode::Form(mode) = &elicitation.request.mode else {
+        return false;
+    };
+    let schema = &mode.requested_schema;
+    let private_choice = |option: &acp::EnumOption| {
+        requests_credentials(&option.title)
+            || option
+                .description
+                .as_deref()
+                .is_some_and(requests_credentials)
+    };
+    requests_credentials(&elicitation.request.message)
+        || schema.title.as_deref().is_some_and(requests_credentials)
+        || schema
+            .description
+            .as_deref()
+            .is_some_and(requests_credentials)
+        || schema.properties.iter().any(|(name, property)| {
+            name.eq_ignore_ascii_case("token")
+                || requests_credentials(name)
+                || requests_credentials(&property_title(name, property))
+                || property_description(property)
+                    .as_deref()
+                    .is_some_and(requests_credentials)
+                || match property {
+                    acp::ElicitationPropertySchema::String(field) => {
+                        matches!(&field.format, Some(acp::StringFormat::Other(format))
+                            if format.eq_ignore_ascii_case("token") || requests_credentials(format))
+                            || field.one_of.iter().flatten().any(private_choice)
+                            || field
+                                .enum_values
+                                .iter()
+                                .flatten()
+                                .any(|value| requests_credentials(value))
+                    }
+                    acp::ElicitationPropertySchema::Array(field) => match &field.items {
+                        acp::MultiSelectItems::Titled(items) => {
+                            items.options.iter().any(private_choice)
+                        }
+                        acp::MultiSelectItems::String(items) => {
+                            items.values.iter().any(|value| requests_credentials(value))
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                }
+        })
+}
+
+pub(super) fn can_open_url(elicitation: &Elicitation, candidate: &str) -> bool {
+    matches!(&elicitation.request.mode, acp::ElicitationMode::Url(mode) if mode.url == candidate)
+        && matches!(
+            elicitation.status,
+            ElicitationStatus::Pending { .. } | ElicitationStatus::Accepted
+        )
+        && !candidate.contains(char::is_control)
+        && url::Url::parse(candidate).is_ok_and(|url| {
+            url.username().is_empty()
+                && url.password().is_none()
+                && url.host_str().is_some()
+                && (url.scheme() == "https"
+                    || (url.scheme() == "http"
+                        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+        })
+}
+
+pub(super) fn can_submit(elicitation: &Elicitation) -> bool {
+    matches!(elicitation.status, ElicitationStatus::Pending { .. })
+        && match &elicitation.request.mode {
+            acp::ElicitationMode::Form(_) => !requires_sign_in(elicitation),
+            acp::ElicitationMode::Url(mode) => can_open_url(elicitation, &mode.url),
+            _ => false,
+        }
+}
+
+// Only labels supplied by the runtime can be retained. Free text and
+// custom values leave the view with the pending form.
+pub(super) fn answer_summary(
+    schema: &acp::ElicitationSchema,
+    content: &IndexMap<String, acp::ElicitationContentValue>,
+) -> Vec<SharedString> {
+    use acp::{ElicitationContentValue as Answer, ElicitationPropertySchema as Property};
+    schema
+        .properties
+        .iter()
+        .filter_map(|(name, property)| {
+            let public = |option: &ElicitationOption| {
+                option.label.len() <= 256 && !requests_credentials(&option.label)
+            };
+            let label = match (property, content.get(name)?) {
+                (Property::String(field), Answer::String(value)) => single_select_options(field)
+                    .into_iter()
+                    .find(|option| public(option) && &option.value == value)?
+                    .label
+                    .to_string(),
+                (Property::Array(field), Answer::StringArray(values)) => {
+                    let labels = multi_select_options(field)
+                        .into_iter()
+                        .filter(|option| public(option) && values.contains(&option.value))
+                        .map(|option| option.label.to_string())
+                        .collect::<Vec<_>>();
+                    if labels.is_empty() {
+                        return None;
+                    }
+                    labels.join(", ")
+                }
+                (Property::Boolean(_), Answer::Boolean(value)) => {
+                    (if *value { ui::t("Yes") } else { ui::t("No") }).to_owned()
+                }
+                _ => return None,
+            };
+            let title = property_title(name, property);
+            (!requests_credentials(&title)).then(|| format!("{title} · {label}").into())
+        })
+        .collect()
 }
 
 const MIN_URL_DISPLAY_SEGMENT_CHARS: usize = 16;
@@ -2278,6 +2580,7 @@ pub(crate) struct ElicitationCard<'a> {
     requester_name: SharedString,
     form_state: Option<&'a ElicitationFormState>,
     handlers: ElicitationCardHandlers,
+    choices: &'a [SharedString],
 }
 
 impl<'a> ElicitationCard<'a> {
@@ -2294,7 +2597,13 @@ impl<'a> ElicitationCard<'a> {
             requester_name,
             form_state,
             handlers,
+            choices: &[],
         }
+    }
+
+    pub(super) fn with_choices(mut self, choices: &'a [SharedString]) -> Self {
+        self.choices = choices;
+        self
     }
 
     pub(crate) fn render(self, cx: &App) -> Div {
@@ -2319,18 +2628,22 @@ impl<'a> ElicitationCard<'a> {
         };
 
         let message = &self.elicitation.request.message;
+        let private_form = requires_sign_in(self.elicitation);
+        let unsafe_url = matches!(&self.elicitation.request.mode,
+            acp::ElicitationMode::Url(mode) if !can_open_url(self.elicitation, &mode.url));
         let native = self.form_state.is_some_and(|state| state.native)
             || (!is_pending && is_native_form(self.elicitation));
-        let summary = if native
+        let summary = if private_form || unsafe_url {
+            None
+        } else if native
             && self.requester_name.split(" · ").next() == Some(message.as_str())
             && let acp::ElicitationMode::Form(mode) = &self.elicitation.request.mode
         {
-            // A completed card should identify the question without retaining its answers.
             mode.requested_schema
                 .properties
                 .iter()
                 .next()
-                .filter(|_| !is_pending)
+                .filter(|_| !is_pending && self.choices.is_empty())
                 .map(|(name, property)| property_title(name, property))
         } else {
             Some(message.clone().into())
@@ -2339,8 +2652,50 @@ impl<'a> ElicitationCard<'a> {
             body.child(Label::new(summary).weight(gpui::FontWeight::MEDIUM))
         });
         let body = match &self.elicitation.request.mode {
+            _ if unsafe_url => body.child(
+                Label::new(ui::t(
+                    "This address cannot be opened safely. Use the provider’s official client.",
+                ))
+                .color(Color::Warning),
+            ),
+            _ if private_form => body
+                .debug_selector(|| "blocked-credential-form".into())
+                .child(
+                    Label::new(ui::t(
+                        "Use the provider’s sign-in flow. Never enter credentials in a form.",
+                    ))
+                    .color(Color::Warning),
+                )
+                .when_some(
+                    self.handlers.on_sign_in.clone().filter(|_| is_pending),
+                    |body, sign_in| {
+                        let id = self.elicitation.id.clone();
+                        body.child(
+                            Button::new(("elicitation-sign-in", self.entry_ix), ui::t("Sign In"))
+                                .tab_index(0isize)
+                                .on_click(move |_, window, cx| sign_in(id.clone(), window, cx)),
+                        )
+                    },
+                ),
             acp::ElicitationMode::Form(mode) if is_pending => {
                 body.child(self.render_form(mode, cx))
+            }
+            acp::ElicitationMode::Form(_)
+                if native
+                    && matches!(self.elicitation.status, ElicitationStatus::Accepted)
+                    && !self.choices.is_empty() =>
+            {
+                body.child(
+                    v_flex()
+                        .gap_1()
+                        .debug_selector(|| format!("submitted-choices-{}", self.entry_ix))
+                        .children(
+                            self.choices
+                                .iter()
+                                .cloned()
+                                .map(|choice| Label::new(choice).size(LabelSize::Small)),
+                        ),
+                )
             }
             acp::ElicitationMode::Url(mode) if is_pending || is_accepted_url => {
                 body.child(self.render_url_elicitation(mode))
@@ -2353,6 +2708,17 @@ impl<'a> ElicitationCard<'a> {
             .tab_group()
             .on_action(|_: &menu::SelectNext, window, cx| window.focus_next(cx))
             .on_action(|_: &menu::SelectPrevious, window, cx| window.focus_prev(cx))
+            .when(is_pending || is_accepted_url, |card| {
+                let cancel = if is_accepted_url {
+                    self.handlers.on_dismiss_url.clone()
+                } else {
+                    self.handlers.on_cancel.clone()
+                };
+                let id = self.elicitation.id.clone();
+                card.on_action(move |_: &menu::Cancel, window, cx| {
+                    cancel(id.clone(), window, cx);
+                })
+            })
             .mx_5()
             .my_1p5()
             .rounded_xl()
@@ -2392,15 +2758,17 @@ impl<'a> ElicitationCard<'a> {
                                 .truncate(),
                             ),
                     )
-                    .child(
-                        Label::new(status_label)
-                            .size(LabelSize::Small)
-                            .color(status_color),
-                    ),
+                    .when(!native || !is_pending, |header| {
+                        header.child(
+                            Label::new(status_label)
+                                .size(LabelSize::Small)
+                                .color(status_color),
+                        )
+                    }),
             )
             .child(body)
             .when(is_pending || is_accepted_url, |this| {
-                this.child(self.render_actions(cx))
+                this.child(self.render_actions(!private_form && !unsafe_url, cx))
             })
     }
 
@@ -2409,6 +2777,12 @@ impl<'a> ElicitationCard<'a> {
             return Empty.into_any_element();
         };
 
+        let required = mode
+            .requested_schema
+            .required
+            .as_deref()
+            .unwrap_or_default();
+        let count = state.fields.len();
         v_flex()
             .gap_2()
             .when_some(mode.requested_schema.title.clone(), |this, title| {
@@ -2420,22 +2794,49 @@ impl<'a> ElicitationCard<'a> {
                     this.child(
                         Label::new(description)
                             .size(LabelSize::Small)
-                            .color(Color::Muted),
+                            .color(crate::ui::tool_status_color(Color::Muted, cx)),
                     )
                 },
             )
-            .children(mode.requested_schema.properties.iter().filter_map(
-                |(field_name, property)| {
-                    let field = state.fields.get(field_name)?;
-                    Some(self.render_field(
-                        field_name,
-                        property,
-                        field,
-                        state.field_errors.get(field_name),
-                        cx,
-                    ))
-                },
-            ))
+            .children(
+                mode.requested_schema
+                    .properties
+                    .iter()
+                    .filter_map(|(name, property)| Some((name, property, state.fields.get(name)?)))
+                    .enumerate()
+                    .map(|(index, (field_name, property, field))| {
+                        let is_required = required.contains(field_name);
+                        let mut labels = Vec::new();
+                        if count > 1 {
+                            labels.push(
+                                ui::t("Question {index} of {count}")
+                                    .replace("{index}", &(index + 1).to_string())
+                                    .replace("{count}", &count.to_string()),
+                            );
+                        }
+                        if is_required {
+                            labels.push(ui::t("Required").to_owned());
+                        }
+                        v_flex()
+                            .gap_0p5()
+                            .debug_selector(|| format!("elicitation-field-{field_name}"))
+                            .when(!labels.is_empty(), |row| {
+                                row.child(
+                                    Label::new(labels.join(" · "))
+                                        .size(LabelSize::Small)
+                                        .color(crate::ui::tool_status_color(Color::Muted, cx)),
+                                )
+                            })
+                            .child(self.render_field(
+                                field_name,
+                                property,
+                                field,
+                                is_required,
+                                state.field_errors.get(field_name),
+                                cx,
+                            ))
+                    }),
+            )
             .into_any_element()
     }
 
@@ -2444,6 +2845,7 @@ impl<'a> ElicitationCard<'a> {
         field_name: &str,
         property: &acp::ElicitationPropertySchema,
         field: &ElicitationFieldState,
+        is_required: bool,
         error: Option<&SharedString>,
         cx: &App,
     ) -> AnyElement {
@@ -2456,12 +2858,49 @@ impl<'a> ElicitationCard<'a> {
         };
 
         if let ElicitationFieldState::Boolean(value) = field {
-            let checkbox_state = if *value {
+            if is_required {
+                return v_flex()
+                    .gap_1()
+                    .id(format!("elicitation-bool-{}-{field_name}", self.entry_ix))
+                    .role(Role::RadioGroup)
+                    .aria_label(label.clone())
+                    .child(Label::new(label).size(LabelSize::Small).color(label_color))
+                    .when_some(description, |row, description| {
+                        row.child(
+                            Label::new(description)
+                                .size(LabelSize::Small)
+                                .color(crate::ui::tool_status_color(Color::Muted, cx)),
+                        )
+                    })
+                    .children(
+                        [(true, ui::t("Yes")), (false, ui::t("No"))]
+                            .into_iter()
+                            .map(|(choice, label)| {
+                                let name = field_name.to_string();
+                                let on_change = self.handlers.on_boolean_change.clone();
+                                let id = self.elicitation.id.clone();
+                                ChoiceCard::radio(
+                                    format!("elicitation-bool-{}-{name}-{choice}", self.entry_ix),
+                                    label,
+                                    *value == Some(choice),
+                                )
+                                .invalid(error.is_some())
+                                .on_click(move |_, _, cx| {
+                                    on_change(id.clone(), name.clone(), choice, cx)
+                                })
+                            }),
+                    )
+                    .when_some(error.cloned(), |row, error| {
+                        row.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
+                    })
+                    .into_any_element();
+            }
+            let checkbox_state = if *value == Some(true) {
                 ToggleState::Selected
             } else {
                 ToggleState::Unselected
             };
-            let next_value = !*value;
+            let next_value = *value != Some(true);
             let on_boolean_change = self.handlers.on_boolean_change.clone();
             let elicitation_id = self.elicitation.id.clone();
             let field_name = field_name.to_string();
@@ -2496,7 +2935,7 @@ impl<'a> ElicitationCard<'a> {
                                     this.child(
                                         Label::new(description)
                                             .size(LabelSize::Small)
-                                            .color(Color::Muted),
+                                            .color(crate::ui::tool_status_color(Color::Muted, cx)),
                                     )
                                 }),
                         ),
@@ -2521,7 +2960,7 @@ impl<'a> ElicitationCard<'a> {
                 this.child(
                     Label::new(description)
                         .size(LabelSize::Small)
-                        .color(Color::Muted),
+                        .color(crate::ui::tool_status_color(Color::Muted, cx)),
                 )
             })
             .child(match field {
@@ -2720,7 +3159,7 @@ impl<'a> ElicitationCard<'a> {
                             h_flex()
                                 .gap_1()
                                 .child(
-                                    Label::new("Destination")
+                                    Label::new(ui::t("Destination"))
                                         .size(LabelSize::Small)
                                         .color(Color::Muted),
                                 )
@@ -2777,7 +3216,7 @@ impl<'a> ElicitationCard<'a> {
             .into_any_element()
     }
 
-    fn render_actions(&self, cx: &App) -> AnyElement {
+    fn render_actions(&self, can_accept: bool, cx: &App) -> AnyElement {
         let open_url = match &self.elicitation.request.mode {
             acp::ElicitationMode::Url(mode) => Some(mode.url.clone()),
             _ => None,
@@ -2811,29 +3250,33 @@ impl<'a> ElicitationCard<'a> {
             .justify_end()
             .border_t_1()
             .border_color(border_color)
-            .child(
-                Button::new(("elicitation-accept", self.entry_ix), accept_label)
-                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                    .tab_index(0_isize)
-                    .size(ButtonSize::Medium)
-                    .start_icon(
-                        Icon::new(accept_icon)
-                            .size(IconSize::Small)
-                            .color(accept_icon_color),
-                    )
-                    .label_size(LabelSize::Small)
-                    .disabled(is_submitting)
-                    .on_click(move |_, window, cx| {
-                        if let Some(url) = &open_url {
-                            on_open_url(submit_id.clone(), url.clone(), window, cx);
-                            if !is_accepted_url {
+            .when(can_accept, |row| {
+                row.child(
+                    Button::new(("elicitation-accept", self.entry_ix), accept_label)
+                        .style(ButtonStyle::OutlinedCustom(
+                            cx.theme().colors().border_focused,
+                        ))
+                        .tab_index(0_isize)
+                        .size(ButtonSize::Medium)
+                        .start_icon(
+                            Icon::new(accept_icon)
+                                .size(IconSize::Small)
+                                .color(accept_icon_color),
+                        )
+                        .label_size(LabelSize::Small)
+                        .disabled(is_submitting)
+                        .on_click(move |_, window, cx| {
+                            if let Some(url) = &open_url {
+                                on_open_url(submit_id.clone(), url.clone(), window, cx);
+                                if !is_accepted_url {
+                                    on_submit(submit_id.clone(), window, cx);
+                                }
+                            } else {
                                 on_submit(submit_id.clone(), window, cx);
                             }
-                        } else {
-                            on_submit(submit_id.clone(), window, cx);
-                        }
-                    }),
-            )
+                        }),
+                )
+            })
             .when(!is_accepted_url, |this| {
                 this.child(
                     Button::new(("elicitation-decline", self.entry_ix), ui::t("Decline"))

@@ -63,9 +63,24 @@ pub fn render_to_svg(
     if let Some(error) = label_measurer.error.get() {
         return Err(anyhow!("failed to measure mermaid text: {error}"));
     }
+    let location = match &output {
+        Err(merman::RenderError::Parse(diagnostic)) => diagnostic
+            .terminal_diagnostic_details()
+            .span
+            .and_then(|span| diagram_location(source, span.start)),
+        _ => None,
+    };
     output
-        .context("merman render failed")?
+        .with_context(|| location.unwrap_or_else(|| "merman render failed".to_owned()))?
         .context("merman found no diagram")
+}
+
+fn diagram_location(source: &str, offset: usize) -> Option<String> {
+    // The renderer gives UTF-8 offsets. Keep the authored line out of the outer diagnostic.
+    let before = source.get(..offset)?;
+    let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let column = before.rsplit('\n').next()?.chars().count() + 1;
+    Some(format!("Mermaid L{line}:{column}"))
 }
 
 const MEASUREMENT_BUDGET: usize = 2 << 20;
@@ -188,6 +203,18 @@ mod tests {
     use assets::Assets;
 
     use super::render_to_svg as render_mermaid;
+
+    #[test]
+    fn diagnostic_location_counts_characters_and_never_echoes_source() {
+        let source = "flowchart LR\r\n  节点 -> 私有标记";
+        let arrow = source.find("->").expect("arrow");
+        assert_eq!(
+            super::diagram_location(source, arrow).as_deref(),
+            Some("Mermaid L2:6")
+        );
+        assert_eq!(super::diagram_location(source, arrow - 2), None);
+        assert_eq!(super::diagram_location(source, source.len() + 1), None);
+    }
 
     #[test]
     fn render_stage_applies_resvg_safe_pipeline() {

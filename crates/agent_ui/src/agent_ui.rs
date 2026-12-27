@@ -20,7 +20,6 @@ mod mode_selector;
 mod model_search;
 mod model_selector;
 mod model_selector_popover;
-mod profile_selector;
 mod system_notifications;
 pub mod terminal_thread_metadata_store;
 #[cfg(any(test, feature = "test-support"))]
@@ -38,13 +37,13 @@ use std::sync::Arc;
 
 use ::ui::IconName;
 use agent_client_protocol::v2::schema as acp_v2;
-use agent_settings::{AgentProfileId, AgentSettings};
+use agent_settings::AgentSettings;
 use anyhow::Context as _;
 use command_palette_hooks::CommandPaletteFilter;
 use editor::{Editor, scroll::Autoscroll};
 use feature_flags::FeatureFlagAppExt as _;
 use fs::Fs;
-use gpui::{Action, App, Context, Entity, ReadGlobal as _, SharedString, TaskExt, Window, actions};
+use gpui::{Action, App, Context, SharedString, TaskExt, Window, actions};
 use language::{
     LanguageRegistry,
     language_settings::{AllLanguageSettings, EditPredictionProvider},
@@ -64,22 +63,21 @@ use util::{
 };
 use workspace::Workspace;
 
-use crate::agent_configuration::ManageProfilesModal;
 pub use crate::agent_connection_store::{ActiveAcpConnection, AgentConnectionStore};
 pub use crate::agent_panel::{
     AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, NewThreadChoice, TerminalId,
-    ThreadTitleRegenerationResult,
 };
 use crate::agent_registry_ui::AgentRegistryPage;
 pub use crate::message_editor::MessageEditorEvent;
 pub use crate::thread_metadata_store::ThreadId;
 pub use agent_diff::{AgentDiffPane, AgentDiffToolbar};
-pub use conversation_view::open_markdown_in_workspace;
+pub use agent_servers::resources;
 pub use conversation_view::{ConversationView, ExternalDatabaseDraft, StateChange};
 pub use conversation_view::{
     SshContextMenu, append_browser_context, append_browser_image, append_ssh_server,
-    browser_image_target, browser_thread_id, share_browser_tab, ssh_thread_id,
+    browser_image_target, browser_thread_id, ssh_thread_id,
 };
+pub use conversation_view::{browser_image, open_markdown_in_workspace, resource_target};
 pub use external_source_prompt::ExternalSourcePrompt;
 pub(crate) use mode_selector::ModeSelector;
 pub(crate) use model_selector::ModelSelector;
@@ -269,7 +267,7 @@ actions!(
         ToggleNewThreadMenu,
         /// Toggles the options menu for agent settings and preferences.
         ToggleOptionsMenu,
-        /// Toggles the profile or mode selector for switching between agent profiles.
+        /// Opens the connected agent’s session mode selector.
         ToggleProfileSelector,
         /// Cycles through available session modes.
         CycleModeSelector,
@@ -311,12 +309,6 @@ actions!(
         RejectOnce,
         /// Follows the agent's suggestions.
         Follow,
-        /// Resets the trial upsell notification.
-        ResetTrialUpsell,
-        /// Resets the trial end upsell notification.
-        ResetTrialEndUpsell,
-        /// Re-enables the fast mode warning for every provider and model.
-        ResetFastModeWarnings,
         /// Opens the "Add Context" menu in the message editor.
         OpenAddContextMenu,
         /// Previews Java project evidence for the current Agent draft.
@@ -346,10 +338,6 @@ actions!(
         ToggleFastMode,
         /// Switches between Fast and Ultrafast when faster responses are enabled.
         CycleResponseSpeed,
-        /// Resets a thread-only thread to your default profile, model, and model options.
-        ResetThreadToDefaults,
-        /// Saves a thread-only thread's profile, model, and model options as your defaults.
-        SaveThreadAsDefaults,
         /// Scroll the output by one page up.
         ScrollOutputPageUp,
         /// Scroll the output by one page down.
@@ -475,19 +463,25 @@ where
 }
 
 #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
-#[action(namespace = agent)]
+#[action(namespace = agent, deprecated_aliases = ["agent::NewNativeAgentThreadFromSummary"])]
 #[serde(deny_unknown_fields)]
-pub struct NewNativeAgentThreadFromSummary {
+pub struct OpenLegacyHistory {
     from_session_id: acp_v2::SessionId,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Agent {
-    #[default]
-    #[serde(alias = "NativeAgent", alias = "TextThread")]
-    NativeAgent,
+    #[serde(
+        rename = "native_agent",
+        alias = "NativeAgent",
+        alias = "TextThread",
+        alias = "text_thread",
+        alias = "Zed Agent",
+        alias = "Luma Agent"
+    )]
+    LegacyHistory,
     NativeRuntime(agent_servers::NativeProvider),
     #[serde(alias = "Custom")]
     Custom {
@@ -498,10 +492,16 @@ pub enum Agent {
     Stub,
 }
 
+impl Default for Agent {
+    fn default() -> Self {
+        Self::NativeRuntime(agent_servers::NativeProvider::Codex)
+    }
+}
+
 impl From<AgentId> for Agent {
     fn from(id: AgentId) -> Self {
-        if id.as_ref() == agent::ZED_AGENT_ID.as_ref() {
-            return Self::NativeAgent;
+        if id.as_ref() == ide_ai::LEGACY_AGENT_ID.as_ref() {
+            return Self::LegacyHistory;
         }
         if let Some(provider) = agent_servers::NativeProvider::from_id(&id) {
             return Self::NativeRuntime(provider);
@@ -517,7 +517,7 @@ impl From<AgentId> for Agent {
 impl Agent {
     pub fn id(&self) -> AgentId {
         match self {
-            Self::NativeAgent => agent::ZED_AGENT_ID.clone(),
+            Self::LegacyHistory => ide_ai::LEGACY_AGENT_ID.clone(),
             Self::NativeRuntime(provider) => provider.id(),
             Self::Custom { id } => id.clone(),
             #[cfg(any(test, feature = "test-support"))]
@@ -525,15 +525,44 @@ impl Agent {
         }
     }
 
-    pub fn is_native(&self) -> bool {
-        matches!(self, Self::NativeAgent)
+    pub fn is_legacy_history(&self) -> bool {
+        matches!(self, Self::LegacyHistory)
+    }
+
+    pub fn unavailable_reason(&self, project: &Project, cx: &App) -> Option<SharedString> {
+        if self.id() == *ide_ai::LEGACY_AGENT_ID {
+            return Some(
+                ::ui::t("Luma Agent history is read-only. Choose an agent to start a chat.").into(),
+            );
+        }
+        if agent_panel::ai_disabled(project, cx) {
+            return Some(::ui::t("AI is disabled for this project.").into());
+        }
+        if project.is_via_collab() {
+            return Some(::ui::t("Open a local project outside the shared session.").into());
+        }
+        match self {
+            Self::NativeRuntime(_) => agent_panel::project_restriction(project, cx).map(Into::into),
+            Self::Custom { id } => {
+                if agent_servers::NativeProvider::from_id(id).is_some() {
+                    return Some(
+                        ::ui::t("Reserved agent ID · {id}")
+                            .replace("{id}", id.as_ref())
+                            .into(),
+                    );
+                }
+                (!project.agent_server_store().read(cx).external_agents().any(|agent| agent == id))
+                    .then(|| ::ui::t("This connection is no longer installed. Reinstall it or choose another agent.").into())
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn external_label(name: SharedString) -> SharedString {
-        if agent_servers::NativeProvider::ALL
-            .iter()
-            .any(|provider| provider.label().eq_ignore_ascii_case(name.trim()))
-        {
+        if agent_servers::NativeProvider::ALL.iter().any(|provider| {
+            provider.label().eq_ignore_ascii_case(name.trim())
+                || provider.brand().eq_ignore_ascii_case(name.trim())
+        }) {
             format!("ACP · {name}").into()
         } else {
             name
@@ -542,8 +571,8 @@ impl Agent {
 
     pub fn label(&self) -> SharedString {
         match self {
-            Self::NativeAgent => agent::NATIVE_AGENT_NAME.into(),
-            Self::NativeRuntime(provider) => provider.label().into(),
+            Self::LegacyHistory => ide_ai::LEGACY_AGENT_NAME.into(),
+            Self::NativeRuntime(provider) => provider.brand().into(),
             Self::Custom { id, .. } => Self::external_label(id.0.clone()),
             #[cfg(any(test, feature = "test-support"))]
             Self::Stub => "Stub Agent".into(),
@@ -552,7 +581,7 @@ impl Agent {
 
     pub fn icon(&self) -> Option<IconName> {
         match self {
-            Self::NativeAgent => None,
+            Self::LegacyHistory => None,
             Self::NativeRuntime(provider) => Some(agent_servers::AgentServer::logo(provider)),
             Self::Custom { .. } => Some(IconName::Sparkle),
             #[cfg(any(test, feature = "test-support"))]
@@ -560,19 +589,21 @@ impl Agent {
         }
     }
 
-    pub fn server(
-        &self,
-        fs: Arc<dyn fs::Fs>,
-        thread_store: Entity<agent::ThreadStore>,
-    ) -> Rc<dyn agent_servers::AgentServer> {
+    pub fn server(&self) -> Option<Rc<dyn agent_servers::AgentServer>> {
         match self {
-            Self::NativeAgent => Rc::new(agent::NativeAgentServer::new(fs, thread_store)),
-            Self::NativeRuntime(provider) => Rc::new(*provider),
-            Self::Custom { id: name } => {
-                Rc::new(agent_servers::CustomAgentServer::new(name.clone()))
+            Self::LegacyHistory => None,
+            Self::NativeRuntime(provider) => Some(Rc::new(*provider)),
+            Self::Custom { id }
+                if *id == *ide_ai::LEGACY_AGENT_ID
+                    || agent_servers::NativeProvider::from_id(id).is_some() =>
+            {
+                None
             }
+            Self::Custom { id } => Some(Rc::new(agent_servers::CustomAgentServer::new(id.clone()))),
             #[cfg(any(test, feature = "test-support"))]
-            Self::Stub => Rc::new(crate::test_support::StubAgentServer::default_response()),
+            Self::Stub => Some(Rc::new(
+                crate::test_support::StubAgentServer::default_response(),
+            )),
         }
     }
 }
@@ -596,13 +627,13 @@ impl From<ExternalSourcePrompt> for AgentInitialContent {
     }
 }
 
-/// Opens the profile management interface for configuring agent tools and settings.
+/// Redirects old profile key bindings to the workbench settings.
 #[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
 #[action(namespace = agent)]
 #[serde(deny_unknown_fields)]
 pub struct ManageProfiles {
     #[serde(default)]
-    pub customize_tools: Option<AgentProfileId>,
+    pub customize_tools: Option<Arc<str>>,
 }
 
 pub(crate) fn humanize_token_count(count: u64) -> String {
@@ -666,10 +697,9 @@ pub fn init(
     fs: Arc<dyn Fs>,
     language_registry: Arc<LanguageRegistry>,
     is_new_install: bool,
-    is_eval: bool,
     cx: &mut App,
 ) {
-    agent::ThreadStore::init_global(cx);
+    ide_ai::ThreadStore::init_global(cx);
 
     cx.set_global(agent_skills::SkillsUpdatedHook(std::rc::Rc::new(|cx| {
         let workspaces: Vec<_> = workspace::AppState::global(cx)
@@ -682,6 +712,7 @@ pub fn init(
         for workspace in workspaces {
             workspace
                 .update(cx, |workspace, cx| {
+                    ide_ai::refresh_skills(workspace.project(), cx);
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         panel.update(cx, |panel, cx| panel.refresh_skills(cx));
                     }
@@ -690,11 +721,7 @@ pub fn init(
         }
     })));
 
-    if !is_eval {
-        // Initializing the language model from the user settings messes with the eval, so we only initialize them when
-        // we're not running inside of the eval.
-        init_language_model_settings(cx);
-    }
+    init_language_model_settings(cx);
     agent_panel::init(cx);
     #[cfg(unix)]
     java_mcp::init(cx);
@@ -702,12 +729,12 @@ pub fn init(
     thread_metadata_store::init(cx);
     terminal_thread_metadata_store::init(cx);
 
-    cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
+    cx.observe_new(|workspace: &mut Workspace, _window, cx| {
+        ide_ai::observe_skills(workspace.project(), cx);
         workspace.register_action(open_agent_registry);
         workspace.register_action(java_context::show);
     })
     .detach();
-    cx.observe_new(ManageProfilesModal::register).detach();
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(
             |workspace: &mut Workspace,
@@ -923,6 +950,11 @@ fn update_command_palette_filter(cx: &mut App) {
         // Skills are surfaced through the settings UI now, so this command
         // should never appear in the palette.
         filter.hide_action_types(&manage_skills_action);
+        filter.hide_action_types(&[
+            TypeId::of::<ManageProfiles>(),
+            TypeId::of::<ToggleProfileSelector>(),
+            TypeId::of::<OpenLegacyHistory>(),
+        ]);
         if !disable_ai {
             filter.show_action_types(skill_creator_actions.iter());
         } else {
@@ -938,11 +970,10 @@ fn init_language_model_settings(cx: &mut App) {
         .detach();
     cx.subscribe(
         &LanguageModelRegistry::global(cx),
-        |registry, event: &language_model::Event, cx| match event {
+        |_, event: &language_model::Event, cx| match event {
             language_model::Event::ProviderStateChanged(_)
             | language_model::Event::AddedProvider(_)
             | language_model::Event::RemovedProvider(_) => {
-                registry.update(cx, |registry, cx| registry.refresh_fallback_model(cx));
                 update_active_language_model_from_settings(cx);
             }
             _ => {}
@@ -961,12 +992,6 @@ fn update_active_language_model_from_settings(cx: &mut App) {
         }
     }
 
-    let should_use_fallback = SettingsStore::global(cx)
-        .raw_user_settings()
-        .and_then(|user| user.content.agent.as_ref())
-        .and_then(|agent| agent.default_model.as_ref())
-        .is_none();
-
     let default = settings.default_model.as_ref().map(to_selected_model);
     let commit_message = settings
         .commit_message_model
@@ -976,21 +1001,18 @@ fn update_active_language_model_from_settings(cx: &mut App) {
         .thread_summary_model
         .as_ref()
         .map(to_selected_model);
-    let compaction = settings.compaction_model.as_ref().map(to_selected_model);
 
     LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
         registry.select_default_model(default.as_ref(), cx);
-        registry.select_commit_message_model(commit_message.as_ref(), cx);
-        registry.select_thread_summary_model(thread_summary.as_ref(), cx);
-        registry.select_compaction_model(compaction.as_ref(), cx);
-        registry.set_should_use_fallback(should_use_fallback);
+        registry.select_commit_message_model(commit_message.as_ref().or(default.as_ref()), cx);
+        registry.select_thread_summary_model(thread_summary.as_ref().or(default.as_ref()), cx);
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_settings::{AgentProfileId, AgentSettings};
+    use agent_settings::AgentSettings;
     use command_palette_hooks::CommandPaletteFilter;
     use db::kvp::KeyValueStore;
     use editor::actions::AcceptEditPrediction;
@@ -1098,7 +1120,10 @@ mod tests {
             let registry = LanguageModelRegistry::read_global(cx);
             assert_eq!(registry.default_model().unwrap().id(), luna.id());
             assert_eq!(registry.default_fast_model(cx).unwrap().id(), luna.id());
-            assert_eq!(registry.commit_message_model(cx).unwrap().id(), luna.id());
+            assert!(
+                registry.commit_message_model(cx).is_none(),
+                "do not replace an explicitly selected unavailable commit model"
+            );
             assert_eq!(registry.thread_summary_model(cx).unwrap().id(), luna.id());
         });
 
@@ -1149,8 +1174,8 @@ mod tests {
             default_width: px(300.),
             default_height: px(600.),
             max_content_width: Some(px(850.)),
+            workspace_content_width: px(788.),
             default_model: None,
-            subagent_model: None,
             prompt_enhancer_model: None,
             prompt_enhancer_context: true,
             prompt_predictions: Default::default(),
@@ -1158,19 +1183,12 @@ mod tests {
             commit_message_include_project_rules: true,
             commit_message_instructions: None,
             thread_summary_model: None,
-            compaction_model: None,
             favorite_models: vec![],
-            default_profile: AgentProfileId::default(),
-            profiles: Default::default(),
             notify_when_agent_waiting: NotifyWhenAgentWaiting::default(),
             play_sound_when_agent_done: PlaySoundWhenAgentDone::Never,
             prevent_idle_sleep: true,
             single_file_review: false,
             model_parameters: vec![],
-            auto_compact: agent_settings::AutoCompactSettings {
-                enabled: false,
-                threshold: agent_settings::AutoCompactThreshold::DEFAULT,
-            },
             enable_feedback: false,
             expand_edit_card: true,
             expand_terminal_card: true,
@@ -1183,7 +1201,6 @@ mod tests {
             show_turn_stats: false,
             auto_load_images: true,
             show_merge_conflict_indicator: true,
-            auto_generate_thread_titles: true,
             max_idle_retained_threads: 5,
             threads_sidebar: agent_settings::ThreadsSidebarSettings {
                 auto_open: true,
@@ -1191,7 +1208,6 @@ mod tests {
                 position: settings::SidebarDockPosition::Left,
             },
             thinking_display: Default::default(),
-            terminal_output_limit_bytes: agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES,
         };
 
         cx.update(|cx| {
@@ -1434,7 +1450,7 @@ mod tests {
     fn test_deserialize_external_agent_variants() {
         assert_eq!(
             serde_json::from_str::<Agent>(r#""NativeAgent""#).unwrap(),
-            Agent::NativeAgent,
+            Agent::LegacyHistory,
         );
         assert_eq!(
             serde_json::from_str::<Agent>(r#"{"Custom":{"name":"my-agent"}}"#).unwrap(),
@@ -1451,12 +1467,15 @@ mod tests {
             let runtime = Agent::from(id.clone());
             assert_eq!(runtime, Agent::NativeRuntime(provider));
             assert_eq!(runtime.id(), id);
-            assert_eq!(runtime.label().as_ref(), provider.label());
+            assert_eq!(runtime.label().as_ref(), provider.brand());
             assert_ne!(
                 Agent::external_label(provider.label().into()),
                 runtime.label()
             );
-            assert!(!runtime.is_native(), "the Luma agent owns a separate loop");
+            assert!(
+                !runtime.is_legacy_history(),
+                "a provider runtime is distinct from read-only history"
+            );
             let encoded = serde_json::to_string(&runtime).expect("serialize runtime");
             assert_eq!(
                 serde_json::from_str::<Agent>(&encoded).expect("restore runtime"),
@@ -1490,9 +1509,30 @@ mod tests {
         .expect("should deserialize legacy custom agent payload");
         assert_eq!(action.agent, AgentId::from("gemini"));
 
+        for alias in [
+            "NativeAgent",
+            "native_agent",
+            "TextThread",
+            "text_thread",
+            "Zed Agent",
+            "Luma Agent",
+        ] {
+            let legacy: Agent =
+                serde_json::from_value(serde_json::json!(alias)).expect("legacy default");
+            assert!(legacy.is_legacy_history());
+            assert!(legacy.server().is_none());
+        }
+        for name in ["NativeAgent", "Luma Agent", "TextThread", "Codex"] {
+            let custom: Agent = serde_json::from_value(serde_json::json!({"custom":{"name":name}}))
+                .expect("explicit custom");
+            assert_eq!(
+                custom.server().expect("custom server").agent_id().as_ref(),
+                name
+            );
+        }
         let action = serde_json::from_str::<NewExternalAgentThread>(r#"{"agent":"NativeAgent"}"#)
             .expect("should deserialize legacy native agent payload");
-        assert_eq!(action.agent, Agent::NativeAgent.id());
+        assert_eq!(action.agent, Agent::LegacyHistory.id());
 
         assert!(serde_json::from_str::<NewExternalAgentThread>(r#"{}"#).is_err());
     }

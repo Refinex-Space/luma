@@ -12,6 +12,7 @@ pub(super) enum Question {
         title: String,
         detail: String,
         turn_scope: bool,
+        tool_key: Option<String>,
     },
     Form {
         message: String,
@@ -21,11 +22,13 @@ pub(super) enum Question {
 }
 
 pub(super) enum Response {
+    Ide(super::ide::Permit),
     Decision,
     Patch {
         item: String,
         reason: String,
         preview: String,
+        revision: u64,
     },
     McpTool,
     Permissions(Value),
@@ -36,9 +39,16 @@ pub(super) enum Response {
 }
 
 impl Response {
+    pub fn withdraw(&self) {
+        if let Self::Ide(permit) = self {
+            permit.withdraw();
+        }
+    }
+
     pub fn result(self, answer: Value) -> Value {
         let allow = answer == true;
         match self {
+            Self::Ide(_) => super::ide::response(Err("IDE access denied")),
             Self::McpTool => {
                 json!({"action":if allow {"accept"} else {"decline"},"content":null,"_meta":null})
             }
@@ -156,6 +166,7 @@ pub(super) fn question(method: &str, params: &Value) -> Result<(Question, Respon
                     item: string(params, "itemId")?,
                     reason: reason.to_owned(),
                     preview: root,
+                    revision: params["patchRevision"].as_u64().unwrap_or_default(),
                 },
             )
         }
@@ -236,7 +247,7 @@ pub(super) fn question(method: &str, params: &Value) -> Result<(Question, Respon
                     .filter(|value| !value.is_null())
                     .or_else(|| metadata.get("tool_params").filter(|value| !value.is_null()))
                 {
-                    let mut arguments = arguments.clone();
+                    let mut arguments = acp_thread::tool_display_value(arguments);
                     super::domain::redact(&mut arguments);
                     detail.push('\n');
                     detail.push_str(&serde_json::to_string_pretty(&arguments)?);
@@ -246,6 +257,7 @@ pub(super) fn question(method: &str, params: &Value) -> Result<(Question, Respon
                         title,
                         detail,
                         turn_scope: false,
+                        tool_key: None,
                     },
                     Response::McpTool,
                 ));
@@ -278,6 +290,7 @@ pub(super) fn question(method: &str, params: &Value) -> Result<(Question, Respon
             title,
             detail,
             turn_scope: matches!(response, Response::Permissions(_)),
+            tool_key: None,
         },
         response,
     ))
@@ -343,18 +356,20 @@ fn normalize_choices(value: &mut Value, multiple: bool) -> Result<()> {
     for option in values {
         let choice = if titled {
             ensure!(
-                option["title"]
-                    .as_str()
-                    .is_some_and(|title| !title.trim().is_empty()),
-                "Missing choice title"
+                !private_description(option)
+                    && option["title"]
+                        .as_str()
+                        .is_some_and(|title| !title.trim().is_empty()),
+                "Missing or sensitive choice title"
             );
             &option["const"]
         } else {
             option
         };
+        let choice = choice.as_str().context("Non-string choice")?;
         ensure!(
-            seen.insert(choice.as_str().context("Non-string choice")?),
-            "Duplicate option value"
+            !sensitive_prompt(choice) && seen.insert(choice),
+            "Invalid option value"
         );
     }
     Ok(())
@@ -392,12 +407,26 @@ fn private_description(schema: &Value) -> bool {
         .any(|key| schema[*key].as_str().is_some_and(sensitive_prompt))
 }
 
+fn has_unresolved_conditions(value: &Value) -> bool {
+    [
+        "when",
+        "if",
+        "then",
+        "else",
+        "dependentRequired",
+        "dependentSchemas",
+    ]
+    .iter()
+    .any(|key| value.get(*key).is_some())
+}
+
 fn form(message: String, mut wire: Value) -> Result<Question> {
     ensure!(
         !message.trim().is_empty()
             && message.len() <= 16 * 1024
             && !sensitive_prompt(&message)
             && !private_description(&wire)
+            && !has_unresolved_conditions(&wire)
             && wire["type"] == "object"
             && serde_json::to_vec(&wire)?.len() <= 256 * 1024,
         "Invalid form"
@@ -422,6 +451,7 @@ fn form(message: String, mut wire: Value) -> Result<Question> {
                 && !sensitive_prompt(name)
                 && !private_description(field)
                 && field.is_object()
+                && !has_unresolved_conditions(field)
                 && field["writeOnly"] != true
                 && field["hidden"] != true
                 && field["isSecret"] != true
@@ -504,6 +534,13 @@ impl Pending {
 }
 
 impl Question {
+    pub(super) fn for_tool(mut self, key: Option<&str>) -> Self {
+        if let Self::Permission { tool_key, .. } = &mut self {
+            *tool_key = key.map(str::to_owned);
+        }
+        self
+    }
+
     pub fn present(
         self,
         thread: &mut AcpThread,
@@ -515,7 +552,20 @@ impl Question {
                 title,
                 detail,
                 turn_scope,
+                tool_key,
             } => {
+                let mut meta = acp::Meta::from_iter([("luma.turnScope".into(), turn_scope.into())]);
+                // A tool subject in ACP is an update, so adding a synthetic
+                // one here could replace the runtime's real tool snapshot.
+                if let Some(key) = tool_key.filter(|key| {
+                    thread
+                        .tool_call(&acp::ToolCallId::new(key.as_str()))
+                        .is_some()
+                }) {
+                    meta.insert("luma.toolCallId".into(), key.into());
+                } else if let Some(index) = thread.entries().len().checked_sub(1) {
+                    meta.insert("luma.afterEntry".into(), index.into());
+                }
                 let request = acp::RequestPermissionRequest::new(
                     session,
                     title,
@@ -536,7 +586,8 @@ impl Question {
                         ),
                     ],
                 )
-                .description(detail);
+                .description(detail)
+                .meta(meta);
                 let (id, answer) = thread.request_permission(request, cx)?;
                 let task = cx.spawn(async move |_, _| {
                     Value::Bool(matches!(answer.await,acp::RequestPermissionOutcome::Selected(choice) if choice.option_id.0.as_ref()=="allow"))
@@ -576,6 +627,86 @@ impl Question {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use acp_thread::AgentConnection as _;
+
+    #[gpui::test]
+    async fn approval_keeps_the_existing_tool_and_scope_until_withdrawn(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = crate::e2e_tests::init_test(cx).await;
+        let root = util::path!("/project");
+        fs.insert_tree(root, json!({})).await;
+        let project = project::Project::test(fs, [root.as_ref()], cx).await;
+        let connection = std::rc::Rc::new(acp_thread::StubAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project, util::path_list::PathList::new(&[root]), cx)
+            })
+            .await
+            .expect("isolated session");
+        for key in [Some("actual-call"), Some("unknown"), None] {
+            let (request, _) = question(
+                "item/permissions/requestApproval",
+                &json!({"permissions":{"network":{"enabled":true}}}),
+            )
+            .expect("turn grant");
+            let answer = thread.update(cx, |thread, cx| {
+                thread
+                    .upsert_wire_tool_call(
+                        acp::ToolCallUpdate::new("actual-call").title("Check files"),
+                        cx,
+                    )
+                    .expect("tool");
+                let (pending, answer) = request.for_tool(key).present(thread, cx).expect("pending");
+                let Pending::Permission(id) = pending else {
+                    panic!("expected permission")
+                };
+                let request = thread
+                    .permission_request(id)
+                    .and_then(|record| record.generic_request())
+                    .expect("same request");
+                assert!(request.subject.is_none());
+                let meta = request.meta.as_ref().expect("native scope");
+                assert_eq!(meta.get("luma.turnScope"), Some(&json!(true)));
+                if key == Some("actual-call") {
+                    assert_eq!(meta.get("luma.toolCallId"), Some(&json!("actual-call")));
+                    assert!(!meta.contains_key("luma.afterEntry"));
+                } else {
+                    assert_eq!(meta.get("luma.afterEntry"), Some(&json!(0)));
+                    assert!(!meta.contains_key("luma.toolCallId"));
+                }
+                assert_eq!(thread.entries().len(), 1);
+                pending.withdraw(thread, cx);
+                thread.select_permission_option(id, "allow".into(), cx);
+                answer
+            });
+            assert_eq!(answer.await, Value::Bool(false));
+        }
+    }
+
+    #[test]
+    fn conditional_fields_and_sensitive_choices_cannot_become_plain_text_inputs() {
+        // OpenCode resolves dependencies before sending a visible page. A
+        // still-conditional page must never silently submit hidden answers.
+        for field in [
+            json!({"type":"string","when":[{"key":"enabled","op":"eq","value":true}]}),
+            json!({"type":"string","x-luma-custom":true,
+                "oneOf":[{"const":"work","title":"Enter your password"}]}),
+            json!({"type":"array","items":{"anyOf":[
+                {"const":"other","title":"Other","description":"Enter your API key"}
+            ]}}),
+        ] {
+            assert!(
+                form(
+                    "Choose".into(),
+                    json!({
+                        "type":"object","properties":{"choice":field}
+                    })
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn permissions_require_an_explicit_scope_and_target() -> Result<()> {
@@ -676,6 +807,38 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn codex_mcp_approval_redacts_nested_and_serialized_display_arguments() -> Result<()> {
+        let arguments = json!({
+            "id": "visible-target",
+            "accounts": [{"clientSecret": "fixture-secret", "privateKey": "fixture-key"}],
+            "nested": {"CLIENT.SECRET": "fixture-client", "private_key": "fixture-private"},
+            "image": {"type": "image", "path": "fixture-image"},
+        });
+        for (source, value) in [
+            ("tool_params", arguments.clone()),
+            ("tool_params_display", arguments.clone()),
+            ("tool_params_display", Value::String(arguments.to_string())),
+        ] {
+            let mut params = json!({
+                "mode":"form", "serverName":"inventory", "message":"Read the item?",
+                "_meta":{"codex_approval_kind":"mcp_tool_call", "tool_name":"read",
+                    "tool_params":{"id":"fixture-fallback"}},
+                "requestedSchema":{"type":"object","properties":{}}
+            });
+            params["_meta"][source] = value.clone();
+            let (prompt, _) = question("mcpServer/elicitation/request", &params)?;
+            let Question::Permission { detail, .. } = prompt else {
+                bail!("Expected an approval");
+            };
+            assert!(detail.contains("visible-target"));
+            assert!(!detail.contains("fixture-"));
+            assert!(detail.contains("[REDACTED]"));
+            assert_eq!(params["_meta"][source], value);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn codex_mcp_approval_is_explicit_and_never_persists() -> Result<()> {
         let mut args = json!({"mode":"form","serverName":"inventory","message":"Read the item?",
             "_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"read","tool_params":{"id":"123"},"persist":["session","always"]},
@@ -686,6 +849,7 @@ mod tests {
                 title,
                 detail,
                 turn_scope,
+                ..
             } = ask
             else {
                 bail!("Must be an approval");

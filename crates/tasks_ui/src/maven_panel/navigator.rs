@@ -1477,7 +1477,7 @@ mod tests {
             ..root.clone()
         };
         tree.expanded.extend([
-            Key(root.clone(), Kind::Profiles),
+            Key(root, Kind::Profiles),
             Key(services.clone(), Kind::Project),
             Key(web.clone(), Kind::Project),
             Key(web.clone(), Kind::Lifecycle),
@@ -1558,10 +1558,7 @@ mod tests {
         let mut tree = Navigator::default();
         tree.expanded.extend([
             Key(target.clone(), Kind::Dependencies),
-            Key(
-                target.clone(),
-                Kind::Dependency(vec!["org.example:right:1".into()]),
-            ),
+            Key(target, Kind::Dependency(vec!["org.example:right:1".into()])),
         ]);
         tree.reactor(root, Some(&model), false, None);
         let nodes = tree

@@ -171,6 +171,9 @@
       "cmd-shift-enter": "editor::NewlineAbove",
       "cmd-k z": "editor::ToggleSoftWrap",
       "cmd-f": "buffer_search::Deploy",
+      "cmd-r": "buffer_search::DeployReplace",
+      "ctrl-f": "buffer_search::Deploy",
+      "ctrl-r": "buffer_search::DeployReplace",
       "cmd-alt-l": ["buffer_search::Deploy", { "selection_search_enabled": true }],
       "cmd-e": "buffer_search::UseSelectionForFind",
       "cmd->": "agent::AddSelectionToThread",
@@ -296,7 +299,7 @@
       "cmd-n": "agent::NewThread",
       "ctrl--": "pane::GoBack",
       "cmd-alt-l": "agent::ManageSkills",
-      "cmd-alt-p": "agent::ManageProfiles",
+      "cmd-alt-p": "agent::OpenSettings",
       "cmd-i": "agent::ToggleProfileSelector",
       "shift-tab": "agent::CycleModeSelector",
       "cmd-alt-/": "agent::ToggleModelSelector",
@@ -453,6 +456,64 @@
     },
   },
   {
+    "context": "SearchEverywhere > Editor",
+    "bindings": {
+      "ctrl-up": "menu::SelectFirst",
+      "ctrl-down": "menu::SelectLast",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext",
+      "tab": "menu::SelectChild",
+      "shift-tab": "menu::SelectParent",
+      "enter": "menu::Confirm",
+      "alt-enter": "menu::SecondaryConfirm",
+      "cmd-enter": "menu::SecondaryConfirm",
+      "escape": "menu::Cancel",
+      "alt-n": "search::ToggleIncludeIgnored",
+      "alt-p": "picker::TogglePreview",
+    },
+  },
+  {
+    "context": "FindPanel",
+    "bindings": {
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext",
+      "left": "menu::SelectParent",
+      "right": "menu::SelectChild",
+      "enter": "menu::Confirm",
+      "alt-enter": "menu::SecondaryConfirm",
+      "escape": "menu::Cancel",
+    },
+  },
+  {
+    "context": "FindConfirmation",
+    "bindings": {
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+    },
+  },
+  {
+    "context": "FindInFiles > Editor",
+    "bindings": {
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext",
+      "tab": "menu::SelectChild",
+      "shift-tab": "menu::SelectParent",
+      "enter": "menu::Confirm",
+      "alt-enter": "menu::SecondaryConfirm",
+      "shift-enter": "editor::Newline",
+      "cmd-enter": "search::OpenResults",
+      "alt-shift-enter": "search::ReplaceAll",
+      "alt-shift-backspace": "search::ResetFilters",
+      "alt-down": "search::PreviousHistoryQuery",
+      "alt-up": "search::NextHistoryQuery",
+      "alt-x": "search::ToggleRegex",
+      "alt-c": "search::ToggleCaseSensitive",
+      "alt-w": "search::ToggleWholeWord",
+      "alt-delete": "search::ToggleExcluded",
+      "escape": "menu::Cancel",
+    },
+  },
+  {
     "context": "BufferSearchBar",
     "use_key_equivalents": true,
     "bindings": {
@@ -463,9 +524,18 @@
       "cmd-shift-enter": "editor::ToggleFoldAll",
       "alt-enter": "search::SelectAllMatches",
       "cmd-f": "search::FocusSearch",
+      "cmd-r": "buffer_search::DeployReplace",
+      "ctrl-f": "search::FocusSearch",
+      "ctrl-r": "buffer_search::DeployReplace",
       "cmd-alt-l": "search::ToggleSelection",
       "cmd-shift-o": "outline::Toggle",
       "alt-cmd-f": "text_finder::Toggle",
+    },
+  },
+  {
+    "context": "BufferSearchBar && replacing > Editor",
+    "bindings": {
+      "alt-delete": "search::ToggleExcluded",
     },
   },
   {
@@ -473,6 +543,8 @@
     "use_key_equivalents": true,
     "bindings": {
       "enter": "search::ReplaceNext",
+      "up": "search::PreviousHistoryQuery",
+      "down": "search::NextHistoryQuery",
       "cmd-enter": "search::ReplaceAll",
     },
   },
@@ -505,7 +577,7 @@
       "escape": "project_search::ToggleFocus",
       "cmd-shift-j": "project_search::ToggleFilters",
       "cmd-shift-enter": "project_search::ToggleAllSearchResults",
-      "cmd-shift-f": "search::FocusSearch",
+      "cmd-shift-f": "search::FindInFiles",
       "cmd-shift-h": "search::ToggleReplace",
       "alt-cmd-g": "search::ToggleRegex",
       "alt-cmd-x": "search::ToggleRegex",
@@ -700,8 +772,120 @@
       "ctrl-0": "pane::ActivateLastItem",
       "ctrl--": "pane::GoBack",
       "ctrl-_": "pane::GoForward",
-      "cmd-shift-f": "pane::DeploySearch",
+      "cmd-shift-f": "search::FindInFiles",
     },
+  },
+  {
+    "context": "DatabaseConnection > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "tab": "menu::SelectNext",
+      "shift-tab": "menu::SelectPrevious"
+    }
+  },
+  {
+    "context": "DatabaseObjectSearch > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext"
+    }
+  },
+  {
+    "context": "DatabaseTreeFilter > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext"
+    }
+  },
+  {
+    "context": "DatabaseContentSearch > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext"
+    }
+  },
+  {
+    "context": "DatabasePageFind > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::SelectNext",
+      "shift-enter": "menu::SelectPrevious"
+    }
+  },
+  {
+    "context": "DatabaseClauses > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+      "tab": "menu::SelectNext",
+      "shift-tab": "menu::SelectPrevious"
+    }
+  },
+  {
+    "context": "DatabaseValue > Editor",
+    "bindings": {
+      "escape": "menu::Cancel"
+    }
+  },
+  {
+    "context": "DatabaseObjectSearch",
+    "bindings": {
+      "alt-enter": "database::RevealSearchResult",
+      "cmd-enter": "database::OpenSearchResultInNewTab"
+    }
+  },
+  {
+    "context": "DatabaseConnection",
+    "bindings": {
+      "cmd-enter": "database::TestConnection",
+      "cmd-s": "database::SaveConnection"
+    }
+  },
+  {
+    "context": "DatabasePanel && !Editor",
+    "bindings": {
+      "cmd-f": "database::FindInTree"
+    }
+  },
+  {
+    "context": "DatabaseConsole",
+    "bindings": {
+      "cmd-k j": "database::ToggleQueryOutput",
+      "cmd-k shift-j": "database::MaximizeQueryOutput",
+      "cmd-.": "database::StopQuery"
+    }
+  },
+  {
+    "context": "DatabaseGrid && !Editor",
+    "bindings": {
+      "cmd-c": "editor::Copy",
+      "cmd-v": "editor::Paste",
+      "cmd-a": "editor::SelectAll",
+      "cmd-f": "database::FindInPage",
+      "cmd-shift-c": "database::CopyWithHeaders",
+      "cmd-alt-f": "database::FilterRows",
+      "f2": "database::EditCell",
+      "space": "database::InspectCell",
+      "cmd-n": "database::AddRow",
+      "cmd-d": "database::DuplicateRow",
+      "cmd-backspace": "database::DeleteRow",
+      "cmd-z": "database::UndoGridChange",
+      "cmd-enter": "database::ReviewGridChanges",
+      "cmd-r": "database::RefreshRows"
+    }
+  },
+  {
+    "context": "DatabaseGridEdit > Editor",
+    "bindings": {
+      "enter": "database::StageCell",
+      "escape": "database::CancelEdit"
+    }
   },
   {
     "context": "DatabaseConsole > Editor",
@@ -719,6 +903,8 @@
     "use_key_equivalents": true,
     "bindings": {
       "cmd-k d": "database::ToggleFocus",
+      "cmd-k o": "database::SearchObjects",
+      "cmd-k g": "database::SearchContents",
       "cmd-o": "workspace::Open",
       "alt-/": "which_key::ShowPendingBindings",
       // Move focus between the major regions of the window (editor, open
@@ -756,7 +942,6 @@
       "cmd-9": ["workspace::ActivatePane", 8],
       "cmd-b": "workspace::ToggleLeftDock",
       "cmd-alt-b": "workspace::ToggleRightDock",
-      "cmd-r": "workspace::ToggleRightDock",
       "cmd-j": "workspace::ToggleBottomDock",
       "cmd-alt-j": "multi_workspace::ToggleWorkspaceSidebar",
       "cmd-alt-;": "multi_workspace::FocusWorkspaceSidebar",
@@ -768,8 +953,9 @@
       "ctrl-alt-)": "workspace::ResetOpenDocksSize",
       "ctrl-alt-_": ["workspace::DecreaseOpenDocksSize", { "px": 0 }],
       "ctrl-alt-+": ["workspace::IncreaseOpenDocksSize", { "px": 0 }],
-      "cmd-shift-f": "pane::DeploySearch",
-      "cmd-shift-h": ["pane::DeploySearch", { "replace_enabled": true }],
+      "shift shift": "search::SearchEverywhere",
+      "cmd-shift-f": "search::FindInFiles",
+      "cmd-shift-h": "search::ReplaceInFiles",
       "cmd-shift-t": "pane::ReopenClosedItem",
       "cmd-k cmd-p": "workspace::ReopenLastPicker",
       "cmd-k cmd-s": "zed::OpenKeymap",
@@ -811,7 +997,7 @@
     "use_key_equivalents": true,
     "bindings": {
       "cmd-n": "workspace::NewFile",
-      "cmd-shift-r": "task::Spawn",
+      "cmd-shift-r": "search::ReplaceInFiles",
       // All task parameters are captured and unchanged between reruns by default.
       // Use the `"reevaluate_context"` parameter to control this.
       "cmd-alt-r": ["task::Rerun", { "reevaluate_context": false }],
@@ -1098,6 +1284,8 @@
       "ctrl-shift-enter": "workspace::OpenWithSystem",
       "alt-d": "project_panel::CompareMarkedFiles",
       "cmd-alt-backspace": ["project_panel::Delete", { "skip_prompt": false }],
+      "cmd-shift-f": "project_panel::NewSearchInDirectory",
+      "cmd-shift-r": "project_panel::NewReplaceInDirectory",
       "cmd-alt-shift-f": "project_panel::NewSearchInDirectory",
       "shift-f10": "project_panel::OpenContextMenu",
       "shift-down": "menu::SelectNext",
@@ -1177,6 +1365,37 @@
     "use_key_equivalents": true,
     "bindings": {
       "escape": "git::Cancel",
+    },
+  },
+  {
+    "context": "GitMergeEditor > Editor",
+    "bindings": {
+      "f7": "git::NextConflict",
+      "shift-f7": "git::PreviousConflict",
+      "cmd-alt-left": "git::AcceptLeft",
+      "cmd-alt-right": "git::AcceptRight",
+      "cmd-alt-down": "git::AcceptBoth",
+      "cmd-enter": "git::ApplyMerge",
+    },
+  },
+  {
+    "context": "(GitDiff > Editor) || (SoloGitDiff > Editor)",
+    "bindings": {
+      "f4": "git::OpenDiffSource",
+      "f7": "editor::GoToHunk",
+      "shift-f7": "editor::GoToPreviousHunk",
+      "alt-left": "git::PreviousDiffFile",
+      "alt-right": "git::NextDiffFile",
+    },
+  },
+  {
+    "context": "(CommitDiff > Editor) || (StashDiff > Editor)",
+    "bindings": {
+      "f4": "git::OpenFileAtHead",
+      "f7": "editor::GoToHunk",
+      "shift-f7": "editor::GoToPreviousHunk",
+      "alt-left": "git::PreviousDiffFile",
+      "alt-right": "git::NextDiffFile",
     },
   },
   {

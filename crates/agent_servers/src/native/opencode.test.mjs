@@ -6,14 +6,28 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { createDriver, localFetch, openCodeSession, serveOpenCode } from "./opencode.mjs";
+import { createDriver, diagnose, localFetch, openCodeSession, serveOpenCode } from "./opencode.mjs";
 
 const cwd = process.cwd();
+
+test("OpenCode diagnostics close the server without creating a session or sending a prompt", async () => {
+  const { calls, server } = fixture();
+  assert.deepEqual(await diagnose({ cwd }, server), {
+    version: "2.4.4", model: "fixture/test/chat", models: 1,
+  });
+  assert.deepEqual(calls, []);
+  assert.equal(server.signal.aborted, true);
+  const failed = fixture();
+  failed.client.model.list = async () => { throw new Error("fixture"); };
+  await assert.rejects(diagnose({ cwd }, failed.server));
+  assert.equal(failed.server.signal.aborted, true);
+  assert.deepEqual(failed.calls, []);
+});
 const model = {
   id: "test/chat", providerID: "fixture", name: "Fixture", enabled: true,
   capabilities: { input: ["text", "image"] }, variants: [{ id: "high" }], limit: { context: 8192 },
 };
-const input = { content: [{ type: "text", text: "hello" }], model: "fixture/test/chat", effort: "high" };
+const input = { content: [{ type: "text", text: "hello" }], model: "fixture/test/chat", variant: "high" };
 const tokens = { input: 7, output: 5, reasoning: 3, cache: { read: 1, write: 2 } };
 const sessionID = "ses_test";
 const session = { id: sessionID, location: { directory: cwd }, projectID: "fixture" };
@@ -22,17 +36,39 @@ const message = { assistantMessageID: "msg_assistant", ordinal: 0 };
 function fixture() {
   const events = [], calls = [], replies = [], prompts = [];
   const forms = new Map(), answers = [], cancelled = [];
+  const permissions = new Map(), children = new Map(), logs = new Map(), history = [];
+  const active = {}, reads = [];
   const lifetime = new AbortController();
   const submitted = Promise.withResolvers();
   const steered = Promise.withResolvers();
   const interrupted = Promise.withResolvers();
-  let queue, selected, sequence = 0;
+  let queue, selected, agent, sequence = 0;
   function send(type, data = {}, overrides = {}) {
     if (type === "form.created") {
       forms.set(data.form.sessionID + ":" + data.form.id, { ...data.form, state: { status: "pending" } });
     }
-    const event = { type, data: { sessionID, ...data }, id: "evt_" + ++sequence, durable: { seq: sequence }, ...overrides };
-    queue.enqueue(event);
+    const owner = data.sessionID ?? sessionID;
+    if (type === "session.created") {
+      children.set(owner, { ...session, ...data, id: owner });
+      active[owner] = { type: "running" };
+      data = { projectID: session.projectID, ...data };
+    }
+    if (type === "permission.asked") permissions.set(owner + ":" + data.id, { sessionID: owner, ...data });
+    if (type === "permission.replied") permissions.delete(owner + ":" + data.requestID);
+    if (type === "session.execution.started") active[owner] = { type: "running" };
+    if (/^session\.execution\.(succeeded|failed|interrupted)$/.test(type)) delete active[owner];
+    if (type === "session.inbox.delivered") history.push({ type: "user", id: data.inboxID, text: "hello" });
+    const log = logs.get(owner) ?? [];
+    const { missing, ...extra } = overrides;
+    const durable = type.startsWith("session.") && !type.endsWith(".delta") && type !== "session.tool.progress"
+      ? { aggregateID: owner, seq: log.length, version: 1 } : undefined;
+    const event = { type, data: { sessionID, ...data }, id: "evt_" + ++sequence, durable, ...extra };
+    if (event.durable) {
+      log.push(event);
+      logs.set(owner, log);
+    }
+    if (!missing) queue.enqueue(event);
+    return event;
   }
   function start(id = prompts.at(-1).id) {
     send("session.inbox.enqueued", { inboxID: id });
@@ -42,17 +78,31 @@ function fixture() {
   }
   function call(id, name, target = message) {
     send("session.tool.input.started", { ...target, name, id });
-    send("session.tool.called", { ...target, id, input: {} });
+    send("session.tool.called", { ...target, id, input: {}, executed: false });
     return { type: "tool", messageID: target.assistantMessageID, id };
   }
   const client = {
+    location: { get: async ({location}) => ({ ...location, project: { id: session.projectID } }) },
     session: {
       create: async ({ location }) => { calls.push("create"); return { ...session, location }; },
-      get: async () => { calls.push("get"); return { ...session, model: selected }; },
+      get: async (request) => {
+        calls.push("get");
+        return children.get(request?.sessionID) ?? { ...session, model: selected, agent };
+      },
       fork: async () => { calls.push("fork"); return { ...session, id: "ses_fork", fork: { sessionID } }; },
-      active: async () => ({}),
+      active: async () => ({ ...active }),
+      list: async ({ parentID }) => ({
+        data: [...children.values()].filter(child => child.parentID === parentID), cursor: {},
+      }),
+      async *log({ sessionID, after }) {
+        reads.push({ sessionID, after });
+        const log = logs.get(sessionID) ?? [];
+        yield* log.slice((after ?? -1) + 1);
+        yield { type: "log.synced", aggregateID: sessionID, seq: log.at(-1)?.durable.seq };
+      },
       inbox: { list: async () => [], cancel: async payload => { cancelled.push(payload); } },
       switchModel: async options => { selected = options.model; calls.push(options.model); },
+      switchAgent: async options => { agent = options.agent; calls.push(agent); },
       prompt: async payload => {
         calls.push("prompt");
         prompts.push(payload);
@@ -62,19 +112,27 @@ function fixture() {
       },
       interrupt: async payload => { interrupted.resolve(payload); return { interrupted: true }; },
       form: {
+        list: async ({ sessionID }) => [...forms.values()].filter(form => form.sessionID === sessionID),
         get: async ({ sessionID, formID }) => forms.get(sessionID + ":" + formID),
         reply: async payload => { answers.push(payload); },
         cancel: async payload => { calls.push(payload); },
       },
     },
+    agent: { list: async () => ({ data: [{ id: "build", name: "Build", mode: "primary", hidden: false }] }) },
+    command: { list: async () => ({ data: [] }) },
+    mcp: { list: async () => ({ data: [] }) },
     model: {
       list: async () => ({ data: [model, { ...model, id: "disabled", enabled: false }] }),
       default: async () => ({ data: model }),
     },
     plugin: { list: async () => ({ data: ["fixture"] }) },
     skill: { list: async () => ({ data: [{ name:"review", id:"skill-review", description:"Check a diff",content:"private" }] }) },
-    permission: { reply: async payload => { replies.push(payload); } },
-    message: { list: async () => ({ data: [], cursor: {} }) },
+    permission: {
+      get: async ({ sessionID, requestID }) => permissions.get(sessionID + ":" + requestID),
+      list: async ({ sessionID }) => [...permissions.values()].filter(request => request.sessionID === sessionID),
+      reply: async payload => { replies.push(payload); },
+    },
+    message: { list: async () => ({ data: history.slice(), cursor: {} }) },
     event: {
       subscribe({ signal }) {
         return new ReadableStream({
@@ -100,6 +158,7 @@ function fixture() {
   }
   return {
     client, open, server, events, send, start, call, calls, replies, prompts, answers, cancelled,
+    logs, reads, active, permissions, forms, children,
     steered: steered.promise,
     submitted: submitted.promise, interrupted: interrupted.promise, disconnect: () => queue.close(),
   };
@@ -159,9 +218,10 @@ test("subscribe first, isolate messages, merge text snapshots, and preserve tool
   const driver = await state.open();
   assert.equal(driver.model, input.model);
   assert.equal(driver.models.length, 1);
-  assert.deepEqual(driver.models[0].efforts, ["high"]);
+  assert.deepEqual(driver.models[0].efforts, []);
+  assert.deepEqual(driver.models[0].variants, ["high"]);
   assert(driver.capabilities.includes("image"));
-  for (const invalid of [{ effort: "low" }, { model: "unknown" }, { fast: true }, { content: [{ type: "file" }] }]) {
+  for (const invalid of [{ effort: "low" }, { variant: "low" }, { model: "unknown" }, { fast: true }, { content: [{ type: "file" }] }]) {
     await assert.rejects(driver.prompt({ ...input, ...invalid }));
   }
   const pending = driver.prompt({ ...input, content: [...input.content, { type: "image", data: "QQ==", mimeType: "image/png" }] });
@@ -200,7 +260,7 @@ test("subscribe first, isolate messages, merge text snapshots, and preserve tool
   assert.equal(byType("usage")[0].total, 8192);
   assert.equal(byType("extension").length, 1);
   assert.equal(byType("compaction")[0].text, "short");
-  assert(!state.events.some(event => event.raw.type === "credential.updated"));
+  assert(!state.events.some(event => event.raw?.type === "credential.updated"));
   assert(!JSON.stringify(state.events).includes("sensitive-marker"));
   await driver.close();
 });
@@ -345,7 +405,10 @@ test("disconnection, server exit and execution errors stop the session without e
     const pending = driver.prompt(input);
     await state.submitted;
     state.start();
-    if (failure === "disconnect") state.disconnect();
+    if (failure === "disconnect") {
+      delete state.active[sessionID];
+      state.disconnect();
+    }
     else if (failure === "exit") await driver.close();
     else state.send(failure, { error: { message: "sensitive-marker" } });
     await assert.rejects(pending, /OpenCode turn failed/);
@@ -419,7 +482,7 @@ test("stdio lease rejects invalid readiness and cleans up uncooperative children
 
 // Run alongside the pinned client with LUMA_TEST_OPENCODE=1 and LUMA_TEST_OPENCODE_EXECUTABLE=/absolute/path/to/opencode.
 if (process.env.LUMA_TEST_OPENCODE === "1") {
-  test("real OpenCode streams, resumes, forks, requests permissions, asks, steers and interrupts offline", {
+  test("real OpenCode runs commands, compacts, reconnects, isolates peers, resumes, forks, approves, asks, steers and interrupts offline", {
     timeout: 30000,
   }, async context => {
     const environment = process.env;
@@ -433,7 +496,7 @@ if (process.env.LUMA_TEST_OPENCODE === "1") {
     const workspace = join(root, "workspace");
     const home = join(root, "home");
     await Promise.all([mkdir(workspace), mkdir(home)]);
-    let hold = false;
+    let hold = false, compacting = false;
     const paused = [], scriptedCalls = [];
     const endpoint = createServer(async (request, response) => {
       if (request.method !== "POST" || request.url !== "/v1/chat/completions") return response.writeHead(404).end();
@@ -451,6 +514,13 @@ if (process.env.LUMA_TEST_OPENCODE === "1") {
         response.write("data: " + JSON.stringify(chunk) + "\n\n");
       }
       send({ role: "assistant" });
+      if (compacting) {
+        const headings = ["## Objective", "## Requirements", "## Decisions", "## Work State", "### Completed",
+          "### Active", "### Blocked", "## Next Move", "## Relevant Files", "## Important Context"];
+        send({ content: headings.map(heading => heading + "\n- Local fixture.").join("\n\n") });
+        send({}, "stop");
+        return response.end("data: [DONE]\n\n");
+      }
       if (tools?.length && scriptedCalls.length) {
         const { name, args } = scriptedCalls.shift();
         send({ tool_calls: [{
@@ -465,7 +535,7 @@ if (process.env.LUMA_TEST_OPENCODE === "1") {
         send({}, "stop");
         response.end("data: [DONE]\n\n");
       }
-      if (hold) paused.push(finish);
+      if (hold || disconnectOnText) paused.push(finish);
       else finish();
     });
     endpoint.listen(0, "127.0.0.1");
@@ -488,6 +558,7 @@ if (process.env.LUMA_TEST_OPENCODE === "1") {
       HTTP_PROXY: "http://127.0.0.1:1", HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1",
       OPENCODE_CONFIG_CONTENT: JSON.stringify({
         enabled_providers: ["fixture"], model: "fixture/test",
+        command: { echoargs: { template: "say $ARGUMENTS" } },
         provider: { fixture: {
           name: "Fixture", npm: "@ai-sdk/openai-compatible",
           options: { baseURL: "http://127.0.0.1:" + endpoint.address().port + "/v1", apiKey: "fixture" },
@@ -505,10 +576,18 @@ if (process.env.LUMA_TEST_OPENCODE === "1") {
     const stopping = Promise.withResolvers();
     const resumed = Promise.withResolvers();
     let steering = false, permissionReplies = 0, steers = 0;
+    let connection, writes = 0, disconnectOnText = false;
+    const rediscovered = Promise.withResolvers();
+    const confirmations = [];
     const options = {
       executable, cwd: workspace, sessionId: null, fork: false,
       emit(event) {
         events.push(event);
+        if (disconnectOnText && event.type === "text") {
+          disconnectOnText = false;
+          connection.abort();
+          for (const finish of paused.splice(0)) finish();
+        }
         if (hold && event.type === "text") streaming.resolve("streaming");
         if (hold && event.raw?.type === "permission.replied" && ++permissionReplies === 2) replied.resolve("replied");
         if (hold && event.raw?.type === "form.replied") answered.resolve("answered");
@@ -518,7 +597,17 @@ if (process.env.LUMA_TEST_OPENCODE === "1") {
         }
         if (steering && event.type === "text" && event.text.startsWith("local")) resumed.resolve("resumed");
       },
-      async approve(request) {
+      async approve(request, signal) {
+        if (request.title === "fixture_reconnect") {
+          confirmations.push(signal);
+          if (confirmations.length === 1) {
+            connection.abort();
+            await once(signal, "abort");
+            return true;
+          }
+          rediscovered.resolve("recovered");
+          return false;
+        }
         if (request.title === "edit") {
           previews.push(request.detail);
           return request.detail.includes("approved.txt");
@@ -559,11 +648,36 @@ if (process.env.LUMA_TEST_OPENCODE === "1") {
       await driver.close();
 
       const { OpenCode } = await import("@opencode/client");
-      const service = await serveOpenCode(options, OpenCode);
+      const service = await serveOpenCode(options, {
+        make({ fetch, ...options }) {
+          return OpenCode.make({ ...options, fetch: async (url, init) => {
+            if (url.pathname === "/api/event") {
+              connection = new AbortController();
+              return fetch(url, { ...init, signal: AbortSignal.any([init.signal, connection.signal]) });
+            }
+            if (url.pathname.endsWith("/prompt") && init.method === "POST") writes++;
+            return fetch(url, init);
+          } });
+        },
+      });
       driver = await openCodeSession({ ...options, sessionId: source, fork: true }, service);
       const sessionID = driver.sessionId;
       assert.notEqual(sessionID, source);
       assert(driver.history.some(item => item.type === "text" && item.text === "local response"));
+      assert.deepEqual(driver.openCode.agents.map(agent => agent.id).sort(), ["build", "plan"]);
+      assert(driver.commands.some(item => item.name === "echoargs"));
+      assert.equal(driver.openCode.variant, null);
+      assert.equal(driver.openCode.limitScope, "thirdParty");
+      const send = (text, agent) => driver.prompt({ ...prompt, agent, content: [{ type: "text", text }] });
+      assert.equal(await Promise.race([send("/echoargs native", "plan"), timeout()]), "completed");
+      assert.equal((await service.client.session.get({ sessionID })).agent, "plan");
+      const commandHistory = (await service.client.message.list({ sessionID, order: "asc" })).data;
+      assert(commandHistory.some(item => item.type === "user" && item.text === "say native"));
+      compacting = true;
+      assert.equal(await Promise.race([send("/compact", "build"), timeout()]), "completed");
+      compacting = false;
+      assert(events.some(event => event.type === "compaction"));
+      assert.equal(writes, 0);
       await service.client.session.update({
         sessionID, permissions: [
           { action: "fixture_*", resource: "*", effect: "ask" },
@@ -586,6 +700,15 @@ if (process.env.LUMA_TEST_OPENCODE === "1") {
       assert.match(previews[0], /approved\.txt/);
       assert.match(previews[0], /\+verified/);
       assert.equal((await readFile(join(workspace, "approved.txt"), "utf8")).trim(), "verified");
+      const beforeDisconnect = events.length;
+      const beforeWrites = writes;
+      disconnectOnText = true;
+      assert.equal(await Promise.race([driver.prompt(prompt), timeout()]), "completed");
+      const recovered = events.slice(beforeDisconnect);
+      assert.equal(writes, beforeWrites + 1);
+      assert(recovered.some(event => event.type === "delivery" && event.state === "reconciling"));
+      assert.equal(recovered.filter(event => event.type === "text").map(event => event.text).join(""), "local response");
+      assert.equal(recovered.filter(event => event.type === "usage").length, 1);
       hold = true;
       const outcome = driver.prompt(prompt);
       assert.equal(await Promise.race([streaming.promise, outcome, timeout()]), "streaming");
@@ -595,6 +718,32 @@ if (process.env.LUMA_TEST_OPENCODE === "1") {
       }
       assert.equal(await Promise.race([replied.promise, outcome, timeout()]), "replied");
       assert.deepEqual(approvals, ["fixture_allow", "fixture_deny"]);
+      const otherDirectory = join(root, "other");
+      await mkdir(otherDirectory);
+      for (const directory of [workspace, otherDirectory]) {
+        const peer = await service.client.session.create({
+          location: { directory }, permissions: [{ action: "fixture_*", resource: "*", effect: "ask" }],
+        });
+        if (directory === workspace) assert.equal(peer.projectID, (await service.client.session.get({ sessionID })).projectID);
+        const approval = await service.client.permission.create({
+          sessionID: peer.id, action: "fixture_peer", resources: ["peer_marker"],
+        });
+        assert.equal(approval.effect, "ask");
+        await service.client.session.form.create({
+          sessionID: peer.id, title: "peer_marker", fields: [{ type: "string", key: "peer" }],
+        });
+        assert.equal((await service.client.permission.list({ sessionID: peer.id })).length, 1);
+        assert.equal((await service.client.session.form.list({ sessionID: peer.id })).length, 1);
+      }
+      const pending = await service.client.permission.create({
+        sessionID, action: "fixture_reconnect", resources: ["test"],
+      });
+      assert.equal(pending.effect, "ask");
+      assert.equal(await Promise.race([rediscovered.promise, outcome, timeout()]), "recovered");
+      assert.equal(confirmations.length, 2);
+      assert(confirmations[0].aborted);
+      assert(!approvals.includes("fixture_peer"));
+      assert(!JSON.stringify(events).includes("peer_marker"));
       const forms = service.client.session.form;
       const created = await forms.create({ sessionID, title: contactForm.title, fields: contactForm.fields });
       assert.equal(await Promise.race([answered.promise, outcome, timeout()]), "answered");
@@ -656,7 +805,7 @@ test("a slow first plugin scan does not consume the model activation window", as
 test("skill completion sends the provider skill ID without embedding its contents", async () => {
   const state = fixture();
   const driver = await state.open({});
-  assert.deepEqual(driver.commands, [{ name:"review", description:"Check a diff" }]);
+  assert(driver.commands.some(item => item.name === "review" && item.description === "Check a diff"));
   const pending = driver.prompt({ ...input, content: [{type:"text",text:"/review staged"}] });
   await state.submitted;
   assert.deepEqual(state.prompts[0].skills, [{id:"skill-review"}]);
@@ -1022,7 +1171,7 @@ test("same message and tool IDs in parent and child cannot cross-authorize or ov
   state.send("permission.asked", {
     sessionID: "ses_child", id: "same", source: child, action: "read", resources: ["child"],
   });
-  await flush();
+  await until(() => state.replies.length >= 2);
   assert.equal(state.replies.length, 2);
   assert(state.replies.every(reply => reply.decision === "once"));
   const tools = state.events.filter(event => event.type === "tool");
@@ -1073,8 +1222,9 @@ test("resumed OpenCode variant is visible and choosing default clears the prior 
   await state.client.session.switchModel({ model: high });
   const driver = await state.open({ sessionId: sessionID });
   context.after(() => driver.close());
-  assert.equal(driver.effort, "high");
-  const result = driver.prompt({ ...input, effort: null });
+  assert.equal(driver.openCode.variant, "high");
+  assert.equal(driver.effort, null);
+  const result = driver.prompt({ ...input, variant: null });
   await state.submitted;
   const selected = await state.client.session.get();
   state.start();
@@ -1096,4 +1246,653 @@ test("OpenCode replays native inline file bytes without dereferencing paths", as
   assert.equal(driver.history[0].content.at(-1).text,"caption");
   assert(!JSON.stringify(driver.history).includes("not-allowed"));
   await driver.close();
+});
+
+test("corrected final text and reasoning replace the exact streamed part", async context => {
+  const state = fixture();
+  const driver = await state.open();
+  context.after(() => driver.close());
+  const pending = driver.prompt(input);
+  await state.submitted;
+  state.start();
+  for (const kind of ["text", "reasoning"]) {
+    state.send("session." + kind + ".delta", { ...message, delta: "draft" });
+    state.send("session." + kind + ".ended", { ...message, text: kind === "text" ? "fixed" : "" });
+  }
+  state.send("session.execution.succeeded");
+  assert.equal(await pending, "completed");
+  const corrections = state.events.filter(event => event.type === "snapshot");
+  assert.deepEqual(corrections.map(({ id, text, thought }) => [id, text, thought]), [
+    ["msg_assistant:text:0", "fixed", false],
+    ["msg_assistant:thought:0", "", true],
+  ]);
+});
+
+test("long tool previews bound the payload and retain the result at the end", async context => {
+  const state = fixture();
+  const driver = await state.open();
+  context.after(() => driver.close());
+  const pending = driver.prompt(input);
+  await state.submitted;
+  state.start();
+  state.call("tool1", "bash");
+  state.send("session.tool.success", { ...message, id: "tool1",
+    content: [{ type: "text", text: "START" + "🧪".repeat(35000) + "TEST PASS" }] });
+  state.send("session.execution.succeeded");
+  assert.equal(await pending, "completed");
+  const preview = state.events.filter(event => event.type === "tool").at(-1).output;
+  assert(preview.length <= 65536 && preview.isWellFormed());
+  assert(preview.startsWith("START") && preview.includes("…") && preview.endsWith("TEST PASS"));
+});
+
+test("OpenCode distinguishes literal default, provider-specific speeds and resetting a variant", async context => {
+  const state = fixture();
+  state.server.version = "2.6.7";
+  const speed = { base: model.id, id: "long-batch", faster: false };
+  const primary = { ...model, modelID: "upstream", variants: [{ id: "default" }, { id: "unknown" }],
+    experimental: { defaultVariant: "unknown" } };
+  state.client.model.list = async () => ({ data: [
+    primary,
+    { ...model, id: "slow", experimental: { speed } },
+    { ...model, id: "fast", providerID: "other", experimental: { speed } },
+    { ...model, id: "unused", type: "video" },
+  ] });
+  state.client.agent.list = async () => ({ data: [
+    { id: "plan", name: "Plan", mode: "primary", hidden: false },
+    { id: "private", name: "Private", mode: "all", hidden: true },
+    { id: "child", name: "Child", mode: "subagent", hidden: false },
+  ] });
+  const submitted = [];
+  const driver = await state.open({ onSubmitted: id => submitted.push(id) });
+  context.after(() => driver.close());
+  assert.equal(driver.deferStart, true);
+  assert.equal(driver.models[0].modelID, "upstream");
+  assert.equal(driver.models[0].defaultVariant, "unknown");
+  assert.equal(driver.models[0].contextWindow, 8192);
+  assert.deepEqual(driver.models[1].speed, speed);
+  assert.equal(driver.models[2].speed, undefined);
+  assert.deepEqual(driver.openCode.agents, [{ id: "plan", name: "Plan" }]);
+  assert.equal(driver.models.length, 3);
+  for (const agent of ["private", "child", "missing"]) {
+    await assert.rejects(driver.prompt({ ...input, variant: "default", agent }));
+  }
+  assert.deepEqual(submitted, []);
+  const running = driver.prompt({ ...input, variant: "default", agent: "plan" });
+  await state.submitted;
+  assert.deepEqual(submitted, [state.prompts[0].id]);
+  assert.deepEqual(await state.client.session.get(), { ...session, agent: "plan", model: {
+    id: model.id, providerID: model.providerID, variant: "default",
+  } });
+  const confirmed = state.events.filter(event => event.type === "configuration").at(-1);
+  assert.equal(confirmed.variant, "default");
+  assert.equal(confirmed.state, "confirmed");
+  state.start();
+  state.send("session.execution.succeeded");
+  assert.equal(await running, "completed");
+});
+
+test("a partial Agent switch cannot submit the draft after a rejected model write", async context => {
+  const state = fixture();
+  const submitted = [];
+  state.client.session.switchModel = async () => { throw new Error("private"); };
+  const driver = await state.open({ onSubmitted: id => submitted.push(id) });
+  context.after(() => driver.close());
+  await assert.rejects(driver.prompt({ ...input, agent: "build" }));
+  assert.equal(state.prompts.length, 0);
+  assert.equal(submitted.length, 0);
+  const result = state.events.filter(event => event.type === "configuration").at(-1);
+  assert.equal(result.agent, "build");
+  assert.equal(result.variant, null);
+  assert.equal(result.state, "rejected");
+  assert(!state.server.signal.aborted);
+});
+
+test("a replaced patch or resource cannot reuse the user's decision", async context => {
+  for (const replacement of ["patch", "resource"]) {
+    const decision = Promise.withResolvers();
+    const state = await activeFixture(context, { approve: () => decision.promise });
+    const request = { sessionID, id: "replace", action: "edit", resources: ["file"],
+      metadata: { files: [{ file: "file", additions: 1, deletions: 0, patch: "+ok" }] } };
+    state.send("permission.asked", request);
+    await flush();
+    const changed = structuredClone(request);
+    if (replacement === "patch") changed.metadata.files[0].patch = "+different";
+    else changed.resources = ["another"];
+    state.permissions.set(sessionID + ":replace", changed);
+    decision.resolve(true);
+    await flush();
+    assert(!state.replies.some(reply => reply.decision === "once"));
+  }
+});
+
+test("a parent id alone does not admit another project's or an older child's activity", async context => {
+  const state = await activeFixture(context, { approve: () => assert.fail("foreign approval") });
+  for (const target of ["ses_foreign", "ses_old"]) {
+    state.send("session.created", { sessionID: target, parentID: sessionID, location: { directory: cwd } });
+    if (target === "ses_old") state.children.get(target).parentID = "ses_other";
+    else state.children.get(target).projectID = "elsewhere";
+    const child = { sessionID: target, assistantMessageID: "msg_child", model };
+    state.send("session.step.started", child);
+    const source = state.call("foreign", "read", child);
+    state.send("permission.asked", { sessionID: target, id: "permission", action: "read", resources: ["file"], source });
+  }
+  await flush();
+  assert(!state.events.some(event => event.type === "tool"));
+  assert.deepEqual(state.replies, []);
+});
+
+async function until(condition) {
+  for (let count = 0; count < 200; count++) {
+    if (condition()) return;
+    await delay(5);
+  }
+  assert.fail("Timed out waiting for OpenCode state");
+}
+
+test("gaps, duplicate connections and overflow catch up exactly once from the owned log", async context => {
+  for (const fault of ["gap", "reconnect", "overflow", "close"]) {
+    const notices = [], order = [];
+    const state = fixture();
+    const ide = {
+      name: "fixture_ide",
+      begin: ({ id }) => notices.push(["begin", id]),
+      suspend: () => notices.push(["suspend"]),
+      end: () => notices.push(["end"]),
+      close: async () => notices.push(["close"]),
+      observe: event => order.push("observe " + event.type),
+    };
+    const driver = await state.open({
+      connectIde: async () => ide, emit: event => {
+        state.events.push(event);
+        if (event.type === "tool") order.push("project " + event.raw.type);
+      },
+    });
+    context.after(() => driver.close());
+    assert(driver.capabilities.includes("ide-read"));
+    assert.equal(driver.openCode.ideToolName, ide.name);
+    const running = driver.prompt(input);
+    const outcome = Promise.allSettled([running]);
+    await state.submitted;
+    state.start();
+    state.call("visible", "fixture_ide");
+    state.send("session.tool.success", { ...message, id: "visible", content: [] });
+    state.send("session.text.delta", { ...message, delta: "initial" });
+    await flush();
+    const call = order.indexOf("observe session.tool.called");
+    assert(call > 0 && order[call - 1] === "project session.tool.called");
+    const hidden = { missing: true };
+    state.send("session.tool.input.started", { ...message, name: "fixture_ide", id: "missed" }, hidden);
+    state.send("session.tool.called", { ...message, id: "missed", input: {}, executed: false }, hidden);
+    state.send("session.tool.success", { ...message, id: "missed", content: [{ type: "text", text: "found" }] }, hidden);
+    state.send("session.text.ended", { ...message, text: "complete" }, hidden);
+    state.send("session.step.ended", { ...message, tokens, cost: 0.5 }, hidden);
+    if (fault === "close") state.disconnect();
+    else if (fault === "gap") state.send("session.renamed");
+    else state.send(fault === "reconnect" ? "server.connected" : "server.overflow");
+    await until(() => notices.filter(([name]) => name === "begin").length === 2);
+    state.send("session.execution.succeeded");
+    assert.equal((await outcome)[0].value, "completed");
+    assert.deepEqual(state.events.filter(event => event.type === "snapshot").map(event => event.text), ["complete"]);
+    assert.equal(state.events.filter(event => event.output === "found").length, 1);
+    assert.equal(order.filter(item => item === "observe session.tool.called").length, 1);
+    assert.deepEqual(notices.map(([name]) => name), ["begin", "suspend", "begin", "end"]);
+    assert.equal(state.prompts.length, 1);
+    assert(state.events.some(event => event.type === "delivery" && event.state === "reconciling"));
+    assert.equal(state.events.filter(event => event.type === "accounting" && event.costUsd === 0.5).length, 1);
+    await driver.close();
+    assert.deepEqual(notices.at(-1), ["close"]);
+  }
+});
+
+test("an HTTP acknowledgement is neither admission to the inbox nor proof of delivery", async context => {
+  const state = fixture();
+  const driver = await state.open();
+  context.after(() => driver.close());
+  const running = driver.prompt(input);
+  const status = () => state.events.filter(event => event.type === "delivery").map(event => event.state);
+  await state.submitted;
+  await flush();
+  const before = status();
+  const { id } = state.prompts[0];
+  state.send("session.inbox.enqueued", { inboxID: id });
+  state.send("session.execution.started");
+  await flush();
+  const queued = status();
+  state.send("session.inbox.delivered", { inboxID: id });
+  state.send("session.execution.succeeded");
+  assert.equal(await running, "completed");
+  assert.deepEqual(before, ["submitted"]);
+  assert.deepEqual(queued, ["submitted", "queued"]);
+  assert.deepEqual(status(), ["submitted", "queued", "delivered"]);
+});
+
+test("an undeclared default sentinel from OpenCode restores an empty variant", async context => {
+  const state = fixture();
+  await state.client.session.switchModel({ model: { providerID: model.providerID, id: model.id, variant: "default" } });
+  const driver = await state.open({ sessionId: sessionID });
+  context.after(() => driver.close());
+  assert.equal(driver.openCode.variant, null);
+  const running = driver.prompt({ ...input, variant: null });
+  await state.submitted;
+  state.start();
+  state.send("session.execution.succeeded");
+  assert.equal(await running, "completed");
+  assert.equal(state.calls.filter(call => call.providerID).length, 1);
+});
+
+test("a title gap restores only the unobserved, running root IDE call verified by history", async context => {
+  const begins = [];
+  const ide = {
+    name: "fixture_ide", begin: value => begins.push(value), suspend() {}, end() {}, observe() {}, async close() {},
+  };
+  const state = await activeFixture(context, { connectIde: async () => ide });
+  state.call("seen", ide.name);
+  await flush();
+  const id = state.prompts[0].id;
+  state.client.message.list = async () => ({ data: [
+    { type: "user", id, text: "fixture" },
+    { type: "assistant", id: message.assistantMessageID, model, content: [
+      { type: "tool", id: "seen", name: ide.name, state: { status: "completed", input: {}, content: [] } },
+      { type: "tool", id: "waiting", name: ide.name, executed: false, state: { status: "running", input: {} } },
+    ] },
+  ], cursor: {} });
+  const log = state.logs.get(sessionID);
+  state.client.session.log = async function* () {
+    yield { type: "log.synced", aggregateID: sessionID, seq: log.length - 1 };
+  };
+  state.send("session.usage.recorded", { tokens }, { missing: true });
+  state.send("session.renamed");
+  await until(() => begins.length === 2);
+  assert.deepEqual(begins[1].calls, [{ id: "waiting", name: ide.name, assistantMessageID: message.assistantMessageID, input: {} }]);
+  assert.equal(state.calls.filter(call => call === "subscribe").length, 1);
+  state.send("session.execution.succeeded");
+  assert.equal(await state.running, "completed");
+});
+
+test("an OpenCode title gap preserves a running code call's agent and input once without exposing results", async context => {
+  const begins = [];
+  const ide = {
+    name: "luma0123456789abcd_luma_project_overview_v1", codeName: "luma0123456789abcd_luma_code_v1",
+    begin: value => begins.push(value), suspend() {}, end() {}, observe() {}, async close() {},
+  };
+  const state = fixture();
+  const driver = await state.open({ connectIde: async () => ide });
+  const running = driver.prompt({ ...input, agent: "build" });
+  context.after(async () => {
+    await driver.close();
+    await Promise.allSettled([running]);
+  });
+  await state.submitted;
+  state.start();
+  const args = { action: "selection" };
+  const id = state.prompts[0].id;
+  state.client.message.list = async () => ({ data: [
+    { type: "user", id, text: "fixture" },
+    { type: "assistant", id: message.assistantMessageID, model, agent: "build", content: [
+      { type: "tool", id: "waiting", name: ide.codeName, executed: false, state: { status: "running", input: args } },
+    ] },
+  ], cursor: {} });
+  const log = state.logs.get(sessionID);
+  state.client.session.log = async function* () {
+    yield { type: "log.synced", aggregateID: sessionID, seq: log.length - 1 };
+  };
+  for (const count of [2, 3]) {
+    state.send("session.usage.recorded", { tokens }, { missing: true });
+    state.send("session.renamed");
+    await until(() => begins.length === count);
+  }
+  assert.equal(begins[1].agent, "build");
+  assert.deepEqual(begins[1].calls, [{
+    id: "waiting", name: ide.codeName, assistantMessageID: message.assistantMessageID, input: args, agent: "build",
+  }]);
+  assert.deepEqual(begins[2].calls, []);
+  state.send("session.tool.success", { ...message, id: "waiting", content: [{ type: "text", text: "private-marker" }] });
+  state.send("session.execution.succeeded");
+  assert.equal(await running, "completed");
+  assert.doesNotMatch(JSON.stringify(state.events), /private-marker/);
+});
+
+test("workspace limits require a supported, signed-in OpenCode integration and stable identity", async context => {
+  const meter = { percent: 45.5, resetsAt: 1770000000000, limited: false };
+  const budget = { limit: 24.5, spent: 6.25, per: "set", scope: "combined", coverage: "models", shared: true,
+    resetsAt: 1780000000000 };
+  for (const scenario of ["available", "thirdParty", "null", "unauthorized", "unsupported", "switched", "malformed"]) {
+    const state = fixture();
+    const providerID = scenario === "thirdParty" ? "fixture" : "opencode-go";
+    const selected = { ...model, providerID };
+    const location = { directory: cwd };
+    if (scenario === "unsupported") state.server.version = "2.5.0";
+    state.client.model.list = async () => ({ location, data: [selected] });
+    state.client.model.default = async () => ({ location, data: selected });
+    let identity = "sensitive-marker";
+    state.client.integration = { get: async () => ({ location, data: { id: providerID, connections:
+      scenario === "unauthorized" ? [] : [{ type: "credential", id: identity, method: "oauth" }] } }) };
+    let reads = 0;
+    state.client.usage = { limits: async () => {
+      reads++;
+      if (scenario === "switched") identity += "changed";
+      return { location, data: scenario === "null" ? null : {
+        workspace: { id: "sensitive-marker", usageURL: "sensitive-marker" },
+        go: { rolling: meter, weekly: meter, monthly: scenario === "malformed" ? { ...meter, percent: -1 } : meter },
+        budgets: [{ ...budget, id: "sensitive-marker", models: [{ name: "sensitive-marker" }] }],
+      } };
+    } };
+    const driver = await state.open();
+    context.after(() => driver.close());
+    const { limitScope, limits } = driver.openCode;
+    assert(!JSON.stringify(driver.openCode).includes("sensitive-marker"));
+    if (["thirdParty", "unsupported", "unauthorized"].includes(scenario)) {
+      assert.equal(limitScope, scenario);
+      assert.equal(reads, 0);
+    } else {
+      assert.equal(reads, 1);
+    }
+    if (scenario === "available") {
+      assert.equal(limitScope, "workspace");
+      assert.deepEqual(limits, { go: { rolling: meter, weekly: meter, monthly: meter }, budgets: [budget] });
+      const running = driver.prompt({ ...input, model: driver.model });
+      await state.submitted;
+      state.start();
+      state.send("session.step.ended", { ...message, tokens, cost: 0.01 });
+      state.send("session.execution.succeeded");
+      assert.equal(await running, "completed");
+      const accounting = state.events.filter(event => event.type === "accounting");
+      assert.equal(accounting[0].costUsd, 0.01);
+      assert.equal(accounting[0].cacheRead, 1);
+      assert.equal(accounting[0].cacheWrite, 2);
+      assert.equal(accounting[0].reasoning, 3);
+      assert.deepEqual(accounting.at(-1).limits, limits);
+      assert.equal(reads, 3);
+    } else {
+      assert.equal(limits, null);
+    }
+  }
+});
+
+test("slash collisions require an explicit command or skill, never fall through to free text", async context => {
+  const state = fixture();
+  state.client.command.list = async () => ({ data: [{ name: "review", description: "Native review" }] });
+  const command = Promise.withResolvers();
+  state.client.session.command = async payload => { command.resolve(payload); };
+  const driver = await state.open();
+  context.after(() => driver.close());
+  const send = text => driver.prompt({ ...input, content: [{ type: "text", text }] });
+  assert.deepEqual(driver.commands.map(item => item.name).sort(), ["command:review", "compact", "skill:review"]);
+  await assert.rejects(send("/review files"));
+  assert.equal(state.prompts.length, 0);
+  const running = send("/command:review   files");
+  assert.deepEqual(await command.promise, { sessionID, name: "review", text: "files", files: [] });
+  state.send("session.inbox.enqueued", { inboxID: "msg_command", item: { type: "user" } });
+  state.send("session.execution.started");
+  state.send("session.inbox.delivered", { inboxID: "msg_command" });
+  state.send("session.execution.succeeded");
+  assert.equal(await running, "completed");
+  const skill = send("/skill:review files");
+  await state.submitted;
+  assert.deepEqual(state.prompts[0].skills, [{ id: "skill-review" }]);
+  state.start();
+  state.send("session.execution.succeeded");
+  assert.equal(await skill, "completed");
+});
+
+test("disconnect suspends forms without cancelling them, stale answers cannot race rediscovery", async context => {
+  const confirmations = [];
+  const state = await activeFixture(context, {
+    async ask(_, signal) {
+      const result = Promise.withResolvers();
+      confirmations.push({ signal, ...result });
+      return result.promise;
+    },
+  });
+  const form = { sessionID, id: "frm_disconnect", title: "Question", fields: [{ key: "choice", type: "boolean" }] };
+  state.send("form.created", { form });
+  await until(() => confirmations.length === 1);
+  state.disconnect();
+  await until(() => confirmations.length === 2);
+  assert(confirmations[0].signal.aborted);
+  assert(!state.calls.some(call => call.formID === form.id));
+  confirmations[0].resolve(accepted({ choice: false }));
+  confirmations[1].resolve(accepted({ choice: true }));
+  await until(() => state.answers.length > 0);
+  assert.deepEqual(state.answers, [{ sessionID, formID: form.id, answer: { choice: true } }]);
+  state.send("session.execution.succeeded");
+  assert.equal(await state.running, "completed");
+});
+
+test("wrong location, project or aggregate never supplies text or authority, a real move invalidates the driver", async context => {
+  const state = await activeFixture(context);
+  const outcome = Promise.allSettled([state.running]);
+  for (const event of [
+    { location: { directory: dirname(cwd) } },
+    { durable: { aggregateID: "ses_elsewhere", seq: 1 } },
+  ]) {
+    state.send("session.text.delta", { ...message, delta: "sensitive-marker" }, event);
+  }
+  state.send("session.text.delta", { ...message, projectID: "elsewhere", delta: "sensitive-marker" });
+  state.send("session.moved", { location: { directory: dirname(cwd) }, projectID: "other" });
+  await flush();
+  const moved = state.server.signal.aborted;
+  if (!moved) await state.driver.close();
+  await outcome;
+  assert.equal(moved, true);
+  assert(!JSON.stringify(state.events).includes("sensitive-marker"));
+});
+
+test("an expired or changed identity revokes IDE capability and never repeats a write", async context => {
+  const notices = [];
+  const state = await activeFixture(context, {
+    connectIde: async () => ({
+      name: "fixture_ide", begin() {}, observe() {}, suspend: () => notices.push("suspend"),
+      end: () => notices.push("end"), close: async () => notices.push("close"),
+    }),
+  });
+  state.send("credential.switched", { integrationID: model.providerID, credentialID: "sensitive-marker" });
+  await assert.rejects(state.running);
+  assert.deepEqual(notices, ["suspend", "end", "close"]);
+  assert.equal(state.events.filter(event => event.type === "accounting").at(-1).limits, null);
+  assert.equal(state.prompts.length, 1);
+  assert(!JSON.stringify(state.events).includes("sensitive-marker"));
+});
+
+test("a delivered message can reach the terminal state while disconnected even if log only has a watermark", async context => {
+  const state = await activeFixture(context);
+  const id = state.prompts[0].id;
+  const assistant = { type: "assistant", id: message.assistantMessageID, model,
+    content: [{ type: "text", text: "restored text" }] };
+  const history = [{ type: "user", id, text: "hello" }, assistant];
+  state.client.message.list = async () => ({ data: history, cursor: {} });
+  state.client.session.log = async function* () {
+    yield { type: "log.synced", aggregateID: sessionID, seq: state.logs.get(sessionID).length - 1 };
+  };
+  state.send("session.text.ended", { ...message, text: "restored text" }, { missing: true });
+  state.send("session.renamed");
+  await until(() => state.events.filter(event => event.state === "delivered").length > 1);
+  state.send("session.step.ended", { ...message, tokens });
+  state.send("session.execution.succeeded");
+  assert.equal(await state.running, "completed");
+  assert.equal(state.events.filter(event => event.type === "text").map(event => event.text).join(""), "restored text");
+});
+
+test("unexpected log markers cannot complete a task and no prompt is replayed", async context => {
+  const state = await activeFixture(context);
+  state.client.session.log = async function* () {
+    yield { type: "log.synced", aggregateID: "ses_other", seq: 123 };
+  };
+  state.send("session.step.ended", { ...message, tokens }, { missing: true });
+  state.send("session.execution.succeeded");
+  await assert.rejects(state.running);
+  assert.equal(state.prompts.length, 1);
+  assert.equal(state.events.filter(event => event.type === "delivery").at(-1).state, "unconfirmed");
+});
+
+test("slow event cleanup cannot leave approvals, forms or IDE reads live after a gap, terminal or identity error", async context => {
+  for (const fault of ["close", "server.connected", "server.overflow", "session.execution.succeeded",
+    "credential.switched", "session.moved"]) {
+    const state = fixture();
+    const returning = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const decision = Promise.withResolvers();
+    const answer = Promise.withResolvers();
+    const signals = [], notices = [];
+    const subscribe = state.client.event.subscribe;
+    state.client.event.subscribe = options => {
+      const iterator = subscribe(options)[Symbol.asyncIterator]();
+      return {
+        [Symbol.asyncIterator]() { return this; },
+        next: () => iterator.next(),
+        async return() {
+          returning.resolve();
+          await release.promise;
+          return iterator.return();
+        },
+      };
+    };
+    const driver = await state.open({
+      approve: (_, signal) => { signals.push(signal); return decision.promise; },
+      ask: (_, signal) => { signals.push(signal); return answer.promise; },
+      connectIde: async () => ({
+        name: "fixture_ide", begin: () => notices.push("begin"), observe() {},
+        suspend: () => notices.push("suspend"), end: () => notices.push("end"), async close() {},
+      }),
+    });
+    const result = Promise.allSettled([driver.prompt(input)]);
+    context.after(async () => {
+      release.resolve();
+      await driver.close();
+      await result;
+    });
+    await state.submitted;
+    state.start();
+    state.send("permission.asked", { id: "slow", action: "read", resources: ["fixture"] });
+    state.send("form.created", { form: {
+      id: "frm_slow", sessionID, title: "Question", fields: [{ type: "boolean", key: "choice" }],
+    } });
+    await until(() => signals.length === 2);
+    if (fault === "close") state.disconnect();
+    else state.send(fault, { integrationID: model.providerID });
+    await returning.promise;
+    decision.resolve(true);
+    answer.resolve(accepted({ choice: true }));
+    await flush();
+    assert(signals.every(signal => signal.aborted), fault);
+    assert.equal(notices.at(-1), fault === "session.execution.succeeded" ? "end" : "suspend", fault);
+    assert.deepEqual(state.answers, []);
+    assert.deepEqual(state.replies, []);
+    assert(!state.calls.some(call => call.formID === "frm_slow"));
+    state.forms.clear();
+    state.permissions.clear();
+    release.resolve();
+    if (["credential.switched", "session.moved"].includes(fault)) {
+      assert.equal((await result)[0].status, "rejected");
+      assert.equal(state.calls.filter(call => call === "subscribe").length, 1);
+    } else {
+      if (fault !== "session.execution.succeeded") {
+        await until(() => notices.filter(item => item === "begin").length === 2);
+        state.send("session.execution.succeeded");
+      }
+      assert.equal((await result)[0].value, "completed");
+    }
+  }
+});
+
+test("a live root step ending without a tool result deactivates the IDE call immediately", async context => {
+  for (const type of ["session.step.ended", "session.step.failed"]) {
+    const observed = [];
+    const state = await activeFixture(context, {
+      connectIde: async () => ({
+        name: "fixture_ide", begin() {}, suspend() {}, end() {}, async close() {},
+        observe: event => observed.push(event),
+      }),
+    });
+    state.call("fixture_ide_call", "fixture_ide");
+    state.send(type, { ...message, sessionID: "ses_other" });
+    const terminal = state.send(type, { ...message });
+    await flush();
+    assert.deepEqual(observed.filter(event => event.type === type), [terminal]);
+    state.send("session.execution.succeeded");
+    assert.equal(await state.running, "completed");
+  }
+});
+
+test("public identity changes before submission and on both sides of a disconnected snapshot cannot inherit a turn", async context => {
+  for (const change of ["before", "disconnected", "during", "removed", "expired"]) {
+    const state = fixture();
+    const notices = [], submissions = [];
+    let connection = { type: "credential", method: "oauth", id: "private-id", experimental: { identity: "private-account" } };
+    state.client.integration = { get: async ({ location, integrationID }) => ({
+      location, data: { id: integrationID, connections: connection ? [connection] : [] },
+    }) };
+    state.client.credential = { list: () => assert.fail("credential values must never be requested") };
+    const driver = await state.open({
+      onSubmitted: id => submissions.push(id),
+      connectIde: async () => ({
+        name: "fixture_ide", begin: () => notices.push("begin"), observe() {},
+        suspend: () => notices.push("suspend"), end() {}, async close() {},
+      }),
+    });
+    if (change === "before") connection = { ...connection, id: "new-id" };
+    const outcome = Promise.allSettled([driver.prompt(input)]);
+    context.after(async () => { await driver.close(); await outcome; });
+    await Promise.race([state.submitted, outcome]);
+    if (change === "before") {
+      assert.deepEqual(submissions, []);
+    } else {
+      state.start();
+      await flush();
+      if (change === "disconnected") connection = { ...connection, id: "new-id" };
+      if (change === "removed") connection = undefined;
+      if (change === "expired") connection = { ...connection, status: { status: "needs_auth" } };
+      if (change === "during") state.client.permission.list = async () => {
+        connection = { ...connection, experimental: { identity: "new-account" } };
+        return [];
+      };
+      state.disconnect();
+      await until(() => state.server.signal.aborted || notices.filter(value => value === "begin").length > 1);
+      assert.equal(notices.filter(value => value === "begin").length, 1);
+      assert.equal(state.calls.filter(call => call === "subscribe").length, 2);
+      assert.equal(submissions.length, 1);
+    }
+    assert.equal((await outcome)[0].status, "rejected");
+    assert.equal(state.server.signal.aborted, true);
+    assert.equal(state.events.filter(event => event.type === "accounting").at(-1).limitScope, "unauthorized");
+    assert(!/private-id|private-account|new-account|new-id/.test(JSON.stringify(state.events)));
+  }
+});
+
+test("a refused submission or subscription cannot be retried as a network gap", async context => {
+  for (const error of [{ _tag: "UnauthorizedError" }, { _tag: "ForbiddenError" }]) {
+    for (const channel of ["submit", "subscribe"]) {
+      const state = fixture();
+      let requests = 0;
+      if (channel === "submit") {
+        state.client.session.prompt = async () => { requests++; throw error; };
+      } else {
+        state.client.event.subscribe = () => ({
+          async *[Symbol.asyncIterator]() { requests++; throw error; },
+        });
+      }
+      const driver = await state.open();
+      context.after(() => driver.close());
+      await assert.rejects(driver.prompt(input));
+      assert.equal(requests, 1);
+      assert.equal(state.calls.filter(call => call === "subscribe").length, channel === "submit" ? 1 : 0);
+      assert.equal(state.server.signal.aborted, true);
+      assert.equal(state.events.filter(event => event.type === "accounting").at(-1).limits, null);
+    }
+  }
+});
+
+test("borrowed OpenCode services are never stopped or given a temporary MCP registration", async () => {
+  const state = fixture();
+  state.server.owned = false;
+  let registrations = 0;
+  const driver = await state.open({ connectIde() { registrations++; } });
+  await driver.close();
+  assert.equal(registrations, 0);
+  assert.equal(state.server.signal.aborted, false);
+  await diagnose({ cwd }, state.server);
+  assert.equal(state.server.signal.aborted, false);
+  await assert.rejects(state.open({ sessionId: "invalid" }));
+  assert.equal(state.server.signal.aborted, false);
+  await state.server.close();
 });

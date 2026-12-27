@@ -34,7 +34,9 @@ anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
 client.workspace = true
+clock.workspace = true
 collections.workspace = true
+diffy.workspace = true
 env_logger = { workspace = true, optional = true }
 feature_flags.workspace = true
 fs.workspace = true
@@ -44,12 +46,15 @@ gpui_tokio = { workspace = true, optional = true }
 http_client.workspace = true
 image.workspace = true
 indoc = { workspace = true, optional = true }
+language.workspace = true
 language_model.workspace = true
 log.workspace = true
+lsp.workspace = true
 managed_resources.workspace = true
 node_runtime.workspace = true
 paths.workspace = true
 project.workspace = true
+regex.workspace = true
 release_channel.workspace = true
 remote.workspace = true
 reqwest_client = { workspace = true, optional = true }
@@ -57,23 +62,28 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true
+sha2.workspace = true
 smol.workspace = true
+sysinfo.workspace = true
 task.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 ui.workspace = true
+url.workspace = true
 terminal.workspace = true
+text.workspace = true
 uuid.workspace = true
 util.workspace = true
 watch.workspace = true
 which.workspace = true
-zed_credentials_provider.workspace = true
+worktree.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]
 client = { workspace = true, features = ["test-support"] }
+dap.workspace = true
 env_logger.workspace = true
 fs.workspace = true
 

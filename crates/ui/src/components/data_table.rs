@@ -58,6 +58,10 @@ impl ResizableColumnsState {
         self.widths.cols()
     }
 
+    pub fn widths(&self) -> &[AbsoluteLength] {
+        self.widths.as_slice()
+    }
+
     pub fn resize_behavior(&self) -> &TableRow<TableResizeBehavior> {
         &self.resize_behavior
     }
@@ -371,6 +375,7 @@ pub struct Table {
     /// Optional per-column visibility mask. When set, it overrides any filter derived from the
     /// column width config. Columns whose entry is `true` are hidden.
     column_filter: Option<TableRow<bool>>,
+    column_window: Option<Range<usize>>,
 }
 
 impl Table {
@@ -391,7 +396,16 @@ impl Table {
             column_width_config: ColumnWidthConfig::auto(),
             pinned_cols: 0,
             column_filter: None,
+            column_window: None,
         }
+    }
+
+    /// For an independently resizable table, pass pinned cells, then the visible
+    /// range of the original width array, with one empty spacer for each omitted
+    /// run on either side. Resize handles still refer to the original columns.
+    pub fn column_window(mut self, range: Range<usize>) -> Self {
+        self.column_window = Some(range);
+        self
     }
 
     /// Sets a per-column visibility mask. Columns whose entry is `true` are filtered out (hidden).
@@ -939,6 +953,7 @@ fn build_resize_dividers(
     resize_behavior: &TableRow<TableResizeBehavior>,
     range: Range<usize>,
     interactive: bool,
+    visible: Option<&Range<usize>>,
     rem_size: Pixels,
     window: &mut Window,
     cx: &mut App,
@@ -950,6 +965,10 @@ fn build_resize_dividers(
 
     for col_idx in range {
         accumulated = accumulated + widths[col_idx].to_pixels(rem_size);
+
+        if visible.is_some_and(|visible| !visible.contains(&col_idx)) {
+            continue;
+        }
 
         // Add a resize divider after every column, including the last.
         // For the last column the divider is pulled 1px inward so it isn't clipped
@@ -988,6 +1007,7 @@ fn render_resize_handles_resizable(
     columns_state: &Entity<ResizableColumnsState>,
     pinned_cols: usize,
     h_scroll_handle: Option<&ScrollHandle>,
+    visible: Option<&Range<usize>>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -1006,6 +1026,7 @@ fn render_resize_handles_resizable(
             &resize_behavior,
             0..n_cols,
             true,
+            None,
             rem_size,
             window,
             cx,
@@ -1030,6 +1051,7 @@ fn render_resize_handles_resizable(
         &resize_behavior,
         0..pinned_cols,
         false,
+        None,
         rem_size,
         window,
         cx,
@@ -1049,6 +1071,7 @@ fn render_resize_handles_resizable(
         &resize_behavior,
         pinned_cols..n_cols,
         true,
+        visible,
         rem_size,
         window,
         cx,
@@ -1108,7 +1131,36 @@ impl RenderOnce for Table {
             None
         };
 
-        let table_context = TableRenderContext::new(&self, h_scroll_handle.clone(), cx);
+        let mut table_context = TableRenderContext::new(&self, h_scroll_handle.clone(), cx);
+        if let Some(range) = &self.column_window
+            && let ColumnWidthConfig::Resizable(state) = &self.column_width_config
+        {
+            let widths = state.read(cx).widths();
+            let spacer = |run: &[AbsoluteLength]| {
+                Length::from(run.iter().fold(px(0.), |total, width| {
+                    total + width.to_pixels(window.rem_size())
+                }))
+            };
+            let mut projected = Vec::with_capacity(self.cols);
+            if let (Some(pinned), Some(before), Some(visible), Some(after)) = (
+                widths.get(..pinned_cols),
+                widths.get(pinned_cols..range.start),
+                widths.get(range.clone()),
+                widths.get(range.end..),
+            ) {
+                projected.extend(pinned.iter().copied().map(Length::from));
+                if !before.is_empty() {
+                    projected.push(spacer(before));
+                }
+                projected.extend(visible.iter().copied().map(Length::from));
+                if !after.is_empty() {
+                    projected.push(spacer(after));
+                }
+                if projected.len() == self.cols {
+                    table_context.column_widths = Some(projected.into_table_row(self.cols));
+                }
+            }
+        }
 
         let header_resize_info =
             interaction_state
@@ -1117,9 +1169,10 @@ impl RenderOnce for Table {
                     ColumnWidthConfig::Redistributable { columns_state, .. } => {
                         Some(HeaderResizeInfo::from_redistributable(columns_state, cx))
                     }
-                    ColumnWidthConfig::Resizable(entity) => {
-                        Some(HeaderResizeInfo::from_resizable(entity, cx))
-                    }
+                    ColumnWidthConfig::Resizable(entity) => self
+                        .column_window
+                        .is_none()
+                        .then(|| HeaderResizeInfo::from_resizable(entity, cx)),
                     _ => None,
                 });
 
@@ -1163,6 +1216,7 @@ impl RenderOnce for Table {
                             entity,
                             pinned_cols,
                             h_scroll_handle.as_ref(),
+                            self.column_window.as_ref(),
                             window,
                             cx,
                         )),

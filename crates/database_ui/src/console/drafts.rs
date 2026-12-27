@@ -300,37 +300,67 @@ fn entries(menu: ContextMenu, view: WeakEntity<Console>, managed: bool) -> Conte
             ContextMenuEntry::new(t("Rename query…"))
                 .icon(IconName::Pencil)
                 .handler(move |window, cx| {
-                    let rename = rename.clone();
-                    window.defer(cx, move |window, cx| {
-                        let Some(view) = rename.upgrade() else { return };
-                        let Some(workspace) = view.read(cx).panel.read(cx).workspace.upgrade()
-                        else {
-                            return;
-                        };
-                        workspace.update(cx, |workspace, cx| {
-                            workspace.toggle_modal(window, cx, |window, cx| {
-                                let name = view.read(cx).query_name.clone().unwrap_or_default();
-                                let input = cx.new(|cx| {
-                                    let mut editor = Editor::single_line(window, cx);
-                                    editor.set_text(name, window, cx);
-                                    editor.set_placeholder_text(t("Query"), window, cx);
-                                    editor.set_show_edit_predictions(Some(false), window, cx);
-                                    editor
-                                });
-                                Rename {
-                                    input,
-                                    target: rename,
-                                    invalid: false,
-                                }
-                            })
-                        });
-                    });
+                    rename_dialog(rename.clone(), None, window, cx);
                 }),
         )
     })
 }
 
+pub(super) fn rename_result(
+    target: WeakEntity<Console>,
+    id: usize,
+    label: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    rename_dialog(target, Some((id, label)), window, cx);
+}
+
+fn rename_dialog(
+    target: WeakEntity<Console>,
+    result: Option<(usize, String)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.defer(cx, move |window, cx| {
+        let Some(view) = target.upgrade() else { return };
+        let Some(workspace) = view.read(cx).panel.read(cx).workspace.upgrade() else {
+            return;
+        };
+        let (result_id, name) = match result {
+            Some((id, name)) => (Some(id), name),
+            None => (None, view.read(cx).query_name.clone().unwrap_or_default()),
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                let input = cx.new(|cx| {
+                    let mut editor = Editor::single_line(window, cx);
+                    editor.set_text(name, window, cx);
+                    editor.set_placeholder_text(
+                        if result_id.is_some() {
+                            t("Results")
+                        } else {
+                            t("Query")
+                        },
+                        window,
+                        cx,
+                    );
+                    editor.set_show_edit_predictions(Some(false), window, cx);
+                    editor
+                });
+                Rename {
+                    input,
+                    target,
+                    result_id,
+                    invalid: false,
+                }
+            })
+        });
+    });
+}
+
 struct Rename {
+    result_id: Option<usize>,
     input: Entity<Editor>,
     target: WeakEntity<Console>,
     invalid: bool,
@@ -347,8 +377,13 @@ impl Rename {
         self.target
             .update(cx, |view, cx| {
                 let name = name.trim();
-                view.query_name = (!name.is_empty()).then(|| name.to_owned());
-                cx.notify();
+                let name = (!name.is_empty()).then(|| name.to_owned());
+                if let Some(id) = self.result_id {
+                    view.rename_result(id, name, cx);
+                } else {
+                    view.query_name = name;
+                    cx.notify();
+                }
             })
             .log_err();
         cx.emit(DismissEvent);
@@ -373,7 +408,14 @@ impl Render for Rename {
             .gap_2()
             .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| this.confirm(cx)))
             .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
-            .child(Label::new(t("Rename query…")).weight(gpui::FontWeight::MEDIUM))
+            .child(
+                Label::new(if self.result_id.is_some() {
+                    t("Rename result…")
+                } else {
+                    t("Rename query…")
+                })
+                .weight(gpui::FontWeight::MEDIUM),
+            )
             .child(h_flex().child(crate::connection::input(&self.input, cx)))
             .when(self.invalid, |body| {
                 body.child(Label::new(t("Enter a name of up to 80 characters")).color(Color::Error))

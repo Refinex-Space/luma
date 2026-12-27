@@ -1,3 +1,5 @@
+mod rebase;
+
 use crate::{commit_view::CommitView, create_tag_at_commit};
 use git::Oid;
 use gpui::{
@@ -33,7 +35,7 @@ pub(crate) struct CommitContextMenuData {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommitContextMenuSource {
-    GitGraph,
+    GitGraph { compare_from: Option<Oid> },
     GitPanel,
 }
 
@@ -49,9 +51,19 @@ pub(crate) fn commit_context_menu(
     cx: &mut App,
 ) -> Entity<ContextMenu> {
     let sha = commit.sha;
+    let compare_from = match source {
+        CommitContextMenuSource::GitGraph { compare_from } => compare_from,
+        CommitContextMenuSource::GitPanel => None,
+    };
     let sha_short = sha.display_short();
     let cherry_pick =
         crate::branch_actions::cherry_pick_entry(&workspace, repository.as_ref(), sha, cx);
+    let rebase_entries = match source {
+        CommitContextMenuSource::GitGraph { .. } => {
+            rebase::entries(&workspace, repository.as_ref(), sha, cx)
+        }
+        CommitContextMenuSource::GitPanel => Vec::new(),
+    };
     let git_tasks = git_context_menu_tasks(
         git_task_context(&repository, sha, ref_name.as_deref(), cx),
         &workspace,
@@ -97,6 +109,20 @@ pub(crate) fn commit_context_menu(
                         cx,
                     );
                 }
+            })
+            .when_some(compare_from, |menu, base| {
+                let repo = repository.clone();
+                let workspace = workspace.clone();
+                let label = if ui::is_chinese() {
+                    format!("从 {} 比较到 {}", base.display_short(), sha.display_short())
+                } else {
+                    format!("Compare {} → {}", base.display_short(), sha.display_short())
+                };
+                menu.entry(label, None, move |window, cx| {
+                    if let Some(repo) = repo.clone() {
+                        CommitView::compare(base, sha, repo, workspace.clone(), window, cx);
+                    }
+                })
             })
             .entry(
                 ui::t("Copy SHA"),
@@ -151,6 +177,11 @@ pub(crate) fn commit_context_menu(
                 })
             })
             .when_some(cherry_pick, |menu, entry| menu.item(entry))
+            .map(|menu| {
+                rebase_entries
+                    .into_iter()
+                    .fold(menu, |menu, entry| menu.item(entry))
+            })
             .entry(ui::t("Create Tag…"), None, {
                 let repository = repository.clone();
                 let workspace = workspace.clone();

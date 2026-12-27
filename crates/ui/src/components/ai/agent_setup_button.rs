@@ -67,8 +67,8 @@ impl Component for AgentSetupButton {
         single_example(
             "Default",
             AgentSetupButton::new("preview")
-                .icon(Icon::new(IconName::LumaAgent))
-                .name("Luma Agent")
+                .icon(Icon::new(IconName::Sparkle))
+                .name("Codex")
                 .into_any_element(),
         )
         .into_any_element()

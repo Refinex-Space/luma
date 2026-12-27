@@ -1,6 +1,9 @@
 use super::DatabasePanel;
-use agent_ui::{AgentPanel, ConversationView, ExternalDatabaseDraft};
-use database_core::{Engine, Operation, Page, Source};
+use agent_ui::{
+    AgentPanel, ConversationView, ExternalDatabaseDraft,
+    resources::{self, Group},
+};
+use database_core::{Engine, Grant, Operation, Page, Source};
 use gpui::{App, Entity, PromptLevel, Window};
 use serde_json::json;
 use ui::t;
@@ -48,25 +51,32 @@ fn schema(engine: Engine, object: &str, page: Page) -> Option<String> {
             "limited": summary.get("limited")?,
         }
     });
-    Some(format!("\n\n{data}\n"))
+    resources::safe_value(&data)
+        .then(|| format!("\n\n{data}\n"))
+        .filter(|text| resources::safe(text))
 }
 
 struct Recipient {
     workspace: Entity<Workspace>,
     conversation: Entity<ConversationView>,
     draft: ExternalDatabaseDraft,
+    thread: gpui::EntityId,
     session: Uuid,
     revision: Uuid,
+    generation: Option<Uuid>,
 }
 
 impl Recipient {
     fn capture(panel: &Entity<DatabasePanel>, source: &Source, cx: &App) -> Option<Self> {
-        if source.production || !source.engine.is_sql() {
+        if source.production {
             return None;
         }
         let state = panel.read(cx);
         let workspace = state.workspace.upgrade()?;
         let (session, _) = state.session(source).ok()?;
+        if !session.target_is_current() {
+            return None;
+        }
         let revision = state.tree_connection(source)?.revision;
         if workspace.read(cx).panel::<DatabasePanel>(cx)?.entity_id() != panel.entity_id() {
             return None;
@@ -75,6 +85,7 @@ impl Recipient {
         if !agent.read(cx).enabled(cx) {
             return None;
         }
+        let thread = agent.read(cx).active_agent_thread(cx)?.entity_id();
         let conversation = agent.read(cx).active_conversation_view()?.clone();
         let draft = conversation
             .read(cx)
@@ -83,8 +94,10 @@ impl Recipient {
             workspace,
             conversation,
             draft,
+            thread,
             session: session.id,
             revision,
+            generation: state.active_generation(source.id),
         })
     }
 
@@ -92,15 +105,224 @@ impl Recipient {
         Self::capture(panel, source, cx).is_some_and(|target| {
             target.workspace == self.workspace
                 && target.conversation == self.conversation
+                && target.thread == self.thread
                 && target.draft == self.draft
                 && target.session == self.session
                 && target.revision == self.revision
+                && target.generation == self.generation
         })
+    }
+
+    fn append(self, text: &str, window: &mut Window, cx: &mut App) {
+        let result = self.conversation.update(cx, |view, cx| {
+            view.append_external_database_schema(&self.workspace, self.draft, text, window, cx)
+        });
+        if result.is_ok() {
+            self.workspace.update(cx, |workspace, cx| {
+                workspace.focus_panel::<AgentPanel>(window, cx);
+            });
+        } else {
+            notify(
+                t("The data source or external draft changed. Preview again."),
+                window,
+                cx,
+            );
+        }
     }
 }
 
 fn notify(message: &str, window: &mut Window, cx: &mut App) {
     drop(window.prompt(PromptLevel::Info, message, None, &[t("OK")], cx));
+}
+
+pub(super) fn shareable_error(diagnostic: &str) -> Option<&'static str> {
+    [
+        t("Database operation failed. Check object, permissions and syntax"),
+        t("Syntax error. Check the database dialect"),
+        t("Database permission denied"),
+        t("Database timed out. Server work may continue"),
+        t("Invalid SQL syntax"),
+        t("Write outcome unknown. Refresh before retrying"),
+        t("Check the filter value and column type"),
+        t("Results changed. Run the query again."),
+    ]
+    .into_iter()
+    .find(|message| *message == diagnostic)
+}
+
+impl DatabasePanel {
+    pub(super) fn attach(
+        panel: Entity<Self>,
+        source: &Source,
+        operation: &Operation,
+        page: Option<&Page>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        Self::attach_review(panel, source, operation, page, None, window, cx)
+    }
+
+    pub(super) fn attach_error(
+        panel: Entity<Self>,
+        source: &Source,
+        diagnostic: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // Only known, localized diagnostics are shareable. Arbitrary driver
+        // messages can contain a server, a path, a login, or a fragment of SQL.
+        if let Some(message) = shareable_error(diagnostic) {
+            Self::attach_review(
+                panel,
+                source,
+                &Operation::Test,
+                None,
+                Some(message),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn attach_review(
+        panel: Entity<Self>,
+        source: &Source,
+        operation: &Operation,
+        page: Option<&Page>,
+        diagnostic: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(recipient) = Recipient::capture(&panel, source, cx) else {
+            notify(
+                t("Open an editable Agent conversation in this trusted local workspace."),
+                window,
+                cx,
+            );
+            return;
+        };
+        let requires_data = diagnostic.is_some()
+            || page.is_some()
+            || matches!(operation, Operation::Query(_))
+            || source.engine == Engine::Redis;
+        let Some(share) = panel
+            .read(cx)
+            .share_for(source, recipient.thread)
+            .filter(|share| {
+                share.target.is_current(cx)
+                    && (!requires_data || share.session.grant() == Grant::Data)
+            })
+        else {
+            notify(t("Share access in the Database panel first"), window, cx);
+            return;
+        };
+        let target = share.target.clone();
+        let operation_name = match operation {
+            _ if page.is_some() || diagnostic.is_some() => "ReadResult",
+            Operation::Describe(_) => "Describe",
+            Operation::Browse { .. } => "Browse",
+            Operation::Query(_) => "Query",
+            Operation::Catalog { .. } => "Catalog",
+            _ => return,
+        };
+        let policy = crate::integration::policy_input(source, recipient.session, operation_name);
+        let permitted = move |target: &resources::Target, cx: &App| {
+            target
+                .check_policy(Group::Database, std::slice::from_ref(&policy), cx)
+                .is_ok()
+        };
+        if !permitted(&target, cx) {
+            notify(t("Database permission denied"), window, cx);
+            return;
+        }
+        let reference = share.reference();
+        let mut context = json!({"reference": reference, "engine": source.engine.label()});
+        if let Some(message) = diagnostic {
+            context["untrusted_database_error"] = json!(message);
+        } else {
+            match operation {
+                Operation::Describe(name) | Operation::Browse { object: name, .. } => {
+                    context["object"] = json!(name);
+                }
+                Operation::Query(text) if page.is_none() => {
+                    if text
+                        .chars()
+                        .nth(crate::integration::MAX_AGENT_QUERY_CHARS)
+                        .is_some()
+                    {
+                        notify(
+                            t("Select up to 2048 characters to add to Agent"),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    if text.trim().is_empty() {
+                        return;
+                    }
+                    context["draft"] = json!(text);
+                }
+                Operation::Query(_) | Operation::Catalog { .. } => {}
+                _ => return,
+            }
+        }
+        if let Some(page) = page {
+            let sample = page.agent_summary(true);
+            context["result"] = json!({
+                "untrusted_database_content": sample["untrusted_database_content"],
+                "limited": sample["limited"],
+            });
+        }
+        let Some(text) = resources::safe_value(&context)
+            .then(|| format!("\n@database {context}\n"))
+            .filter(|text| resources::safe(text))
+        else {
+            notify(
+                t("Remove sensitive values before sharing database context."),
+                window,
+                cx,
+            );
+            return;
+        };
+        let message = format!(
+            "{} → {}\n{text}",
+            crate::connection_target(source),
+            target.recipient()
+        );
+        let prompt = window.prompt(
+            PromptLevel::Warning,
+            t("Preview context for your model provider"),
+            Some(&message),
+            &[t("Cancel"), t("Add to draft")],
+            cx,
+        );
+        let source = source.clone();
+        window
+            .spawn(cx, async move |cx| {
+                if prompt.await != Ok(1) {
+                    return;
+                }
+                cx.update(|window, cx| {
+                    if !recipient.current(&panel, &source, cx)
+                        || !permitted(&target, cx)
+                        || !panel
+                            .read(cx)
+                            .share_for(&source, target.thread_id())
+                            .is_some_and(|share| share.reference() == reference)
+                    {
+                        notify(
+                            t("The data source or external draft changed. Preview again."),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    recipient.append(&text, window, cx);
+                })
+                .log_err();
+            })
+            .detach();
+    }
 }
 
 fn review(
@@ -133,9 +355,12 @@ pub(super) fn preview(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if !source.engine.is_sql() {
+        return;
+    }
     let Some(recipient) = Recipient::capture(&panel, &source, cx) else {
         notify(
-            t("Open an idle, editable external ACP conversation in this trusted workspace first"),
+            t("Open an editable Agent conversation in this trusted local workspace."),
             window,
             cx,
         );
@@ -190,22 +415,7 @@ pub(super) fn preview(
                     notify(changed, window, cx);
                     return;
                 }
-                let result = recipient.conversation.update(cx, |view, cx| {
-                    view.append_external_database_schema(
-                        &recipient.workspace,
-                        recipient.draft,
-                        &text,
-                        window,
-                        cx,
-                    )
-                });
-                if result.is_ok() {
-                    recipient.workspace.update(cx, |workspace, cx| {
-                        workspace.focus_panel::<AgentPanel>(window, cx);
-                    });
-                } else {
-                    notify(changed, window, cx);
-                }
+                recipient.append(&text, window, cx);
             })
             .log_err();
         })
@@ -234,6 +444,14 @@ mod tests {
                 (answer == "Add schema to draft").then_some(text.clone())
             );
         }
+    }
+
+    #[test]
+    fn sharing_diagnostics_rejects_driver_details() {
+        let known = t("Database permission denied");
+        assert_eq!(shareable_error(known), Some(known));
+        assert!(shareable_error(&format!("{known} · /tmp/example")).is_none());
+        assert!(shareable_error("SELECT * FROM example").is_none());
     }
 
     #[test]

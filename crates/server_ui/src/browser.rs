@@ -1,3 +1,4 @@
+mod columns;
 #[path = "document.rs"]
 mod document;
 mod places;
@@ -9,6 +10,7 @@ use crate::{
     queue::{Locate, Queue},
 };
 use anyhow::{Result, anyhow, ensure};
+use columns::{Column, Columns};
 use editor::{Editor, EditorEvent};
 use gpui::{
     ClipboardItem, Entity, EventEmitter, FocusHandle, Focusable, ScrollStrategy, Subscription,
@@ -133,14 +135,6 @@ impl Side {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Column {
-    Name,
-    Size,
-    Modified,
-    Mode,
-}
-
 #[derive(Default)]
 struct Listing {
     entries: Vec<Entry>,
@@ -178,9 +172,10 @@ impl Listing {
                     .enumerate()
                     .skip(start)
                     .filter_map(|(index, entry)| {
-                        let name = entry.path.file_name()?.to_string_lossy();
-                        ((self.hidden || !name.starts_with('.'))
-                            && (filter.is_empty() || name.to_lowercase().contains(filter)))
+                        let name = entry.path.file_name()?;
+                        ((self.hidden || !name.as_encoded_bytes().starts_with(b"."))
+                            && (filter.is_empty()
+                                || basename(&entry.path).to_lowercase().contains(filter)))
                         .then_some(index)
                     }),
             );
@@ -203,6 +198,8 @@ impl Listing {
                 .then_with(|| {
                     let order = match column {
                         Column::Name => first.path.file_name().cmp(&second.path.file_name()),
+                        Column::Kind => (first.kind as u8).cmp(&(second.kind as u8)),
+                        Column::Owner => (first.uid, first.gid).cmp(&(second.uid, second.gid)),
                         Column::Size => first.size.cmp(&second.size),
                         Column::Modified => first.modified.cmp(&second.modified),
                         Column::Mode => first.mode.cmp(&second.mode),
@@ -289,7 +286,10 @@ struct Pane {
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
     listing: Listing,
+    columns: Columns,
     scroll: UniformListScrollHandle,
+    edge_scroll: Option<Task<()>>,
+    origin: Option<search::Position>,
     generation: u64,
     loading: Option<Task<()>>,
     error: Option<String>,
@@ -308,6 +308,9 @@ impl Pane {
             back: Vec::new(),
             forward: Vec::new(),
             listing: Listing::default(),
+            columns: Columns::default(),
+            edge_scroll: None,
+            origin: None,
             generation: 0,
             loading: None,
             error: None,
@@ -326,6 +329,8 @@ impl Pane {
             && self.snapshot.is_some()
     }
     fn change(&mut self, folder: PathBuf, history: bool) {
+        self.origin = None;
+        self.edge_scroll = None;
         if self.folder != folder {
             if history {
                 self.back.push(self.folder.clone());
@@ -348,6 +353,8 @@ impl Pane {
     fn disconnected(&mut self) {
         self.generation += 1;
         self.loading = None;
+        self.edge_scroll = None;
+        self.origin = None;
         self.editing = false;
     }
 }
@@ -384,6 +391,31 @@ fn display(path: &Path) -> String {
     }
 }
 
+fn endpoint_path(endpoint: &Endpoint, path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    Some(if cfg!(windows) && !endpoint.is_local() {
+        text.replace('\\', "/")
+    } else {
+        text.to_owned()
+    })
+}
+
+fn display_path(endpoint: &Endpoint, path: &Path) -> String {
+    endpoint_path(endpoint, path)
+        .map(|text| escaped(&text))
+        .unwrap_or_else(|| display(path))
+}
+
+fn production(panel: &WeakEntity<ServerPanel>, endpoint: &Endpoint, cx: &App) -> bool {
+    panel.upgrade().is_some_and(|panel| {
+        panel
+            .read(cx)
+            .links
+            .values()
+            .any(|link| link.endpoint.id() == endpoint.id() && link.host.production)
+    })
+}
+
 fn basename(path: &Path) -> String {
     display(path.file_name().map(Path::new).unwrap_or(path))
 }
@@ -418,6 +450,9 @@ fn absolute(endpoint: &Endpoint, text: &str) -> Result<PathBuf> {
             path.is_absolute()
         } else {
             text.starts_with('/')
+                && !text.contains("//")
+                && !text.split('/').any(|component| component == ".")
+                && !(cfg!(windows) && text.contains(['\\', ':']))
         }) && !text.contains('\0')
             && !path
                 .components()
@@ -592,6 +627,10 @@ struct FileBrowser {
     right: Pane,
     active: Side,
     layout: Layout,
+    width: Pixels,
+    swapped: bool,
+    single: bool,
+    split: f32,
     panel: WeakEntity<ServerPanel>,
     queue: Entity<Queue>,
     revision: u64,
@@ -687,6 +726,10 @@ impl FileBrowser {
             right,
             active: Side::Right,
             layout: Layout::for_width(window.viewport_size().width),
+            width: window.viewport_size().width,
+            swapped: false,
+            single: false,
+            split: 0.5,
             panel: panel.downgrade(),
             revision: queue.read(cx).revision(),
             queue,
@@ -785,6 +828,17 @@ impl FileBrowser {
         reveal: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_position(side, fallback, reveal, None, cx);
+    }
+
+    fn refresh_position(
+        &mut self,
+        side: Side,
+        fallback: bool,
+        reveal: Option<PathBuf>,
+        position: Option<search::Position>,
+        cx: &mut Context<Self>,
+    ) {
         self.invalidate_search(side);
         let pane = self.pane_mut(side);
         if !pane.endpoint.active() {
@@ -800,9 +854,23 @@ impl FileBrowser {
         pane.error = None;
         let (sender, receiver) = async_channel::unbounded();
         let task = Tokio::spawn_result(cx, async move {
+            let mut remaining = 250_000usize;
+            let mut limited = false;
             endpoint
-                .list_batches(&folder, move |entries| sender.try_send(entries).is_ok())
-                .await
+                .list_batches(&folder, |entries| {
+                    if entries.len() > remaining {
+                        limited = true;
+                        return false;
+                    }
+                    remaining -= entries.len();
+                    sender.try_send(entries).is_ok()
+                })
+                .await?;
+            ensure!(
+                !limited,
+                t("Folder exceeds 250,000 entries. Partial listing is read-only.")
+            );
+            Ok(())
         });
         pane.loading = Some(cx.spawn(async move |this, cx| {
             while let Ok(mut entries) = receiver.recv().await {
@@ -847,6 +915,8 @@ impl FileBrowser {
                                     Color::Warning,
                                 ));
                             }
+                        } else if let Some(position) = position {
+                            position.restore(pane);
                         } else {
                             pane.listing.restore_unchanged(previous);
                         }
@@ -929,7 +999,7 @@ impl FileBrowser {
                 cx,
             )),
             Operation::Move => Some(field(
-                pane.folder.to_str().unwrap_or_default(),
+                &endpoint_path(&pane.endpoint, &pane.folder).unwrap_or_default(),
                 t("Absolute path"),
                 window,
                 cx,
@@ -1051,6 +1121,57 @@ impl FileBrowser {
         });
     }
 
+    fn preview_sync(&mut self, side: Side, source_folder: PathBuf, cx: &mut Context<Self>) {
+        use server_core::transfer::{Conflict, Options};
+        let source = self.pane(side).endpoint.clone();
+        let generations = (self.left.generation, self.right.generation);
+        let task = Tokio::spawn_result(cx, async move {
+            let root = source
+                .stat(&source_folder)
+                .await?
+                .filter(|entry| entry.kind == Kind::Directory)
+                .ok_or_else(|| anyhow!(t("The folder changed. Review the selection again.")))?;
+            Ok((source, root))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                let target = this.pane(side.other());
+                if generations != (this.left.generation, this.right.generation)
+                    || !target.ready()
+                    || !this.pane(side).ready()
+                {
+                    this.notice = Some((
+                        t("The folder changed. Review the selection again.").into(),
+                        Color::Warning,
+                    ));
+                } else {
+                    match result {
+                        Ok((source, root)) => this.queue.update(cx, |queue, cx| {
+                            queue.submit_with_options(
+                                source,
+                                vec![root],
+                                target.endpoint.clone(),
+                                target.folder.clone(),
+                                Options {
+                                    compare: true,
+                                    contents_only: true,
+                                    conflict: Conflict::Replace,
+                                    ..Options::default()
+                                },
+                                cx,
+                            )
+                        }),
+                        Err(error) => this.notice = Some((message(&error), Color::Error)),
+                    }
+                }
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
     fn project_drop(
         &mut self,
         side: Side,
@@ -1099,6 +1220,7 @@ impl FileBrowser {
             return;
         }
         let destination = pane.endpoint.clone();
+        let generation = pane.generation;
         let folder = pane.folder.clone();
         let queue = self.queue.clone();
         let task = Tokio::spawn_result(cx, async move {
@@ -1117,6 +1239,13 @@ impl FileBrowser {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| match result {
+                _ if this.pane(side).generation != generation || !this.pane(side).ready() => {
+                    this.notice = Some((
+                        t("The folder changed. Review the selection again.").into(),
+                        Color::Warning,
+                    ));
+                    cx.notify();
+                }
                 Ok((source, entries)) => queue.update(cx, |queue, cx| {
                     queue.submit(source, entries, destination, folder, window, cx)
                 }),
@@ -1153,7 +1282,11 @@ impl Item for FileBrowser {
     fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
         let paths = Side::ALL.map(|side| {
             let pane = self.pane(side);
-            format!("{} · {}", machine(&pane.endpoint), display(&pane.folder))
+            format!(
+                "{} · {}",
+                machine(&pane.endpoint),
+                display_path(&pane.endpoint, &pane.folder)
+            )
         });
         Some(paths.join("\n").into())
     }

@@ -310,6 +310,20 @@ pub(in crate::sql) async fn exercise(source: &Source, secret: &str) -> Result<()
     assert!(!page.truncated && page.editable);
     assert_eq!(page.numeric_cells[0], [true, true, false]);
     assert_eq!(page.table_view.as_ref(), Some(&options));
+    assert_eq!(
+        prepare(browse(&table, 25))
+            .await?
+            .count_table(Zeroizing::new(secret.into()), &page)
+            .await?,
+        80
+    );
+    assert!(
+        prepare(browse("other_table", 0))
+            .await?
+            .count_table(Zeroizing::new(secret.into()), &page)
+            .await
+            .is_err()
+    );
     let rows = export(&session, secret, &audit, browse(&table, 25), &page).await?;
     assert_eq!(rows.len(), 80);
     assert_eq!(rows[0][0].as_deref(), Some("201"));

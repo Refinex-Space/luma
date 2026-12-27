@@ -1,3 +1,5 @@
+mod chat_appearance;
+
 use gpui::{Action as _, App};
 use itertools::Itertools as _;
 use settings::{
@@ -15,7 +17,7 @@ use crate::{
     pages::{
         open_audio_test_window, render_edit_prediction_setup_page, render_external_agents_page,
         render_llm_providers_page, render_mcp_servers_page, render_native_runtimes_page,
-        render_sandbox_settings_page, render_skills_setup_page, render_tool_permissions_setup_page,
+        render_skills_setup_page, render_tool_permissions_setup_page,
     },
 };
 
@@ -1349,93 +1351,6 @@ fn appearance_page() -> SettingsPage {
         ]
     }
 
-    fn agent_panel_font_section() -> [SettingsPageItem; 5] {
-        [
-            SettingsPageItem::SectionHeader("Agent Panel Font"),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "UI Font Family",
-                description: "Font family for agent response text in the agent panel. Falls back to the regular UI font family.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent_ui_font_family"),
-                    pick: |settings_content| {
-                        settings_content
-                            .theme
-                            .agent_ui_font_family
-                            .as_ref()
-                            .or(settings_content.theme.ui_font_family.as_ref())
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content.theme.agent_ui_font_family = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "UI Font Size",
-                description: "Font size for agent response text in the agent panel. Falls back to the regular UI font size.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent_ui_font_size"),
-                    pick: |settings_content| {
-                        settings_content
-                            .theme
-                            .agent_ui_font_size
-                            .as_ref()
-                            .or(settings_content.theme.ui_font_size.as_ref())
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content.theme.agent_ui_font_size = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Buffer Font Family",
-                description: "Font for messages and code. By default, messages use the Agent UI font and code uses the buffer font.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent_buffer_font_family"),
-                    pick: |settings_content| {
-                        settings_content
-                            .theme
-                            .agent_buffer_font_family
-                            .as_ref()
-                            .or(settings_content.theme.agent_ui_font_family.as_ref())
-                            .or(settings_content.theme.ui_font_family.as_ref())
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content.theme.agent_buffer_font_family = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Buffer Font Size",
-                description: "Font size for user messages text in the agent panel.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent_buffer_font_size"),
-                    pick: |settings_content| {
-                        settings_content
-                            .theme
-                            .agent_buffer_font_size
-                            .as_ref()
-                            .or(settings_content.theme.buffer_font_size.as_ref())
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content.theme.agent_buffer_font_size = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-        ]
-    }
-
     fn mermaid_font_section() -> [SettingsPageItem; 2] {
         [
             SettingsPageItem::SectionHeader("Mermaid Font"),
@@ -1742,7 +1657,7 @@ fn appearance_page() -> SettingsPage {
         theme_section(),
         buffer_font_section(),
         ui_font_section(),
-        agent_panel_font_section(),
+        chat_appearance::fonts(),
         mermaid_font_section(),
         text_rendering_section(),
         cursor_section(),
@@ -1896,26 +1811,23 @@ fn markdown_page() -> SettingsPage {
         [
             SettingsPageItem::SectionHeader("Editing"),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Open Markdown Files in Preview",
-                description: "Whether to automatically open Markdown files in the preview.",
+                title: "Default Mode",
+                description: "Choose how newly opened Markdown files are displayed.",
                 field: Box::new(SettingField {
                     organization_override: None,
-                    json_path: Some("markdown_preview.open_markdown_files_in_preview"),
-                    pick: |settings_content| {
-                        settings_content
-                            .markdown_preview
-                            .as_ref()?
-                            .open_markdown_files_in_preview
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .markdown_preview
-                            .get_or_insert_default()
-                            .open_markdown_files_in_preview = value;
+                    json_path: Some("markdown_preview.default_mode"),
+                    pick: |content| content.markdown_preview.as_ref()?.configured_open_mode(),
+                    write: |content, value, _| {
+                        let preview = content.markdown_preview.get_or_insert_default();
+                        preview.default_mode = value;
+                        preview.open_markdown_files_in_preview = None;
+                        preview.start_in_writing_mode = None;
                     },
                 }),
-                metadata: None,
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -1934,27 +1846,6 @@ fn markdown_page() -> SettingsPage {
                             .markdown_preview
                             .get_or_insert_default()
                             .image_asset_directory = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Start in Writing Mode",
-                description: "Open the Markdown preview in writing mode so you can edit blocks in place.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("markdown_preview.start_in_writing_mode"),
-                    pick: |content| content
-                        .markdown_preview
-                        .as_ref()?
-                        .start_in_writing_mode
-                        .as_ref(),
-                    write: |content, value, _| {
-                        content
-                            .markdown_preview
-                            .get_or_insert_default()
-                            .start_in_writing_mode = value;
                     },
                 }),
                 metadata: None,
@@ -2005,27 +1896,6 @@ fn markdown_page() -> SettingsPage {
         ],
         [
             SettingsPageItem::SectionHeader("Reading"),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Show Table of Contents",
-                description: "Show the heading navigator along the right edge of a Markdown document.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("markdown_preview.show_table_of_contents"),
-                    pick: |content| content
-                        .markdown_preview
-                        .as_ref()?
-                        .show_table_of_contents
-                        .as_ref(),
-                    write: |content, value, _| {
-                        content
-                            .markdown_preview
-                            .get_or_insert_default()
-                            .show_table_of_contents = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
             SettingsPageItem::DynamicItem(DynamicItem {
                 discriminant: SettingItem {
                     files: USER,
@@ -6327,8 +6197,8 @@ fn panels_page() -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Auto Fold Directories",
-                description: "Whether to fold directories automatically and show compact folders when a directory has only one subdirectory inside.",
+                title: "Compact Empty Middle Directories",
+                description: "Show directories that contain only one subdirectory and no files in a single row, such as src/main/java. Turn this off to show each level separately.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("project_panel.auto_fold_dirs"),
@@ -7574,6 +7444,8 @@ fn panels_page() -> SettingsPage {
     }
 
     fn agent_panel_section() -> [SettingsPageItem; 7] {
+        let [flexible, default_width] = chat_appearance::dock_width();
+        let [limit, panel_width, workspace_width] = chat_appearance::reading_width();
         [
             SettingsPageItem::SectionHeader("Agent Panel"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -7604,36 +7476,8 @@ fn panels_page() -> SettingsPage {
                 metadata: None,
                 files: USER,
             }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Agent Panel Flexible Sizing",
-                description: "Whether the agent panel should use flexible (proportional) sizing when docked to the left or right. When enabled, the default width does not control the panel width, and resetting the panel restores the default proportion.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent.flexible"),
-                    pick: |settings_content| settings_content.agent.as_ref()?.flexible.as_ref(),
-                    write: |settings_content, value, _| {
-                        settings_content.agent.get_or_insert_default().flexible = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Agent Panel Default Width",
-                description: "Default fixed width when the agent panel is docked to the left or right and flexible sizing is disabled.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent.default_width"),
-                    pick: |settings_content| {
-                        settings_content.agent.as_ref()?.default_width.as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content.agent.get_or_insert_default().default_width = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
+            SettingsPageItem::SettingItem(flexible),
+            SettingsPageItem::SettingItem(default_width),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Agent Panel Default Height",
                 description: "Default height when the agent panel is docked to the bottom.",
@@ -7654,59 +7498,11 @@ fn panels_page() -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::DynamicItem(DynamicItem {
-                discriminant: SettingItem {
-                    files: USER,
-                    title: "Limit Content Width",
-                    description: "Whether to constrain the agent panel content to a maximum width, centering it when the panel is wider, for optimal readability.",
-                    field: Box::new(SettingField::<bool> {
-                        organization_override: None,
-                        json_path: Some("agent.limit_content_width"),
-                        pick: |settings_content| {
-                            settings_content
-                                .agent
-                                .as_ref()?
-                                .limit_content_width
-                                .as_ref()
-                        },
-                        write: |settings_content, value, _| {
-                            settings_content
-                                .agent
-                                .get_or_insert_default()
-                                .limit_content_width = value;
-                        },
-                    }),
-                    metadata: None,
+                discriminant: limit,
+                pick_discriminant: |content| {
+                    Some(usize::from(content.agent.as_ref()?.limit_content_width?))
                 },
-                pick_discriminant: |settings_content| {
-                    let enabled = settings_content
-                        .agent
-                        .as_ref()?
-                        .limit_content_width
-                        .unwrap_or(true);
-                    Some(if enabled { 1 } else { 0 })
-                },
-                fields: vec![
-                    vec![],
-                    vec![SettingItem {
-                        files: USER,
-                        title: "Max Content Width",
-                        description: "Maximum content width in pixels. Content will be centered when the panel is wider than this value.",
-                        field: Box::new(SettingField {
-                            organization_override: None,
-                            json_path: Some("agent.max_content_width"),
-                            pick: |settings_content| {
-                                settings_content.agent.as_ref()?.max_content_width.as_ref()
-                            },
-                            write: |settings_content, value, _| {
-                                settings_content
-                                    .agent
-                                    .get_or_insert_default()
-                                    .max_content_width = value;
-                            },
-                        }),
-                        metadata: None,
-                    }],
-                ],
+                fields: vec![vec![], vec![panel_width, workspace_width]],
             }),
         ]
     }
@@ -9766,43 +9562,9 @@ fn ai_page(cx: &App) -> SettingsPage {
                 metadata: None,
                 files: USER,
             }),
+            chat_appearance::link(),
             SettingsPageItem::SubPageLink(SubPageLink {
-                title: "LLM Providers".into(),
-                r#type: Default::default(),
-                json_path: Some("llm_providers"),
-                description: Some("Configure natively-included model providers.".into()),
-                search_aliases: &[
-                    "ai",
-                    "amazon",
-                    "anthropic",
-                    "api key",
-                    "azure",
-                    "bedrock",
-                    "chat",
-                    "claude",
-                    "copilot",
-                    "gemini",
-                    "github",
-                    "google",
-                    "gpt",
-                    "grok",
-                    "llama",
-                    "llm",
-                    "lm studio",
-                    "mistral",
-                    "ollama",
-                    "openai",
-                    "opencode",
-                    "provider",
-                    "vercel",
-                    "xai",
-                ],
-                in_json: false,
-                files: USER,
-                render: render_llm_providers_page,
-            }),
-            SettingsPageItem::SubPageLink(SubPageLink {
-                title: "Native Runtimes".into(),
+                title: "Agent Connections".into(),
                 r#type: Default::default(),
                 json_path: Some("native_runtimes"),
                 description: Some(
@@ -9822,7 +9584,7 @@ fn ai_page(cx: &App) -> SettingsPage {
                 render: render_native_runtimes_page,
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
-                title: "External Agents".into(),
+                title: "More Agents".into(),
                 r#type: crate::SubPageType::AgentCatalog(
                     crate::pages::AgentCatalogKind::ExternalAgents,
                 ),
@@ -9876,6 +9638,115 @@ fn ai_page(cx: &App) -> SettingsPage {
         ]
     }
 
+    fn assistance_section() -> [SettingsPageItem; 6] {
+        [
+            SettingsPageItem::SectionHeader("AI Assistance"),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "LLM Providers".into(),
+                r#type: Default::default(),
+                json_path: Some("llm_providers"),
+                description: Some("Configure model providers for IDE assistance.".into()),
+                search_aliases: &[
+                    "ai",
+                    "amazon",
+                    "anthropic",
+                    "api key",
+                    "azure",
+                    "bedrock",
+                    "chat",
+                    "claude",
+                    "copilot",
+                    "gemini",
+                    "github",
+                    "google",
+                    "gpt",
+                    "grok",
+                    "llama",
+                    "llm",
+                    "lm studio",
+                    "mistral",
+                    "ollama",
+                    "openai",
+                    "opencode",
+                    "provider",
+                    "vercel",
+                    "xai",
+                ],
+                in_json: false,
+                files: USER,
+                render: render_llm_providers_page,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "IDE Assistance Model",
+                description: "Used for inline assistance and as the default for summaries and commit messages. Your provider may charge for requests.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.default_model"),
+                    pick: |content| content.agent.as_ref()?.default_model.as_ref(),
+                    write: |content, value, _| {
+                        content.agent.get_or_insert_default().default_model = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Prompt Enhancement Model",
+                description: "Choose the model the IDE uses to improve drafts. The original text remains available.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.prompt_enhancer_model"),
+                    pick: |content| content.agent.as_ref()?.prompt_enhancer_model.as_ref(),
+                    write: |content, value, _| {
+                        content.agent.get_or_insert_default().prompt_enhancer_model = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Context Summary Model",
+                description: "Summarize reviewed text on request. Leave unset to use the IDE assistance model.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.thread_summary_model"),
+                    pick: |content| content.agent.as_ref()?.thread_summary_model.as_ref(),
+                    write: |content, value, _| {
+                        content.agent.get_or_insert_default().thread_summary_model = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Git Commit Message Model",
+                description: "Generate a commit message from the selected changes. Leave unset to use the IDE assistance model.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.commit_message_model"),
+                    pick: |content| content.agent.as_ref()?.commit_message_model.as_ref(),
+                    write: |content, value, _| {
+                        content.agent.get_or_insert_default().commit_message_model = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
+                files: USER,
+            }),
+        ]
+    }
+
     fn prediction_section() -> [SettingsPageItem; 7] {
         macro_rules! prediction {
             ($key:ident, $title:literal, $description:literal) => {
@@ -9923,12 +9794,12 @@ fn ai_page(cx: &App) -> SettingsPage {
             prediction!(
                 model,
                 "Prediction Model",
-                "Send recent text to this model for Luma predictions. Leave unset to use the current Luma Agent model and prevent external fallback."
+                "Choose the model for IDE predictions. Leave unset to prevent external fallback."
             ),
             prediction!(
                 effort,
                 "Prediction Reasoning Effort",
-                "Request this reasoning effort for Luma and Codex predictions when supported."
+                "Request this reasoning effort for IDE and Codex predictions when supported."
             ),
             prediction!(
                 acp,
@@ -9963,27 +9834,6 @@ fn ai_page(cx: &App) -> SettingsPage {
                 render: render_skills_setup_page,
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
-                title: "Sandbox".into(),
-                r#type: Default::default(),
-                json_path: Some(zed_actions::AGENT_SANDBOX_SETTINGS_PATH),
-                description: Some(
-                    "Review and change the elevated terminal sandbox permissions that are always allowed without prompting."
-                        .into(),
-                ),
-                search_aliases: &[
-                    "allow",
-                    "domain",
-                    "filesystem",
-                    "network",
-                    "sandbox",
-                    "unsandboxed",
-                    "permissions",
-                ],
-                in_json: true,
-                files: USER,
-                render: render_sandbox_settings_page,
-            }),
-            SettingsPageItem::SubPageLink(SubPageLink {
                 title: "Tool Permissions".into(),
                 r#type: crate::SubPageType::AgentCatalog(crate::pages::AgentCatalogKind::ToolPermissions),
                 json_path: Some("agent.tool_permissions"),
@@ -9996,23 +9846,6 @@ fn ai_page(cx: &App) -> SettingsPage {
         ]);
 
         items.extend([
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Prompt Enhancement Model",
-                description: "Choose a model to enhance drafts across threads. When unset, Luma Agent uses the current model and external agents ask you to choose one.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent.prompt_enhancer_model"),
-                    pick: |content| content.agent.as_ref()?.prompt_enhancer_model.as_ref(),
-                    write: |content, value, _| {
-                        content.agent.get_or_insert_default().prompt_enhancer_model = value;
-                    },
-                }),
-                metadata: Some(Box::new(SettingsFieldMetadata {
-                    allow_unset: true,
-                    ..Default::default()
-                })),
-                files: USER,
-            }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Single File Review",
                 description: "When enabled, agent edits will also be displayed in single-file buffers for review.",
@@ -10187,7 +10020,7 @@ fn ai_page(cx: &App) -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Terminal Thread Init Command",
-                description: "Command to automatically run when Luma creates a Terminal Thread shell in the agent panel. Runs in your configured shell.",
+                description: "Run this command in new ordinary Shell threads. Agent terminals start their CLI directly.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("agent.terminal_init_command"),
@@ -10213,29 +10046,6 @@ fn ai_page(cx: &App) -> SettingsPage {
                     treat_missing_text_as_empty: true,
                     ..Default::default()
                 })),
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Terminal Output Limit (Bytes)",
-                description: "Maximum size in bytes of a terminal tool command's output that is sent to the agent, when the command didn't request specific head/tail lines. Output beyond this limit is truncated.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent.terminal_output_limit_bytes"),
-                    pick: |settings_content| {
-                        settings_content
-                            .agent
-                            .as_ref()?
-                            .terminal_output_limit_bytes
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .agent
-                            .get_or_insert_default()
-                            .terminal_output_limit_bytes = value;
-                    },
-                }),
-                metadata: None,
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -10384,89 +10194,6 @@ fn ai_page(cx: &App) -> SettingsPage {
                 metadata: None,
                 files: USER,
             }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Auto-Generate Thread Titles",
-                description: "Whether to automatically generate a title for Luma Agent threads using the summary model. When disabled, titles are only created when manually requested.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent.auto_generate_thread_titles"),
-                    pick: |settings_content| {
-                        settings_content
-                            .agent
-                            .as_ref()?
-                            .auto_generate_thread_titles
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .agent
-                            .get_or_insert_default()
-                            .auto_generate_thread_titles = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-        ]);
-
-        items.extend([
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Auto Compact",
-                description: "Automatically compact the agent's context when it grows too large, summarizing earlier messages to free up room in the model's context window.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent.auto_compact.enabled"),
-                    pick: |settings_content| {
-                        settings_content
-                            .agent
-                            .as_ref()?
-                            .auto_compact
-                            .as_ref()?
-                            .enabled
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .agent
-                            .get_or_insert_default()
-                            .auto_compact
-                            .get_or_insert_default()
-                            .enabled = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Auto Compact Threshold",
-                description: "When auto compaction runs. A percentage string like \"90%\" is measured against the context window. A positive integer is the number of used tokens to compact after. A negative integer is the number of tokens remaining in the context window before compacting.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent.auto_compact.threshold"),
-                    pick: |settings_content| {
-                        settings_content
-                            .agent
-                            .as_ref()?
-                            .auto_compact
-                            .as_ref()?
-                            .threshold
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .agent
-                            .get_or_insert_default()
-                            .auto_compact
-                            .get_or_insert_default()
-                            .threshold = value;
-                    },
-                }),
-                metadata: Some(Box::new(SettingsFieldMetadata {
-                    placeholder: Some("90%"),
-                    ..Default::default()
-                })),
-                files: USER,
-            }),
         ]);
 
         items.into_boxed_slice()
@@ -10508,6 +10235,7 @@ fn ai_page(cx: &App) -> SettingsPage {
             @vec,
             general_section(),
             agent_configuration_section(cx),
+            assistance_section(),
             prediction_section(),
             edit_prediction_language_settings_section(),
             edit_prediction_display_sub_section(),
@@ -12657,6 +12385,113 @@ mod tests {
             (field.write)(&mut content, None, cx);
             assert!((field.pick)(&content).is_none());
         });
+    }
+
+    #[gpui::test]
+    fn markdown_default_mode_replaces_and_resets_legacy_preferences(cx: &mut gpui::App) {
+        use crate::{AnySettingField as _, SettingsUiFile};
+        use gpui::ReadGlobal as _;
+        use serde_json::json;
+        use settings::{MarkdownOpenMode, SettingsFile, SettingsStore};
+
+        let page = markdown_page();
+        let mut fields = page.items.iter().filter_map(|item| {
+            let SettingsPageItem::SettingItem(item) = item else {
+                return None;
+            };
+            match item.field.json_path()? {
+                "markdown_preview.default_mode" => {
+                    assert!(
+                        item.metadata
+                            .as_ref()
+                            .is_some_and(|metadata| metadata.allow_unset)
+                    );
+                    item.field
+                        .as_any()
+                        .downcast_ref::<SettingField<MarkdownOpenMode>>()
+                }
+                "markdown_preview.open_markdown_files_in_preview"
+                | "markdown_preview.start_in_writing_mode" => {
+                    panic!("legacy switches must not appear in the settings page")
+                }
+                _ => None,
+            }
+        });
+        let field = fields.next().expect("Markdown default mode");
+        assert!(fields.next().is_none());
+        settings::init(cx);
+        assert_eq!(
+            field.file_set_in(SettingsUiFile::User, cx),
+            (SettingsFile::Default, false)
+        );
+        for (preferences, expected) in [
+            (
+                json!({"start_in_writing_mode": true}),
+                MarkdownOpenMode::Write,
+            ),
+            (
+                json!({"open_markdown_files_in_preview": false, "start_in_writing_mode": true}),
+                MarkdownOpenMode::Source,
+            ),
+            (
+                json!({"default_mode": "preview", "open_markdown_files_in_preview": false}),
+                MarkdownOpenMode::Preview,
+            ),
+        ] {
+            let mut original = json!({"markdown_preview": preferences});
+            original["markdown_preview"]["font_size"] = json!(19);
+            SettingsStore::update(cx, |store, cx| {
+                store
+                    .set_user_settings(&original.to_string(), cx)
+                    .expect("legacy settings");
+            });
+            let store = SettingsStore::global(cx);
+            assert_eq!(
+                store.get_value_from_file(SettingsFile::User, field.pick),
+                (SettingsFile::User, Some(&expected))
+            );
+            assert!(
+                field
+                    .reset_to_default_fn(&SettingsUiFile::User, &SettingsFile::User, cx)
+                    .is_some()
+            );
+            for value in [Some(expected), Some(MarkdownOpenMode::Write), None] {
+                let updated = store
+                    .new_text_for_update(original.to_string(), |content| {
+                        (field.write)(content, value, cx);
+                    })
+                    .expect("edit preferences");
+                let mut expected_json = json!({"markdown_preview": {"font_size": 19}});
+                if let Some(mode) = value {
+                    expected_json["markdown_preview"]["default_mode"] = json!(mode);
+                }
+                assert_eq!(
+                    settings::parse_json_with_comments::<serde_json::Value>(&updated)
+                        .expect("valid preferences"),
+                    expected_json
+                );
+            }
+        }
+        let cleared = SettingsStore::global(cx)
+            .new_text_for_update(
+                json!({"markdown_preview": {"default_mode": "source"}}).to_string(),
+                |content| (field.write)(content, None, cx),
+            )
+            .expect("clear the last Markdown preference");
+        SettingsStore::update(cx, |store, cx| {
+            store
+                .set_user_settings(&cleared, cx)
+                .expect("cleared preferences");
+        });
+        assert_eq!(
+            field.file_set_in(SettingsUiFile::User, cx),
+            (SettingsFile::Default, false)
+        );
+        assert!(
+            field
+                .reset_to_default_fn(&SettingsUiFile::User, &SettingsFile::Default, cx)
+                .is_none()
+        );
     }
 
     #[test]

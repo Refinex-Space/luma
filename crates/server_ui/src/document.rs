@@ -1,12 +1,15 @@
+#[path = "browser/logs.rs"]
+mod logs;
+
 use super::*;
 use editor::MinimapVisibility;
 use gpui::{ImageSource, ObjectFit, PromptLevel, RenderImage, img};
 use project::Project;
 use server_core::{
-    UnconfirmedDraft, policy::is_staging_path, read_range, replace_text, write_new_text,
+    UnconfirmedDraft, policy::private_path, read_range, replace_text, write_new_text,
 };
 use similar::TextDiff;
-use std::{io::Cursor, time::Duration};
+use std::{collections::VecDeque, fmt::Write as _, io::Cursor, time::Duration};
 use workspace::{
     Workspace,
     item::{ItemBufferKind, SaveOptions},
@@ -18,23 +21,91 @@ const IMAGE_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 8192;
 const MAX_PIXELS: u64 = 12_000_000;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Charset {
+    #[default]
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl Charset {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Utf8Bom => "UTF-8 BOM",
+            Self::Utf16Le => "UTF-16 LE",
+            Self::Utf16Be => "UTF-16 BE",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Utf8 => Self::Utf8Bom,
+            Self::Utf8Bom => Self::Utf16Le,
+            Self::Utf16Le => Self::Utf16Be,
+            Self::Utf16Be => Self::Utf8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Encoding {
-    bom: bool,
+    charset: Charset,
     crlf: bool,
 }
 
 impl Encoding {
     fn parse(bytes: &[u8]) -> Option<(Self, String)> {
-        let text = std::str::from_utf8(bytes).ok()?;
-        let bom = text.starts_with('\u{feff}');
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let (charset, text) = if let [first, second, rest @ ..] = bytes
+            && matches!((*first, *second), (0xff, 0xfe) | (0xfe, 0xff))
+        {
+            let little = *first == 0xff;
+            let words = rest.chunks_exact(2);
+            if !words.remainder().is_empty() {
+                return None;
+            }
+            let utf16 = words
+                .map(|bytes| {
+                    let pair = <[u8; 2]>::try_from(bytes).ok()?;
+                    Some(if little {
+                        u16::from_le_bytes(pair)
+                    } else {
+                        u16::from_be_bytes(pair)
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            (
+                if little {
+                    Charset::Utf16Le
+                } else {
+                    Charset::Utf16Be
+                },
+                String::from_utf16(&utf16).ok()?,
+            )
+        } else {
+            let text = std::str::from_utf8(bytes).ok()?;
+            if let Some(text) = text.strip_prefix('\u{feff}') {
+                (Charset::Utf8Bom, text.to_owned())
+            } else {
+                (Charset::Utf8, text.to_owned())
+            }
+        };
         let crlf = text.contains("\r\n");
         let normalized = text.replace("\r\n", "\n");
         if normalized.contains(['\0', '\r']) || (crlf && normalized.replace('\n', "\r\n") != text) {
             return None;
         }
-        Some((Self { bom, crlf }, normalized))
+        Some((Self { charset, crlf }, normalized))
+    }
+
+    fn line_ending(self) -> &'static str {
+        if self.crlf { "CRLF" } else { "LF" }
+    }
+
+    fn label(self) -> String {
+        format!("{} · {}", self.charset.label(), self.line_ending())
     }
 
     fn bytes(self, text: &str) -> Result<Vec<u8>> {
@@ -42,19 +113,47 @@ impl Encoding {
             !text.contains(['\0', '\r']),
             t("The draft contains unsupported control characters.")
         );
-        let mut bytes = if self.bom {
-            vec![0xef, 0xbb, 0xbf]
+        let normalized;
+        let text = if self.crlf {
+            normalized = text.replace('\n', "\r\n");
+            normalized.as_str()
         } else {
-            Vec::new()
+            text
         };
-        if self.crlf {
-            bytes.extend_from_slice(text.replace('\n', "\r\n").as_bytes());
-        } else {
-            bytes.extend_from_slice(text.as_bytes());
+        let mut bytes = Vec::new();
+        match self.charset {
+            Charset::Utf8 | Charset::Utf8Bom => {
+                if self.charset == Charset::Utf8Bom {
+                    bytes.extend_from_slice(&[0xef, 0xbb, 0xbf]);
+                }
+                bytes.extend_from_slice(text.as_bytes());
+            }
+            Charset::Utf16Le => bytes.extend(
+                std::iter::once(0xfeff)
+                    .chain(text.encode_utf16())
+                    .flat_map(u16::to_le_bytes),
+            ),
+            Charset::Utf16Be => bytes.extend(
+                std::iter::once(0xfeff)
+                    .chain(text.encode_utf16())
+                    .flat_map(u16::to_be_bytes),
+            ),
         }
         ensure!(bytes.len() <= TEXT_LIMIT, t("Editing is limited to 1 MiB."));
         Ok(bytes)
     }
+}
+
+fn binary_preview(bytes: &[u8]) -> Result<String> {
+    let mut preview = String::new();
+    for (index, row) in bytes.chunks(16).take(256).enumerate() {
+        write!(preview, "{:08x}  ", index * 16)?;
+        for byte in row {
+            write!(preview, "{byte:02x} ")?;
+        }
+        preview.push('\n');
+    }
+    Ok(preview)
 }
 
 fn decode_image(bytes: &[u8], format: image::ImageFormat) -> Result<Arc<RenderImage>> {
@@ -87,6 +186,7 @@ enum Mode {
     Text,
     Tail,
     Preview,
+    Binary,
     Image,
 }
 
@@ -138,14 +238,15 @@ async fn load(endpoint: &Endpoint, path: &Path, tail: bool) -> Result<Content> {
     let mut encoding = Encoding::default();
     let mut image = None;
     let mut text = String::new();
-    let mode = if tail {
+    let mode = if tail && !bytes.contains(&0) {
         text = String::from_utf8_lossy(&bytes).into_owned();
         Mode::Tail
-    } else if let Ok(format) = image::guess_format(&bytes) {
-        ensure!(
-            entry.size <= IMAGE_LIMIT as u64,
-            t("Image exceeds the preview size limit.")
-        );
+    } else if tail {
+        text = binary_preview(&bytes)?;
+        Mode::Binary
+    } else if let Ok(format) = image::guess_format(&bytes)
+        && entry.size <= IMAGE_LIMIT as u64
+    {
         if large {
             bytes = read_range(endpoint, path, 0, IMAGE_LIMIT + 1).await?;
         }
@@ -164,11 +265,10 @@ async fn load(endpoint: &Endpoint, path: &Path, tail: bool) -> Result<Content> {
         text = normalized;
         encoding = format;
         Mode::Text
+    } else if bytes.contains(&0) {
+        text = binary_preview(&bytes)?;
+        Mode::Binary
     } else {
-        ensure!(
-            !bytes.contains(&0),
-            t("Binary file. Download it to inspect its contents.")
-        );
         text = String::from_utf8_lossy(&bytes).into_owned();
         Mode::Preview
     };
@@ -296,6 +396,8 @@ pub(super) fn open(
                 task: None,
                 notice: None,
                 new_name: None,
+                find: None,
+                find_history: VecDeque::new(),
                 _session: subscription,
                 _events: None,
             };
@@ -312,6 +414,7 @@ struct Review {
     view: Entity<Editor>,
     bytes: Vec<u8>,
     conflict: bool,
+    latest: Option<(Entry, Vec<u8>)>,
 }
 
 struct Document {
@@ -335,6 +438,8 @@ struct Document {
     task: Option<Task<()>>,
     notice: Option<(String, Color)>,
     new_name: Option<Entity<Editor>>,
+    find: Option<logs::Find>,
+    find_history: VecDeque<String>,
     _session: Subscription,
     _events: Option<Subscription>,
 }
@@ -350,7 +455,7 @@ impl Document {
         format!(
             "{} · {}",
             machine(&self.endpoint),
-            display(&self.entry.path)
+            display_path(&self.endpoint, &self.entry.path)
         )
     }
 
@@ -383,6 +488,14 @@ impl Document {
         {
             return;
         }
+        self.find = None;
+        if content.mode != Mode::Tail {
+            self.follow = None;
+        }
+        let focused = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.focus_handle(cx).is_focused(window));
         self.original = content.bytes;
         self.entry = content.entry;
         self.encoding = content.encoding;
@@ -416,12 +529,20 @@ impl Document {
                             this.review = None;
                             cx.emit(());
                         }
-                        EditorEvent::SelectionsChanged { .. } => {}
+                        EditorEvent::SelectionsChanged { .. } => {
+                            if this.follow.is_some() && this.has_selection(cx) {
+                                this.follow = None;
+                                this.task = None;
+                            }
+                        }
                         _ => return,
                     }
                     cx.notify();
                 }),
             );
+            if focused {
+                window.focus(&editor.focus_handle(cx), cx);
+            }
             self.editor = Some(editor);
         }
         cx.emit(());
@@ -478,6 +599,7 @@ impl Document {
 
     fn toggle_follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.follow.take().is_none() {
+            self.find = None;
             self.follow = Some(cx.spawn_in(window, async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(2)).await;
@@ -493,7 +615,54 @@ impl Document {
                     }
                 }
             }));
+        } else if self.mode == Mode::Tail {
+            // Pausing also cancels the in-flight read. Otherwise a late refresh
+            // could discard a selection made immediately after pressing Pause.
+            self.task = None;
         }
+        cx.notify();
+    }
+
+    fn change_encoding(&mut self, charset: bool, cx: &mut Context<Self>) {
+        if !self.editing || self.task.is_some() || self.review.is_some() {
+            return;
+        }
+        if charset {
+            self.encoding.charset = self.encoding.charset.next();
+        } else {
+            self.encoding.crlf = !self.encoding.crlf;
+        }
+        self.edit_version += 1;
+        self.dirty = !self
+            .draft(cx)
+            .and_then(|text| self.encoding.bytes(&text))
+            .is_ok_and(|bytes| bytes == self.original);
+        cx.emit(());
+        cx.notify();
+    }
+
+    fn resolve_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.task.is_some() || !self.editing || self.new_name.is_some() {
+            return;
+        }
+        let Some(review) = self.review.take() else {
+            return;
+        };
+        let Some((latest, original)) = review.latest else {
+            return;
+        };
+        self.entry = latest;
+        self.original = original;
+        self.dirty = review.bytes != self.original;
+        self.edit_version += 1;
+        self.notice = Some((
+            t("Draft kept. Compare it against the current version before writing.").into(),
+            Color::Warning,
+        ));
+        if let Some(editor) = &self.editor {
+            window.focus(&editor.focus_handle(cx), cx);
+        }
+        cx.emit(());
         cx.notify();
     }
 
@@ -510,6 +679,7 @@ impl Document {
             Err(error) => return self.fail(&error, cx),
         };
         let expected = self.entry.clone();
+        let encoding = self.encoding;
         let original = self.original.clone();
         let endpoint = self.endpoint.clone();
         let task = Tokio::spawn_result(cx, async move {
@@ -519,27 +689,41 @@ impl Document {
                 t("The file can no longer be safely edited.")
             );
             let conflict = latest.entry != expected || latest.bytes != original;
-            let (_, base) = Encoding::parse(&original)
+            let (initial, base) = Encoding::parse(&original)
                 .ok_or_else(|| anyhow!(t("Cannot decode the opened version.")))?;
-            let diff = tokio::task::spawn_blocking(move || difference(&base, &draft, &latest.text))
-                .await?;
-            Ok((diff, conflict))
+            let mut diff =
+                tokio::task::spawn_blocking(move || difference(&base, &draft, &latest.text))
+                    .await?;
+            if initial != encoding || latest.encoding != initial {
+                diff = format!(
+                    "{} · {}\n{} · {}\n{} · {}\n\n{diff}",
+                    t("Opened version"),
+                    initial.label(),
+                    t("Current version"),
+                    latest.encoding.label(),
+                    t("Draft"),
+                    encoding.label()
+                );
+            }
+            Ok((diff, conflict.then_some((latest.entry, latest.bytes))))
         });
         self.task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
                 this.task = None;
                 match result {
-                    Ok((diff, conflict))
+                    Ok((diff, latest))
                         if this
                             .draft(cx)
                             .and_then(|draft| this.encoding.bytes(&draft))
                             .is_ok_and(|current| current == bytes) =>
                     {
+                        let conflict = latest.is_some();
                         this.review = Some(Review {
                             view: editor(diff, true, false, window, cx),
                             bytes,
                             conflict,
+                            latest,
                         });
                         this.notice = conflict.then(|| {
                             (
@@ -639,7 +823,7 @@ impl Document {
         let mut detail = format!(
             "{} · {}\n{}",
             machine(&self.endpoint),
-            display(path),
+            display_path(&self.endpoint, path),
             if alternate.is_some() {
                 t("Create a new file without replacing an existing file.")
             } else {
@@ -730,7 +914,7 @@ impl Document {
 
     fn share(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = &self.editor else { return };
-        if self.endpoint.is_local() || self.review.is_some() || is_staging_path(&self.entry.path) {
+        if self.endpoint.is_local() || self.review.is_some() || private_path(&self.entry.path) {
             return;
         }
         let editor = editor.read(cx);
@@ -745,7 +929,16 @@ impl Document {
             .text_for_range(range)
             .collect::<String>();
         if !text.is_empty() {
-            crate::share_selection(self.workspace.clone(), self.target(), text, window, cx);
+            crate::share_selection(
+                self.workspace.clone(),
+                crate::ops::SelectionSource::File {
+                    server: machine(&self.endpoint),
+                    path: display_path(&self.endpoint, &self.entry.path),
+                },
+                text,
+                window,
+                cx,
+            );
         }
     }
 
@@ -838,9 +1031,16 @@ impl Render for Document {
             Mode::Text => t("Read-only"),
             Mode::Tail => t("Last 128 KiB"),
             Mode::Image => t("Image"),
+            Mode::Binary => t("Hex preview · Up to 4 KiB"),
             Mode::Preview => t("Limited preview · Read-only"),
         };
         let title = self.target();
+        let production = production(&self.panel, &self.endpoint, cx);
+        let mode = if self.mode == Mode::Text {
+            format!("{mode} · {}", self.encoding.label())
+        } else {
+            mode.to_owned()
+        };
         v_flex()
             .size_full()
             .overflow_hidden()
@@ -861,8 +1061,19 @@ impl Render for Document {
                             IconName::Server
                         })
                         .size(IconSize::Small)
-                        .color(Color::Accent),
+                        .color(if production {
+                            Color::Error
+                        } else {
+                            Color::Accent
+                        }),
                     )
+                    .when(production, |row| {
+                        row.child(
+                            Label::new(t("Production"))
+                                .size(LabelSize::Small)
+                                .color(Color::Error),
+                        )
+                    })
                     .child(
                         div()
                             .id("target")
@@ -921,6 +1132,7 @@ impl Render for Document {
                                 .start_icon(Icon::new(IconName::Pencil).size(IconSize::Small))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if let Some(editor) = &this.editor {
+                                        this.find = None;
                                         this.editing = true;
                                         editor.update(cx, |editor, cx| {
                                             editor.set_read_only(false);
@@ -932,8 +1144,36 @@ impl Render for Document {
                                 })),
                         )
                     })
+                    .when(
+                        !self.editing
+                            && !matches!(self.mode, Mode::Image | Mode::Binary)
+                            && self.editor.is_some(),
+                        |row| {
+                            row.child(
+                                Button::new("find", t("Find"))
+                                    .toggle_state(self.find.is_some())
+                                    .disabled(busy)
+                                    .start_icon(
+                                        Icon::new(IconName::MagnifyingGlass).size(IconSize::Small),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_find(window, cx)
+                                    })),
+                            )
+                        },
+                    )
                     .when(tail, |row| {
-                        row.child(
+                        row.child(Button::new("jump-to-tail", t("Jump to end")).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                if let Some(editor) = &this.editor {
+                                    editor.update(cx, |editor, cx| {
+                                        editor.move_to_end(&editor::actions::MoveToEnd, window, cx)
+                                    });
+                                    window.focus(&editor.focus_handle(cx), cx);
+                                }
+                            }),
+                        ))
+                        .child(
                             Button::new(
                                 "follow",
                                 if self.follow.is_some() {
@@ -963,7 +1203,10 @@ impl Render for Document {
                         )
                     })
                     .when(
-                        !tail && self.mode != Mode::Image && !self.editing && self.editor.is_some(),
+                        !tail
+                            && !matches!(self.mode, Mode::Image | Mode::Binary)
+                            && !self.editing
+                            && self.editor.is_some(),
                         |row| {
                             row.child(
                                 Button::new("tail", t("View tail"))
@@ -974,6 +1217,24 @@ impl Render for Document {
                             )
                         },
                     )
+                    .when(self.editing && !reviewing, |row| {
+                        row.child(
+                            Button::new("charset", self.encoding.charset.label())
+                                .disabled(busy)
+                                .tooltip(Tooltip::text(t("Change text encoding")))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.change_encoding(true, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("line-ending", self.encoding.line_ending())
+                                .disabled(busy)
+                                .tooltip(Tooltip::text(t("Change line endings")))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.change_encoding(false, cx)),
+                                ),
+                        )
+                    })
                     .when(self.editing, |row| {
                         row.child(
                             Button::new("copy", t("Save local copy…"))
@@ -1003,6 +1264,23 @@ impl Render for Document {
                                             this.review = None;
                                             cx.notify();
                                         })),
+                                )
+                                .when(
+                                    self.review.as_ref().is_some_and(|review| review.conflict),
+                                    |row| {
+                                        row.child(
+                                            Button::new(
+                                                "resolve-conflict",
+                                                t("Keep draft against current version"),
+                                            )
+                                            .disabled(busy || !connected || self.new_name.is_some())
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.resolve_conflict(window, cx)
+                                                }),
+                                            ),
+                                        )
+                                    },
                                 )
                                 .child(
                                     Button::new(
@@ -1044,7 +1322,7 @@ impl Render for Document {
                         !self.endpoint.is_local()
                             && !reviewing
                             && self.editor.is_some()
-                            && !is_staging_path(&self.entry.path),
+                            && !private_path(&self.entry.path),
                         |row| {
                             row.child(
                                 Button::new("share-selection", t("Add selection to Agent"))
@@ -1064,6 +1342,9 @@ impl Render for Document {
                         )
                     }),
             )
+            .when_some(self.find.as_ref(), |column, search| {
+                column.child(self.find_bar(search, cx))
+            })
             .when_some(self.new_name.clone(), |column, input| {
                 column.child(
                     h_flex()
@@ -1137,6 +1418,41 @@ mod tests {
         assert!(Encoding::parse(b"file\x00data").is_none());
         assert!(Encoding::parse(b"\xff").is_none());
         assert!(encoding.bytes(&"a".repeat(TEXT_LIMIT + 1)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn utf16_requires_bom_and_round_trips_unicode_and_line_endings() -> Result<()> {
+        for charset in [
+            Charset::Utf16Be,
+            Charset::Utf16Le,
+            Charset::Utf8,
+            Charset::Utf8Bom,
+        ] {
+            for crlf in [false, true] {
+                let encoding = Encoding { charset, crlf };
+                let input = "中文\n𐐀\n";
+                let bytes = encoding.bytes(input)?;
+                let (detected, text) =
+                    Encoding::parse(&bytes).ok_or_else(|| anyhow!("encoding"))?;
+                assert!(detected == encoding);
+                assert_eq!(input, text);
+                assert_eq!(bytes, detected.bytes(&text)?);
+            }
+        }
+        assert!(Encoding::parse(&[0xff, 0xfe, 0x80]).is_none());
+        assert!(Encoding::parse(&[0xff, 0xfe, 0, 0xd8]).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn binary_preview_is_bounded_and_read_only() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().canonicalize()?.join("fixture.bin");
+        std::fs::write(&path, vec![0; 16 * 1024])?;
+        let preview = load(&Endpoint::local(), &path, false).await?;
+        assert!(preview.mode == Mode::Binary);
+        assert_eq!(preview.text.lines().count(), 256);
         Ok(())
     }
 
@@ -1260,6 +1576,8 @@ mod tests {
             gpui_tokio::init(cx);
             let queue = cx.new(|cx| Queue::new_at(root.join("history"), cx));
             let registry = cx.new(|_| crate::Registry {
+                bindings: Vec::new(),
+                saving_bindings: false,
                 generation: 0,
                 queue,
                 catalog: Default::default(),
@@ -1356,6 +1674,23 @@ mod tests {
                     .is_some_and(|review| review.conflict)
             );
             assert_eq!(document.draft(cx).expect("preserved draft"), "sentinel");
+        });
+        document.update_in(cx, |document, window, cx| {
+            document.resolve_conflict(window, cx);
+            assert_eq!(document.original, b"concurrent");
+            assert!(document.review.is_none() && document.dirty);
+            assert_eq!(document.draft(cx).expect("kept draft"), "sentinel");
+            document.compare(window, cx);
+        });
+        cx.condition(&document, |document, _| document.task.is_none())
+            .await;
+        document.read_with(cx, |document, _| {
+            assert!(
+                document
+                    .review
+                    .as_ref()
+                    .is_some_and(|review| !review.conflict)
+            );
         });
         assert_eq!(
             std::fs::read(path).expect("preserved external edit"),

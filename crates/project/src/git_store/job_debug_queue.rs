@@ -1,4 +1,7 @@
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use gpui::SharedString;
 
@@ -44,6 +47,24 @@ pub struct CompletedJob {
 pub enum CompletedJobStatus {
     Finished,
     Skipped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitJobStatus {
+    Pending,
+    Running,
+    /// The queue observes completion even when the Git operation returns an error.
+    Finished,
+    Skipped,
+}
+
+/// The console must never receive debug keys, which may contain repository paths.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GitJobSummary {
+    pub description: SharedString,
+    pub status: GitJobStatus,
+    pub queue_time: Duration,
+    pub run_time: Option<Duration>,
 }
 
 impl GitJobDebugQueue {
@@ -122,6 +143,54 @@ impl GitJobDebugQueue {
         while self.completed.len() > MAX_COMPLETED_JOBS {
             self.completed.pop_front();
         }
+    }
+
+    pub fn console_entries(&self) -> Vec<GitJobSummary> {
+        let now = Instant::now();
+        let pending = self.pending.iter().map(|job| {
+            (
+                job.enqueued_at,
+                GitJobSummary {
+                    description: job.description.clone(),
+                    status: GitJobStatus::Pending,
+                    queue_time: now.duration_since(job.enqueued_at),
+                    run_time: None,
+                },
+            )
+        });
+        let running = self.running.iter().map(|job| {
+            (
+                job.enqueued_at,
+                GitJobSummary {
+                    description: job.description.clone(),
+                    status: GitJobStatus::Running,
+                    queue_time: job.started_at.duration_since(job.enqueued_at),
+                    run_time: Some(now.duration_since(job.started_at)),
+                },
+            )
+        });
+        let completed = self.completed.iter().map(|job| {
+            (
+                job.enqueued_at,
+                GitJobSummary {
+                    description: job.description.clone(),
+                    status: match job.status {
+                        CompletedJobStatus::Finished => GitJobStatus::Finished,
+                        CompletedJobStatus::Skipped => GitJobStatus::Skipped,
+                    },
+                    queue_time: job
+                        .started_at
+                        .unwrap_or(job.completed_at)
+                        .duration_since(job.enqueued_at),
+                    run_time: job
+                        .started_at
+                        .map(|start| job.completed_at.duration_since(start)),
+                },
+            )
+        });
+        let mut entries = running.chain(pending).chain(completed).collect::<Vec<_>>();
+        entries.sort_by_key(|(enqueued, _)| std::cmp::Reverse(*enqueued));
+        entries.into_iter().map(|(_, entry)| entry).collect()
     }
 
     pub fn to_debug_string(&self) -> String {

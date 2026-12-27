@@ -1,8 +1,8 @@
 use super::*;
 use acp_thread::{PredictionMode, PromptSample, PromptSuggestionUpdate};
-use agent::prompt_prediction::{Evidence, INSTRUCTION};
 use futures::StreamExt as _;
 use gpui::FutureExt as _;
+use ide_ai::prompt_prediction::{Evidence, INSTRUCTION};
 use language_model::{LanguageModelCompletionEvent as Event, StopReason};
 use project::trusted_worktrees::TrustedWorktrees;
 use settings::PromptPredictionSettings;
@@ -51,11 +51,6 @@ pub(super) struct Target {
     thread: gpui::EntityId,
     session: acp_v2::SessionId,
     agent: AgentId,
-    model: Option<(
-        LanguageModelProviderId,
-        LanguageModelProviderId,
-        LanguageModelId,
-    )>,
     external_model: Option<String>,
     mode: Option<String>,
     route: PredictionMode,
@@ -88,13 +83,6 @@ impl ThreadView {
             thread: self.thread.entity_id(),
             session: thread.session_id().clone(),
             agent: self.agent_id.clone(),
-            model: self.target_model(cx).map(|model| {
-                (
-                    model.provider_id(),
-                    model.upstream_provider_id(),
-                    model.id(),
-                )
-            }),
             external_model: selected(acp_v2::SessionConfigOptionCategory::Model)
                 .or_else(|| self.current_model_id(cx)),
             mode: selected(acp_v2::SessionConfigOptionCategory::Mode)
@@ -131,6 +119,7 @@ impl ThreadView {
         let thread = self.thread.read(cx);
         let project = thread.project().read(cx);
         !project.is_shared()
+            && !crate::agent_panel::ai_disabled(project, cx)
             && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx)
             && !thread.reported_quota().is_some_and(|quota| quota.exhausted)
             && !self
@@ -155,9 +144,6 @@ impl ThreadView {
                 .is_some_and(|work| !work.is_empty())
             && self.prediction_eligible(cx)
             && turn.target == self.prediction_target(cx)
-            && !self
-                .as_native_thread(cx)
-                .is_some_and(|native| native.read(cx).has_running_subagents())
     }
 
     pub(super) fn prepare_prediction(
@@ -175,7 +161,6 @@ impl ThreadView {
         }
         let target = self.prediction_target(cx);
         let policy = &target.policy;
-        let native = self.as_native_thread(cx);
         if target
             .mode
             .as_ref()
@@ -184,7 +169,6 @@ impl ThreadView {
             || (target.route == PredictionMode::Acp
                 && !acp_thread::acp_prompt_suggestions_enabled(self.agent_id.as_ref(), cx))
             || (target.route == PredictionMode::Unsupported
-                && native.is_none()
                 && (policy.fallback != Some(true) || policy.model.is_none()))
             || !self
                 .predictions
@@ -203,7 +187,6 @@ impl ThreadView {
         target: Target,
         cx: &mut Context<Self>,
     ) {
-        let native = self.as_native_thread(cx);
         let policy = &target.policy;
         let first_entry = self.thread.read(cx).entries().len();
         let previous = self
@@ -217,6 +200,7 @@ impl ThreadView {
         subscriptions.push(cx.observe_global::<SettingsStore>(|this, cx| {
             if this.predictions.turn.as_ref().is_some_and(|turn| {
                 !acp_thread::prompt_suggestions_enabled(this.agent_id.as_ref(), cx)
+                    || crate::agent_panel::ai_disabled(this.thread.read(cx).project().read(cx), cx)
                     || turn.target.policy != AgentSettings::get_global(cx).prompt_predictions
             }) {
                 this.dismiss_prediction(false, cx);
@@ -249,22 +233,14 @@ impl ThreadView {
                 ));
             }
         }
-        if let Some(native) = native {
-            subscriptions.push(
-                cx.subscribe(&native, |this, _, _: &agent::ModelChanged, cx| {
-                    this.dismiss_prediction(false, cx);
-                }),
-            );
-        }
         if target.route == PredictionMode::Unsupported {
-            let source = target.model.as_ref().map(|(provider, ..)| provider.clone());
             let destination = policy
                 .model
                 .as_ref()
                 .map(|model| LanguageModelProviderId(model.provider.0.clone().into()));
             self.predictions.account_watch = Some(cx.subscribe(&LanguageModelRegistry::global(cx), move |this, _, event, cx| {
                 if matches!(event, language_model::Event::AddedProvider(id) | language_model::Event::RemovedProvider(id) | language_model::Event::ProviderStateChanged(id)
-                    if Some(id) == source.as_ref() || Some(id) == destination.as_ref()) {
+                    if Some(id) == destination.as_ref()) {
                     this.predictions.previous = None;
                     this.dismiss_prediction(false, cx);
                 }
@@ -474,21 +450,13 @@ impl ThreadView {
         effort: &str,
         cx: &mut Context<Self>,
     ) -> Option<Task<Option<PromptSample>>> {
-        let native = self.target_model(cx);
-        let configured = turn.target.policy.model.as_ref();
-        if self.as_native_thread(cx).is_none()
-            && (!self.thread.read(cx).project().read(cx).is_local()
-                || turn.target.policy.fallback != Some(true)
-                || configured.is_none())
+        if !self.thread.read(cx).project().read(cx).is_local()
+            || turn.target.policy.fallback != Some(true)
         {
             return None;
         }
-        let (model, provider) = enhancer::resolve_model(native.as_ref(), configured, cx).ok()?;
-        if configured.is_none()
-            && native.as_ref()?.upstream_provider_id() != model.upstream_provider_id()
-        {
-            return None;
-        }
+        let (model, provider) =
+            enhancer::resolve_model(turn.target.policy.model.as_ref(), cx).ok()?;
         let request = evidence.request(turn.previous.as_deref(), &model, effort)?;
         let account = provider.quota_generation(cx);
         Some(cx.spawn(async move |this, cx| {
@@ -709,6 +677,95 @@ impl ThreadView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn hiding_the_transcript_stops_in_flight_composer_requests(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use agent_client_protocol::v1::schema as acp;
+        crate::conversation_view::tests::init_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        let provider = cx.update(|cx| {
+            ide_ai::ThreadStore::init_global(cx);
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+            LanguageModelRegistry::test(cx)
+        });
+        let model = provider.model("draft-only");
+        let root = Path::new(util::path!("/project"));
+        fs.insert_tree(root, serde_json::json!({"test.txt":"example"}))
+            .await;
+        let project = Project::test(fs, [root], cx).await;
+        crate::message_editor::context::trust_for_test(&project, cx);
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.set_agent_mode(true, window, cx);
+            panel
+        });
+        let connection = acp_thread::StubAgentConnection::new();
+        crate::test_support::open_thread_with_connection(&panel, connection.clone(), cx);
+        cx.update(|_, cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            let selection = settings::LanguageModelSelection {
+                provider: model.provider_id().0.to_string().into(),
+                model: model.id().0.to_string(),
+                enable_thinking: false,
+                effort: None,
+                speed: None,
+            };
+            settings.prompt_enhancer_model = Some(selection.clone());
+            settings.prompt_predictions.enabled = Some(true);
+            settings.prompt_predictions.fallback = Some(true);
+            settings.prompt_predictions.model = Some(selection);
+            AgentSettings::override_global(settings, cx);
+        });
+        cx.run_until_parked();
+        let view = panel.read_with(cx, |panel, cx| panel.active_thread_view(cx).expect("chat"));
+        for prediction in [true, false] {
+            connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+                acp::ContentChunk::new(
+                    "The settings API is fixed. One migration still needs testing.".into(),
+                ),
+            )]);
+            crate::test_support::type_draft_prompt(&panel, "Check the remaining migration", cx);
+            view.update_in(cx, |view, window, cx| {
+                if prediction {
+                    view.send(window, cx);
+                } else {
+                    view.enhance_prompt(window, cx);
+                }
+            });
+            cx.run_until_parked();
+            let request = provider
+                .pending_completions_for(&model)
+                .pop()
+                .expect("independent request");
+            assert!(!provider.is_stream_closed(&model, &request));
+            view.update(cx, |view, cx| {
+                view.set_transcript_hidden(true, cx);
+                view.set_transcript_hidden(false, cx);
+            });
+            cx.run_until_parked();
+            assert!(
+                provider.is_stream_closed(&model, &request),
+                "prediction={prediction}"
+            );
+            provider.end_stream(&model, &request);
+            view.read_with(cx, |view, cx| {
+                assert!(view.predictions.turn.is_none());
+                assert!(view.message_editor.read(cx).prediction().is_none());
+                if !prediction {
+                    assert_eq!(
+                        view.message_editor.read(cx).text(cx),
+                        "Check the remaining migration"
+                    );
+                }
+            });
+        }
+    }
 
     #[test]
     fn prediction_frequency_recovers_after_skips() {

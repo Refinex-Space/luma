@@ -82,6 +82,8 @@
   "agent_ui_font_family": null,
   // The default font size for agent responses in the agent panel. Falls back to the UI font size if unset.
   "agent_ui_font_size": null,
+  // IDE panel replies inherit an explicit agent_ui_font_size, otherwise use 87.5% of the UI size.
+  "agent_panel_font_size": null,
   // The font family for user messages and code. By default messages use the agent UI font and code uses the buffer font.
   "agent_buffer_font_family": null,
   // The default font size for user messages in the agent panel.
@@ -124,12 +126,11 @@
   },
   // Markdown preview settings
   "markdown_preview": {
+    // Open Markdown files in "source", "write", or "preview" mode.
+    // When unset, honor legacy preferences and otherwise default to "preview".
+    "default_mode": null,
     // Copy selected images here, relative to the document. Empty references the original file.
     "image_asset_directory": "assert",
-    // Show the heading navigator along the right edge of a Markdown document.
-    "show_table_of_contents": true,
-    // Open the Markdown preview in writing mode so you can edit blocks in place.
-    "start_in_writing_mode": false,
     // Show Markdown block commands when typing a slash at the start of a paragraph.
     "enable_slash_menu": true,
     // Show formatting actions beside selected Markdown text.
@@ -142,8 +143,6 @@
     "code_font_family": null,
     // The font weight for headings in the markdown preview, in CSS units from 100 to 900.
     "heading_font_weight": 600,
-    // Whether to automatically open Markdown files in the preview.
-    "open_markdown_files_in_preview": false,
     // Whether to limit the width of the rendered markdown content. When
     // enabled, content is constrained to `max_width` and centered
     // horizontally within the preview pane.
@@ -1192,8 +1191,8 @@
     // Default action when clicking a changed file in the Git panel.
     //
     // Choices: project_diff, file_diff, view_file
-    // Default: project_diff
-    "entry_primary_click_action": "project_diff",
+    // Default: file_diff
+    "entry_primary_click_action": "file_diff",
     // Whether the commit message editor is shown in the git panel by default.
     //
     // Choices: expanded, collapsed
@@ -1241,15 +1240,10 @@
     // Maximum content width in pixels when limit_content_width is enabled.
     // Content will be centered within the panel.
     "max_content_width": 850,
-    // The default model to use when creating new threads.
-    "default_model": {
-      // The provider to use.
-      "provider": "zed.dev",
-      // The model to use.
-      "model": "claude-sonnet-4",
-      // Whether thinking is enabled.
-      "enable_thinking": false,
-    },
+    // Maximum conversation width in the agent workspace when limit_content_width is enabled.
+    "workspace_content_width": 788,
+    // IDE assistance has no default provider. Set default_model explicitly
+    // or select a model for an individual feature. Chat models are separate.
     // Additional parameters for language model requests. When making a request to a model, parameters will be taken
     // from the last entry in this list that matches the model's provider and name. In each entry, both provider
     // and model are optional, so that you can specify parameters for either one.
@@ -1264,147 +1258,24 @@
       // {
       //   "temperature": 0
       // }
-      //
-      // To set parameters for a specific provider and model:
-      // {
-      //   "provider": "zed.dev",
-      //   "model": "claude-sonnet-4",
-      //   "temperature": 1.0
-      // }
     ],
-    // Permission rules for tool actions.
-    //
-    // The "default" setting applies when no tool-specific rules match.
-    // For external agents that define their own permission modes,
-    // "deny" and "confirm" still take precedence — the external agent's
-    // permission system is only used when Luma would allow the action.
-    //
-    // Per-tool regex patterns ("tools" below) match against tool input text
-    // (commands, paths, URLs, etc.). For `copy_path` and `move_path`,
-    // patterns are matched independently against each path (source and
-    // destination).
+    // Rules for Luma's shared IDE tools. Resource access still requires
+    // a share for this session. Runtime approval modes are independent.
     "tool_permissions": {
-      // Global default permission when no tool-specific rules match.
-      // "allow" - Auto-approve without prompting
-      // "deny" - Auto-reject
-      // "confirm" - Prompt for approval (default). The edit_file and
-      //   write_file tools don't prompt for files inside the project unless
-      //   an "always_confirm" pattern matches. On explicitly shared servers,
-      //   ssh runs routine diagnostics directly. Its own "confirm" default
-      //   or "always_confirm" rules request approval. Risky operations
-      //   require one-time approval even with "allow".
       "default": "confirm",
-      // Per-tool permission rules. Regex patterns match against tool input text.
-      // The per-tool "default" also applies to MCP tools.
-      // Each tool can have its own default and regex patterns.
+      // Patterns apply to the operation, target, or command. Terminal
+      // restrictions also apply to commands on a shared SSH server.
       "tools": {
         // "terminal": {
-        //   "default": "confirm",
-        //   "always_confirm": [
-        //     // Destructive git operations
-        //     { "pattern": "git\\s+(reset|clean)\\s+--hard" },
-        //     { "pattern": "git\\s+push\\s+(-f|--force)" },
-        //   ],
+        //   "always_confirm": [{ "pattern": "git\\s+push\\s+(-f|--force)" }]
         // },
-        // "edit_file": {
-        //   "default": "confirm",
-        //   "always_deny": [
-        //     // Secrets and credentials
-        //     { "pattern": "\\.env($|\\.)" },
-        //     { "pattern": "secrets?/" },
-        //     { "pattern": "\\.pem$" },
-        //     { "pattern": "\\.key$" },
-        //   ],
-        // },
+        // "browser": { "always_deny": [{ "pattern": "^open " }] }
       },
     },
     // When enabled, agent edits will be displayed in single-file editors for review
     "single_file_review": false,
-    // Settings for automatic agent context compaction, which summarizes earlier
-    // messages to free up room in the model's context window once it grows too
-    // large.
-    "auto_compact": {
-      // Whether to automatically compact the agent's context near the limit.
-      "enabled": true,
-      // The threshold at which auto-compaction runs. One of:
-      //   - A percentage string ending in "%" (e.g. "90%"), measured against
-      //     the model's context window. Decimals are allowed (e.g. "95.5%").
-      //   - A positive integer: compact after that many tokens have been used
-      //     (e.g. 100000 compacts after 100,000 tokens are used).
-      //   - A negative integer: compact once that many tokens remain in the
-      //     context window (e.g. -20000 compacts once fewer than 20,000 remain).
-      // 0 is not a valid threshold.
-      "threshold": "90%",
-    },
     // When enabled, show voting thumbs for feedback on agent edits.
     "enable_feedback": true,
-    "default_profile": "write",
-    "profiles": {
-      "write": {
-        "name": "Write",
-        "enable_all_context_servers": true,
-        "tools": {
-          "apply_code_action": true,
-          "ask_user": false,
-          "browser": true,
-          "copy_path": true,
-          "create_directory": true,
-          "create_thread": true,
-          "delete_path": true,
-          "diagnostics": true,
-          "edit_file": true,
-          "fetch": true,
-          "find_path": true,
-          "find_references": true,
-          "java_context": true,
-          "database": true,
-          "get_code_actions": true,
-          "go_to_definition": true,
-          "grep": true,
-          "list_agents_and_models": true,
-          "list_directory": true,
-          "move_path": true,
-          "read_file": true,
-          "rename_symbol": true,
-          "search_web": true,
-          "skill": true,
-          "spawn_agent": true,
-          "ssh": true,
-          "terminal": true,
-          "write_file": true,
-        },
-      },
-      "ask": {
-        "name": "Ask",
-        // We don't know which of the context server tools are safe for the "Ask" profile, so we don't enable them by default.
-        // "enable_all_context_servers": true,
-        "tools": {
-          "ask_user": false,
-          "create_thread": true,
-          "diagnostics": true,
-          "fetch": true,
-          "find_path": true,
-          "find_references": true,
-          "java_context": true,
-          "database": true,
-          "get_code_actions": true,
-          "go_to_definition": true,
-          "grep": true,
-          "list_agents_and_models": true,
-          "list_directory": true,
-          "read_file": true,
-          "search_web": true,
-          "skill": true,
-          "spawn_agent": true,
-          "ssh": true,
-        },
-      },
-      "minimal": {
-        "name": "Minimal",
-        "enable_all_context_servers": false,
-        "tools": {},
-      },
-    },
     // Whether to show operating system notifications when a hidden agent has completed
     // its response, or else needs confirmation before it can run a
     // tool action.
@@ -1436,16 +1307,8 @@
     // configured shell (including on Windows and remote/WSL projects).
     // Set to "" to disable.
     //
-    // Example: "terminal_init_command": "claude"
+    // External Agent CLIs launch directly and ignore this shell setting.
     "terminal_init_command": "",
-    // Maximum size in bytes of a terminal tool command's output that is sent
-    // to the agent, when the command didn't request specific head/tail lines.
-    // Output beyond this limit is truncated; a value of 0 discards all
-    // command output. Larger values give the agent more context from verbose
-    // commands, but use more of the model's context window per tool call.
-    //
-    // Default: 16384
-    "terminal_output_limit_bytes": 16384,
     // How thinking blocks should be displayed by default in the agent panel.
     //
     // Default: auto
@@ -1484,12 +1347,6 @@
     //
     // Default: true
     "show_merge_conflict_indicator": true,
-    // Whether to automatically generate a title for Luma Agent threads using the
-    // summary model. When disabled, titles are only created when manually
-    // requested (e.g. via the thread's "Regenerate Thread Title" action).
-    //
-    // Default: true
-    "auto_generate_thread_titles": true,
   },
   // Whether the screen sharing icon is shown in the os status bar.
   "show_call_status_icon": true,

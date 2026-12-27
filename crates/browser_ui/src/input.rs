@@ -551,8 +551,8 @@ impl Browser {
                 page = page.child(
                     div()
                         .absolute()
-                        .left(origin.x - px(8.))
-                        .top(origin.y - px(8.))
+                        .left((origin.x - px(22.)).max(self.offset.x))
+                        .top((origin.y - px(22.)).max(self.offset.y))
                         .flex()
                         .items_center()
                         .justify_center()

@@ -104,7 +104,7 @@ fn expected_workflow(name: &CrateName) -> NewGitHubConfig {
         crate_name: name.clone(),
         repository_owner: "zed-industries".into(),
         repository_name: "zed".into(),
-        workflow_filename: crate::tasks::workflows::gpui_publish_filename().into(),
+        workflow_filename: "publish_gpui.yml".into(),
         environment: None,
     }
 }

@@ -57,6 +57,7 @@ pub struct ThemeSettings {
     agent_ui_font_family: Option<SharedString>,
     /// The agent font size. Determines the size of text in the agent panel. Falls back to the UI font size if unset.
     agent_ui_font_size: Option<Pixels>,
+    agent_panel_font_size: Option<Pixels>,
     /// The agent buffer font family. Determines the family of user messages in the agent panel.
     /// Messages inherit the Agent UI font and code inherits the buffer font when unset.
     agent_buffer_font_family: Option<SharedString>,
@@ -400,6 +401,21 @@ impl ThemeSettings {
             .or(self.agent_ui_font_size)
             .map(clamp_font_size)
             .unwrap_or_else(|| self.ui_font_size(cx))
+    }
+
+    pub fn agent_panel_font_size(&self, cx: &App) -> Pixels {
+        let base = self
+            .agent_ui_font_size
+            .unwrap_or_else(|| self.ui_font_size(cx));
+        let panel = self
+            .agent_panel_font_size
+            .or(self.agent_ui_font_size)
+            .unwrap_or_else(|| self.ui_font_size(cx) * 0.875);
+        // A temporary zoom is an offset from the configured size, including
+        // when switching between an IDE panel and the agent workspace.
+        clamp_font_size(
+            clamp_font_size(panel) + (self.agent_ui_font_size(cx) - clamp_font_size(base)),
+        )
     }
 
     pub fn agent_ui_font_family(&self) -> &SharedString {
@@ -770,6 +786,7 @@ impl settings::Settings for ThemeSettings {
                 .as_ref()
                 .map(|font| font.0.clone().into()),
             agent_ui_font_size: content.agent_ui_font_size.map(|s| s.into_gpui()),
+            agent_panel_font_size: content.agent_panel_font_size.map(|s| s.into_gpui()),
             agent_buffer_font_family: content
                 .agent_buffer_font_family
                 .as_ref()

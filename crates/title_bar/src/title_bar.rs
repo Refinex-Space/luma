@@ -243,7 +243,7 @@ impl Render for TitleBar {
 
         let show_menus = show_menus(cx);
 
-        let mut children = <ArrayVec<_, 3>>::new();
+        let mut children = <ArrayVec<_, 2>>::new();
         let width = workbench::TitleBarWidth::for_window(self, window, cx);
         let workspace = self.workspace.upgrade();
         let workspace = workspace.as_ref().map(|workspace| workspace.read(cx));
@@ -251,6 +251,7 @@ impl Render for TitleBar {
         let navigation_open =
             workspace.is_some_and(|workspace| workspace.agent_navigation_visible(window));
         let editor_open = workspace.is_some_and(Workspace::agent_editor_open);
+        let has_project_gradient = workspace.is_some_and(Workspace::has_project_gradient);
         let mut project_name = None;
         let mut repository = None;
         let mut linked_worktree_name = None;
@@ -350,9 +351,28 @@ impl Render for TitleBar {
                     .when(render_project_items, |title_bar| {
                         title_bar
                             .when(title_bar_settings.show_project_items, |title_bar| {
+                                let title = self.render_project_name(project_name, window, cx);
+                                let title = if has_project_gradient {
+                                    let workspace = self.workspace.clone();
+                                    div()
+                                        .min_w_0()
+                                        .child(title)
+                                        .on_children_prepainted(move |bounds, _, cx| {
+                                            if let Some(workspace) = workspace.upgrade()
+                                                && let Some(title) = bounds.first()
+                                            {
+                                                workspace
+                                                    .read(cx)
+                                                    .set_project_title_center(title.center().x);
+                                            }
+                                        })
+                                        .into_any_element()
+                                } else {
+                                    title.into_any_element()
+                                };
                                 title_bar
                                     .children(self.render_project_host(cx))
-                                    .child(self.render_project_name(project_name, window, cx))
+                                    .child(title)
                             })
                             .when_some(
                                 repository.filter(|_| is_git_enabled),
@@ -385,13 +405,11 @@ impl Render for TitleBar {
                 .into_any_element(),
         );
 
-        children.push(workbench::quick_open(width, cx).into_any_element());
-
         let status = self.client.status();
         let status = &*status.borrow();
         children.push(
             h_flex()
-                .flex_1()
+                .flex_none()
                 .justify_end()
                 .pr_1()
                 .gap_1()
@@ -410,6 +428,7 @@ impl Render for TitleBar {
                         .child(self.render_call_controls(window, cx))
                         .children(self.render_connection_status(status, cx))
                         .child(self.update_version.clone())
+                        .child(workbench::search_button())
                         .when(title_bar_settings.show_user_menu, |this| {
                             this.child(self.render_settings_menu())
                         }),
@@ -1291,19 +1310,39 @@ impl TitleBar {
                 Tooltip::text(label),
             )
             .menu(move |window, cx| {
+                let owner = workspace.upgrade()?;
                 Some(ContextMenu::build(window, cx, |menu, _, cx| {
                     let account = github::GitHub::menu_entry(github.clone(), workspace.clone(), cx);
-                    menu.action_with_icon(
-                        ui::t("Project Structure…"),
-                        IconName::FileTree,
-                        Box::new(workspace::OpenProjectStructure::default()),
-                    )
-                    .action_with_icon(
-                        ui::t("Project Settings…"),
-                        IconName::Folder,
-                        Box::new(zed_actions::OpenProjectSettings),
-                    )
-                    .separator()
+                    let owner = owner.read(cx);
+                    let project = owner.project().read(cx);
+                    let active = owner.active_project_path(cx);
+                    let mut folders = project
+                        .visible_worktrees(cx)
+                        .filter(|tree| !tree.read(cx).is_single_file())
+                        .peekable();
+                    let has_folder = folders.peek().is_some();
+                    let show_structure = folders.any(|tree| {
+                        let tree = tree.read(cx);
+                        active
+                            .as_ref()
+                            .is_none_or(|path| path.worktree_id == tree.id())
+                            && project.has_java_project(tree)
+                    });
+                    menu.when(show_structure, |menu| {
+                        menu.action_with_icon(
+                            ui::t("Project Structure…"),
+                            IconName::FileTree,
+                            Box::new(workspace::OpenProjectStructure::default()),
+                        )
+                    })
+                    .when(has_folder, |menu| {
+                        menu.action_with_icon(
+                            ui::t("Project Settings…"),
+                            IconName::Folder,
+                            Box::new(zed_actions::OpenProjectSettings),
+                        )
+                        .separator()
+                    })
                     .action_with_icon(
                         ui::t("Settings"),
                         IconName::Settings,
@@ -1451,8 +1490,8 @@ mod tests {
             let tools = cx.debug_bounds("agent-editor-tools").expect("tool windows");
             let area = cx.debug_bounds("agent-editor-region").expect("editor area");
             let settings = cx.debug_bounds("ICON-Gear").expect("settings");
-            assert!(search.right() <= layout.left());
-            assert!(layout.right() <= editor.left() && editor.right() <= settings.left());
+            assert!(layout.right() <= editor.left() && editor.right() <= search.left());
+            assert!(search.right() <= settings.left() && search.size.width <= px(36.));
             assert!(tools.top() >= editor.bottom());
             assert!(area.left() <= tools.left() && tools.right() <= area.right());
             assert!(settings.right() <= width);
@@ -1589,13 +1628,161 @@ mod tests {
         assert_eq!(chrome(&workspace, cx), Chrome::SHOWN);
     }
 
-    #[gpui::test]
-    async fn gear_contains_project_settings_appearance_and_github(cx: &mut TestAppContext) {
+    async fn settings_workspace(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, &mut VisualTestContext) {
         let (workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
         cx.update(|window, cx| {
-            window.replace_root(cx, |window, cx| MultiWorkspace::new(workspace, window, cx));
+            window.replace_root(cx, |window, cx| {
+                MultiWorkspace::new(workspace.clone(), window, cx)
+            });
         });
         cx.simulate_resize(gpui::size(px(1440.), px(800.)));
+        (workspace, cx)
+    }
+
+    async fn add_settings_folder(
+        workspace: &Entity<Workspace>,
+        root: &Path,
+        files: &[&str],
+        cx: &mut VisualTestContext,
+    ) -> project::WorktreeId {
+        let project = workspace.read_with(&*cx, |workspace, _| workspace.project().clone());
+        let fs = project.read_with(&*cx, |project, _| project.fs().as_fake());
+        for path in files {
+            let file = root.join(path);
+            fs.create_dir(file.parent().expect("parent"))
+                .await
+                .expect("directory");
+            fs.insert_file(file, Vec::new()).await;
+        }
+        let (tree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(root, true, cx)
+            })
+            .await
+            .expect("open project");
+        workspace
+            .read_with(&*cx, |workspace, cx| workspace.worktree_scans_complete(cx))
+            .await;
+        tree.read_with(&*cx, |tree, _| tree.id())
+    }
+
+    fn check_gear(folder: bool, java: bool, case: &str, cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        let gear = cx
+            .debug_bounds("ICON-Gear")
+            .expect("settings gear")
+            .center();
+        cx.simulate_click(gear, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("MENU_ITEM-Settings").is_some());
+        assert_eq!(
+            cx.debug_bounds("MENU_ITEM-Project Settings…").is_some(),
+            folder,
+            "{case}"
+        );
+        assert_eq!(
+            cx.debug_bounds("MENU_ITEM-Project Structure…").is_some(),
+            java,
+            "{case}"
+        );
+        cx.simulate_click(gear, gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn gear_tracks_java_project_markers_without_a_language_server(cx: &mut TestAppContext) {
+        let (workspace, cx) = settings_workspace(cx).await;
+        let fs = workspace.read_with(&*cx, |workspace, cx| {
+            workspace.project().read(cx).fs().as_fake()
+        });
+        check_gear(false, false, "empty workspace", cx);
+        let root = Path::new(util::path!("/repo"));
+        add_settings_folder(
+            &workspace,
+            root,
+            &[
+                "Cargo.toml",
+                "tooling/Inspector.java",
+                "crates/tests/fixtures/app/pom.xml",
+                "crates/tests/fixtures/app/src/main/java/Example.java",
+                "crates/gradle/fixtures/build.gradle.kts",
+                "node_modules/lib/pom.xml",
+                "target/generated/Main.java",
+            ],
+            cx,
+        )
+        .await;
+        check_gear(true, false, "Rust with fixtures", cx);
+        for marker in [
+            "services/api/pom.xml",
+            "build.gradle.kts",
+            "settings.gradle",
+            "src/org/Main.java",
+        ] {
+            let file = root.join(marker);
+            fs.create_dir(file.parent().expect("parent"))
+                .await
+                .expect("directory");
+            fs.insert_file(&file, Vec::new()).await;
+            check_gear(true, true, marker, cx);
+            fs.remove_file(&file, Default::default())
+                .await
+                .expect("remove marker");
+            check_gear(true, false, marker, cx);
+        }
+
+        // Eclipse metadata is excluded by default. Only indexed files should affect the menu.
+        fs.insert_file(root.join(".classpath"), Vec::new()).await;
+        check_gear(true, false, "excluded .classpath", cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.file_scan_exclusions =
+                    Some(settings::SplicingVec::from(vec!["**/.git".to_owned()]));
+            });
+        });
+        check_gear(true, true, "indexed .classpath", cx);
+    }
+
+    #[gpui::test]
+    async fn gear_follows_the_active_folder_in_mixed_workspaces(cx: &mut TestAppContext) {
+        use workspace::item::test::{TestItem, TestProjectItem};
+
+        let (workspace, cx) = settings_workspace(cx).await;
+        let rust = add_settings_folder(
+            &workspace,
+            Path::new(util::path!("/repo")),
+            &["Cargo.toml"],
+            cx,
+        )
+        .await;
+        let java = add_settings_folder(
+            &workspace,
+            Path::new(util::path!("/fixtures/api")),
+            &["pom.xml"],
+            cx,
+        )
+        .await;
+        check_gear(true, true, "no active file", cx);
+        for (id, tree, file, show_structure) in
+            [(1, rust, "Cargo.toml", false), (2, java, "pom.xml", true)]
+        {
+            let item = cx.new(|cx| {
+                TestItem::new(cx)
+                    .with_project_items(&[TestProjectItem::new_in_worktree(id, file, tree, cx)])
+            });
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx)
+            });
+            check_gear(true, show_structure, file, cx);
+        }
+    }
+
+    #[gpui::test]
+    async fn gear_contains_project_settings_appearance_and_github(cx: &mut TestAppContext) {
+        let (workspace, cx) = settings_workspace(cx).await;
+        add_settings_folder(&workspace, Path::new(util::path!("/app")), &["pom.xml"], cx).await;
         cx.run_until_parked();
         assert!(cx.debug_bounds("github-button").is_none());
         assert!(cx.debug_bounds("ICON-Maximize").is_none());
@@ -1682,19 +1869,40 @@ mod tests {
 
     #[gpui::test]
     async fn workbench_controls_fit_narrow_title_bar(cx: &mut TestAppContext) {
-        let (_workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
+        let (workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        workspace.update(cx, |workspace, _| {
+            let opened = opened.clone();
+            workspace.register_action(move |_, _: &zed_actions::search::SearchEverywhere, _, _| {
+                opened.set(opened.get() + 1);
+            });
+        });
+        cx.update(|window, cx| {
+            window.replace_root(cx, |window, cx| {
+                MultiWorkspace::new(workspace.clone(), window, cx)
+            });
+            window.focus(&workspace.focus_handle(cx), cx);
+        });
         let mut wide_controls = None;
-        for width in [px(1440.), px(640.), px(1440.)] {
+        for width in [px(1440.), px(640.), px(524.), px(1440.)] {
             cx.simulate_resize(gpui::size(width, px(800.)));
             cx.run_until_parked();
             let search = cx
                 .debug_bounds("titlebar-quick-open")
-                .expect("file and command search");
+                .expect("Search Everywhere button");
             let layout = cx
                 .debug_bounds("titlebar-layout-controls")
                 .expect("layout menu");
-            assert!(search.size.width > px(0.) && search.left() >= px(0.));
-            assert!(search.right() <= layout.left() && layout.right() <= width);
+            assert!(search.size.width > px(0.) && search.size.width <= px(36.));
+            assert!(layout.right() <= search.left() && search.right() <= width);
+            assert!(search.left() >= width - px(120.));
+            if let Some(settings) = cx.debug_bounds("ICON-Gear") {
+                assert!(search.right() <= settings.left() && settings.right() <= width);
+            }
+            let previous = opened.get();
+            cx.simulate_click(search.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(opened.get(), previous + 1);
             if width == px(1440.) {
                 assert_eq!(
                     layout.size.width,

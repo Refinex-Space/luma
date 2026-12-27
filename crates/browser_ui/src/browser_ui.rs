@@ -2,17 +2,22 @@ mod controls;
 mod engine;
 mod input;
 mod inspector;
+mod resource;
+#[cfg(all(test, target_os = "macos", feature = "e2e"))]
+mod visual;
 
-use agent::browser::{BrowserShare, trusted_project};
+use agent_ui::resources::{Call, Target, register_browser_opener};
 use anyhow::{Context as _, Result, ensure};
 use controls::{Layout, PageHistory};
 use editor::{Editor, SelectionEffects, scroll::Autoscroll};
 use engine::{Engine, Session};
-use futures::channel::oneshot;
+use futures::{FutureExt as _, channel::oneshot};
 use gpui::{
     Bounds, ClipboardItem, Entity, EventEmitter, FocusHandle, Focusable, Point, PromptLevel,
     Render, RenderImage, Task, WeakEntity, actions,
 };
+use ide_ai::browser::trusted_project;
+use resource::SharedPage;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -42,7 +47,7 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
-    agent::browser::register_opener(open_preview, cx);
+    register_browser_opener(open_preview, cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         let session = Rc::new(Session::default());
         let recent = session.clone();
@@ -71,13 +76,14 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-fn open_preview(
-    project: gpui::EntityId,
-    thread: gpui::EntityId,
-    url: String,
-    cx: &mut App,
-) -> Task<Result<Value>> {
+fn open_preview(target: Target, call: Call, url: String, cx: &mut App) -> Task<Result<Value>> {
     cx.spawn(async move |cx| {
+        let request = ide_ai::browser::validated_request("open", call.arguments.clone())?;
+        ensure!(
+            request["url"] == url && target.thread_id() == call.thread,
+            "restricted"
+        );
+        let origin = Url::parse(&url)?.origin().ascii_serialization();
         let handle = cx
             .update(|cx| {
                 cx.windows()
@@ -86,20 +92,18 @@ fn open_preview(
                     .find(|window| {
                         window.read(cx).is_ok_and(|root| {
                             let workspace = root.workspace();
-                            workspace.read(cx).project().entity_id() == project
-                                && agent_ui::browser_thread_id(workspace, cx).ok() == Some(thread)
+                            workspace.entity_id() == target.workspace_id()
+                                && workspace.read(cx).project().entity_id() == target.project_id()
                         })
                     })
             })
-            .context("Open the requesting Agent thread in its workspace first")?;
+            .context("revoked")?;
 
         let (finished, cancelled) = oneshot::channel::<()>();
         let (tab, response, generation) = handle.update(cx, |root, window, cx| {
             let workspace = root.workspace().clone();
-            ensure!(
-                !agent::browser::has_shared_tab(project, thread, cx),
-                "A tab was already shared"
-            );
+            call.validate(cx)?;
+            ensure!(workspace.entity_id() == target.workspace_id(), "revoked");
             // A preview must never inherit login state from the user's workspace session.
             let tab = cx.new(|cx| {
                 Browser::new(
@@ -115,9 +119,11 @@ fn open_preview(
                 browser.generation += 1;
                 let generation = browser.generation;
                 browser.previewing = true;
+                browser.url = url.clone();
                 browser
                     .address
                     .update(cx, |editor, cx| editor.set_text(url.clone(), window, cx));
+                call.mark_dispatched();
                 browser.request(
                     json!({"op":"preview","url":url,"generation":generation}),
                     Reply::Tool(sender),
@@ -143,26 +149,23 @@ fn open_preview(
             });
             Ok((tab.downgrade(), receiver, generation))
         })??;
-        let result = response
-            .await
-            .context("Luma Browser closed or the runtime was unavailable")??;
+        let result = futures::select_biased! {
+            _ = call.cancelled().fuse() => anyhow::bail!("revoked"),
+            result = response.fuse() => result.context("revoked")??,
+        };
+        ensure!(result["opened"] == true, "failed");
         handle.update(cx, |root, _, cx| {
             let workspace = root.workspace();
-            ensure!(
-                workspace.read(cx).project().entity_id() == project
-                    && agent_ui::browser_thread_id(workspace, cx)? == thread
-                    && !agent::browser::has_shared_tab(project, thread, cx),
-                "Preview thread or sharing changed"
-            );
+            call.validate(cx)?;
+            ensure!(workspace.entity_id() == target.workspace_id(), "revoked");
             tab.update(cx, |browser, cx| {
                 ensure!(
                     browser.previewing
                         && browser.generation == generation
                         && browser.workspace.entity_id() == workspace.entity_id(),
-                    "Preview revoked"
+                    "revoked"
                 );
-                browser.bind_thread(cx)?;
-                browser.previewing = false;
+                browser.bind_target(target, origin, cx)?;
                 browser.monitor_share(cx);
                 cx.notify();
                 anyhow::Ok(())
@@ -256,7 +259,11 @@ enum Reply {
     Changed,
     Deleted(Value),
     Diagnostics,
-    Authorize,
+    Authorize {
+        generation: u64,
+        target: Option<Target>,
+        origin: String,
+    },
     Hover(Point<Pixels>),
     Viewport,
 }
@@ -341,7 +348,7 @@ struct Browser {
     pending: HashMap<u64, Reply>,
     generation: u64,
     capture_revision: u64,
-    share: Option<BrowserShare>,
+    share: Option<SharedPage>,
     external: bool,
     previewing: bool,
     activity: String,
@@ -487,6 +494,7 @@ impl Browser {
     fn op(&mut self, op: &str) {
         if matches!(op, "back" | "forward") {
             self.capture_revision += 1;
+            self.clear_shared_capture();
         }
         self.send(json!({"op":op}));
     }
@@ -507,6 +515,7 @@ impl Browser {
     }
     fn navigate(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
         self.capture_revision += 1;
+        self.clear_shared_capture();
         self.status.clear();
         self.history = None;
         self.address
@@ -613,6 +622,7 @@ impl Browser {
                 let url = data["url"].as_str().unwrap_or_default();
                 if url != self.url || data["loading"] == true {
                     self.capture_revision += 1;
+                    self.clear_shared_capture();
                 }
                 if !url.is_empty() && self.url != url {
                     self.url = url.into();
@@ -638,6 +648,7 @@ impl Browser {
             }
             "document" => {
                 self.capture_revision += 1;
+                self.clear_shared_capture();
                 self.target = Value::Null;
                 self.notes.clear();
                 self.diagnostics = None;
@@ -659,6 +670,10 @@ impl Browser {
                 let reply = data["serial"]
                     .as_u64()
                     .and_then(|key| self.pending.remove(&key));
+                if matches!(&reply, Some(Reply::Authorize {generation,..}) if *generation != self.generation)
+                {
+                    return;
+                }
                 let result = if event == "error" {
                     let message = data["message"].as_str().unwrap_or("Browser error");
                     Err(anyhow::anyhow!("{}", t(message)))
@@ -679,7 +694,7 @@ impl Browser {
                         log::debug!("Browser call cancelled");
                     }
                 } else if let Err(error) = result {
-                    if matches!(reply, Some(Reply::Authorize)) {
+                    if matches!(reply, Some(Reply::Authorize { .. })) {
                         self.reset_share();
                     }
                     self.status = error.to_string();
@@ -690,12 +705,25 @@ impl Browser {
                     if !matches!(
                         reply,
                         Some(
-                            Reply::Markers | Reply::Notes | Reply::RefreshTarget | Reply::Authorize
+                            Reply::Markers
+                                | Reply::Notes
+                                | Reply::RefreshTarget
+                                | Reply::Authorize { .. }
                         )
                     ) {
                         self.status.clear();
                     }
                     match reply {
+                        Some(Reply::Authorize {
+                            target: Some(target),
+                            origin,
+                            ..
+                        }) => {
+                            if self.bind_target(target, origin, cx).is_err() {
+                                self.revoke();
+                                self.status = t("Cannot share this tab. Check the conversation and revoke any previous browser share.").into();
+                            }
+                        }
                         Some(Reply::DraftScreenshot(capture)) => {
                             self.status = match self.append_screenshot(capture, &result, window, cx)
                             {
@@ -856,14 +884,14 @@ impl Browser {
             cx.notify();
             return;
         }
-        let thread = if external {
+        let target = if external {
             None
         } else {
             let Some(workspace) = self.workspace.upgrade() else {
                 return;
             };
-            match agent_ui::browser_thread_id(&workspace, cx) {
-                Ok(thread) => Some(thread),
+            match agent_ui::resource_target(&workspace, cx) {
+                Ok(target) => Some(target),
                 Err(error) => {
                     self.status = error.to_string();
                     cx.notify();
@@ -877,13 +905,22 @@ impl Browser {
         } else {
             t("Share this tab with the current Agent thread?")
         };
-        let detail = t(
-            "Allow reading text, screenshots and diagnostics, entering data and clicking controls. Actions can change server data. Revoke access from the toolbar.",
-        );
+        let detail = if external {
+            t(
+                "Allow reading text, screenshots and diagnostics, entering data and clicking controls. Actions can change server data. Revoke access from the toolbar.",
+            )
+        } else {
+            t(
+                "Allow requests to read text and diagnostics, enter data and click controls. Actions can change server data. Screenshots stay in this tab until you add them to a draft.",
+            )
+        };
+        let recipient = target
+            .as_ref()
+            .map_or_else(String::new, |target| format!(" · {}", target.recipient()));
         let prompt = window.prompt(
             PromptLevel::Warning,
             title,
-            Some(&format!("{origin}\n{detail}")),
+            Some(&format!("{origin}{recipient}\n{detail}")),
             &[t("Share"), t("Cancel")],
             cx,
         );
@@ -896,15 +933,18 @@ impl Browser {
                 if generation != this.generation || !this.trusted(cx) {
                     return;
                 }
-                if let Some(expected) = thread {
+                if let Some(expected) = &target {
                     let Some(workspace) = this.workspace.upgrade() else {
                         return;
                     };
-                    if agent_ui::browser_thread_id(&workspace, cx).ok() != Some(expected) {
+                    if !expected.is_current(cx)
+                        || agent_ui::browser_thread_id(&workspace, cx).ok() != Some(expected.thread_id()) {
+                        this.status = t("Cannot share this tab. Check the conversation and revoke any previous browser share.").into();
+                        cx.notify();
                         return;
                     }
                 }
-                if let Err(error) = this.authorize(origin, external, cx) {
+                if let Err(error) = this.authorize(origin, target, cx) {
                     this.reset_share();
                     this.status = error.to_string();
                 }
@@ -914,50 +954,20 @@ impl Browser {
         })
         .detach();
     }
-    fn bind_thread(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        let generation = self.generation;
-        let tab = cx.weak_entity();
-        let workspace = self.workspace.upgrade().context("Workspace closed")?;
-        self.share = Some(agent_ui::share_browser_tab(
-            &workspace,
-            move |request, cx| {
-                let (sender, receiver) = oneshot::channel();
-                let sent = tab.update(cx, |this, cx| {
-                    ensure!(
-                        this.generation == generation && this.trusted(cx),
-                        "Browser access expired"
-                    );
-                    this.request(
-                        json!({"op":"agent","generation":generation,"request":request}),
-                        Reply::Tool(sender),
-                    )?;
-                    anyhow::Ok(util::defer(this.engine.cancel(
-                        this.id,
-                        generation,
-                        this.serial,
-                    )))
-                });
-                cx.background_spawn(async move {
-                    let guard = sent??;
-                    let result = receiver.await?;
-                    guard.abort();
-                    result
-                })
-            },
-            cx,
-        )?);
-        Ok(())
-    }
-    fn authorize(&mut self, origin: String, external: bool, cx: &mut Context<Self>) -> Result<()> {
+    fn authorize(
+        &mut self,
+        origin: String,
+        target: Option<Target>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         self.generation += 1;
         let generation = self.generation;
-        if !external {
-            self.bind_thread(cx)?;
-        }
-        self.external = external;
+        self.external = target.is_none();
+        // Publish a grant only after the helper has verified the page's origin.
+        self.previewing = !self.external;
         self.request(
-            json!({"op":"authorize","mode":if external{"mcp"}else{"native"},"generation":generation,"origin":origin}),
-            Reply::Authorize,
+            json!({"op":"authorize","mode":if self.external{"mcp"}else{"native"},"generation":generation,"origin":origin}),
+            Reply::Authorize { generation, target, origin },
         )?;
         self.monitor_share(cx);
         Ok(())
@@ -975,7 +985,7 @@ impl Browser {
                             return false;
                         }
                         if !this.trusted(cx)
-                            || this.share.as_ref().is_some_and(|share| !share.is_active())
+                            || this.share.is_some() && !this.share_live(generation, cx)
                         {
                             this.revoke();
                             cx.notify();
@@ -1075,6 +1085,11 @@ impl Browser {
         } else {
             json!({"untrusted_browser_feedback":self.notes})
         };
+        if !agent_ui::resources::safe_value(&context) {
+            self.status = t("Potential sensitive literal. Value withheld.").into();
+            cx.notify();
+            return;
+        }
         let text = format!(
             "\n\n{}\n{context}\n",
             t(

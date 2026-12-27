@@ -1,24 +1,17 @@
 ---
-title: Luma Agent Panel
-description: Use Luma's AI coding agent to generate, refactor, and debug code with tool calling and multi-model support.
+title: Agent Panel in Luma
+description: Start a chat, review tool requests and changes, manage a plan and summarize an exchange.
 ---
 
 # Agent Panel
 
-The Agent Panel is where you interact with AI agents that can read, write, and run code in your project.
-It's the core of Zed's AI code editing experience — use it for code generation, refactoring, debugging, documentation, and general questions.
+Open {#action agent::NewThread} from the [command palette](../command-palette.md) or choose **New Thread** in the Threads Sidebar. Check the project and select the agent that should receive your message.
 
-Open it with {#action agent::NewThread} from [the Command Palette](../command-palette.md) or click the ✨ icon in the status bar.
+## Getting started {#getting-started}
 
-## Getting Started {#getting-started}
+Choose [Codex, Claude Code or OpenCode](./native-runtimes.md) or an installed [ACP agent](./external-agents.md). In **Chat**, type a request and add context with `@`. If the connection isn't ready, you can still prepare a local draft. Signing in or opening a connection doesn't send it.
 
-If you're using the Agent Panel for the first time, configure either a model for the [Zed Agent](./zed-agent.md) or an [External Agent](./external-agents.md).
-
-- Use [LLM Providers](./llm-providers.md) for Zed-hosted models, API access, subscriptions, gateways, and local models.
-- Use [External Agents](./external-agents.md) for ACP-integrated agents.
-- Use [AI Quick Start](./quick-start.md) if you are not sure which path to choose.
-
-Choose [Enhance Prompt](./prompt-enhancer.md) beside the attachment button to revise a draft before you send it.
+You can use [Enhance Prompt](./prompt-enhancer.md) to revise a draft before sending. This optional feature requires a separate model. Earlier built-in conversations open as [read-only history](./zed-agent.md).
 
 ## Session details and local actions
 
@@ -27,16 +20,14 @@ In the Agentic layout, select the list icon beside **Show tool area** in the upp
 Drag the left edge of the inspector to resize it. Double-click the divider to restore the default width. Luma remembers the split while the thread view stays open. In a narrow pane the inspector moves above the composer. Press Escape to dismiss it without clearing your draft.
 
 - **Overview** shows the agent, model, workspace and quick actions. Select a recent tool call, image or linked resource to jump back to its message. When the agent exposes child threads, select one to open it.
-- **Context** lets you filter skills, commands and tools. Choose a skill or command to add it to the draft. Select a tool name to copy it. In a built-in agent thread, open **Project memory** to edit `.luma/memory.md`. Saved notes can be included in future requests.
+- **Context** lets you filter skills, commands and tools. Choose a skill or command to add it to the draft. Select a tool name to copy it. Use [Project memory](./instructions.md#project-memory) to edit `.luma/memory.md` and preview a note before attaching it.
 - **Usage** shows context occupancy, reported token counts and cost when available. Expand **Usage breakdown** for input and output. When multiple native turns have usage data, select a bar to revisit the corresponding prompt. Each bar represents the last reported request for that turn. A fresh conversation can show the model's capacity before it reports consumption.
 
 Hover over the context indicator below the composer to see the percentage used and token counts. Click it to open **Usage** directly. In the model picker, click outside the menu or press Escape to dismiss it without changing models.
 
-With the ChatGPT subscription provider in **Luma Agent**, opening **Usage** queries the account for its plan, quota windows and local reset times. Use **Refresh quota** for a new reading. A failed quota check leaves chat available. **Codex · ChatGPT** shows the latest limits reported by its own App Server. Other external agents can report quota through ACP. For supported five-hour and weekly windows, switch between **Remaining** and **Used** without refreshing. Other reported limits and balances appear below.
+Codex can report ChatGPT usage windows and limits through App Server. Use **Refresh quota** for a new reading when available. Other connections may report limits through ACP. For supported windows, switch between **Remaining** and **Used** without refreshing.
 
-Open the permissions menu in the built-in agent's composer to review the current mode or change the tool rules. **Full Access** requires confirmation. Choose **Default Permissions** to restore the configured rules for future tool calls.
-
-The built-in agent runs Luma tools with the provider you choose. Selecting a ChatGPT subscription here leaves Codex sessions separate. For the Codex runtime and ChatGPT sign-in, choose **Codex · ChatGPT** under **Native runtimes**. See [Native agent runtimes](./native-runtimes.md) for Claude Code, OpenCode, approvals and editable handoff drafts. You can also use an installed ACP adapter or a terminal thread.
+The composer lists the permission modes offered by the connected runtime. A change of mode doesn't grant access to a database, server or browser tab. Review [resource sharing](./native-runtimes.md#resources) separately.
 
 When an agent is waiting for web sign-in, choose **Cancel** or press Escape in the panel to stop waiting. You can choose a sign-in method again later. For a login running in a terminal, stop it in that terminal.
 
@@ -44,25 +35,27 @@ If an ACP connection drops, choose **Retry**. For agents that report submissions
 
 Type `/` in either composer size to search commands and skills. An agent command or skill takes precedence over a local shortcut with the same name. The details panel keeps local actions accessible in that case.
 
-| Action      | Result                                                                                                                                  |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `/status`   | Toggle session details to check activity, context, tools and usage.                                                                     |
-| `/review`   | Compare the session's edited files with existing changes. Files with mixed edits need manual review.                                    |
-| `/test`     | Inspect terminal task results or open the task picker.                                                                                  |
-| `/debug`    | Preview the current paused frame's project location without variable values.                                                            |
-| `/quality`  | Inspect local code quality findings. After asking the agent to fix an issue, use **Recheck Fix** to rerun analysis.                     |
-| `/database` | Open the database panel. Use the database icon if a skill owns the command. Only explicitly shared sources are available to Luma Agent. |
-| `/verify`   | Check a local web page and inspect a screenshot.                                                                                        |
+| Action      | Result                                                                                                                             |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `/status`   | Toggle session details to check activity, context, tools and usage.                                                                |
+| `/review`   | Compare the session's edited files with existing changes. Files with mixed edits need manual review.                               |
+| `/test`     | Inspect terminal task results or open the task picker.                                                                             |
+| `/debug`    | Preview the current paused frame's project location without variable values.                                                       |
+| `/quality`  | Inspect local code quality findings. After asking the agent to fix an issue, use **Recheck Fix** to rerun analysis.                |
+| `/database` | Open the database panel. Use the database icon if a skill owns the command. The chat can access only sources you explicitly share. |
+| `/verify`   | Check a local web page and inspect a screenshot.                                                                                   |
 
 **Add to draft** inserts a summary for you to review before sending. Use the editor's selection and diagnostics context actions to add more detail.
 
-### Plans and goals
+### Plans and goals {#plans-and-goals}
 
-In a Luma Agent thread choose `/plan` before describing a change, or `/goal` to keep the objective in context across turns. Inspect the proposed checklist and edit dependencies before starting a batch. Planning keeps the parent thread read-only. Execution requires a trusted workspace, a model and a profile that permits subagents.
+Use the local **Plan first** or **Set a goal** action to keep a checklist for the current conversation. If the runtime owns `/plan` or `/goal`, select the local action in session details. Runtime commands can have different effects.
 
-Steps run in order by default. Up to four independent steps can run together in the same workspace. Use separate worktrees if changes could overlap. Review each result and enter verification notes to release dependent steps. If execution was interrupted, check the files and side effects before specifying the remaining work. Reopening the thread will not restart unfinished writes.
+1. Set the goal, add steps and choose prerequisites under **Depends on**. A blocked step waits for its dependencies.
+2. On a ready step, choose **Create draft** to prepare a request. Review it before sending. The checklist doesn't schedule tasks or grant tool access.
+3. Check the evidence. Choose **Verify** to record what you checked, or **Revise** to describe unfinished work.
 
-Project memory lives in `.luma/memory.md` under the trusted project root. Saved text can go to the model with future prompts. Keep secrets out of this file. Clear the contents and save to remove the notes.
+After an interruption, inspect the actual files and command results before continuing. Reopening the plan never restarts a command.
 
 ### Browser checks
 
@@ -72,26 +65,15 @@ The check uses a fresh profile and a local proxy that allows GET requests to the
 
 ## Overview {#overview}
 
-With an LLM provider or External Agent configured, type in the message editor and press `enter` to submit.
-Expand the editor with {#kb agent::ExpandMessageEditor} if you need more room.
-
-Responses stream in with indicators showing [which tools](./tools.md) the model is using.
-The sections below cover what you can do from here.
-
-> Note that some Agent Panel features may not be available for every External Agent. Restoring threads from history, token usage display, and similar features depend on the agent integration.
-> Their availability varies depending on the agent.
+With an agent connected, use the message editor to send your prompt. Expand the editor with {#kb agent::ExpandMessageEditor} if you need more room. Tool activity appears alongside the reply. Available controls, usage reports and history depend on the runtime.
 
 ### Creating New Threads {#new-thread}
 
-By default, the Agent Panel uses Zed's first-party agent.
-
 Start a new thread with {#kb agent::NewThread}. In the Agentic layout, hover over a project and select the compose icon, or right-click the project and choose **New Thread**. In the Classic layout, use the `+` icon on the panel toolbar. You can also open the menu with {#kb agent::ToggleNewThreadMenu}.
 
-From the "New Thread…" menu you can:
+Choose **Chat** for a conversation or **New terminal session** for the selected agent's CLI. Choose **Terminal** to open a regular shell. See [Terminal Threads](#terminal-threads) for details.
 
-- Pick **Luma Agent**, a [native runtime](./native-runtimes.md) or an installed [ACP agent](./external-agents.md).
-- Choose **New From Summary** to start a fresh Zed Agent thread seeded with a summary of the current conversation — useful for compacting long threads as you approach the context window limit.
-- Choose **Terminal** to open a terminal thread directly in the Agent Panel — see [Terminal Threads](#terminal-threads) for details.
+To continue with a different agent, choose **Create handoff draft**. Review the new recipient and the text before sending. [Fork Thread](./native-runtimes.md#handoff), when offered, stays with the original agent.
 
 {#action agent::NewExternalAgentThread} creates a new thread with the specified External Agent id.
 
@@ -101,7 +83,7 @@ You can also start a new thread from the [Threads Sidebar](./parallel-agents.md#
 
 You can run multiple agent threads at once, each working independently with its own agent, context window, and conversation history. In Classic layout, click the history icon beside **New Thread** in the Agent Panel or press {#kb multi_workspace::ToggleWorkspaceSidebar}. The list replaces the conversation in the same panel. Select a thread to open it, or use the back arrow to return to your draft. Use the thread switcher ({#kb agents_sidebar::ToggleThreadSwitcher}) to cycle between recent threads without opening the list.
 
-Threads you're no longer working on can be archived by hovering over them in the sidebar and clicking the archive icon, or selecting them and pressing {#kb agent::ArchiveSelectedThread}. The Thread History holds all your threads across all projects, sorted chronologically, and you can restore them at any time.
+Threads you're no longer working on can be archived by hovering over them in the sidebar and clicking the archive icon, or selecting them and pressing {#kb agent::ArchiveSelectedThread}. Thread History lists saved conversations across projects. Recovery depends on the original runtime, worktree and history. Legacy sessions open read-only.
 
 If two threads might edit the same files, you can isolate one in a new Git worktree. Use the worktree picker in the title bar to pick which worktree the agent runs in, or create a new one. See [Worktree Isolation](./parallel-agents.md#worktree-isolation) for details.
 
@@ -109,8 +91,7 @@ For more details on the Threads Sidebar and managing multiple projects, see [Par
 
 ### Editing Messages {#editing-messages}
 
-Any message that you send to the model is editable.
-You can click on the card that contains your message and re-submit it with an adjusted prompt and/or new pieces of context.
+When the runtime supports editing, select a message to revise and resubmit it. Check the affected conversation and attachments before resending. A read-only record can only supply text for a new draft.
 
 ### Composer Predictions {#composer-predictions}
 
@@ -120,21 +101,20 @@ After a reply, a short suggestion may appear in gray in the empty composer. Pres
 
 For example, if the agent fixed a photo import bug and mentioned an untested format, you might see “Test the same file with a corrupt header.” If the task is complete, the composer can stay empty. Luma skips short or sensitive exchanges, attachments, automated queue dispatches, failed turns, and conversations waiting for approval. Editing, changing threads, or starting another turn clears the suggestion. **Suggest Less When Ignored** reduces the frequency after three dismissals. Accepting one restores the normal rate.
 
-| Agent                                            | How Luma gets the suggestion                                                                                                    |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
-| Luma Agent                                       | Uses the current model for a separate text request. **Prediction Model** overrides it for predictions only.                     |
-| Codex · ChatGPT                                  | Asks a compatible App Server for an experimental sample on the last completed turn. The main thread keeps its model and effort. |
-| Claude Code · SDK                                | Listens for the SDK's optional follow-up after the result. Claude controls when to generate one.                                |
-| Claude Code via ACP and other ACP agents         | Offers experimental ACP support on connection. The agent can send, replace or withdraw suggestions.                             |
-| OpenCode · Server and other unsupported runtimes | Uses **External Prediction Fallback** only when you turn it on and choose a prediction model.                                   |
+| Agent                                    | How Luma gets the suggestion                                                                                                    |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| Codex                                    | Asks a compatible App Server for an experimental sample on the last completed turn. The main thread keeps its model and effort. |
+| Claude Code                              | Listens for the SDK's optional follow-up after the result. Claude controls when to generate one.                                |
+| Claude Code via ACP and other ACP agents | Offers experimental ACP support on connection. The agent can send, replace or withdraw suggestions.                             |
+| OpenCode and other unsupported runtimes  | Uses **External Prediction Fallback** only when you turn it on and choose a prediction model.                                   |
 
 **Where text goes.** A separate Luma request includes excerpts of your latest prompt, the reply, a short list of tool categories and outcomes, and, when available, the preceding exchange. It excludes raw tool output, files, attachments and private reasoning. The selected provider receives this text and may be different from your main agent's provider. Use a model and account you trust. Clearing the prediction model disables external fallback. The native Codex, Claude and ACP routes keep prediction inside the active provider.
 
 **Costs.** A sample or separate model request may consume credits, API tokens or plan allowance even if you ignore it. **Session details → Usage** shows reported prediction tokens for the open view separately from the main context. Providers can omit usage and a canceled request can still incur charges. Check the provider's billing page for the actual amount. **Prediction Reasoning Effort** defaults to low where the model supports it.
 
-Use the user settings file to disable individual agents. This example keeps Luma Agent and Codex enabled, disables Claude SDK and routes a known ACP agent without suggestions to the fallback model you choose in Settings.
+Use the user settings file to disable individual agents. This example leaves Codex enabled, disables Claude Code predictions and routes a known ACP agent without suggestions to the fallback model you choose in Settings.
 
-```json
+```json [settings]
 {
   "agent": {
     "prompt_predictions": {
@@ -150,16 +130,11 @@ Use the user settings file to disable individual agents. This example keeps Luma
 }
 ```
 
-Use the exact agent ID. Built-in IDs are `Zed Agent` for Luma Agent, `luma.native.codex`, `luma.native.claude` and `luma.native.opencode`. Reconnect after changing ACP negotiation. An agent that sometimes skips suggestions keeps its native route. Luma never retries a silent native prediction on a second model.
+Use the exact agent ID. The three direct connections use `luma.native.codex`, `luma.native.claude` and `luma.native.opencode`. Reconnect after changing ACP negotiation. An agent that sometimes skips suggestions keeps its native route. Luma never retries a silent native prediction on a second model.
 
 ### Queueing Messages
 
-Messages sent while the agent is in the generating state get, by default, queued.
-
-By default, queued messages get sent once the agent finishes generating. If you want a queued message to reach the Zed Agent sooner—interrupting it at its next step (usually between a tool call and a response) rather than waiting for it to finish—toggle "Steer" on that message. Steering is only available for the Zed Agent, since Zed can't detect turn boundaries for external agents.
-
-You can edit or remove (an individual or all) queued messages.
-You can also still interrupt the agent immediately if you want by either clicking on the stop button or by clicking the "Send Now" (double-enter) on a queued message.
+When a response is in progress, a new message can wait in the queue. Edit or remove it before delivery. Choose [Steer now](./native-runtimes.md#steering) when available to ask the runtime to read it during the current turn. Wait for confirmation before retrying a message after a disconnect.
 
 ### Context Menu {#context-menu}
 
@@ -185,9 +160,7 @@ When focus is in the message editor, you can also use {#kb agent::ScrollOutputPa
 
 ### Thread titles {#thread-titles}
 
-Thread titles are auto-generated based on the content of the conversation.
-But you can also edit them manually by clicking the title and typing, or regenerate them by clicking the "Regenerate Thread Title" button in the ellipsis menu in the top right of the panel.
-To stop Zed Agent thread titles from being generated automatically, set `agent.auto_generate_thread_titles` to `false`. Threads then use the first line of your first message as their title.
+A runtime can supply the thread title. Use **Rename Title** where available to make a conversation easier to find. To summarize the latest exchange without changing the title, see [Context usage and summaries](#token-usage).
 
 ### Following the Agent {#following-the-agent}
 
@@ -198,15 +171,15 @@ You can also hold `cmd`/`ctrl` when submitting a message to automatically follow
 
 ### Keeping the System Awake {#prevent-idle-sleep}
 
-While an agent thread is running, Zed asks the operating system not to idle-sleep, so long-running turns are not interrupted when you step away.
+While an agent thread is running, Luma asks the operating system not to idle-sleep, so long-running turns are not interrupted when you step away.
 The display can still turn off and the screen can still lock; only system sleep is held back, and only while a thread is generating, not while it waits for your confirmation.
 
 Turn this off with the `agent.prevent_idle_sleep` setting.
-If the operating system rejects the request, Zed logs the reason and continues without it.
+If the operating system rejects the request, Luma logs the reason and continues without it.
 
 ### Get Notified {#get-notified}
 
-If you send a prompt to the Agent and then put Zed in the background, you can choose to be notified when its generation wraps up via:
+If you send a prompt to the Agent and then put Luma in the background, you can choose to be notified when its generation wraps up via:
 
 - a visual desktop notification from your operating system
 - a sound notification
@@ -240,7 +213,7 @@ The agent can search your codebase to find relevant context, but providing it ex
 Add context by typing `@` in the message editor.
 You can mention files, directories, symbols, previous threads, [skills](./skills.md), diagnostics, branch diffs, and URLs to fetch.
 
-When you paste multi-line code selections copied from a buffer, Zed automatically formats them as @-mentions with the file context.
+When you paste multi-line code selections copied from a buffer, Luma automatically formats them as @-mentions with the file context.
 To paste content without this automatic formatting, use {#kb agent::PasteRaw} to paste raw text directly.
 
 ### Selection as Context
@@ -249,65 +222,44 @@ Additionally, you can also select text in a buffer or terminal and add it as con
 
 ### Images as Context
 
-It's also possible to attach images in your prompt for providers that support vision models.
-OpenAI GPT-4o and later, Anthropic Claude 3 and later, Google Gemini 1.5 and 2.0, and Bedrock vision models (Claude 3+, Amazon Nova Pro and Lite, Meta Llama 3.2 Vision, Mistral Pixtral) all support image inputs.
+Check that the current connection and model support images before attaching one.
 
 To add an image, you can either search in your project's folder by @-mentioning it, or drag it from your file system directly into the Agent Panel message editor.
 You can also paste an image or choose **Add screenshot to Agent draft** in [Luma Browser](../browser.md). The composer waits for pasted images to load before sending. If you switch to a text-only model, remove the image or select a model with image support to continue. A filename pasted as ordinary text does not attach the file.
 
-## Token Usage and Compaction {#token-usage}
+## Context usage and summaries {#token-usage}
 
-Zed surfaces how many tokens you are consuming for your currently active thread near the profile selector in the panel's message editor.
+Check **Session details → Usage** for the context limit and the latest reported token counts. Some runtimes offer a [compaction command](./native-runtimes.md#commands) to reduce the context of the current chat.
 
-Luma automatically compacts long threads near the configured token threshold. Eligible models can provide their own compacted context. Other configurations use a text summary. Changing models may require the original history. You can compact manually by typing `/compact` in the message editor.
+To get a separate summary, open the active chat's menu and choose **Summarize last exchange…**. Check the text and the selected provider and model. Only the previewed plain text from the latest visible exchange goes to the summary model. Tool output, attachments, private reasoning and unsent input stay out of the request.
 
-If the selected model's context window is too small for automatic compaction (less than 80000 tokens), a banner appears above the message editor as you approach the token limit. Use **Start New Thread** from that banner, or choose **New From Summary** from the New Thread menu, to continue in a new thread seeded with a summary. You can also @-mention a past thread in a new one.
+Choose **Cancel** to keep the text local or **Summarize** to send it. While waiting, choose **Cancel summary** to stop. The provider can charge for a request it has already received. Copy the result if useful. Luma leaves the conversation and draft unchanged.
 
-Configure automatic compaction with `agent.auto_compact`. See [Agent Settings](./agent-settings.md#automatic-compaction) for options.
+Set **Context Summary Model** or an explicit **IDE Assistance Model** under [AI Assistance](./agent-settings.md#feature-specific-models). If the configured model is unavailable, check its provider and sign-in before retrying.
 
-## Changing Models {#changing-models}
+## Changing models {#changing-models}
 
-After you've configured your LLM providers—either via [API access](./use-api-access.md) or through [Zed-hosted models](../account/zed-hosted-models.md)—you can switch between their models by clicking on the model selector on the message editor or by using the {#kb agent::ToggleModelSelector} keybinding.
+Open the model picker with {#kb agent::ToggleModelSelector} or select the model name in the composer. Choose from the connected agent's catalog. Check the reported model and any reasoning or speed options before sending. A change here leaves your IDE assistance model unchanged.
 
-Picking a model in the Zed Agent also saves it as `agent.default_model`, so new threads start with it. Thinking, effort, and fast mode changes are saved too when the thread is on your default model.
+### Favorite models
 
-To change the model, profile, or thinking effort for the current thread only, pick it with {#kb menu::SecondaryConfirm} instead of `Enter`, or hold `Cmd` on macOS (`Ctrl` on Linux and Windows) while you click it. The thread is then thread-only: nothing you change in it is saved as a default, and a dot appears next to the selectors. To leave thread-only mode, click the dot and choose Reset to Defaults ({#action agent::ResetThreadToDefaults}) to go back to your defaults, or Save as Default ({#action agent::SaveThreadAsDefaults}) to make what the thread is on your new defaults.
+For independent model requests, use the star in the model picker where available or configure `agent.favorite_models`. A provider can offer different models to the IDE and to its agent.
 
-> The same model can be offered via multiple providers - for example, Claude Sonnet 4.5 is available via Zed Pro, OpenRouter, Anthropic directly, and more.
-> Make sure you've selected the correct model **_provider_** for the model you'd like to use, delineated by the logo to the left of the model in the model selector.
+## Using tools {#using-tools}
 
-### Favoriting Models
+Check **Session details → Tools** to review [IDE access](./tools.md). The runtime decides which of its own tools to offer. Review each approval in context, especially when a command or target changes.
 
-You can mark specific models as favorites either through the model selector, by clicking on the star icon button that appears as you hover the model, or through your settings via the `agent.favorite_models` settings key.
+### Model support {#model-support}
 
-Cycle through your favorites with {#kb agent::CycleFavoriteModels} without opening the model selector. This also saves the model as your default, unless the thread is thread-only.
+A tool can be unavailable because of the agent, model, current mode or project. If a connection lacks an IDE operation, attach the relevant text or reviewed result to a draft.
 
-## Using Tools and Profiles {#using-tools}
+### MCP servers {#mcp-servers}
 
-The Agent Panel supports tool calling, which enables agentic editing. Zed includes [built-in tools](./tools.md) for searching your codebase, editing files, running terminal commands, and more.
+See [MCP servers](./mcp.md) to check which configuration reaches a connection. A running server in the Settings Editor doesn't guarantee the agent has loaded its tools.
 
-Use [Agent Profiles](./agent-profiles.md) to choose which built-in tools and MCP tools are available in a Zed Agent thread. Use [Tool Permissions](./tool-permissions.md) to control whether permission-gated tool calls are allowed, denied, or confirmed.
+## Errors and debugging {#errors-and-debugging}
 
-You can add external tools with [MCP Servers](./mcp.md).
-
-### Model Support {#model-support}
-
-Tool calling needs to be individually supported by each model and model provider.
-Therefore, despite the presence of built-in tools, some models may not have the ability to pick them up.
-You should see a "No tools" label if you select a model that falls into this case.
-
-All [Zed-hosted models](../account/zed-hosted-models.md) support tool calling out-of-the-box.
-
-### MCP Servers {#mcp-servers}
-
-Similarly to the built-in tools, some models may not support all tools included in a given MCP Server.
-Zed's UI will inform you about this via a warning icon that appears close to the model selector.
-
-## Errors and Debugging {#errors-and-debugging}
-
-If you hit an error or unusual LLM behavior, open the thread as Markdown with {#action agent::OpenActiveThreadAsMarkdown} and attach it to your GitHub issue.
-
-You can also open threads as Markdown by clicking on the file icon button, to the right of the thumbs down button, when focused on the panel's editor.
+Use {#action agent::OpenActiveThreadAsMarkdown} where available to inspect a conversation. Before sharing a report, remove secrets, private code, paths and account details. If delivery is uncertain, check the provider's history and any changes on disk before retrying.
 
 ## Feedback {#feedback}
 

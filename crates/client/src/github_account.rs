@@ -21,7 +21,7 @@ const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 #[derive(Clone)]
 pub enum Session {
     Device(String),
-    Cli,
+    Cli(BackgroundExecutor),
 }
 
 pub struct DeviceCode {
@@ -263,7 +263,7 @@ async fn get(
     endpoint: Endpoint,
 ) -> Result<Response<Vec<u8>>, Error> {
     match session {
-        Session::Cli => cli_request(endpoint).await,
+        Session::Cli(executor) => cli_request(endpoint, executor.clone()).await,
         Session::Device(token) => {
             let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|_| Error::Unauthorized)?;
@@ -321,7 +321,12 @@ pub async fn repositories(
         return Err(Error::Unavailable);
     }
     let response = match &session {
-        Session::Cli => checked_cli_page(account_id, page, cli_request).await?,
+        Session::Cli(executor) => {
+            checked_cli_page(account_id, page, |endpoint| {
+                cli_request(endpoint, executor.clone())
+            })
+            .await?
+        }
         Session::Device(_) => get(http.as_ref(), &session, Endpoint::Repositories(page)).await?,
     };
     let repositories: Vec<Repository> =
@@ -347,10 +352,10 @@ pub async fn repositories(
     })
 }
 
-async fn checked_cli_page(
+async fn checked_cli_page<F: std::future::Future<Output = Result<Response<Vec<u8>>, Error>>>(
     account_id: u64,
     page: u32,
-    request: impl AsyncFn(Endpoint) -> Result<Response<Vec<u8>>, Error>,
+    request: impl Fn(Endpoint) -> F,
 ) -> Result<Response<Vec<u8>>, Error> {
     // gh resolves the active account afresh for each invocation.
     if parse_account(request(Endpoint::User).await?)?.id != account_id {
@@ -400,7 +405,10 @@ fn cli_command(program: &Path, endpoint: Endpoint) -> Result<Command, Error> {
     Ok(command)
 }
 
-async fn cli_request(endpoint: Endpoint) -> Result<Response<Vec<u8>>, Error> {
+async fn cli_request(
+    endpoint: Endpoint,
+    executor: BackgroundExecutor,
+) -> Result<Response<Vec<u8>>, Error> {
     #[cfg(windows)]
     let candidates = [r"C:\Program Files\GitHub CLI\gh.exe"];
     #[cfg(not(windows))]
@@ -420,7 +428,7 @@ async fn cli_request(endpoint: Endpoint) -> Result<Response<Vec<u8>>, Error> {
         .map_err(|_| Error::Unavailable)?;
     smol::future::or(
         async {
-            smol::Timer::after(REQUEST_TIMEOUT).await;
+            executor.timer(REQUEST_TIMEOUT).await;
             Err(Error::Network)
         },
         async {
@@ -622,7 +630,8 @@ mod tests {
     async fn cli_rejects_account_changes_before_or_during_page_load() {
         for changed_at in [0, 2] {
             let calls = AtomicUsize::new(0);
-            let result = checked_cli_page(1, 2, async |endpoint| {
+            let calls = &calls;
+            let result = checked_cli_page(1, 2, |endpoint| async move {
                 let index = calls.fetch_add(1, Ordering::SeqCst);
                 let body = match endpoint {
                     Endpoint::User if index == changed_at => r#"{"id":2,"login":"another"}"#,

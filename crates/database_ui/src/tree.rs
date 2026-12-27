@@ -1,5 +1,7 @@
 mod databases;
+mod navigation;
 pub(super) use databases::Databases;
+pub(super) use navigation::Navigation;
 
 use super::*;
 use gpui::{ClipboardItem, uniform_list};
@@ -87,6 +89,14 @@ fn table_actions(
     let writable = !source.production
         && !source.read_only
         && (!matches!(source.engine, Engine::Mysql | Engine::Mariadb) || server);
+    let (preview, target, name) = (panel.clone(), source.clone(), table.to_owned());
+    menu = menu.item(
+        ContextMenuEntry::new(t("Preview table data"))
+            .icon(IconName::Eye)
+            .handler(move |window, cx| {
+                console::preview_table(preview.clone(), target.clone(), name.clone(), window, cx)
+            }),
+    );
     if writable && !is_view {
         let (design, target, name) = (panel.clone(), source.clone(), table.to_owned());
         menu = menu.item(
@@ -230,6 +240,47 @@ pub(super) fn redis_read(key: &str, kind: &str) -> String {
     }
 }
 
+fn tree_columns(page: Page) -> Vec<(String, String)> {
+    let mut foreign = std::collections::HashSet::new();
+    let mut primary_constraints = std::collections::HashSet::new();
+    let mut keys = Vec::new();
+    for row in &page.rows {
+        let [Some(kind), Some(name), Some(detail), ..] = row.as_slice() else {
+            continue;
+        };
+        match kind.as_str() {
+            "foreign key" => {
+                foreign.insert(name.clone());
+            }
+            "constraint" if detail.starts_with("PRIMARY KEY ") => {
+                primary_constraints.insert(name.clone());
+            }
+            "unique key" => {
+                if let Some((_, column)) = detail.split_once(':') {
+                    keys.push((name.clone(), column.to_owned()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let primary = keys
+        .into_iter()
+        .filter(|(key, _)| primary_constraints.contains(key))
+        .map(|(_, column)| column)
+        .collect::<std::collections::HashSet<_>>();
+    let mut columns = console::column_definitions(page);
+    for (name, description) in &mut columns {
+        let end = description.find(" · ").unwrap_or(description.len());
+        if foreign.contains(name) {
+            description.insert_str(end, " FOREIGN KEY");
+        }
+        if primary.contains(name) {
+            description.insert_str(end, " PRIMARY KEY");
+        }
+    }
+    columns
+}
+
 impl DatabasePanel {
     fn expand(
         &mut self,
@@ -270,20 +321,7 @@ impl DatabasePanel {
                         }
                         let columns = match result {
                             Ok(page) if !page.truncated && page.next.is_none() => {
-                                let columns: Vec<_> = page
-                                    .rows
-                                    .into_iter()
-                                    .filter_map(|row| {
-                                        let mut row = row.into_iter();
-                                        if row.next()?? != "column" {
-                                            return None;
-                                        }
-                                        Some((
-                                            row.next()??,
-                                            row.next().flatten().unwrap_or_default(),
-                                        ))
-                                    })
-                                    .collect();
+                                let columns = tree_columns(page);
                                 if columns.is_empty() {
                                     Columns::Failed(t("Table metadata is incomplete").into())
                                 } else {
@@ -349,12 +387,17 @@ impl DatabasePanel {
             }
         };
         let (name, kind) = values.clone();
+        let (definition, comment) = kind.split_once(" · ").unwrap_or((&kind, ""));
+        let primary = definition.contains(" PRIMARY KEY");
+        let foreign = definition.contains(" FOREIGN KEY");
         let title = format!("{name}  {kind}");
-        let display_type = kind.replace(" PRIMARY KEY", "").replace(" NOT NULL", "");
-        let display_type = if kind.contains("PRIMARY KEY") {
-            format!("PK · {display_type}")
-        } else {
+        let display_type = definition
+            .replace(" PRIMARY KEY", "")
+            .replace(" FOREIGN KEY", "");
+        let display_type = if comment.is_empty() {
             display_type
+        } else {
+            format!("{display_type} · {comment}")
         };
         let panel = cx.entity();
         let show = {
@@ -373,6 +416,8 @@ impl DatabasePanel {
                 )
             }
         };
+        let node = navigation::Node::new(&source, "COLUMN", &table, Some(name.clone()));
+        let selected = self.navigation.selected(&node);
         let row = ListItem::new(("field", index))
             .height(rems(1.75))
             .indent_level(
@@ -384,19 +429,27 @@ impl DatabasePanel {
             )
             .indent_step_size(px(14.))
             .start_slot(
-                Icon::new(if kind.contains("PRIMARY KEY") {
-                    IconName::Hash
+                (if primary {
+                    Icon::from_path("icons/database_primary_key.svg")
+                } else if foreign {
+                    Icon::new(IconName::Link)
                 } else {
-                    IconName::Code
+                    Icon::new(IconName::Code)
                 })
                 .size(IconSize::Small)
-                .color(if kind.contains("PRIMARY KEY") {
+                .color(if primary || foreign {
                     Color::Accent
                 } else {
                     Color::Muted
                 }),
             )
-            .child(Label::new(name.clone()).truncate().single_line())
+            .child(
+                self.navigation
+                    .label(&name)
+                    .single_line()
+                    .truncate_middle()
+                    .flex_1(),
+            )
             .end_slot(
                 div().max_w(rems(7.)).overflow_hidden().child(
                     Label::new(display_type)
@@ -408,11 +461,20 @@ impl DatabasePanel {
             )
             .on_click({
                 let show = show.clone();
-                move |_, window, cx| show(window, cx)
+                let panel = panel.clone();
+                move |event, window, cx| {
+                    panel.update(cx, |panel, cx| panel.choose_node(node.clone(), window, cx));
+                    if event.click_count() == 2 {
+                        show(window, cx)
+                    }
+                }
             });
         Some(
             right_click_menu(("field-menu", index))
-                .trigger(move |active, _, _| row.toggle_state(active).tooltip(Tooltip::text(title)))
+                .trigger(move |active, _, _| {
+                    row.toggle_state(active || selected)
+                        .tooltip(Tooltip::text(title))
+                })
                 .menu(move |window, cx| {
                     ContextMenu::build(window, cx, |menu, _, _| {
                         let quote = if matches!(source.engine, Engine::Mysql | Engine::Mariadb) {
@@ -503,6 +565,7 @@ impl DatabasePanel {
         let name = values.first()?.as_ref()?;
         match row {
             TreeRow::Object(_) => object_row(
+                &self.navigation,
                 cx.entity(),
                 source,
                 index,
@@ -568,6 +631,7 @@ impl DatabasePanel {
                             .collect()
                     }),
                 )
+                .track_scroll(&self.navigation.scroll)
                 .flex_1()
                 .min_h_0()
                 .w_full(),
@@ -599,7 +663,7 @@ impl DatabasePanel {
         let source = connection.session.source();
         let (previous, loading) = self.page_state(source);
         let next = connection.page.next;
-        if previous.is_none() && next.is_none() {
+        if previous.is_none() && next.is_none() && connection.filter.is_empty() {
             return None;
         }
         let mut pages = h_flex()
@@ -610,6 +674,21 @@ impl DatabasePanel {
             .h(rems(1.75))
             .pl_4()
             .gap_1();
+        if !connection.filter.is_empty() {
+            let source = source.clone();
+            pages = pages.child(
+                Button::new("clear-catalog-filter", t("Clear filter"))
+                    .start_icon(Icon::new(IconName::Close).size(IconSize::Small))
+                    .label_size(LabelSize::Small)
+                    .disabled(loading)
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.change_catalog_page(&source, String::new(), 0, window, cx);
+                    })),
+            );
+            if previous.is_none() && next.is_none() {
+                return Some(pages);
+            }
+        }
         for (id, label, cursor, icon) in [
             ("back", t("Previous page"), previous, IconName::ChevronLeft),
             ("forward", t("Next page"), next, IconName::ChevronRight),
@@ -633,6 +712,7 @@ impl DatabasePanel {
 }
 
 fn object_row(
+    navigation: &Navigation,
     panel: Entity<DatabasePanel>,
     source: &Source,
     index: usize,
@@ -702,6 +782,8 @@ fn object_row(
             );
         }
     };
+    let node = navigation::Node::new(&source, &kind, &name, None);
+    let selected = navigation.selected(&node);
     let item = ListItem::new(("database-object", index))
         .height(rems(1.75))
         .indent_level(match source.engine {
@@ -712,11 +794,13 @@ fn object_row(
         .indent_step_size(px(14.))
         .when(source.engine.is_sql(), |row| {
             let (panel, source, name) = (panel.clone(), source.clone(), name.clone());
+            let node = node.clone();
             row.toggle(expanded)
                 .always_show_disclosure_icon(true)
                 .on_toggle(move |_, window, cx| {
                     cx.stop_propagation();
                     panel.update(cx, |this, cx| {
+                        this.choose_node(node.clone(), window, cx);
                         this.expand(&source, name.clone(), window, cx)
                     });
                 })
@@ -724,7 +808,15 @@ fn object_row(
         .aria_role(gpui::Role::Button)
         .aria_label(label.clone())
         .start_slot(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
-        .child(Label::new(label.clone()).single_line().truncate())
+        .child(
+            h_flex().flex_1().min_w_0().pr_2().child(
+                navigation
+                    .label(&name)
+                    .single_line()
+                    .truncate_middle()
+                    .flex_1(),
+            ),
+        )
         .when(!badge.is_empty(), |item| {
             item.end_slot(
                 Label::new(badge)
@@ -737,7 +829,8 @@ fn object_row(
             let (panel, source, name, browse) =
                 (panel.clone(), source.clone(), name.clone(), browse.clone());
             move |event, window, cx| {
-                if event.click_count() < 2 {
+                panel.update(cx, |panel, cx| panel.choose_node(node.clone(), window, cx));
+                if event.click_count() == 2 {
                     if source.engine == Engine::Elasticsearch {
                         elastic_view::open(panel.clone(), source.clone(), name.clone(), window, cx);
                     } else {
@@ -748,7 +841,10 @@ fn object_row(
         });
     Some(
         right_click_menu(("object-menu", index))
-            .trigger(move |active, _, _| item.toggle_state(active).tooltip(Tooltip::text(label)))
+            .trigger(move |active, _, _| {
+                item.toggle_state(active || selected)
+                    .tooltip(Tooltip::text(label))
+            })
             .menu(move |window, cx| {
                 let shareable = !source.production && panel.read(cx).session(&source).is_ok();
                 ContextMenu::build(window, cx, |menu, _, _| {
@@ -771,7 +867,26 @@ fn object_row(
                     .handler(browse.clone());
                     let query = query_action(&panel, &source, label, template);
                     let menu = if source.engine.is_sql() {
-                        menu.item(open).item(query)
+                        let (panel, source, object) = (panel.clone(), source.clone(), name.clone());
+                        menu.item(open)
+                            .item(
+                                ContextMenuEntry::new(t("Open in new tab"))
+                                    .icon(IconName::ArrowUpRight)
+                                    .handler(move |window, cx| {
+                                        console::open_new(
+                                            panel.clone(),
+                                            source.clone(),
+                                            Operation::Browse {
+                                                object: object.clone(),
+                                                offset: 0,
+                                            },
+                                            None,
+                                            window,
+                                            cx,
+                                        )
+                                    }),
+                            )
+                            .item(query)
                     } else {
                         let (panel, source, name) = (panel.clone(), source.clone(), name.clone());
                         let inspect = if source.engine == Engine::Redis {
@@ -1126,7 +1241,7 @@ impl DatabasePanel {
                 );
             }
             for (index, row) in page.rows.iter().enumerate() {
-                if let Some(row) = routine_row(cx.entity(), source, index, row) {
+                if let Some(row) = routine_row(&self.navigation, cx.entity(), source, index, row) {
                     tree = tree.child(row);
                 }
             }
@@ -1139,6 +1254,7 @@ impl DatabasePanel {
 }
 
 fn routine_row(
+    navigation: &Navigation,
     panel: Entity<DatabasePanel>,
     source: &Source,
     index: usize,
@@ -1167,6 +1283,8 @@ fn routine_row(
     } else {
         t("Procedure")
     };
+    let node = navigation::Node::new(&source, &kind, &name, None);
+    let selected = navigation.selected(&node);
     let row = ListItem::new(("routine", index))
         .indent_level(if source.engine == Engine::Postgres {
             1
@@ -1180,7 +1298,7 @@ fn routine_row(
                 .size(IconSize::Small)
                 .color(Color::Accent),
         )
-        .child(Label::new(name.clone()).truncate())
+        .child(navigation.label(&name).truncate())
         .end_slot(
             Label::new(label)
                 .color(Color::Muted)
@@ -1188,11 +1306,17 @@ fn routine_row(
         )
         .on_click({
             let show = show.clone();
-            move |_, window, cx| show(window, cx)
+            let panel = panel.clone();
+            move |event, window, cx| {
+                panel.update(cx, |panel, cx| panel.choose_node(node.clone(), window, cx));
+                if event.click_count() == 2 {
+                    show(window, cx)
+                }
+            }
         });
     Some(
         right_click_menu(("routine-menu", index))
-            .trigger(move |active, _, _| row.toggle_state(active))
+            .trigger(move |active, _, _| row.toggle_state(active || selected))
             .menu(move |window, cx| {
                 ContextMenu::build(window, cx, |menu, _, _| {
                     menu.entry(t("View definition"), None, show.clone())
@@ -1248,14 +1372,16 @@ pub(super) async fn test_inline(
             panel.take_branch_task(&other).expect("parallel database")
         })
         .await;
+    let target = crate::tests::test_target(panel, cx);
     panel.update_in(cx, |panel, window, cx| {
-        panel.grant(other.clone(), window, cx);
+        panel.review_access(other.clone(), target.clone(), window, cx);
         panel.select_branch(source.id, Some(source.database.clone()));
         panel.select_branch(source.id, Some(other.database.clone()));
     });
     cx.simulate_prompt_answer("Include data");
     cx.run_until_parked();
     panel.read_with(cx, |state, _| {
+        assert!(state.share_for(&other, target.thread_id()).is_none());
         assert_eq!(
             state.session(&other).expect("branch").0.grant(),
             Grant::None

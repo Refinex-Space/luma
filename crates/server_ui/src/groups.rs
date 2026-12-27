@@ -60,6 +60,9 @@ pub(super) fn show(
 
 impl GroupForm {
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if connection::composing(&self.name, cx) || connection::composing(&self.via, cx) {
+            return;
+        }
         let Some(panel) = self.panel.upgrade() else {
             return;
         };
@@ -71,6 +74,13 @@ impl GroupForm {
         if let Err(error) = updated
             .edit_group(self.old.as_deref(), &name, &via)
             .and_then(|_| updated.validate())
+            .and_then(|_| {
+                updated
+                    .hosts
+                    .iter()
+                    .filter(|host| host.group == name)
+                    .try_for_each(|host| connection::validate_jumps(&updated.resolved(host)))
+            })
         {
             self.error = Some(t(&error.to_string()).to_owned());
             cx.notify();
@@ -115,6 +125,7 @@ impl GroupForm {
                 } else {
                     panel.update(cx, |panel, cx| {
                         panel.recent = false;
+                        panel.interface.favorites = false;
                         panel.connected_only = false;
                         panel.folded.remove(&name);
                         panel.folded_results.remove(&name);
@@ -235,7 +246,17 @@ impl ServerPanel {
         let before = book.resolved(&host);
         let mut updated = host;
         updated.group = group.clone();
-        let after = book.resolved(&updated);
+        let mut after = book.resolved(&updated);
+        if before.via != after.via {
+            after.remember = false;
+        }
+        if let Err(error) = after
+            .validate()
+            .and_then(|_| connection::validate_jumps(&after))
+        {
+            self.failed(&error.to_string(), cx);
+            return;
+        }
         let generation = self.registry.read(cx).generation;
         let question = if before.via != after.via {
             updated.remember = false;
@@ -272,6 +293,7 @@ impl ServerPanel {
                 panel.folded.remove(&group);
                 panel.folded_results.remove(&group);
                 panel.recent = false;
+                panel.interface.favorites = false;
                 panel.connected_only = false;
                 panel.change(
                     |book| {
@@ -331,13 +353,9 @@ impl ServerPanel {
         .detach();
     }
 
-    pub(super) fn group_row(
-        &self,
-        name: &str,
-        index: usize,
-        total: usize,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn group_row(&self, name: &str, total: usize, cx: &Context<Self>) -> AnyElement {
+        let default = name.is_empty();
+        let group_id = format!("server-group-{name}");
         let label = label(name);
         let name = name.to_owned();
         let fold = name.clone();
@@ -354,10 +372,9 @@ impl ServerPanel {
                 .color(Color::Muted)
             });
         let owner = cx.weak_entity();
-        let actions = PopoverMenu::new(("server-group-actions", index))
+        let actions = PopoverMenu::new("server-group-actions")
             .trigger_with_tooltip(
-                IconButton::new(("group-more", index), IconName::Ellipsis)
-                    .icon_size(IconSize::Small),
+                IconButton::new("group-more", IconName::Ellipsis).icon_size(IconSize::Small),
                 Tooltip::text(t("Group actions")),
             )
             .menu(move |window, cx| {
@@ -377,6 +394,8 @@ impl ServerPanel {
                 }))
             });
         h_flex()
+            .id(group_id)
+            .group("server-group")
             .w_full()
             .flex_none()
             .h_7()
@@ -385,13 +404,22 @@ impl ServerPanel {
             .gap_1()
             .child(
                 h_flex()
-                    .id(("server-group", index))
+                    .id("server-group")
                     .cursor_pointer()
                     .min_w_0()
                     .flex_1()
                     .gap_1p5()
                     .hover(|s| s.bg(cx.theme().colors().element_hover))
                     .rounded_sm()
+                    .child(
+                        Icon::new(if folded {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                    )
                     .child(folder.size(IconSize::Small))
                     .child(
                         Label::new(label)
@@ -417,18 +445,22 @@ impl ServerPanel {
                     })),
             )
             .child(
-                IconButton::new(("group-create", index), IconName::Plus)
-                    .icon_size(IconSize::Small)
-                    .tooltip(Tooltip::text(t("New server in this group")))
-                    .aria_label(t("New server in this group"))
-                    .on_click(cx.listener(move |panel, _, window, cx| {
-                        panel.folded.remove(&add);
-                        panel.folded_results.remove(&add);
-                        connection::in_group(cx.entity(), add.clone(), window, cx);
-                    })),
+                div()
+                    .debug_selector(|| format!("create-server-in-{add}"))
+                    .child(
+                        IconButton::new("group-create", IconName::Plus)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text(t("New server in this group")))
+                            .aria_label(t("New server in this group"))
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                panel.folded.remove(&add);
+                                panel.folded_results.remove(&add);
+                                connection::in_group(cx.entity(), add.clone(), window, cx);
+                            })),
+                    ),
             )
-            .when(index != 0, |row| row.child(actions))
-            .when(index == 0, |row| {
+            .when(!default, |row| row.child(actions))
+            .when(default, |row| {
                 row.child(
                     div().invisible().child(
                         IconButton::new("default-group-spacer", IconName::Ellipsis)

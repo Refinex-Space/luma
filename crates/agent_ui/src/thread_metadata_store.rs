@@ -4,7 +4,6 @@ use std::{
     sync::Arc,
 };
 
-use agent::{ThreadStore, ZED_AGENT_ID};
 use agent_client_protocol::v2::schema as acp;
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
@@ -22,6 +21,7 @@ use db::{
 use fs::Fs;
 use futures::{FutureExt, future::Shared};
 use gpui::{AppContext as _, Entity, Global, Subscription, Task, TaskExt};
+use ide_ai::{LEGACY_AGENT_ID, ThreadStore};
 pub use project::WorktreePaths;
 use project::{AgentId, delta_checkout_short_name, linked_worktree_short_name};
 use remote::RemoteConnectionOptions;
@@ -59,7 +59,6 @@ impl Column for ThreadId {
 }
 
 const THREAD_REMOTE_CONNECTION_MIGRATION_KEY: &str = "thread-metadata-remote-connection-backfill";
-const THREAD_ID_MIGRATION_KEY: &str = "thread-metadata-thread-id-backfill";
 
 /// List all sidebar thread metadata from an arbitrary SQLite connection.
 ///
@@ -68,13 +67,28 @@ const THREAD_ID_MIGRATION_KEY: &str = "thread-metadata-thread-id-backfill";
 pub(crate) fn list_thread_metadata_from_connection(
     connection: &db::sqlez::connection::Connection,
 ) -> anyhow::Result<Vec<ThreadMetadata>> {
-    match connection.select::<ThreadMetadata>(ThreadMetadataDb::LIST_QUERY) {
-        Ok(mut list_thread_metadata) => list_thread_metadata(),
-        // Thread import reads the database of another release channel, whose migrations may not have added `delta_clones` yet.
-        Err(_) => connection
-            .select::<ThreadMetadata>(ThreadMetadataDb::LIST_QUERY_WITHOUT_DELTA_CLONES)?(
-        ),
+    let mut query = Statement::prepare(connection, ThreadMetadataDb::LIST_QUERY).or_else(|_| {
+        // Another channel can still be on the first schema with draft rows.
+        // Never migrate that database just to fill in newer display fields.
+        let columns = connection
+            .select::<String>("SELECT name FROM pragma_table_info('sidebar_threads')")?(
+        )?;
+        let mut sql = ThreadMetadataDb::LIST_QUERY.to_string();
+        for name in ["interacted_at", "title_override", "delta_clones"] {
+            if !columns.iter().any(|column| column == name) {
+                sql = sql.replace(name, "NULL");
+            }
+        }
+        Statement::prepare(connection, sql)
+    })?;
+    // Keep damaged rows in place. An invalid timestamp or connection in one
+    // record must not make every other conversation disappear.
+    let rows = query.map(|row| Ok(row.column::<ThreadMetadata>().ok()))?;
+    let damaged = rows.iter().filter(|row| row.is_none()).count();
+    if damaged > 0 {
+        log::warn!("Could not decode {damaged} sidebar rows. Originals were kept.");
     }
+    Ok(rows.into_iter().flatten().collect())
 }
 
 /// Run the `ThreadMetadataDb` migrations on a raw connection.
@@ -83,12 +97,7 @@ pub(crate) fn list_thread_metadata_from_connection(
 /// temporary database.
 #[cfg(test)]
 pub(crate) fn run_thread_metadata_migrations(connection: &db::sqlez::connection::Connection) {
-    connection
-        .migrate(
-            ThreadMetadataDb::NAME,
-            ThreadMetadataDb::MIGRATIONS,
-            &mut |_, _, _| false,
-        )
+    ThreadMetadataDb::run_migrations(connection)
         .expect("thread metadata migrations should succeed");
 }
 
@@ -96,103 +105,24 @@ pub fn init(cx: &mut App) {
     ThreadMetadataStore::init_global(cx);
     let migration_task = migrate_thread_metadata(cx);
     migrate_thread_remote_connections(cx, migration_task);
-    migrate_thread_ids(cx);
 }
 
-/// Migrate existing thread metadata from native agent thread store to the new metadata storage.
-/// We skip migrating threads that do not have a project.
-///
-/// TODO: Remove this after N weeks of shipping the sidebar
 fn migrate_thread_metadata(cx: &mut App) -> Task<anyhow::Result<()>> {
     let store = ThreadMetadataStore::global(cx);
     let db = store.read(cx).db.clone();
-    let thread_store = ThreadStore::global(cx);
-    let thread_store_ready = thread_store.read(cx).reload_task();
-
+    let history = ThreadStore::global(cx);
+    let ready = history.read(cx).reload_task();
     cx.spawn(async move |cx| {
-        // Wait for `ThreadStore`'s initial reload to complete. Without this,
-        // reading `entries()` races with the store's async population from
-        // disk and usually observes an empty iterator, silently skipping the
-        // migration on every launch. The regression test
-        // `test_migration_awaits_thread_store_reload` pins this behavior.
-        thread_store_ready.await;
-
-        let existing_list = db.list()?;
-        let existing_session_ids: HashSet<Arc<str>> = existing_list
-            .into_iter()
-            .filter_map(|m| m.session_id.map(|s| s.0))
-            .collect();
-
-        let mut to_migrate = thread_store.read_with(cx, |store, _cx| {
-            store
-                .entries()
-                .filter_map(|entry| {
-                    if existing_session_ids.contains(&entry.id.0) {
-                        return None;
-                    }
-
-                    Some(ThreadMetadata {
-                        thread_id: ThreadId::new(),
-                        session_id: Some(entry.id),
-                        agent_id: ZED_AGENT_ID.clone(),
-                        title: if entry.title.is_empty()
-                            || entry.title.as_ref() == DEFAULT_THREAD_TITLE
-                        {
-                            None
-                        } else {
-                            Some(entry.title)
-                        },
-                        title_override: None,
-                        updated_at: entry.updated_at,
-                        created_at: entry.created_at,
-                        interacted_at: None,
-                        worktree_paths: WorktreePaths::from_folder_paths(&entry.folder_paths),
-                        remote_connection: None,
-                        archived: true,
-                    })
-                })
-                .collect::<Vec<_>>()
-        });
-
-        if to_migrate.is_empty() {
-            return anyhow::Ok(());
+        // An empty initial cache is not proof of an empty source database.
+        ready.await;
+        let entries = history.read_with(cx, |history, _| {
+            anyhow::ensure!(!history.read_failed(), "Legacy history unavailable");
+            anyhow::Ok(history.entries().collect::<Vec<_>>())
+        })?;
+        if !entries.is_empty() && db.index_history(entries).await? {
+            store.update(cx, |store, cx| store.reload(cx)).await;
         }
-
-        // For each batch of newly-migrated threads, keep the 5 most recent
-        // per project unarchived. Previously this was gated on
-        // `is_first_migration` (an empty `sidebar_threads`), which meant any
-        // subsequent batch of newly-discovered legacy threads got migrated as
-        // fully archived. Running the rescue per-batch keeps the behavior
-        // idempotent across partial migrations and re-runs.
-        let mut per_project: HashMap<PathList, Vec<&mut ThreadMetadata>> = HashMap::default();
-        for entry in &mut to_migrate {
-            if entry.worktree_paths.is_empty() {
-                continue;
-            }
-            per_project
-                .entry(entry.worktree_paths.folder_path_list().clone())
-                .or_default()
-                .push(entry);
-        }
-        for entries in per_project.values_mut() {
-            entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
-            for entry in entries.iter_mut().take(5) {
-                entry.archived = false;
-            }
-        }
-
-        log::info!("Migrating {} thread store entries", to_migrate.len());
-
-        // Manually save each entry to the database and call reload, otherwise
-        // we'll end up triggering lots of reloads after each save
-        for entry in to_migrate {
-            db.save(entry).await?;
-        }
-
-        log::info!("Finished migrating thread store entries");
-
-        let _ = store.update(cx, |store, cx| store.reload(cx));
-        anyhow::Ok(())
+        Ok(())
     })
 }
 
@@ -223,12 +153,18 @@ pub(crate) fn worktree_paths_from_columns(
             })
             .unwrap_or_default()
     };
-    WorktreePaths::from_path_lists(
-        path_list(main_worktree_paths, main_worktree_paths_order),
-        path_list(folder_paths, folder_paths_order),
-    )
-    .unwrap_or_else(|_| WorktreePaths::default())
-    .with_serialized_delta_clones(delta_clones.as_deref())
+    let folders = path_list(folder_paths, folder_paths_order);
+    let paths = if main_worktree_paths.is_none() {
+        // Pre-worktree sidebar rows stored just the original folders.
+        WorktreePaths::from_folder_paths(&folders)
+    } else {
+        WorktreePaths::from_path_lists(
+            path_list(main_worktree_paths, main_worktree_paths_order),
+            folders,
+        )
+        .unwrap_or_default()
+    };
+    paths.with_serialized_delta_clones(delta_clones.as_deref())
 }
 
 fn migrate_thread_remote_connections(cx: &mut App, migration_task: Task<anyhow::Result<()>>) {
@@ -237,23 +173,20 @@ fn migrate_thread_remote_connections(cx: &mut App, migration_task: Task<anyhow::
     let kvp = KeyValueStore::global(cx);
     let workspace_db = WorkspaceDb::global(cx);
     let fs = <dyn Fs>::global(cx);
+    store.update(cx, |store, _| store.unverified_history_paths = None);
 
     cx.spawn(async move |cx| -> anyhow::Result<()> {
         migration_task.await?;
 
-        if kvp
+        let backfilled = kvp
             .read_kvp(THREAD_REMOTE_CONNECTION_MIGRATION_KEY)?
-            .is_some()
-        {
-            return Ok(());
-        }
-
+            .is_some();
         let recent_workspaces = workspace_db
             .recent_project_workspaces_ungrouped(fs.as_ref())
             .await?;
 
         let mut local_path_lists = HashSet::<PathList>::default();
-        let mut remote_path_lists = HashMap::<PathList, RemoteConnectionOptions>::default();
+        let mut remote_path_lists = HashMap::<PathList, Option<RemoteConnectionOptions>>::default();
 
         recent_workspaces
             .iter()
@@ -267,12 +200,17 @@ fn migrate_thread_remote_connections(cx: &mut App, migration_task: Task<anyhow::
 
         for workspace in recent_workspaces {
             match workspace.location {
-                SerializedWorkspaceLocation::Remote(remote_connection)
-                    if !local_path_lists.contains(&workspace.paths) =>
-                {
+                SerializedWorkspaceLocation::Remote(remote_connection) => {
                     remote_path_lists
                         .entry(workspace.paths)
-                        .or_insert(remote_connection);
+                        .and_modify(|candidate| {
+                            if candidate.as_ref().is_some_and(|other| {
+                                other.identity() != remote_connection.identity()
+                            }) {
+                                *candidate = None;
+                            }
+                        })
+                        .or_insert(Some(remote_connection));
                 }
                 _ => {}
             }
@@ -280,66 +218,69 @@ fn migrate_thread_remote_connections(cx: &mut App, migration_task: Task<anyhow::
 
         let mut reloaded = false;
         for metadata in db.list()? {
-            if metadata.remote_connection.is_some() {
+            if metadata.remote_connection.is_some()
+                || (backfilled && metadata.agent_id != *LEGACY_AGENT_ID)
+            {
                 continue;
             }
 
-            if let Some(remote_connection) = remote_path_lists
-                .get(metadata.folder_paths())
-                .or_else(|| remote_path_lists.get(metadata.main_worktree_paths()))
+            if let Some(remote_connection) =
+                unambiguous_remote(&metadata, &local_path_lists, &remote_path_lists)
             {
-                db.save(ThreadMetadata {
-                    remote_connection: Some(remote_connection.clone()),
-                    ..metadata
+                let id = metadata.thread_id;
+                let encoded = serde_json::to_string(remote_connection)?;
+                db.write(move |connection| {
+                    connection.exec_bound::<(String, ThreadId)>(
+                        "UPDATE sidebar_threads SET remote_connection = ?1
+                         WHERE thread_id = ?2 AND remote_connection IS NULL",
+                    )?((encoded, id))
                 })
                 .await?;
                 reloaded = true;
             }
         }
 
-        let reloaded_task = reloaded
-            .then_some(store.update(cx, |store, cx| store.reload(cx)))
-            .unwrap_or(Task::ready(()).shared());
-
-        kvp.write_kvp(
-            THREAD_REMOTE_CONNECTION_MIGRATION_KEY.to_string(),
-            "1".to_string(),
-        )
-        .await?;
-        reloaded_task.await;
+        if reloaded {
+            store.update(cx, |store, cx| store.reload(cx)).await;
+        }
+        if !backfilled {
+            kvp.write_kvp(
+                THREAD_REMOTE_CONNECTION_MIGRATION_KEY.to_string(),
+                "1".to_string(),
+            )
+            .await?;
+        }
+        // An old row without a remote key may have come from a remote project
+        // with the same absolute paths. Keep those rows preview-only.
+        store.update(cx, |store, cx| {
+            store.unverified_history_paths = Some(remote_path_lists.into_keys().collect());
+            cx.notify();
+        });
 
         Ok(())
     })
     .detach_and_log_err(cx);
 }
 
-fn migrate_thread_ids(cx: &mut App) {
-    let store = ThreadMetadataStore::global(cx);
-    let db = store.read(cx).db.clone();
-    let kvp = KeyValueStore::global(cx);
-
-    cx.spawn(async move |cx| -> anyhow::Result<()> {
-        if kvp.read_kvp(THREAD_ID_MIGRATION_KEY)?.is_some() {
-            return Ok(());
+fn unambiguous_remote<'a>(
+    metadata: &ThreadMetadata,
+    local: &HashSet<PathList>,
+    remotes: &'a HashMap<PathList, Option<RemoteConnectionOptions>>,
+) -> Option<&'a RemoteConnectionOptions> {
+    let mut selected: Option<&RemoteConnectionOptions> = None;
+    for paths in [metadata.folder_paths(), metadata.main_worktree_paths()] {
+        if local.contains(paths) {
+            return None;
         }
-
-        let mut reloaded = false;
-        for metadata in db.list()? {
-            db.save(metadata).await?;
-            reloaded = true;
+        if let Some(candidate) = remotes.get(paths) {
+            let candidate = candidate.as_ref()?;
+            if selected.is_some_and(|other| other.identity() != candidate.identity()) {
+                return None;
+            }
+            selected = Some(candidate);
         }
-
-        let reloaded_task = reloaded
-            .then_some(store.update(cx, |store, cx| store.reload(cx)))
-            .unwrap_or(Task::ready(()).shared());
-
-        kvp.write_kvp(THREAD_ID_MIGRATION_KEY.to_string(), "1".to_string())
-            .await?;
-        reloaded_task.await;
-
-        Ok(())
-    })
-    .detach_and_log_err(cx);
+    }
+    selected
 }
 
 struct GlobalThreadMetadataStore(Entity<ThreadMetadataStore>);
@@ -378,7 +319,18 @@ impl ThreadMetadata {
     }
 
     pub fn title(&self) -> Option<SharedString> {
-        self.title_override.clone().or_else(|| self.title.clone())
+        self.title_override
+            .clone()
+            .or_else(|| self.title.clone())
+            .map(|title| {
+                if self.agent_id == *LEGACY_AGENT_ID
+                    && ide_ai::history::is_sensitive(title.as_ref())
+                {
+                    ui::t("Sensitive content hidden").into()
+                } else {
+                    title
+                }
+            })
     }
 
     pub fn folder_paths(&self) -> &PathList {
@@ -547,7 +499,8 @@ pub struct ThreadMetadataStore {
     threads: HashMap<ThreadId, ThreadMetadata>,
     threads_by_paths: HashMap<PathList, HashSet<ThreadId>>,
     threads_by_main_paths: HashMap<PathList, HashSet<ThreadId>>,
-    threads_by_session: HashMap<acp::SessionId, ThreadId>,
+    threads_by_session: HashMap<acp::SessionId, HashSet<ThreadId>>,
+    unverified_history_paths: Option<HashSet<PathList>>,
     reload_task: Option<Shared<Task<()>>>,
     is_loaded: bool,
     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
@@ -644,10 +597,59 @@ impl ThreadMetadataStore {
         self.threads.get(&thread_id)
     }
 
-    /// Returns the metadata for a thread identified by its ACP session ID.
+    /// A bare ID is safe only if it identifies exactly one local row.
     pub fn entry_by_session(&self, session_id: &acp::SessionId) -> Option<&ThreadMetadata> {
-        let thread_id = self.threads_by_session.get(session_id)?;
-        self.threads.get(thread_id)
+        let ids = self.threads_by_session.get(session_id)?;
+        if ids.len() != 1 {
+            return None;
+        }
+        self.threads.get(ids.iter().next()?)
+    }
+
+    pub(crate) fn may_share_legacy(&self, metadata: &ThreadMetadata) -> bool {
+        if metadata.agent_id != *LEGACY_AGENT_ID
+            || metadata.remote_connection.is_some()
+            || metadata.folder_paths().is_empty()
+        {
+            return false;
+        }
+        self.unverified_history_paths.as_ref().is_some_and(|paths| {
+            !paths.contains(metadata.folder_paths())
+                && !paths.contains(metadata.main_worktree_paths())
+        }) && metadata.session_id.as_ref().is_none_or(|id| {
+            self.entry_by_agent_session(&LEGACY_AGENT_ID, id)
+                .is_some_and(|entry| entry.thread_id == metadata.thread_id)
+        })
+    }
+
+    // A thread mention carries only a session ID. The same path on a remote
+    // checkout, or another row with that ID, is insufficient proof of origin.
+    pub(crate) fn history_for_mention(
+        &self,
+        id: &acp::SessionId,
+        root: &std::path::Path,
+    ) -> Option<&ThreadMetadata> {
+        self.entry_by_agent_session(&LEGACY_AGENT_ID, id)
+            .filter(|metadata| {
+                !metadata.archived
+                    && self.may_share_legacy(metadata)
+                    && matches!(metadata.folder_paths().paths(),[path] if path.as_path()==root)
+            })
+    }
+
+    pub fn entry_by_agent_session(
+        &self,
+        agent_id: &AgentId,
+        session_id: &acp::SessionId,
+    ) -> Option<&ThreadMetadata> {
+        let mut entries = self
+            .threads_by_session
+            .get(session_id)?
+            .iter()
+            .filter_map(|id| self.threads.get(id))
+            .filter(|entry| &entry.agent_id == agent_id);
+        let entry = entries.next()?;
+        entries.next().is_none().then_some(entry)
     }
 
     /// Returns all threads.
@@ -743,6 +745,24 @@ impl ThreadMetadataStore {
             .shared();
         self.reload_task = Some(reload_task.clone());
         reload_task
+    }
+
+    pub(crate) fn import_channel(
+        &self,
+        mut entries: Vec<(ThreadMetadata, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<usize>> {
+        entries.retain(|(entry, _)| self.entry(entry.thread_id).is_none());
+        let db = self.db.clone();
+        cx.spawn(async move |this, cx| {
+            let count = db
+                .write(move |connection| ThreadMetadataDb::import_channel_rows(connection, entries))
+                .await?;
+            if count > 0 {
+                this.update(cx, |store, cx| store.reload(cx))?.await;
+            }
+            Ok(count)
+        })
     }
 
     pub fn save_all(&mut self, metadata: Vec<ThreadMetadata>, cx: &mut Context<Self>) {
@@ -946,6 +966,18 @@ impl ThreadMetadataStore {
 
     fn save_internal(&mut self, metadata: ThreadMetadata) {
         if let Some(thread) = self.threads.get(&metadata.thread_id) {
+            if thread.agent_id == *LEGACY_AGENT_ID {
+                return;
+            }
+            if let Some(previous) = &thread.session_id
+                && Some(previous) != metadata.session_id.as_ref()
+                && let Some(ids) = self.threads_by_session.get_mut(previous)
+            {
+                ids.remove(&metadata.thread_id);
+                if ids.is_empty() {
+                    self.threads_by_session.remove(previous);
+                }
+            }
             if thread.folder_paths() != metadata.folder_paths() {
                 if let Some(thread_ids) = self.threads_by_paths.get_mut(thread.folder_paths()) {
                     thread_ids.remove(&metadata.thread_id);
@@ -974,7 +1006,9 @@ impl ThreadMetadataStore {
         // when one is present.
         if let Some(session_id) = metadata.session_id.as_ref() {
             self.threads_by_session
-                .insert(session_id.clone(), metadata.thread_id);
+                .entry(session_id.clone())
+                .or_default()
+                .insert(metadata.thread_id);
         }
 
         self.threads.insert(metadata.thread_id, metadata.clone());
@@ -1068,6 +1102,12 @@ impl ThreadMetadataStore {
         archive_job: Option<(Task<()>, async_channel::Sender<()>)>,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .entry(thread_id)
+            .is_some_and(|thread| thread.agent_id == *LEGACY_AGENT_ID)
+        {
+            return;
+        }
         self.update_archived(thread_id, true, cx);
 
         if let Some(job) = archive_job {
@@ -1180,9 +1220,11 @@ impl ThreadMetadataStore {
             .into_iter()
             .flatten()
             .filter(|id| {
-                self.threads
-                    .get(id)
-                    .is_some_and(|t| !t.archived && t.matches_remote_connection(remote_connection))
+                self.threads.get(id).is_some_and(|thread| {
+                    !thread.archived
+                        && thread.agent_id.as_ref() != LEGACY_AGENT_ID.as_ref()
+                        && thread.matches_remote_connection(remote_connection)
+                })
             })
             .copied()
             .collect();
@@ -1337,8 +1379,22 @@ impl ThreadMetadataStore {
 
     pub fn delete(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         if let Some(thread) = self.threads.get(&thread_id) {
-            if let Some(sid) = &thread.session_id {
-                self.threads_by_session.remove(sid);
+            if thread.agent_id == *LEGACY_AGENT_ID {
+                return;
+            }
+            crate::conversation_view::forget_work_plan(thread_id, cx);
+            if thread.agent_id.as_ref() == agent_servers::CODEX_ID
+                || thread.agent_id == agent_servers::NativeProvider::Codex.id()
+            {
+                crate::config_options::codex::forget(thread_id, cx);
+            }
+            if let Some(session) = &thread.session_id
+                && let Some(ids) = self.threads_by_session.get_mut(session)
+            {
+                ids.remove(&thread_id);
+                if ids.is_empty() {
+                    self.threads_by_session.remove(session);
+                }
             }
             if let Some(thread_ids) = self.threads_by_paths.get_mut(thread.folder_paths()) {
                 thread_ids.remove(&thread_id);
@@ -1440,6 +1496,7 @@ impl ThreadMetadataStore {
             threads_by_paths: HashMap::default(),
             threads_by_main_paths: HashMap::default(),
             threads_by_session: HashMap::default(),
+            unverified_history_paths: Some(HashSet::default()),
             reload_task: None,
             is_loaded: false,
             conversation_subscriptions: HashMap::default(),
@@ -1483,6 +1540,9 @@ impl ThreadMetadataStore {
         }
         let is_draft = thread_ref.is_draft_thread();
         let existing_thread = self.entry(thread_id);
+        if existing_thread.is_some_and(|thread| thread.agent_id == *LEGACY_AGENT_ID) {
+            return;
+        }
 
         // Draft session IDs may change on reload, so let's not save them until they're valid
         let session_id = if is_draft {
@@ -1503,7 +1563,9 @@ impl ThreadMetadataStore {
             .map(|t| t.interacted_at)
             .unwrap_or(Some(updated_at));
 
-        let agent_id = thread_ref.connection().agent_id();
+        // A server can report the identifier of another installed connection.
+        // Restore through the route the user actually selected.
+        let agent_id = view.agent_key().id();
 
         // Preserve project-dependent fields for archived threads.
         // The worktree may already have been removed from the
@@ -1534,9 +1596,7 @@ impl ThreadMetadataStore {
 
         let was_draft = existing_thread.map_or(true, |t| t.is_draft());
         if was_draft && !is_draft {
-            // Draft has been promoted: drop its persisted prompt since the
-            // promoted thread now owns its prompt state via the native
-            // agent's thread database.
+            // Only remove the local draft once the session owns the message.
             crate::draft_prompt_store::delete(thread_id, cx).detach_and_log_err(cx);
         }
 
@@ -1578,6 +1638,44 @@ struct ThreadMetadataDb(ThreadSafeConnection);
 
 impl Domain for ThreadMetadataDb {
     const NAME: &str = stringify!(ThreadMetadataDb);
+
+    fn run_migrations(connection: &db::sqlez::connection::Connection) -> anyhow::Result<()> {
+        // Only the schema after step 7 accepts NULL session IDs and still has
+        // the old step 8 cleanup pending. Protect those rows and their links
+        // without changing the SQL checked by older versions on downgrade.
+        connection.with_savepoint("preserve_sidebar_drafts", || {
+            let protect_drafts = connection.select_row::<bool>(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'migrations'",
+            )?()?
+            .is_some()
+                && connection.select_row_bound::<&str, usize>(
+                    "SELECT COUNT(*) FROM migrations WHERE domain = ?",
+                )?(Self::NAME)?
+                    == Some(8);
+            if protect_drafts {
+                connection.exec(
+                    "CREATE TEMP TABLE preserved_sidebar_drafts AS
+                     SELECT thread_id FROM sidebar_threads WHERE session_id IS NULL",
+                )?()?;
+                connection
+                    .exec("UPDATE sidebar_threads SET session_id = '' WHERE session_id IS NULL")?(
+                )?;
+            }
+            connection.migrate(
+                Self::NAME,
+                Self::MIGRATIONS,
+                &mut Self::should_allow_migration_change,
+            )?;
+            if protect_drafts {
+                connection.exec(
+                    "UPDATE sidebar_threads SET session_id = NULL
+                     WHERE thread_id IN (SELECT thread_id FROM temp.preserved_sidebar_drafts);
+                     DROP TABLE temp.preserved_sidebar_drafts;",
+                )?()?;
+            }
+            Ok(())
+        })
+    }
 
     const MIGRATIONS: &[&str] = &[
         sql!(
@@ -1694,17 +1792,56 @@ impl ThreadMetadataDb {
         FROM sidebar_threads \
         ORDER BY updated_at DESC";
 
-    const LIST_QUERY_WITHOUT_DELTA_CLONES: &str = "SELECT thread_id, session_id, agent_id, \
-        title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, \
-        main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, NULL \
-        FROM sidebar_threads \
-        ORDER BY updated_at DESC";
-
-    /// List all sidebar thread metadata, ordered by updated_at descending.
-    ///
-    /// Only returns threads that have a `session_id`.
     pub fn list(&self) -> anyhow::Result<Vec<ThreadMetadata>> {
-        self.select::<ThreadMetadata>(Self::LIST_QUERY)?()
+        list_thread_metadata_from_connection(self)
+    }
+
+    async fn index_history(&self, entries: Vec<ide_ai::DbThreadMetadata>) -> anyhow::Result<bool> {
+        // Another workspace can start its own migration before this one is
+        // scheduled. Read existing identities inside the queued transaction.
+        self.write(move |connection| {
+            connection.with_savepoint("index_legacy_history", || {
+                let mut existing = connection.select_bound::<&str, (String, Option<String>)>(
+                    "SELECT session_id, folder_paths FROM sidebar_threads
+                     WHERE session_id IS NOT NULL AND (agent_id IS NULL OR agent_id = ?1)",
+                )?(LEGACY_AGENT_ID.as_ref())?
+                .into_iter()
+                .map(|(id, paths)| (id, paths.unwrap_or_default()))
+                .collect::<HashSet<_>>();
+                let mut insert = connection.exec_bound::<(
+                    ThreadId, String, String, String, Option<String>, Option<String>, Option<String>, bool,
+                )>(
+                    "INSERT INTO sidebar_threads(thread_id, session_id, title, updated_at, created_at,
+                                                 folder_paths, folder_paths_order, main_worktree_paths,
+                                                 main_worktree_paths_order, archived)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, ?7, ?8)",
+                )?;
+                let mut inserted = false;
+                let mut recent = HashMap::<PathList, usize>::default();
+                for entry in entries {
+                    let serialized = entry.folder_paths.serialize();
+                    let id = entry.id.0.to_string();
+                    if !existing.insert((id.clone(), serialized.paths.clone())) {
+                        continue;
+                    }
+                    let has_paths = !entry.folder_paths.is_empty();
+                    let archived = if entry.parent_session_id.is_some() || !has_paths {
+                        true
+                    } else {
+                        let count = recent.entry(entry.folder_paths).or_default();
+                        *count += 1;
+                        *count > 5
+                    };
+                    insert((
+                        ThreadId::new(), id, entry.title.to_string(), entry.updated_at.to_rfc3339(),
+                        entry.created_at.map(|date| date.to_rfc3339()),
+                        has_paths.then_some(serialized.paths), has_paths.then_some(serialized.order), archived,
+                    ))?;
+                    inserted = true;
+                }
+                Ok(inserted)
+            })
+        }).await
     }
 
     /// Upsert metadata for a thread.
@@ -1713,8 +1850,44 @@ impl ThreadMetadataDb {
     /// session_id on promotion (when the first message is sent) and
     /// then flow through this same upsert path.
     pub async fn save(&self, row: ThreadMetadata) -> anyhow::Result<()> {
+        self.write(move |connection| Self::save_row(connection, row))
+            .await
+    }
+
+    fn import_channel_rows(
+        connection: &db::sqlez::connection::Connection,
+        entries: Vec<(ThreadMetadata, Option<String>)>,
+    ) -> anyhow::Result<usize> {
+        // A channel's unsent prompt is stored outside sidebar_threads. Import
+        // both or neither, and never replace an existing local draft.
+        connection.with_savepoint("import_channel_history", || {
+            let mut existing = connection.select_row_bound::<ThreadId, bool>(
+                "SELECT 1 FROM sidebar_threads WHERE thread_id = ?",
+            )?;
+            let mut count = 0;
+            for (entry, draft) in entries {
+                if existing(entry.thread_id)?.is_some() {
+                    continue;
+                }
+                let key = entry.thread_id.to_key_string();
+                Self::save_row(connection, entry)?;
+                if let Some(draft) = draft {
+                    connection.exec_bound::<(&str, String, String)>(
+                        "INSERT INTO scoped_kv_store(namespace, key, value) VALUES (?, ?, ?)",
+                    )?((crate::draft_prompt_store::NAMESPACE, key, draft))?;
+                }
+                count += 1;
+            }
+            Ok(count)
+        })
+    }
+
+    fn save_row(
+        conn: &db::sqlez::connection::Connection,
+        row: ThreadMetadata,
+    ) -> anyhow::Result<()> {
         let session_id = row.session_id.as_ref().map(|s| s.0.clone());
-        let agent_id = if row.agent_id.as_ref() == ZED_AGENT_ID.as_ref() {
+        let agent_id = if row.agent_id.as_ref() == LEGACY_AGENT_ID.as_ref() {
             None
         } else {
             Some(row.agent_id.to_string())
@@ -1751,8 +1924,7 @@ impl ThreadMetadataDb {
         let thread_id = row.thread_id;
         let archived = row.archived;
 
-        self.write(move |conn| {
-            let sql = "INSERT INTO sidebar_threads(thread_id, session_id, agent_id, title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, delta_clones) \
+        let sql = "INSERT INTO sidebar_threads(thread_id, session_id, agent_id, title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, delta_clones) \
                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
                        ON CONFLICT(thread_id) DO UPDATE SET \
                            session_id = excluded.session_id, \
@@ -1769,25 +1941,23 @@ impl ThreadMetadataDb {
                            remote_connection = excluded.remote_connection, \
                            title_override = excluded.title_override, \
                            delta_clones = excluded.delta_clones";
-            let mut stmt = Statement::prepare(conn, sql)?;
-            let mut i = stmt.bind(&thread_id, 1)?;
-            i = stmt.bind(&session_id, i)?;
-            i = stmt.bind(&agent_id, i)?;
-            i = stmt.bind(&title, i)?;
-            i = stmt.bind(&updated_at, i)?;
-            i = stmt.bind(&created_at, i)?;
-            i = stmt.bind(&interacted_at, i)?;
-            i = stmt.bind(&folder_paths, i)?;
-            i = stmt.bind(&folder_paths_order, i)?;
-            i = stmt.bind(&archived, i)?;
-            i = stmt.bind(&main_worktree_paths, i)?;
-            i = stmt.bind(&main_worktree_paths_order, i)?;
-            i = stmt.bind(&remote_connection, i)?;
-            i = stmt.bind(&title_override, i)?;
-            stmt.bind(&delta_clones, i)?;
-            stmt.exec()
-        })
-        .await
+        let mut stmt = Statement::prepare(conn, sql)?;
+        let mut i = stmt.bind(&thread_id, 1)?;
+        i = stmt.bind(&session_id, i)?;
+        i = stmt.bind(&agent_id, i)?;
+        i = stmt.bind(&title, i)?;
+        i = stmt.bind(&updated_at, i)?;
+        i = stmt.bind(&created_at, i)?;
+        i = stmt.bind(&interacted_at, i)?;
+        i = stmt.bind(&folder_paths, i)?;
+        i = stmt.bind(&folder_paths_order, i)?;
+        i = stmt.bind(&archived, i)?;
+        i = stmt.bind(&main_worktree_paths, i)?;
+        i = stmt.bind(&main_worktree_paths_order, i)?;
+        i = stmt.bind(&remote_connection, i)?;
+        i = stmt.bind(&title_override, i)?;
+        stmt.bind(&delta_clones, i)?;
+        stmt.exec()
     }
 
     /// Delete metadata for a single thread.
@@ -1946,7 +2116,7 @@ impl Column for ThreadMetadata {
 
         let agent_id = agent_id
             .map(|id| AgentId::new(id))
-            .unwrap_or(ZED_AGENT_ID.clone());
+            .unwrap_or(LEGACY_AGENT_ID.clone());
 
         let updated_at = DateTime::parse_from_rfc3339(&updated_at_str)?.with_timezone(&Utc);
         let created_at = created_at_str
@@ -2032,9 +2202,9 @@ mod tests {
     use super::*;
     use acp_thread::StubAgentConnection;
     use action_log::ActionLog;
-    use agent::DbThread;
     use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp};
     use gpui::{TestAppContext, VisualTestContext};
+    use ide_ai::DbThread;
     use project::FakeFs;
     use project::Project;
     use remote::WslConnectionOptions;
@@ -2045,25 +2215,8 @@ mod tests {
     fn make_db_thread(title: &str, updated_at: DateTime<Utc>) -> DbThread {
         DbThread {
             title: title.to_string().into(),
-            messages: Vec::new(),
             updated_at,
-            detailed_summary: None,
-            initial_project_snapshot: None,
-            cumulative_token_usage: Default::default(),
-            request_token_usage: Default::default(),
-            model: None,
-            profile: None,
-            subagent_context: None,
-            speed: None,
-            thinking_enabled: false,
-            thinking_effort: None,
-            thread_only: false,
-            profile_downgraded_for_restricted_workspace: false,
-            draft_prompt: None,
-            ui_scroll_position: None,
-            sandboxed_terminal_temp_dir: None,
-            sandbox_grants: Default::default(),
-            work_plan: None,
+            ..Default::default()
         }
     }
 
@@ -2077,7 +2230,7 @@ mod tests {
             thread_id: ThreadId::new(),
             archived: false,
             session_id: Some(acp::SessionId::new(session_id)),
-            agent_id: agent::ZED_AGENT_ID.clone(),
+            agent_id: AgentId::new("test-agent"),
             title: if title.is_empty() {
                 None
             } else {
@@ -2420,7 +2573,7 @@ mod tests {
         let moved_metadata = ThreadMetadata {
             thread_id: session1_thread_id,
             session_id: Some(acp::SessionId::new("session-1")),
-            agent_id: agent::ZED_AGENT_ID.clone(),
+            agent_id: AgentId::new("test-agent"),
             title: Some("First Thread".into()),
             title_override: None,
             updated_at: updated_time,
@@ -2495,6 +2648,131 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn legacy_index_is_atomic_and_never_steals_a_session(cx: &mut TestAppContext) {
+        init_test(cx);
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        let db = store.read_with(cx, |store, _| store.db.clone());
+        let paths = PathList::new(&["/work"]);
+        let now = Utc::now();
+        let external = make_metadata("shared", "External", now, paths.clone());
+        let another = ThreadMetadata {
+            agent_id: LEGACY_AGENT_ID.clone(),
+            ..make_metadata("shared", "Other worktree", now, PathList::new(&["/other"]))
+        };
+        db.save(external.clone()).await.expect("external");
+        db.save(another.clone()).await.expect("other worktree");
+        let entries = ["shared", "later"]
+            .map(|id| ide_ai::DbThreadMetadata {
+                id: acp::SessionId::new(id),
+                parent_session_id: None,
+                title: id.into(),
+                updated_at: now,
+                created_at: Some(now),
+                folder_paths: paths.clone(),
+            })
+            .to_vec();
+        db.write(|connection| {
+            connection.exec(
+                "CREATE TRIGGER stop_migration BEFORE INSERT ON sidebar_threads
+             WHEN NEW.session_id = 'later' BEGIN SELECT RAISE(ABORT, 'stop'); END",
+            )?()
+        })
+        .await
+        .expect("install interruption");
+        assert!(db.index_history(entries.clone()).await.is_err());
+        assert_eq!(db.list().expect("snapshot").len(), 2);
+        db.write(|connection| connection.exec("DROP TRIGGER stop_migration")?())
+            .await
+            .expect("end interruption");
+        let (first, second) = futures::join!(
+            db.index_history(entries.clone()),
+            db.index_history(entries.clone())
+        );
+        assert_ne!(first.expect("first"), second.expect("second"));
+        assert!(!db.index_history(entries).await.expect("repeated"));
+        store.update(cx, |store, cx| store.reload(cx)).await;
+        let session = acp::SessionId::new("shared");
+        store.update(cx, |store, cx| {
+            assert_eq!(store.entries().count(), 4);
+            assert_eq!(store.entry(external.thread_id), Some(&external));
+            assert_eq!(store.entry(another.thread_id), Some(&another));
+            assert!(store.entry_by_session(&session).is_none());
+            assert!(
+                store
+                    .entry_by_agent_session(&LEGACY_AGENT_ID, &session)
+                    .is_none()
+            );
+            assert_eq!(
+                store.entry_by_agent_session(&external.agent_id, &session),
+                Some(&external)
+            );
+            let id = store
+                .entries()
+                .find(|row| row.display_title().as_ref() == "shared")
+                .expect("legacy row")
+                .thread_id;
+            store.archive(id, None, cx);
+            store.delete(id, cx);
+            let original = store.entry(id).expect("read-only row");
+            assert!(!original.archived);
+            assert_eq!(original.folder_paths(), &paths);
+        });
+    }
+
+    #[test]
+    fn ambiguous_remote_paths_do_not_retarget_history() {
+        let paths = PathList::new(&["/same"]);
+        let metadata = make_metadata("id", "Remote", Utc::now(), paths.clone());
+        let remotes = HashMap::from_iter([(paths.clone(), None)]);
+        assert!(unambiguous_remote(&metadata, &HashSet::default(), &remotes).is_none());
+        let remote = RemoteConnectionOptions::Mock(remote::MockConnectionOptions { id: 1 });
+        let remotes = HashMap::from_iter([(paths.clone(), Some(remote))]);
+        assert!(unambiguous_remote(&metadata, &HashSet::from_iter([paths]), &remotes).is_none());
+    }
+
+    #[test]
+    fn damaged_row_does_not_hide_or_replace_valid_sidebar_entries() -> anyhow::Result<()> {
+        let connection = db::sqlez::connection::Connection::open_memory(None);
+        run_thread_metadata_migrations(&connection);
+        connection.exec(
+            "INSERT INTO sidebar_threads(thread_id, session_id, title, updated_at) VALUES
+             (randomblob(16), 'bad', 'Damaged', 'invalid'),
+             (randomblob(16), 'ok', 'Good', '2025-01-01T00:00:00Z')",
+        )?()?;
+        let rows = list_thread_metadata_from_connection(&connection)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows.first().context("good row")?.display_title().as_ref(),
+            "Good"
+        );
+        assert_eq!(
+            connection.select_row::<usize>("SELECT COUNT(*) FROM sidebar_threads")?()?,
+            Some(2)
+        );
+        Ok(())
+    }
+
+    #[gpui::test]
+    async fn ambiguous_remote_history_cannot_be_attached_or_handed_off(cx: &mut TestAppContext) {
+        let (workspace, _, mut cx) = crate::agent_panel::tests::setup_workspace_panel(cx).await;
+        let paths = workspace.read_with(&cx, |workspace, cx| {
+            workspace.project().read(cx).default_path_list(cx)
+        });
+        let mut entry = make_metadata("ambiguous", "Example", Utc::now(), paths.clone());
+        entry.agent_id = LEGACY_AGENT_ID.clone();
+        let index = cx.update(|_, cx| ThreadMetadataStore::global(cx));
+        index.update(&mut cx, |index, cx| {
+            index.save(entry.clone(), cx);
+            index.unverified_history_paths = None;
+            assert!(!index.may_share_legacy(&entry));
+            index.unverified_history_paths = Some(HashSet::from_iter([paths]));
+            assert!(!index.may_share_legacy(&entry));
+            index.unverified_history_paths = Some(HashSet::default());
+            assert!(index.may_share_legacy(&entry));
+        });
+    }
+
+    #[gpui::test]
     async fn test_migrate_thread_metadata_migrates_only_missing_threads(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -2505,7 +2783,7 @@ mod tests {
         let existing_metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(acp::SessionId::new("a-session-0")),
-            agent_id: agent::ZED_AGENT_ID.clone(),
+            agent_id: ide_ai::LEGACY_AGENT_ID.clone(),
             title: Some("Existing Metadata".into()),
             title_override: None,
             updated_at: now - chrono::Duration::seconds(10),
@@ -2558,7 +2836,7 @@ mod tests {
                 let title = title.to_string();
                 let paths = paths.clone();
                 thread_store.update(cx, |store, cx| {
-                    store.save_thread(
+                    store.seed_for_test(
                         acp::SessionId::new(session_id),
                         make_db_thread(&title, *updated_at),
                         paths,
@@ -2580,7 +2858,7 @@ mod tests {
         assert_eq!(list.len(), 4);
         assert!(
             list.iter()
-                .all(|metadata| metadata.agent_id.as_ref() == agent::ZED_AGENT_ID.as_ref())
+                .all(|metadata| metadata.agent_id.as_ref() == ide_ai::LEGACY_AGENT_ID.as_ref())
         );
 
         let existing_metadata = list
@@ -2631,7 +2909,7 @@ mod tests {
         let existing_metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(acp::SessionId::new("existing-session")),
-            agent_id: agent::ZED_AGENT_ID.clone(),
+            agent_id: ide_ai::LEGACY_AGENT_ID.clone(),
             title: Some("Existing Metadata".into()),
             title_override: None,
             updated_at: existing_updated_at,
@@ -2653,7 +2931,7 @@ mod tests {
         let save_task = cx.update(|cx| {
             let thread_store = ThreadStore::global(cx);
             thread_store.update(cx, |store, cx| {
-                store.save_thread(
+                store.seed_for_test(
                     acp::SessionId::new("existing-session"),
                     make_db_thread(
                         "Updated Native Thread Title",
@@ -2793,7 +3071,7 @@ mod tests {
                 let title = title.to_string();
                 let paths = paths.clone();
                 thread_store.update(cx, |store, cx| {
-                    store.save_thread(
+                    store.seed_for_test(
                         acp::SessionId::new(session_id),
                         make_db_thread(&title, *updated_at),
                         paths,
@@ -2859,9 +3137,7 @@ mod tests {
     async fn test_migration_awaits_thread_store_reload(cx: &mut TestAppContext) {
         init_test(cx);
 
-        // Seed the legacy threads DB via the ThreadStore (the only public
-        // save path in this crate), then park to make sure the rows are on
-        // disk and `ThreadStore`'s in-memory cache is populated.
+        // The source fixture survives replacement of the in-memory index.
         let project_paths = PathList::new(&[Path::new("/project-a")]);
         let now = Utc::now();
         for i in 0..3 {
@@ -2872,7 +3148,7 @@ mod tests {
                 let updated_at = now + chrono::Duration::seconds(i as i64);
                 let paths = project_paths.clone();
                 thread_store.update(cx, |store, cx| {
-                    store.save_thread(
+                    store.seed_for_test(
                         acp::SessionId::new(session_id),
                         make_db_thread(&title, updated_at),
                         paths,
@@ -2917,7 +3193,7 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None::<&Path>, cx).await;
-        let connection = StubAgentConnection::new();
+        let connection = StubAgentConnection::new().with_agent_id(ide_ai::LEGACY_AGENT_ID.clone());
 
         let (panel, mut vcx) = setup_panel_with_project(project, cx);
         crate::test_support::open_thread_with_connection(&panel, connection, &mut vcx);
@@ -2931,6 +3207,11 @@ mod tests {
             let store = ThreadMetadataStore::global(cx).read(cx);
             assert_eq!(store.entry_ids().count(), 1);
             let entry = store.entry(thread_id).expect("draft metadata row");
+            assert_eq!(
+                entry.agent_id,
+                AgentId::new("Test"),
+                "preserve the selected server ID"
+            );
             assert!(
                 entry.is_draft(),
                 "expected draft row to have session_id=None, got {:?}",
@@ -2963,6 +3244,10 @@ mod tests {
         cx.read(|cx| {
             let store = ThreadMetadataStore::global(cx).read(cx);
             assert_eq!(store.entry_ids().count(), 1);
+            assert_eq!(
+                store.entry(thread_id).expect("promoted thread").agent_id,
+                AgentId::new("Test")
+            );
             assert_eq!(
                 store.entry(thread_id).unwrap().session_id.as_ref(),
                 Some(&session_id),
@@ -3376,7 +3661,7 @@ mod tests {
             thread_id: ThreadId::new(),
             archived: false,
             session_id: Some(acp::SessionId::new("local-linked")),
-            agent_id: agent::ZED_AGENT_ID.clone(),
+            agent_id: ide_ai::LEGACY_AGENT_ID.clone(),
             title: Some("Local Linked".into()),
             title_override: None,
             updated_at: now,
@@ -3390,7 +3675,7 @@ mod tests {
             thread_id: ThreadId::new(),
             archived: false,
             session_id: Some(acp::SessionId::new("remote-linked")),
-            agent_id: agent::ZED_AGENT_ID.clone(),
+            agent_id: ide_ai::LEGACY_AGENT_ID.clone(),
             title: Some("Remote Linked".into()),
             title_override: None,
             updated_at: now - chrono::Duration::seconds(1),
@@ -3969,9 +4254,16 @@ mod tests {
         init_test(cx);
         let store = cx.update(|cx| ThreadMetadataStore::global(cx));
         let folder_paths = PathList::new(&[Path::new("/projects/checkout")]);
-        let metadata = make_metadata("session", "Thread", Utc::now(), folder_paths.clone());
+        let legacy = ThreadMetadata {
+            agent_id: LEGACY_AGENT_ID.clone(),
+            ..make_metadata("legacy", "History", Utc::now(), folder_paths.clone())
+        };
+        let legacy_id = legacy.thread_id;
+        let mut metadata = make_metadata("session", "Thread", Utc::now(), folder_paths.clone());
+        metadata.agent_id = AgentId::new("external");
         let thread_id = metadata.thread_id;
         store.update(cx, |store, cx| {
+            store.save(legacy, cx);
             store.save(metadata, cx);
         });
         cx.run_until_parked();
@@ -4000,6 +4292,13 @@ mod tests {
             });
             cx.run_until_parked();
             main_paths.push(store.read_with(cx, |store, _| {
+                assert_eq!(
+                    store
+                        .entry(legacy_id)
+                        .expect("read-only history")
+                        .main_worktree_paths(),
+                    &folder_paths
+                );
                 store
                     .entry(thread_id)
                     .map(|thread| thread.main_worktree_paths().paths().to_vec())
@@ -4081,6 +4380,107 @@ mod tests {
     }
 
     // ── Migration tests ────────────────────────────────────────────────
+
+    #[test]
+    fn channel_import_keeps_original_draft_and_row_in_one_transaction() -> anyhow::Result<()> {
+        let connection = db::sqlez::connection::Connection::open_memory(None);
+        run_thread_metadata_migrations(&connection);
+        KeyValueStore::run_migrations(&connection)?;
+        let mut draft = make_metadata(
+            "session",
+            "Original draft",
+            Utc::now(),
+            PathList::new(&["/project"]),
+        );
+        draft.session_id = None;
+        draft.agent_id = LEGACY_AGENT_ID.clone();
+        let id = draft.thread_id;
+        let saved = r#"[{"type":"text","text":"unsent"}]"#;
+        let import = |raw: &str| {
+            ThreadMetadataDb::import_channel_rows(
+                &connection,
+                vec![(draft.clone(), Some(raw.to_string()))],
+            )
+        };
+        let read = || {
+            connection.select_row_bound::<(&str, String), String>(
+                "SELECT value FROM scoped_kv_store WHERE namespace=? AND key=?",
+            )?((crate::draft_prompt_store::NAMESPACE, id.to_key_string()))
+        };
+        connection.exec(
+            "CREATE TRIGGER fail_import BEFORE INSERT ON scoped_kv_store
+            BEGIN SELECT RAISE(ABORT, 'stop'); END",
+        )?()?;
+        assert!(import(saved).is_err());
+        assert!(list_thread_metadata_from_connection(&connection)?.is_empty());
+        assert!(read()?.is_none());
+        connection.exec("DROP TRIGGER fail_import")?()?;
+        assert_eq!(import(saved)?, 1);
+        assert_eq!(import("replacement")?, 0);
+        assert_eq!(
+            list_thread_metadata_from_connection(&connection)?,
+            vec![draft]
+        );
+        assert_eq!(read()?.as_deref(), Some(saved));
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_upgrade_preserves_draft_and_worktree_in_a_copy() -> anyhow::Result<()> {
+        use db::sqlez::{connection::Connection, domain::Migrator};
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("before.db");
+        let path = directory.path().join("copy.db");
+        let connection = Connection::open_file(source.to_str().context("fixture path")?);
+        let before_cleanup = ThreadMetadataDb::MIGRATIONS
+            .get(..8)
+            .context("published schema")?;
+        connection.migrate(ThreadMetadataDb::NAME, before_cleanup, &mut |_, _, _| false)?;
+        connection.exec(
+            "INSERT INTO sidebar_threads (thread_id, session_id, title, updated_at)
+             VALUES (zeroblob(16), NULL, 'Unsent', '2025-01-01T00:00:00Z');
+             INSERT INTO archived_git_worktrees (id, worktree_path, main_repo_path)
+             VALUES (1,'/worktree','/main');
+             INSERT INTO thread_archived_worktrees VALUES (zeroblob(16), 1);",
+        )?()?;
+        drop(connection);
+        std::fs::copy(&source, &path)?;
+        let connection = Connection::open_file(path.to_str().context("fixture path")?);
+        let check = || -> anyhow::Result<()> {
+            let rows = connection.select::<String>(
+                "SELECT title FROM sidebar_threads
+                 JOIN thread_archived_worktrees USING (thread_id)
+                 JOIN archived_git_worktrees ON archived_worktree_id = id
+                 WHERE thread_id = zeroblob(16) AND session_id IS NULL AND worktree_path = '/worktree'",
+            )?()?;
+            assert_eq!(rows, ["Unsent"]);
+            Ok(())
+        };
+        let interrupted = connection.with_savepoint("interrupted", || -> anyhow::Result<()> {
+            ThreadMetadataDb::migrate(&connection)?;
+            check()?;
+            anyhow::bail!("simulated interruption")
+        });
+        assert_eq!(
+            interrupted.expect_err("rollback").to_string(),
+            "simulated interruption"
+        );
+        check()?;
+        assert_eq!(
+            connection.select_row::<usize>("SELECT COUNT(*) FROM migrations")?()?,
+            Some(8)
+        );
+        for _ in 0..2 {
+            ThreadMetadataDb::migrate(&connection)?;
+            check()?;
+        }
+        let source = Connection::open_read_only(source.to_str().context("source")?)?;
+        assert_eq!(
+            source.select_row::<usize>("SELECT COUNT(*) FROM migrations")?()?,
+            Some(8)
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_thread_id_primary_key_migration_backfills_null_thread_ids() {

@@ -1,19 +1,17 @@
 //! Per-thread draft prompt persistence and display label rendering.
 //!
-//! Drafts are persisted in the thread metadata store with `session_id: None`,
-//! but their unsent prompt text is kept separately here so we don't have to
-//! plumb draft-prompt storage through the native agent's thread database.
+//! Drafts can outlive their session's connection. Their unsent prompt is kept
+//! separately from the sidebar row and from any old embedded draft.
 //!
 //! The display-label helpers ([`display_label_for_draft`] and friends) live
 //! alongside the storage so the sidebar's preview rendering can't drift from
 //! the format we persist.
 
-use agent::ZED_AGENT_ID;
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::Context as _;
 use db::kvp::KeyValueStore;
 use gpui::{App, AppContext as _, Entity, Task};
-use itertools::Itertools;
+use ide_ai::LEGACY_AGENT_ID;
 use project::AgentId;
 use ui::SharedString;
 use util::ResultExt as _;
@@ -22,19 +20,24 @@ use workspace::Workspace;
 use crate::AgentPanel;
 use crate::thread_metadata_store::ThreadId;
 
-const NAMESPACE: &str = "agent_draft_prompts";
+pub(crate) const NAMESPACE: &str = "agent_draft_prompts";
 
 /// Maximum length (in characters) of a draft label rendered in the sidebar.
 const MAX_LABEL_CHARS: usize = 250;
 
 pub fn read(thread_id: ThreadId, cx: &App) -> Option<Vec<acp_v2::ContentBlock>> {
-    let kvp = KeyValueStore::global(cx);
-    let raw = kvp
+    read_checked(thread_id, cx).log_err().flatten()
+}
+
+pub(crate) fn read_checked(
+    thread_id: ThreadId,
+    cx: &App,
+) -> anyhow::Result<Option<Vec<acp_v2::ContentBlock>>> {
+    KeyValueStore::global(cx)
         .scoped(NAMESPACE)
-        .read(&thread_id.to_key_string())
-        .log_err()
-        .flatten()?;
-    serde_json::from_str(&raw).log_err()
+        .read(&thread_id.to_key_string())?
+        .map(|raw| serde_json::from_str(&raw).map_err(|_| anyhow::anyhow!("Damaged draft")))
+        .transpose()
 }
 
 pub fn write(
@@ -62,6 +65,9 @@ pub fn draft_has_user_content<'a>(
     workspaces: impl IntoIterator<Item = &'a Entity<Workspace>>,
     cx: &App,
 ) -> bool {
+    if crate::conversation_view::has_work_plan(thread_id, cx) {
+        return true;
+    }
     let mut found_live_copy = false;
     for blocks in workspaces
         .into_iter()
@@ -78,10 +84,11 @@ pub fn draft_has_user_content<'a>(
         }
     }
 
-    if found_live_copy {
-        false
-    } else {
-        read(thread_id, cx).is_some_and(|blocks| blocks_have_user_content(&blocks))
+    match read_checked(thread_id, cx) {
+        Ok(blocks) => {
+            !found_live_copy && blocks.is_some_and(|blocks| blocks_have_user_content(&blocks))
+        }
+        Err(_) => true,
     }
 }
 
@@ -120,6 +127,9 @@ pub fn clean_mention_links(input: &str) -> String {
 /// Collapses whitespace and truncates raw editor text for display as a draft
 /// label in the sidebar.
 pub fn truncate_draft_label(raw: &str) -> Option<SharedString> {
+    if ide_ai::history::is_sensitive(raw) {
+        return Some(ui::t("Sensitive content hidden").into());
+    }
     let first_line = raw.lines().next().unwrap_or("");
     let cleaned = clean_mention_links(first_line);
     let mut text: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -154,16 +164,38 @@ pub fn display_label_for_draft(
         None => {}
     }
 
-    let blocks = read(thread_id, cx)?;
-    let raw = blocks
+    let blocks =
+        crate::message_editor::MessageEditor::without_editor_context(&read(thread_id, cx)?);
+    let parts = blocks
         .iter()
         .filter_map(|block| match block {
-            acp_v2::ContentBlock::Text(text) => Some(text.text.as_str()),
-            acp_v2::ContentBlock::ResourceLink(link) => Some(link.uri.as_str()),
+            acp_v2::ContentBlock::Text(text)
+                if text
+                    .annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.audience.as_ref())
+                    .is_none_or(|audience| audience.contains(&acp_v2::Role::User)) =>
+            {
+                Some(text.text.as_str())
+            }
+            acp_v2::ContentBlock::ResourceLink(link)
+                if link
+                    .annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.audience.as_ref())
+                    .is_none_or(|audience| audience.contains(&acp_v2::Role::User)) =>
+            {
+                Some(link.name.as_str())
+            }
             _ => None,
         })
-        .join(" ");
-    truncate_draft_label(&raw)
+        .collect::<Vec<_>>();
+    // A display separator must not split an assignment across two blocks
+    // before the credential check sees it.
+    if parts.len() > 1 && ide_ai::history::is_sensitive(&parts.concat()) {
+        return Some(ui::t("Sensitive content hidden").into());
+    }
+    truncate_draft_label(&parts.join(" "))
 }
 
 pub fn empty_draft_placeholder_label(
@@ -171,10 +203,11 @@ pub fn empty_draft_placeholder_label(
     agent_id: &AgentId,
     cx: &App,
 ) -> SharedString {
-    let agent_name = if agent_id.as_ref() == ZED_AGENT_ID.as_ref() {
-        SharedString::from(agent::NATIVE_AGENT_NAME)
-    } else if let Some(provider) = agent_servers::NativeProvider::from_id(agent_id) {
-        provider.label().into()
+    if agent_id.as_ref() == LEGACY_AGENT_ID.as_ref() {
+        return ui::t("Legacy session · Read-only").into();
+    }
+    let agent_name = if let Some(provider) = agent_servers::NativeProvider::from_id(agent_id) {
+        provider.brand().into()
     } else {
         workspace
             .map(|ws| ws.read(cx).project().read(cx).agent_server_store().clone())
@@ -196,6 +229,73 @@ pub(crate) fn new_thread_label(agent_name: &str) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn unreadable_drafts_are_never_treated_as_empty(cx: &mut gpui::TestAppContext) {
+        let id = ThreadId::new();
+        let store = cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            KeyValueStore::global(cx)
+        });
+        store
+            .scoped(NAMESPACE)
+            .write(id.to_key_string(), "broken".into())
+            .await
+            .expect("seed");
+        cx.update(|cx| {
+            assert!(draft_has_user_content(id, [], cx));
+            assert!(read_checked(id, cx).is_err());
+        });
+        assert_eq!(
+            store
+                .scoped(NAMESPACE)
+                .read(&id.to_key_string())
+                .expect("original")
+                .as_deref(),
+            Some("broken")
+        );
+    }
+
+    #[gpui::test]
+    async fn sidebar_preview_respects_resource_audience_and_checks_before_truncating(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+        let id = ThreadId::new();
+        let link = acp_v2::ResourceLink::new("hidden.txt", "file:///hidden.txt")
+            .annotations(acp_v2::Annotations::new().audience(vec![acp_v2::Role::Assistant]));
+        let blocks = vec![
+            acp_v2::ContentBlock::ResourceLink(link),
+            acp_v2::ContentBlock::Text(acp_v2::TextContent::new("displayed")),
+        ];
+        cx.update(|cx| write(id, &blocks, cx))
+            .await
+            .expect("fixture");
+        cx.update(|cx| {
+            assert_eq!(
+                display_label_for_draft(None, id, cx).as_deref(),
+                Some("displayed")
+            )
+        });
+        let raw = format!("{} password=testing-only", "x".repeat(MAX_LABEL_CHARS));
+        assert_eq!(
+            truncate_draft_label(&raw).as_deref(),
+            Some(ui::t("Sensitive content hidden"))
+        );
+        let split = [
+            acp_v2::ContentBlock::from("pass"),
+            acp_v2::ContentBlock::from("word=testing-only"),
+        ];
+        cx.update(|cx| write(id, &split, cx))
+            .await
+            .expect("split fixture");
+        cx.update(|cx| {
+            assert_eq!(
+                display_label_for_draft(None, id, cx).as_deref(),
+                Some(ui::t("Sensitive content hidden"))
+            );
+        });
+    }
 
     #[test]
     fn test_clean_mention_links() {

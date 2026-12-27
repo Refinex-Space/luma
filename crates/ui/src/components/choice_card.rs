@@ -162,8 +162,20 @@ impl RenderOnce for ChoiceCard {
         let (role, indicator) = match self.kind {
             ChoiceCardKind::Radio => (
                 Role::RadioButton,
-                Self::render_radio_indicator(self.is_selected, border_color, editor_background)
-                    .into_any_element(),
+                Self::render_radio_indicator(
+                    self.is_selected,
+                    if self.invalid || self.on_click.is_none() {
+                        border_color
+                    } else {
+                        crate::utils::ensure_minimum_contrast(
+                            colors.icon_muted,
+                            editor_background,
+                            45.,
+                        )
+                    },
+                    editor_background,
+                )
+                .into_any_element(),
             ),
             ChoiceCardKind::Checkbox => {
                 let checkbox_state = if self.is_selected {
@@ -215,11 +227,13 @@ impl RenderOnce for ChoiceCard {
                     .gap_0p5()
                     .child(Label::new(self.label).size(LabelSize::Small))
                     .when_some(self.description, |this, description| {
-                        this.child(
-                            Label::new(description)
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        )
+                        this.child(Label::new(description).size(LabelSize::Small).color(
+                            Color::Custom(crate::utils::ensure_minimum_contrast(
+                                colors.text_muted,
+                                background,
+                                70.,
+                            )),
+                        ))
                     }),
             )
     }

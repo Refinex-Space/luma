@@ -20,9 +20,11 @@ pub use sql::completion::{
 };
 pub use sql::console::{SqlConsole, sql_statement_ranges};
 pub use sql::dump;
+pub use sql::edit::{EditBatch, EditChange, EditRollback, EditSchema, EditStatement};
 pub use sql::language::{SqlAnalysis, SqlDiagnostic, analyze_sql, format_sql, format_sql_script};
 pub use sql::routine::{RoutineCall, RoutineSignature};
 pub use sql::schema_change::{ConstraintKind, Plan as TablePlan, ReferenceAction, TableEdit};
+pub use sql::search::SearchKind;
 pub use sql::table_view::{FilterOperator, TableFilter, TableSort, TableView};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -155,6 +157,13 @@ pub enum Operation {
         cursor: u64,
         regex: bool,
     },
+    SearchObjects {
+        filter: String,
+        cursor: u64,
+        kind: SearchKind,
+        /// The schema on PostgreSQL, or the catalog on MySQL and MariaDB.
+        database: Option<String>,
+    },
     Describe(String),
     Routines,
     Routine(String),
@@ -169,6 +178,7 @@ pub enum Operation {
         offset: u64,
     },
     Query(String),
+    EditBatch(Box<EditBatch>),
     Edit {
         object: String,
         original: Vec<(String, Option<String>)>,
@@ -333,22 +343,40 @@ impl Source {
             !self.lists_databases()
                 || matches!(
                     op,
-                    Operation::Test | Operation::Catalog { .. } | Operation::Search { .. }
+                    Operation::Test
+                        | Operation::Catalog { .. }
+                        | Operation::Search { .. }
+                        | Operation::SearchObjects { .. }
                 ),
             "Select a database first"
         );
         let text = match op {
             Operation::TableDesign(plan) => plan.table(),
             Operation::Catalog { filter, .. } => filter,
-            Operation::Search { filter, regex, .. } => {
+            Operation::Search { filter, .. } | Operation::SearchObjects { filter, .. } => {
                 ensure!(
                     !filter.is_empty() && filter.len() <= 256 && !filter.contains(char::is_control),
                     "Enter a search pattern up to 256 bytes"
                 );
                 ensure!(
-                    !regex || self.engine == Engine::Redis,
+                    !matches!(op, Operation::Search { regex: true, .. })
+                        || self.engine == Engine::Redis,
                     "Regular expressions require Redis"
                 );
+                if let Operation::SearchObjects { database, .. } = op {
+                    ensure!(
+                        self.engine.is_sql()
+                            && database.as_deref().is_none_or(|database| {
+                                matches!(
+                                    self.engine,
+                                    Engine::Mysql | Engine::Mariadb | Engine::Postgres
+                                ) && !database.is_empty()
+                                    && database.len() <= 256
+                                    && !database.contains(char::is_control)
+                            }),
+                        "Invalid database object name"
+                    );
+                }
                 filter
             }
             Operation::RoutineSignature { name, .. } => name,
@@ -373,6 +401,10 @@ impl Source {
             }
             Operation::Describe(object) | Operation::Browse { object, .. } => object,
             Operation::Query(query) => query,
+            Operation::EditBatch(batch) => {
+                ensure!(self.engine.is_sql(), "Invalid edit");
+                batch.object()
+            }
             Operation::Edit {
                 object,
                 original,
@@ -436,6 +468,10 @@ pub struct Page {
     pub table_origin: Option<sql::table_view::Origin>,
     pub affected: u64,
     pub editable: bool,
+    #[serde(skip)]
+    pub edit_schema: Option<Arc<EditSchema>>,
+    #[serde(skip)]
+    pub edit_blocked: Option<&'static str>,
     pub next: Option<u64>,
     pub truncated: bool,
 }
@@ -530,6 +566,14 @@ impl Page {
         true
     }
 
+    /// Decide sensitivity before projecting a selection that may omit the field name.
+    pub fn sensitive_field(&self, row: &[Option<String>]) -> bool {
+        row.iter().zip(&self.columns).any(|(value, label)| {
+            matches!(label.as_str(), "Field" | "Key" | "Property")
+                && value.as_deref().is_some_and(sensitive_label)
+        })
+    }
+
     pub fn agent_summary(&self, include_values: bool) -> serde_json::Value {
         self.agent_page(include_values, 0)
     }
@@ -554,10 +598,7 @@ impl Page {
             .skip(offset)
             .take(20)
             .map(|row| {
-                let sensitive_field = row.iter().zip(&self.columns).any(|(value, label)| {
-                    matches!(label.as_str(), "Field" | "Key" | "Property")
-                        && value.as_deref().is_some_and(sensitive_label)
-                });
+                let sensitive_field = self.sensitive_field(row);
                 row.iter()
                     .zip(self.columns.iter().take(24))
                     .map(|(cell, column)| {
@@ -625,18 +666,22 @@ pub struct Session {
     configured: Option<Arc<Source>>,
     grant: Grant,
     active: Arc<AtomicBool>,
-    parent_active: Option<Arc<AtomicBool>>,
+    parent: Option<Arc<Session>>,
+    sqlite_file: Option<sql::SqliteFile>,
+    call_live: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Session {
     pub fn new(source: Source, grant: Grant) -> Self {
         Self {
             id: Uuid::new_v4(),
+            sqlite_file: sql::SqliteFile::capture(&source),
             source,
             configured: None,
             grant,
             active: Arc::new(AtomicBool::new(true)),
-            parent_active: None,
+            parent: None,
+            call_live: None,
         }
     }
 
@@ -645,10 +690,52 @@ impl Session {
     }
     pub fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
-            && self
-                .parent_active
-                .as_ref()
-                .is_none_or(|parent| parent.load(Ordering::Acquire))
+            && self.parent.as_ref().is_none_or(|parent| parent.active())
+            && self.call_live.as_ref().is_none_or(|live| live())
+    }
+
+    pub fn target_is_current(&self) -> bool {
+        if !self.active() {
+            return false;
+        }
+        if self.source.engine == Engine::Sqlite
+            && (self.sqlite_file.is_none()
+                || self.sqlite_file != sql::SqliteFile::capture(&self.source))
+        {
+            // An old approval must not become usable again if the original file reappears.
+            self.close();
+            return false;
+        }
+        true
+    }
+
+    pub fn share(&self, grant: Grant) -> Result<Self> {
+        ensure!(
+            self.grant == Grant::None
+                && grant != Grant::None
+                && !self.source.production
+                && !self.source.lists_databases()
+                && self.target_is_current(),
+            "Database access not granted"
+        );
+        Ok(Self {
+            parent: Some(Arc::new(self.clone())),
+            ..self.renew(grant)
+        })
+    }
+
+    pub fn for_call(&self, live: Arc<dyn Fn() -> bool + Send + Sync>) -> Result<Self> {
+        ensure!(
+            self.grant != Grant::None
+                && self.call_live.is_none()
+                && self.target_is_current()
+                && live(),
+            "Database access not granted"
+        );
+        Ok(Self {
+            call_live: Some(live),
+            ..self.clone()
+        })
     }
     pub fn source(&self) -> &Source {
         &self.source
@@ -673,15 +760,16 @@ impl Session {
 
     pub fn database_probe(&self, database: String) -> Result<Self> {
         let mut probe = self.select_database(database)?;
-        probe.parent_active = Some(self.active.clone());
+        probe.parent = Some(Arc::new(self.clone()));
         Ok(probe)
     }
 
     pub fn renew(&self, grant: Grant) -> Self {
         Self {
-            configured: self.configured.clone(),
-            parent_active: self.parent_active.clone(),
-            ..Self::new(self.source.clone(), grant)
+            id: Uuid::new_v4(),
+            active: Arc::new(AtomicBool::new(true)),
+            grant,
+            ..self.clone()
         }
     }
     pub fn grant(&self) -> Grant {
@@ -690,9 +778,12 @@ impl Session {
 
     fn check(&self, actor: Actor, risk: Risk) -> Result<()> {
         ensure!(self.active(), "Database session closed");
-        if actor != Actor::User {
+        if actor == Actor::User {
+            ensure!(self.target_is_current(), "Database session closed");
+        } else {
             ensure!(
-                !self.source.production
+                self.target_is_current()
+                    && !self.source.production
                     && (self.grant == Grant::Data
                         || self.grant == Grant::Metadata && risk == Risk::Metadata),
                 "Database access not granted"
@@ -704,6 +795,7 @@ impl Session {
 
 pub struct Request {
     pub id: Uuid,
+    pub(crate) transaction: Option<Uuid>,
     session: Session,
     actor: Actor,
     operation: Operation,
@@ -711,6 +803,7 @@ pub struct Request {
     audit: PathBuf,
     import: Option<sql::import::Plan>,
     schema_change: Option<sql::schema_change::Plan>,
+    count_origin: Option<Box<sql::table_view::Origin>>,
 }
 
 static CAPACITY: Semaphore = Semaphore::const_new(6);
@@ -758,17 +851,28 @@ impl Request {
         operation: Operation,
         path: PathBuf,
     ) -> Result<Self> {
-        let id = Uuid::new_v4();
+        let id = match &operation {
+            Operation::EditBatch(batch) => batch.id(),
+            _ => Uuid::new_v4(),
+        };
         let classified = session.source.risk(&operation);
         let risk = classified.as_ref().ok().copied();
         let result = classified.and_then(|risk| {
             session.check(actor, risk)?;
+            if let Operation::EditBatch(batch) = &operation {
+                ensure!(actor == Actor::User, "Invalid edit");
+                batch.check_session(&session)?;
+            }
             if let Operation::TableDesign(plan) = &operation {
                 ensure!(actor == Actor::User, "Invalid schema change");
                 plan.check_session(&session)?;
             }
             ensure!(
-                actor == Actor::User || !matches!(operation, Operation::Search { .. }),
+                actor == Actor::User
+                    || !matches!(
+                        operation,
+                        Operation::Search { .. } | Operation::SearchObjects { .. }
+                    ),
                 "Object search is only available in the Database panel"
             );
             ensure!(
@@ -803,6 +907,7 @@ impl Request {
         .map_err(|_| anyhow::anyhow!("Cannot write database audit log"))?;
         Ok(Self {
             id,
+            transaction: None,
             session,
             actor,
             operation,
@@ -810,6 +915,7 @@ impl Request {
             audit: path,
             import: None,
             schema_change: None,
+            count_origin: None,
         })
     }
 
@@ -855,6 +961,13 @@ impl Request {
     }
 
     async fn record(&self, status: &str) -> Result<()> {
+        let tagged;
+        let status = if let Some(transaction) = self.transaction {
+            tagged = format!("{status}\ttransaction={transaction}");
+            &tagged
+        } else {
+            status
+        };
         audit(
             &self.audit,
             self.id,
@@ -882,7 +995,7 @@ impl Request {
             self.record("browse-denied").await?;
             return Err(error);
         }
-        self.dispatch(secret, Some(options)).await
+        Box::pin(self.dispatch(secret, Some(options))).await
     }
 
     pub async fn execute(self, secret: Zeroizing<String>, approved: bool) -> Result<Page> {
@@ -902,11 +1015,16 @@ impl Request {
                 .await
                 .map_err(|_| anyhow::anyhow!("Write outcome unknown"))?
         } else {
-            self.dispatch(secret, None).await
+            Box::pin(self.dispatch(secret, None)).await
         }
     }
 
     async fn dispatch(self, secret: Zeroizing<String>, view: Option<TableView>) -> Result<Page> {
+        // A saturated pool must not turn a revoked approval into a transient busy error.
+        if !self.session.active() {
+            self.record("revoked").await?;
+            bail!("Database session closed");
+        }
         let _permit = CAPACITY
             .try_acquire()
             .map_err(|_| anyhow::anyhow!("Too many active database requests"))?;
@@ -921,7 +1039,10 @@ impl Request {
             return Err(error);
         }
         let source = &self.session.source;
-        let work = async {
+        let shared = (self.actor != Actor::User || source.engine.is_sql()).then_some(&self.session);
+        // Driver futures hold independent connection and statement buffers. Keep
+        // them off the stack of nested schema changes and cross-engine requests.
+        let work = Box::pin(async {
             if let Some(view) = &view {
                 return sql::execute_with_view(
                     source,
@@ -929,6 +1050,7 @@ impl Request {
                     &self.operation,
                     self.risk,
                     Some((&self, view)),
+                    shared,
                 )
                 .await;
             }
@@ -951,14 +1073,32 @@ impl Request {
             }
             match source.engine {
                 Engine::Redis => {
-                    redis_driver::execute(source, &secret, &self.operation, self.risk).await
+                    redis_driver::execute_checked(
+                        source,
+                        &secret,
+                        &self.operation,
+                        self.risk,
+                        shared,
+                    )
+                    .await
                 }
                 Engine::Elasticsearch => {
-                    elastic::execute(source, &secret, &self.operation, self.risk).await
+                    elastic::execute_checked(source, &secret, &self.operation, self.risk, shared)
+                        .await
                 }
-                _ => sql::execute(source, &secret, &self.operation, self.risk).await,
+                _ => {
+                    sql::execute_with_view(
+                        source,
+                        &secret,
+                        &self.operation,
+                        self.risk,
+                        None,
+                        shared,
+                    )
+                    .await
+                }
             }
-        };
+        });
         let result = tokio::time::timeout(Duration::from_secs(15), work).await;
         if view.is_some()
             && let Ok(Err(error)) = &result
@@ -998,19 +1138,16 @@ impl Request {
         &self,
         result: std::result::Result<Result<Page>, tokio::time::error::Elapsed>,
     ) -> Result<Page> {
+        let unsent = matches!(&self.operation, Operation::EditBatch(batch) if !batch.dispatched());
         let outcome = match result {
             Ok(Ok(mut page)) => {
                 page.result_id = Some(self.id);
                 Ok(page)
             }
-            Ok(Err(error))
-                if error.to_string()
-                    == "Row changed or cannot be edited. Refresh and try again" =>
-            {
-                Err(anyhow::anyhow!(
-                    "Row changed or cannot be edited. Refresh and try again"
-                ))
-            }
+            Ok(Err(error)) if error.is::<EditRollback>() => Err(error),
+            _ if unsent => Err(anyhow::anyhow!(
+                "No grid changes were sent. Check the connection and try again."
+            )),
             _ if self.risk.changes() => Err(anyhow::anyhow!(
                 "Write outcome unknown. Refresh before retrying"
             )),
@@ -1092,6 +1229,13 @@ impl Request {
         };
         self.record(if outcome.is_ok() {
             "succeeded"
+        } else if outcome
+            .as_ref()
+            .is_err_and(|error| error.is::<EditRollback>())
+        {
+            "rolled-back"
+        } else if unsent {
+            "not-sent"
         } else if self.risk.changes() {
             "unknown"
         } else {

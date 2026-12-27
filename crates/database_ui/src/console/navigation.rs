@@ -16,6 +16,7 @@ pub(super) struct Search {
 }
 
 pub(super) enum DefinitionAt {
+    SharedResult(Uuid),
     DraftName(String),
     RoutineKind(String),
     SearchHit {
@@ -234,7 +235,7 @@ impl Console {
         !self.is_definition()
             && !matches!(self.operation, Operation::Describe(_))
             && self.running.is_none()
-            && self.edit.is_none()
+            && !self.has_drafts()
             && !self.editor.read(cx).read_only(cx)
     }
 
@@ -922,7 +923,7 @@ fn call_ranges(engine: Engine, text: &str, callee: &str) -> Option<Vec<Range<usi
     Some(ranges)
 }
 
-fn byte_at(text: &str, location: sqlparser::tokenizer::Location) -> Option<usize> {
+pub(super) fn byte_at(text: &str, location: sqlparser::tokenizer::Location) -> Option<usize> {
     let mut line = 1;
     let mut column = 1;
     for (offset, ch) in text

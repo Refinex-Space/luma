@@ -74,7 +74,8 @@ impl EnhancementDraft {
 impl MessageEditor {
     pub(crate) fn enhancement_draft(&self, cx: &App) -> Option<EnhancementDraft> {
         let editor = self.editor.read(cx);
-        if editor.read_only(cx)
+        if self.pending_paste().is_some()
+            || editor.read_only(cx)
             || editor
                 .text_highlights(HighlightKey::InputComposition, cx)
                 .is_some()

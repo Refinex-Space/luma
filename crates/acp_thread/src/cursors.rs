@@ -11,9 +11,8 @@ enum CursorEntity {
     Compaction(Arc<str>),
 }
 
-/// The session cursors an agent announced for a thread. Zed only forks at the end of a
-/// thread, so it keeps only the cursors that lie immediately after an entity, in the order
-/// they were announced, with whether `session/fork` currently accepts each one.
+/// Only an announced, still-forkable cursor can describe a precise history prefix.
+/// Absence of one cannot be treated as permission to rewind the original thread.
 #[derive(Default)]
 pub(crate) struct SessionCursors {
     after: IndexMap<acp_v2::CursorId, (CursorEntity, bool)>,
@@ -124,5 +123,13 @@ fn last_entity(entries: &[AgentThreadEntry]) -> Option<CursorEntity> {
             Some(CursorEntity::Compaction(compaction.id.0.clone()))
         }
         AgentThreadEntry::Elicitation(_) => None,
+    }
+}
+
+impl crate::AcpThread {
+    pub fn fork_cursor_before_entry(&self, index: usize) -> Option<acp_v2::CursorId> {
+        self.entries().get(index)?;
+        self.cursors
+            .fork_cursor_at_end(self.entries().get(..index)?)
     }
 }

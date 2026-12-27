@@ -5931,6 +5931,28 @@ impl BackgroundScanner {
                         self.settings.is_path_always_included(path, is_dir);
                     fs_entry.is_hidden = self.settings.is_path_hidden(path);
 
+                    // Opening a search result requests a refresh even if nothing changed.
+                    // Compare after the queued refresh has resolved metadata and ignore rules.
+                    // Active scans still need the new PathEntry.scan_id to order ignore updates.
+                    if !doing_recursive_update
+                        && state.snapshot.completed_scan_id == state.snapshot.scan_id
+                        && fs_entry.is_file()
+                        && !fs_entry.is_fifo
+                        && !fs_entry.is_ignored
+                        && !fs_entry.is_external
+                        && !metadata.is_symlink
+                        && !path.is_empty()
+                        && path.file_name() != Some(&GITIGNORE)
+                        && !path.components().any(|component| component == DOT_GIT)
+                        && canonical_path
+                            .as_path()
+                            .strip_prefix(root_canonical_path.as_path())
+                            .is_ok_and(|relative| relative == path.as_std_path())
+                        && state.snapshot.entry_for_path(path) == Some(&fs_entry)
+                    {
+                        continue;
+                    }
+
                     if let (Some(scan_queue_tx), true) = (&scan_queue_tx, is_dir) {
                         if self.should_scan_directory(
                             &state,

@@ -1,5 +1,7 @@
 mod auth_status;
 mod debug_log;
+#[cfg(all(test, feature = "e2e", target_os = "macos"))]
+mod ide_tests;
 mod prompt_suggestions;
 mod quota;
 mod runtime;
@@ -17,6 +19,7 @@ pub use terminal_updates::{DecodedTerminalNotification, DecodedTerminalUpdate};
 pub use v1::test_support;
 pub use v1::{AcpConnection, AcpSessionList, GEMINI_TERMINAL_AUTH_METHOD_ID};
 pub use v2::AcpV2Connection;
+pub(crate) use v2::config_option_supports_value;
 
 use acp_thread::{
     AcpThread, AuthRequired, ElicitationStore, LoadError, elicitation::ElicitationRequest,
@@ -50,6 +53,42 @@ use task::SpawnInTerminal;
 use thiserror::Error;
 use util::ResultExt as _;
 use util::path_list::PathList;
+
+/// The adapter chooses IDs. Only standardized, non-privileged categories
+/// may supply preferences for another session.
+pub fn acp_preference_allowed(option: &acp_v2::SessionConfigOption) -> bool {
+    use acp_v2::{SessionConfigKind as Kind, SessionConfigOptionCategory as Category};
+    matches!(
+        (&option.kind, &option.category),
+        (
+            Kind::Select(_),
+            Some(Category::Model | Category::Speed | Category::ThoughtLevel)
+        ) | (Kind::Boolean(_), Some(Category::Speed))
+    )
+}
+
+fn offered_preference(
+    options: &[acp_v2::SessionConfigOption],
+    id: &str,
+    value: &settings::AgentConfigOptionValue,
+) -> Option<acp_v2::SessionConfigOptionValue> {
+    let mut matching = options
+        .iter()
+        .filter(|option| option.config_id.0.as_ref() == id);
+    let option = matching.next()?;
+    if matching.next().is_some() || !acp_preference_allowed(option) {
+        return None;
+    }
+    let value = match value {
+        settings::AgentConfigOptionValue::ValueId(value) => {
+            acp_v2::SessionConfigOptionValue::id(value.clone())
+        }
+        settings::AgentConfigOptionValue::Boolean(value) => {
+            acp_v2::SessionConfigOptionValue::boolean(*value)
+        }
+    };
+    v2::config_option_supports_value(option, &value).then_some(value)
+}
 
 const EXIT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -322,6 +361,7 @@ impl ForegroundWorkItem for ClientDisconnectWork {
         if let Some(pending) = &context.pending_session_updates {
             pending.borrow_mut().clear();
         }
+        retire_ide_sessions(&context.sessions);
         let threads = context
             .sessions
             .borrow()
@@ -518,7 +558,16 @@ impl acp_thread::AgentSessionConfigOptions for ReadOnlyConfigOptions {
     }
 }
 
+fn retire_ide_sessions(sessions: &RefCell<HashMap<acp_v2::SessionId, AcpSession>>) {
+    for session in sessions.borrow().values() {
+        if let Some(bridge) = &session.ide {
+            bridge.close();
+        }
+    }
+}
+
 pub struct AcpSession {
+    ide: Option<crate::native::ide::acp::Bridge>,
     thread: WeakEntity<AcpThread>,
     /// The root of an announced child session controls when the child is addressable.
     subagent_root: Option<acp_v2::SessionId>,
@@ -969,6 +1018,7 @@ fn apply_subagent_update(
         session_id,
         AcpSession {
             thread: subagent.downgrade(),
+            ide: None,
             subagent_root: Some(subagent_root),
             replay,
             suppress_abort_err: false,

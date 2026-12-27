@@ -1,22 +1,38 @@
 use super::*;
 use gpui::uniform_list;
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+use ui::HighlightedLabel;
 
 const MAX_DEPTH: usize = 8;
 const MAX_VISITED: usize = 20_000;
 const MAX_FOLDERS: usize = 512;
 const MAX_MATCHES: usize = 250;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Matches {
     entries: Vec<Entry>,
     visited: usize,
     unreadable: usize,
     truncated: bool,
     timed_out: bool,
+    stopped: bool,
 }
 
+#[cfg(test)]
 async fn find(endpoint: &Endpoint, root: &Path, query: &str, hidden: bool) -> Result<Matches> {
+    find_with_updates(endpoint, root, query, hidden, |_| {}).await
+}
+
+async fn find_with_updates(
+    endpoint: &Endpoint,
+    root: &Path,
+    query: &str,
+    hidden: bool,
+    mut update: impl FnMut(&Matches) + Send,
+) -> Result<Matches> {
     ensure!(
         !query.trim().is_empty() && query.len() <= 256,
         t("Enter a name of up to 256 bytes.")
@@ -25,6 +41,7 @@ async fn find(endpoint: &Endpoint, root: &Path, query: &str, hidden: bool) -> Re
     let mut results = Matches::default();
     let mut folders = VecDeque::from([(root.to_owned(), 1)]);
     let mut queued = 1;
+    let mut last_update = None;
     let search = async {
         while let Some((folder, depth)) = folders.pop_front() {
             ensure!(endpoint.active(), t("Disconnected"));
@@ -41,8 +58,7 @@ async fn find(endpoint: &Endpoint, root: &Path, query: &str, hidden: bool) -> Re
                         let Some(name) = entry.path.file_name() else {
                             continue;
                         };
-                        let name = name.to_string_lossy();
-                        if !hidden && name.starts_with('.') {
+                        if !hidden && name.as_encoded_bytes().starts_with(b".") {
                             continue;
                         }
                         if entry.kind == Kind::Directory {
@@ -53,7 +69,7 @@ async fn find(endpoint: &Endpoint, root: &Path, query: &str, hidden: bool) -> Re
                                 queued += 1;
                             }
                         }
-                        if name.to_lowercase().contains(&query) {
+                        if basename(&entry.path).to_lowercase().contains(&query) {
                             if results.entries.len() == MAX_MATCHES {
                                 results.truncated = true;
                                 stop = true;
@@ -61,6 +77,12 @@ async fn find(endpoint: &Endpoint, root: &Path, query: &str, hidden: bool) -> Re
                             }
                             results.entries.push(entry);
                         }
+                    }
+                    if last_update
+                        .is_none_or(|last: Instant| last.elapsed() >= Duration::from_millis(100))
+                    {
+                        update(&results);
+                        last_update = Some(Instant::now());
                     }
                     true
                 })
@@ -84,11 +106,78 @@ async fn find(endpoint: &Endpoint, root: &Path, query: &str, hidden: bool) -> Re
     Ok(results)
 }
 
+pub(super) fn highlight(text: String, query: &str) -> HighlightedLabel {
+    let mut indices = Vec::new();
+    if !query.is_empty() {
+        let lowered = text.to_lowercase();
+        let mut matches = lowered.match_indices(query).peekable();
+        let mut offset = 0;
+        // Lowercasing can change UTF-8 width and even expand a single character.
+        // HighlightedLabel takes byte offsets in the original string.
+        for (index, character) in text.char_indices() {
+            let next = offset + character.to_lowercase().map(char::len_utf8).sum::<usize>();
+            while matches
+                .peek()
+                .is_some_and(|(start, matched)| *start + matched.len() <= offset)
+            {
+                matches.next();
+            }
+            if matches.peek().is_some_and(|(start, _)| *start < next) {
+                indices.push(index);
+            }
+            offset = next;
+        }
+    }
+    HighlightedLabel::new(text, indices)
+        .single_line()
+        .truncate()
+        .size(LabelSize::Small)
+}
+
+pub(super) struct Position {
+    folder: PathBuf,
+    selected: Vec<Entry>,
+    anchor: Option<PathBuf>,
+    cursor: Option<PathBuf>,
+    hidden: bool,
+    filter: String,
+    filtering: bool,
+    scroll: gpui::Point<Pixels>,
+}
+
+impl Position {
+    fn capture(pane: &Pane, cx: &App) -> Self {
+        Self {
+            folder: pane.folder.clone(),
+            selected: pane.listing.selected(),
+            anchor: pane.listing.anchor.clone(),
+            cursor: pane.listing.cursor.clone(),
+            hidden: pane.listing.hidden,
+            filter: pane.filter.read(cx).text(cx),
+            filtering: pane.filtering,
+            scroll: pane.scroll.0.borrow().base_handle.offset(),
+        }
+    }
+    pub(super) fn restore(self, pane: &mut Pane) {
+        if pane.folder == self.folder && pane.listing.filter == self.filter.to_lowercase() {
+            pane.listing.restore_unchanged(self.selected);
+            pane.listing.anchor = self
+                .anchor
+                .filter(|path| pane.listing.selection.contains(path));
+            pane.listing.cursor = self
+                .cursor
+                .filter(|path| pane.listing.selection.contains(path));
+            pane.scroll.0.borrow().base_handle.set_offset(self.scroll);
+        }
+    }
+}
+
 pub(super) struct Search {
     pub(super) side: Side,
     generation: u64,
     root: PathBuf,
-    query: Entity<Editor>,
+    pub(super) query: Entity<Editor>,
+    needle: String,
     hidden: bool,
     job: Option<Task<()>>,
     matches: Option<Matches>,
@@ -140,6 +229,7 @@ impl FileBrowser {
             root,
             hidden: pane.listing.hidden,
             query: query.clone(),
+            needle: String::new(),
             job: None,
             matches: None,
             error: None,
@@ -161,15 +251,45 @@ impl FileBrowser {
         let root = search.root.clone();
         let hidden = search.hidden;
         let query = search.query.read(cx).text(cx);
-        let task = Tokio::spawn_result(
-            cx,
-            async move { find(&endpoint, &root, &query, hidden).await },
-        );
+        let needle = query.to_lowercase();
+        let (progress, updates) = async_channel::bounded(1);
+        let task = Tokio::spawn_result(cx, async move {
+            find_with_updates(&endpoint, &root, &query, hidden, move |matches| {
+                if !progress.is_full() && !progress.is_closed() {
+                    // Drop intermediate snapshots when the UI is busy. The final
+                    // result is returned independently and is never lost.
+                    match progress.try_send(matches.clone()) {
+                        Ok(())
+                        | Err(
+                            async_channel::TrySendError::Closed(_)
+                            | async_channel::TrySendError::Full(_),
+                        ) => {}
+                    }
+                }
+            })
+            .await
+        });
         let Some(search) = &mut self.search else {
             return;
         };
         search.clear();
+        search.needle = needle;
         search.job = Some(cx.spawn(async move |this, cx| {
+            while let Ok(snapshot) = updates.recv().await {
+                if !this
+                    .update(cx, |this, cx| {
+                        let Some(search) = this.search.as_mut() else {
+                            return false;
+                        };
+                        search.matches = Some(snapshot);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+            }
             let result = task.await;
             this.update(cx, |this, cx| {
                 let Some(search) = &this.search else { return };
@@ -206,16 +326,49 @@ impl FileBrowser {
         let Some(parent) = path.parent() else { return };
         self.search = None;
         let pane = self.pane_mut(side);
+        let position = Position::capture(pane, cx);
         pane.reset_filter(window, cx);
         pane.change(parent.to_owned(), true);
+        pane.origin = Some(position);
         window.focus(&self.focus, cx);
         self.refresh_to(side, false, Some(path), cx);
         cx.emit(());
     }
 
+    pub(super) fn return_to_origin(
+        &mut self,
+        side: Side,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.pane_mut(side);
+        let Some(position) = pane.origin.take() else {
+            return;
+        };
+        if pane.back.last() == Some(&position.folder) {
+            pane.back.pop();
+            pane.forward.push(pane.folder.clone());
+        }
+        pane.change(position.folder.clone(), false);
+        pane.listing.hidden = position.hidden;
+        pane.listing.filter = position.filter.to_lowercase();
+        pane.filtering = position.filtering;
+        pane.filter.update(cx, |editor, cx| {
+            editor.set_text(position.filter.clone(), window, cx)
+        });
+        self.active = side;
+        window.focus(&self.focus, cx);
+        self.refresh_position(side, false, None, Some(position), cx);
+        cx.emit(());
+    }
+
     pub(super) fn search_view(&self, search: &Search, cx: &Context<Self>) -> impl IntoElement {
         let pane = self.pane(search.side);
-        let target = format!("{} · {}", machine(&pane.endpoint), display(&search.root));
+        let target = format!(
+            "{} · {}",
+            machine(&pane.endpoint),
+            display_path(&pane.endpoint, &search.root)
+        );
         let busy = search.job.is_some();
         let enabled = !search.query.read(cx).is_empty(cx) && search.current(pane);
         let title = h_flex()
@@ -243,7 +396,8 @@ impl FileBrowser {
                 if let Some(search) = this.search.as_mut()
                     && search.job.is_some()
                 {
-                    search.clear();
+                    search.job = None;
+                    search.matches.get_or_insert_default().stopped = true;
                     cx.notify();
                 } else {
                     this.run_search(cx);
@@ -298,7 +452,9 @@ impl FileBrowser {
                 t("Checked"),
                 matches.visited
             );
-            if matches.timed_out {
+            if matches.stopped {
+                status.push_str(&format!(" · {}", t("Search stopped. Partial results.")));
+            } else if matches.timed_out {
                 status.push_str(&format!(" · {}", t("Time limit reached. Partial results.")));
             } else if matches.truncated {
                 status.push_str(&format!(
@@ -313,7 +469,8 @@ impl FileBrowser {
                     matches.unreadable
                 ));
             }
-            let incomplete = matches.timed_out || matches.truncated || matches.unreadable > 0;
+            let incomplete =
+                matches.stopped || matches.timed_out || matches.truncated || matches.unreadable > 0;
             body = body.child(
                 Label::new(status)
                     .size(LabelSize::Small)
@@ -347,14 +504,13 @@ impl FileBrowser {
                                                 style.bg(cx.theme().colors().element_hover)
                                             })
                                             .child(view::icon(entry, cx).size(IconSize::Small))
-                                            .child(
-                                                div().min_w_0().flex_1().child(
-                                                    Label::new(display(relative))
-                                                        .size(LabelSize::Small)
-                                                        .truncate()
-                                                        .single_line(),
+                                            .child(div().min_w_0().flex_1().child(highlight(
+                                                display_path(
+                                                    &this.pane(search.side).endpoint,
+                                                    relative,
                                                 ),
-                                            )
+                                                &search.needle,
+                                            )))
                                             .child(
                                                 Icon::new(IconName::ArrowRight)
                                                     .size(IconSize::XSmall)
@@ -387,6 +543,14 @@ impl FileBrowser {
 mod tests {
     use super::*;
 
+    #[test]
+    fn matching_uses_original_utf8_offsets_for_non_ascii_names() {
+        let label = highlight("İ中文İ".into(), "中文");
+        assert_eq!(label.highlight_indices(), &[2, 5]);
+        assert_eq!(highlight("aA".into(), "a").highlight_indices(), &[0, 1]);
+        assert!(highlight("a".into(), "").highlight_indices().is_empty());
+    }
+
     #[tokio::test]
     async fn search_stays_under_root_and_reports_depth_cutoff() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -400,7 +564,12 @@ mod tests {
         std::fs::write(base.join("answer.outside"), "")?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(&base, root.join("link"))?;
-        let plain = find(&local, &root, "answer", false).await?;
+        let mut updates = Vec::new();
+        let plain = find_with_updates(&local, &root, "answer", false, |result| {
+            updates.push(result.visited)
+        })
+        .await?;
+        assert!(updates.first().is_some_and(|visited| *visited > 0));
         assert_eq!(plain.entries.len(), 1);
         assert_eq!(
             plain.entries.first().map(|entry| entry.path.clone()),
@@ -465,6 +634,8 @@ mod tests {
             gpui_tokio::init(cx);
             let queue = cx.new(|cx| Queue::new_at(root.join("history"), cx));
             let registry = cx.new(|_| crate::Registry {
+                bindings: Vec::new(),
+                saving_bindings: false,
                 generation: 0,
                 queue,
                 catalog: Default::default(),
@@ -551,6 +722,16 @@ mod tests {
         browser.update_in(cx, |this, window, cx| {
             assert_eq!(this.right.folder, nested);
             assert!(this.right.listing.selection.contains(&file));
+            this.return_to_origin(Side::Right, window, cx);
+        });
+        cx.condition(&browser, |this, _| this.right.ready()).await;
+        browser.update(cx, |this, cx| {
+            assert_eq!(this.right.folder, right);
+            assert!(this.right.origin.is_none());
+            this.navigate(Side::Right, nested.clone(), cx);
+        });
+        cx.condition(&browser, |this, _| this.right.ready()).await;
+        browser.update_in(cx, |this, window, cx| {
             this.folder_pair(true, window, cx);
         });
         cx.condition(&browser, |this, _| {

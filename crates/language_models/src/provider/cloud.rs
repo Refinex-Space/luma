@@ -520,7 +520,7 @@ fn zed_ai_description(
 ) -> &'static str {
     if !is_connected {
         return ui::t(
-            "Sign in to have access to Zed's complete agentic experience with hosted models.",
+            "Use Zed-hosted models. Other providers and external agents work without a Zed account.",
         );
     }
 

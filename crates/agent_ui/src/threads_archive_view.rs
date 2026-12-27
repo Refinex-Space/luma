@@ -9,7 +9,6 @@ use crate::thread_metadata_store::{
 };
 use crate::{Agent, ArchiveSelectedThread, RemoveSelectedThread};
 
-use agent::ThreadStore;
 use agent_client_protocol::v2::schema as acp;
 use agent_settings::AgentSettings;
 use chrono::{DateTime, Datelike as _, Local, NaiveDate, TimeDelta, Utc};
@@ -22,6 +21,7 @@ use gpui::{
     Focusable, ListState, Render, SharedString, Subscription, Task, TaskExt, WeakEntity, Window,
     list, prelude::*, px,
 };
+use ide_ai::ThreadStore;
 use itertools::Itertools as _;
 use menu::{Confirm, SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use picker::{
@@ -139,7 +139,7 @@ pub enum ThreadsArchiveViewEvent {
 impl EventEmitter<ThreadsArchiveViewEvent> for ThreadsArchiveView {}
 
 pub struct ThreadsArchiveView {
-    _history_subscription: Subscription,
+    _history_subscription: Option<Subscription>,
     focus_handle: FocusHandle,
     list_state: ListState,
     items: Vec<ArchiveListItem>,
@@ -210,7 +210,8 @@ impl ThreadsArchiveView {
         .detach();
 
         let mut this = Self {
-            _history_subscription: Subscription::new(|| {}),
+            _history_subscription: ThreadStore::try_global(cx)
+                .map(|history| cx.observe(&history, |_, _, cx| cx.notify())),
             focus_handle,
             list_state: ListState::new(0, gpui::ListAlignment::Top, px(1000.)),
             items: Vec::new(),
@@ -415,6 +416,13 @@ impl ThreadsArchiveView {
     }
 
     fn archive_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        if ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry(thread_id)
+            .is_none_or(|thread| thread.agent_id == *ide_ai::LEGACY_AGENT_ID)
+        {
+            return;
+        }
         self.preserve_selection_on_next_update = true;
         ThreadMetadataStore::global(cx).update(cx, |store, cx| store.archive(thread_id, None, cx));
     }
@@ -443,6 +451,18 @@ impl ThreadsArchiveView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if thread.agent_id == *ide_ai::LEGACY_AGENT_ID {
+            // Restoring an archived worktree can write files. A legacy
+            // transcript only needs the original local database record.
+            if let Some(workspace) = self.workspace.upgrade()
+                && let Some(panel) = workspace.read(cx).panel::<crate::AgentPanel>(cx)
+            {
+                panel.update(cx, |panel, cx| {
+                    panel.preview_archived_history(thread, window, cx);
+                });
+            }
+            return;
+        }
         if self.restoring.contains(&thread.thread_id) {
             return;
         }
@@ -657,7 +677,17 @@ impl ThreadsArchiveView {
 
                 let archived_color = Color::Custom(cx.theme().colors().icon_muted.opacity(0.6));
 
-                let base = ThreadItem::new(id, thread.display_title())
+                let title = if thread.agent_id == *ide_ai::LEGACY_AGENT_ID {
+                    format!(
+                        "{} · {}",
+                        thread.display_title(),
+                        ui::t("Legacy session · Read-only")
+                    )
+                    .into()
+                } else {
+                    thread.display_title()
+                };
+                let base = ThreadItem::new(id, title)
                     .base_bg(cx.theme().colors().panel_background)
                     .icon(icon)
                     .when(is_archived, |this| {
@@ -686,7 +716,20 @@ impl ThreadsArchiveView {
                         }
                     }));
 
-                if is_restoring {
+                if thread.agent_id == *ide_ai::LEGACY_AGENT_ID {
+                    base.action_slot(
+                        Icon::new(IconName::Lock)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .on_click({
+                        let thread = thread.clone();
+                        cx.listener(move |this, _, window, cx| {
+                            this.unarchive_thread(thread.clone(), window, cx);
+                        })
+                    })
+                    .into_any_element()
+                } else if is_restoring {
                     base.status(AgentThreadStatus::Running)
                         .action_slot(
                             IconButton::new("cancel-restore", IconName::Close)
@@ -813,18 +856,26 @@ impl ThreadsArchiveView {
         agent: AgentId,
         cx: &mut Context<Self>,
     ) {
-        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.delete(thread_id, cx));
-
+        if agent == *ide_ai::LEGACY_AGENT_ID
+            || ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(thread_id)
+                .is_none_or(|thread| thread.agent_id != agent || thread.session_id != session_id)
+        {
+            return;
+        }
         let agent = Agent::from(agent);
+        let Some(server) = agent.server() else {
+            return;
+        };
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.delete(thread_id, cx));
 
         let Some(agent_connection_store) = self.agent_connection_store.upgrade() else {
             return;
         };
-        let fs = <dyn Fs>::global(cx);
-
         let task = agent_connection_store.update(cx, |store, cx| {
             store
-                .request_connection(agent.clone(), agent.server(fs, ThreadStore::global(cx)), cx)
+                .request_connection(agent, server, cx)
                 .read(cx)
                 .wait_for_connection()
         });
@@ -1077,6 +1128,8 @@ impl Render for ThreadsArchiveView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_empty = self.items.is_empty();
         let has_query = !self.filter_editor.read(cx).text(cx).is_empty();
+        let history_unavailable =
+            ThreadStore::try_global(cx).is_some_and(|store| store.read(cx).read_failed());
 
         let content = if is_empty {
             let message = if has_query {
@@ -1130,6 +1183,17 @@ impl Render for ThreadsArchiveView {
             .size_full()
             .child(self.render_header(window, cx))
             .when(!has_query, |this| this.child(self.render_toolbar(cx)))
+            .when(history_unavailable, |this| {
+                this.child(
+                    div().px_2().py_1().child(
+                        Label::new(ui::t(
+                            "Could not read the saved history. The original was kept.",
+                        ))
+                        .size(LabelSize::Small)
+                        .color(Color::Warning),
+                    ),
+                )
+            })
             .child(content)
     }
 }
@@ -2051,6 +2115,59 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn legacy_history_cannot_be_archived_deleted_or_restored(cx: &mut gpui::TestAppContext) {
+        crate::test_support::init_test(cx);
+        cx.update(ThreadMetadataStore::init_global);
+        cx.run_until_parked();
+        let metadata = ThreadMetadata {
+            thread_id: ThreadId::new(),
+            session_id: Some(acp::SessionId::new("original")),
+            agent_id: ide_ai::LEGACY_AGENT_ID.clone(),
+            title: Some("History".into()),
+            title_override: None,
+            updated_at: Utc::now(),
+            created_at: None,
+            interacted_at: None,
+            worktree_paths: Default::default(),
+            remote_connection: None,
+            archived: false,
+        };
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        store.update(cx, |store, cx| store.save(metadata.clone(), cx));
+        let view = cx.add_window(|window, cx| {
+            ThreadsArchiveView::new(
+                WeakEntity::new_invalid(),
+                WeakEntity::new_invalid(),
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        view.update(cx, |view, window, cx| {
+            view.archive_thread(metadata.thread_id, cx);
+            view.delete_thread(
+                metadata.thread_id,
+                metadata.session_id.clone(),
+                metadata.agent_id.clone(),
+                cx,
+            );
+            view.delete_thread(
+                metadata.thread_id,
+                metadata.session_id.clone(),
+                "different".into(),
+                cx,
+            );
+            view.unarchive_thread(metadata.clone(), window, cx);
+            assert!(view.restoring.is_empty());
+        })
+        .expect("archive view");
+        cx.run_until_parked();
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.entry(metadata.thread_id), Some(&metadata))
+        });
+    }
+
+    #[gpui::test]
     async fn test_filter_matches_displayed_title(cx: &mut gpui::TestAppContext) {
         crate::test_support::init_test(cx);
         cx.update(ThreadMetadataStore::init_global);
@@ -2058,7 +2175,7 @@ mod tests {
         let metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(acp::SessionId::new("session")),
-            agent_id: agent::ZED_AGENT_ID.clone(),
+            agent_id: ide_ai::LEGACY_AGENT_ID.clone(),
             title: Some("Generated".into()),
             title_override: Some("Renamed".into()),
             updated_at: Utc::now(),

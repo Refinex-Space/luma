@@ -34,7 +34,10 @@
 //!
 //!   UPDATE_BASELINE - Set to update baseline images instead of comparing
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
-//!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, or compact directory.
+//!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, compact, or rust directory.
+//!   LUMA_SEARCH_VISUAL - Capture native search interactions in a light, dark or compact directory.
+//!   LUMA_MARKDOWN_VISUAL - Exercise the Markdown document in an absolute light, dark or compact directory.
+//!   LUMA_GIT_VISUAL - Capture the isolated Git workbench in an absolute dark, light, or compact directory.
 //!   LUMA_JDK_VISUAL - Capture the isolated JDK manager in this absolute directory.
 //!   LUMA_JDK_17, LUMA_JDK_21, LUMA_JDK_25 - Optional absolute homes for sample metadata.
 //!   LUMA_MAVEN_NAVIGATOR_HOME - Use an installed Maven home with the isolated inventory tree fixture.
@@ -70,6 +73,7 @@
 //!   (target/java-integration/complete), LUMA_TEST_SPRING_JAR, LUMA_TEST_SPRING_JDK,
 //!   JAVA_8_HOME and MAVEN_REPO_LOCAL to absolute paths, as in the integration test.
 //!   LUMA_NATIVE_VISUAL - Capture the isolated native runtime scenario into this directory.
+//!   LUMA_NATIVE_REPLAY - Synthetic timeline or stress case (see script/agent-replay.mjs).
 //!   LUMA_NATIVE_HISTORY - With LUMA_NATIVE_VISUAL, capture Classic chat and thread history.
 //!   LUMA_NATIVE_GALLERY - Check inline images, turn boundaries, menus and permissions.
 //!   LUMA_NATIVE_DETAILS - Exercise the session inspector and native runtime settings.
@@ -79,6 +83,26 @@
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/annotation_processing.rs"]
 mod annotation_processing;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/git_workbench.rs"]
+mod git_workbench;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/search_workbench.rs"]
+mod search_workbench;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/markdown_document.rs"]
+mod markdown_document;
+
+#[cfg(target_os = "macos")]
+#[path = "acp_relay.rs"]
+mod acp_relay;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/agent_replay.rs"]
+mod agent_replay;
 
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/gradle.rs"]
@@ -125,7 +149,31 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("app-server") {
+    use agent_servers::NativeProvider;
+    if acp_relay::run_if_requested() {
+        return;
+    }
+    let argument = std::env::args().nth(1);
+    if argument.as_deref() == Some("--acp-fixture") {
+        if let Err(error) = agent_replay::acp::fixture() {
+            eprintln!("ACP replay fixture failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let fixture = match argument.as_deref() {
+        Some("--claude-fixture") => Some(NativeProvider::Claude),
+        Some("--opencode-fixture") => Some(NativeProvider::OpenCode),
+        _ => None,
+    };
+    if let Some(provider) = fixture {
+        if let Err(error) = agent_replay::sdk::fixture(provider) {
+            eprintln!("SDK replay fixture failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if argument.as_deref() == Some("app-server") {
         if let Err(error) = native_runtime_fixture() {
             eprintln!("Native fixture failed: {error}");
             std::process::exit(1);
@@ -142,6 +190,30 @@ fn main() {
     env_logger::builder()
         .filter_level(log::LevelFilter::Info)
         .init();
+
+    if let Some(output) = std::env::var_os("LUMA_SEARCH_VISUAL") {
+        if let Err(error) = search_workbench::run_isolated(Path::new(&output)) {
+            eprintln!("Search visual test failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(output) = std::env::var_os("LUMA_MARKDOWN_VISUAL") {
+        if let Err(error) = markdown_document::run_isolated(Path::new(&output)) {
+            eprintln!("Markdown visual test failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(output) = std::env::var_os("LUMA_GIT_VISUAL") {
+        if let Err(error) = git_workbench::run_isolated(Path::new(&output)) {
+            eprintln!("Git workbench visual test failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     if let Some(output) = std::env::var_os("LUMA_JAVA_CONTEXT_VISUAL") {
         if let Err(error) = java_context::run_isolated(Path::new(&output)) {
@@ -228,8 +300,9 @@ fn main() {
     let canonical_temp = temp_path
         .canonicalize()
         .expect("Failed to canonicalize temp directory");
-    if std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL").is_some() {
-        let project_path = canonical_temp.join("inventory");
+    if let Some(output) = std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL") {
+        let rust = Path::new(&output).ends_with("rust");
+        let project_path = canonical_temp.join(if rust { "workbench" } else { "inventory" });
         let home = canonical_temp.join("home");
         std::fs::create_dir_all(home.join("bin")).expect("isolated home");
         // SAFETY: before GPUI starts. Never load the developer's Maven or database configuration.
@@ -241,6 +314,21 @@ fn main() {
         }
         ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
         assert!(paths::settings_file().starts_with(&home) && paths::data_dir().starts_with(&home));
+        if rust {
+            let fixture = project_path.join("crates/cli/tests/fixtures");
+            std::fs::create_dir_all(&fixture).expect("fixture directory");
+            std::fs::write(fixture.join("pom.xml"), "<project/>").expect("fixture POM");
+            std::fs::write(
+                project_path.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"crates/cli\"]\n",
+            )
+            .expect("Rust workspace");
+            if let Err(error) = run_visual_tests(project_path, false) {
+                eprintln!("Rust workbench preview failed: {error:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
         let config = project_path
             .join("inventory-service/src/main/resources/config/warehouse/stock/reservations");
         std::fs::create_dir_all(&config).expect("sample resources");
@@ -296,8 +384,17 @@ fn main() {
             for name in ["HOME", "CODEX_HOME", "PATH"] {
                 std::env::set_var(name, &isolated);
             }
+            if std::env::var("LUMA_NATIVE_REPLAY").as_deref() == Ok("ide-420") {
+                std::env::set_var("PATH", "/usr/bin:/bin");
+            }
         }
-        ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
+        ui::i18n::init(
+            if std::env::var("LUMA_NATIVE_REPLAY").is_ok_and(|case| case.ends_with("-en")) {
+                ui::i18n::Locale::English
+            } else {
+                ui::i18n::Locale::SimplifiedChinese
+            },
+        );
     }
     std::fs::create_dir_all(&project_path).expect("Failed to create project directory");
 
@@ -398,8 +495,12 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         Arc::new(Assets),
     );
 
-    if std::env::var_os("LUMA_ORM_PROBE").is_some()
+    if std::env::var_os("LUMA_NATIVE_VISUAL").is_some()
+        || std::env::var_os("LUMA_ORM_PROBE").is_some()
         || std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL").is_some()
+        || std::env::var_os("LUMA_SEARCH_VISUAL").is_some()
+        || std::env::var_os("LUMA_MARKDOWN_VISUAL").is_some()
+        || std::env::var_os("LUMA_GIT_VISUAL").is_some()
         || std::env::var_os("LUMA_JAVA_CONTEXT_VISUAL").is_some()
     {
         cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
@@ -472,13 +573,7 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
             app_state.fs.clone(),
             app_state.client.http_client(),
         );
-        agent_ui::init(
-            app_state.fs.clone(),
-            app_state.languages.clone(),
-            true,
-            false,
-            cx,
-        );
+        agent_ui::init(app_state.fs.clone(), app_state.languages.clone(), true, cx);
         settings_ui::init(cx);
 
         // Load default keymaps so tooltips can show keybindings like "f9" for ToggleBreakpoint
@@ -507,6 +602,15 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     }
     if let Some(output) = std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL") {
         return run_tool_window_preview(&project_path, Path::new(&output), app_state, &mut cx);
+    }
+    if let Some(output) = std::env::var_os("LUMA_SEARCH_VISUAL") {
+        return search_workbench::preview(&project_path, Path::new(&output), app_state, &mut cx);
+    }
+    if let Some(output) = std::env::var_os("LUMA_MARKDOWN_VISUAL") {
+        return markdown_document::preview(&project_path, Path::new(&output), app_state, &mut cx);
+    }
+    if let Some(output) = std::env::var_os("LUMA_GIT_VISUAL") {
+        return git_workbench::preview(&project_path, Path::new(&output), app_state, &mut cx);
     }
     if let Some(output) = std::env::var_os("LUMA_GRADLE_VISUAL") {
         return gradle::preview(&project_path, Path::new(&output), app_state, &mut cx);
@@ -2246,10 +2350,15 @@ import { AiPaneTabContext } from 'context';
 
 #[cfg(target_os = "macos")]
 fn visual_attachment() -> Result<String> {
+    scaled_attachment(164)
+}
+
+#[cfg(target_os = "macos")]
+fn scaled_attachment(side: u32) -> Result<String> {
     use base64::Engine as _;
     let mut bytes = std::io::Cursor::new(Vec::new());
     image::load_from_memory(EMBEDDED_TEST_IMAGE)?
-        .thumbnail(164, 164)
+        .thumbnail(side, side)
         .write_to(&mut bytes, image::ImageFormat::Png)?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()))
 }
@@ -2259,16 +2368,21 @@ fn native_runtime_fixture() -> Result<()> {
     use serde_json::{Value, json};
     use std::io::BufRead as _;
     let cwd = std::env::current_dir()?;
+    let replay = cwd.ends_with("orders") || cwd.ends_with("orders-native");
     let logged_out = cwd.ends_with("signed-out");
     let details = cwd.ends_with("inspector");
     let gallery = cwd.ends_with("gallery");
     let mut turns = 0;
+    let mut quota_reads = 0;
     let mut resumed = false;
     let mut pending_steer = None;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line?)?;
         let id = &request["id"];
         let method = request["method"].as_str().unwrap_or_default();
+        if replay && agent_replay::respond(&request, &mut turns)? {
+            continue;
+        }
         if id == "approval" {
             anyhow::ensure!(request["result"]["decision"] == "decline");
             println!(
@@ -2297,7 +2411,29 @@ fn native_runtime_fixture() -> Result<()> {
             continue;
         }
         let result = match method {
+            "initialize" if replay => json!({"userAgent":"fixture/0.179.0"}),
             "initialize" => json!({"userAgent":"fixture/0.177.3"}),
+            "account/rateLimits/read" if replay => {
+                quota_reads += 1;
+                json!({"rateLimitsByLimitId":{
+                "codex":{"limitId":"codex","limitName":"Codex","primary":{"usedPercent":if quota_reads==1{31}else{33},"windowDurationMins":300},"secondary":{"usedPercent":42,"windowDurationMins":10080}},
+                "more":{"limitId":"more","limitName":"Build","primary":{"usedPercent":85,"windowDurationMins":60}}
+            },"ordinaryUsageAllowed":true})
+            }
+            "account/rateLimits/read" => json!({}),
+            "thread/list" if replay || gallery => {
+                anyhow::ensure!(request["params"]["currentAccountOnly"] == true);
+                json!({"data":[{"id":"sample","cwd":cwd,"modelProvider":"openai","name":"OrderServiceTest","status":{"type":"idle"}}],"nextCursor":null})
+            }
+            "thread/turns/list" if replay => {
+                json!({"data":agent_replay::history()?,"nextCursor":null})
+            }
+            "model/list" if replay => {
+                json!({"data":[{"id":"test-model","model":"test-model","displayName":"Codex Test","inputModalities":["text","image"],
+                "serviceTiers":[{"id":"priority","name":"Fast","description":"Low latency"},{"id":"ultrafast","name":"Ultrafast","description":"Synthetic tier"}],
+                "defaultServiceTier":"priority","defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"},{"reasoningEffort":"high"}]},
+                {"id":"alternate","model":"alternate","displayName":"Codex Mini","inputModalities":["text"],"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}]})
+            }
             "configRequirements/read" => json!({"requirements":null}),
             "permissionProfile/list" => {
                 json!({"data":[{"id":":read-only","allowed":true},{"id":":workspace","allowed":true},{"id":":danger-full-access","allowed":true}],"nextCursor":null})
@@ -2323,12 +2459,19 @@ fn native_runtime_fixture() -> Result<()> {
                 json!({"data":[{"model":"test-model","displayName":"Codex Test","inputModalities":["text","image"],"additionalSpeedTiers":["fast"],"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"},{"reasoningEffort":"high"}]}]})
             }
             "skills/list" => json!({"data":[{"cwd":cwd,"skills":[]}]}),
-            "thread/read" if gallery => {
+            "thread/read" if gallery || replay => {
                 json!({"thread":{"id":"sample","cwd":cwd,"modelProvider":"openai","model":"test-model","reasoningEffort":"high","status":{"type":"idle"}}})
             }
             "thread/start" | "thread/resume" => {
                 let mut thread = json!({"id":"sample","cwd":cwd,"modelProvider":"openai"});
-                if method == "thread/resume" {
+                if replay && method == "thread/start" {
+                    anyhow::ensure!(
+                        request["params"]["dynamicTools"][0]["name"] == "luma_project_overview_v1"
+                    );
+                } else if method == "thread/resume" && replay {
+                    anyhow::ensure!(request["params"]["excludeTurns"] == true);
+                    thread["turns"] = json!([]);
+                } else if method == "thread/resume" {
                     anyhow::ensure!(gallery && request["params"]["threadId"] == "sample");
                     anyhow::ensure!(request["params"]["model"] == "test-model");
                     anyhow::ensure!(
@@ -3275,10 +3418,12 @@ fn run_tool_window_preview(
         Ok(())
     })?;
     let project = create_project_with_worktree(root, &app_state, cx)?;
-    let (path, store) = spring::wait_for(cx, 10, "POM", |cx| {
+    let rust = output.ends_with("rust");
+    let manifest = if rust { "Cargo.toml" } else { "pom.xml" };
+    let (path, store) = spring::wait_for(cx, 10, manifest, |cx| {
         let project = project.read(cx);
         Ok(project
-            .find_project_path(root.join("pom.xml"), cx)
+            .find_project_path(root.join(manifest), cx)
             .filter(|path| project.entry_for_path(path, cx).is_some())
             .map(|path| (path, project.worktree_store())))
     })?;
@@ -3386,6 +3531,75 @@ fn run_tool_window_preview(
         Ok(())
     };
     capture("01-project", cx)?;
+    let open_header_menu = |position, cx: &mut VisualTestAppContext| -> Result<()> {
+        cx.simulate_click(handle.into(), position, Modifiers::none());
+        for _ in 0..2 {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })?;
+            cx.run_until_parked();
+        }
+        Ok(())
+    };
+    if !rust {
+        use project_panel::project_panel_settings::ProjectPanelSettings;
+
+        // The menu writes through the normal settings store. Seed its isolated file
+        // with the same theme and offline settings used for the initial window.
+        let settings_file = paths::settings_file();
+        let home = root.parent().context("Missing fixture root")?.join("home");
+        anyhow::ensure!(
+            settings_file.starts_with(home),
+            "Expected isolated settings"
+        );
+        std::fs::create_dir_all(paths::config_dir())?;
+        serde_json::to_writer(std::fs::File::create_new(settings_file)?, &settings)?;
+        for (compact_dirs, menu_shot, tree_shot) in [
+            (false, "01a-compact-menu", "01b-directory-levels"),
+            (true, "01c-levels-menu", "01d-compact-directories"),
+        ] {
+            open_header_menu(point(px(268.), px(52.)), cx)?;
+            capture(menu_shot, cx)?;
+            let row = if compact_dirs { 115. } else { 83. };
+            cx.simulate_click(handle.into(), point(px(172.), px(row)), Modifiers::none());
+            spring::wait_for(cx, 5, "directory layout change", |cx| {
+                Ok(
+                    (ProjectPanelSettings::get_global(cx).auto_fold_dirs == compact_dirs)
+                        .then_some(()),
+                )
+            })?;
+            let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(settings_file)?)?;
+            anyhow::ensure!(
+                saved["project_panel"]["auto_fold_dirs"] == compact_dirs
+                    && saved["theme"] == theme_name,
+                "Directory layout was not saved alongside the existing settings"
+            );
+            capture(tree_shot, cx)?;
+        }
+    }
+    handle.update(cx, |multi, window, cx| {
+        window.focus(&multi.workspace().focus_handle(cx), cx);
+    })?;
+    open_header_menu(point(px(width - 16.), px(17.)), cx)?;
+    capture("01-gear", cx)?;
+    if rust {
+        cx.dispatch_action(handle.into(), menu::SelectFirst);
+        cx.dispatch_action(handle.into(), menu::Confirm);
+        cx.run_until_parked();
+        let settings = cx
+            .read(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|window| window.downcast::<SettingsWindow>())
+            })
+            .context("Expected the first gear action to open project settings")?;
+        settings.update(cx, |_, window, _| window.remove_window())?;
+        cx.update_window(handle.into(), |_, window, _| window.remove_window())?;
+        cx.run_until_parked();
+        return Ok(());
+    }
+    cx.dispatch_action(handle.into(), menu::Cancel);
+    cx.run_until_parked();
     let button = point(px(width - 17.), px(53.));
     cx.simulate_mouse_move(handle.into(), button, None, Modifiers::none());
     capture("01-hover", cx)?;
@@ -5367,22 +5581,73 @@ fn run_native_runtime_preview(
         AgentPanel, AgentThreadSource, NewThreadChoice, ToggleNewThreadMenu, ToggleOptionsMenu,
     };
     use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+    use theme::ActiveTheme as _;
     let logged_out = std::env::var_os("LUMA_NATIVE_SIGNED_OUT").is_some();
     let details = std::env::var_os("LUMA_NATIVE_DETAILS").is_some();
     let gallery = std::env::var_os("LUMA_NATIVE_GALLERY").is_some();
-    if std::env::var_os("LUMA_NATIVE_LIGHT").is_some() {
+    let light = std::env::var_os("LUMA_NATIVE_LIGHT").is_some();
+    let selected_theme = (light || std::env::var_os("LUMA_NATIVE_DARK").is_some())
+        .then_some(if light { "Luma Light" } else { "Luma Dark" });
+    if let Some(name) = selected_theme {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(&serde_json::json!({"theme":name}).to_string(), cx)
+                .result()
+        })?;
         cx.update(|cx| -> Result<()> {
             let registry = theme::ThemeRegistry::global(cx);
             theme_settings::load_user_theme(
                 &registry,
                 include_bytes!("../../../assets/themes/luma/luma.json"),
             )?;
-            theme::GlobalTheme::update_theme(cx, registry.get("Luma Light")?);
+            theme::GlobalTheme::update_theme(cx, registry.get(name)?);
             Ok(())
         })?;
     }
-    let root = if logged_out {
+    let replay = std::env::var("LUMA_NATIVE_REPLAY").ok();
+    let native_provider = match replay.as_deref().and_then(|case| case.split_once('-')) {
+        Some(("acp" | "ide", "420")) => None,
+        Some(("claude", _)) => {
+            NativeProvider::use_claude_fixture(
+                std::env::current_exe()?,
+                vec!["--claude-fixture".into(), std::env::var("HOME")?],
+            )?;
+            Some(NativeProvider::Claude)
+        }
+        Some(("opencode", display)) => {
+            NativeProvider::use_opencode_fixture(
+                std::env::current_exe()?,
+                vec![
+                    "--opencode-fixture".into(),
+                    std::env::var("HOME")?,
+                    display.to_owned(),
+                ],
+            )?;
+            Some(NativeProvider::OpenCode)
+        }
+        _ => Some(NativeProvider::Codex),
+    };
+    let acp_executable = if native_provider.is_none() {
+        let home = std::env::var("HOME")?;
+        anyhow::ensure!(
+            paths::config_dir().starts_with(&home),
+            "expected isolated ACP settings"
+        );
+        std::fs::create_dir_all(paths::config_dir())?;
+        Some((std::env::current_exe()?, home))
+    } else {
+        None
+    };
+    let ide = replay.as_deref() == Some("ide-420");
+    let root = if ide {
+        agent_replay::ide::configure(output, &app_state, cx)?;
+        output.join("orders")
+    } else if replay.as_deref() == Some("wide-native") {
+        project_path.join("orders-native")
+    } else if logged_out {
         project_path.join("signed-out")
+    } else if replay.is_some() {
+        project_path.join("orders")
     } else if gallery {
         project_path.join("gallery")
     } else if details {
@@ -5392,6 +5657,45 @@ fn run_native_runtime_preview(
     };
     std::fs::create_dir_all(output)?;
     std::fs::create_dir_all(&root)?;
+    if !ide && native_provider != Some(NativeProvider::Codex) {
+        std::fs::File::create_new(root.join("Order.java"))?;
+        std::fs::File::create_new(root.join("pom.xml"))?;
+    }
+    if replay.is_some() && !ide {
+        for file in ["OrderService.java", "OrderServiceTest.java"] {
+            let mut marker = std::fs::File::create_new(root.join(file))?;
+            if replay.as_deref() == Some("group-2")
+                || native_provider != Some(NativeProvider::Codex)
+            {
+                use std::io::Write as _;
+                let (line, text) = if file == "OrderService.java" {
+                    (12, "return empty ? ZERO : amount;")
+                } else {
+                    (21, "assertEquals(ZERO, total);")
+                };
+                writeln!(marker, "{}{text}", "\n".repeat(line - 1))?;
+            }
+        }
+        if replay
+            .as_deref()
+            .is_some_and(|name| name.starts_with("mixed-"))
+        {
+            std::fs::File::create_new(root.join(".message-phase"))?;
+        }
+    }
+    if replay
+        .as_deref()
+        .is_some_and(|name| name.starts_with("motion-"))
+    {
+        std::fs::File::create_new(root.join(".message-phase"))?;
+        std::fs::File::create_new(root.join(".motion"))?;
+    }
+    if replay.as_deref() == Some("layout-420-luma") {
+        std::fs::write(
+            root.join("orders.txt"),
+            "An empty order has no items.\nReturn zero for the total.\n",
+        )?;
+    }
     let project = create_project_with_worktree(&root, &app_state, cx)?;
     cx.update(|cx| -> Result<()> {
         trusted_worktrees::init(Default::default(), cx);
@@ -5411,7 +5715,23 @@ fn run_native_runtime_preview(
         Ok(())
     })?;
     // Leave real space between the centered message column and the scroll track.
-    let width = if gallery { 1740. } else { 1100. };
+    let width = if ide {
+        1300.
+    } else if replay
+        .as_deref()
+        .is_some_and(|case| case.starts_with("wide-"))
+    {
+        1440.
+    } else if replay
+        .as_deref()
+        .is_some_and(|case| case.ends_with("-960-light"))
+    {
+        1720.
+    } else if gallery {
+        1740.
+    } else {
+        1100.
+    };
     let handle = open_visual_window(
         cx,
         WindowOptions {
@@ -5438,8 +5758,32 @@ fn run_native_runtime_preview(
     handle.update(cx, |multi, _, cx| multi.register_sidebar(sidebar, cx))?;
     cx.update(|cx| {
         use gpui::UpdateGlobal as _;
+        let zoom = replay
+            .as_deref()
+            .is_some_and(|case| case.ends_with("-320-zoom"));
+        let reduced_motion =
+            zoom || matches!(replay.as_deref(), Some("motion-reduced" | "meter-reduced"));
+        if reduced_motion {
+            cx.set_reduce_motion(true);
+        }
         settings::SettingsStore::update_global(cx, |store, cx| {
             store.update_user_settings(cx, |content| {
+                if replay.as_deref() == Some("legacy-420") {
+                    content.workspace.use_system_prompts = Some(false);
+                }
+                if reduced_motion {
+                    content.reduce_motion = Some(settings::ReduceMotionMode::On);
+                }
+                if zoom {
+                    content.theme.ui_font_size = Some(19.0.into());
+                    content.theme.agent_ui_font_size = Some(19.0.into());
+                }
+                if replay.is_some() {
+                    content
+                        .agent
+                        .get_or_insert_default()
+                        .set_flexible_size(false);
+                }
                 if gallery {
                     content
                         .agent
@@ -5448,23 +5792,49 @@ fn run_native_runtime_preview(
                         .get_or_insert_default()
                         .enabled = Some(true);
                 }
-                content.agent_servers.get_or_insert_default().insert(
-                    "Codex ACP".into(),
-                    settings::CustomAgentServerSettings::Custom {
-                        path: PathBuf::from("/nonexistent/fixture-acp"),
-                        args: Vec::new(),
-                        env: Default::default(),
-                        default_mode: None,
-                        default_config_options: Default::default(),
-                        favorite_config_option_values: Default::default(),
-                    },
-                );
+                let server = |path, args| settings::CustomAgentServerSettings::Custom {
+                    path,
+                    args,
+                    env: Default::default(),
+                    default_mode: None,
+                    default_config_options: Default::default(),
+                    favorite_config_option_values: Default::default(),
+                };
+                let servers = content.agent_servers.get_or_insert_default();
+                if let Some((path, gates)) = acp_executable {
+                    for id in agent_replay::acp::SERVERS {
+                        let mut args = vec!["--acp-fixture".into(), id.into(), gates.clone()];
+                        if ide {
+                            args.push("--ide-workbench".into());
+                        }
+                        servers.insert(id.into(), server(path.clone(), args));
+                    }
+                } else {
+                    servers.insert(
+                        "Codex ACP".into(),
+                        server(PathBuf::from("/nonexistent/fixture-acp"), Vec::new()),
+                    );
+                }
             });
         });
     });
+    if native_provider.is_none() {
+        // A confirmed ACP model is persisted by reloading the settings file.
+        // Keep the same isolated commands, theme and fixed dock width on disk.
+        let file = std::fs::File::create_new(paths::settings_file())?;
+        cx.read(|cx| {
+            serde_json::to_writer(
+                file,
+                &cx.global::<settings::SettingsStore>().raw_user_settings(),
+            )
+        })?;
+    }
     let panel = cx.update_window(handle.into(), |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
             let panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+            if replay.as_deref() == Some("legacy-420") {
+                panel.update(cx, |panel, cx| panel.test_retired_default(cx));
+            }
             workspace.add_panel(panel.clone(), window, cx);
             workspace.set_agent_mode(true, window, cx);
             panel
@@ -5493,7 +5863,7 @@ fn run_native_runtime_preview(
         }
     };
     cx.run_until_parked();
-    if !logged_out {
+    if !logged_out && replay.is_none() {
         for index in 0..2 {
             cx.update_window(handle.into(), |_, window, cx| {
                 panel.update(cx, |panel, cx| {
@@ -5506,22 +5876,75 @@ fn run_native_runtime_preview(
             }
         }
     }
-    cx.update_window(handle.into(), |_, window, cx| {
-        workspace.update(cx, |workspace, cx| {
-            NewThreadChoice::NativeRuntime(NativeProvider::Codex).open(
-                workspace,
-                AgentThreadSource::AgentPanel,
-                window,
-                cx,
-            );
-        })
-    })?;
+    if replay.as_deref() == Some("legacy-420") {
+        cx.update(ui_prompt::init);
+        agent_replay::run("legacy-420", None, output, handle, workspace, panel, cx)?;
+        cleanup_sidebar_test_window(handle, cx)?;
+        cx.run_until_parked();
+        agent_replay::measure_resources("after-window-close")?;
+        println!("Replay finished");
+        return Ok(());
+    }
+    if replay.as_deref() == Some("layout-420-en") {
+        let paint_menu = |cx: &mut VisualTestAppContext| -> Result<()> {
+            for _ in 0..3 {
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.simulate_next_frame(cx)
+                })?;
+                cx.run_until_parked();
+            }
+            Ok(())
+        };
+        cx.update_window(handle.into(), |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx)
+            })
+        })?;
+        paint_menu(cx)?;
+        cx.dispatch_action(handle.into(), menu::SelectFirst);
+        cx.dispatch_action(handle.into(), menu::SelectChild);
+        paint_menu(cx)?;
+        capture("select-interface", cx)?;
+        cx.dispatch_action(handle.into(), menu::SelectFirst);
+        cx.dispatch_action(handle.into(), menu::Confirm);
+        cx.run_until_parked();
+    } else if let Some(provider) = native_provider {
+        cx.update_window(handle.into(), |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                NewThreadChoice::NativeRuntime(provider).open(
+                    workspace,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                );
+            })
+        })?;
+    }
     settle(cx, &|cx| {
-        panel
-            .read(cx)
-            .active_conversation_view()
-            .is_some_and(|view| !view.read(cx).is_loading())
+        native_provider.is_none()
+            || panel
+                .read(cx)
+                .active_conversation_view()
+                .is_some_and(|view| !view.read(cx).is_loading())
     })?;
+    if let Some(name) = selected_theme {
+        anyhow::ensure!(
+            cx.read(|cx| cx.theme().name.as_ref() == name),
+            "fixture theme changed before capture"
+        );
+    }
+    println!(
+        "Active theme: {}",
+        cx.read(|cx| cx.theme().name.to_string())
+    );
+    if let Some(case) = replay {
+        agent_replay::run(&case, native_provider, output, handle, workspace, panel, cx)?;
+        cleanup_sidebar_test_window(handle, cx)?;
+        cx.run_until_parked();
+        agent_replay::measure_resources("after-window-close")?;
+        println!("Replay finished");
+        return Ok(());
+    }
     if logged_out {
         capture("sign-in", cx)?;
         return cleanup_sidebar_test_window(handle, cx);
@@ -5577,7 +6000,7 @@ fn run_native_runtime_preview(
         let viewport = cx.read(|cx| view.read(cx).list_state.viewport_bounds());
         let center = f32::from(viewport.center().x);
         let left = f32::from(viewport.left());
-        click(center + 349., 737., cx);
+        click(center + 349., 777., cx);
         settle(cx, &|cx| {
             thread.read(cx).entries().len() >= 4
                 && thread.read(cx).status() == acp_thread::ThreadStatus::Idle
@@ -5633,7 +6056,7 @@ fn run_native_runtime_preview(
             "assistant preview missing"
         );
         cx.simulate_keystrokes(handle.into(), "escape");
-        click(center - 303., 737., cx);
+        click(center - 242., 777., cx);
         capture("permissions", cx)?;
         click(655., 220., cx);
         click(left + 116., 58., cx);
@@ -5665,8 +6088,11 @@ fn run_native_runtime_preview(
             .context("missing thread id")?;
         let dirs = cx.read(|cx| thread.read(cx).work_dirs().cloned());
         click(655., 220., cx);
-        click(left + 116., 58., cx);
-        click(left + 175., 340., cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.test_close_external_thread(original, window, cx)
+            })
+        })?;
         settle(cx, &|cx| {
             panel
                 .read(cx)
@@ -5728,6 +6154,52 @@ fn run_native_runtime_preview(
                 .prediction()
                 .is_none()
         }));
+        let provider =
+            Arc::new(language_model::fake_provider::FakeLanguageModelProvider::default());
+        let model = provider.model("fake");
+        cx.update(|cx| {
+            use gpui::UpdateGlobal as _;
+            language_model::LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.register_provider(provider.clone(), cx);
+            });
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content.agent.get_or_insert_default().prompt_enhancer_model =
+                        Some(settings::LanguageModelSelection {
+                            provider: settings::LanguageModelProviderSetting("fake".into()),
+                            model: "fake".into(),
+                            enable_thinking: false,
+                            effort: None,
+                            speed: None,
+                        });
+                });
+            });
+        });
+        let editor = cx.read(|cx| restored.read(cx).message_editor.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_text("分析图片加载失败", window, cx)
+            });
+        })?;
+        capture("before-enhancement", cx)?;
+        click(center - 290., 777., cx);
+        settle(cx, &|_| {
+            !provider.pending_completions_for(&model).is_empty()
+        })
+        .context("enhancement request")?;
+        let replacement = "分析图片加载失败的原因，说明触发条件和验证方法。";
+        provider.send_last_text(
+            &model,
+            serde_json::json!({"prompt":replacement}).to_string(),
+        );
+        provider.send_last_event(
+            &model,
+            language_model::LanguageModelCompletionEvent::Stop(language_model::StopReason::EndTurn),
+        );
+        provider.end_last(&model);
+        settle(cx, &|cx| editor.read(cx).text(cx) == replacement)
+            .context("enhancement applied to the reopened composer")?;
+        capture("enhanced", cx)?;
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         cx.update(|cx| {
             let requests = requests.clone();
@@ -5889,15 +6361,15 @@ fn run_native_runtime_preview(
         click(410., 195., cx);
         click(1040., 58., cx);
         capture("overview", cx)?;
-        click(886., 58., cx);
+        click(919., 58., cx);
         capture("context", cx)?;
-        click(822., 148., cx);
+        click(822., 99., cx);
         capture("resources", cx)?;
-        click(956., 58., cx);
+        click(855., 58., cx);
         capture("usage", cx)?;
-        click(823., 313., cx);
+        click(823., 380., cx);
         capture("breakdown", cx)?;
-        click(985., 488., cx);
+        click(1000., 681., cx);
         capture("quota-used", cx)?;
         let drag = |x, y| point(px(x), px(y));
         hover(746., 420., cx);
@@ -5935,12 +6407,22 @@ fn run_native_runtime_preview(
         click(779., 58., cx);
         capture("summary-wide", cx)?;
         click(1040., 58., cx);
-        click(934., 738., cx);
+        click(924., 778., cx);
         cx.simulate_keystrokes(handle.into(), "down");
         hover(750., 506., cx);
         capture("models", cx)?;
         click(620., 194., cx);
-        click(985., 779., cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            if let Some(config) = view.read(cx).config_options_view.clone() {
+                config.update(cx, |config, cx| {
+                    config.toggle_category_picker(
+                        acp_v2::SessionConfigOptionCategory::ThoughtLevel,
+                        window,
+                        cx,
+                    )
+                });
+            }
+        })?;
         cx.simulate_keystrokes(handle.into(), "down");
         hover(860., 700., cx);
         capture("reasoning", cx)?;
@@ -5977,22 +6459,42 @@ fn run_native_runtime_preview(
             Modifiers::none(),
         );
         capture_settings("preferences", cx)?;
-        cx.simulate_click(settings.into(), point(px(78.), px(485.)), Modifiers::none());
+        cx.simulate_click(settings.into(), point(px(78.), px(515.)), Modifiers::none());
         capture_settings("ai", cx)?;
-        cx.simulate_click(
-            settings.into(),
-            point(px(830.), px(650.)),
-            Modifiers::none(),
-        );
-        cx.run_until_parked();
-        capture_settings("runtimes", cx)?;
+        for (path, label) in [
+            ("native_runtimes", "runtimes"),
+            ("agent_servers", "connections"),
+            ("llm_providers", "assistance"),
+        ] {
+            anyhow::ensure!(
+                settings.update(cx, |view, window, cx| view
+                    .navigate_to_sub_page(path, window, cx))?,
+                "settings page {path} was missing"
+            );
+            capture_settings(label, cx)?;
+            if path == "native_runtimes" {
+                cx.simulate_click(
+                    settings.into(),
+                    point(px(334.), px(333.)),
+                    Modifiers::none(),
+                );
+                capture_settings("testing-connection", cx)?;
+                for _ in 0..10 {
+                    cx.run_until_parked();
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                capture_settings("connection-result", cx)?;
+            }
+            cx.simulate_click(settings.into(), point(px(260.), px(36.)), Modifiers::none());
+            cx.run_until_parked();
+        }
         settings.update(cx, |_, window, _| window.remove_window())?;
         return cleanup_sidebar_test_window(handle, cx);
     }
     capture("controls", cx)?;
     cx.simulate_click(
         handle.into(),
-        point(px(380.), px(495.)),
+        point(px(440.), px(466.)),
         Modifiers::default(),
     );
     capture("sandbox", cx)?;
@@ -6009,20 +6511,12 @@ fn run_native_runtime_preview(
         point(px(630.), px(270.)),
         Modifiers::default(),
     );
-    cx.simulate_mouse_move(
-        handle.into(),
-        point(px(367.), px(537.)),
-        None,
-        Modifiers::default(),
-    );
-    cx.advance_clock(Duration::from_millis(700));
+    cx.simulate_click(handle.into(), point(px(1040.), px(58.)), Modifiers::none());
+    capture("runtime-overview", cx)?;
+    cx.simulate_click(handle.into(), point(px(920.), px(58.)), Modifiers::none());
     capture("runtime-info", cx)?;
-    cx.simulate_mouse_move(
-        handle.into(),
-        point(px(622.), px(250.)),
-        None,
-        Modifiers::default(),
-    );
+    cx.simulate_click(handle.into(), point(px(1040.), px(58.)), Modifiers::none());
+    cx.run_until_parked();
     let view = cx
         .read(|cx| panel.read(cx).active_thread_view(cx))
         .context("native session")?;
@@ -6065,7 +6559,7 @@ fn run_native_runtime_preview(
     capture("question", cx)?;
     cx.simulate_click(
         handle.into(),
-        point(px(490.), px(465.)),
+        point(px(490.), px(503.)),
         Modifiers::default(),
     );
     cx.simulate_input(handle.into(), "compatibility");
@@ -6167,7 +6661,6 @@ fn run_agent_thread_view_test(
     cx: &mut VisualTestAppContext,
     update_baseline: bool,
 ) -> Result<TestResult> {
-    use agent::{AgentTool, ToolInput};
     use agent_ui::AgentPanel;
 
     // Create a temporary directory with the test image
@@ -6214,67 +6707,18 @@ fn run_agent_thread_view_test(
 
     let worktree_name = cx.read(|cx| worktree.read(cx).root_name_str().to_string());
 
-    // Create the necessary entities for the ReadFileTool
-    let action_log = cx.update(|cx| cx.new(|_| action_log::ActionLog::new(project.clone())));
-
-    // Create the ReadFileTool
-    let tool = Arc::new(agent::ReadFileTool::new(project.clone(), action_log, true));
-
-    // Create a test event stream to capture tool output
-    let (event_stream, mut event_receiver) = agent::ToolCallEventStream::test();
-
-    // Run the real ReadFileTool to get the actual image content
-    let input = agent::ReadFileToolInput {
-        path: format!("{}/test-image.png", worktree_name),
-        start_line: None,
-        end_line: None,
-    };
-    let run_task = cx.update(|cx| {
-        tool.clone()
-            .run(ToolInput::resolved(input), event_stream, cx)
-    });
-
-    cx.background_executor.allow_parking();
-    let run_result = cx.foreground_executor.block_test(run_task);
-    cx.background_executor.forbid_parking();
-    run_result.map_err(|e| match e {
-        language_model::LanguageModelToolResultContent::Text(text) => {
-            anyhow::anyhow!("ReadFileTool failed: {text}")
-        }
-        other => anyhow::anyhow!("ReadFileTool failed: {other:?}"),
-    })?;
-
-    cx.run_until_parked();
-
-    // Collect the events from the tool execution
-    let mut tool_content: Vec<acp_v2::ToolCallContent> = Vec::new();
-    let mut tool_locations: Vec<acp_v2::ToolCallLocation> = Vec::new();
-
-    while let Ok(event) = event_receiver.try_recv() {
-        if let Ok(agent::ThreadEvent::ToolCallUpdate(acp_thread::ToolCallUpdate::V2(update))) =
-            event
-        {
-            if let Some(content) = update.content.take() {
-                for content in content {
-                    let acp_v2::ToolCallContent::Content(content) = content else {
-                        anyhow::bail!(
-                            "ReadFileTool produced non-content output in the image fixture"
-                        );
-                    };
-                    tool_content.push(acp_v2::ToolCallContent::Content(content));
-                }
-            }
-            if let Some(locations) = update.locations.take() {
-                tool_locations.extend(locations);
-            }
-        }
-    }
-
-    if tool_content.is_empty() {
-        return Err(anyhow::anyhow!("ReadFileTool did not produce any content"));
-    }
-
-    // Create stub connection with the real tool output
+    // Exercise the same ACP content boundary as a runtime read without granting the
+    // fixture any tool or filesystem access beyond its temporary worktree.
+    use base64::Engine as _;
+    let pixels = std::fs::read(&image_path)?;
+    let dimensions = image::load_from_memory(&pixels)?;
+    anyhow::ensure!(dimensions.width() > 0 && dimensions.height() > 0);
+    let encoded = base64::prelude::BASE64_STANDARD.encode(pixels);
+    let image = acp_v2::ImageContent::new(encoded, "image/png");
+    let tool_content = vec![acp_v2::ToolCallContent::Content(Box::new(
+        acp_v2::Content::new(acp_v2::ContentBlock::Image(image)),
+    ))];
+    let tool_locations = vec![acp_v2::ToolCallLocation::new(image_path.clone())];
     let connection = StubAgentConnection::new();
     let tool_call = acp_v2::ToolCallUpdate::new("read_file")
         .title(format!("Read file `{}/test-image.png`", worktree_name))
@@ -6862,7 +7306,7 @@ fn run_multi_workspace_sidebar_visual_tests(
     // Save test threads to the ThreadStore for each workspace
     let save_tasks = multi_workspace_window
         .update(cx, |multi_workspace, _window, cx| {
-            let thread_store = agent::ThreadStore::global(cx);
+            let thread_store = ide_ai::ThreadStore::global(cx);
             let workspaces: Vec<_> = multi_workspace.workspaces().cloned().collect();
             let mut tasks = Vec::new();
 
@@ -6894,29 +7338,13 @@ fn run_multi_workspace_sidebar_visual_tests(
                 };
 
                 let task = thread_store.update(cx, |store, cx| {
-                    store.save_thread(
+                    store.seed_for_test(
                         acp_v2::SessionId::new(Arc::from(session_id)),
-                        agent::DbThread {
+                        ide_ai::DbThread {
                             title: title.to_string().into(),
                             messages: Vec::new(),
                             updated_at,
-                            detailed_summary: None,
-                            initial_project_snapshot: None,
-                            cumulative_token_usage: Default::default(),
-                            request_token_usage: Default::default(),
-                            model: None,
-                            profile: None,
-                            subagent_context: None,
-                            speed: None,
-                            thinking_enabled: false,
-                            thinking_effort: None,
-                            thread_only: false,
-                            profile_downgraded_for_restricted_workspace: false,
-                            ui_scroll_position: None,
-                            draft_prompt: None,
-                            sandboxed_terminal_temp_dir: None,
-                            sandbox_grants: Default::default(),
-                            work_plan: None,
+                            ..Default::default()
                         },
                         path_list,
                         cx,

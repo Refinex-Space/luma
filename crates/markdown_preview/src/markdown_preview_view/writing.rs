@@ -54,22 +54,21 @@ impl WritingState {
         self.editor.as_ref().filter(|_| self.enabled)
     }
 
-    fn mode_names() -> [&'static str; 3] {
-        if ui::is_chinese() {
-            ["源码", "写作", "预览"]
+    pub(super) fn mode(&self) -> MarkdownOpenMode {
+        if self.source.is_some() {
+            MarkdownOpenMode::Source
+        } else if self.enabled {
+            MarkdownOpenMode::Write
         } else {
-            ["Source", "Write", "Preview"]
+            MarkdownOpenMode::Preview
         }
     }
 
     pub(super) fn mode_name(&self) -> &'static str {
-        let [source, write, preview] = Self::mode_names();
-        if self.source.is_some() {
-            source
-        } else if self.enabled {
-            write
-        } else {
-            preview
+        match self.mode() {
+            MarkdownOpenMode::Source => ui::t("Source code"),
+            MarkdownOpenMode::Write => ui::t("Writing"),
+            MarkdownOpenMode::Preview => ui::t("Preview"),
         }
     }
 
@@ -739,7 +738,7 @@ impl MarkdownPreviewView {
             })
             .w_full()
             .when(!cell && self.writing.content == Content::Block, |field| {
-                field.pl_4().py_1()
+                field.py_1()
             })
             .when(cell, |field| field.min_w(px(56.)))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -782,7 +781,6 @@ impl MarkdownPreviewView {
                 let preview = parsed.equation_preview(&range, colors.text);
                 let card = v_flex()
                     .id("markdown-formula-card")
-                    .ml_4()
                     .mb_3()
                     .rounded_md()
                     .border_1()
@@ -942,52 +940,9 @@ impl MarkdownPreviewView {
         }
     }
 
-    pub(super) fn render_writing_toggle(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let source = &self.active_editor.as_ref()?.editor;
-        if self.mode != MarkdownPreviewMode::Default {
-            return None;
-        }
-        let read_only = source.read(cx).read_only(cx);
-        let active = if self.writing.source.is_some() {
-            0
-        } else if self.writing.enabled {
-            1
-        } else {
-            2
-        };
-        Some(
-            h_flex()
-                .w_full()
-                .flex_none()
-                .justify_end()
-                .px_3()
-                .py_1()
-                .border_b_1()
-                .border_color(cx.theme().colors().border_variant)
-                .child(
-                    h_flex()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(cx.theme().colors().border_variant)
-                        .children(WritingState::mode_names().into_iter().enumerate().map(
-                            |(index, name)| {
-                                Button::new(("document-mode", index), name)
-                                    .size(ButtonSize::Compact)
-                                    .toggle_state(active == index)
-                                    .disabled(index == 1 && read_only)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.set_document_mode(index, window, cx)
-                                    }))
-                            },
-                        )),
-                )
-                .into_any_element(),
-        )
-    }
-
-    pub(super) fn set_document_mode(
+    pub(super) fn apply_document_mode(
         &mut self,
-        index: usize,
+        mode: MarkdownOpenMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -998,43 +953,217 @@ impl MarkdownPreviewView {
         else {
             return;
         };
-        if (index == 0 && self.writing.source.is_some())
-            || (index == 1 && self.writing.enabled)
-            || (index == 2 && !self.writing.enabled && self.writing.source.is_none())
+        if self.mode != MarkdownPreviewMode::Default {
+            return;
+        }
+        self.writing.range = None;
+        self.writing.enabled = mode == MarkdownOpenMode::Write && !owner.read(cx).read_only(cx);
+        self.writing.needs_initial_block = self.writing.enabled;
+        self.writing.source = (mode == MarkdownOpenMode::Source).then(|| {
+            let source = owner.update(cx, |owner, cx| cx.new(|cx| owner.clone(window, cx)));
+            super::outline::install_source_outline(&source, window, cx);
+            source
+        });
+        self.writing.owns_edits |= self.writing.source.is_some();
+        cx.emit(MarkdownPreviewEvent::DocumentModeChanged);
+        cx.notify();
+    }
+
+    pub(super) fn open_initial_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parsed = self.markdown.read(cx).parsed_markdown_snapshot();
+        // An editor offset must never be interpreted against a previous parse (it may
+        // even bisect a UTF-8 character in the old text). The parse observer retries.
+        if !self.matches_source(&parsed, cx) {
+            return;
+        }
+        let Some(owner) = self
+            .active_editor
+            .as_ref()
+            .map(|state| state.editor.clone())
+        else {
+            return;
+        };
+        let offset = self
+            .active_source_index
+            .unwrap_or(0)
+            .min(parsed.source().len());
+        let range = Self::document_selection(&owner, cx)
+            .filter(|range| range.start.min(range.end) == offset)
+            .unwrap_or(offset..offset);
+        self.edit_selection(range, &parsed, window, cx);
+    }
+
+    pub(super) fn edit_selection(
+        &mut self,
+        range: Range<usize>,
+        parsed: &ParsedMarkdown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = range.start.min(range.end);
+        let end = range.start.max(range.end);
+        if end > parsed.source().len()
+            || !parsed.source().is_char_boundary(end)
+            || !parsed.source().is_char_boundary(start)
         {
             return;
         }
-        if index == 1 && owner.read(cx).read_only(cx) {
+        if start == end {
+            self.edit_block(start, parsed, window, cx);
             return;
         }
-        self.flush_language_picker(window, cx);
-        if let Some(source) = self.writing.source.take() {
-            if let Some(offset) =
-                source.update(cx, |editor, cx| Self::selected_source_index(editor, cx))
-            {
-                self.active_source_index = Some(offset);
-                Self::change_selection_to_source_index(&owner, offset, false, window, cx);
-                self.sync_preview_to_source_index(offset, true, cx);
+        let first = block_range(parsed, start);
+        if end > first.end {
+            let last = block_range(parsed, end.saturating_sub(1));
+            self.edit_content(
+                start,
+                Some((first.start..last.end, Content::Block)),
+                parsed,
+                window,
+                cx,
+            );
+        } else {
+            self.edit_block(start, parsed, window, cx);
+        }
+        if let Some(anchors) = &self.writing.range
+            && let Some(snapshot) = self.writing.snapshot(parsed)
+            && let Some(writer) = self.writing.active_editor()
+        {
+            let origin = anchors.start.to_offset(snapshot);
+            if start >= origin && end <= anchors.end.to_offset(snapshot) {
+                Self::select_source_range(
+                    writer,
+                    range.start - origin..range.end - origin,
+                    window,
+                    cx,
+                );
             }
         }
-        if self.writing.enabled != (index == 1) {
-            self.toggle_writing_mode(window, cx);
+    }
+
+    fn document_selection(editor: &Entity<Editor>, cx: &mut App) -> Option<Range<usize>> {
+        editor.update(cx, |editor, cx| {
+            let display = editor.display_snapshot(cx);
+            let selection = editor.selections.newest::<MultiBufferOffset>(&display);
+            let snapshot = display.buffer_snapshot();
+            let (_, tail) = snapshot.point_to_buffer_offset(selection.tail())?;
+            let (_, head) = snapshot.point_to_buffer_offset(selection.head())?;
+            Some(tail.0..head.0)
+        })
+    }
+
+    fn select_source_range(
+        editor: &Entity<Editor>,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        editor.update(cx, |editor, cx| {
+            editor.change_selections(
+                SelectionEffects::scroll(Autoscroll::fit()),
+                window,
+                cx,
+                |selections| {
+                    selections.select_ranges([
+                        MultiBufferOffset(range.start)..MultiBufferOffset(range.end)
+                    ]);
+                },
+            );
+        });
+    }
+
+    pub(super) fn set_document_mode(
+        &mut self,
+        mode: MarkdownOpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = self
+            .active_editor
+            .as_ref()
+            .map(|state| state.editor.clone())
+        else {
+            return;
+        };
+        if self.mode != MarkdownPreviewMode::Default
+            || mode == self.writing.mode()
+            || (mode == MarkdownOpenMode::Write && owner.read(cx).read_only(cx))
+        {
+            return;
         }
-        if index == 0 {
-            let source = owner.update(cx, |owner, cx| cx.new(|cx| owner.clone(window, cx)));
-            let offset = self
-                .active_source_index
-                .unwrap_or(0)
-                .min(source.read(cx).buffer().read(cx).len(cx).0);
-            Self::change_selection_to_source_index(&source, offset, true, window, cx);
-            super::outline::install_source_outline(&source, window, cx);
-            self.writing.source = Some(source);
-            self.writing.owns_edits = true;
-        } else if index == 2 {
+        let changes_search_target =
+            self.writing.source.is_some() || mode == MarkdownOpenMode::Source;
+        self.flush_language_picker(window, cx);
+        self.set_outline_open(false, cx);
+        self.hovered_url = None;
+        let rendered_selection = self.reader_selection.take().and_then(|selection| {
+            self.matches_source(&self.markdown.read(cx).parsed_markdown_snapshot(), cx)
+                .then(|| {
+                    if selection.reversed {
+                        selection.range.end..selection.range.start
+                    } else {
+                        selection.range
+                    }
+                })
+        });
+        let selection = self
+            .writing
+            .source
+            .as_ref()
+            .or_else(|| self.writing.active_editor())
+            .and_then(|editor| Self::document_selection(editor, cx))
+            .or(rendered_selection);
+        // Context menus temporarily select their target in the backing editor.
+        // Only transfer a real selection from the visible surface.
+        if selection.is_none()
+            && self.writing.mode() == MarkdownOpenMode::Preview
+            && let Some(offset) = self.active_source_index
+            && self.matches_source(&self.markdown.read(cx).parsed_markdown_snapshot(), cx)
+        {
+            Self::select_source_range(&owner, offset..offset, window, cx);
+        }
+        if let Some(range) = selection {
+            let offset = range.start.min(range.end);
+            Self::select_source_range(&owner, range, window, cx);
+            self.sync_preview_to_source_index(offset, true, cx);
+        }
+        self.apply_document_mode(mode, window, cx);
+        if self.pending_update_task.is_some() {
+            self.update_markdown_from_active_editor(false, true, window, cx);
+        }
+        if let Some(source) = &self.writing.source {
+            window.focus(&source.focus_handle(cx), cx);
+        } else {
             window.focus(&self.focus_handle, cx);
+            if self.writing.needs_initial_block {
+                self.open_initial_block(window, cx);
+            }
         }
-        cx.emit(MarkdownPreviewEvent::SourceDirtyChanged);
-        cx.notify();
+        if changes_search_target {
+            // Search bars retain the active item's search handle. Rebind after this
+            // update so Find/Replace operates on the visible source editor.
+            let workspace = self.workspace.clone();
+            let id = cx.entity_id();
+            window.defer(cx, move |window, cx| {
+                let Some(pane) = workspace
+                    .upgrade()
+                    .and_then(|workspace| workspace.read(cx).pane_for_item_id(id))
+                else {
+                    return;
+                };
+                let Some(item) = pane
+                    .read(cx)
+                    .active_item()
+                    .filter(|item| item.item_id() == id)
+                else {
+                    return;
+                };
+                let toolbar = pane.read(cx).toolbar().clone();
+                toolbar.update(cx, |toolbar, cx| {
+                    toolbar.set_active_item(Some(item.as_ref()), window, cx)
+                });
+            });
+        }
     }
 
     pub(super) fn enforce_read_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1054,62 +1183,16 @@ impl MarkdownPreviewView {
             self.writing.enabled = false;
             self.writing.needs_initial_block = false;
             self.writing.range = None;
-            cx.emit(MarkdownPreviewEvent::SourceDirtyChanged);
+            cx.emit(MarkdownPreviewEvent::DocumentModeChanged);
         }
     }
 
     pub(super) fn toggle_writing_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode != MarkdownPreviewMode::Default
-            || (!self.writing.enabled
-                && self
-                    .active_editor
-                    .as_ref()
-                    .is_none_or(|state| state.editor.read(cx).read_only(cx)))
-        {
-            return;
-        }
-        self.flush_language_picker(window, cx);
-        self.writing.source = None;
-        self.writing.enabled = !self.writing.enabled;
-        cx.emit(MarkdownPreviewEvent::SourceDirtyChanged);
-        self.writing.needs_initial_block = self.writing.enabled;
-        if self.writing.enabled {
-            let parsed = self.markdown.read(cx).parsed_markdown_snapshot();
-            let offset = self
-                .active_source_index
-                .unwrap_or(0)
-                .min(parsed.source.len());
-            self.edit_block(offset, &parsed, window, cx);
+        let mode = if self.writing.enabled {
+            MarkdownOpenMode::Preview
         } else {
-            if self.writing.range.is_some()
-                && let (Some(writer), Some(source)) =
-                    (self.writing.editor.as_ref(), self.active_editor.as_ref())
-            {
-                let offset = writer.update(cx, |editor, cx| {
-                    let display = editor.display_snapshot(cx);
-                    let head = editor
-                        .selections
-                        .newest::<MultiBufferOffset>(&display)
-                        .head();
-                    display
-                        .buffer_snapshot()
-                        .point_to_buffer_offset(head)
-                        .map(|(_, position)| position.0)
-                });
-                if let Some(offset) = offset {
-                    Self::change_selection_to_source_index(
-                        &source.editor,
-                        offset,
-                        false,
-                        window,
-                        cx,
-                    );
-                    self.active_source_index = Some(offset);
-                }
-            }
-            self.writing.range = None;
-            window.focus(&self.focus_handle, cx);
-        }
-        cx.notify();
+            MarkdownOpenMode::Write
+        };
+        self.set_document_mode(mode, window, cx);
     }
 }

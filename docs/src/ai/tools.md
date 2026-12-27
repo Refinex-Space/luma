@@ -1,118 +1,48 @@
 ---
-title: AI Agent Tools - Zed
-description: Built-in tools for Zed's AI agent including file editing, code search, terminal commands, web search, skills, and diagnostics.
+title: IDE tools in Luma
+description: Share a selection or resource with a chat and review requests from the connected runtime.
 ---
 
-# Tools
+# IDE tools
 
-Zed's built-in agent has access to these tools for reading, searching, and editing your codebase. These tools are used in the [Agent Panel](./agent-panel.md) during conversations with AI agents.
+Open **Session details → Tools** in a connected chat. Check the project and recipient before sharing. For IDE access, use a trusted local project with one worktree and no active collaboration. Availability depends on the connection.
 
-The exact tool list can vary by [Agent Profile](./agent-profiles.md), selected model provider, and Zed version.
+The agent supplies its own tools. The IDE exposes specific operations to compatible sessions. A listed tool still needs access to its target. A [model configured for IDE assistance](./agent-settings.md#feature-specific-models) cannot run these operations.
 
-You can configure permissions for tool actions, including situations where they are automatically approved, automatically denied, or require your confirmation on a case-by-case basis. See [Tool Permissions](./tool-permissions.md) for the list of permission-gated tools and details.
+## Project and editor access {#read-search-tools}
 
-To add custom tools beyond these built-in ones, see [MCP servers](./mcp.md).
+The **IDE project overview** reports the indexed file count after you approve a read. It doesn't send file contents.
 
-To choose which built-in tools and MCP tools are available in a Zed Agent thread, use [Agent Profiles](./agent-profiles.md). Profiles control tool availability; tool permissions control allow, deny, and confirm behavior.
+For code questions, select text in the editor and choose **Editor tools → Share read-only**. The selection can include unsaved changes. Review the file and position before approving a request. The `luma_code_v1` tool can use supported IDE services such as symbol lookup and diagnostics. See [Review an editor change in Chat](./native-runtimes.md#editor-tools).
 
-The terminal tool can also run with additional OS-level restrictions when [Zed Agent sandboxing](./sandboxing.md) is enabled.
+### Java context {#java_context}
 
-## Read & Search Tools
+Use {#action agent::ShowJavaContext} to inspect Java symbols, Maven dependencies, Spring beans, HTTP routes, configuration bindings and persistence mappings. Check the sources, confidence and coverage gaps. Attach a reviewed record to an editable draft or use a separately approved connection for `java_context`. See [Java project context](../languages/java.md#java-agent-context).
 
-### `java_context`
+### Diagnostics {#diagnostics}
 
-Use this read-only tool to trace Java symbols, Maven dependencies, Spring beans, HTTP routes, configuration bindings and persistence mappings in a trusted local worktree. Get precise UTF-16 positions from `symbols` before asking for references, implementations or the impact of a refactoring. Check the reported sources, confidence and coverage gaps. [Java project context](../languages/java.md#java-agent-context) lists the operations, examples and external client setup.
+Check the file version and language server status before relying on a result. Refresh diagnostics after changing the code. If the runtime cannot use the IDE tool, select the relevant result and add it to a draft.
 
-### `diagnostics`
+## Changes and tasks {#edit-tools}
 
-Gets errors and warnings for either a specific file or the entire project, useful after making edits to determine if further changes are needed.
-When a path is provided, shows all diagnostics for that specific file.
-When no path is provided, shows a summary of error and warning counts for all files in the project.
+Choose **Review edits** to let the agent propose editor changes. Review the diff and decide whether to apply it. A changed file can invalidate a proposal. Share the updated selection before requesting another edit.
 
-**Example:** After editing `src/parser.rs`, call `diagnostics` with that path to check for type errors immediately. After a larger refactor touching many files, call it without a path to see a project-wide count of errors before deciding what to fix next.
+Only Codex Chat with **Full access** can request IDE builds and tests. This mode also lets Codex run its own commands outside the project. Enable **Allow task requests** separately and review the executable, arguments and folder for each request. Other agents can run their own tools under their [permission and sandbox policies](./sandboxing.md).
 
-### `fetch`
+## Shared resources {#shared-resources}
 
-Fetches a URL and returns the content as Markdown. Useful for providing docs as context.
+Choose **Session details → Tools → Shared resources**. The `luma_resources_v1` tool uses grants for the current chat. A grant lasts up to 30 minutes.
 
-`fetch` is governed by tool permissions, agent profiles, and project trust. It is not run inside the terminal OS sandbox, so terminal sandbox network grants such as `allow_hosts` and `allow_all_hosts` do not apply to it.
+| Resource                         | What to check                                                                                     |
+| -------------------------------- | ------------------------------------------------------------------------------------------------- |
+| [Database](../database.md#agent) | Select the source and choose metadata or data access. Review proposed changes separately.         |
+| [SSH](../servers.md)             | Name a host for scoped diagnostics or share a live connection. Review each command or upload.      |
+| [Browser](../browser.md#sharing) | Share one loopback page or approve an isolated preview. Review screenshots before attaching them. |
 
-**Example:** Fetching a library's changelog page to check whether a breaking API change was introduced in a recent version before writing integration code.
+Use **Stop sharing** to revoke a resource or **Revoke access** to end the session's IDE access. Earlier disclosures and completed changes remain. New, forked and reopened sessions require fresh references. A valid project SSH authorization can issue one after you name the host in the new chat.
 
-### `find_path`
+## Other tools {#other-tools}
 
-Quickly finds files by matching glob patterns (like "\*_/_.js"), returning matching file paths alphabetically.
-
-### `grep`
-
-Searches file contents across the project using regular expressions, preferred for finding symbols in code without knowing exact file paths.
-
-**Example:** To find every call site of a function before renaming it, search for `parse_config\(` — the regex matches the function name followed by an opening parenthesis, filtering out comments or variable names that happen to contain the string.
-
-### `list_directory`
-
-Lists files and directories in a given path, providing an overview of filesystem contents.
-
-### `read_file`
-
-Reads the content of a specified file in the project, allowing access to file contents.
-
-## Web Tools
-
-### `search_web`
-
-Searches the web for information, providing results with snippets and links from relevant web pages, useful for accessing real-time information.
-
-**Example:** Looking up whether a known bug in a dependency has been patched in a recent release, or finding the current API signature for a third-party library when the local docs are out of date.
-
-> **Note:** The built-in `search_web` tool is only available to [Zed Pro](https://zed.dev/pricing) subscribers using the Zed provider. If you're on a free plan or using a different provider, you can get equivalent functionality by connecting an MCP server that provides web search capabilities. See [MCP servers](./mcp.md) for details.
-
-## Edit Tools
-
-### `copy_path`
-
-Copies a file or directory recursively in the project, more efficient than manually reading and writing files when duplicating content.
-
-### `create_directory`
-
-Creates a new directory at the specified path within the project, creating all necessary parent directories (similar to `mkdir -p`).
-
-### `delete_path`
-
-Deletes a file or directory (including contents recursively) at the specified path and confirms the deletion.
-
-### `edit_file`
-
-Edits files by replacing specific text with new content.
-
-**Example:** Updating a function signature — the agent identifies the exact lines to replace and provides the updated version, leaving the surrounding code untouched. For widespread renames, it pairs this with `grep` to find every occurrence first.
-
-### `move_path`
-
-Moves or renames a file or directory in the project, performing a rename if only the filename differs.
-
-### `write_file`
-
-Creates a new file or overwrites an existing file with completely new contents.
-
-### `terminal`
-
-Executes shell commands and returns the combined output, creating a new shell process for each invocation.
-
-**Example:** After editing a Rust file, run `cargo test --package my_crate 2>&1 | tail -30` to confirm the changes don't break existing tests. Or run `git diff --stat` to review which files have been modified before wrapping up a task.
-
-## Other Tools
-
-### `skill`
-
-Loads instructions from an available [Skill](./skills.md) so the agent can follow project-specific or workflow-specific guidance. Skills can also be invoked by you directly with slash commands.
-
-**Example:** When a repository has a skill for release-note writing, the agent can load that skill before drafting release notes so it follows the local format.
-
-### `spawn_agent`
-
-Spawns a subagent with its own context window to perform a delegated task. Useful for running parallel investigations, completing self-contained tasks, or performing research where only the outcome matters. Each subagent has access to the same tools as the parent agent.
-
-To configure a subagent's model, reasoning effort, and speed, see [Subagent Models](./agent-settings.md#subagent-models).
-
-**Example:** While refactoring the authentication module, spawn a subagent to investigate how session tokens are validated elsewhere in the codebase. The parent agent continues its work and reviews the subagent's findings when it completes — keeping both context windows focused on a single task.
+- [Terminal pairing](./native-runtimes.md#acp-ide-tools) covers only the project overview. A regular shell has no pairing.
+- [Skills](./skills.md), web search, file operations and delegation depend on the runtime. The former built-in tools don't run in a new chat.
+- For additional integrations, check [MCP servers](./mcp.md) and [Tool Permissions](./tool-permissions.md).

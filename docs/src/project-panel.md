@@ -62,11 +62,13 @@ of the panel as you scroll, so you always know which directory you're on.
 
 ### Directory Folding
 
-When `project_panel.auto_fold_dirs` is enabled (the default), chains of directories that each contain a
-single child directory are collapsed into one row (for example,
-`src/utils/helpers` instead of three separate levels). Right-click a folded
-directory and choose **Unfold Directory** to expand the chain, or **Fold
-Directory** to collapse it again.
+Open **View Options** (…) in the project panel header and choose how directories appear.
+
+- **Show Each Directory Level** displays each directory on its own indented row.
+- **Compact Empty Middle Directories** (the default) combines a chain such as `src/utils/helpers` into one row. Each intermediate directory must contain just one subdirectory and no files.
+
+The menu updates `project_panel.auto_fold_dirs` in your user settings. The change takes effect immediately.
+In compact mode, right-click a specific chain and choose **Unfold Directory** to show its levels or **Fold Directory** to combine them again.
 
 ![Project Panel: Auto Fold Directories Enabled](https://images.zed.dev/docs/project-panel/auto-fold-dirs-true.png)
 

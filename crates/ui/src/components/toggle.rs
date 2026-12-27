@@ -4,7 +4,7 @@ use gpui::{
 };
 use std::{rc::Rc, sync::Arc};
 
-use crate::utils::is_light;
+use crate::utils::{icon_on_accent, is_light};
 use crate::{Color, Icon, IconName, ToggleState, Tooltip};
 use crate::{ElevationIndex, KeyBinding, prelude::*};
 
@@ -186,8 +186,15 @@ impl Checkbox {
 impl RenderOnce for Checkbox {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let group_id = format!("checkbox_group_{:?}", self.id);
+        let accent_fill = cx.theme().is_luma()
+            && !self.disabled
+            && !self.placeholder
+            && !matches!(self.style, ToggleStyle::Custom(_))
+            && self.toggle_state != ToggleState::Unselected;
         let color = if self.disabled {
             Color::Disabled
+        } else if accent_fill {
+            Color::Custom(icon_on_accent(cx.theme().colors().icon_accent))
         } else {
             Color::Selected
         };
@@ -210,8 +217,12 @@ impl RenderOnce for Checkbox {
             ToggleState::Unselected => None,
         };
 
-        let bg_color = self.bg_color(cx);
-        let border_color = self.border_color(cx);
+        let (bg_color, border_color) = if accent_fill {
+            let accent = cx.theme().colors().icon_accent;
+            (accent, accent)
+        } else {
+            (self.bg_color(cx), self.border_color(cx))
+        };
         let hover_border_color = border_color.alpha(0.7);
 
         let size = Self::container_size();
@@ -455,8 +466,15 @@ impl RenderOnce for Switch {
         let adjust_ratio = if is_light(cx) { 1.5 } else { 1.0 };
 
         let base_color = cx.theme().colors().text;
-        let thumb_color = base_color;
-        let (bg_color, border_color) = self.color.get_colors(is_on, cx);
+        let (bg_color, border_color, thumb_color) =
+            if cx.theme().is_luma() && is_on && !self.disabled && self.color == SwitchColor::Accent
+            {
+                let accent = cx.theme().colors().icon_accent;
+                (accent, accent, icon_on_accent(accent))
+            } else {
+                let (fill, border) = self.color.get_colors(is_on, cx);
+                (fill, border, base_color)
+            };
 
         let bg_hover_color = if is_on {
             bg_color.blend(base_color.opacity(0.16 * adjust_ratio))

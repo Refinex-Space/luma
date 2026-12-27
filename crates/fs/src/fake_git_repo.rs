@@ -7,7 +7,7 @@ use collections::{HashMap, HashSet};
 use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::{self, BoxFuture, join_all};
-use git::repository::GitCommitTemplate;
+use git::repository::{ConfirmedPush, GitCommitTemplate, PushDestination};
 use git::{
     Oid, RunHook,
     blame::Blame,
@@ -57,9 +57,19 @@ pub enum FakeCommitDataEntry {
 }
 
 #[derive(Debug, Clone)]
+pub struct FakePush {
+    pub branch: String,
+    pub remote_branch: String,
+    pub remote: String,
+    pub options: Option<PushOptions>,
+}
+
+#[derive(Debug, Clone)]
 pub struct FakeGitRepositoryState {
+    pub pushes: Vec<FakePush>,
     pub commit_history: Vec<FakeCommitSnapshot>,
     pub unmerged_paths: HashMap<RepoPath, UnmergedStatus>,
+    pub merge_inputs: HashMap<RepoPath, git::repository::MergeInputs>,
     pub head_contents: HashMap<RepoPath, Vec<u8>>,
     pub index_contents: HashMap<RepoPath, Vec<u8>>,
     // everything in commit contents is in oids
@@ -74,6 +84,7 @@ pub struct FakeGitRepositoryState {
     pub branch_upstreams: HashMap<String, git::repository::Upstream>,
     /// List of remotes, keys are names and values are URLs
     pub remotes: HashMap<String, String>,
+    pub push_urls: HashMap<String, Vec<String>>,
     pub simulated_index_write_error_message: Option<String>,
     pub simulated_graph_error: Option<String>,
     pub access: GitAccess,
@@ -87,18 +98,33 @@ pub struct FakeGitRepositoryState {
     pub graph_commits: Vec<Arc<InitialGraphCommitData>>,
     pub commit_data: HashMap<Oid, FakeCommitDataEntry>,
     pub stash_entries: GitStash,
+    pub stashed_paths: Vec<Vec<RepoPath>>,
+    pub simulated_stash_error: Option<String>,
+    pub staged_check_failed: bool,
     pub fetches: Arc<Mutex<Vec<FetchOptions>>>,
     pub commit_template: Option<GitCommitTemplate>,
     pub blob_read_gate: Option<FakeBlobReadGate>,
 }
 
 impl FakeGitRepositoryState {
+    fn push_destination(&self, remote: &Remote) -> Result<PushDestination> {
+        let name = remote.name.as_str();
+        let fetch_url = self.remotes.get(name).context("unknown remote")?;
+        let url = match self.push_urls.get(name).map(Vec::as_slice) {
+            Some([url]) => url,
+            Some(_) => bail!("multiple push targets"),
+            None => fetch_url,
+        };
+        PushDestination::single(url.as_bytes())
+    }
+
     pub fn new() -> Self {
         FakeGitRepositoryState {
             blob_read_gate: None,
             head_contents: Default::default(),
             index_contents: Default::default(),
             unmerged_paths: Default::default(),
+            merge_inputs: Default::default(),
             blames: Default::default(),
             blames_at_revision: Default::default(),
             paths_with_filter_or_ident: Default::default(),
@@ -117,11 +143,16 @@ impl FakeGitRepositoryState {
             merge_base_contents: Default::default(),
             oids: Default::default(),
             remotes: HashMap::default(),
+            push_urls: HashMap::default(),
             graph_commits: Vec::new(),
             commit_data: Default::default(),
             commit_history: Vec::new(),
             stash_entries: Default::default(),
+            stashed_paths: Vec::new(),
+            simulated_stash_error: None,
+            staged_check_failed: false,
             fetches: Arc::default(),
+            pushes: Vec::new(),
             commit_template: None,
         }
     }
@@ -278,6 +309,51 @@ impl FakeGitRepository {
 }
 
 impl GitRepository for FakeGitRepository {
+    fn check_staged_changes(&self) -> BoxFuture<'_, Result<()>> {
+        self.with_state_async(false, |state| {
+            anyhow::ensure!(!state.staged_check_failed, "Git index check failed");
+            Ok(())
+        })
+    }
+
+    fn merge_inputs(&self, path: RepoPath) -> BoxFuture<'_, Result<git::repository::MergeInputs>> {
+        self.with_state_async(false, move |state| {
+            state
+                .merge_inputs
+                .get(&path)
+                .cloned()
+                .context("Missing conflict versions")
+        })
+    }
+
+    fn timeline(
+        &self,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<git::repository::TimelineCommit>>> {
+        self.with_state_async(false, move |state| {
+            if let Some(message) = &state.simulated_graph_error {
+                bail!("{message}");
+            }
+            Ok(state
+                .graph_commits
+                .iter()
+                .take(limit)
+                .filter_map(|entry| {
+                    let FakeCommitDataEntry::Success(data) = state.commit_data.get(&entry.sha)?
+                    else {
+                        return None;
+                    };
+                    Some(git::repository::TimelineCommit {
+                        sha: entry.sha,
+                        timestamp: data.commit_timestamp,
+                        author: data.author_name.clone(),
+                        subject: data.subject.clone(),
+                    })
+                })
+                .collect())
+        })
+    }
+
     fn load_commit_template(&self) -> BoxFuture<'_, Result<Option<GitCommitTemplate>>> {
         self.with_state_async(false, |state| Ok(state.commit_template.clone()))
     }
@@ -333,6 +409,39 @@ impl GitRepository for FakeGitRepository {
     fn remote_urls(&self) -> BoxFuture<'_, HashMap<String, String>> {
         let fut = self.with_state_async(false, |state| Ok(state.remotes.clone()));
         async move { fut.await.unwrap_or_default() }.boxed()
+    }
+
+    fn push_destination(
+        &self,
+        remote: Remote,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<PushDestination>> {
+        self.with_state_async(false, move |state| state.push_destination(&remote))
+    }
+
+    fn push_confirmed_commit(
+        &self,
+        target: ConfirmedPush,
+        _askpass: AskPassDelegate,
+        _env: Arc<HashMap<String, String>>,
+        _cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<git::repository::RemoteCommandOutput>> {
+        self.with_state_async(false, move |state| {
+            anyhow::ensure!(
+                state.push_destination(&target.remote)? == target.destination,
+                "destination changed"
+            );
+            state.pushes.push(FakePush {
+                branch: target.commit.to_string(),
+                remote_branch: target.remote_ref.to_string(),
+                remote: target.remote.name.to_string(),
+                options: None,
+            });
+            Ok(git::repository::RemoteCommandOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        })
     }
 
     fn diff_tree(&self, request: DiffTreeType) -> BoxFuture<'_, Result<TreeDiff>> {
@@ -1237,6 +1346,9 @@ impl GitRepository for FakeGitRepository {
                 .collect::<Vec<_>>();
             let contents = join_all(contents).await;
             self.with_state_async(true, move |state| {
+                if let Some(message) = &state.simulated_index_write_error_message {
+                    anyhow::bail!("{message}");
+                }
                 for (path, content) in contents {
                     if let Some(content) = content {
                         state.index_contents.insert(path, content);
@@ -1268,11 +1380,17 @@ impl GitRepository for FakeGitRepository {
 
     fn stash_paths(
         &self,
-        _paths: Vec<RepoPath>,
+        paths: Vec<RepoPath>,
         _message: Option<String>,
         _env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
-        unimplemented!()
+        self.with_state_async(false, move |state| {
+            if let Some(message) = &state.simulated_stash_error {
+                bail!("{message}");
+            }
+            state.stashed_paths.push(paths);
+            Ok(())
+        })
     }
 
     fn stash_staged(
@@ -1347,15 +1465,26 @@ impl GitRepository for FakeGitRepository {
 
     fn push(
         &self,
-        _branch: String,
-        _remote_branch: String,
-        _remote: String,
-        _options: Option<PushOptions>,
+        branch: String,
+        remote_branch: String,
+        remote: String,
+        options: Option<PushOptions>,
         _askpass: AskPassDelegate,
         _env: Arc<HashMap<String, String>>,
         _cx: AsyncApp,
     ) -> BoxFuture<'_, Result<git::repository::RemoteCommandOutput>> {
-        unimplemented!()
+        self.with_state_async(false, move |state| {
+            state.pushes.push(FakePush {
+                branch,
+                remote_branch,
+                remote,
+                options,
+            });
+            Ok(git::repository::RemoteCommandOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        })
     }
 
     fn pull(

@@ -5,7 +5,6 @@ use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
 use fs::Fs;
 use gpui::{App, AppContext as _, Entity, Task};
-use language_model::{ApiKey, EnvVar, GOOGLE_AI_API_URL};
 use project::{
     Project,
     agent_server_store::{AgentId, AllAgentServersSettings, ExternalAgentSource},
@@ -247,11 +246,6 @@ impl AgentServer for CustomAgentServer {
         }
         let store = delegate.store.downgrade();
         cx.spawn(async move |cx| {
-            if is_registry_agent && agent_id.as_ref() == GEMINI_ID {
-                if let Some(api_key) = cx.update(api_key_for_gemini_cli).await.ok() {
-                    extra_env.insert("GEMINI_API_KEY".into(), api_key);
-                }
-            }
             let (command, local_codex) = store.update(cx, |store, cx| {
                 // A custom command can have the same ID as a registry agent. Never
                 // forward local Codex credentials to an override or a remote host.
@@ -312,40 +306,23 @@ fn add_codex_env(env: &mut HashMap<String, String>, read: impl Fn(&str) -> Optio
     }
 }
 
-fn api_key_for_gemini_cli(cx: &mut App) -> Task<Result<String>> {
-    let env_var = EnvVar::new("GEMINI_API_KEY".into()).or(EnvVar::new("GOOGLE_AI_API_KEY".into()));
-    if let Some(key) = env_var.value {
-        return Task::ready(Ok(key));
-    }
-    let credentials_provider = zed_credentials_provider::global(cx);
-    let api_url = GOOGLE_AI_API_URL.to_string();
-    cx.spawn(async move |cx| {
-        Ok(
-            ApiKey::load_from_system_keychain(&api_url, credentials_provider.as_ref(), cx)
-                .await?
-                .key()
-                .to_string(),
-        )
-    })
-}
-
 fn is_registry_agent(agent_id: impl Into<AgentId>, cx: &App) -> bool {
     let agent_id = agent_id.into();
     let is_in_registry = project::AgentRegistryStore::try_global(cx)
         .map(|store| store.read(cx).agent(&agent_id).is_some())
         .unwrap_or(false);
-    let is_settings_registry = cx.read_global(|settings: &SettingsStore, _| {
+    let configured = cx.read_global(|settings: &SettingsStore, _| {
         settings
             .get::<AllAgentServersSettings>(None)
             .get(agent_id.as_ref())
-            .is_some_and(|s| {
+            .map(|s| {
                 matches!(
                     s,
                     project::agent_server_store::CustomAgentServerSettings::Registry { .. }
                 )
             })
     });
-    is_in_registry || is_settings_registry
+    configured.unwrap_or(is_in_registry)
 }
 
 fn default_settings_for_agent() -> settings::CustomAgentServerSettings {
@@ -467,6 +444,33 @@ mod tests {
         cx.update(|cx| {
             assert!(is_registry_agent("some-new-registry-agent", cx));
             assert!(!is_registry_agent("not-in-registry", cx));
+        });
+    }
+
+    #[gpui::test]
+    fn explicit_commands_do_not_inherit_registry_identity(cx: &mut TestAppContext) {
+        init_test(cx);
+        init_registry_with_agents(cx, &[GEMINI_ID, CLAUDE_AGENT_ID, CODEX_ID]);
+        let override_command = || settings::CustomAgentServerSettings::Custom {
+            path: "my-acp".into(),
+            args: Vec::new(),
+            env: HashMap::default(),
+            default_mode: None,
+            default_config_options: HashMap::default(),
+            favorite_config_option_values: HashMap::default(),
+        };
+        set_agent_server_settings(
+            cx,
+            vec![
+                (GEMINI_ID, override_command()),
+                (CLAUDE_AGENT_ID, override_command()),
+                (CODEX_ID, override_command()),
+            ],
+        );
+        cx.update(|cx| {
+            for id in [GEMINI_ID, CLAUDE_AGENT_ID, CODEX_ID] {
+                assert!(!is_registry_agent(id, cx), "{id}");
+            }
         });
     }
 

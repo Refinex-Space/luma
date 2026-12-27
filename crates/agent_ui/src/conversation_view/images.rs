@@ -30,32 +30,172 @@ use workspace::{ImageInspector, Workspace};
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
 
+pub(super) fn preview_error(
+    image: &gpui::Image,
+    dimensions: Option<gpui::Size<u32>>,
+) -> Option<&'static str> {
+    if image.bytes().len() as u64 > MAX_IMAGE_BYTES
+        || dimensions
+            .is_some_and(|size| u64::from(size.width) * u64::from(size.height) > MAX_IMAGE_PIXELS)
+    {
+        return Some(ui::t("Image exceeds the preview size limit"));
+    }
+    if image.format() == gpui::ImageFormat::Svg
+        || dimensions.is_none_or(|size| size.width == 0 || size.height == 0)
+    {
+        return Some(ui::t("Invalid or unsupported image"));
+    }
+    None
+}
+
+fn encode_preview(image: &RenderImage) -> anyhow::Result<gpui::Image> {
+    use anyhow::{Context as _, ensure};
+    use image::ImageEncoder as _;
+    let size = image.size(0);
+    let width = u32::try_from(size.width.0)?;
+    let height = u32::try_from(size.height.0)?;
+    ensure!(
+        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_IMAGE_PIXELS,
+        "image size exceeds clipboard limit"
+    );
+    let mut bytes = image.as_bytes(0).context("missing image frame")?.to_vec();
+    ensure!(
+        bytes.len() == width as usize * height as usize * 4,
+        "invalid frame size"
+    );
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(
+        &bytes,
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(gpui::Image::from_bytes(gpui::ImageFormat::Png, png))
+}
+
+pub(super) fn inspect_loaded(
+    workspace: &WeakEntity<Workspace>,
+    source: ImageSource,
+    title: SharedString,
+    thread: Option<&WeakEntity<acp_thread::AcpThread>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let selected = match source {
+        ImageSource::Render(image) => image,
+        ImageSource::Image(image) => {
+            let Some(image) = image.get_render_image(window, cx) else {
+                return;
+            };
+            image
+        }
+        _ => return,
+    };
+    let mut gallery = Vec::new();
+    let mut pixels = 0u64;
+    if let Some(thread) = thread.and_then(WeakEntity::upgrade) {
+        // Never enumerate arbitrary links or client resources as a side effect of
+        // opening an image. Only the current thread's decoded raster data qualifies.
+        let mut candidates = Vec::new();
+        for entry in thread.read(cx).entries() {
+            match entry {
+                acp_thread::AgentThreadEntry::UserMessage(user) => {
+                    candidates.extend(user.content.blocks().filter_map(|block| {
+                        block.image().and_then(|(image, dimensions)| {
+                            preview_error(image, dimensions)
+                                .is_none()
+                                .then(|| image.clone())
+                        })
+                    }))
+                }
+                acp_thread::AgentThreadEntry::AssistantMessage(response)
+                    if !response.is_subagent_output =>
+                {
+                    for chunk in &response.chunks {
+                        if let acp_thread::AssistantMessageChunk::Message { block, .. } = chunk {
+                            candidates.extend(block.blocks().filter_map(|block| {
+                                block.image().and_then(|(image, dimensions)| {
+                                    preview_error(image, dimensions)
+                                        .is_none()
+                                        .then(|| image.clone())
+                                })
+                            }));
+                        }
+                    }
+                }
+                acp_thread::AgentThreadEntry::ToolCall(tool) => {
+                    candidates.extend(tool.content().iter().filter_map(|block| {
+                        block.image().and_then(|(image, dimensions)| {
+                            preview_error(image, dimensions)
+                                .is_none()
+                                .then(|| image.clone())
+                        })
+                    }))
+                }
+                _ => {}
+            }
+            if candidates.len() >= 32 {
+                break;
+            }
+        }
+        for image in candidates.into_iter().take(32) {
+            let Some(image) = image.get_render_image(window, cx) else {
+                continue;
+            };
+            let size = image.size(0);
+            let count = (size.width.0 as u64).saturating_mul(size.height.0 as u64);
+            if count == 0 || count > MAX_IMAGE_PIXELS || pixels + count > 2 * MAX_IMAGE_PIXELS {
+                continue;
+            }
+            pixels += count;
+            if !gallery
+                .iter()
+                .any(|item: &Arc<RenderImage>| item.id == image.id)
+            {
+                gallery.push(image);
+            }
+        }
+    }
+    ImageInspector::open_gallery(
+        workspace,
+        selected,
+        gallery,
+        title,
+        encode_preview,
+        window,
+        cx,
+    );
+}
+
 pub(crate) fn expandable_image(
     card: gpui::Stateful<gpui::Div>,
     workspace: WeakEntity<Workspace>,
     source: ImageSource,
 ) -> gpui::Stateful<gpui::Div> {
+    expandable_thread_image(card, workspace, source, None)
+}
+
+pub(super) fn expandable_thread_image(
+    card: gpui::Stateful<gpui::Div>,
+    workspace: WeakEntity<Workspace>,
+    source: ImageSource,
+    thread: Option<WeakEntity<acp_thread::AcpThread>>,
+) -> gpui::Stateful<gpui::Div> {
     card.cursor_pointer()
+        .tab_index(0isize)
+        .role(gpui::Role::Button)
         .aria_label(ui::t("Expand image"))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
-            // Expanding only uses the pixels already shown in the message. Never
-            // resolve the original URL or file path again from the inspector.
-            let rendered = match &source {
-                ImageSource::Render(rendered) => rendered.clone(),
-                ImageSource::Image(image) => {
-                    let Some(rendered) = image.clone().get_render_image(window, cx) else {
-                        return;
-                    };
-                    rendered
-                }
-                _ => return,
-            };
-            ImageInspector::open(
+            inspect_loaded(
                 &workspace,
-                rendered.into(),
+                source.clone(),
                 ui::t("Image").into(),
+                thread.as_ref(),
                 window,
                 cx,
             );
@@ -385,10 +525,11 @@ impl Preview {
                     && window.focused(cx) == focus
                     && let Ok(image) = &result
                 {
-                    ImageInspector::open(
+                    inspect_loaded(
                         &workspace,
                         image.clone().into(),
                         ui::t("Image").into(),
+                        None,
                         window,
                         cx,
                     );
@@ -409,6 +550,7 @@ pub(super) struct ImageCache {
     previews: Rc<RefCell<LruCache<Url, Entity<Preview>>>>,
     requested: Rc<RefCell<HashSet<u64>>>,
     history_len: usize,
+    pub(super) thread: Option<WeakEntity<acp_thread::AcpThread>>,
 }
 
 impl Default for ImageCache {
@@ -425,6 +567,7 @@ impl ImageCache {
             ))),
             requested: Default::default(),
             history_len,
+            thread: None,
         }
     }
 
@@ -642,7 +785,12 @@ impl AgentImage {
             .rounded_md()
             .overflow_hidden()
             .when(self.image.interactive, |view| {
-                expandable_image(view, self.workspace.clone(), source.clone())
+                expandable_thread_image(
+                    view,
+                    self.workspace.clone(),
+                    source.clone(),
+                    self.cache.thread.clone(),
+                )
             })
             .child(
                 img(source)
@@ -675,6 +823,34 @@ fn error_label(error: ImageError) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_gallery_rejects_unknown_and_excessive_dimensions_before_decoding() {
+        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, b"abc".to_vec());
+        assert_eq!(
+            preview_error(&image, None),
+            Some(ui::t("Invalid or unsupported image"))
+        );
+        assert_eq!(
+            preview_error(&image, Some(gpui::size(u32::MAX, u32::MAX))),
+            Some(ui::t("Image exceeds the preview size limit"))
+        );
+    }
+
+    #[test]
+    fn copying_a_preview_preserves_channels_and_alpha_without_reopening_source() {
+        let mut raw = image::RgbaImage::new(2, 1);
+        raw.put_pixel(0, 0, image::Rgba([31, 22, 191, 157]));
+        raw.put_pixel(1, 0, image::Rgba([43, 76, 99, 255]));
+        let preview = RenderImage::new(vec![image::Frame::new(raw)]);
+        let png = encode_preview(&preview).expect("encode preview");
+        let decoded = image::load_from_memory(png.bytes())
+            .expect("read PNG")
+            .into_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [191, 22, 31, 157]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [99, 76, 43, 255]);
+        assert!(encode_preview(&RenderImage::new(Vec::<image::Frame>::new())).is_err());
+    }
 
     #[test]
     fn agent_image_proxy_honors_exclusions_without_direct_fallback() {

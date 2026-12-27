@@ -367,9 +367,49 @@ fn tool_call_error(tool_call: &ToolCall, cx: &App) -> Option<SharedString> {
     })
 }
 
+#[derive(Default)]
+pub(super) struct ChildProgress {
+    pub completed: usize,
+    pub failed: bool,
+    pub waiting: bool,
+    pub running: bool,
+}
+
+impl ChildProgress {
+    pub(super) fn from_children(children: &[(String, String)]) -> Self {
+        let mut progress = Self::default();
+        for (_, status) in children {
+            match status.as_str() {
+                "completed" | "succeeded" => progress.completed += 1,
+                "failed" | "errored" | "error" | "notFound" | "rejected" => progress.failed = true,
+                "requiresAction" | "waitingForApproval" | "pendingApproval" => {
+                    progress.waiting = true
+                }
+                "running" | "inProgress" | "pendingInit" => progress.running = true,
+                _ => {}
+            }
+        }
+        progress
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeline_children_do_not_inherit_a_successful_parent_result() {
+        let children = [
+            ("one".into(), "completed".into()),
+            ("two".into(), "errored".into()),
+            ("three".into(), "requiresAction".into()),
+            ("four".into(), "unknown".into()),
+        ];
+        let progress = ChildProgress::from_children(&children);
+        assert_eq!(progress.completed, 1);
+        assert!(progress.failed && progress.waiting);
+        assert!(!progress.running);
+    }
 
     fn card(
         label: Option<&str>,

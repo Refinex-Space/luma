@@ -337,7 +337,7 @@ impl TextFinder {
     /// last is the one next to the focus. When the focused item has nothing to offer (say, a
     /// focused terminal without a selection), the center item is tried so an editor selection
     /// still seeds.
-    fn active_item_query(
+    pub(crate) fn active_item_query(
         workspace: &mut Workspace,
         window: &mut Window,
         cx: &mut Context<Workspace>,

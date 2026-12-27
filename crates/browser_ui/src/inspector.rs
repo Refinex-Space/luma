@@ -1,34 +1,43 @@
 use super::*;
 use crate::controls::{icon, input};
 use gpui::{Anchor, FontWeight};
-use ui::{
-    ContextMenu, PopoverMenu, TintColor, ToggleButtonGroup, ToggleButtonGroupStyle,
-    ToggleButtonSimple,
-};
+use ui::{ContextMenu, PopoverMenu};
 
 impl Browser {
     pub(super) fn inspector(&self, cx: &Context<Self>) -> impl IntoElement {
         let diagnostics = self.show_diagnostics;
         let refreshing = self.refreshing_diagnostics();
-        let tabs = ToggleButtonGroup::single_row(
-            "inspector-tabs",
-            [
-                ToggleButtonSimple::new(
-                    t("Annotations"),
-                    cx.listener(|this, _, _, cx| {
+        // The default theme can use the same accent for a tinted surface and
+        // its text. An outline keeps the selection independent of text color.
+        let tab = |id: &'static str, label: &'static str, selected| {
+            Button::new(id, label)
+                .full_width()
+                .label_size(LabelSize::Small)
+                .style(ButtonStyle::OutlinedGhost)
+                .toggle_state(selected)
+                .selected_label_color(Color::Default)
+                .selected_style(ButtonStyle::OutlinedCustom(
+                    cx.theme().colors().border_focused,
+                ))
+        };
+        let tabs = h_flex()
+            .w_full()
+            .gap_1()
+            .child(div().flex_1().child(
+                tab("inspector-notes", t("Annotations"), !diagnostics).on_click(cx.listener(
+                    |this, _, _, cx| {
                         this.show_diagnostics = false;
                         this.run(json!({"action":"annotations"}), Reply::Notes);
                         cx.notify();
-                    }),
+                    },
+                )),
+            ))
+            .child(
+                div().flex_1().child(
+                    tab("inspector-diagnostics", t("Diagnostics"), diagnostics)
+                        .on_click(cx.listener(|this, _, _, cx| this.open_diagnostics(cx))),
                 ),
-                ToggleButtonSimple::new(
-                    t("Diagnostics"),
-                    cx.listener(|this, _, _, cx| this.open_diagnostics(cx)),
-                ),
-            ],
-        )
-        .selected_index(usize::from(diagnostics))
-        .style(ToggleButtonGroupStyle::Outlined);
+            );
         let header = h_flex()
             .flex_none()
             .gap_1()
@@ -90,7 +99,7 @@ impl Browser {
                 Button::new(id, title)
                     .start_icon(Icon::new(IconName::LumaAgent).size(IconSize::Small))
                     .size(ButtonSize::Medium)
-                    .style(ButtonStyle::Tinted(TintColor::Accent))
+                    .style(ButtonStyle::Outlined)
                     .label_size(LabelSize::Small)
                     .full_width()
                     .truncate(true)
@@ -169,7 +178,10 @@ impl Browser {
                             .start_icon(Icon::new(IconName::Crosshair).size(IconSize::Small))
                             .style(ButtonStyle::Outlined)
                             .toggle_state(self.picking)
-                            .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                            .selected_label_color(Color::Default)
+                            .selected_style(ButtonStyle::OutlinedCustom(
+                                cx.theme().colors().border_focused,
+                            ))
                             .tooltip(Tooltip::text(if self.picking {
                                 t("Stop selecting")
                             } else {
@@ -428,6 +440,11 @@ impl Browser {
         let resolved = note["status"] == "resolved";
         let stale = note["stale"] == true;
         let selected = reference == self.target["ref"];
+        let secondary = if selected {
+            Color::Default
+        } else {
+            Color::Muted
+        };
         let selector = short_selector(selector(&note["target"]));
         let title = note["text"]
             .as_str()
@@ -448,11 +465,7 @@ impl Browser {
         let edit = Button::new(("note", index), text.clone())
             .disabled(stale)
             .truncate(true)
-            .color(if resolved {
-                Color::Muted
-            } else {
-                Color::Default
-            })
+            .color(if resolved { secondary } else { Color::Default })
             .tooltip(Tooltip::text(text))
             .on_click(cx.listener(move |this, _, _, _| {
                 this.run(json!({"action":"inspect","ref":reference}), Reply::Pick);
@@ -460,7 +473,7 @@ impl Browser {
         let delete = IconButton::new(("delete", index), IconName::Trash)
             .aria_label(t("Delete annotation"))
             .tooltip(Tooltip::text(t("Delete annotation")))
-            .icon_color(Color::Muted)
+            .icon_color(secondary)
             .icon_size(IconSize::Small)
             .on_click(cx.listener(move |this, _, _, _| {
                 this.run(
@@ -473,18 +486,26 @@ impl Browser {
             .py_1p5()
             .border_b_1()
             .border_color(cx.theme().colors().border_variant)
-            .when(selected, |row| row.bg(cx.theme().status().info_background))
+            .when(selected, |row| {
+                row.relative()
+                    .bg(cx.theme().colors().element_background)
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(2.))
+                            .bg(cx.theme().colors().border_focused),
+                    )
+            })
             .child(
                 h_flex()
                     .gap_1()
                     .child(toggle)
                     .child(
                         Label::new(format!("#{number}"))
-                            .color(if selected {
-                                Color::Accent
-                            } else {
-                                Color::Muted
-                            })
+                            .color(secondary)
                             .size(LabelSize::Small),
                     )
                     .child(div().flex_1().min_w_0().overflow_hidden().child(edit))
@@ -495,7 +516,7 @@ impl Browser {
                     Label::new(selector.clone())
                         .ml_7()
                         .size(LabelSize::Small)
-                        .color(Color::Muted)
+                        .color(secondary)
                         .truncate(),
                 )
             })
@@ -511,7 +532,7 @@ impl Browser {
                         Label::new(format!("{property}  {before} → {after}"))
                             .ml_7()
                             .size(LabelSize::Small)
-                            .color(Color::Muted)
+                            .color(secondary)
                             .truncate_middle()
                     }),
             )

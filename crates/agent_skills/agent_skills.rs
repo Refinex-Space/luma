@@ -239,7 +239,7 @@ impl SkillSource {
     }
 }
 
-/// App-wide index of loaded skills, published by NativeAgent and read
+/// App-wide index of loaded skills, published by the IDE and read
 /// by any UI that needs to display the skill list (e.g. Settings UI).
 #[derive(Default)]
 pub struct SkillIndex {

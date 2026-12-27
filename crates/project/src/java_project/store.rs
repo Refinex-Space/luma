@@ -90,16 +90,37 @@ impl JavaProjectState {
 pub(crate) struct JavaProjects {
     servers: BTreeMap<LanguageServerId, JavaProjectState>,
     protected: BTreeMap<WorktreeId, BTreeSet<PathBuf>>,
+    markers: BTreeMap<WorktreeId, BTreeSet<Arc<RelPath>>>,
 }
 
 impl JavaProjects {
     pub(crate) fn remove_worktree(&mut self, id: WorktreeId) {
         self.servers.retain(|_, state| state.tree != id);
+        self.markers.remove(&id);
     }
 
     pub(crate) fn remove_server(&mut self, server_id: LanguageServerId) {
         self.servers.remove(&server_id);
     }
+}
+
+const GRADLE_MANIFESTS: [&str; 4] = [
+    "settings.gradle",
+    "settings.gradle.kts",
+    "build.gradle",
+    "build.gradle.kts",
+];
+
+fn is_project_marker(path: &RelPath) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let directory = path.parent().unwrap_or(RelPath::empty());
+    // A Java helper bundled with a tool is common in non-Java repositories.
+    let source =
+        name.ends_with(".java") && (directory.is_empty() || path.as_unix_str().starts_with("src/"));
+    (source || matches!(name, "pom.xml" | ".classpath") || GRADLE_MANIFESTS.contains(&name))
+        && super::is_project_directory(directory.as_std_path())
 }
 
 pub(super) enum ProjectEvent {}
@@ -382,6 +403,23 @@ impl Project {
         }
     }
 
+    /// Project-wide UI hint, available before JDT starts. Never use it to authorize a build.
+    pub fn has_java_project(&self, tree: &crate::Worktree) -> bool {
+        self.java_projects
+            .markers
+            .get(&tree.id())
+            .is_some_and(|paths| {
+                paths.iter().any(|path| {
+                    tree.entry_for_path(path).is_some_and(|entry| {
+                        entry.is_file()
+                            && !entry.is_external
+                            && !entry.is_ignored
+                            && !entry.is_private
+                    })
+                })
+            })
+    }
+
     /// Checks only ancestors in the existing Worktree index. Hints never establish module facts.
     pub fn java_project_hint(&self, path: &ProjectPath, cx: &App) -> Option<JavaProjectKind> {
         let tree = self.worktree_for_id(path.worktree_id, cx)?;
@@ -398,15 +436,7 @@ impl Project {
             if present("pom.xml") {
                 return Some(JavaProjectKind::Maven);
             }
-            if [
-                "settings.gradle",
-                "settings.gradle.kts",
-                "build.gradle",
-                "build.gradle.kts",
-            ]
-            .into_iter()
-            .any(present)
-            {
+            if GRADLE_MANIFESTS.into_iter().any(present) {
                 return Some(JavaProjectKind::Gradle);
             }
             if present(".classpath") {
@@ -588,6 +618,17 @@ impl Project {
         changes: &UpdatedEntriesSet,
         cx: &mut Context<Self>,
     ) {
+        // Keep menu opening independent of the number of files in a non-Java worktree.
+        for (path, _, change) in changes.iter() {
+            if is_project_marker(path) {
+                let markers = self.java_projects.markers.entry(tree).or_default();
+                if *change == PathChange::Removed {
+                    markers.remove(path);
+                } else {
+                    markers.insert(path.clone());
+                }
+            }
+        }
         let Some((_, state)) = self.java_projects_for_worktree(tree).next() else {
             return;
         };

@@ -6,13 +6,10 @@ use acp_thread::{
     AcpThread, AcpThreadEvent, AgentThreadEntry, AssistantMessageChunk, ToolCallContent,
 };
 use collections::HashMap;
-use editor::{
-    Editor, EditorElement, EditorEvent, EditorStyle, HighlightKey, SelectionEffects,
-    scroll::Autoscroll,
-};
+use editor::{Editor, EditorEvent, HighlightKey, SelectionEffects, scroll::Autoscroll};
 use gpui::{
     Action, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyContext, Subscription, Task,
-    TextStyle, WeakEntity, actions, prelude::*,
+    WeakEntity, actions, prelude::*,
 };
 use markdown::{
     Markdown, MarkdownOptions, ParsedMarkdown, filter_non_rendered_matches,
@@ -21,8 +18,6 @@ use markdown::{
 use multi_buffer::{Anchor, Event as MultiBufferEvent, MultiBufferOffset, MultiBufferSnapshot};
 use project::search::SearchQuery;
 use search::{SearchOption, SearchOptions, SearchSource};
-use settings::Settings as _;
-use theme_settings::ThemeSettings;
 use ui::{IconButtonShape, Tooltip, prelude::*};
 use util::paths::PathMatcher;
 
@@ -106,6 +101,11 @@ struct MatchKey {
 }
 
 enum SearchTarget {
+    DeferredUser {
+        entry_ix: usize,
+        version: acp_thread::MessageContentVersion,
+        text: String,
+    },
     Editor {
         entry_ix: usize,
         editor: Entity<Editor>,
@@ -121,6 +121,11 @@ enum SearchTarget {
 }
 
 enum ScannedTarget {
+    DeferredUser {
+        entry_ix: usize,
+        version: acp_thread::MessageContentVersion,
+        ranges: Vec<Range<usize>>,
+    },
     Editor {
         entry_ix: usize,
         editor: Entity<Editor>,
@@ -352,7 +357,19 @@ impl ThreadSearchBar {
         for (entry_ix, entry) in thread.entries().iter().enumerate() {
             match entry {
                 // Past user messages render through `MessageEditor`, not markdown.
-                AgentThreadEntry::UserMessage(_) => {
+                AgentThreadEntry::UserMessage(message) => {
+                    if entry_view_state.needs_editor(entry_ix)
+                        && let [agent_client_protocol::v2::schema::ContentBlock::Text(text)] =
+                            message.content.source_blocks()
+                        && text.meta.is_none()
+                    {
+                        targets.push(SearchTarget::DeferredUser {
+                            entry_ix,
+                            version: message.content.source_version(),
+                            text: text.text.clone(),
+                        });
+                        continue;
+                    }
                     let editor = entry_view_state
                         .entry(entry_ix)
                         .and_then(|view_entry| view_entry.message_editor())
@@ -446,6 +463,18 @@ impl ThreadSearchBar {
                     targets
                         .into_iter()
                         .filter_map(|target| match target {
+                            SearchTarget::DeferredUser {
+                                entry_ix,
+                                version,
+                                text,
+                            } => {
+                                let ranges = query.search_str(&text);
+                                (!ranges.is_empty()).then_some(ScannedTarget::DeferredUser {
+                                    entry_ix,
+                                    version,
+                                    ranges,
+                                })
+                            }
                             SearchTarget::Editor {
                                 entry_ix,
                                 editor,
@@ -534,6 +563,67 @@ impl ThreadSearchBar {
 
         for target in scanned {
             match target {
+                ScannedTarget::DeferredUser {
+                    entry_ix,
+                    version,
+                    ranges,
+                } => {
+                    // During an asynchronous scan the same slot may have been
+                    // removed, reused, or mounted by a scroll.
+                    if !self
+                        .thread
+                        .read(cx)
+                        .entries()
+                        .get(entry_ix)
+                        .and_then(AgentThreadEntry::user_message)
+                        .is_some_and(|message| message.content.source_version() == version)
+                    {
+                        continue;
+                    }
+                    if self.entry_view_state.read(cx).needs_editor(entry_ix) {
+                        self.entry_view_state.update(cx, |state, cx| {
+                            state.materialize_entry(entry_ix, &self.thread, window, cx)
+                        });
+                    }
+                    let Some(editor) = self
+                        .entry_view_state
+                        .read(cx)
+                        .entry(entry_ix)
+                        .and_then(|entry| entry.message_editor())
+                        .map(|view| view.read(cx).editor().clone())
+                    else {
+                        continue;
+                    };
+                    let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
+                    let Some([agent_client_protocol::v2::schema::ContentBlock::Text(source)]) =
+                        self.thread
+                            .read(cx)
+                            .entries()
+                            .get(entry_ix)
+                            .and_then(AgentThreadEntry::user_message)
+                            .map(|message| message.content.source_blocks())
+                    else {
+                        continue;
+                    };
+                    if snapshot.text() != source.text {
+                        continue;
+                    }
+                    let weak = editor.downgrade();
+                    for (index, range) in ranges.into_iter().enumerate() {
+                        let anchor_range = snapshot.anchor_before(MultiBufferOffset(range.start))
+                            ..snapshot.anchor_after(MultiBufferOffset(range.end));
+                        self.matches.push(ThreadMatch {
+                            entry_ix,
+                            target: MatchTarget::Editor {
+                                editor: weak.clone(),
+                                anchor_range,
+                                editor_match_ix: index,
+                            },
+                            source_range: range,
+                        });
+                    }
+                    self.highlighted_editors.push(weak);
+                }
                 ScannedTarget::Editor {
                     entry_ix,
                     editor,
@@ -840,9 +930,10 @@ impl Render for ThreadSearchBar {
                     .border_color(theme.border)
                     .bg(theme.editor_background)
                     .rounded_md()
-                    .child(div().px_1().flex_1().child(render_query_input(
+                    .child(div().px_1().flex_1().child(crate::ui::render_query_input(
                         &self.query_editor,
                         in_error_state,
+                        theme.editor_background,
                         cx,
                     )))
                     .child(
@@ -917,38 +1008,6 @@ impl Render for ThreadSearchBar {
             .child(bar_row)
             .children(error_row)
     }
-}
-
-fn render_query_input(editor: &Entity<Editor>, has_error: bool, app: &App) -> impl IntoElement {
-    let theme = app.theme().colors();
-    let (color, use_syntax) = if has_error {
-        (Color::Error.color(app), false)
-    } else {
-        (theme.text, true)
-    };
-
-    let settings = ThemeSettings::get_global(app);
-
-    let text_style = TextStyle {
-        color,
-        font_family: settings.ui_font.family.clone(),
-        font_features: settings.ui_font.features.clone(),
-        font_fallbacks: settings.ui_font.fallbacks.clone(),
-        font_size: rems(0.875).into(),
-        font_weight: settings.ui_font.weight,
-        line_height: relative(1.3),
-        ..TextStyle::default()
-    };
-    let mut style = EditorStyle {
-        background: theme.editor_background,
-        local_player: app.theme().players().local(),
-        text: text_style,
-        ..EditorStyle::default()
-    };
-    if use_syntax {
-        style.syntax = app.theme().syntax().clone();
-    }
-    EditorElement::new(editor, style)
 }
 
 fn nav_button(

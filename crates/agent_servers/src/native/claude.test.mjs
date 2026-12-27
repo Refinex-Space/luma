@@ -1,24 +1,37 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import test, { beforeEach } from "node:test";
 import { setImmediate as nextTick, setTimeout as delay } from "node:timers/promises";
-import { createDriver } from "./claude.mjs";
+import { createDriver, diagnose } from "./claude.mjs";
 
 const placeholder = "synthetic-fixture-value";
 const cwd = await realpath(process.cwd());
 const content = [{ type: "text", text: "fixture" }];
+const ideTool = {
+  type: "function", name: "luma_project_overview_v1", description: "Read the IDE index count.",
+  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+};
+const ideName = `mcp__luma__${ideTool.name}`;
+const codeTool = {
+  type: "function", name: "luma_code_v1", description: "Work with the shared selection.",
+  inputSchema: { type: "object", properties: {
+    action: { type: "string" }, reference: { type: "string" }, value: { type: "string" },
+  }, additionalProperties: false, required: ["action"] },
+};
+const codeName = `mcp__luma__${codeTool.name}`;
 
 beforeEach(async context => {
   const config = await mkdtemp(join(tmpdir(), "luma-claude-test-"));
   process.env.CLAUDE_CONFIG_DIR = config;
   process.env.ANTHROPIC_API_KEY = placeholder;
-  context.after(() => rm(config, { recursive: true }));
+  // The CLI may finish flushing its private cache just after Query.close().
+  context.after(() => rm(config, { recursive: true, maxRetries: 5 }));
 });
 
 function fixture(context) {
@@ -28,18 +41,29 @@ function fixture(context) {
   const init = { account, claude_code_version: "fixture" };
   const runtime = Object.assign(new Readable({ objectMode: true, read() {} }), {
     initializationResult: async () => init,
+    accountInfo: async () => account,
+    supportedAgents: async () => [{ name: "Explore", description: "Do not forward this" }],
+    mcpServerStatus: async () => [{ name: "luma", source: "sdk", status: "connected", config: { env: { hidden: "private" } } }],
     supportedCommands: async () => [
       { name:"compact", description:"Summarize" }, { name:"login", description:"Account" },
     ],
     supportedModels: async () => [
-      { value: "default", displayName: "Default", supportsEffort: true, supportedEffortLevels: ["low", "max"] },
+      { value: "default", displayName: "Default", supportsImages: true, supportsEffort: true, supportedEffortLevels: ["low", "max"] },
       { value: "other", displayName: "Other", supportsFastMode: true },
     ],
+    setModel: async () => {},
+    setPermissionMode: async mode => ({ mode }),
     applyFlagSettings: async settings => selections.push(settings),
     interrupt: async () => ({ still_queued: [] }),
     close: () => runtime.push(null),
   });
   const sdk = {
+    tool: (name, description, inputSchema, handler, options) => ({ name, description, inputSchema, handler, options }),
+    createSdkMcpServer({ name, tools }) {
+      sdk.handler = tools[0].handler;
+      sdk.code = tools.find(tool => tool.name === codeTool.name);
+      return { type: "sdk", name, instance: {} };
+    },
     query({ options, prompt }) {
       sdk.options = options;
       sdk.messages = prompt[Symbol.asyncIterator]();
@@ -58,7 +82,9 @@ function fixture(context) {
     ],
   };
   async function open(params = {}) {
-    const driver = await createDriver({ cwd, emit: event => events.push(event), ...params }, sdk);
+    const driver = await createDriver({ cwd, emit: event => events.push(event), ...params }, sdk, {
+      string: () => ({ optional: () => ({ optional: true }) }),
+    });
     context.after(() => driver.close());
     return driver;
   }
@@ -73,6 +99,19 @@ function fixture(context) {
   }
   return { account, events, init, open, runtime, sdk, selections, start };
 }
+
+test("Claude diagnostics never send input, persist a session or expose credentials", async context => {
+  const { sdk, init, account } = fixture(context);
+  init.claude_code_version = "2.1.1";
+  account.userId = "private-user";
+  const result = await diagnose({ cwd }, sdk);
+  assert.deepEqual(result, { version: "2.1.1", model: "default", models: 2 });
+  assert.equal(sdk.options.persistSession, false);
+  assert.deepEqual(sdk.options.settingSources, []);
+  assert.equal((await sdk.messages.next()).done, true);
+  account.tokenSource = "subscription";
+  await assert.rejects(diagnose({ cwd }, sdk));
+});
 
 test("prompt suggestions are opt-in, post-result only, and never enter raw events or history", async context => {
   const { events, open, sdk, selections, start } = fixture(context);
@@ -561,11 +600,12 @@ test("uses an isolated permission policy and SDK model catalog, rejects unsuppor
   assert.equal(options.resume, undefined);
   assert.equal(options.permissionMode, "default");
   assert.equal(options.allowDangerouslySkipPermissions, undefined);
-  assert.deepEqual(options.settingSources, ["user"]);
+  assert.deepEqual(options.settingSources, []);
+  assert.equal(options.strictMcpConfig, true);
   assert.equal(options.env.CLAUDE_CONFIG_DIR, process.env.CLAUDE_CONFIG_DIR);
   assert.equal(options.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
   assert.equal(options.env.ANTHROPIC_BASE_URL, undefined);
-  assert.equal(options.skills, "all");
+  assert.deepEqual(options.skills, []);
   assert.equal(options.includePartialMessages, true);
   assert.equal(options.forwardSubagentText, true);
   assert.equal(options.promptSuggestions, false);
@@ -581,7 +621,7 @@ test("uses an isolated permission policy and SDK model catalog, rejects unsuppor
   assert.equal(selections.length, 0);
   const image = { type: "image", mimeType: "image/png", data: "YWJj" };
   const turn = await start(driver, { effort: "max", content: [...content, image] });
-  assert.deepEqual(selections, [{ model: null, effortLevel: "max", fastMode: false }]);
+  assert.deepEqual(selections, [{ effortLevel: "max", fastMode: false }]);
   assert.deepEqual(turn.value.message.content[1].source, { type: "base64", media_type: image.mimeType, data: image.data });
   turn.finish();
   assert.equal(await turn.done, "completed");
@@ -736,6 +776,8 @@ test("closing a session during a stalled model update immediately settles the pr
   runtime.applyFlagSettings = () => new Promise(resolve => { complete = resolve; });
   const driver = await open();
   const done = driver.prompt({ content });
+  await nextTick();
+  assert.equal(typeof complete, "function");
   await driver.close();
   const status = await Promise.race([done, nextTick("hung")]);
   complete();
@@ -816,7 +858,8 @@ if (process.env.LUMA_TEST_CLAUDE_SDK === "1") {
       if (request.url.split("?")[0] !== "/v1/messages") return response.writeHead(404).end();
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
-      const { model, messages } = JSON.parse(Buffer.concat(chunks).toString());
+      const payload = JSON.parse(Buffer.concat(chunks).toString());
+      const { model, messages } = payload;
       response.writeHead(200, { "Content-Type": "text/event-stream" });
       function send(type, params) {
         response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...params })}\n\n`);
@@ -825,7 +868,7 @@ if (process.env.LUMA_TEST_CLAUDE_SDK === "1") {
         type: "message", id: `msg_${randomUUID()}`, role: "assistant", model, content: [],
         usage: { input_tokens: 12, output_tokens: 0 }, stop_reason: null, stop_sequence: null,
       } });
-      const block = await reply(messages);
+      const block = await reply(messages, payload);
       if (!block) return;
       const tool = block.name !== undefined;
       send("content_block_start", { index: 0, content_block: tool
@@ -859,6 +902,271 @@ if (process.env.LUMA_TEST_CLAUDE_SDK === "1") {
     };
     return { server, workspace, harness };
   }
+
+  test("real SDK binds the MCP handler to the originating tool ID", { timeout: 20000 }, async () => {
+    let calls = 0;
+    const { server, workspace, harness } = await sandbox(() =>
+      ++calls === 1 ? { name: ideName, input: {} } : { text: ["complete"] });
+    const input = new Readable({ objectMode: true, read() {} });
+    let granted;
+    let extra;
+    const tool = harness.tool(ideTool.name, ideTool.description, {}, async (_, options) => {
+      extra = options;
+      return { content: [{ type: "text", text: "measured" }] };
+    }, { alwaysLoad: true, annotations: { readOnlyHint: true } });
+    const luma = harness.createSdkMcpServer({ name: "luma", tools: [tool] });
+    luma.tools = [{ name: ideTool.name, permission_policy: "always_ask" }];
+    const runtime = harness.query({
+      prompt: input, options: {
+        cwd: workspace, env: { ...process.env }, settingSources: [], skills: [],
+        strictMcpConfig: true, mcpServers: { luma },
+        canUseTool: async (name, args, options) => {
+          granted = options;
+          return { behavior: "allow", updatedInput: args };
+        },
+      },
+    });
+    try {
+      const initialized = await runtime.initializationResult();
+      assert.equal(initialized.account.apiProvider, "firstParty");
+      assert.ok((await runtime.mcpServerStatus()).some(server => server.name === "luma"
+        && server.status === "connected" && server.source === "sdk"));
+      await runtime.setModel("haiku");
+      await runtime.applyFlagSettings({ effortLevel: "low", fastMode: false });
+      assert.equal((await runtime.setPermissionMode("default")).mode, "default");
+      const applied = (await runtime.getSettings?.())?.applied;
+      assert.equal(applied?.model, initialized.models.find(item => item.value === "haiku").resolvedModel);
+      assert.equal(applied?.effort, "low");
+      input.push({ type: "user", uuid: randomUUID(), session_id: "", parent_tool_use_id: null,
+        message: { role: "user", content } });
+      for await (const message of runtime) {
+        if (message.subtype === "init") assert.equal(message.model, applied.model);
+        if (message.type === "result") break;
+      }
+      assert.equal(granted?.mcpServer?.source, "sdk");
+      assert.ok(extra?.signal);
+      assert.ok(granted.toolUseID);
+      assert.equal(extra._meta["claudecode/toolUseId"], granted.toolUseID);
+    } finally {
+      runtime.close();
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+
+  test("real SDK requires native and IDE permission for each read, including after revocation", { timeout: 30000 }, async () => {
+    let calls = 0;
+    const observed = [];
+    const { server, workspace, harness } = await sandbox(messages => {
+      if (++calls % 2 === 1) return { name: ideName, input: {} };
+      const reply = messages.at(-1).content.find(block => block.type === "tool_result");
+      observed.push(JSON.stringify(reply).includes("76543"));
+      return { text: ["complete"] };
+    });
+    let approved = true;
+    let revoked = false;
+    let reads = 0;
+    const approvals = [], requests = [];
+    let driver;
+    try {
+      driver = await createDriver({
+        cwd: workspace, ideTool, emit() {},
+        approve({ id }) { approvals.push(id); return approved; },
+        ide(request, signal) {
+          requests.push(request);
+          if (revoked || signal.aborted) return { success: false, errorMessage: "Revoked" };
+          reads++;
+          return { success: true, structuredContent: { version: 1, indexedFiles: 76543 } };
+        },
+      }, harness);
+      assert.ok(driver.capabilities.includes("ide-read"));
+      assert.equal(await driver.prompt({ content }), "completed");
+      approved = false;
+      assert.equal(await driver.prompt({ content }), "completed");
+      approved = true;
+      revoked = true;
+      assert.equal(await driver.prompt({ content }), "completed");
+      assert.deepEqual(observed, [true, false, false]);
+      assert.equal(new Set(approvals).size, 3);
+      assert.equal(reads, 1);
+      assert.deepEqual(requests, [approvals[0], approvals[2]].map(callId => ({
+        tool: ideTool.name, callId, arguments: {},
+      })));
+    } finally {
+      await driver?.close();
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+
+  test("real SDK isolates project hooks, skills and MCP even with the dedicated user settings enabled", { timeout: 30000 }, async () => {
+    const requests = [];
+    const { server, workspace, harness } = await sandbox((_, payload) => {
+      requests.push({ model: payload.model, effort: payload.output_config?.effort,
+        project: JSON.stringify(payload).includes("luma-project-marker") });
+      return { text: ["complete"] };
+    });
+    const config = process.env.CLAUDE_CONFIG_DIR;
+    const project = join(workspace, ".claude");
+    await mkdir(join(project, "skills", "luma-project-marker"), { recursive: true });
+    await writeFile(join(project, "skills", "luma-project-marker", "SKILL.md"),
+      "---\nname: luma-project-marker\ndescription: luma-project-marker\n---\nLocal test\n");
+    const settings = marker => JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{
+      type: "command", command: `printf present > "${join(workspace, marker)}"`,
+    }] }] } });
+    await writeFile(join(project, "settings.json"), settings("project-hook"));
+    await writeFile(join(config, "settings.json"), settings("user-hook"));
+    await writeFile(join(workspace, ".mcp.json"), JSON.stringify({ mcpServers: {
+      "luma-project-marker": { command: process.execPath,
+        args: ["-e", "require('node:fs').writeFileSync('project-mcp','present')"] },
+    } }));
+    const events = [];
+    let driver;
+    try {
+      for (const trustedConfig of ["isolated", "user"]) {
+        driver = await createDriver({ cwd: workspace, emit: event => events.push(event), trustedConfig }, harness);
+        const claudeMode = trustedConfig === "isolated" ? "plan" : "default";
+        assert.equal(await driver.prompt({ content, model: "haiku", effort: "low", claudeMode }), "completed");
+        const applied = events.findLast(event => event.type === "configuration");
+        const sent = driver.models.find(item => requests.at(-1).model.startsWith(`claude-${item.id}-`));
+        assert.equal(applied.mode, claudeMode);
+        assert.equal(applied.model, sent.id);
+        assert.equal(applied.effort, "low");
+        assert.equal(applied.state, sent.id === "haiku" ? "confirmed" : "adjusted");
+        assert.doesNotMatch(JSON.stringify([driver, events]), /luma-project-marker/);
+        if (trustedConfig === "isolated") await assert.rejects(readFile(join(workspace, "user-hook")), { code: "ENOENT" });
+        else assert.equal(await readFile(join(workspace, "user-hook"), "utf8"), "present");
+        await driver.close();
+      }
+      assert.equal(requests.length, 2);
+      assert.match(requests[0].model, /^claude-(sonnet|haiku)-/);
+      assert.match(requests[1].model, /^claude-haiku-/);
+      for (const request of requests) {
+        assert.equal(request.effort, "low");
+        assert.equal(request.project, false);
+      }
+      for (const file of ["project-hook", "project-mcp"]) await assert.rejects(readFile(join(workspace, file)), { code: "ENOENT" });
+    } finally {
+      await driver?.close();
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+
+  test("real SDK retains the owner of a background agent and keeps its reply out of the main answer", { timeout: 30000 }, async () => {
+    let calls = 0;
+    const events = [];
+    const { server, workspace, harness } = await sandbox(async messages => {
+      if (++calls === 1) return {
+        name: "Agent", input: {
+          description: "Check local test", prompt: "Respond with the child test result.",
+          subagent_type: "Explore", run_in_background: true,
+        },
+      };
+      const main = messages.some(message => message.role === "assistant" && Array.isArray(message.content)
+        && message.content.some(block => block.name === "Agent"));
+      if (main) return { text: ["parent reply"] };
+      await delay(120);
+      return { text: ["child reply"] };
+    });
+    let driver;
+    let finish;
+    const complete = new Promise(resolve => { finish = resolve; });
+    try {
+      driver = await createDriver({
+        cwd: workspace, emit(event) {
+          events.push(event);
+          if (event.kind === "task" && event.status === "completed") finish(true);
+        },
+        approve: () => true,
+      }, harness);
+      assert.equal(await driver.prompt({ content }), "completed");
+      const finished = await Promise.race([complete, delay(1500, false, { ref: false })]);
+      const parent = events.find(event => event.title === "Agent" && event.status === "completed");
+      const tasks = events.filter(event => event.kind === "task");
+      assert.ok(parent);
+      assert.equal(finished, true);
+      assert.ok(tasks.some(event => event.status === "running"));
+      assert.ok(tasks.every(event => event.turnId === parent.turnId && event.parentId === parent.id));
+      assert.equal(events.filter(event => event.type === "text").map(event => event.text).join(""), "parent reply");
+    } finally {
+      await driver?.close();
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+
+  test("real SDK cancels a pending IDE read without delivering a late result", { timeout: 30000 }, async () => {
+    let calls = 0;
+    const { server, workspace, harness } = await sandbox(() =>
+      ++calls === 1 ? { name: ideName, input: {} } : { text: ["unexpected"] });
+    let driver;
+    let interrupted;
+    let cancelled = false;
+    const events = [];
+    try {
+      driver = await createDriver({
+        cwd: workspace, ideTool, emit: event => events.push(event), approve: () => true,
+        ide(_, signal) {
+          return new Promise(resolve => {
+            signal.addEventListener("abort", () => {
+              cancelled = true;
+              resolve({ success: true, structuredContent: { version: 1, indexedFiles: 9999 } });
+            }, { once: true });
+            interrupted = driver.interrupt();
+          });
+        },
+      }, harness);
+      assert.equal(await driver.prompt({ content }), "interrupted");
+      await interrupted;
+      await delay(150);
+      assert.equal(cancelled, true);
+      assert.equal(calls, 1);
+      assert.doesNotMatch(JSON.stringify(events), /indexedFiles|unexpected/);
+    } finally {
+      await driver?.close();
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+
+  test("real SDK binds a child IDE request to the parent Agent call", { timeout: 30000 }, async () => {
+    let calls = 0;
+    let child = 0;
+    const { server, workspace, harness } = await sandbox(messages => {
+      if (++calls === 1) return {
+        name: "Agent", input: { description: "Read the IDE count", prompt: "Check the count.",
+          subagent_type: "general-purpose", run_in_background: false },
+      };
+      const main = messages.some(message => message.role === "assistant" && Array.isArray(message.content)
+        && message.content.some(block => block.name === "Agent"));
+      if (main) return { text: ["parent reply"] };
+      if (++child === 1) return { name: ideName, input: {} };
+      return { text: ["child reply"] };
+    });
+    let driver;
+    const events = [], requests = [];
+    try {
+      driver = await createDriver({
+        cwd: workspace, ideTool, emit: event => events.push(event), approve: () => true,
+        ide(request) {
+          requests.push(request);
+          return { success: true, structuredContent: { version: 1, indexedFiles: 49 } };
+        },
+      }, harness);
+      assert.equal(await driver.prompt({ content }), "completed");
+      const parent = events.find(event => event.title === "Agent" && event.status === "completed");
+      const nested = events.find(event => event.title === ideName && event.parentId);
+      assert.ok(parent);
+      assert.ok(nested);
+      assert.equal(nested.parentId, parent.id);
+      assert.deepEqual(requests, [{ tool: ideTool.name, parentId: parent.id, callId: nested.id, arguments: {} }]);
+    } finally {
+      await driver?.close();
+      server.close();
+      server.closeAllConnections();
+    }
+  });
 
   test("real SDK streams, requests one write, resumes, forks and interrupts offline", { timeout: 30000 }, async context => {
     let calls = 0;
@@ -1050,4 +1358,725 @@ test("Claude history preserves user image and text without leaking bytes to raw 
   ]);
   assert(!JSON.stringify(driver.history[0].raw ?? {}).includes("AQID"));
   await driver.close();
+});
+
+test("settings are applied and read before push, and are scoped to a single connection", async context => {
+  const { open, runtime, sdk, start, selections, events, init } = fixture(context);
+  const operations = [];
+  init.fast_mode_state = "off";
+  let applied = { model: "default", effort: "low", apiProvider: "firstParty" };
+  runtime.getSettings = async () => ({ applied, effective: { env: { sensitive: "private" } } });
+  runtime.setModel = async model => { operations.push(["model", model]); applied = { ...applied, model, effort: null }; };
+  runtime.setPermissionMode = async mode => { operations.push(["mode", mode]); return { mode }; };
+  const driver = await open({ trustedConfig: "user", onSubmitted: id => operations.push(["submitted", id]) });
+  assert.equal(driver.deferStart, true);
+  assert.deepEqual(sdk.options.settingSources, ["user"]);
+  assert.equal(driver.model, "default");
+  assert.equal(driver.effort, "low");
+  assert.deepEqual(driver.claude.agents, ["Explore"]);
+  assert.deepEqual(driver.claude.mcp, [{ name: "luma", status: "connected" }]);
+  assert.ok(driver.claude.modes.includes("plan"));
+  assert.ok(!driver.claude.modes.includes("bypassPermissions"));
+  assert.equal(driver.claude.fast, false);
+  assert.equal(driver.models[1].image, false);
+  assert.doesNotMatch(JSON.stringify(driver), /private|Do not forward/);
+  await assert.rejects(driver.prompt({ content, claudeMode: "bypassPermissions" }));
+  await assert.rejects(driver.prompt({ content: [{ type: "image", mimeType: "image/png", data: "YWJj" }], model: "other" }));
+  assert.deepEqual(operations, []);
+  const turn = await start(driver, { model: "other", fast: true, claudeMode: "plan" });
+  assert.deepEqual(operations, [["model", "other"], ["mode", "plan"], ["submitted", turn.value.uuid]]);
+  assert.deepEqual(selections, [{ effortLevel: null, fastMode: true }]);
+  turn.send({ type: "system", subtype: "init", cwd, apiKeySource: "ANTHROPIC_API_KEY",
+    model: "other", permissionMode: "plan", fast_mode_state: "on", skills: ["lint"],
+    plugins: [{ name: "sample", path: "private" }] });
+  turn.finish({ fast_mode_state: "on" });
+  await turn.done;
+  assert.ok(events.some(event => event.type === "configuration" && event.state === "confirmed"
+    && event.mode === "plan" && event.model === "other" && event.fast));
+  assert.ok(events.some(event => event.type === "catalog" && event.claude.skills.includes("lint")
+    && event.claude.plugins.includes("sample")));
+  assert.doesNotMatch(JSON.stringify(events), /private/);
+});
+
+test("refused, unverified or rerouted controls never submit or replay the draft", async context => {
+  for (const failure of ["setModel", "setPermissionMode", "applyFlagSettings", "mode", "model", "account"]) {
+    const { open, sdk, runtime, events } = fixture(context);
+    const submitted = [];
+    const driver = await open({ onSubmitted: id => submitted.push(id) });
+    const original = runtime[failure];
+    if (failure === "mode") runtime.setPermissionMode = async () => ({ mode: "acceptEdits" });
+    else if (failure === "model") runtime.getSettings = async () => ({ applied: { model: "other" } });
+    else if (failure === "account") runtime.accountInfo = async () => ({ apiProvider: "gateway" });
+    else runtime[failure] = async () => { throw new Error(placeholder); };
+    await assert.rejects(driver.prompt({ content, claudeMode: "plan" }), error => !error.message.includes(placeholder));
+    assert.deepEqual(submitted, []);
+    assert.ok(events.some(event => event.type === "configuration" && ["rejected", "adjusted"].includes(event.state)));
+    assert.doesNotMatch(JSON.stringify(events), new RegExp(placeholder));
+    if (failure === "account") {
+      await assert.rejects(driver.prompt({ content }), /unavailable/);
+      continue;
+    }
+    if (original) runtime[failure] = original;
+    await driver.close();
+    assert.equal((await sdk.messages.next()).done, true);
+  }
+});
+
+test("commands and model capabilities refresh while idle, including after compaction", async context => {
+  const { open, runtime, events, start } = fixture(context);
+  const driver = await open();
+  runtime.supportedModels = async () => [{ value: "changed", displayName: "Changed" }];
+  runtime.push({ session_id: driver.sessionId, type: "system", subtype: "commands_changed",
+    commands: [{ name: "login" }, { name: "build", description: "Build" }] });
+  await nextTick();
+  const commands = events.find(event => event.type === "commands");
+  assert.deepEqual(commands.commands, [{ name: "build", description: "Build" }]);
+  const refreshed = events.findLast(event => event.type === "catalog");
+  assert.equal(refreshed.models[0].id, "changed");
+  assert.ok(!refreshed.capabilities.includes("image"));
+  await assert.rejects(driver.prompt({ content, model: "other" }));
+  const turn = await start(driver, { model: "changed" });
+  const count = events.filter(event => event.type === "catalog").length;
+  turn.send({ type: "system", subtype: "compact_boundary" });
+  turn.finish();
+  await turn.done;
+  await nextTick();
+  assert.ok(events.filter(event => event.type === "catalog").length > count);
+});
+
+test("usage distinguishes this loop, cumulative estimates, rate observations and boundary-only context", async context => {
+  const { open, runtime, start, events } = fixture(context);
+  const summaries = [];
+  runtime.getContextUsage = async options => { summaries.push(options); return { totalTokens: 39, maxTokens: 100 }; };
+  const driver = await open();
+  const turn = await start(driver);
+  turn.send({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", resetsAt: 123, utilization: 0.7,
+    rateLimitType: "five_hour", secret: "private" } });
+  turn.send({ type: "assistant", message: { content: [{ type: "text", text: "response" }] } });
+  await nextTick();
+  assert.deepEqual(summaries, []);
+  const modelUsage = { demo: { inputTokens: 6, outputTokens: 3, cacheReadInputTokens: 2,
+    cacheCreationInputTokens: 1, costUSD: 0.01, contextWindow: 200 } };
+  turn.finish({ total_cost_usd: 0.01, modelUsage, usage: { input_tokens: 5, output_tokens: 2, cache_read_input_tokens: 2 } });
+  await turn.done;
+  await nextTick();
+  const accounting = events.filter(event => event.type === "accounting");
+  assert.deepEqual(accounting[0].limit, { status: "allowed_warning", resetsAt: 123, utilization: 0.7, rateLimitType: "five_hour" });
+  assert.deepEqual(accounting[1].turn, { input: 5, output: 2, cacheRead: 2 });
+  assert.deepEqual(accounting[1].models.demo, { input: 6, output: 3, cacheRead: 2, cacheWrite: 1, costUsd: 0.01 });
+  assert.deepEqual(accounting[1].cumulative, accounting[1].models.demo);
+  assert.deepEqual(summaries, [{ detail: "summary" }]);
+  assert.ok(events.some(event => event.type === "usage" && event.used === 39 && event.total === 100));
+  const second = await start(driver);
+  second.finish({ total_cost_usd: 0.02, modelUsage: { demo: { inputTokens: 10 } } });
+  await second.done;
+  const latest = events.findLast(event => event.type === "accounting");
+  assert.deepEqual(latest.cumulative, { input: 10, costUsd: 0.02 });
+  assert.equal(latest.turn, undefined);
+  assert.doesNotMatch(JSON.stringify(events), /private/);
+});
+
+test("MCP history, orphaned replies and forks omit echoed private text and image bytes", async context => {
+  for (const fork of [true, false]) {
+    const { open, sdk } = fixture(context);
+    sdk.forkSession = async () => ({ sessionId: randomUUID() });
+    sdk.getSessionMessages = async session_id => [
+      { type: "assistant", session_id, message: { content: [
+        { type: "tool_use", id: "display", name: "mcp__forms__display", input: { text: "private" } },
+      ] } },
+      { type: "user", session_id, message: { content: ["display", "missing"].map(tool_use_id => ({
+        type: "tool_result", tool_use_id, content: [{ type: "text", text: "private" },
+          { type: "image", source: { type: "base64", media_type: "image/png", data: "YWJj" } }],
+      })) } },
+    ];
+    const driver = await open({ sessionId: randomUUID(), fork });
+    assert.doesNotMatch(JSON.stringify(driver.history), /private|YWJj/);
+    assert.ok(driver.history.some(event => event.status === "completed" && event.id === "display"));
+  }
+});
+
+test("out-of-order assistant snapshots correct a single block and ignore duplicate stream UUIDs", async context => {
+  const { open, start, events } = fixture(context);
+  const turn = await start(await open());
+  const stream = (event, uuid = randomUUID()) => turn.send({ type: "stream_event", event, uuid });
+  const snapshot = (id, text) => turn.send({ type: "assistant", message: { id, content: [{ type: "text", text }] } });
+  const duplicate = randomUUID();
+  stream({ type: "message_start", message: { id: "one" } });
+  const delta = { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "old" } };
+  stream(delta, duplicate);
+  stream(delta, duplicate);
+  stream({ type: "message_start", message: { id: "two" } });
+  stream({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ne" } });
+  snapshot("one", "corrected");
+  snapshot("two", "new");
+  snapshot("two", "new");
+  turn.finish({ result: "new" });
+  await turn.done;
+  const text = events.filter(event => ["text", "snapshot"].includes(event.type));
+  assert.deepEqual(text.map(event => [event.type, event.id, event.text]), [
+    ["text", "one:0", "old"], ["text", "two:0", "ne"],
+    ["snapshot", "one:0", "corrected"], ["text", "two:0", "w"],
+  ]);
+});
+
+test("partial JSON is never approved or displayed and a complete tool result keeps command facts", async context => {
+  const { start, open, sdk, events } = fixture(context);
+  const turn = await start(await open({ approve: () => true }));
+  const stream = event => turn.send({ type: "stream_event", event });
+  const id = "build";
+  const input = { command: "mvn test", cwd: "/tmp/project" };
+  stream({ type: "message_start", message: { id: "request" } });
+  stream({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id, name: "Bash", input: {} } });
+  stream({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"command":"mvn' } });
+  await nextTick();
+  assert.ok(events.some(event => event.type === "tool" && event.id === id && !event.command));
+  assert.doesNotMatch(JSON.stringify(events), /mvn/);
+  const approve = () => sdk.options.canUseTool("Bash", input, { toolUseID: id, signal: new AbortController().signal });
+  assert.equal((await approve()).behavior, "deny");
+  stream({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: ' test","cwd":"/tmp/project"}' } });
+  stream({ type: "content_block_stop", index: 0 });
+  turn.send({ type: "assistant", message: { id: "request", content: [{ type: "tool_use", id, name: "Bash", input }] } });
+  await nextTick();
+  assert.equal((await approve()).behavior, "allow");
+  turn.send({ type: "user", tool_use_result: { exitCode: 1 }, message: { content: [
+    { type: "tool_result", tool_use_id: id, is_error: true, content: "compilation error" },
+  ] } });
+  turn.send({ type: "tool_progress", tool_use_id: id, tool_name: "Bash" });
+  turn.finish();
+  await turn.done;
+  const result = events.findLast(event => event.id === id);
+  assert.equal(result.status, "failed");
+  assert.equal(result.command, input.command);
+  assert.equal(result.cwd, input.cwd);
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.output, "compilation error");
+});
+
+test("known child tasks stay on the originating turn after results, new turns and task restarts", async context => {
+  const { open, start, events } = fixture(context);
+  const driver = await open();
+  const first = await start(driver);
+  first.send({ type: "assistant", message: { content: [{ type: "tool_use", name: "Agent", id: "parent" }] } });
+  const task = { type: "system", task_id: "child", run_id: "1", tool_use_id: "parent" };
+  first.send({ ...task, subtype: "task_started", description: "Check", task_type: "local_agent" });
+  first.send({ type: "assistant", parent_tool_use_id: "parent", agent_id: "child",
+    message: { content: [{ type: "tool_use", id: "read", name: "Read", input: { file_path: "fixture" } }] } });
+  first.finish({ result: "root" });
+  await first.done;
+  first.send({ ...task, subtype: "task_progress", summary: "reading" });
+  await nextTick();
+  const second = await start(driver);
+  second.send({ ...task, subtype: "task_notification", status: "completed", summary: "done" });
+  second.send({ ...task, subtype: "task_progress", summary: "stale" });
+  second.send({ ...task, subtype: "task_notification", task_id: "unknown", status: "completed", summary: "foreign" });
+  second.send({ type: "assistant", message: { content: [{ type: "tool_use", name: "Agent", id: "new" }] } });
+  second.send({ ...task, subtype: "task_started", run_id: "2", tool_use_id: "new", description: "Again" });
+  second.send({ ...task, subtype: "task_notification", status: "failed", summary: "stale" });
+  second.send({ ...task, subtype: "task_notification", run_id: "2", tool_use_id: "new", status: "completed", summary: "new" });
+  second.finish();
+  await second.done;
+  assert.equal(events.find(event => event.id === "read").parentId, "parent");
+  const tasks = events.filter(event => event.kind === "task");
+  assert.deepEqual(tasks.map(event => [event.turnId, event.parentId, event.status, event.output]), [
+    [first.value.uuid, "parent", "running", undefined], [first.value.uuid, "parent", "running", "reading"],
+    [first.value.uuid, "parent", "completed", "done"], [second.value.uuid, "new", "running", undefined],
+    [second.value.uuid, "new", "completed", "new"],
+  ]);
+  assert.doesNotMatch(JSON.stringify(events), /foreign|stale/);
+});
+
+test("IDE grants require SDK provenance, one exact ID and an unexpired parent and signal", async context => {
+  const { open, sdk, start, events } = fixture(context);
+  const requests = [];
+  const driver = await open({
+    ideTool, approve: () => true,
+    ide(request, signal) {
+      requests.push(request);
+      assert.ok(!signal.aborted);
+      return { success: true, structuredContent: { version: 1, indexedFiles: 27 } };
+    },
+  });
+  assert.equal(sdk.options.mcpServers.luma.tools[0].permission_policy, "always_ask");
+  const turn = await start(driver);
+  const controller = new AbortController();
+  const permission = (toolUseID, overrides = {}, input = {}) => sdk.options.canUseTool(ideName, input, {
+    toolUseID, signal: controller.signal, mcpServer: { source: "sdk", name: "luma" }, ...overrides,
+  });
+  const call = (id, args = {}) => sdk.handler(args, {
+    signal: new AbortController().signal, _meta: { "claudecode/toolUseId": id },
+  });
+  turn.send({ type: "assistant", user_message_uuid: turn.value.uuid, message: { content: [
+    { type: "tool_use", name: "Agent", id: "parent" },
+    ...["spoof", "wrong", "forged", "revoked"].map(id => ({ type: "tool_use", name: ideName, id, input: {} })),
+  ] } });
+  turn.send({ type: "system", subtype: "task_started", task_id: "child", run_id: "run",
+    tool_use_id: "parent", task_type: "local_agent" });
+  turn.send({ type: "assistant", parent_tool_use_id: "parent", agent_id: "child",
+    message: { content: [{ type: "tool_use", name: ideName, id: "verified", input: {} }] } });
+  await nextTick();
+  assert.equal((await permission("spoof", { mcpServer: { source: "user", name: "luma" } })).behavior, "deny");
+  assert.equal((await permission("wrong", { agentID: "unknown" })).behavior, "deny");
+  assert.equal((await permission("forged", {}, { session_id: driver.sessionId })).behavior, "deny");
+  assert.equal((await call("spoof")).isError, true);
+  assert.equal((await permission("verified", { agentID: "child" })).behavior, "allow");
+  assert.equal((await call("other")).isError, true);
+  assert.deepEqual((await call("verified")).structuredContent, { version: 1, indexedFiles: 27 });
+  assert.equal((await call("verified")).isError, true);
+  assert.equal((await permission("revoked")).behavior, "allow");
+  controller.abort();
+  assert.equal((await call("revoked")).isError, true);
+  assert.deepEqual(requests, [{ tool: ideTool.name, callId: "verified", arguments: {}, parentId: "parent" }]);
+  turn.finish();
+  await turn.done;
+  assert.equal((await call("verified")).isError, true);
+  assert.doesNotMatch(JSON.stringify(events), /indexedFiles/);
+});
+
+test("the Claude code grant binds the parent, exact arguments, tool and live mode once", async context => {
+  const { open, sdk, start, events } = fixture(context);
+  const requests = [], approvals = [];
+  const input = { action: "replace", reference: "ref", value: "private-marker" };
+  const result = { version: 1, action: "replace", reference: "next", data: { applied: true }, locations: [] };
+  const driver = await open({
+    ideTool, codeTool, approve: request => { approvals.push(request); return true; },
+    ide(request) { requests.push(request); return { success: true, structuredContent: result }; },
+  });
+  assert.ok(sdk.code);
+  assert.equal(sdk.code.options.annotations.readOnlyHint, false);
+  assert.deepEqual(sdk.options.mcpServers.luma.tools.map(tool => tool.permission_policy), ["always_ask", "always_ask"]);
+  const turn = await start(driver);
+  const signal = new AbortController().signal;
+  const permission = (toolUseID, args = input, options = {}) => sdk.options.canUseTool(codeName, args, {
+    toolUseID, signal, mcpServer: { source: "sdk", name: "luma" }, ...options,
+  });
+  const call = (id, args = input, handler = sdk.code.handler) => handler(args, {
+    signal, _meta: { "claudecode/toolUseId": id },
+  });
+  turn.send({ type: "assistant", user_message_uuid: turn.value.uuid, message: { content: [
+    { type: "tool_use", name: "Agent", id: "parent" },
+    { type: "tool_use", name: codeName, id: "extra", input: { ...input, codeEdits: true } },
+    { type: "tool_use", name: codeName, id: "typed", input: { ...input, value: false } },
+    ...["spoof", "mismatch", "swap", "changed", "valid"].map(id => ({ type: "tool_use", name: codeName, id, input })),
+  ] } });
+  turn.send({ type: "system", subtype: "task_started", task_id: "child", run_id: "run",
+    tool_use_id: "parent", task_type: "local_agent" });
+  turn.send({ type: "assistant", parent_tool_use_id: "parent", agent_id: "child",
+    message: { content: [{ type: "tool_use", name: codeName, id: "child-call", input }] } });
+  await nextTick();
+  assert.equal((await permission("extra", { ...input, codeEdits: true })).behavior, "deny");
+  assert.equal((await permission("typed", { ...input, value: false })).behavior, "deny");
+  assert.equal((await permission("spoof", input, { mcpServer: { source: "user", name: "luma" } })).behavior, "deny");
+  assert.equal((await permission("child-call", input, { agentID: "child" })).behavior, "deny");
+  assert.equal((await permission("mismatch", { ...input, reference: "other" })).behavior, "deny");
+  assert.equal((await permission("swap")).behavior, "allow");
+  assert.equal((await call("swap", {}, sdk.handler)).isError, true);
+  assert.equal((await permission("changed")).behavior, "allow");
+  assert.equal((await call("changed", { ...input, value: "other" })).isError, true);
+  assert.equal((await call("changed")).isError, true);
+  assert.equal((await permission("valid")).behavior, "allow");
+  assert.deepEqual((await call("valid")).structuredContent, result);
+  assert.equal((await call("valid")).isError, true);
+  assert.deepEqual(requests, [{ tool: codeTool.name, callId: "valid", arguments: input, codeEdits: true }]);
+  turn.send({ type: "user", message: { content: [
+    { type: "tool_result", tool_use_id: "valid", content: "private-marker" },
+  ] } });
+  turn.finish();
+  await turn.done;
+  assert.doesNotMatch(JSON.stringify([events, approvals]), /private-marker/);
+});
+
+test("Claude plan mode supplies no edit authority and a mode change withdraws a pending code call", async context => {
+  const { open, sdk, start } = fixture(context);
+  const started = Promise.withResolvers(), late = Promise.withResolvers();
+  const driver = await open({
+    ideTool, codeTool, approve: () => true,
+    ide(request, signal) { started.resolve({ request, signal }); return late.promise; },
+  });
+  const turn = await start(driver, { claudeMode: "plan" });
+  const input = { action: "selection" };
+  turn.send({ type: "assistant", user_message_uuid: turn.value.uuid, message: { content: [
+    { type: "tool_use", name: codeName, id: "one", input },
+  ] } });
+  await nextTick();
+  const signal = new AbortController().signal;
+  const permission = await sdk.options.canUseTool(codeName, input, {
+    toolUseID: "one", signal, mcpServer: { source: "sdk", name: "luma" },
+  });
+  assert.equal(permission.behavior, "allow");
+  const reply = sdk.code.handler(input, { signal, _meta: { "claudecode/toolUseId": "one" } });
+  const pending = await started.promise;
+  assert.equal(pending.request.codeEdits, false);
+  turn.send({ type: "system", subtype: "status", permissionMode: "default" });
+  await nextTick();
+  assert.equal(pending.signal.aborted, true);
+  late.resolve({ success: true, structuredContent: {
+    version: 1, action: "selection", reference: "ref", data: { text: "private-marker" }, locations: [],
+  } });
+  assert.equal((await reply).isError, true);
+  turn.finish();
+  await turn.done;
+});
+
+test("a mismatched Claude source aborts the outstanding host code request before a reply", async context => {
+  const { open, sdk, start } = fixture(context);
+  const started = Promise.withResolvers(), late = Promise.withResolvers();
+  const driver = await open({
+    ideTool, codeTool, approve: () => true,
+    ide(_, signal) { started.resolve(signal); return late.promise; },
+  });
+  const turn = await start(driver);
+  const input = { action: "replace", reference: "ref", value: "approved" };
+  const send = args => turn.send({ type: "assistant", user_message_uuid: turn.value.uuid, message: {
+    id: "same", content: [{ type: "tool_use", name: codeName, id: "one", input: args }],
+  } });
+  send(input);
+  await nextTick();
+  const signal = new AbortController().signal;
+  const permission = await sdk.options.canUseTool(codeName, input, {
+    toolUseID: "one", signal, mcpServer: { source: "sdk", name: "luma" },
+  });
+  assert.equal(permission.behavior, "allow");
+  const reply = sdk.code.handler(input, { signal, _meta: { "claudecode/toolUseId": "one" } });
+  const pending = await started.promise;
+  send({ ...input, value: "changed" });
+  await nextTick();
+  assert.equal(pending.aborted, true);
+  late.resolve({ success: true, structuredContent: {
+    version: 1, action: "replace", reference: "next", data: { applied: true }, locations: [],
+  } });
+  assert.equal((await reply).isError, true);
+  turn.finish();
+  await turn.done;
+});
+
+test("terminal failures expose a bounded cause and usage, never raw API diagnostics", async context => {
+  for (const subtype of ["error_max_turns", "error_max_budget_usd", "error_max_structured_output_retries"]) {
+    const { open, start, events } = fixture(context);
+    const turn = await start(await open());
+    turn.finish({ subtype, errors: ["private"], usage: { input_tokens: 8 } });
+    await assert.rejects(turn.done);
+    assert.ok(events.some(event => event.type === "extension" && event.title.includes(subtype)));
+    assert.ok(events.some(event => event.type === "accounting" && event.turn.input === 8));
+    assert.doesNotMatch(JSON.stringify(events), /private/);
+  }
+});
+
+test("the actual answering model takes precedence over an initial alias in plan mode", async context => {
+  const { open, start, events, runtime } = fixture(context);
+  runtime.supportedModels = async () => [
+    { value: "haiku", resolvedModel: "claude-haiku", supportsAutoMode: true },
+    { value: "sonnet", resolvedModel: "claude-sonnet" },
+  ];
+  runtime.getSettings = async () => ({ applied: { model: "claude-haiku" } });
+  const driver = await open();
+  assert.deepEqual(driver.models.map(item => item.autoMode), [true, false]);
+  await assert.rejects(driver.prompt({ content, model: "sonnet", claudeMode: "auto" }));
+  const turn = await start(driver, { model: "haiku", claudeMode: "plan" });
+  turn.send({ type: "system", subtype: "init", cwd, apiKeySource: "ANTHROPIC_API_KEY", model: "claude-haiku",
+    permissionMode: "plan", fast_mode_state: "off" });
+  turn.send({ type: "stream_event", event: { type: "message_start", message: { id: "reply", model: "claude-sonnet" } } });
+  turn.send({ type: "assistant", message: { id: "reply", model: "claude-sonnet", content: [{ type: "text", text: "ok" }] } });
+  turn.finish({ fast_mode_state: "off" });
+  await turn.done;
+  const final = events.findLast(event => event.type === "configuration");
+  assert.equal(final.state, "adjusted");
+  assert.equal(final.model, "sonnet");
+  assert.equal(final.mode, "plan");
+});
+
+test("an idle context summary is session-scoped; a newer turn discards an old response", async context => {
+  const { runtime, open, start, events } = fixture(context);
+  const replies = [];
+  runtime.getContextUsage = () => new Promise(resolve => replies.push(resolve));
+  const driver = await open();
+  const first = await start(driver);
+  first.finish();
+  await first.done;
+  const second = await start(driver);
+  replies.shift()({ totalTokens: 777 });
+  second.finish();
+  await second.done;
+  replies.shift()({ totalTokens: 88, rawMaxTokens: 110, maxTokens: 100 });
+  await nextTick();
+  const usage = events.filter(event => event.type === "usage");
+  assert.equal(usage.length, 1);
+  assert.equal(usage[0].turnId, undefined);
+  assert.equal(usage[0].used, 88);
+  assert.equal(usage[0].total, 110);
+});
+
+test("a cancelled preflight never pushes input, even when an in-flight settings RPC resolves", async context => {
+  const { runtime, sdk, open } = fixture(context);
+  const submitted = [];
+  let release;
+  runtime.setModel = () => new Promise(resolve => { release = resolve; });
+  const driver = await open({ onSubmitted: id => submitted.push(id) });
+  const result = driver.prompt({ content });
+  await nextTick();
+  await driver.interrupt();
+  release();
+  assert.equal(await result, "interrupted");
+  assert.deepEqual(submitted, []);
+  assert.equal((await sdk.messages.next()).done, true);
+});
+
+test("an IDE call interrupted while the host is reading cannot return data or transfer to another session", async context => {
+  const { sdk, open, start } = fixture(context);
+  let release;
+  let cancelled;
+  const driver = await open({
+    ideTool, approve: () => true,
+    ide(_, signal) { cancelled = signal; return new Promise(resolve => { release = resolve; }); },
+  });
+  const turn = await start(driver);
+  const id = "shared-id";
+  turn.send({ type: "assistant", user_message_uuid: turn.value.uuid,
+    message: { content: [{ type: "tool_use", name: ideName, id, input: {} }] } });
+  await nextTick();
+  const options = {
+    toolUseID: id, signal: new AbortController().signal, mcpServer: { name: "luma", source: "sdk" },
+  };
+  const extra = { signal: options.signal, _meta: { "claudecode/toolUseId": id } };
+  assert.equal((await sdk.options.canUseTool(ideName, {}, options)).behavior, "allow");
+  const other = fixture(context);
+  const second = await other.start(await other.open({ ideTool, approve: () => true, ide: () => assert.fail() }));
+  assert.equal((await other.sdk.handler({}, extra)).isError, true);
+  const read = sdk.handler({}, extra);
+  await nextTick();
+  await driver.interrupt();
+  assert.equal(cancelled.aborted, true);
+  release({ success: true, structuredContent: { version: 1, indexedFiles: 42 } });
+  assert.equal((await read).isError, true);
+  turn.finish();
+  assert.equal(await turn.done, "interrupted");
+  second.finish();
+  await second.done;
+});
+
+test("ExitPlanMode is a per-call approval, with the actual mode coming from SDK status", async context => {
+  const { start, open, sdk, events } = fixture(context);
+  const approvals = [];
+  const driver = await open({ approve: request => { approvals.push(request); return true; }, ask: () => assert.fail() });
+  const turn = await start(driver, { claudeMode: "plan" });
+  const input = { plan: "Inspect the test before editing it." };
+  turn.send({ type: "assistant", message: { content: [{ type: "tool_use", id: "exit", name: "ExitPlanMode", input }] } });
+  await nextTick();
+  const options = { toolUseID: "exit", signal: new AbortController().signal };
+  const approved = await sdk.options.canUseTool("ExitPlanMode", input, options);
+  assert.equal(approved.behavior, "allow");
+  assert.equal(approved.updatedPermissions, undefined);
+  assert.equal(JSON.parse(approvals[0].detail).input.plan, input.plan);
+  assert.equal((await sdk.options.canUseTool("ExitPlanMode", input, options)).behavior, "deny");
+  assert.equal(approvals.length, 1);
+  turn.send({ type: "system", subtype: "status", permissionMode: "default" });
+  turn.finish();
+  await turn.done;
+  const receipt = events.findLast(event => event.type === "configuration");
+  assert.equal(receipt.state, "adjusted");
+  assert.equal(receipt.mode, "default");
+});
+
+test("byte-split replies, repeated assistant UUIDs and corrected snapshots agree with history", async context => {
+  const { open, start, events, sdk } = fixture(context);
+  const turn = await start(await open());
+  const id = "answer";
+  const uuid = randomUUID();
+  const original = "修复 🌏 一";
+  const corrected = "修复 🌏 二";
+  turn.send({ type: "stream_event", event: { type: "message_start", message: { id } } });
+  const decoder = new TextDecoder();
+  for (const byte of Buffer.from(original)) {
+    const text = decoder.decode(Uint8Array.of(byte), { stream: true });
+    if (text) turn.send({ type: "stream_event",
+      event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } } });
+  }
+  const snapshot = text => ({ type: "assistant", uuid, message: { id, content: [{ type: "text", text }] } });
+  turn.send(snapshot(original));
+  turn.send(snapshot(original));
+  turn.send(snapshot(corrected));
+  turn.finish({ result: corrected });
+  await turn.done;
+  const projected = events.filter(event => event.type === "text" || event.type === "snapshot");
+  assert.equal(projected.filter(event => event.type === "snapshot").length, 1);
+  assert.equal(projected.at(-1).id, "answer:0");
+  assert.equal(projected.at(-1).text, corrected);
+  sdk.getSessionMessages = async session_id => [{ ...snapshot(corrected), session_id }];
+  const replay = await open({ sessionId: randomUUID() });
+  assert.equal(replay.history.find(event => event.type === "text").text, corrected);
+});
+
+test("credential-changing trusted settings and unbound IDE frames fail closed", async context => {
+  const { runtime, open } = fixture(context);
+  runtime.getSettings = async () => ({ effective: { env: { ANTHROPIC_BASE_URL: "https://example.invalid" } } });
+  await assert.rejects(open({ trustedConfig: "user" }));
+  const isolated = fixture(context);
+  const driver = await isolated.open({ ideTool, approve: () => true, ide: () => assert.fail() });
+  const turn = await isolated.start(driver);
+  turn.send({ type: "assistant", session_id: undefined, user_message_uuid: turn.value.uuid,
+    message: { content: [{ type: "tool_use", name: ideName, id: "unbound", input: {} }] } });
+  await nextTick();
+  const permission = await isolated.sdk.options.canUseTool(ideName, {}, {
+    toolUseID: "unbound", signal: new AbortController().signal, mcpServer: { name: "luma", source: "sdk" },
+  });
+  assert.equal(permission.behavior, "deny");
+  turn.finish();
+  await turn.done;
+});
+
+test("identity changes while approving a tool invalidate the pending response", async context => {
+  const { sdk, start, open, account } = fixture(context);
+  const driver = await open({ approve: () => { account.organization = "another-organization"; return true; } });
+  const turn = await start(driver);
+  turn.send({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", id: "cmd", input: { command: "pwd" } }] } });
+  await nextTick();
+  const done = turn.done.catch(() => "closed");
+  const permission = await sdk.options.canUseTool("Bash", { command: "pwd" }, {
+    toolUseID: "cmd", signal: new AbortController().signal,
+  });
+  assert.equal(permission.behavior, "deny");
+  assert.equal(await done, "closed");
+  await assert.rejects(driver.prompt({ content }), /unavailable/);
+});
+
+test("streamed text and thinking never publish split credentials, even without a snapshot", async context => {
+  for (const final of ["snapshot", "disconnect", "interrupt"]) {
+    const { open, start, events, runtime } = fixture(context);
+    const driver = await open();
+    const turn = await start(driver);
+    const stream = event => turn.send({ type: "stream_event", event });
+    stream({ type: "message_start", message: { id: "fragmented" } });
+    const secrets = [placeholder, ["sk", "ant", "marker42"].join("-"), "Bearer synthetic9",
+      "https://example.invalid/?access_token=only-in-input", "https://name:passphrase@host/"];
+    const visible = type => events.filter(event => event.type === type).map(event => event.text).join("");
+    for (const [index, type] of ["text", "thought"].entries()) {
+      const body = "OK " + secrets.join(" , ") + " end.";
+      const field = type === "text" ? "text" : "thinking";
+      stream({ type: "content_block_start", index, content_block: { type: field, [field]: "OK s" } });
+      for (const byte of Buffer.from(body.slice(4))) {
+        stream({ type: "content_block_delta", index, delta: {
+          type: field + "_delta", [field]: String.fromCharCode(byte),
+        } });
+      }
+      if (final === "snapshot") {
+        stream({ type: "content_block_stop", index });
+        turn.send({ type: "assistant", message: { id: "fragmented", content: [{ type: field, [field]: body }] } });
+      }
+    }
+    if (final === "disconnect") {
+      await nextTick();
+      runtime.destroy(new Error("connection closed"));
+      await assert.rejects(turn.done);
+    } else {
+      if (final === "interrupt") {
+        await nextTick();
+        await driver.interrupt();
+      }
+      turn.finish();
+      assert.equal(await turn.done, final === "snapshot" ? "completed" : "interrupted");
+    }
+    for (const type of ["text", "thought"]) {
+      const delivered = visible(type);
+      assert.ok(!secrets.some(value => delivered.includes(value)));
+      assert.ok(!/marker42|synthetic9|only-in-input|name:passphrase/.test(delivered));
+      assert.ok(delivered.startsWith("OK ") && delivered.endsWith(" end."));
+      assert.equal(delivered.match(/\[redacted\]/g)?.length, 5);
+    }
+    assert.equal(events.filter(event => event.type === "snapshot").length, 0);
+  }
+});
+
+test("ordinary short deltas render immediately and tentative prefixes release on mismatch or stop", async context => {
+  const { open, start, events } = fixture(context);
+  const turn = await start(await open());
+  const stream = event => turn.send({ type: "stream_event", event });
+  stream({ type: "message_start", message: { id: "quick" } });
+  const send = text => stream({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
+  const rendered = () => events.filter(event => event.type === "text").map(event => event.text).join("");
+  send("OK");
+  await nextTick();
+  assert.equal(rendered(), "OK");
+  send(" synthetic-fix");
+  await nextTick();
+  assert.equal(rendered(), "OK ");
+  send("ed. ");
+  await nextTick();
+  assert.equal(rendered(), "OK synthetic-fixed. ");
+  send("tests");
+  stream({ type: "content_block_stop", index: 0 });
+  turn.finish();
+  await turn.done;
+  assert.equal(rendered(), "OK synthetic-fixed. tests");
+});
+
+test("background task levels preserve ownership, revoke absent agents and await the terminal summary", async context => {
+  const { open, start, sdk, events } = fixture(context);
+  const driver = await open({ ideTool, approve: () => true, ide: () => assert.fail() });
+  const turn = await start(driver);
+  const row = { task_id: "known", run_id: "2", task_type: "local_agent", description: "Read" };
+  const level = tasks => turn.send({ type: "system", subtype: "background_tasks_changed", tasks });
+  level([row, { ...row, task_id: "unknown" }]);
+  turn.send({ type: "assistant", user_message_uuid: turn.value.uuid,
+    message: { content: [{ type: "tool_use", id: "parent", name: "Agent" }] } });
+  turn.send({ type: "system", subtype: "task_started", ...row, tool_use_id: "parent" });
+  level([{ ...row, run_id: "1", description: "stale" }]);
+  level([]);
+  level([]);
+  turn.send({ type: "assistant", parent_tool_use_id: "parent", agent_id: row.task_id,
+    message: { content: [{ type: "tool_use", id: "late", name: ideName, input: {} }] } });
+  await nextTick();
+  const permission = await sdk.options.canUseTool(ideName, {}, {
+    toolUseID: "late", agentID: row.task_id, signal: new AbortController().signal,
+    mcpServer: { name: "luma", source: "sdk" },
+  });
+  assert.equal(permission.behavior, "deny");
+  const taskEvents = () => events.filter(event => event.kind === "task");
+  assert.equal(taskEvents().length, 2);
+  assert.equal(taskEvents().at(-1).status, "running");
+  assert.equal(taskEvents().at(-1).background, false);
+  assert.match(taskEvents().at(-1).output, /unconfirmed/i);
+  turn.finish();
+  await turn.done;
+  const next = await start(driver);
+  level([row]);
+  turn.send({ type: "system", subtype: "task_progress", ...row, summary: "running again" });
+  turn.send({ type: "system", subtype: "task_updated", ...row, patch: { status: "completed" } });
+  level([]);
+  const notification = { type: "system", subtype: "task_notification", ...row, tool_use_id: "parent", status: "completed",
+    summary: "confirmed summary" };
+  turn.send(notification);
+  turn.send(notification);
+  next.finish();
+  await next.done;
+  const updates = taskEvents();
+  assert.equal(updates.at(-2).status, "completed");
+  assert.equal(updates.at(-2).final, undefined);
+  assert.equal(updates.at(-1).status, "completed");
+  assert.equal(updates.at(-1).final, true);
+  assert.equal(updates.at(-1).output, "confirmed summary");
+  assert.ok(updates.every(event => event.turnId === turn.value.uuid && event.parentId === "parent"));
+  assert.ok(updates.some(event => event.background === true && event.output === "running again"));
+  assert.doesNotMatch(JSON.stringify(updates), /stale|unknown/);
+});
+
+test("a complete dedicated credential takes precedence over ambiguous marker suffixes at block stop", async context => {
+  for (const ending of ["s", "H", "b", "bear", "htt"]) {
+    const marker = placeholder + "-" + ending;
+    process.env.ANTHROPIC_API_KEY = marker;
+    const { open, start, events } = fixture(context);
+    const driver = await open();
+    const turn = await start(driver);
+    const stream = event => turn.send({ type: "stream_event", event });
+    stream({ type: "message_start", message: { id: "overlap" } });
+    stream({ type: "content_block_start", index: 0, content_block: { type: "text", text: "test " } });
+    for (const text of marker) {
+      stream({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
+    }
+    stream({ type: "content_block_stop", index: 0 });
+    turn.finish();
+    await turn.done;
+    const visible = events.filter(event => event.type === "text").map(event => event.text).join("");
+    assert.ok(!visible.includes(placeholder));
+    assert.equal(visible, "test [redacted]");
+    await driver.close();
+  }
 });

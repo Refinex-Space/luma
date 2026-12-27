@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { appendFileSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const scenario = process.argv[2];
@@ -6,6 +7,7 @@ const cwd = process.cwd();
 const send = value => process.stdout.write(JSON.stringify(value) + "\n");
 let initialized = false;
 let accountReads = 0;
+let quotaReads = 0;
 let turn = 0;
 let threadId = "thread-1";
 let turnId;
@@ -21,9 +23,13 @@ for await (const line of createInterface({ input: process.stdin })) {
   const reply = result => send({ id, result });
   if (method === "initialize") {
     assert.equal(params.clientInfo.name, "luma");
-    assert.equal(params.capabilities.experimentalApi, scenario !== "login-only");
+    if (scenario === "stable" && params.capabilities.experimentalApi) {
+      send({id,error:{code:-32602,message:"unsupported capabilities"}});
+      continue;
+    }
+    assert.equal(params.capabilities.experimentalApi, !["login-only","stable"].includes(scenario));
     assert.equal(params.capabilities.requestAttestation, false);
-    reply({ userAgent: scenario === "sample-old" ? "luma/0.163.0 fixture" : scenario === "sample-legacy" ? "luma/0.164.0 fixture" : "luma/0.177.3 fixture" });
+    reply({ userAgent: ["recover-write","stable","plan-mode","ide-calls"].includes(scenario) ? "luma/0.179.0 fixture" : scenario === "sample-old" ? "luma/0.163.0 fixture" : scenario === "sample-legacy" ? "luma/0.164.0 fixture" : "luma/0.177.3 fixture" });
     continue;
   }
   if (method === "initialized") {
@@ -32,6 +38,17 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   assert(initialized);
   switch (method) {
+    case "account/rateLimits/read":
+      if (scenario === "catalog") {
+        assert.equal(params.threadId,threadId);
+        reply({ordinaryUsageAllowed:true,rateLimitsByLimitId:{
+          codex:{limitId:"codex",primary:{usedPercent:30+(++quotaReads),windowDurationMins:300}},
+          more:{limitId:"more",primary:{usedPercent:85,windowDurationMins:300}},
+        }});
+        break;
+      }
+      reply({});
+      break;
     case "account/read":
       accountReads++;
       reply({ account: scenario === "logged-out" ? null : {
@@ -70,7 +87,25 @@ for await (const line of createInterface({ input: process.stdin })) {
       notify("item/completed",{item:{type:"contextCompaction",id:"compaction"}});
       notify("turn/completed",{turn:{id:turnId,status:"completed"}});
       break;
+    case "thread/items/list": {
+      assert.equal(scenario, "recover-write");
+      assert.equal(params.turnId, "write");
+      assert.equal(params.sortDirection, "asc");
+      const item = params.cursor
+        ? { type:"fileChange", id:"change", status:"completed", changes:[
+            {path:"Order.java",kind:{type:"update"},diff:"+Order"},
+            {path:"Test.java",kind:{type:"add"},diff:"+Test"},
+          ] }
+        : { type:"userMessage",id:"input",content:[{type:"text",text:"question"}] };
+      reply({data:[{turnId:"write", item}],nextCursor:params.cursor?null:"p2"});
+      break;
+    }
     case "thread/turns/list":
+      if (scenario === "recover-write") {
+        assert.equal(readFileSync(process.argv[3], "utf8"), "write\n");
+        reply({data:[{id:"write",status:"completed",itemsView:"summary",items:[]}]});
+        break;
+      }
       if (scenario === "paged-media") {
         assert.equal(params.itemsView, "full");
         assert.equal(params.sortDirection, "asc");
@@ -83,6 +118,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.equal(scenario, "settle");
       assert.deepEqual(params, {threadId, sortDirection:"desc", limit:1, itemsView:"notLoaded"});
       reply({data:[{id:turnId,status:recovered[turn-1],completedAt:123,items:[]}]});
+      break;
+    case "thread/list":
+      assert.equal(params.currentAccountOnly,true);
+      assert.deepEqual(params.includedThreadIds,["thread-1"]);
+      reply({data:scenario==="foreign-account"?[]:[{id:"thread-1",cwd,modelProvider:"openai"}]});
       break;
     case "thread/read":
       if (scenario === "slow-read") break;
@@ -117,6 +157,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "thread/fork":
     case "thread/resume": {
       assert.equal(params.modelProvider, "openai");
+      if (scenario === "stable") {
+        assert.equal(params.dynamicTools, undefined);
+        assert.equal(params.historyMode, undefined);
+      }
+      if (scenario === "recover-write" && method === "thread/resume") {
+        assert.equal(params.excludeTurns, true);
+        assert.equal(params.dynamicTools, undefined);
+      }
       assert.equal(params.cwd, cwd);
       assert.equal(params.approvalPolicy, "on-request");
       assert.equal(params.sandbox, "read-only");
@@ -217,6 +265,65 @@ for await (const line of createInterface({ input: process.stdin })) {
         notify("turn/completed",{turn:{id:"second",status:"completed"}});
         break;
       }
+      if (scenario === "recover-write") {
+        turnId="write";
+        reply({turn:{id:turnId,status:"inProgress"}});
+        appendFileSync(process.argv[3], "write\n");
+        notify("item/commandExecution/requestApproval", {kind:"command",itemId:"after-write",command:"check",cwd}, 7);
+        process.exitCode=1;
+        process.stdin.destroy();
+        break;
+      }
+      if (scenario === "plan-mode") {
+        turnId = "plan-" + ++turn;
+        assert.equal(params.collaborationMode.mode, turn === 1 ? "plan" : "default");
+        assert.equal(params.input[0].text, "question");
+        reply({turn:{id:turnId,status:"inProgress"}});
+        if (turn===1) {
+          notify("item/plan/delta",{ itemId:"body",delta:"start"});
+          notify("item/completed",{ item:{id:"body",type:"plan",text:"start and finish"}});
+          notify("turn/plan/updated",{explanation:"scope",plan:[{step:"Review",status:"completed"}]});
+        }
+        notify("turn/completed",{turn:{id:turnId,status:"completed"}});
+        break;
+      }
+      if (scenario === "ide-calls") {
+        turnId="read";
+        reply({turn:{id:turnId,status:"inProgress"}});
+        notify("item/tool/call",{tool:"luma_project_overview_v1",arguments:{},callId:"abc"},71);
+        notify("item/tool/call",{tool:"luma_project_overview_v1",arguments:{},callId:"abc"},72);
+        break;
+      }
+      if (scenario === "early-resolved") {
+        turnId="early";
+        notify("item/commandExecution/requestApproval", {kind:"command",itemId:"tool",command:"pwd",cwd}, 55);
+        send({method:"serverRequest/resolved",params:{threadId,requestId:55}});
+        reply({turn:{id:turnId,status:"inProgress"}});
+        notify("turn/completed",{turn:{id:turnId,status:"completed"}});
+        break;
+      }
+      if (scenario === "early-stop" || scenario === "slow-ui") {
+        turnId = "turn-" + ++turn;
+        if (scenario === "early-stop" && turn === 1) await new Promise(resolve => setTimeout(resolve, 80));
+        reply({turn:{id:turnId,status:"inProgress"}});
+        if (scenario === "slow-ui") {
+          for (let i=0; i<800; ++i) notify("item/agentMessage/delta", { itemId: "stream", delta: "x" });
+          notify("item/tool/requestUserInput", {itemId:"q",questions:[{id:"choice",header:"Mode",question:"Continue?",options:[{label:"Yes",description:"Continue"}]}]}, 55);
+        } else if (turn===2) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+          notify("turn/completed",{turn:{id:turnId,status:"completed"}});
+        }
+        break;
+      }
+      if (scenario==="move") {
+        turnId="move";
+        reply({turn:{id:turnId,status:"inProgress"}});
+        const change=move_path=>({path:"Order.java",kind:{type:"update",move_path},diff:"+same"});
+        notify("item/started",{item:{type:"fileChange",id:"patch",changes:[change("old.java")]}});
+        notify("item/fileChange/requestApproval",{itemId:"patch",reason:"Move"},"preview");
+        notify("item/fileChange/patchUpdated",{itemId:"patch",changes:[change("new.java")]});
+        break;
+      }
       if (scenario === "delayed-stop") {
         turnId = "turn-" + ++turn;
         assert.equal(params.input[0].text, turn===1 ? "question" : "followup");
@@ -283,6 +390,13 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({});
       break;
     case undefined:
+      if (scenario === "ide-calls") {
+        if (id===72) {assert.equal(result.success,false);break;}
+        assert.equal(id,71);
+        assert.equal(result.success,false);
+        notify("turn/completed",{turn:{id:turnId,status:"completed"}});
+        break;
+      }
       if (id === "preview") {
         assert.equal(result.decision, "decline");
         notify("turn/completed",{turn:{id:turnId,status:"completed"}});

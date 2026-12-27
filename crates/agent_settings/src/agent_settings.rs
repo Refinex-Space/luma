@@ -1,42 +1,25 @@
-mod agent_profile;
 mod git_prompt;
 mod user_agents_md;
 
-use std::cmp::Ordering::{Equal, Greater, Less};
-use std::fmt;
-use std::path::{Component, Path};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-use anyhow::Context as _;
-use collections::{HashSet, IndexMap};
+use collections::HashSet;
 use fs::Fs;
 use futures::channel::oneshot;
 use gpui::{App, Pixels, SharedString, px};
 use language_model::LanguageModel;
 use project::DisableAiSettings;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use settings::{
     DockPosition, DockSide, IntoGpui, LanguageModelParameters, LanguageModelSelection,
     NotifyWhenAgentWaiting, PlaySoundWhenAgentDone, RegisterSetting, Settings, SettingsContent,
     SettingsStore, SidebarDockPosition, SidebarSide, ThinkingBlockDisplay, ToolPermissionMode,
     update_settings_file, update_settings_file_with_completion,
 };
-use util::ResultExt as _;
 
-/// Default size in bytes of a terminal tool command's output sent to the agent
-/// when no head/tail line selection was requested. Overridable via the
-/// `terminal_output_limit_bytes` agent setting.
-pub const DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES: u64 = 16 * 1024;
-
-pub use crate::agent_profile::*;
 pub use crate::git_prompt::{GitGenerationSettings, GitPromptKind};
 pub use crate::user_agents_md::{UserAgentsMd, UserAgentsMdState, init as init_user_agents_md};
 
-pub const SUMMARIZE_THREAD_PROMPT: &str = include_str!("prompts/summarize_thread_prompt.txt");
-pub const SUMMARIZE_THREAD_DETAILED_PROMPT: &str =
-    include_str!("prompts/summarize_thread_detailed_prompt.txt");
-pub const COMPACTION_PROMPT: &str = include_str!("prompts/compaction_prompt.txt");
+pub const CHAT_APPEARANCE_SETTINGS_PATH: &str = "agent.chat_appearance";
 
 /// Bounds on the width of the threads list. They constrain the configured
 /// default as well as the width the user drags to, so that no width the sidebar
@@ -168,68 +151,6 @@ impl WindowLayout {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum AutoCompactThreshold {
-    /// Compact once the context window is at least this full, as a fraction in
-    /// the range `(0.0, 1.0]`.
-    Percentage(f64),
-    /// Compact once at least this many tokens have been used.
-    TokensUsed(u64),
-    /// Compact once fewer than this many tokens remain in the context window.
-    TokensRemaining(u64),
-}
-
-impl AutoCompactThreshold {
-    /// The threshold used when none is configured, or when the configured value
-    /// is invalid (90% of the context window).
-    pub const DEFAULT: Self = Self::Percentage(0.9);
-}
-
-impl fmt::Display for AutoCompactThreshold {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Percentage(percent) => write!(formatter, "{}%", percent * 100.0),
-            Self::TokensUsed(tokens) => write!(formatter, "{tokens}"),
-            Self::TokensRemaining(tokens) => write!(formatter, "-{tokens}"),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AutoCompactSettings {
-    pub enabled: bool,
-    pub threshold: AutoCompactThreshold,
-}
-
-fn parse_auto_compact_threshold(raw: &str) -> anyhow::Result<AutoCompactThreshold> {
-    let trimmed = raw.trim();
-    if let Some(percent) = trimmed.strip_suffix('%') {
-        let value: f64 = percent
-            .trim_end()
-            .parse()
-            .with_context(|| format!("invalid auto_compact threshold percentage {raw:?}"))?;
-        anyhow::ensure!(
-            value > 0.0 && value <= 100.0,
-            "auto_compact threshold percentage must be between 0% and 100%, got {raw:?}"
-        );
-        Ok(AutoCompactThreshold::Percentage(value / 100.0))
-    } else {
-        let tokens: i64 = trimmed.parse().with_context(|| {
-            format!(
-                "invalid auto_compact threshold {raw:?}; \
-                 expected a percentage like \"90%\" or an integer number of tokens"
-            )
-        })?;
-        match tokens.cmp(&0) {
-            Greater => Ok(AutoCompactThreshold::TokensUsed(tokens as u64)),
-            Less => Ok(AutoCompactThreshold::TokensRemaining(tokens.unsigned_abs())),
-            Equal => {
-                anyhow::bail!("auto_compact threshold of 0 is not valid")
-            }
-        }
-    }
-}
-
 #[derive(Clone, Debug, RegisterSetting)]
 pub struct AgentSettings {
     pub enabled: bool,
@@ -241,8 +162,8 @@ pub struct AgentSettings {
     pub default_width: Pixels,
     pub default_height: Pixels,
     pub max_content_width: Option<Pixels>,
+    pub workspace_content_width: Pixels,
     pub default_model: Option<LanguageModelSelection>,
-    pub subagent_model: Option<LanguageModelSelection>,
     pub prompt_enhancer_model: Option<LanguageModelSelection>,
     pub prompt_enhancer_context: bool,
     pub prompt_predictions: settings::PromptPredictionSettings,
@@ -250,17 +171,13 @@ pub struct AgentSettings {
     pub commit_message_include_project_rules: bool,
     pub commit_message_instructions: Option<String>,
     pub thread_summary_model: Option<LanguageModelSelection>,
-    pub compaction_model: Option<LanguageModelSelection>,
     pub favorite_models: Vec<LanguageModelSelection>,
-    pub default_profile: AgentProfileId,
-    pub profiles: IndexMap<AgentProfileId, AgentProfileSettings>,
 
     pub notify_when_agent_waiting: NotifyWhenAgentWaiting,
     pub play_sound_when_agent_done: PlaySoundWhenAgentDone,
     pub prevent_idle_sleep: bool,
     pub single_file_review: bool,
     pub model_parameters: Vec<LanguageModelParameters>,
-    pub auto_compact: AutoCompactSettings,
     pub enable_feedback: bool,
     pub expand_edit_card: bool,
     pub expand_terminal_card: bool,
@@ -272,10 +189,8 @@ pub struct AgentSettings {
     pub show_turn_stats: bool,
     pub auto_load_images: bool,
     pub show_merge_conflict_indicator: bool,
-    pub auto_generate_thread_titles: bool,
     pub tool_permissions: ToolPermissions,
     pub sandbox_permissions: SandboxPermissions,
-    pub terminal_output_limit_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -368,6 +283,16 @@ pub fn language_model_to_selection(
 }
 
 impl AgentSettings {
+    pub fn content_width(&self, agent_workspace: bool) -> Option<Pixels> {
+        self.max_content_width.map(|panel| {
+            if agent_workspace {
+                self.workspace_content_width
+            } else {
+                panel
+            }
+        })
+    }
+
     pub fn get_layout(cx: &App) -> WindowLayout {
         let store = cx.global::<SettingsStore>();
         let merged = store.merged_settings();
@@ -429,68 +354,15 @@ impl AgentSettings {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct AgentProfileId(pub Arc<str>);
-
-impl AgentProfileId {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for AgentProfileId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl Default for AgentProfileId {
-    fn default() -> Self {
-        Self("write".into())
-    }
-}
-
-/// Persistent "allow always" sandbox grants for agent-run terminal commands.
-///
-/// Coverage decisions for these grants are made in
-/// `agent::sandboxing::ThreadSandboxGrants::covers_with_persistent`, which
-/// combines them with the in-memory per-thread grants. `write_paths` are
-/// stored as minimal, lexically-normalized subtrees (see
-/// [`compile_sandbox_permissions`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxPermissions {
-    /// Allow sandboxed commands to reach any host over the network.
-    pub allow_all_hosts: bool,
-    /// Hosts sandboxed commands may always reach, in canonical form (exact
-    /// hostnames or leading-`*.` subdomain wildcards). Parsed/validated where
-    /// consumed (`agent::sandboxing`).
-    pub network_hosts: Vec<String>,
-    pub allow_fs_write_all: bool,
-    /// Persistently run agent terminal commands outside the OS sandbox. This is
-    /// the model-facing "off switch": when set, the sandboxed terminal tool is
-    /// not exposed and the system prompt omits the sandbox section, so the
-    /// model uses the plain `terminal` tool. Distinct from the model-requested
-    /// `unsandboxed: true` escape approved "once" or "for this thread", which
-    /// keeps the sandboxed tool/prompt in place — see `agent::sandboxing`.
-    pub allow_unsandboxed: bool,
-    /// Directory subtree grants, each paired with the canonical
-    /// (symlink-resolved) target established when the grant was approved.
-    pub write_paths: Vec<settings::GrantedWritePath>,
-    /// Whether sandbox escalation prompts warn about domains or write paths
-    /// that contain potentially confusable Unicode characters (homoglyphs,
-    /// invisible characters, or bidirectional overrides). Enabled by default.
+    /// Warn before approving domains and paths with confusable characters.
     pub warn_confusable_unicode: bool,
 }
 
 impl Default for SandboxPermissions {
     fn default() -> Self {
         Self {
-            allow_all_hosts: false,
-            network_hosts: Vec::new(),
-            allow_fs_write_all: false,
-            allow_unsandboxed: false,
-            write_paths: Vec::new(),
-            // The confusable-Unicode warning is a safety net, so it defaults on.
             warn_confusable_unicode: true,
         }
     }
@@ -578,217 +450,18 @@ impl CompiledRegex {
     }
 }
 
-pub const HARDCODED_SECURITY_DENIAL_MESSAGE: &str = "Blocked by built-in security rule. This operation is considered too \
-     harmful to be allowed, and cannot be overridden by settings.";
-
-/// Security rules that are always enforced and cannot be overridden by any setting.
-/// These protect against catastrophic operations like wiping filesystems.
-pub struct HardcodedSecurityRules {
-    pub terminal_deny: Vec<CompiledRegex>,
-}
-
-pub static HARDCODED_SECURITY_RULES: LazyLock<HardcodedSecurityRules> = LazyLock::new(|| {
-    const FLAGS: &str = r"(--[a-zA-Z0-9][-a-zA-Z0-9_]*(=[^\s]*)?\s+|-[a-zA-Z]+\s+)*";
-    const TRAILING_FLAGS: &str = r"(\s+--[a-zA-Z0-9][-a-zA-Z0-9_]*(=[^\s]*)?|\s+-[a-zA-Z]+)*\s*";
-
-    HardcodedSecurityRules {
-        terminal_deny: vec![
-            // Recursive deletion of root - "rm -rf /", "rm -rf /*"
-            CompiledRegex::new(
-                &format!(r"\brm\s+{FLAGS}(--\s+)?/\*?{TRAILING_FLAGS}$"),
-                false,
-            )
-            .expect("hardcoded regex should compile"),
-            // Recursive deletion of home via tilde - "rm -rf ~", "rm -rf ~/"
-            CompiledRegex::new(
-                &format!(r"\brm\s+{FLAGS}(--\s+)?~/?\*?{TRAILING_FLAGS}$"),
-                false,
-            )
-            .expect("hardcoded regex should compile"),
-            // Recursive deletion of home via env var - "rm -rf $HOME", "rm -rf ${HOME}"
-            CompiledRegex::new(
-                &format!(r"\brm\s+{FLAGS}(--\s+)?(\$HOME|\$\{{HOME\}})/?(\*)?{TRAILING_FLAGS}$"),
-                false,
-            )
-            .expect("hardcoded regex should compile"),
-            // Recursive deletion of current directory - "rm -rf .", "rm -rf ./"
-            CompiledRegex::new(
-                &format!(r"\brm\s+{FLAGS}(--\s+)?\./?\*?{TRAILING_FLAGS}$"),
-                false,
-            )
-            .expect("hardcoded regex should compile"),
-            // Recursive deletion of parent directory - "rm -rf ..", "rm -rf ../"
-            CompiledRegex::new(
-                &format!(r"\brm\s+{FLAGS}(--\s+)?\.\./?\*?{TRAILING_FLAGS}$"),
-                false,
-            )
-            .expect("hardcoded regex should compile"),
-        ],
-    }
-});
-
-/// Checks if input matches any hardcoded security rules that cannot be bypassed.
-/// Returns the denial reason string if blocked, None otherwise.
-///
-/// `terminal_tool_name` should be the tool name used for the terminal tool
-/// (e.g. `"terminal"`). `extracted_commands` can optionally provide parsed
-/// sub-commands for chained command checking; callers with access to a shell
-/// parser should extract sub-commands and pass them here.
-pub fn check_hardcoded_security_rules(
-    tool_name: &str,
-    terminal_tool_name: &str,
-    input: &str,
-    extracted_commands: Option<&[String]>,
-) -> Option<String> {
-    if tool_name != terminal_tool_name {
-        return None;
-    }
-
-    let rules = &*HARDCODED_SECURITY_RULES;
-    let terminal_patterns = &rules.terminal_deny;
-
-    if matches_hardcoded_patterns(input, terminal_patterns) {
-        return Some(HARDCODED_SECURITY_DENIAL_MESSAGE.into());
-    }
-
-    if let Some(commands) = extracted_commands {
-        for command in commands {
-            if matches_hardcoded_patterns(command, terminal_patterns) {
-                return Some(HARDCODED_SECURITY_DENIAL_MESSAGE.into());
-            }
-        }
-    }
-
-    None
-}
-
-fn matches_hardcoded_patterns(command: &str, patterns: &[CompiledRegex]) -> bool {
-    for pattern in patterns {
-        if pattern.is_match(command) {
-            return true;
-        }
-    }
-
-    for expanded in expand_rm_to_single_path_commands(command) {
-        for pattern in patterns {
-            if pattern.is_match(&expanded) {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
-fn expand_rm_to_single_path_commands(command: &str) -> Vec<String> {
-    let trimmed = command.trim();
-
-    let first_token = trimmed.split_whitespace().next();
-    if !first_token.is_some_and(|t| t.eq_ignore_ascii_case("rm")) {
-        return vec![];
-    }
-
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-    let mut flags = Vec::new();
-    let mut paths = Vec::new();
-    let mut past_double_dash = false;
-
-    for part in parts.iter().skip(1) {
-        if !past_double_dash && *part == "--" {
-            past_double_dash = true;
-            flags.push(*part);
-            continue;
-        }
-        if !past_double_dash && part.starts_with('-') {
-            flags.push(*part);
-        } else {
-            paths.push(*part);
-        }
-    }
-
-    let flags_str = if flags.is_empty() {
-        String::new()
-    } else {
-        format!("{} ", flags.join(" "))
-    };
-
-    let mut results = Vec::new();
-    for path in &paths {
-        if path.starts_with('$') {
-            let home_prefix = if path.starts_with("${HOME}") {
-                Some("${HOME}")
-            } else if path.starts_with("$HOME") {
-                Some("$HOME")
-            } else {
-                None
-            };
-
-            if let Some(prefix) = home_prefix {
-                let suffix = &path[prefix.len()..];
-                if suffix.is_empty() {
-                    results.push(format!("rm {flags_str}{path}"));
-                } else if suffix.starts_with('/') {
-                    let normalized_suffix = normalize_path(suffix);
-                    let reconstructed = if normalized_suffix == "/" {
-                        prefix.to_string()
-                    } else {
-                        format!("{prefix}{normalized_suffix}")
-                    };
-                    results.push(format!("rm {flags_str}{reconstructed}"));
-                } else {
-                    results.push(format!("rm {flags_str}{path}"));
-                }
-            } else {
-                results.push(format!("rm {flags_str}{path}"));
-            }
-            continue;
-        }
-
-        let mut normalized = normalize_path(path);
-        if normalized.is_empty() && !Path::new(path).has_root() {
-            normalized = ".".to_string();
-        }
-
-        results.push(format!("rm {flags_str}{normalized}"));
-    }
-
-    results
-}
-
-pub fn normalize_path(raw: &str) -> String {
-    let is_absolute = Path::new(raw).has_root();
-    let mut components: Vec<&str> = Vec::new();
-    for component in Path::new(raw).components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if components.last() == Some(&"..") {
-                    components.push("..");
-                } else if !components.is_empty() {
-                    components.pop();
-                } else if !is_absolute {
-                    components.push("..");
-                }
-            }
-            Component::Normal(segment) => {
-                if let Some(s) = segment.to_str() {
-                    components.push(s);
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => {}
-        }
-    }
-    let joined = components.join("/");
-    if is_absolute {
-        format!("/{joined}")
-    } else {
-        joined
-    }
-}
-
 impl Settings for AgentSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
-        let agent = content.agent.clone().unwrap();
+        let mut agent = content.agent.clone().unwrap();
+        let mut tool_permissions = compile_tool_permissions(agent.tool_permissions.take());
+        for tool in agent.disabled_ide_tools_from_legacy_profile() {
+            // Both allow and confirm patterns outrank the per-tool default.
+            // A disabled tool must stay denied even with a matching pattern.
+            let rules = tool_permissions.tools.entry(Arc::from(tool)).or_default();
+            rules.default = Some(ToolPermissionMode::Deny);
+            rules.always_allow.clear();
+            rules.always_confirm.clear();
+        }
         let threads_sidebar = agent.threads_sidebar.unwrap();
         Self {
             enabled: agent.enabled.unwrap(),
@@ -808,14 +481,17 @@ impl Settings for AgentSettings {
             },
             default_width: agent.default_width.unwrap().into_gpui(),
             default_height: agent.default_height.unwrap().into_gpui(),
-            max_content_width: if agent.limit_content_width.unwrap() {
-                Some(agent.max_content_width.unwrap().into_gpui())
-            } else {
-                None
-            },
+            max_content_width: agent
+                .limit_content_width
+                .unwrap()
+                .then(|| agent.max_content_width.unwrap().into_gpui().max(px(320.))),
+            workspace_content_width: agent
+                .workspace_content_width
+                .unwrap()
+                .into_gpui()
+                .max(px(320.)),
             flexible: agent.flexible.unwrap(),
-            default_model: Some(agent.default_model.unwrap()),
-            subagent_model: agent.subagent_model,
+            default_model: agent.default_model,
             prompt_enhancer_model: agent.prompt_enhancer_model,
             prompt_predictions: agent.prompt_predictions.unwrap_or_default(),
             prompt_enhancer_context: agent.prompt_enhancer_context.unwrap_or(true),
@@ -825,31 +501,12 @@ impl Settings for AgentSettings {
             commit_message_model: agent.commit_message_model,
             commit_message_instructions: agent.commit_message_instructions,
             thread_summary_model: agent.thread_summary_model,
-            compaction_model: agent.compaction_model,
             favorite_models: agent.favorite_models,
-            default_profile: AgentProfileId(agent.default_profile.unwrap()),
-            profiles: agent
-                .profiles
-                .unwrap()
-                .into_iter()
-                .map(|(key, val)| (AgentProfileId(key), val.into()))
-                .collect(),
-
             notify_when_agent_waiting: agent.notify_when_agent_waiting.unwrap(),
             play_sound_when_agent_done: agent.play_sound_when_agent_done.unwrap_or_default(),
             prevent_idle_sleep: agent.prevent_idle_sleep.unwrap(),
             single_file_review: agent.single_file_review.unwrap(),
             model_parameters: agent.model_parameters,
-            auto_compact: {
-                let auto_compact = agent.auto_compact.unwrap();
-                let threshold = parse_auto_compact_threshold(&auto_compact.threshold.unwrap().0)
-                    .log_err()
-                    .unwrap_or(AutoCompactThreshold::DEFAULT);
-                AutoCompactSettings {
-                    enabled: auto_compact.enabled.unwrap(),
-                    threshold,
-                }
-            },
             enable_feedback: agent.enable_feedback.unwrap(),
             expand_edit_card: agent.expand_edit_card.unwrap(),
             expand_terminal_card: agent.expand_terminal_card.unwrap(),
@@ -863,12 +520,8 @@ impl Settings for AgentSettings {
             show_turn_stats: agent.show_turn_stats.unwrap(),
             auto_load_images: agent.auto_load_images.unwrap_or(true),
             show_merge_conflict_indicator: agent.show_merge_conflict_indicator.unwrap(),
-            auto_generate_thread_titles: agent.auto_generate_thread_titles.unwrap(),
-            tool_permissions: compile_tool_permissions(agent.tool_permissions),
+            tool_permissions,
             sandbox_permissions: compile_sandbox_permissions(agent.sandbox_permissions),
-            terminal_output_limit_bytes: agent
-                .terminal_output_limit_bytes
-                .unwrap_or(DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES),
         }
     }
 }
@@ -876,70 +529,11 @@ impl Settings for AgentSettings {
 fn compile_sandbox_permissions(
     content: Option<settings::SandboxPermissionsContent>,
 ) -> SandboxPermissions {
-    let Some(content) = content else {
-        return SandboxPermissions::default();
-    };
-
-    let mut write_paths: Vec<settings::GrantedWritePath> = Vec::new();
-    for entry in content.write_paths.map(|paths| paths.0).unwrap_or_default() {
-        // Normalize away `..`/`.` before storing, since coverage checks are
-        // purely lexical; drop entries whose requested (or resolved) path
-        // escapes the filesystem root.
-        let Ok(requested) = util::paths::normalize_lexically(&entry.requested) else {
-            continue;
-        };
-        let granted = match entry.resolved {
-            Some(resolved) => {
-                let Ok(resolved) = util::paths::normalize_lexically(&resolved) else {
-                    continue;
-                };
-                settings::GrantedWritePath::resolved(requested, resolved)
-            }
-            None => settings::GrantedWritePath::from_requested(requested),
-        };
-        insert_granted_subtree(&mut write_paths, granted);
-    }
-
-    let network_hosts = content
-        .network_hosts
-        .map(|hosts| hosts.0)
-        .unwrap_or_default();
-
     SandboxPermissions {
-        allow_all_hosts: content.allow_all_hosts.unwrap_or(false),
-        network_hosts,
-        allow_fs_write_all: content.allow_fs_write_all.unwrap_or(false),
-        allow_unsandboxed: content.allow_unsandboxed.unwrap_or(false),
-        write_paths,
-        warn_confusable_unicode: content.warn_confusable_unicode.unwrap_or(true),
+        warn_confusable_unicode: content
+            .and_then(|settings| settings.warn_confusable_unicode)
+            .unwrap_or(true),
     }
-}
-
-/// Subtree-insert mirroring [`util::paths::insert_subtree`], but over
-/// [`settings::GrantedWritePath`] entries compared by their canonical
-/// (symlink-resolved) grant path — the path actually enforced at write time.
-///
-/// Insertion is a no-op when the new grant's canonical path is already covered
-/// by an existing entry; otherwise the new grant is added and any existing
-/// entries whose canonical path is a descendant of it are pruned. Containment
-/// is purely lexical, so callers should normalize paths first.
-fn insert_granted_subtree(
-    subtrees: &mut Vec<settings::GrantedWritePath>,
-    granted: settings::GrantedWritePath,
-) {
-    if subtrees.iter().any(|existing| {
-        granted
-            .canonical_or_requested()
-            .starts_with(existing.canonical_or_requested())
-    }) {
-        return;
-    }
-    subtrees.retain(|existing| {
-        !existing
-            .canonical_or_requested()
-            .starts_with(granted.canonical_or_requested())
-    });
-    subtrees.push(granted);
 }
 
 fn compile_tool_permissions(content: Option<settings::ToolPermissionsContent>) -> ToolPermissions {
@@ -1042,79 +636,102 @@ mod tests {
     use gpui::{TestAppContext, UpdateGlobal, px};
     use serde_json::json;
     use settings::{ToolPermissionMode, ToolPermissionsContent};
-    use std::path::PathBuf;
 
     #[gpui::test]
-    fn test_terminal_output_limit_bytes_defaults(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let store = SettingsStore::test(cx);
-            cx.set_global(store);
-            let settings = AgentSettings::get_global(cx);
-            assert_eq!(
-                settings.terminal_output_limit_bytes,
-                DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES
-            );
-        });
+    fn auxiliary_models_require_an_explicit_selection(cx: &mut App) {
+        let mut store = SettingsStore::test(cx);
+        let defaults = store.get::<AgentSettings>(None);
+        assert!(defaults.default_model.is_none());
+        assert!(defaults.prompt_enhancer_model.is_none());
+        assert!(defaults.commit_message_model.is_none());
+        assert!(defaults.thread_summary_model.is_none());
+        assert!(defaults.prompt_predictions.model.is_none());
+        store
+            .set_user_settings(
+                r#"{"agent":{
+            "default_model":{"provider":"ollama","model":"local-default"},
+            "thread_summary_model":{"provider":"ollama","model":"summary"},
+            "commit_message_model":{"provider":"ollama","model":"commit"}
+        }}"#,
+                cx,
+            )
+            .expect("independent model choices");
+        let configured = store.get::<AgentSettings>(None);
+        assert_eq!(
+            configured.default_model.as_ref().expect("default").model,
+            "local-default"
+        );
+        assert_eq!(
+            configured
+                .thread_summary_model
+                .as_ref()
+                .expect("summary")
+                .model,
+            "summary"
+        );
+        assert_eq!(
+            configured
+                .commit_message_model
+                .as_ref()
+                .expect("commit")
+                .model,
+            "commit"
+        );
+        assert!(configured.prompt_enhancer_model.is_none());
+        store
+            .set_user_settings("{}", cx)
+            .expect("clear user selection");
+        assert!(store.get::<AgentSettings>(None).default_model.is_none());
     }
 
     #[gpui::test]
-    fn test_terminal_output_limit_bytes_user_override(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let mut store = SettingsStore::test(cx);
-            store.update_user_settings(cx, |content| {
-                let agent = content.agent.get_or_insert_with(Default::default);
-                agent.terminal_output_limit_bytes = Some(4096);
-            });
-            cx.set_global(store);
-            let settings = AgentSettings::get_global(cx);
-            assert_eq!(settings.terminal_output_limit_bytes, 4096);
-        });
-    }
-
-    #[test]
-    fn test_parse_auto_compact_threshold() {
-        use AutoCompactThreshold::*;
-
-        assert_eq!(
-            parse_auto_compact_threshold("90%").unwrap(),
-            Percentage(0.9)
-        );
-        assert_eq!(AutoCompactThreshold::DEFAULT, Percentage(0.9));
-        assert_eq!(
-            parse_auto_compact_threshold("  92.5% ").unwrap(),
-            Percentage(0.925)
-        );
-        assert_eq!(
-            parse_auto_compact_threshold("95.5%").unwrap(),
-            Percentage(0.955)
-        );
-        assert_eq!(
-            parse_auto_compact_threshold("100%").unwrap(),
-            Percentage(1.0)
-        );
-        // Token counts must be integers; a non-integer token value is invalid.
-        assert!(parse_auto_compact_threshold("100.5").is_err());
-        assert_eq!(
-            parse_auto_compact_threshold("100000").unwrap(),
-            TokensUsed(100_000)
-        );
-        assert_eq!(
-            parse_auto_compact_threshold("-20000").unwrap(),
-            TokensRemaining(20_000)
-        );
-
-        assert_eq!(Percentage(0.9).to_string(), "90%");
-        assert_eq!(Percentage(0.925).to_string(), "92.5%");
-        assert_eq!(TokensUsed(100_000).to_string(), "100000");
-        assert_eq!(TokensRemaining(20_000).to_string(), "-20000");
-
-        // 0 is invalid in every form.
-        assert!(parse_auto_compact_threshold("0").is_err());
-        assert!(parse_auto_compact_threshold("0%").is_err());
-        // Out-of-range percentages and bare decimals are invalid.
-        assert!(parse_auto_compact_threshold("150%").is_err());
-        assert!(parse_auto_compact_threshold("0.8").is_err());
-        assert!(parse_auto_compact_threshold("eighty percent").is_err());
+    fn legacy_profile_only_contributes_restrictions_without_rewriting_user_data(cx: &mut App) {
+        let mut store = SettingsStore::test(cx);
+        let original = json!({"agent":{
+            "default_profile":"personal",
+            "profiles":{
+                "personal":{
+                    "name":"Personal",
+                    "default_model":{"provider":"ollama","model":"old-profile"},
+                    "tools":{"browser":false,"ssh":true,"unused_tool":false},
+                    "tool_permissions":{"default":"allow","tools":{
+                        "java_context":{"default_mode":"deny"},
+                        "ssh":{"always_allow":[{"pattern":".*"}]}
+                    }},
+                    "enable_all_context_servers":true
+                },
+                "write":{"tools":{"database":false}}
+            },
+            "sandbox_permissions":{"allow_unsandboxed":true,"allow_all_hosts":true},
+            "auto_compact":{"enabled":true},
+            "subagent_model":{"provider":"ollama","model":"old-child"}
+        }});
+        for _ in 0..2 {
+            store
+                .set_user_settings(&original.to_string(), cx)
+                .expect("legacy settings");
+            let settings = store.get::<AgentSettings>(None);
+            assert!(settings.default_model.is_none());
+            assert!(settings.sandbox_permissions.warn_confusable_unicode);
+            let permissions = &settings.tool_permissions;
+            assert_eq!(permissions.default, ToolPermissionMode::Confirm);
+            assert_eq!(permissions.tools.len(), 2);
+            for tool in ["browser", "java_context"] {
+                let rules = permissions.tools.get(tool).expect("explicit restriction");
+                assert_eq!(rules.default, Some(ToolPermissionMode::Deny));
+                assert!(rules.always_allow.is_empty());
+            }
+        }
+        let updated = store
+            .new_text_for_update(original.to_string(), |settings| {
+                settings.agent.get_or_insert_default().button = Some(false);
+            })
+            .expect("unrelated settings edit");
+        let updated: serde_json::Value =
+            settings::parse_json_with_comments(&updated).expect("settings");
+        let mut expected = original;
+        expected["agent"]["button"] = json!(false);
+        assert_eq!(updated, expected);
     }
 
     #[test]
@@ -1211,6 +828,39 @@ mod tests {
             .as_ref()
             .expect("default model");
         assert_eq!(model.model, "chosen-model");
+    }
+
+    #[gpui::test]
+    fn chat_width_limits_follow_the_active_surface(cx: &mut gpui::App) {
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        project::DisableAiSettings::register(cx);
+        AgentSettings::register(cx);
+        for (content, panel, workspace) in [
+            ("{}", Some(px(850.)), Some(px(788.))),
+            (
+                r#"{"agent":{"max_content_width":640,"workspace_content_width":1152}}"#,
+                Some(px(640.)),
+                Some(px(1152.)),
+            ),
+            (
+                r#"{"agent":{"max_content_width":5,"workspace_content_width":0}}"#,
+                Some(px(320.)),
+                Some(px(320.)),
+            ),
+            (
+                r#"{"agent":{"limit_content_width":false,"workspace_content_width":480}}"#,
+                None,
+                None,
+            ),
+        ] {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings(content, cx).expect("user settings");
+            });
+            let settings = AgentSettings::get_global(cx);
+            assert_eq!(settings.content_width(false), panel);
+            assert_eq!(settings.content_width(true), workspace);
+        }
     }
 
     #[gpui::test]
@@ -1573,125 +1223,6 @@ mod tests {
             serde_json::from_value(json!({})).unwrap();
         let permissions = compile_sandbox_permissions(Some(content));
         assert!(permissions.warn_confusable_unicode);
-    }
-
-    #[test]
-    fn test_sandbox_permissions_parsing_and_pruning() {
-        let json = json!({
-            "allow_all_hosts": true,
-            "network_hosts": ["github.com", "*.npmjs.org"],
-            "allow_unsandboxed": true,
-            "write_paths": [
-                "/tmp/build/cache",
-                "/tmp/build",
-                "/var/log"
-            ]
-        });
-
-        let content: settings::SandboxPermissionsContent = serde_json::from_value(json).unwrap();
-        let permissions = compile_sandbox_permissions(Some(content));
-
-        assert!(permissions.allow_all_hosts);
-        assert_eq!(
-            permissions.network_hosts,
-            vec!["github.com".to_string(), "*.npmjs.org".to_string()]
-        );
-        assert!(!permissions.allow_fs_write_all);
-        assert!(permissions.allow_unsandboxed);
-        assert_eq!(
-            permissions.write_paths,
-            vec![
-                settings::GrantedWritePath::from_requested(PathBuf::from("/tmp/build")),
-                settings::GrantedWritePath::from_requested(PathBuf::from("/var/log")),
-            ]
-        );
-    }
-
-    #[test]
-    fn test_sandbox_permissions_normalizes_and_prunes_parent_traversal() {
-        let json = json!({
-            "write_paths": [
-                "/tmp/build/../build/cache",
-                "/tmp/build",
-            ]
-        });
-
-        let content: settings::SandboxPermissionsContent = serde_json::from_value(json).unwrap();
-        let permissions = compile_sandbox_permissions(Some(content));
-
-        // `/tmp/build/../build/cache` normalizes to `/tmp/build/cache`, which is
-        // then pruned as a redundant child of `/tmp/build`.
-        assert_eq!(
-            permissions.write_paths,
-            vec![settings::GrantedWritePath::from_requested(PathBuf::from(
-                "/tmp/build"
-            ))]
-        );
-    }
-
-    #[test]
-    fn test_sandbox_permissions_bare_string_has_no_resolved() {
-        let json = json!({
-            "write_paths": ["/tmp/build"]
-        });
-
-        let content: settings::SandboxPermissionsContent = serde_json::from_value(json).unwrap();
-        let permissions = compile_sandbox_permissions(Some(content));
-
-        assert_eq!(
-            permissions.write_paths,
-            vec![settings::GrantedWritePath::from_requested(PathBuf::from(
-                "/tmp/build"
-            ))]
-        );
-        assert_eq!(permissions.write_paths[0].resolved, None);
-    }
-
-    #[test]
-    fn test_sandbox_permissions_object_preserves_resolved() {
-        let json = json!({
-            "write_paths": [
-                { "requested": "/tmp/link", "resolved": "/tmp/real" }
-            ]
-        });
-
-        let content: settings::SandboxPermissionsContent = serde_json::from_value(json).unwrap();
-        let permissions = compile_sandbox_permissions(Some(content));
-
-        assert_eq!(
-            permissions.write_paths,
-            vec![settings::GrantedWritePath::resolved(
-                PathBuf::from("/tmp/link"),
-                PathBuf::from("/tmp/real"),
-            )]
-        );
-        assert_eq!(
-            permissions.write_paths[0].resolved,
-            Some(PathBuf::from("/tmp/real"))
-        );
-    }
-
-    #[test]
-    fn test_sandbox_permissions_dedup_keys_on_resolved_path() {
-        // The requested paths are unrelated, but the resolved (canonical)
-        // targets form a subtree, so dedup must prune by the resolved path.
-        let json = json!({
-            "write_paths": [
-                { "requested": "/tmp/link/cache", "resolved": "/tmp/real/cache" },
-                { "requested": "/tmp/other", "resolved": "/tmp/real" },
-            ]
-        });
-
-        let content: settings::SandboxPermissionsContent = serde_json::from_value(json).unwrap();
-        let permissions = compile_sandbox_permissions(Some(content));
-
-        assert_eq!(
-            permissions.write_paths,
-            vec![settings::GrantedWritePath::resolved(
-                PathBuf::from("/tmp/other"),
-                PathBuf::from("/tmp/real"),
-            )]
-        );
     }
 
     #[test]

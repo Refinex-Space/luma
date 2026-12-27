@@ -29,7 +29,7 @@ pub(super) struct OperationTarget {
 }
 
 impl OperationTarget {
-    fn capture(
+    pub(super) fn capture(
         workspace: &WeakEntity<Workspace>,
         repository: &Entity<Repository>,
         source_ref: Option<SharedString>,
@@ -78,7 +78,7 @@ impl OperationTarget {
         Ok(repository)
     }
 
-    fn validate(&self, cx: &App) -> Result<Entity<Repository>> {
+    pub(super) fn validate(&self, cx: &App) -> Result<Entity<Repository>> {
         let repository = self.validate_repository(cx)?;
         let repo = repository.read(cx);
         ensure!(

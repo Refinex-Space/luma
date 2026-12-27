@@ -1,5 +1,7 @@
 #[cfg(test)]
 use parser::parse_markdown_with_options;
+mod agent_content;
+mod agent_tables;
 mod document_layout;
 mod formulas;
 pub mod html;
@@ -44,8 +46,8 @@ use gpui::{
     ImageFormat, ImageSource, InputHandler, KeyContext, Length, MouseButton, MouseDownEvent,
     MouseEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Stateful,
     StrikethroughStyle, StyleRefinement, StyledImage, StyledText, Subscription, Task, TextAlign,
-    TextLayout, TextRun, TextStyle, TextStyleRefinement, UTF16Selection, WrappedLineLayout,
-    actions, canvas, img, point, quad, relative, size,
+    TextRun, TextStyle, TextStyleRefinement, UTF16Selection, WrappedLineLayout, actions, canvas,
+    img, point, quad, relative, size,
 };
 use language::{
     Bias, CharClassifier, Language, LanguageRegistry, OffsetUtf16, ResolvedHighlights, Rope,
@@ -77,9 +79,13 @@ type UrlHoverCallback = Rc<dyn Fn(Option<SharedString>, &mut Window, &mut App)>;
 type EditLanguageCallback = Rc<dyn Fn(Range<usize>, &mut Window, &mut App)>;
 type FormulaEditCallback = Rc<dyn Fn(Range<usize>, bool, &mut Window, &mut App)>;
 type ImageClickCallback = Rc<dyn Fn(ImageSource, SharedString, &mut Window, &mut App)>;
+type OpenCodeCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 type SelectionCallback = Box<dyn Fn(Option<MarkdownSelection>, &mut App)>;
+type TextLayoutCallback = Box<dyn Fn(TextLayout<'_>, &mut Window, &mut App)>;
 
 pub struct MarkdownSelection {
+    pub range: Range<usize>,
+    pub reversed: bool,
     pub text: String,
     pub markdown: String,
 }
@@ -92,7 +98,7 @@ pub struct MarkdownMenuTarget {
     pub link: Option<SharedString>,
 }
 
-type SourceClickCallback = Box<dyn Fn(usize, usize, &mut Window, &mut App) -> bool>;
+type SourceSelectionCallback = Box<dyn Fn(Range<usize>, &mut Window, &mut App)>;
 type CheckboxToggleCallback = Rc<dyn Fn(Range<usize>, bool, &mut Window, &mut App)>;
 /// Invoked when a mermaid diagram's zoom level changes (via scroll gesture or
 /// the reset button), so a scroll container can keep the diagram anchored.
@@ -371,7 +377,7 @@ impl MarkdownStyle {
 
         if is_preview {
             style.with_preview_overrides(
-                colors,
+                theme,
                 theme_settings.markdown_preview_heading_font_weight(),
             )
         } else {
@@ -379,23 +385,24 @@ impl MarkdownStyle {
         }
     }
 
-    fn with_preview_overrides(
-        mut self,
-        colors: &theme::ThemeColors,
-        heading_font_weight: FontWeight,
-    ) -> Self {
+    fn with_preview_overrides(mut self, theme: &Theme, heading_font_weight: FontWeight) -> Self {
+        let colors = theme.colors();
         let body_font_size = rems(1.0);
         self.base_text_style.font_size = body_font_size.into();
         self.container_style.text.font_size = Some(body_font_size.into());
 
-        self.base_text_style.color = colors.text;
+        self.base_text_style.color = if theme.is_luma() {
+            colors.editor_foreground
+        } else {
+            colors.text
+        };
         self.base_text_style.line_height = relative(1.5);
         self.paragraph_spacing = px(16.);
         self.paragraph_line_height = relative(1.5);
         self.list_spacing = px(12.);
         self.table_cell_padding = point(px(12.), px(7.));
 
-        self.inline_code.color = Some(colors.text);
+        self.inline_code.color = Some(self.base_text_style.color);
         self.inline_code.font_size = Some(rems(0.875).into());
 
         self.link.background_color = None;
@@ -489,6 +496,7 @@ struct MermaidViewState {
     zoomed_to_fit: bool,
     /// Horizontal scroll position, used when the diagram overflows.
     scroll_handle: ScrollHandle,
+    drag: Option<(Point<Pixels>, Point<Pixels>)>,
     /// The pending debounced re-raster scheduled by the last zoom change.
     debounce_task: Option<Task<()>>,
     /// Overrides the scroll container width, which tests can't obtain from
@@ -516,6 +524,7 @@ impl Default for MermaidViewState {
             zoom: 1.0,
             zoomed_to_fit: false,
             scroll_handle: ScrollHandle::new(),
+            drag: None,
             debounce_task: None,
             #[cfg(test)]
             container_width_for_test: None,
@@ -529,11 +538,13 @@ pub struct Markdown {
     pressed_link: Option<RenderedLink>,
     pressed_footnote_ref: Option<RenderedFootnoteRef>,
     table_controls: table_controls::TableControls,
+    selected_cells: Option<agent_tables::CellSelection>,
+    reveal_cell: Option<table_controls::Cell>,
+    enlarged_tables: HashSet<usize>,
     outline_scroll_target: Option<usize>,
     autoscroll_request: Option<usize>,
     pending_heading_scroll: Option<SharedString>,
     pending_autoscroll: Option<usize>,
-    active_root_block: Option<usize>,
     parsed_markdown: Arc<ParsedMarkdown>,
     images_by_source_offset: HashMap<usize, Arc<Image>>,
     should_reparse: bool,
@@ -552,6 +563,7 @@ pub struct Markdown {
     mermaid_views: HashMap<usize, MermaidViewState>,
     copied_code_blocks: HashSet<ElementId>,
     wrapped_code_blocks: HashSet<usize>,
+    expanded_code_blocks: HashSet<usize>,
     code_block_scroll_handles: BTreeMap<usize, ScrollHandle>,
     context_menu_range: Range<usize>,
     context_menu_link: Option<SharedString>,
@@ -563,6 +575,8 @@ pub struct Markdown {
 
 #[derive(Clone, Copy, Default)]
 pub struct MarkdownOptions {
+    /// Use the bounded rich content and link policy for untrusted chat messages.
+    pub agent_content: bool,
     pub parse_links_only: bool,
     pub parse_html: bool,
     pub document_extensions: bool,
@@ -756,11 +770,13 @@ impl Markdown {
             pressed_link: None,
             pressed_footnote_ref: None,
             table_controls: Default::default(),
+            selected_cells: None,
+            reveal_cell: None,
+            enlarged_tables: HashSet::default(),
             outline_scroll_target: None,
             autoscroll_request: None,
             pending_heading_scroll: None,
             pending_autoscroll: None,
-            active_root_block: None,
             should_reparse: false,
             images_by_source_offset: Default::default(),
             parsed_markdown: Arc::default(),
@@ -769,11 +785,12 @@ impl Markdown {
             language_registry,
             fallback_code_block_language,
             options,
-            mermaid_state: MermaidState::default(),
+            mermaid_state: MermaidState::new(options.agent_content),
             _mermaid_theme_subscription: theme_subscription,
             mermaid_views: HashMap::default(),
             copied_code_blocks: HashSet::default(),
             wrapped_code_blocks: HashSet::default(),
+            expanded_code_blocks: HashSet::default(),
             code_block_scroll_handles: BTreeMap::default(),
             context_menu_range: 0..0,
             context_menu_link: None,
@@ -925,6 +942,14 @@ impl Markdown {
         source_offset: usize,
         cx: &mut Context<Self>,
     ) -> f32 {
+        if self.options.agent_content {
+            self.mermaid_views
+                .entry(source_offset)
+                .or_insert_with(|| MermaidViewState {
+                    zoomed_to_fit: true,
+                    ..Default::default()
+                });
+        }
         let zoom = self.mermaid_zoom_level(source_offset);
         let zoomed_to_fit = self
             .mermaid_views
@@ -1073,12 +1098,28 @@ impl Markdown {
     }
 
     pub fn append(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.source = SharedString::new(self.source.to_string() + text);
+        if self.options.agent_content && text.is_empty() {
+            return;
+        }
+        let mut source = String::with_capacity(self.source.len() + text.len());
+        source.push_str(&self.source);
+        source.push_str(text);
+        self.source = source.into();
         self.parse(cx);
     }
 
     pub fn replace(&mut self, source: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.source = source.into();
+        let source = source.into();
+        if self.options.agent_content {
+            if source == self.source {
+                return;
+            }
+            if !source.starts_with(self.source.as_ref()) {
+                self.reset(source, cx);
+                return;
+            }
+        }
+        self.source = source;
         self.parse(cx);
     }
 
@@ -1107,21 +1148,6 @@ impl Markdown {
             .copied()
     }
 
-    pub fn set_active_root_for_source_index(
-        &mut self,
-        source_index: Option<usize>,
-        cx: &mut Context<Self>,
-    ) {
-        let active_root_block =
-            source_index.and_then(|index| self.parsed_markdown.root_block_for_source_index(index));
-        if self.active_root_block == active_root_block {
-            return;
-        }
-
-        self.active_root_block = active_root_block;
-        cx.notify();
-    }
-
     pub fn reset(&mut self, source: SharedString, cx: &mut Context<Self>) {
         if &source == self.source() {
             if self.pending_parse.is_none() && !self.options.defer_parsing {
@@ -1138,14 +1164,52 @@ impl Markdown {
         if !self.source.is_empty() {
             self.pending_heading_scroll = None;
         }
+        let retained = if self.options.agent_content {
+            let retained = parser::agent_prefix(&source, &self.parsed_markdown).source_len;
+            self.selected_cells = self.selected_cells.filter(|cells| cells.table() < retained);
+            self.reveal_cell = self.reveal_cell.filter(|cell| cell.table < retained);
+            self.enlarged_tables.retain(|offset| *offset < retained);
+            self.expanded_code_blocks
+                .retain(|offset| *offset < retained);
+            self.wrapped_code_blocks.retain(|offset| *offset < retained);
+            self.code_block_scroll_handles
+                .retain(|offset, _| *offset < retained);
+            self.pressed_link = None;
+            self.pressed_footnote_ref = None;
+            self.mermaid_views.retain(|offset, _| *offset < retained);
+            self.mermaid_state
+                .retain_prefix(&self.parsed_markdown, retained, cx);
+            if self.context_menu_range.end > retained {
+                self.context_menu_range = 0..0;
+                self.context_menu_selected_text = None;
+                self.context_menu_selected_markdown = None;
+                self.context_menu_link = None;
+            }
+            retained
+        } else {
+            0
+        };
         self.source = source;
-        self.selection = Selection::default();
+        if retained == 0 || self.selection.end > retained {
+            self.selection = Selection::default();
+        }
+        if retained == 0 {
+            self.search_highlights = Rc::default();
+            self.active_search_highlight = None;
+        } else {
+            let kept = self
+                .search_highlights
+                .iter()
+                .take_while(|range| range.end <= retained)
+                .count();
+            self.search_highlights = self.search_highlights[..kept].into();
+            self.active_search_highlight =
+                self.active_search_highlight.filter(|index| *index < kept);
+        }
         self.autoscroll_request = None;
         self.pending_autoscroll = None;
         self.pending_parse = None;
         self.should_reparse = false;
-        self.search_highlights = Rc::default();
-        self.active_search_highlight = None;
         // Don't clear parsed_markdown here - keep existing content visible until new parse completes
         self.parse(cx);
     }
@@ -1226,7 +1290,7 @@ impl Markdown {
     }
 
     fn copy(&self, text: &RenderedText, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selection.end <= self.selection.start {
+        if self.copy_selected_cells(false, cx) || self.selection.end <= self.selection.start {
             return;
         }
         let text = text.text_for_range(self.selection.start..self.selection.end);
@@ -1234,6 +1298,9 @@ impl Markdown {
     }
 
     fn copy_as_markdown(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_selected_cells(true, cx) {
+            return;
+        }
         if let Some(text) = self.context_menu_selected_markdown.take() {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
             return;
@@ -1335,7 +1402,6 @@ impl Markdown {
                 source: self.source.clone(),
                 ..Default::default()
             });
-            self.active_root_block = None;
             self.images_by_source_offset.clear();
             self.mermaid_state.clear(cx);
             Self::notify_parsed(cx);
@@ -1347,11 +1413,31 @@ impl Markdown {
             return;
         }
         self.should_reparse = false;
-        self.pending_parse = Some(self.start_background_parse(cx));
+        // The first visible fragment starts immediately. Subsequent deltas from a
+        // single dispatcher turn can share the latest snapshot without a timer.
+        self.pending_parse = Some(
+            if self.options.agent_content && !self.parsed_markdown.source.is_empty() {
+                cx.spawn(async |this, cx| {
+                    let Ok(task) = this.update(cx, |this, cx| {
+                        this.should_reparse = false;
+                        this.start_background_parse(cx)
+                    }) else {
+                        return;
+                    };
+                    task.await;
+                })
+            } else {
+                self.start_background_parse(cx)
+            },
+        );
     }
 
     fn start_background_parse(&self, cx: &Context<Self>) -> Task<()> {
         let source = self.source.clone();
+        let agent_content = self.options.agent_content;
+        let options = self.options;
+        let previous = agent_content.then(|| self.parsed_markdown.clone());
+        let previous_images = agent_content.then(|| self.images_by_source_offset.clone());
         let should_parse_links_only = self.options.parse_links_only;
         let should_parse_html = self.options.parse_html;
         let document_extensions = self.options.document_extensions;
@@ -1376,6 +1462,7 @@ impl Markdown {
                         metadata_blocks: BTreeMap::default(),
                         mermaid_diagrams: BTreeMap::default(),
                         table_columns: BTreeMap::default(),
+                        agent_tables: BTreeMap::default(),
                         formulas: Default::default(),
                         headings: Arc::default(),
                         heading_slugs: HashMap::default(),
@@ -1388,19 +1475,31 @@ impl Markdown {
                 );
             }
 
-            let parsed = parse_document(
-                &source,
-                should_parse_html,
-                should_parse_heading_slugs,
-                should_parse_metadata_blocks,
-                document_extensions,
-            );
+            let (parsed, prefix) = if agent_content {
+                parser::parse_agent_document(&source, options, previous.as_deref())
+            } else {
+                (
+                    parse_document(
+                        &source,
+                        should_parse_html,
+                        should_parse_heading_slugs,
+                        should_parse_metadata_blocks,
+                        document_extensions,
+                    ),
+                    parser::AgentPrefix::default(),
+                )
+            };
             let mut events = parsed.events;
-            if allow_cjk_strong && source.contains("**") {
+            if !agent_content && allow_cjk_strong && source.contains("**") {
                 inline_styles::resolve_cjk_strong(&mut events, &source);
             }
             let table_columns = if document_extensions {
                 document_layout::column_spans(&source, &events)
+            } else {
+                BTreeMap::default()
+            };
+            let mut agent_tables = if agent_content {
+                agent_tables::collect(&source, &events, prefix.event_count)
             } else {
                 BTreeMap::default()
             };
@@ -1414,12 +1513,28 @@ impl Markdown {
             let footnote_definitions = parsed.footnote_definitions;
             let link_definition_spans = parsed.link_definition_spans;
             let has_untagged_code_block = parsed.has_untagged_code_block;
-            let mermaid_diagrams = if should_render_mermaid_diagrams {
-                extract_mermaid_diagrams(&source, &events)
+            let tail = &events[prefix.event_count..];
+            let mut mermaid_diagrams = if should_render_mermaid_diagrams {
+                extract_mermaid_diagrams(&source, tail)
             } else {
                 BTreeMap::default()
             };
-            let mut images_by_source_offset = HashMap::default();
+            let mut images_by_source_offset = previous_images.unwrap_or_default();
+            images_by_source_offset.retain(|offset, _| *offset < prefix.source_len);
+            if let Some(previous) = &previous {
+                agent_tables.extend(
+                    previous
+                        .agent_tables
+                        .range(..prefix.source_len)
+                        .map(|(&offset, table)| (offset, table.clone())),
+                );
+                mermaid_diagrams.extend(
+                    previous
+                        .mermaid_diagrams
+                        .range(..prefix.source_len)
+                        .map(|(&offset, diagram)| (offset, diagram.clone())),
+                );
+            }
             let mut languages_by_name = TreeMap::default();
             let mut languages_by_path = TreeMap::default();
             let mut fallback_code_block_language = None;
@@ -1451,7 +1566,7 @@ impl Markdown {
                 }
             }
 
-            for (range, event) in &events {
+            for (range, event) in tail {
                 if let MarkdownEvent::Start(MarkdownTag::Image { dest_url, .. }) = event
                     && let Some(data_url) = dest_url.strip_prefix("data:")
                 {
@@ -1465,6 +1580,11 @@ impl Markdown {
                         continue;
                     };
                     let is_base64 = encoding == "base64";
+                    if agent_content
+                        && (data.len() > 44 * 1024 * 1024 || format == ImageFormat::Svg)
+                    {
+                        continue;
+                    }
                     if is_base64
                         && let Some(bytes) = base64::prelude::BASE64_STANDARD
                             .decode(data)
@@ -1486,6 +1606,7 @@ impl Markdown {
                 metadata_blocks,
                 mermaid_diagrams,
                 table_columns,
+                agent_tables,
                 formulas,
                 headings: parsed.headings.into(),
                 heading_slugs,
@@ -1494,7 +1615,11 @@ impl Markdown {
                 fallback_code_block_language,
                 code_block_highlights: Arc::default(),
             };
-            parsed.code_block_highlights = Arc::new(compute_code_block_highlights(&parsed));
+            parsed.code_block_highlights = Arc::new(compute_code_block_highlights(
+                &parsed,
+                previous.as_deref(),
+                prefix.event_count,
+            ));
             (parsed, images_by_source_offset)
         });
 
@@ -1502,13 +1627,16 @@ impl Markdown {
             let (parsed, images_by_source_offset) = parsed.await;
 
             this.update(cx, |this, cx| {
+                if agent_content
+                    && parsed.source != this.source
+                    && !this.source.starts_with(parsed.source.as_ref())
+                {
+                    this.pending_parse.take();
+                    this.parse(cx);
+                    return;
+                }
                 this.parsed_markdown = Arc::new(parsed);
                 this.images_by_source_offset = images_by_source_offset;
-                if this.active_root_block.is_some_and(|block_index| {
-                    block_index >= this.parsed_markdown.root_block_starts.len()
-                }) {
-                    this.active_root_block = None;
-                }
                 if this.options.render_mermaid_diagrams {
                     let parsed_markdown = this.parsed_markdown.clone();
                     this.mermaid_views
@@ -1645,6 +1773,7 @@ pub struct ParsedMarkdown {
     pub(crate) html_blocks: BTreeMap<usize, html::html_parser::ParsedHtmlBlock>,
     pub(crate) metadata_blocks: BTreeMap<usize, ParsedMetadataBlock>,
     table_columns: BTreeMap<usize, Vec<u16>>,
+    agent_tables: BTreeMap<usize, Arc<agent_tables::AgentTable>>,
     formulas: formulas::FormulaCache,
     pub(crate) mermaid_diagrams: BTreeMap<usize, ParsedMarkdownMermaidDiagram>,
     pub headings: Arc<[parser::DocumentHeading]>,
@@ -1846,18 +1975,6 @@ impl ParsedMarkdown {
         None
     }
 
-    pub fn root_block_for_source_index(&self, source_index: usize) -> Option<usize> {
-        if self.root_block_starts.is_empty() {
-            return None;
-        }
-
-        let partition = self
-            .root_block_starts
-            .partition_point(|block_start| *block_start <= source_index);
-
-        Some(partition.saturating_sub(1))
-    }
-
     /// Extracts the markdown source for a selection, rebalancing inline
     /// delimiters (`**`, backticks, link syntax, etc.) so partial selections of
     /// styled spans stay well-formed.
@@ -1897,13 +2014,17 @@ pub fn parse_non_rendered_source_ranges(
             ..Default::default()
         }
     } else {
-        let parsed = parse_document(
-            source,
-            options.parse_html,
-            options.parse_heading_slugs,
-            options.render_metadata_blocks,
-            options.document_extensions,
-        );
+        let parsed = if options.agent_content {
+            parser::parse_agent_document(source, options, None).0
+        } else {
+            parse_document(
+                source,
+                options.parse_html,
+                options.parse_heading_slugs,
+                options.render_metadata_blocks,
+                options.document_extensions,
+            )
+        };
         ParsedMarkdown {
             events: Arc::from(parsed.events),
             link_definition_spans: Arc::from(parsed.link_definition_spans),
@@ -1937,9 +2058,14 @@ struct PendingCodeBlock<'a> {
     texts: Vec<(MarkdownEventIndex, &'a str)>,
 }
 
-fn compute_code_block_highlights(parsed: &ParsedMarkdown) -> CodeBlockHighlights {
+fn compute_code_block_highlights(
+    parsed: &ParsedMarkdown,
+    previous: Option<&ParsedMarkdown>,
+    retained_events: usize,
+) -> CodeBlockHighlights {
     let mut code_block_highlights = CodeBlockHighlights::default();
     let mut pending_block: Option<PendingCodeBlock> = None;
+    let mut previous_highlights = None;
     for (event_index, (range, event)) in parsed.events.iter().enumerate() {
         let event_index = MarkdownEventIndex(event_index);
         match event {
@@ -1948,16 +2074,36 @@ fn compute_code_block_highlights(parsed: &ParsedMarkdown) -> CodeBlockHighlights
                     pending_block = None;
                     continue;
                 }
-                pending_block = parsed
-                    .code_block_language(kind)
-                    .map(|language| PendingCodeBlock {
+                pending_block = parsed.code_block_language(kind).map(|language| {
+                    previous_highlights = previous
+                        .filter(|previous| {
+                            event_index.0 < retained_events
+                                && previous
+                                    .code_block_language(kind)
+                                    .is_some_and(|old| Arc::ptr_eq(&language, &old))
+                        })
+                        .map(|parsed| &parsed.code_block_highlights);
+                    PendingCodeBlock {
                         language,
                         texts: Vec::new(),
-                    });
+                    }
+                });
             }
             MarkdownEvent::End(MarkdownTagEnd::CodeBlock) => {
                 if let Some(block) = pending_block.take() {
-                    highlight_code_block(block, &mut code_block_highlights);
+                    if let Some(previous) = previous_highlights.take()
+                        && block.texts.iter().all(|(index, _)| {
+                            previous.get(index).is_none_or(|runs| runs.is_current())
+                        })
+                    {
+                        for (index, _) in block.texts {
+                            if let Some(runs) = previous.get(&index) {
+                                code_block_highlights.insert(index, runs.clone());
+                            }
+                        }
+                    } else {
+                        highlight_code_block(block, &mut code_block_highlights);
+                    }
                 }
             }
             MarkdownEvent::Text => {
@@ -2085,13 +2231,15 @@ pub struct MarkdownElement {
     move_table_axis: Option<table_controls::MoveTableAxis>,
     table_menu: Option<table_controls::TableMenuBuilder>,
     on_viewport_anchor: Option<Box<dyn Fn(usize, &mut Window, &mut App)>>,
+    on_text_layout: Option<TextLayoutCallback>,
     on_url_hover: Option<UrlHoverCallback>,
     code_span_link: Option<CodeSpanLinkCallback>,
-    on_source_click: Option<SourceClickCallback>,
+    on_source_selection: Option<SourceSelectionCallback>,
     on_formula_edit: Option<FormulaEditCallback>,
     on_image_click: Option<ImageClickCallback>,
     edit_code_language: Option<EditLanguageCallback>,
     document_code_cards: bool,
+    open_agent_code: Option<OpenCodeCallback>,
     streaming_cursor: Option<Hsla>,
     on_selection_finished: Option<SelectionCallback>,
     selection_toolbar: Option<AnyElement>,
@@ -2100,7 +2248,6 @@ pub struct MarkdownElement {
     on_mermaid_zoom: Option<MermaidZoomCallback>,
     image_resolver: Option<Box<dyn Fn(&str, &App) -> Option<ImageSource>>>,
     image_renderer: Option<Box<dyn Fn(MarkdownImage) -> AnyElement>>,
-    show_root_block_markers: bool,
     editing_block: Option<(Range<usize>, AnyElement)>,
     editing_paragraph: Option<(Range<usize>, AnyElement)>,
     editing_task: Option<(Range<usize>, AnyElement)>,
@@ -2131,13 +2278,15 @@ impl MarkdownElement {
             move_table_axis: None,
             table_menu: None,
             on_viewport_anchor: None,
+            on_text_layout: None,
             on_url_hover: None,
             code_span_link: None,
-            on_source_click: None,
+            on_source_selection: None,
             on_formula_edit: None,
             on_image_click: None,
             edit_code_language: None,
             document_code_cards: false,
+            open_agent_code: None,
             streaming_cursor: None,
             on_selection_finished: None,
             selection_toolbar: None,
@@ -2146,7 +2295,6 @@ impl MarkdownElement {
             on_mermaid_zoom: None,
             image_resolver: None,
             image_renderer: None,
-            show_root_block_markers: false,
             editing_block: None,
             editing_paragraph: None,
             editing_task: None,
@@ -2183,6 +2331,15 @@ impl MarkdownElement {
 
     pub fn code_block_renderer(mut self, variant: CodeBlockRenderer) -> Self {
         self.code_block_renderer = variant;
+        self
+    }
+
+    /// Enables conversation controls. The callback receives only code, never a file target.
+    pub fn agent_content(
+        mut self,
+        open_code: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.open_agent_code = Some(Rc::new(open_code));
         self
     }
 
@@ -2265,11 +2422,11 @@ impl MarkdownElement {
         self
     }
 
-    pub fn on_source_click(
+    pub fn on_source_selection(
         mut self,
-        handler: impl Fn(usize, usize, &mut Window, &mut App) -> bool + 'static,
+        handler: impl Fn(Range<usize>, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.on_source_click = Some(Box::new(handler));
+        self.on_source_selection = Some(Box::new(handler));
         self
     }
 
@@ -2343,16 +2500,20 @@ impl MarkdownElement {
         self
     }
 
-    pub fn show_root_block_markers(mut self) -> Self {
-        self.show_root_block_markers = true;
-        self
-    }
-
     pub fn on_viewport_anchor(
         mut self,
         callback: impl Fn(usize, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_viewport_anchor = Some(Box::new(callback));
+        self
+    }
+
+    /// Observes visual rows in window coordinates after layout and before autoscroll.
+    pub fn on_text_layout(
+        mut self,
+        callback: impl Fn(TextLayout<'_>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_text_layout = Some(Box::new(callback));
         self
     }
 
@@ -2886,7 +3047,7 @@ impl MarkdownElement {
 
         let on_open_url = self.on_url_click.take();
         let on_url_hover = self.on_url_hover.take();
-        let on_source_click = self.on_source_click.take();
+        let on_source_selection = self.on_source_selection.take();
         let on_selection_finished = self.on_selection_finished.take();
         let selection_toolbar_bounds = self.selection_toolbar_bounds;
 
@@ -2927,6 +3088,7 @@ impl MarkdownElement {
                 }
                 if hitbox.is_hovered(window) {
                     if phase.bubble() && event.button != MouseButton::Right {
+                        markdown.selected_cells = None;
                         let position_result =
                             rendered_text.source_index_for_position(event.position);
 
@@ -2948,16 +3110,6 @@ impl MarkdownElement {
                             let source_index = match position_result {
                                 Ok(ix) | Err(ix) => ix,
                             };
-                            if let Some(handler) = on_source_click.as_ref() {
-                                let blocked = handler(source_index, event.click_count, window, cx);
-                                if blocked {
-                                    markdown.selection = Selection::default();
-                                    markdown.pressed_link = None;
-                                    window.prevent_default();
-                                    cx.notify();
-                                    return;
-                                }
-                            }
                             let (range, mode, reversed) = match event.click_count {
                                 1 if event.modifiers.shift => {
                                     let tail = markdown.selection.tail();
@@ -3005,6 +3157,7 @@ impl MarkdownElement {
                     }
                 } else if phase.capture() && event.button == MouseButton::Left {
                     markdown.selection = Selection::default();
+                    markdown.selected_cells = None;
                     markdown.pressed_link = None;
                     cx.notify();
                 }
@@ -3087,10 +3240,23 @@ impl MarkdownElement {
                     }
                 } else if markdown.selection.pending {
                     markdown.selection.pending = false;
+                    // Mounting an editor on mouse-down would swallow the first drag in a
+                    // rendered paragraph. Hand off the completed gesture, including direction.
+                    if let Some(callback) = &on_source_selection {
+                        let selection = &markdown.selection;
+                        let head = if selection.reversed {
+                            selection.start
+                        } else {
+                            selection.end
+                        };
+                        callback(selection.tail()..head, window, cx);
+                    }
                     if let Some(callback) = &on_selection_finished {
                         let range = markdown.selection.start..markdown.selection.end;
                         callback(
                             (!range.is_empty()).then(|| MarkdownSelection {
+                                range: range.clone(),
+                                reversed: markdown.selection.reversed,
                                 text: rendered_text.text_for_range(range.clone()),
                                 markdown: markdown
                                     .parsed_markdown
@@ -3231,12 +3397,11 @@ impl Element for MarkdownElement {
             }
         };
 
-        let (parsed_markdown, images, active_root_block, render_mermaid_diagrams, mermaid_state) = {
+        let (parsed_markdown, images, render_mermaid_diagrams, mermaid_state) = {
             let markdown = self.markdown.read(cx);
             (
                 markdown.parsed_markdown.clone(),
                 markdown.images_by_source_offset.clone(),
-                markdown.active_root_block,
                 markdown.options.render_mermaid_diagrams,
                 markdown.mermaid_state.clone(),
             )
@@ -3247,6 +3412,11 @@ impl Element for MarkdownElement {
             self.style.syntax.clone(),
             highlights,
             parsed_markdown.first_rendered_block_start(),
+            self.markdown
+                .read(cx)
+                .options
+                .agent_content
+                .then(|| self.markdown.entity_id()),
         );
         let markdown_end = if let Some(last) = parsed_markdown.events.last() {
             last.0.end
@@ -3259,6 +3429,12 @@ impl Element for MarkdownElement {
         let mut editing_code_body = false;
 
         let mut table_start = 0;
+        let mut agent_table = None;
+        let mut table_font_size = self
+            .style
+            .base_text_style
+            .font_size
+            .to_pixels(window.rem_size());
         let mut current_img_block_range: Option<Range<usize>> = None;
         let mut link_destination = None;
         let mut handled_html_block = false;
@@ -3343,33 +3519,7 @@ impl Element for MarkdownElement {
             }
 
             match event {
-                MarkdownEvent::RootStart => {
-                    if self.show_root_block_markers {
-                        builder.push_root_block(range, markdown_end);
-                    }
-                }
-                MarkdownEvent::RootEnd(root_block_index) => {
-                    if self.show_root_block_markers {
-                        // The row controls occupy the same gutter as the active block stripe.
-                        if self.table_menu.is_some()
-                            && matches!(
-                                index
-                                    .checked_sub(1)
-                                    .and_then(|previous| parsed_markdown.events.get(previous)),
-                                Some((_, MarkdownEvent::End(MarkdownTagEnd::Table)))
-                            )
-                        {
-                            builder.pop_div();
-                            builder.pop_div();
-                        } else {
-                            builder.pop_root_block(
-                                active_root_block == Some(*root_block_index),
-                                colors.border,
-                                colors.border_variant,
-                            );
-                        }
-                    }
-                }
+                MarkdownEvent::RootStart | MarkdownEvent::RootEnd(_) => {}
                 MarkdownEvent::Start(tag) => {
                     match tag {
                         MarkdownTag::Image { .. } if self.style.links_as_text => {}
@@ -3447,7 +3597,7 @@ impl Element for MarkdownElement {
                                 markdown_end,
                             );
                         }
-                        MarkdownTag::CodeBlock { kind, .. } => {
+                        MarkdownTag::CodeBlock { kind, metadata } => {
                             let mut body_editor = self.editing_code_body.take_if(|(body, _)| {
                                 range.start <= body.start && body.end <= range.end
                             });
@@ -3516,11 +3666,14 @@ impl Element for MarkdownElement {
                                 continue;
                             }
 
+                            let agent_controls = self.agent_controls().cloned();
                             current_code_block_text = match &self.code_block_renderer {
                                 CodeBlockRenderer::Default {
                                     copy_button_visibility,
                                     ..
-                                } if *copy_button_visibility != CopyButtonVisibility::Hidden => {
+                                } if agent_controls.is_none()
+                                    && *copy_button_visibility != CopyButtonVisibility::Hidden =>
+                                {
                                     Some(String::new())
                                 }
                                 _ => None,
@@ -3593,7 +3746,19 @@ impl Element for MarkdownElement {
                                     };
 
                                     builder.push_div(parent_container, range, markdown_end);
-                                    if self.document_code_cards
+                                    let mut limit_height = false;
+                                    if let Some(open_code) = agent_controls {
+                                        let (header, collapsed) = self.agent_code_header(
+                                            open_code,
+                                            index,
+                                            kind,
+                                            range.clone(),
+                                            metadata,
+                                            cx,
+                                        );
+                                        builder.append_child(header.into_any_element());
+                                        limit_height = collapsed;
+                                    } else if self.document_code_cards
                                         && !self.style.prevent_mouse_interaction
                                     {
                                         let language_range = fence_language_range(
@@ -3625,7 +3790,13 @@ impl Element for MarkdownElement {
 
                                     let code_block = div()
                                         .id(("code-block", range.start))
+                                        .debug_selector(|| {
+                                            format!("markdown-code-body-{}", range.start)
+                                        })
                                         .rounded_lg()
+                                        .when(limit_height, |block| {
+                                            block.max_h(rems(16.)).overflow_y_hidden()
+                                        })
                                         .map(|code_block| {
                                             if let Some(scroll_handle) = scroll_handle.as_ref() {
                                                 code_block
@@ -3826,6 +3997,23 @@ impl Element for MarkdownElement {
                         MarkdownTag::Table(alignments) => {
                             table_start = range.start;
                             builder.table.start(alignments.clone());
+                            agent_table = self
+                                .agent_controls()
+                                .and_then(|_| parsed_markdown.agent_tables.get(&table_start));
+                            table_font_size = self
+                                .style
+                                .base_text_style
+                                .font_size
+                                .to_pixels(window.rem_size());
+                            if agent_table.is_some()
+                                && self
+                                    .markdown
+                                    .read(cx)
+                                    .enlarged_tables
+                                    .contains(&table_start)
+                            {
+                                table_font_size = table_font_size * 1.35;
+                            }
 
                             let column_count = alignments.len();
                             let spans = parsed_markdown.table_columns.get(&range.start);
@@ -3833,6 +4021,13 @@ impl Element for MarkdownElement {
                             builder.push_div(
                                 div()
                                     .flex()
+                                    .when(agent_table.is_some(), |wrapper| {
+                                        wrapper
+                                            .flex_col()
+                                            .w_full()
+                                            .min_w_0()
+                                            .child(self.agent_table_header(table_start, cx))
+                                    })
                                     .when(document_layout, |el| el.w_full().min_w_0())
                                     .when(self.table_menu.is_some(), |wrapper| {
                                         self.with_table_rails(wrapper, range.start)
@@ -3847,6 +4042,11 @@ impl Element for MarkdownElement {
                                     .min_w_0()
                                     .grid()
                                     .map(|grid| match grid_columns {
+                                        None if agent_table.is_some() => {
+                                            // Min-content keeps each header's minimum width on narrow
+                                            // screens. The flexible tracks share any remaining space.
+                                            grid.w_full().grid_cols_min_content(column_count as u16)
+                                        }
                                         Some(count) => grid.w_full().grid_cols(count),
                                         None if self.style.table_columns_min_size => {
                                             grid.w_full().grid_cols_min_content(column_count as u16)
@@ -3889,7 +4089,14 @@ impl Element for MarkdownElement {
                             let is_header = builder.table.in_head;
                             let row_index = builder.table.row_index;
                             let col_index = builder.table.col_index;
-                            let alignment = builder.table.current_cell_alignment();
+                            let mut alignment = builder.table.current_cell_alignment();
+                            if agent_table.is_some()
+                                && alignment == Some(Alignment::None)
+                                && let Some(value) = parsed_markdown.source.get(range.clone())
+                                && value.trim().trim_end_matches('%').parse::<f64>().is_ok()
+                            {
+                                alignment = Some(Alignment::Right);
+                            }
                             let text_align = alignment
                                 .and_then(alignment_to_text_align)
                                 .unwrap_or(self.style.base_text_style.text_align);
@@ -3911,6 +4118,9 @@ impl Element for MarkdownElement {
                                 )
                                 .flex()
                                 .flex_col()
+                                .when_some(agent_table, |cell, table| {
+                                    cell.min_w(table.min_width(col_index, table_font_size))
+                                })
                                 .h_full()
                                 .when(col_index > 0, |this| this.border_l_1())
                                 .when(row_index > 0 || (document_layout && !is_header), |this| {
@@ -3937,6 +4147,8 @@ impl Element for MarkdownElement {
 
                             builder.push_text_style(TextStyleRefinement {
                                 text_align: Some(text_align),
+                                font_size: agent_table.map(|_| table_font_size.into()),
+                                line_height: agent_table.map(|_| relative(1.5)),
                                 ..Default::default()
                             });
                             if parsed_markdown.source[range.clone()].trim().is_empty()
@@ -3966,6 +4178,9 @@ impl Element for MarkdownElement {
                                 row: if is_header { 0 } else { row_index + 1 },
                                 column: col_index,
                             };
+                            if agent_table.is_some() {
+                                cell_div = self.agent_cell(cell_div, cell, cx);
+                            }
                             let cell_div =
                                 self.decorate_table_cell(cell_div, cell, range.start, cx);
                             builder.push_div(cell_div, range, markdown_end);
@@ -3977,6 +4192,11 @@ impl Element for MarkdownElement {
                                     .w_full()
                                     .when(document_layout, |content| {
                                         content.min_w_0().overflow_hidden()
+                                    })
+                                    .when(agent_table.is_some(), |content| {
+                                        // Ignore the paragraph's unwrapped width during grid
+                                        // measurement, then fill the resolved column for wrapping.
+                                        content.w_0().min_w_full().overflow_hidden()
                                     })
                                     .justify_center()
                                     .text_align(text_align),
@@ -4023,6 +4243,7 @@ impl Element for MarkdownElement {
                                 wrap_button_visibility,
                                 ..
                             } = &self.code_block_renderer
+                                && self.agent_controls().is_none()
                                 && (*copy_button_visibility != CopyButtonVisibility::Hidden
                                     || *wrap_button_visibility != WrapButtonVisibility::Hidden)
                             {
@@ -4124,6 +4345,7 @@ impl Element for MarkdownElement {
                             builder.pop_div();
                             builder.pop_div();
                             builder.table.end();
+                            agent_table = None;
                         }
                         MarkdownTagEnd::TableHead => {
                             builder.pop_text_style();
@@ -4353,6 +4575,9 @@ impl Element for MarkdownElement {
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         rendered_markdown.element.prepaint(window, cx);
+        if let Some(callback) = &self.on_text_layout {
+            callback(TextLayout(&rendered_markdown.text), window, cx);
+        }
         self.autoscroll(&rendered_markdown.text, window, cx);
         if let AutoscrollBehavior::Controlled(scroll) = &self.autoscroll {
             if let Some(toolbar) = self.selection_toolbar.take() {
@@ -4419,6 +4644,7 @@ impl Element for MarkdownElement {
         let mut context = KeyContext::default();
         context.add("Markdown");
         window.set_key_context(context);
+        self.agent_cell_keys(window, cx);
 
         let markdown_focus_handle = self.markdown.read(cx).focus_handle.clone();
         let input_focus_handle = if markdown_focus_handle.is_focused(window) {
@@ -4870,6 +5096,7 @@ struct MetadataCellStyle {
 
 struct MarkdownElementBuilder {
     div_stack: Vec<DivStackEntry>,
+    agent_document: Option<gpui::EntityId>,
     rendered_lines: Vec<Rc<RenderedLine>>,
     pending_line: PendingLine,
     rendered_links: Vec<RenderedLink>,
@@ -4985,8 +5212,10 @@ impl MarkdownElementBuilder {
         syntax_theme: Arc<SyntaxTheme>,
         highlights: MarkdownHighlights,
         first_block_start: usize,
+        agent_document: Option<gpui::EntityId>,
     ) -> Self {
         Self {
+            agent_document,
             div_stack: vec![{
                 let mut base_div = div();
                 base_div.style().refine(container_style);
@@ -5078,15 +5307,6 @@ impl MarkdownElementBuilder {
         self.div_stack.push(DivStackEntry::new(div));
     }
 
-    fn push_root_block(&mut self, range: &Range<usize>, markdown_end: usize) {
-        self.push_div(
-            div().group("markdown-root-block").relative(),
-            range,
-            markdown_end,
-        );
-        self.push_div(div().pl_4(), range, markdown_end);
-    }
-
     fn push_image_child(&mut self, child: impl IntoElement) {
         let text_align = self.text_style().text_align;
         let table_cell_alignment = self
@@ -5154,35 +5374,6 @@ impl MarkdownElementBuilder {
             entry.div = f(entry.div);
             self.div_stack.push(entry);
         }
-    }
-
-    fn pop_root_block(
-        &mut self,
-        is_active: bool,
-        active_gutter_color: Hsla,
-        hovered_gutter_color: Hsla,
-    ) {
-        self.pop_div();
-        self.modify_current_div(|el| {
-            el.child(
-                div()
-                    .h_full()
-                    .w(px(4.0))
-                    .when(is_active, |this| this.bg(active_gutter_color))
-                    .group_hover("markdown-root-block", |this| {
-                        if is_active {
-                            this
-                        } else {
-                            this.bg(hovered_gutter_color)
-                        }
-                    })
-                    .rounded_xs()
-                    .absolute()
-                    .left_0()
-                    .top_0(),
-            )
-        });
-        self.pop_div();
     }
 
     fn pop_div(&mut self) {
@@ -5479,6 +5670,7 @@ impl MarkdownElementBuilder {
             RenderedLineElement {
                 text,
                 line: rendered_line,
+                agent_document: self.agent_document,
             }
             .into_any_element(),
         );
@@ -5504,6 +5696,7 @@ impl MarkdownElementBuilder {
 struct RenderedLineElement {
     text: StyledText,
     line: Rc<RenderedLine>,
+    agent_document: Option<gpui::EntityId>,
 }
 
 impl Element for RenderedLineElement {
@@ -5525,6 +5718,17 @@ impl Element for RenderedLineElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        if let Some(document) = self.agent_document
+            && let Some(first) = self.line.source_mappings.first()
+        {
+            // A late preview may add or remove siblings. Keep GPUI's keyed text
+            // measurements in their own scope so their ordinal doesn't change.
+            return window.with_id(("agent-markdown", document), |window| {
+                window.with_id(("line", first.source_index), |window| {
+                    self.text.request_layout(None, inspector_id, window, cx)
+                })
+            });
+        }
         self.text.request_layout(None, inspector_id, window, cx)
     }
 
@@ -5563,7 +5767,7 @@ impl Element for RenderedLineElement {
 }
 
 struct RenderedLine {
-    layout: TextLayout,
+    layout: gpui::TextLayout,
     visible_bounds: Cell<Option<Bounds<Pixels>>>,
     source_mappings: Vec<SourceMapping>,
     source_end: usize,
@@ -5960,6 +6164,57 @@ fn source_index_for_rendered(mappings: &[SourceMapping], rendered_index: usize) 
 pub struct RenderedMarkdown {
     element: AnyElement,
     text: RenderedText,
+}
+
+/// A view of the current frame's text, including soft wraps and ancestor clipping.
+#[derive(Clone, Copy)]
+pub struct TextLayout<'a>(&'a RenderedText);
+
+impl TextLayout<'_> {
+    /// Returns a source byte offset and the row top for the first visible text at or below `y`.
+    pub fn first_visible(&self, y: Pixels) -> Option<(usize, Pixels)> {
+        self.0.visible_lines().find_map(|line| {
+            let visible = line.visible_bounds.get()?;
+            let probe = y.max(visible.top());
+            let height = line.layout.line_height();
+            if probe >= visible.bottom() || visible.size.width <= px(0.) || height <= px(0.) {
+                return None;
+            }
+            let top = line.layout.bounds().top();
+            let row_top = top + height * ((probe - top) / height).floor();
+            // Probing the middle avoids assigning a hard break to the end of its previous row.
+            let position = point(visible.left(), row_top + height * 0.5);
+            let index = line
+                .source_index_for_position(position)
+                .unwrap_or_else(|index| index);
+            Some((index, row_top))
+        })
+    }
+
+    /// Finds a row even when its text has moved outside the viewport.
+    pub fn source_top(&self, index: usize) -> Option<Pixels> {
+        let line = self.0.lines.iter().find(|line| {
+            index < line.source_end
+                && line
+                    .source_mappings
+                    .first()
+                    .is_some_and(|mapping| mapping.source_index <= index)
+        })?;
+        let start = line.rendered_index_for_source_index(index);
+        // GPUI's caret at a wrap boundary belongs to the previous row. The glyph
+        // starting there belongs to the next row and must be used for reading anchors.
+        let mut top = None;
+        line.for_each_bounds_in_rendered_range(
+            &line.wrapped_line_segments(),
+            start..start + 1,
+            |bounds| top = Some(bounds.top()),
+        );
+        top.or_else(|| {
+            self.0
+                .position_for_source_index(index)
+                .map(|(position, _)| position.y)
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -7057,6 +7312,60 @@ mod tests {
     }
 
     #[gpui::test]
+    fn agent_tail_reuses_images_and_only_current_highlights(cx: &mut TestAppContext) {
+        let source = "![preview](data:image/png;base64,AA==)\n\n~~~rust\nfn main() {}\n~~~\n\n回答";
+        let code_start = source.find("fn main").expect("code");
+        let language = language::rust_lang();
+        language.set_theme(&rust_test_theme());
+        let registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        registry.add(language.clone());
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                source.into(),
+                Some(registry),
+                None,
+                MarkdownOptions {
+                    agent_content: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let highlights = cached_code_block_highlights(&markdown, code_start, cx);
+        let image = markdown.update(cx, |markdown, cx| {
+            markdown.append("继续", cx);
+            markdown
+                .images_by_source_offset
+                .get(&0)
+                .expect("embedded image")
+                .clone()
+        });
+        cx.run_until_parked();
+        let reused = cached_code_block_highlights(&markdown, code_start, cx);
+        assert!(Arc::ptr_eq(&highlights.runs, &reused.runs));
+        language.set_theme(&rust_test_theme());
+        assert!(!reused.is_current());
+        markdown.update(cx, |markdown, cx| {
+            assert!(
+                markdown
+                    .images_by_source_offset
+                    .get(&0)
+                    .is_some_and(|current| Arc::ptr_eq(&image, current))
+            );
+            markdown.append("。", cx);
+        });
+        cx.run_until_parked();
+        assert!(cached_code_block_highlights(&markdown, code_start, cx).is_current());
+        markdown.update(cx, |markdown, cx| markdown.reset("修正整条内容".into(), cx));
+        cx.run_until_parked();
+        markdown.read_with(cx, |markdown, _| {
+            assert!(markdown.images_by_source_offset.is_empty());
+            assert!(markdown.parsed_markdown.code_block_highlights.is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn test_code_block_highlights_with_partial_tabs(cx: &mut TestAppContext) {
         ensure_theme_initialized(cx);
 
@@ -7935,7 +8244,6 @@ mod tests {
                 let moved = self.2.clone();
                 div().size_full().p(px(40.)).child(
                     MarkdownElement::new(self.0.clone(), MarkdownStyle::default())
-                        .show_root_block_markers()
                         .table_menu(move |_, axis, window, cx| {
                             invoked.set(Some(axis));
                             Some(ui::ContextMenu::build(window, cx, |menu, _, _| {
@@ -9180,6 +9488,35 @@ mod tests {
             cx.opened_url(),
             Some("https://example.com/link".to_string())
         );
+    }
+
+    #[gpui::test]
+    fn text_layout_tracks_wrapped_and_clipped_rows(cx: &mut TestAppContext) {
+        let source = "起点 **one two three four five six seven eight nine ten** 继续阅读\n\n下一段";
+        let rendered = render_markdown_at_width(source, px(122.), cx);
+        let layout = TextLayout(&rendered);
+        let rows = rendered.bounds_for_source_range(0..source.len());
+        assert!(rows.len() > 2);
+        for row in &rows {
+            let (source_index, top) = layout.first_visible(row.top()).expect("visible text");
+            assert_eq!(top, row.top());
+            assert_eq!(layout.source_top(source_index), Some(row.top()));
+        }
+        let (index, top) = layout.first_visible(px(0.)).expect("first row");
+        rendered
+            .lines
+            .first()
+            .expect("paragraph")
+            .visible_bounds
+            .set(None);
+        assert_eq!(layout.source_top(index), Some(top));
+        assert!(
+            layout
+                .first_visible(px(0.))
+                .is_some_and(|(_, next)| next > top)
+        );
+        assert_eq!(layout.source_top(source.len() + 1), None);
+        assert_eq!(layout.first_visible(px(900.)), None);
     }
 
     #[gpui::test]

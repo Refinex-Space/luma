@@ -5,6 +5,8 @@ description: Understand opt-in AI feedback ratings, Edit Prediction training dat
 
 # Feedback and Training Data
 
+Luma keeps [Agent Panel feedback](./agent-panel.md#feedback) in the current view. The sections about Zed's services below apply to those services. Check your [agent and provider](./privacy-and-security.md#ai-request-paths) for their own data handling.
+
 Normal AI requests are not retained by Zed. For
 [Zed-hosted models](../account/zed-hosted-models.md), provider agreements
 prohibit training on your prompts or code context and require zero data
@@ -32,17 +34,11 @@ on [AI Privacy](./privacy-and-security.md#data-retention-and-training).
 
 ## Response Ratings and Feedback {#ai-feedback-with-ratings}
 
-You can rate AI responses or submit feedback to help improve Zed's system prompt,
-tools, and AI product experience. Each share is opt-in, and sharing once does not
-grant permission for future collection.
-
-> **Warning:** Rating an AI response sends the conversation thread to Zed. The
-> conversation thread includes your messages, AI responses, and thread metadata.
-> If you do not want the thread persisted by Zed, do not rate the response.
+In Luma's Agent Panel, a response rating or private note stays local to the current view until the next message. Sending an exported conversation to someone is a separate action. Review your own text, the responses and any draft content before sharing.
 
 ### Data Collected from Feedback {#data-collected-ai-feedback}
 
-For conversation threads you explicitly share through ratings or feedback, Zed
+For feedback submitted directly to Zed through services that support conversation sharing, Zed
 may store:
 
 - your messages and AI responses in the conversation thread
@@ -101,7 +97,7 @@ regardless of opt-in status:
 
 You can explicitly exclude additional paths or file extensions by adding them to
 [`edit_predictions.disabled_globs`](https://zed.dev/docs/reference/all-settings#edit-predictions)
-in your Zed settings file ([how to edit](../configuring-zed.md#settings-files)):
+in your Zed settings file ([how to edit](./quick-start.md#ai-settings)):
 
 ```json [settings]
 {

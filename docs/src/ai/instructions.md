@@ -1,31 +1,21 @@
 ---
-title: Agent Instructions - Zed
-description: Configure always-on personal and project instructions for Zed Agent with AGENTS.md and compatible project instruction files.
+title: Project instructions and memory in Luma
+description: Keep rules and project notes, check which runtime reads them and share a reviewed draft.
 ---
 
-# Instructions
+# Instructions and project memory
 
-Instructions are always-on context for the Zed Agent. Use instructions for persistent guidance that should apply to every relevant agent interaction.
+Keep project conventions in version-controlled instruction files such as [`AGENTS.md`](https://agents.md/). The selected agent discovers the files it supports. For reusable task instructions, see [Skills](./skills.md).
 
-Use [Skills](./skills.md) instead when you want reusable task instructions that can be invoked by name.
+## Personal instructions {#personal-instructions}
 
-Zed supports [`AGENTS.md`](https://agents.md/) as the primary instruction file for personal and project-level agent guidance.
+Luma keeps personal `AGENTS.md` in its configuration folder. Use `~/.config/luma/AGENTS.md` on macOS, `$XDG_CONFIG_HOME/luma/AGENTS.md` on Linux (normally `~/.config/luma/AGENTS.md`), or `%APPDATA%\Luma\AGENTS.md` on Windows. A custom user data folder uses `config/AGENTS.md` under that folder.
 
-## Personal Instructions {#personal-instructions}
+Check the [Git generation settings](../git.md#ai-support-in-git) before including rules in a request. An external runtime can have a separate location for personal instructions.
 
-Personal instructions apply to every project you open with the Zed Agent.
+## Project instructions {#project-instructions}
 
-Create or edit:
-
-```text
-~/.config/zed/AGENTS.md
-```
-
-On Windows, the equivalent file is under `%APPDATA%\Zed\AGENTS.md`.
-
-## Project Instructions {#project-instructions}
-
-Project instruction files apply to the current project. Zed uses the first matching file in this list:
+IDE features that include project rules can recognize the following files. The Git commit generator checks for the first eligible project rules file in this order.
 
 - `.rules`
 - `.cursorrules`
@@ -33,34 +23,26 @@ Project instruction files apply to the current project. Zed uses the first match
 - `.clinerules`
 - `.github/copilot-instructions.md`
 - `AGENT.md`
-- [`AGENTS.md`](https://agents.md/)
+- `AGENTS.md`
 - `CLAUDE.md`
 - `GEMINI.md`
 
-Project instructions override personal `AGENTS.md` when they conflict.
+## Project memory {#project-memory}
 
-## Instruction File Support {#support}
+Open **Session details → Context → Project memory** in a trusted project. Edit `.luma/memory.md` and save your changes. For projects with several roots, make sure the active file belongs to the intended root.
 
-| File                              | [Zed Agent](./zed-agent.md)                            | [External Agents](./external-agents.md) | Terminal Threads                 |
-| --------------------------------- | ------------------------------------------------------ | --------------------------------------- | -------------------------------- |
-| `~/.config/zed/AGENTS.md`         | Loaded as personal instructions                        | Not generally used                      | Not used unless the CLI reads it |
-| Project `AGENTS.md`               | Loaded as project instructions                         | Depends on the agent                    | Depends on the CLI               |
-| `CLAUDE.md`                       | Loaded as compatible project instructions by Zed Agent | Claude reads natively                   | Claude Code CLI reads natively   |
-| `.github/copilot-instructions.md` | Loaded as compatible project instructions by Zed Agent | Depends on the agent                    | Depends on the CLI               |
+Choose **Preview project memory** to review the text and recipient. For a file over 8 KiB, open it and select the passage to share. Confirm to attach it to an editable draft. Check the draft before sending. If the file or draft changes during review, preview it again. Saving a note in Luma doesn't send it to an agent.
 
-External Agents and [Terminal Threads](./terminal-threads.md) may read their own native instruction files directly. Do not assume Zed's instruction loader controls those agents.
+Keep secrets out of the file. A runtime with independent permission to read your project can access files under its own policy.
 
-## Instructions vs. Skills {#instructions-vs-skills}
+## Which files reach an agent? {#support}
 
-| Use          | Best for                | Example                                                     |
-| ------------ | ----------------------- | ----------------------------------------------------------- |
-| Instructions | Always-on guidance      | Repository conventions, preferred tone, project constraints |
-| Skills       | Reusable task workflows | Code review checklist, release workflow, migration helper   |
+A [chat runtime](./native-runtimes.md), [ACP agent](./external-agents.md) or [terminal CLI](./terminal-threads.md) uses its own discovery rules. Check the runtime's reported context before attaching a file it already loads. If two instructions conflict, resolve the conflict in the source files or specify which guidance to follow in your draft.
+
+## Instructions and skills {#instructions-vs-skills}
+
+Put general guidance in an instruction file. For a named workflow such as reviewing a migration, use a `SKILL.md` file and check whether the runtime lists it.
 
 ## Migrating from Rules {#migrating-from-rules}
 
-Rules have been replaced by Skills and Instructions:
-
-- reusable, on-demand Rules become [Skills](./skills.md)
-- default, always-on Rules become personal `AGENTS.md`
-- project `.rules` files remain supported as compatibility project instruction files
+Look for migrated reusable instructions in [Skills](./skills.md) and personal guidance in `AGENTS.md`. Project `.rules` files remain available for IDE features that support them. See [Rules migration](./rules.md#migrating-to-skills).

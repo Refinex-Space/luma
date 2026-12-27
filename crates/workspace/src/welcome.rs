@@ -1,9 +1,9 @@
 use crate::{
     NewFile, Open, OpenMode, PathList, RecentWorkspace, SerializedWorkspaceLocation,
-    ToggleFileFinder, ToggleWorkspaceSidebar, Workspace, WorkspaceSettings,
+    ToggleWorkspaceSidebar, Workspace, WorkspaceSettings,
     agent_workspace::{AgentPanelToggle, AgentTool, AgentToolTarget},
     item::{Item, ItemEvent},
-    pane::{DeploySearch, ReopenClosedItem},
+    pane::ReopenClosedItem,
     persistence::WorkspaceDb,
 };
 use agent_settings::AgentSettings;
@@ -161,16 +161,16 @@ pub(super) fn idle_actions(
     };
     add(
         "idle-find",
-        "Find File",
+        "Search Everywhere",
         IconName::MagnifyingGlass,
-        &ToggleFileFinder::default(),
+        &zed_actions::search::SearchEverywhere,
     );
     if !split && tools.is_none() {
         add(
             "idle-search",
-            "Find in Project",
+            "Find in Files",
             IconName::FolderSearch,
-            &DeploySearch::default(),
+            &zed_actions::search::FindInFiles,
         );
     }
     add("idle-new", "New File", IconName::Plus, &NewFile);

@@ -605,6 +605,7 @@ fn init_renderers(cx: &mut App) {
                 render_toggle_button(field, file, metadata, title, description, window, cx)
             }
         })
+        .add_basic_renderer::<settings::MarkdownOpenMode>(render_markdown_open_mode)
         .add_basic_renderer::<page_data::MarkdownWidth>(render_markdown_width)
         .add_basic_renderer::<page_data::MavenReload>(render_dropdown)
         .add_basic_renderer::<settings::MavenOutput>(render_dropdown)
@@ -683,7 +684,6 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::EditPredictionPromptFormatContent>(render_dropdown)
         .add_basic_renderer::<settings::EditPredictionDataCollectionChoice>(render_dropdown)
         .add_basic_renderer::<f32>(render_editable_number_field)
-        .add_basic_renderer::<settings::AutoCompactThreshold>(render_text_field)
         .add_basic_renderer::<u32>(|field, file, metadata, title, description, window, cx| {
             if field.json_path == Some("maven.test_reruns") {
                 maven_settings::test_option(field, file, title, &[0,1,2,3,4,5,6,7,8,9,10], &["Inherit","0","1","2","3","4","5","6","7","8","9","10"], cx)
@@ -748,7 +748,7 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::TitleBarVisibility>(render_dropdown)
         .add_basic_renderer::<settings::WindowButtonLayoutContentDiscriminants>(render_dropdown)
         .add_basic_renderer::<settings::ScanSymlinksSetting>(render_dropdown)
-        .add_basic_renderer::<settings::FontSize>(render_editable_number_field)
+        .add_basic_renderer::<settings::FontSize>(render_font_size)
         .add_basic_renderer::<settings::LanguageModelSelection>(render_enhancement_model)
         .add_basic_renderer::<settings::OllamaModelName>(render_ollama_model_picker)
         .add_basic_renderer::<settings::SemanticTokens>(render_dropdown)
@@ -824,35 +824,7 @@ fn open_settings_editor_to_page(
             select_settings_file_target(target_file, settings_window, window, cx);
         }
 
-        settings_window.opening_link = false;
-        settings_window.search_bar.update(cx, |editor, cx| {
-            editor.set_text(String::new(), window, cx);
-        });
-        for page_filter in &mut settings_window.filter_table {
-            page_filter.fill(true);
-        }
-        settings_window.has_query = false;
-        settings_window.filter_matches_to_file();
-
-        let Some(navbar_entry_index) = settings_window
-            .navbar_entries
-            .iter()
-            .position(|entry| entry.is_root && entry.title.eq_ignore_ascii_case(&page))
-        else {
-            log::error!("settings page not found: {page}");
-            return;
-        };
-
-        settings_window.open_and_scroll_to_navbar_entry(
-            navbar_entry_index,
-            None,
-            false,
-            window,
-            cx,
-        );
-        settings_window
-            .list_state
-            .scroll_to(gpui::ListOffset::default());
+        settings_window.open_root_page(&page, window, cx);
     });
 }
 
@@ -872,6 +844,17 @@ fn open_settings_editor_at_target(
         if path.starts_with("languages.$(language)") {
             log::error!("language-specific settings links are not currently supported");
             return;
+        }
+
+        if path == agent_settings::CHAT_APPEARANCE_SETTINGS_PATH
+            && matches!(settings_window.current_file, SettingsUiFile::User)
+        {
+            // Chat appearance groups several separate preferences. Keep the AI
+            // navigation available instead of filtering by a synthetic JSON key.
+            settings_window.open_root_page("AI", window, cx);
+            if settings_window.navigate_to_sub_page(path, window, cx) {
+                return;
+            }
         }
 
         let query = format!("#{path}");
@@ -1118,7 +1101,6 @@ pub struct SettingsWindow {
     shown_errors: HashSet<String>,
     pub(crate) hidden_deleted_skills: HashSet<crate::pages::DeletedSkill>,
     pub(crate) regex_validation_error: Option<String>,
-    pub(crate) sandbox_host_validation_error: Option<String>,
     last_copied_link_path: Option<&'static str>,
     /// Cached configuration views per provider, created lazily.
     pub(crate) provider_configuration_views:
@@ -1899,6 +1881,7 @@ impl SubPageLink {
             _ => match self.json_path {
                 Some("llm_providers") => Some(IconName::AgentModel),
                 Some("native_runtimes") => Some(IconName::AgentActivity),
+                Some(agent_settings::CHAT_APPEARANCE_SETTINGS_PATH) => Some(IconName::FontSize),
                 Some(zed_actions::AGENT_SANDBOX_SETTINGS_PATH) => Some(IconName::Lock),
                 _ => None,
             },
@@ -2002,6 +1985,13 @@ impl SettingsUiFile {
 }
 
 impl SettingsWindow {
+    #[cfg(feature = "test-support")]
+    pub fn chat_appearance_visible(&self) -> bool {
+        self.sub_page_stack.last().is_some_and(|page| {
+            page.link.json_path == Some(agent_settings::CHAT_APPEARANCE_SETTINGS_PATH)
+        })
+    }
+
     #[cfg(feature = "test-support")]
     pub fn test_with_workspace(
         original_window: Option<WindowHandle<MultiWorkspace>>,
@@ -2261,7 +2251,6 @@ impl SettingsWindow {
             shown_errors: HashSet::default(),
             hidden_deleted_skills: HashSet::default(),
             regex_validation_error: None,
-            sandbox_host_validation_error: None,
             list_state,
             bottom_spacer_height: px(0.),
             last_copied_link_path: None,
@@ -2287,6 +2276,25 @@ impl SettingsWindow {
         });
 
         this
+    }
+
+    fn open_root_page(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.opening_link = false;
+        self.clear_search(window, cx);
+        // Cancel a preceding fuzzy search before it can navigate away again.
+        self.update_matches(cx);
+
+        let Some(navbar_entry_index) = self
+            .navbar_entries
+            .iter()
+            .position(|entry| entry.is_root && entry.title.eq_ignore_ascii_case(page))
+        else {
+            log::error!("settings page not found: {page}");
+            return;
+        };
+
+        self.open_and_scroll_to_navbar_entry(navbar_entry_index, None, false, window, cx);
+        self.list_state.scroll_to(gpui::ListOffset::default());
     }
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
@@ -4683,7 +4691,6 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<SettingsWindow>,
     ) {
-        self.sandbox_host_validation_error = None;
         let mut page = SubPage::new(sub_page_link, section_header);
         if let SubPageType::AgentCatalog(kind) = page.link.r#type {
             page.catalog = Some(AgentCatalog::new(
@@ -4858,7 +4865,6 @@ impl SettingsWindow {
 
     pub(crate) fn pop_sub_page(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
         self.regex_validation_error = None;
-        self.sandbox_host_validation_error = None;
         if let Some(popped) = self.sub_page_stack.pop()
             && popped.link.r#type == SubPageType::SkillCreator
         {
@@ -5630,7 +5636,54 @@ fn render_editable_number_field<T: NumberFieldType + Send + Sync>(
 ) -> AnyElement {
     let (_, value) = SettingsStore::global(cx).get_value_from_file(file.to_settings(), field.pick);
     let value = value.copied().unwrap_or_else(T::min_value);
+    number_control(field, file, value, title, description, window, cx)
+}
 
+fn render_font_size(
+    field: SettingField<settings::FontSize>,
+    file: SettingsUiFile,
+    metadata: Option<&SettingsFieldMetadata>,
+    title: &'static str,
+    description: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let size = match field.json_path {
+        Some("agent_panel_font_size") => ThemeSettings::get_global(cx).agent_panel_font_size(cx),
+        Some("agent_ui_font_size") => ThemeSettings::get_global(cx).agent_ui_font_size(cx),
+        Some("agent_buffer_font_size") => ThemeSettings::get_global(cx).agent_buffer_font_size(cx),
+        _ => {
+            return render_editable_number_field(
+                field,
+                file,
+                metadata,
+                title,
+                description,
+                window,
+                cx,
+            );
+        }
+    };
+    number_control(
+        field,
+        file,
+        f32::from(size).into(),
+        title,
+        description,
+        window,
+        cx,
+    )
+}
+
+fn number_control<T: NumberFieldType + Send + Sync>(
+    field: SettingField<T>,
+    file: SettingsUiFile,
+    value: T,
+    title: &'static str,
+    description: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let id = field
         .json_path
         .map(|p| format!("numeric_stepper_{}", p))
@@ -5659,6 +5712,55 @@ fn render_editable_number_field<T: NumberFieldType + Send + Sync>(
             }
         })
         .into_any_element()
+}
+
+fn render_markdown_open_mode(
+    field: SettingField<settings::MarkdownOpenMode>,
+    file: SettingsUiFile,
+    _: Option<&SettingsFieldMetadata>,
+    _: &'static str,
+    _: &'static str,
+    _: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    use settings::MarkdownOpenMode::{Preview, Source, Write};
+
+    let current = get_current_value(SettingsStore::global(cx), &file, &field, cx)
+        .map(|value| *value.value)
+        .unwrap_or_default();
+    let options = [
+        (Source, ui::t("Source code")),
+        (Write, ui::t("Writing")),
+        (Preview, ui::t("Preview")),
+    ];
+    let selected = options
+        .iter()
+        .position(|(mode, _)| *mode == current)
+        .unwrap_or_default();
+    ui::ToggleButtonGroup::single_row(
+        "markdown-open-mode",
+        options.map(|(mode, label)| {
+            let file = file.clone();
+            ui::ToggleButtonSimple::new(label, move |_, window, cx| {
+                // Selecting a legacy preference again should still remove the old switches.
+                update_settings_file(
+                    file.clone(),
+                    field.json_path,
+                    window,
+                    cx,
+                    move |settings, cx| {
+                        (field.write)(settings, Some(mode), cx);
+                    },
+                )
+                .log_err();
+            })
+        }),
+    )
+    .tab_index(&mut 0)
+    .selected_index(selected)
+    .auto_width()
+    .style(ui::ToggleButtonGroupStyle::Outlined)
+    .into_any_element()
 }
 
 fn render_markdown_width(
@@ -5916,7 +6018,16 @@ fn render_font_picker(
         .get_value_from_file(file.to_settings(), field.pick)
         .1
         .cloned()
-        .map_or_else(|| SharedString::default(), |value| value.into_gpui());
+        .map(|value| value.into_gpui())
+        .unwrap_or_else(|| match field.json_path {
+            Some("agent_ui_font_family") => {
+                ThemeSettings::get_global(cx).agent_ui_font_family().clone()
+            }
+            Some("agent_buffer_font_family") => {
+                ThemeSettings::get_global(cx).agent_message_font().family
+            }
+            _ => SharedString::default(),
+        });
 
     let handle = ui::PopoverMenuHandle::default();
     PopoverMenu::new("font-picker")
@@ -6146,7 +6257,6 @@ pub mod test {
                 shown_errors: HashSet::default(),
                 hidden_deleted_skills: HashSet::default(),
                 regex_validation_error: None,
-                sandbox_host_validation_error: None,
                 last_copied_link_path: None,
                 provider_configuration_views: HashMap::default(),
                 configuring_provider: None,
@@ -6549,7 +6659,6 @@ pub mod test {
             shown_errors: HashSet::default(),
             hidden_deleted_skills: HashSet::default(),
             regex_validation_error: None,
-            sandbox_host_validation_error: None,
             last_copied_link_path: None,
             provider_configuration_views: HashMap::default(),
             configuring_provider: None,
@@ -8258,6 +8367,40 @@ pub mod test {
     }
 
     #[gpui::test]
+    async fn chat_appearance_is_searchable_and_opens_from_the_panel(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx, ..) = init_project_skill_test(cx).await;
+        let path = agent_settings::CHAT_APPEARANCE_SETTINGS_PATH;
+        settings_window.update_in(cx, |settings, window, cx| {
+            assert_eq!(settings.filter_by_json_path(&format!("#{path}")).len(), 1);
+            settings
+                .search_bar
+                .update(cx, |editor, cx| editor.set_text("theme", window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            open_settings_editor_at_target(Some(path), Some(SettingsFileTarget::User), None, cx);
+        });
+        cx.run_until_parked();
+        settings_window.read_with(cx, |settings, cx| {
+            assert!(settings.search_bar.read(cx).is_empty(cx));
+            assert!(!settings.has_query);
+            assert_eq!(settings.pages[settings.current_page_index()].title, "AI");
+            assert_eq!(
+                settings
+                    .sub_page_stack
+                    .last()
+                    .map(|page| page.link.title.as_ref()),
+                Some("Chat Appearance")
+            );
+        });
+        cx.run_until_parked();
+        settings_window.update_in(cx, |settings, window, cx| {
+            settings.pop_sub_page(window, cx);
+            assert!(settings.sub_page_stack.is_empty());
+        });
+    }
+
+    #[gpui::test]
     async fn native_runtimes_have_a_separate_refreshable_page(cx: &mut gpui::TestAppContext) {
         let (settings_window, cx, ..) = init_project_skill_test(cx).await;
         settings_window.update_in(cx, |settings, window, cx| {
@@ -8279,10 +8422,34 @@ pub mod test {
             assert_eq!(
                 links,
                 [
-                    "llm_providers",
+                    agent_settings::CHAT_APPEARANCE_SETTINGS_PATH,
                     "native_runtimes",
                     "agent_servers",
-                    "context_servers"
+                    "context_servers",
+                ]
+            );
+            let assistance = ai
+                .items
+                .iter()
+                .skip_while(|item| {
+                    !matches!(item, SettingsPageItem::SectionHeader("AI Assistance"))
+                })
+                .skip(1)
+                .take_while(|item| !matches!(item, SettingsPageItem::SectionHeader(_)))
+                .filter_map(|item| match item {
+                    SettingsPageItem::SubPageLink(link) => link.json_path,
+                    SettingsPageItem::SettingItem(field) => Some(field.title),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                assistance,
+                [
+                    "llm_providers",
+                    "IDE Assistance Model",
+                    "Prompt Enhancement Model",
+                    "Context Summary Model",
+                    "Git Commit Message Model"
                 ]
             );
             assert!(settings.navigate_to_sub_page("native_runtimes", window, cx));
@@ -8298,9 +8465,20 @@ pub mod test {
             "native-runtime-codex",
             "native-runtime-claude",
             "native-runtime-opencode",
+            "test-native-runtime-codex",
+            "test-native-runtime-claude",
+            "test-native-runtime-opencode",
         ] {
             assert!(cx.debug_bounds(selector).is_some(), "{selector}");
         }
+        cx.simulate_resize(gpui::size(px(1120.), px(1300.)));
+        cx.run_until_parked();
+        assert!(!cx.read(agent_servers::NativeProvider::claude_user_config));
+        click_catalog_control(cx, "claude-configuration");
+        assert!(cx.cx.has_pending_prompt());
+        cx.cx.simulate_prompt_answer(ui::t("Cancel"));
+        cx.run_until_parked();
+        assert!(!cx.read(agent_servers::NativeProvider::claude_user_config));
         click_catalog_control(cx, "refresh-native-runtimes");
         assert!(cx.debug_bounds("refresh-native-runtimes").is_some());
     }
@@ -8523,9 +8701,9 @@ pub mod test {
         cx.run_until_parked();
         click_catalog_control(cx, "catalog-filter-1");
         assert!(cx.debug_bounds("configure-terminal").is_none());
-        assert!(cx.debug_bounds("configure-skill").is_some());
+        assert!(cx.debug_bounds("configure-java_context").is_some());
         click_catalog_control(cx, "catalog-filter-3");
-        assert!(cx.debug_bounds("configure-skill").is_none());
+        assert!(cx.debug_bounds("configure-java_context").is_none());
         click_catalog_control(cx, "configure-terminal");
         settings_window.read_with(cx, |settings, cx| {
             assert!(settings.sub_page_stack.last().is_some_and(|page| {
@@ -8555,7 +8733,7 @@ pub mod test {
                 .clone()
         });
         cx.run_until_parked();
-        let last_tool = "configure-search_web";
+        let last_tool = "configure-database";
         assert!(cx.debug_bounds(last_tool).expect("last tool").bottom() > scroll.bounds().bottom());
         click_catalog_control(cx, "agent-catalog-search");
         for _ in 0..20 {

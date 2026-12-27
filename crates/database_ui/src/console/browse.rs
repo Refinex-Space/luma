@@ -1,3 +1,4 @@
+mod clauses;
 use super::*;
 use database_core::{Actor, FilterOperator, Request, TableFilter, TableSort, TableView};
 use gpui::{DismissEvent, WeakEntity};
@@ -11,6 +12,15 @@ pub(super) struct Location {
     offset: u64,
     previous: Vec<u64>,
     options: TableView,
+}
+
+#[derive(Default)]
+pub(super) struct BrowseState {
+    clauses: Option<clauses::Clauses>,
+    history: Vec<TableView>,
+    failed: Option<TableView>,
+    count: Option<(uuid::Uuid, u64)>,
+    counting: Option<Task<()>>,
 }
 
 impl Location {
@@ -64,9 +74,13 @@ fn takes_value(op: FilterOperator) -> bool {
 }
 
 pub(in crate::console) fn summary(page: &Page) -> String {
-    let Some(options) = &page.table_view else {
-        return String::new();
-    };
+    page.table_view
+        .as_ref()
+        .map(summary_for)
+        .unwrap_or_default()
+}
+
+fn summary_for(options: &TableView) -> String {
     let mut parts = Vec::new();
     for filter in &options.filters {
         let operator = label(filter.operator);
@@ -117,10 +131,114 @@ impl Console {
         })
     }
 
+    pub(super) fn clear_browse_state(&mut self) {
+        self.browse_state = BrowseState::default();
+    }
+
+    pub(super) fn matching_count(&self) -> Option<u64> {
+        self.browse_state
+            .count
+            .filter(|(id, _)| Some(*id) == self.page.as_ref().and_then(|page| page.result_id))
+            .map(|(_, count)| count)
+    }
+
+    pub(super) fn count_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.page.clone() else {
+            return;
+        };
+        if self.browse_state.counting.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.snapshot
+            || self.has_drafts()
+            || self.execution.manual()
+            || !self.current_page(&page, cx)
+            || page.table_origin.is_none()
+        {
+            return;
+        }
+        let Some(id) = page.result_id else { return };
+        let Ok((session, credential)) = self.panel.read(cx).query_session(&self.source) else {
+            return;
+        };
+        let secret = crate::read_secret(&session, credential, cx);
+        let operation = self.operation.clone();
+        #[cfg(test)]
+        let audit = cx.global::<crate::tests::Audit>().0.clone();
+        #[cfg(not(test))]
+        let audit = paths::database_dir().join("database-audit.log");
+        let request = cx.spawn(async move |_, cx| {
+            let secret = secret.await?;
+            Tokio::spawn_result(cx, async move {
+                Request::prepare(session, Actor::User, operation, audit)
+                    .await?
+                    .count_table(secret, &page)
+                    .await
+            })
+            .await
+        });
+        self.browse_state.counting = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = request.await;
+            view.update(cx, |view, cx| {
+                view.browse_state.counting = None;
+                if view.target_active(cx)
+                    && view.page.as_ref().and_then(|page| page.result_id) == Some(id)
+                {
+                    match result {
+                        Ok(total) => view.browse_state.count = Some((id, total)),
+                        Err(_) => view.error = Some(t("Could not count matching rows").into()),
+                    }
+                }
+                cx.notify();
+            })
+            .log_err();
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn read_table(
+        &self,
+        operation: Operation,
+        options: TableView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<Page>> {
+        let (session, credential) = match self.panel.read(cx).query_session(&self.source) {
+            Ok(session) => session,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        if self.source.engine.is_sql() && options != TableView::default() {
+            let secret = crate::read_secret(&session, credential, cx);
+            #[cfg(test)]
+            let audit = cx.global::<crate::tests::Audit>().0.clone();
+            #[cfg(not(test))]
+            let audit = paths::database_dir().join("database-audit.log");
+            cx.spawn(async move |_, cx| {
+                let secret = secret.await?;
+                Tokio::spawn_result(cx, async move {
+                    Request::prepare(session, Actor::User, operation, audit)
+                        .await?
+                        .browse_table(secret, options)
+                        .await
+                })
+                .await
+            })
+        } else {
+            DatabasePanel::run(
+                self.panel.clone(),
+                self.source.clone(),
+                operation,
+                window,
+                cx,
+            )
+        }
+    }
+
     fn change_view(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
         if self.running.is_some()
             || self.exporting.is_some()
-            || self.edit.is_some()
+            || self.has_drafts()
             || !self.check_target(cx)
         {
             return;
@@ -131,37 +249,13 @@ impl Console {
             return;
         }
         let operation = location.operation();
-        let Ok((session, credential)) = self.panel.read(cx).query_session(&self.source) else {
+        let Ok((active, _)) = self.panel.read(cx).query_session(&self.source) else {
             return;
         };
-        let active = session.clone();
         let started = Instant::now();
-        let request = if self.source.engine.is_sql() && location.options != TableView::default() {
-            let secret = crate::read_secret(&session, credential, cx);
-            #[cfg(test)]
-            let audit = cx.global::<crate::tests::Audit>().0.clone();
-            #[cfg(not(test))]
-            let audit = paths::database_dir().join("database-audit.log");
-            let operation = operation.clone();
-            cx.spawn(async move |_, cx| {
-                let secret = secret.await?;
-                Tokio::spawn_result(cx, async move {
-                    Request::prepare(session, Actor::User, operation, audit)
-                        .await?
-                        .browse_table(secret, location.options)
-                        .await
-                })
-                .await
-            })
-        } else {
-            DatabasePanel::run(
-                self.panel.clone(),
-                self.source.clone(),
-                operation.clone(),
-                window,
-                cx,
-            )
-        };
+        self.browse_state.counting = None;
+        let options = location.options.clone();
+        let request = self.read_table(operation.clone(), location.options, window, cx);
         self.error = None;
         self.export_status = None;
         // Commit the cursor, history and selection together. A failed request must
@@ -175,6 +269,14 @@ impl Console {
                 } else {
                     match result {
                         Ok(page) => {
+                            if !options.filters.is_empty() || !options.sort.is_empty() {
+                                let history = &mut view.browse_state.history;
+                                history.retain(|item| item != &options);
+                                history.insert(0, options);
+                                history.truncate(12);
+                            }
+                            view.browse_state.failed = None;
+                            view.park_result();
                             view.execution.clear_results();
                             view.previous = location.previous;
                             view.operation = operation;
@@ -193,7 +295,10 @@ impl Console {
                             }
                             view.present(page, window, cx);
                         }
-                        Err(error) => view.error = Some(t(&error.to_string()).to_owned().into()),
+                        Err(error) => {
+                            view.browse_state.failed = Some(options);
+                            view.error = Some(t(&error.to_string()).to_owned().into());
+                        }
                     }
                 }
                 cx.notify();
@@ -239,6 +344,9 @@ impl Console {
         let Some(object) = self.object.clone() else {
             return;
         };
+        if self.has_drafts() {
+            return;
+        }
         if describe {
             if let Some(location) = self.location() {
                 self.browse_location = Some(location);
@@ -254,7 +362,12 @@ impl Console {
         }
     }
 
-    fn apply_options(&mut self, options: TableView, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn apply_options(
+        &mut self,
+        options: TableView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Operation::Browse { object, .. } = &self.operation else {
             return;
         };
@@ -296,7 +409,7 @@ impl Console {
     }
 
     pub(super) fn browse_controls(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        if self.detail.is_some() || self.edit.is_some() || !self.source.engine.is_sql() {
+        if self.detail.is_some() || self.has_drafts() || !self.source.engine.is_sql() {
             return None;
         }
         let location = self.location()?;
@@ -305,6 +418,7 @@ impl Console {
             || self.exporting.is_some()
             || self.execution.manual()
             || !self.target_active(cx);
+        let busy = busy || self.has_drafts();
         let summary = summary(page);
         let range = if page.rows.is_empty() {
             t("No rows").to_owned()
@@ -342,28 +456,66 @@ impl Console {
                             this.show_conditions(None, window, cx)
                         })),
                 )
-                .when(!summary.is_empty(), |row| {
+                .when(self.browse_state.failed.is_some(), |row| {
                     row.child(
-                        div()
-                            .id("active-conditions")
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(
-                                Label::new(summary.clone())
-                                    .single_line()
-                                    .truncate()
-                                    .size(LabelSize::Small),
-                            )
-                            .tooltip(Tooltip::text(summary)),
+                        Button::new("edit-failed-filter", t("Correct filter"))
+                            .label_size(LabelSize::Small)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_conditions(None, window, cx)
+                            })),
                     )
-                    .child(
+                })
+                .map(|row| {
+                    let history = self.browse_state.history.clone();
+                    let target = cx.weak_entity();
+                    let page = page.clone();
+                    row.child(
+                        PopoverMenu::new("filter-history")
+                            .trigger_with_tooltip(
+                                tool(
+                                    "filter-history-button",
+                                    IconName::Clock,
+                                    t("Filter history"),
+                                )
+                                .disabled(busy || history.is_empty()),
+                                Tooltip::text(t("Filter history")),
+                            )
+                            .menu(move |window, cx| {
+                                Some(ContextMenu::build(window, cx, |mut menu, _, _| {
+                                    for options in &history {
+                                        let options = options.clone();
+                                        let caption = summary_for(&options);
+                                        let target = target.clone();
+                                        let page = page.clone();
+                                        menu = menu.entry(caption, None, move |window, cx| {
+                                            target
+                                                .update(cx, |view, cx| {
+                                                    if view.current_page(&page, cx) {
+                                                        view.apply_options(
+                                                            options.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                })
+                                                .log_err();
+                                        });
+                                    }
+                                    menu
+                                }))
+                            }),
+                    )
+                })
+                .children(self.clauses(busy, cx))
+                .map(|row| {
+                    row.child(
                         tool(
                             "clear-conditions",
                             IconName::Close,
                             t("Clear filter and sort"),
                         )
-                        .disabled(busy)
+                        .disabled(busy || summary.is_empty())
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.apply_options(
@@ -378,14 +530,38 @@ impl Console {
                         )),
                     )
                 })
-                .when(
-                    page.table_view
-                        .as_ref()
-                        .is_none_or(|view| view.filters.is_empty() && view.sort.is_empty()),
-                    |row| row.child(div().flex_1()),
-                )
+                .when(self.browse_state.clauses.is_none(), |row| {
+                    row.child(div().flex_1())
+                })
+                .when(page.table_origin.is_some(), |row| {
+                    let loading = self.browse_state.counting.is_some();
+                    let text = self
+                        .matching_count()
+                        .map(|total| format!("{} {total}", t("Total")));
+                    row.when_some(text, |row, text| {
+                        row.child(Label::new(text).size(LabelSize::Small).color(Color::Muted))
+                    })
+                    .child(
+                        tool(
+                            "count-all",
+                            if loading {
+                                IconName::Stop
+                            } else {
+                                IconName::Hash
+                            },
+                            if loading {
+                                t("Stop counting")
+                            } else {
+                                t("Count matching rows on server")
+                            },
+                        )
+                        .disabled(busy && !loading)
+                        .on_click(cx.listener(|this, _, window, cx| this.count_rows(window, cx))),
+                    )
+                })
                 .child(
                     tool("refresh-data", IconName::RotateCw, t("Refresh"))
+                        .tooltip(Tooltip::for_action_title(t("Refresh"), &RefreshRows))
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, window, cx| this.refresh_rows(window, cx))),
                 )
@@ -445,7 +621,14 @@ impl Console {
                             cx.listener(|this, _, window, cx| this.turn_page(false, window, cx)),
                         ),
                 )
-                .child(Label::new(range).size(LabelSize::Small).buffer_font(cx))
+                .child(
+                    div()
+                        .min_w(rems(6.))
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .child(Label::new(range).size(LabelSize::Small).buffer_font(cx)),
+                )
                 .child(
                     tool("next-page", IconName::ChevronRight, t("Next page"))
                         .disabled(busy || page.next.is_none())
@@ -459,7 +642,7 @@ impl Console {
 }
 
 impl Console {
-    fn show_conditions(
+    pub(super) fn show_conditions(
         &mut self,
         column: Option<usize>,
         window: &mut Window,
@@ -468,7 +651,7 @@ impl Console {
         if self.running.is_some()
             || self.exporting.is_some()
             || self.execution.manual()
-            || self.edit.is_some()
+            || self.has_drafts()
         {
             return;
         }
@@ -481,6 +664,10 @@ impl Console {
         };
         if !self.current_page(&page, cx) {
             return;
+        }
+        let mut location = location;
+        if let Some(failed) = &self.browse_state.failed {
+            location.options = failed.clone();
         }
         let console = cx.weak_entity();
         window.defer(cx, move |window, cx| {
@@ -587,21 +774,22 @@ impl Console {
                 Action::Equal(row),
             ));
         }
-        menu.item(action(
-            t("Filter and sort"),
-            IconName::Filter,
-            Action::Configure,
-        ))
-        .item(action(
-            t("Sort ascending"),
-            IconName::ArrowUp,
-            Action::Sort(false),
-        ))
-        .item(action(
-            t("Sort descending"),
-            IconName::ArrowDown,
-            Action::Sort(true),
-        ))
+        menu.header(t("Server"))
+            .item(action(
+                t("Filter and sort"),
+                IconName::Filter,
+                Action::Configure,
+            ))
+            .item(action(
+                t("Sort ascending"),
+                IconName::ArrowUp,
+                Action::Sort(false),
+            ))
+            .item(action(
+                t("Sort descending"),
+                IconName::ArrowDown,
+                Action::Sort(true),
+            ))
     }
 }
 

@@ -50,6 +50,18 @@ fn database_search_visual() -> Result<()> {
         );
         anyhow::Ok((app, project))
     })?;
+    // This fixture clicks the disclosure arrows in a 310 px left dock.
+    // The normal default follows the workspace's side toolbar preferences.
+    cx.update(|cx| {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r#"{"database_panel":{"dock":"left","default_width":310}}"#,
+                    cx,
+                )
+                .result()
+        })
+    })?;
     let height = if env::var_os("LUMA_DATABASE_VISUAL_TALL").is_some() {
         920.
     } else {
@@ -280,8 +292,8 @@ fn database_search_visual() -> Result<()> {
         if engine == Engine::Mysql {
             // The test viewport is fixed at 960 x 640 logical pixels.
             for (x, y, button, name) in [
-                (945., 40., MouseButton::Left, "export-menu"),
-                (489., 118., MouseButton::Right, "result-menu"),
+                (914., 44., MouseButton::Left, "export-menu"),
+                (489., 128., MouseButton::Right, "result-menu"),
                 (112., 128., MouseButton::Right, "database-menu"),
                 (136., 226., MouseButton::Right, "table-menu"),
             ] {
@@ -293,6 +305,11 @@ fn database_search_visual() -> Result<()> {
             let mut secondary = source.clone();
             secondary.database = "luma_secondary".into();
             click(&mut cx, window.into(), 132., 300., MouseButton::Left)?;
+            ensure!(
+                panel.read_with(&cx, |state, _| state.database_branch(&secondary).is_none()),
+                "Single click should select, not expand a branch"
+            );
+            click(&mut cx, window.into(), 56., 302., MouseButton::Left)?;
             pump(&mut cx, |cx| panel.read(cx).session(&secondary).is_ok())?;
             capture(&mut cx, window.into(), &output, "databases")?;
             let column_key =
@@ -331,7 +348,7 @@ fn database_search_visual() -> Result<()> {
                 anyhow::Ok(())
             })?;
             capture(&mut cx, window.into(), &output, "database-collapsed")?;
-            click(&mut cx, window.into(), 112., 128., MouseButton::Left)?;
+            click(&mut cx, window.into(), 56., 130., MouseButton::Left)?;
             pump(&mut cx, |cx| panel.read(cx).session(&source).is_ok())?;
             let mut wide = source.clone();
             wide.database = "warehouse".into();
@@ -508,12 +525,7 @@ pub(crate) fn click(
     Ok(())
 }
 
-pub(crate) fn capture(
-    cx: &mut HeadlessAppContext,
-    window: gpui::AnyWindowHandle,
-    output: &std::path::Path,
-    file: &str,
-) -> Result<()> {
+pub(crate) fn present(cx: &mut HeadlessAppContext, window: gpui::AnyWindowHandle) -> Result<()> {
     for _ in 0..3 {
         cx.update_window(window, |_, window, cx| {
             window.refresh();
@@ -522,6 +534,16 @@ pub(crate) fn capture(
         })?;
         cx.run_until_parked();
     }
+    Ok(())
+}
+
+pub(crate) fn capture(
+    cx: &mut HeadlessAppContext,
+    window: gpui::AnyWindowHandle,
+    output: &std::path::Path,
+    file: &str,
+) -> Result<()> {
+    present(cx, window)?;
     cx.capture_screenshot(window)?
         .save(output.join(format!("{file}.png")))?;
     Ok(())

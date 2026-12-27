@@ -1,13 +1,11 @@
 use std::time::Duration;
 
 use acp_thread::AgentSessionListRequest;
-use agent::ThreadStore;
 use agent_client_protocol::v2::schema as acp;
 use chrono::Utc;
 use collections::{HashMap, HashSet};
 use db::kvp::Dismissable;
 use db::sqlez;
-use fs::Fs;
 use futures::FutureExt as _;
 use gpui::{
     Animation, AnimationExt as _, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
@@ -18,7 +16,7 @@ use itertools::Itertools as _;
 use notifications::status_toast::StatusToast;
 use project::{AgentId, AgentRegistryStore, AgentServerStore};
 use release_channel::ReleaseChannel;
-use remote::RemoteConnectionOptions;
+use remote::{RemoteConnectionIdentity, RemoteConnectionOptions};
 use ui::{
     Checkbox, CommonAnimationExt, KeyBinding, ListItem, ListItemSpacing, Modal, ModalFooter,
     ModalHeader, Section, Tooltip, prelude::*,
@@ -74,7 +72,12 @@ pub fn channels_with_threads(cx: &App) -> Task<Vec<SharedString>> {
         if !db_path.exists() {
             return false;
         }
-        let connection = sqlez::connection::Connection::open_file(&db_path.to_string_lossy());
+        let Some(connection) = db_path
+            .to_str()
+            .and_then(|path| sqlez::connection::Connection::open_read_only(path).log_err())
+        else {
+            return false;
+        };
         connection
             .select_row::<bool>("SELECT 1 FROM sidebar_threads LIMIT 1")
             .ok()
@@ -154,7 +157,10 @@ impl ThreadImportModal {
         let agent_entries = agent_server_store
             .read(cx)
             .external_agents()
-            .filter(|id| agent_servers::NativeProvider::from_id(id).is_none())
+            .filter(|id| {
+                **id != *ide_ai::LEGACY_AGENT_ID
+                    && agent_servers::NativeProvider::from_id(id).is_none()
+            })
             .map(|agent_id| {
                 let display_name = agent_server_store
                     .read(cx)
@@ -236,10 +242,10 @@ impl ThreadImportModal {
             .map(|agent_id| (agent_id, AgentImportStatus::Loading))
             .collect();
 
-        let existing_sessions: HashSet<acp::SessionId> = ThreadMetadataStore::global(cx)
+        let existing_sessions: HashSet<SessionKey> = ThreadMetadataStore::global(cx)
             .read(cx)
             .entries()
-            .filter_map(|metadata| metadata.session_id.clone())
+            .filter_map(SessionKey::for_metadata)
             .collect();
 
         for agent_id in self.agent_ids() {
@@ -363,10 +369,10 @@ impl ThreadImportModal {
         self.is_importing = true;
         self.last_error = None;
 
-        let existing_sessions: HashSet<acp::SessionId> = ThreadMetadataStore::global(cx)
+        let existing_sessions: HashSet<SessionKey> = ThreadMetadataStore::global(cx)
             .read(cx)
             .entries()
-            .filter_map(|metadata| metadata.session_id.clone())
+            .filter_map(SessionKey::for_metadata)
             .collect();
 
         let selected_sessions_by_agent = self
@@ -689,7 +695,7 @@ struct AgentSessionFetchStats {
 
 fn fetch_sessions_for_agent(
     agent_id: AgentId,
-    existing_sessions: HashSet<acp::SessionId>,
+    existing_sessions: HashSet<SessionKey>,
     stores: Vec<Entity<AgentConnectionStore>>,
     cx: &mut App,
 ) -> Task<AgentSessionFetchResult> {
@@ -703,7 +709,13 @@ fn fetch_sessions_for_agent(
             .remote_connection_options(cx)
             .cloned();
         let agent = Agent::from(agent_id.clone());
-        let server = agent.server(<dyn Fs>::global(cx), ThreadStore::global(cx));
+        let Some(server) = agent.server() else {
+            return Task::ready(AgentSessionFetchResult {
+                agent_id,
+                sessions_by_agent: Vec::new(),
+                status: AgentImportStatus::Unsupported,
+            });
+        };
         let entry = store.update(cx, |store, cx| store.request_connection(agent, server, cx));
 
         wait_for_connection_tasks.push(entry.read(cx).wait_for_connection().map({
@@ -827,35 +839,65 @@ struct SessionByAgent {
     sessions: Vec<acp_thread::AgentSessionInfo>,
 }
 
-fn count_importable_threads_by_agent(
-    sessions_by_agent: &[SessionByAgent],
-    existing_sessions: &HashSet<acp::SessionId>,
-) -> HashMap<AgentId, usize> {
-    let mut counts_by_agent = HashMap::default();
-    let mut seen_sessions_by_agent = HashMap::<AgentId, HashSet<acp::SessionId>>::default();
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SessionKey {
+    agent: AgentId,
+    session: acp::SessionId,
+    remote: Option<RemoteConnectionIdentity<'static>>,
+    paths: workspace::PathList,
+}
 
-    for sessions_for_agent in sessions_by_agent {
-        let seen_sessions = seen_sessions_by_agent
-            .entry(sessions_for_agent.agent_id.clone())
-            .or_insert_with(|| existing_sessions.clone());
-        for session in &sessions_for_agent.sessions {
-            if !seen_sessions.insert(session.session_id.clone()) {
-                continue;
-            }
-            if session.work_dirs.is_some() {
-                *counts_by_agent
-                    .entry(sessions_for_agent.agent_id.clone())
-                    .or_insert(0) += 1;
-            }
+impl SessionKey {
+    fn new(
+        agent: &AgentId,
+        session: &acp::SessionId,
+        remote: Option<&RemoteConnectionOptions>,
+        paths: &workspace::PathList,
+    ) -> Self {
+        Self {
+            agent: agent.clone(),
+            session: session.clone(),
+            remote: remote.map(|remote| remote.identity().into_owned()),
+            paths: paths.clone(),
         }
     }
 
+    fn for_metadata(metadata: &ThreadMetadata) -> Option<Self> {
+        Some(Self::new(
+            &metadata.agent_id,
+            metadata.session_id.as_ref()?,
+            metadata.remote_connection.as_ref(),
+            metadata.folder_paths(),
+        ))
+    }
+}
+
+fn count_importable_threads_by_agent(
+    sessions_by_agent: &[SessionByAgent],
+    existing_sessions: &HashSet<SessionKey>,
+) -> HashMap<AgentId, usize> {
+    let mut counts_by_agent = HashMap::default();
+    let mut seen = existing_sessions.clone();
+    for source in sessions_by_agent {
+        for session in &source.sessions {
+            if let Some(paths) = &session.work_dirs
+                && seen.insert(SessionKey::new(
+                    &source.agent_id,
+                    &session.session_id,
+                    source.remote_connection.as_ref(),
+                    paths,
+                ))
+            {
+                *counts_by_agent.entry(source.agent_id.clone()).or_insert(0) += 1;
+            }
+        }
+    }
     counts_by_agent
 }
 
 fn collect_importable_threads(
     sessions_by_agent: Vec<SessionByAgent>,
-    mut existing_sessions: HashSet<acp::SessionId>,
+    mut existing_sessions: HashSet<SessionKey>,
 ) -> Vec<ThreadMetadata> {
     let mut to_insert = Vec::new();
     for SessionByAgent {
@@ -865,12 +907,17 @@ fn collect_importable_threads(
     } in sessions_by_agent
     {
         for session in sessions {
-            if !existing_sessions.insert(session.session_id.clone()) {
-                continue;
-            }
             let Some(folder_paths) = session.work_dirs else {
                 continue;
             };
+            if !existing_sessions.insert(SessionKey::new(
+                &agent_id,
+                &session.session_id,
+                remote_connection.as_ref(),
+                &folder_paths,
+            )) {
+                continue;
+            }
             to_insert.push(ThreadMetadata {
                 thread_id: ThreadId::new(),
                 session_id: Some(session.session_id),
@@ -900,60 +947,87 @@ fn import_threads_from_other_channels_in(
 ) {
     let current_channel = ReleaseChannel::global(cx);
 
-    let existing_thread_ids: HashSet<ThreadId> = ThreadMetadataStore::global(cx)
-        .read(cx)
-        .entries()
-        .map(|metadata| metadata.thread_id)
-        .collect();
-
-    let workspace_handle = cx.weak_entity();
-    cx.spawn(async move |_this, cx| {
-        let mut imported_threads = Vec::new();
-
-        for channel in &ReleaseChannel::ALL {
-            if *channel == current_channel || *channel == ReleaseChannel::Dev {
+    let workspace = cx.weak_entity();
+    let sources = cx.background_spawn(async move {
+        let mut rows = Vec::new();
+        for &channel in &ReleaseChannel::ALL {
+            if channel == current_channel || channel == ReleaseChannel::Dev {
                 continue;
             }
-
-            match read_threads_from_channel(&database_dir, *channel) {
-                Ok(threads) => {
-                    let new_threads = threads
-                        .into_iter()
-                        .filter(|thread| !existing_thread_ids.contains(&thread.thread_id));
-                    imported_threads.extend(new_threads);
-                }
-                Err(error) => {
-                    log::warn!(
-                        "Failed to read threads from {} channel database: {}",
-                        channel.dev_name(),
-                        error
-                    );
-                }
+            match read_channel_snapshot(&database_dir, channel) {
+                Ok(snapshot) => rows.extend(snapshot),
+                Err(_) => log::warn!(
+                    "Could not read history from {}. Originals were kept.",
+                    channel.dev_name()
+                ),
             }
         }
-
-        let imported_count = imported_threads.len();
-
-        cx.update(|cx| {
-            ThreadMetadataStore::global(cx)
-                .update(cx, |store, cx| store.save_all(imported_threads, cx));
-
-            show_cross_channel_import_toast(&workspace_handle, imported_count, cx);
-        })
+        rows
+    });
+    cx.spawn(async move |_this, cx| {
+        let entries = sources.await;
+        let count = cx
+            .update(|cx| {
+                ThreadMetadataStore::global(cx)
+                    .update(cx, |store, cx| store.import_channel(entries, cx))
+            })
+            .await?;
+        cx.update(|cx| show_cross_channel_import_toast(&workspace, count, cx));
+        anyhow::Ok(())
     })
-    .detach();
+    .detach_and_log_err(cx);
 }
 
+fn read_channel_snapshot(
+    database_dir: &std::path::Path,
+    channel: ReleaseChannel,
+) -> anyhow::Result<Vec<(ThreadMetadata, Option<String>)>> {
+    let db_path = db::db_path(database_dir, channel);
+    if !db_path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let connection = sqlez::connection::Connection::open_read_only(
+        db_path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("Invalid channel database path"))?,
+    )?;
+    connection.with_savepoint("read_channel", || {
+        let has_prompts = connection.select_row::<bool>(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'scoped_kv_store'",
+        )?()?
+        .is_some();
+        let mut read = has_prompts
+            .then(|| {
+                connection.select_row_bound::<(&str, String), String>(
+                    "SELECT value FROM scoped_kv_store WHERE namespace = ? AND key = ?",
+                )
+            })
+            .transpose()?;
+        let rows = crate::thread_metadata_store::list_thread_metadata_from_connection(&connection)?;
+        rows.into_iter()
+            .map(|row| {
+                let draft = match &mut read {
+                    Some(read) => read((
+                        crate::draft_prompt_store::NAMESPACE,
+                        row.thread_id.to_key_string(),
+                    ))?,
+                    None => None,
+                };
+                Ok((row, draft))
+            })
+            .collect()
+    })
+}
+
+#[cfg(test)]
 fn read_threads_from_channel(
     database_dir: &std::path::Path,
     channel: ReleaseChannel,
 ) -> anyhow::Result<Vec<ThreadMetadata>> {
-    let db_path = db::db_path(database_dir, channel);
-    if !db_path.exists() {
-        return Ok(Vec::new());
-    }
-    let connection = sqlez::connection::Connection::open_file(&db_path.to_string_lossy());
-    crate::thread_metadata_store::list_thread_metadata_from_connection(&connection)
+    Ok(read_channel_snapshot(database_dir, channel)?
+        .into_iter()
+        .map(|(thread, _)| thread)
+        .collect())
 }
 
 fn show_cross_channel_import_toast(
@@ -1011,9 +1085,18 @@ mod tests {
         }
     }
 
+    fn existing_session(id: &str) -> SessionKey {
+        SessionKey::new(
+            &AgentId::new("agent-a"),
+            &acp::SessionId::new(id),
+            None,
+            &PathList::new(&["/project"]),
+        )
+    }
+
     #[test]
     fn test_collect_skips_sessions_already_in_existing_set() {
-        let existing = HashSet::from_iter(vec![acp::SessionId::new("existing-1")]);
+        let existing = HashSet::from_iter([existing_session("existing-1")]);
         let paths = PathList::new(&[Path::new("/project")]);
 
         let sessions_by_agent = vec![SessionByAgent {
@@ -1121,7 +1204,7 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_deduplicates_across_agents() {
+    fn test_collect_deduplicates_only_within_one_agent_host_and_project() {
         let existing = HashSet::default();
         let paths = PathList::new(&[Path::new("/project")]);
 
@@ -1150,25 +1233,35 @@ mod tests {
             },
         ];
 
-        let result = collect_importable_threads(sessions_by_agent, existing);
-
-        assert_eq!(result.len(), 1);
-        assert_eq!(
-            result[0].session_id.as_ref().unwrap().0.as_ref(),
-            "shared-session"
-        );
-        assert_eq!(
-            result[0].agent_id.as_ref(),
-            "agent-a",
-            "first agent encountered should win"
-        );
+        let mut sources = sessions_by_agent;
+        let mut remote = sources.first().expect("first agent").clone();
+        remote.remote_connection = Some(RemoteConnectionOptions::Mock(
+            remote::MockConnectionOptions { id: 1 },
+        ));
+        sources.extend([remote.clone(), remote]);
+        let result = collect_importable_threads(sources, existing);
+        assert_eq!(result.len(), 3);
+        assert!(result.iter().all(|metadata| {
+            metadata
+                .session_id
+                .as_ref()
+                .is_some_and(|id| id.0.as_ref() == "shared-session")
+        }));
+        let mut imported = result.iter().map(|metadata| {
+            (
+                metadata.agent_id.as_ref(),
+                metadata.remote_connection.is_some(),
+            )
+        });
+        assert_eq!(imported.next(), Some(("agent-a", false)));
+        assert_eq!(imported.next(), Some(("agent-b", false)));
+        assert_eq!(imported.next(), Some(("agent-a", true)));
     }
 
     #[test]
     fn test_collect_all_existing_returns_empty() {
         let paths = PathList::new(&[Path::new("/project")]);
-        let existing =
-            HashSet::from_iter(vec![acp::SessionId::new("s1"), acp::SessionId::new("s2")]);
+        let existing = HashSet::from_iter([existing_session("s1"), existing_session("s2")]);
 
         let sessions_by_agent = vec![SessionByAgent {
             agent_id: AgentId::new("agent-a"),
@@ -1185,7 +1278,7 @@ mod tests {
 
     #[test]
     fn test_count_importable_threads_by_agent_counts_each_agent_independently() {
-        let existing = HashSet::from_iter(vec![acp::SessionId::new("existing")]);
+        let existing = HashSet::from_iter([existing_session("existing")]);
         let paths = PathList::new(&[Path::new("/project")]);
         let sessions_by_agent = vec![
             SessionByAgent {
@@ -1260,8 +1353,10 @@ mod tests {
 
     #[test]
     fn test_cross_channel_import_preserves_legacy_session_ids_and_drafts() {
+        use db::sqlez::domain::Domain;
         let directory = tempfile::tempdir().expect("temporary database directory should exist");
         let connection = create_channel_db(directory.path(), ReleaseChannel::Nightly);
+        db::kvp::KeyValueStore::run_migrations(&connection).expect("scoped drafts");
         let legacy_session_id =
             agent_client_protocol::v1::schema::SessionId::new("legacy/session:opaque-☃");
         let saved_thread_id = ThreadId::new();
@@ -1277,10 +1372,36 @@ mod tests {
             .expect("legacy session metadata should insert");
         insert((draft_thread_id, None)).expect("legacy draft metadata should insert");
         drop(insert);
+        let original = r#"[{"type":"text","text":"original unsent text"}]"#;
+        connection
+            .exec_bound::<(&str, String, &str)>(
+                "INSERT INTO scoped_kv_store(namespace, key, value) VALUES (?, ?, ?)",
+            )
+            .expect("prepare draft")((
+            crate::draft_prompt_store::NAMESPACE,
+            draft_thread_id.to_key_string(),
+            original,
+        ))
+        .expect("save draft");
         drop(connection);
 
-        let imported = read_threads_from_channel(directory.path(), ReleaseChannel::Nightly)
+        let source_path = db::db_path(directory.path(), ReleaseChannel::Nightly);
+        let before = std::fs::read(&source_path).expect("source bytes");
+        let snapshot = read_channel_snapshot(directory.path(), ReleaseChannel::Nightly)
             .expect("legacy channel metadata should load");
+        assert_eq!(std::fs::read(source_path).expect("same source"), before);
+        assert!(
+            snapshot
+                .iter()
+                .any(|(row, prompt)| row.thread_id == draft_thread_id
+                    && prompt.as_deref() == Some(original))
+        );
+        assert!(
+            snapshot
+                .iter()
+                .any(|(row, prompt)| row.thread_id == saved_thread_id && prompt.is_none())
+        );
+        let imported = snapshot.into_iter().map(|(row, _)| row).collect::<Vec<_>>();
         assert_eq!(imported.len(), 2);
         let saved = imported
             .iter()

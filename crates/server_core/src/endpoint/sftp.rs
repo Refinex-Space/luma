@@ -39,7 +39,7 @@ pub(super) struct Remote {
 }
 
 impl Endpoint {
-    pub(crate) async fn transfer_mkdir(
+    pub async fn transfer_mkdir(
         &self,
         path: &Path,
         check: impl FnOnce() -> Result<()>,

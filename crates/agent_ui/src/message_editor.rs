@@ -1,6 +1,8 @@
 mod attachments;
+pub(crate) mod context;
 mod enhancement;
 
+pub(crate) use context::DraftRevision;
 pub(crate) use enhancement::EnhancementDraft;
 
 use crate::DEFAULT_THREAD_TITLE;
@@ -14,7 +16,6 @@ use crate::{
     mention_set::{Mention, MentionImage, MentionSet, insert_crease_for_mention},
 };
 use acp_thread::{AgentDescriptionFormat, MentionUri};
-use agent::ThreadStore;
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::{Result, anyhow};
 use base64::Engine as _;
@@ -35,6 +36,7 @@ use gpui::{
     Focusable, Image, ImageFormat, KeyContext, SharedString, Subscription, Task, TaskExt,
     TextStyle, WeakEntity,
 };
+use ide_ai::ThreadStore;
 use language::{Buffer, CodeLabel, language_settings::InlayHintKind};
 use parking_lot::RwLock;
 use project::AgentId;
@@ -143,6 +145,11 @@ impl SessionCapabilities {
                     Some(acp_v2::AvailableCommandInput::Text(_))
                 ),
                 category: acp_thread::command_category_from_meta(command.meta()),
+                skill: command
+                    .meta()
+                    .and_then(|meta| meta.get("luma.dev/commandSource"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("skill"),
             })
             .collect()
     }
@@ -178,13 +185,19 @@ pub struct MessageEditor {
     pub(crate) in_transcript: bool,
     placeholder: SharedString,
     prediction: Option<SharedString>,
+    typed_draft: Option<String>,
     attachments: attachments::AttachmentStrip,
     pending_paste: Option<PendingPaste>,
+    paste_generation: usize,
+    paste_edits: Vec<(DraftRevision, DraftRevision)>,
+    context: context::EditorContext,
+    project: WeakEntity<Project>,
     mention_set: Entity<MentionSet>,
     editor: Entity<Editor>,
     workspace: WeakEntity<Workspace>,
     session_capabilities: SharedSessionCapabilities,
     completion_provider: Rc<PromptCompletionProvider>,
+    selected_command: Option<Arc<str>>,
     agent_id: AgentId,
     _subscriptions: Vec<Subscription>,
     _parse_slash_command_task: Task<()>,
@@ -206,7 +219,7 @@ pub enum MessageEditorEvent {
     Edited,
     /// Emitted when the user opens slash-command autocomplete in this
     /// editor. Used by `ThreadView` to fire the global-skills scan
-    /// trigger; see `NativeAgent::ensure_skills_scan_started`.
+    /// trigger; see `ide_ai::observe_skills`.
     SlashAutocompleteOpened,
     /// Emitted when the user confirms a local slash command (scrolling,
     /// exporting, feedback) in this editor's completion popup. `ThreadView`
@@ -435,6 +448,7 @@ fn completion_text_for_terminal_selections(
 enum ResolvedPastedContextItem {
     Image(gpui::Image, gpui::SharedString),
     UnreadableImage,
+    Restricted,
     ProjectPath(ProjectPath),
 }
 
@@ -443,9 +457,8 @@ async fn resolve_pasted_context_items(
     project_is_local: bool,
     entries: Vec<ClipboardEntry>,
     cx: &mut gpui::AsyncWindowContext,
-) -> (Vec<ResolvedPastedContextItem>, Vec<Entity<Worktree>>) {
+) -> Vec<ResolvedPastedContextItem> {
     let mut items = Vec::new();
-    let mut added_worktrees = Vec::new();
     let default_image_name: SharedString = "Image".into();
     // A bitmap and image files in the clipboard are usually the same image (e.g. a
     // screenshot saved to a temporary file), so skip image files when there's a bitmap.
@@ -464,54 +477,58 @@ async fn resolve_pasted_context_items(
             }
             ClipboardEntry::ExternalPaths(paths) => {
                 for path in paths.paths().iter() {
-                    match cx
-                        .background_spawn({
-                            let path = path.clone();
-                            let default_image_name = default_image_name.clone();
-                            async move {
+                    if project_is_local
+                        && let Ok(Some(checked)) = cx.update(|_, cx| {
+                            let inside = project
+                                .read(cx)
+                                .visible_worktrees(cx)
+                                .any(|tree| path.starts_with(tree.read(cx).abs_path()));
+                            inside.then(|| context::checked_path(&project, path, cx))
+                        })
+                    {
+                        match checked {
+                            Ok(_)
+                                if has_clipboard_image
+                                    && crate::mention_set::is_raster_image_path(path) => {}
+                            Ok(path) => items.push(ResolvedPastedContextItem::ProjectPath(path)),
+                            Err(_) => items.push(ResolvedPastedContextItem::Restricted),
+                        }
+                        continue;
+                    }
+
+                    // Explicitly picked screenshots can live outside the workspace.
+                    // Share their pixels without creating a new, hidden worktree.
+                    if !crate::mention_set::is_raster_image_path(path) && path.extension().is_some()
+                    {
+                        items.push(ResolvedPastedContextItem::Restricted);
+                        continue;
+                    }
+                    if !has_clipboard_image {
+                        let path = path.clone();
+                        let default_image_name = default_image_name.clone();
+                        let result = cx
+                            .background_spawn(async move {
                                 crate::mention_set::load_external_image_from_path(
                                     &path,
                                     &default_image_name,
                                 )
+                            })
+                            .await;
+                        match result {
+                            Ok(Some((image, name))) => {
+                                items.push(ResolvedPastedContextItem::Image(image, name))
                             }
-                        })
-                        .await
-                    {
-                        Ok(Some((image, name))) => {
-                            if !has_clipboard_image {
-                                items.push(ResolvedPastedContextItem::Image(image, name));
+                            Ok(None) | Err(_) => {
+                                items.push(ResolvedPastedContextItem::UnreadableImage)
                             }
-                            continue;
                         }
-                        Ok(None) if project_is_local => {}
-                        Ok(None) | Err(_) => {
-                            if !has_clipboard_image {
-                                items.push(ResolvedPastedContextItem::UnreadableImage);
-                            }
-                            continue;
-                        }
-                    }
-
-                    let Ok(resolve_task) = cx.update({
-                        let project = project.clone();
-                        let path = path.clone();
-                        move |_, cx| Workspace::project_path_for_path(project, &path, false, cx)
-                    }) else {
-                        continue;
-                    };
-
-                    if let Some((worktree, project_path)) = resolve_task.await.log_err() {
-                        added_worktrees.push(worktree);
-                        items.push(ResolvedPastedContextItem::ProjectPath(project_path));
-                    } else if crate::mention_set::is_raster_image_path(path) {
-                        items.push(ResolvedPastedContextItem::UnreadableImage);
                     }
                 }
             }
         }
     }
 
-    (items, added_worktrees)
+    items
 }
 
 fn insert_project_path_as_context(
@@ -543,11 +560,11 @@ fn insert_project_path_as_context(
 
 async fn insert_resolved_pasted_context_items(
     items: Vec<ResolvedPastedContextItem>,
-    added_worktrees: Vec<Entity<Worktree>>,
     editor: Entity<Editor>,
     mention_set: Entity<MentionSet>,
     workspace: WeakEntity<Workspace>,
     supports_images: bool,
+    message: WeakEntity<MessageEditor>,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Result<(), String> {
     let mut path_mention_tasks = Vec::new();
@@ -555,6 +572,9 @@ async fn insert_resolved_pasted_context_items(
 
     for item in items {
         match item {
+            ResolvedPastedContextItem::Restricted => {
+                result = Err(context::unavailable().to_string());
+            }
             ResolvedPastedContextItem::UnreadableImage => {
                 result = Err(crate::mention_set::unreadable_image_message());
             }
@@ -567,6 +587,7 @@ async fn insert_resolved_pasted_context_items(
                     editor.clone(),
                     mention_set.clone(),
                     workspace.clone(),
+                    message.clone(),
                     cx,
                 )
                 .await
@@ -575,6 +596,9 @@ async fn insert_resolved_pasted_context_items(
                 }
             }
             ResolvedPastedContextItem::ProjectPath(project_path) => {
+                let before = message
+                    .read_with(cx, |message, cx| message.draft_revision(cx))
+                    .map_err(|err| err.to_string())?;
                 if let Some(task) = insert_project_path_as_context(
                     project_path,
                     editor.clone(),
@@ -583,6 +607,9 @@ async fn insert_resolved_pasted_context_items(
                     supports_images,
                     cx,
                 ) {
+                    message
+                        .update(cx, |message, cx| message.record_paste(before, cx))
+                        .map_err(|err| err.to_string())?;
                     path_mention_tasks.push(task);
                 }
             }
@@ -590,7 +617,6 @@ async fn insert_resolved_pasted_context_items(
     }
 
     join_all(path_mention_tasks).await;
-    drop(added_worktrees);
     result
 }
 
@@ -649,7 +675,7 @@ impl MessageEditor {
 
             editor
         });
-        let mention_set = cx.new(|_cx| MentionSet::new(project, thread_store));
+        let mention_set = cx.new(|_cx| MentionSet::new(project.clone(), thread_store));
         let completion_provider = Rc::new(PromptCompletionProvider::new(
             cx.weak_entity(),
             session_capabilities.clone(),
@@ -671,10 +697,20 @@ impl MessageEditor {
 
         let mut has_hint = false;
         let mut subscriptions = Vec::new();
+        subscriptions.extend(Self::watch_context_trust(&project, cx));
 
         subscriptions.push(cx.observe(&mention_set, |_, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe_in(&editor, window, {
             move |this, editor, event, window, cx| {
+                if !this.in_transcript && !editor.read(cx).read_only(cx) {
+                    match event {
+                        EditorEvent::InputHandled { text, .. } => {
+                            this.track_typed_draft(Some(text), cx)
+                        }
+                        EditorEvent::Edited { .. } => this.track_typed_draft(None, cx),
+                        _ => {}
+                    }
+                }
                 let input_attempted_text = match event {
                     EditorEvent::InputHandled { text, .. } => Some(text),
                     EditorEvent::InputIgnored { text } => Some(text),
@@ -698,6 +734,16 @@ impl MessageEditor {
                 if let EditorEvent::Edited { .. } = event
                     && !editor.read(cx).read_only(cx)
                 {
+                    if let Some(keyword) = &this.selected_command
+                        && editor
+                            .read(cx)
+                            .text(cx)
+                            .strip_prefix('/')
+                            .and_then(|text| text.split_whitespace().next())
+                            != Some(keyword.as_ref())
+                    {
+                        this.selected_command = None;
+                    }
                     cx.emit(MessageEditorEvent::Edited);
                     editor.update(cx, |editor, cx| {
                         let snapshot = editor.snapshot(window, cx);
@@ -745,13 +791,19 @@ impl MessageEditor {
             in_transcript: false,
             placeholder: placeholder.to_owned().into(),
             prediction: None,
+            typed_draft: None,
             attachments: Default::default(),
             pending_paste: None,
+            paste_generation: 0,
+            paste_edits: Vec::new(),
+            context: context::EditorContext::new(&project, cx),
+            project,
             editor,
             mention_set,
             workspace,
             session_capabilities,
             completion_provider,
+            selected_command: None,
             agent_id,
             _subscriptions: subscriptions,
             _parse_slash_command_task: Task::ready(()),
@@ -760,6 +812,79 @@ impl MessageEditor {
 
     pub fn set_local_commands(&self, commands: Vec<PromptLocalCommand>) {
         self.completion_provider.set_local_commands(commands);
+    }
+
+    pub(super) fn confirm_agent_command(
+        &mut self,
+        keyword: Arc<str>,
+        send: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_composing(cx)
+            || self.editor.read(cx).read_only(cx)
+            || self
+                .text(cx)
+                .strip_prefix('/')
+                .and_then(|text| text.split_whitespace().next())
+                != Some(keyword.as_ref())
+            || !self
+                .session_capabilities
+                .read()
+                .available_commands()
+                .iter()
+                .any(|command| command.name() == keyword.as_ref())
+        {
+            return;
+        }
+        self.selected_command = Some(keyword);
+        if send {
+            self.send(cx);
+        }
+    }
+
+    fn validate_command_choice(&self, text: &str) -> Result<()> {
+        let capabilities = self.session_capabilities.read();
+        Self::validate_slash_commands(
+            text,
+            capabilities.available_commands(),
+            capabilities.available_skills(),
+            &self.agent_id,
+        )?;
+        let Some(keyword) = text
+            .strip_prefix('/')
+            .and_then(|text| text.split_whitespace().next())
+        else {
+            return Ok(());
+        };
+        let remote = capabilities
+            .available_commands()
+            .iter()
+            .filter(|command| command.name() == keyword)
+            .count();
+        let skills = capabilities
+            .available_skills()
+            .iter()
+            .filter(|skill| skill.name.as_ref() == keyword)
+            .count();
+        let local = usize::from(self.completion_provider.has_local_command(keyword));
+        anyhow::ensure!(
+            remote + skills + local <= 1
+                || (remote == 1 && self.selected_command.as_deref() == Some(keyword)),
+            ui::t("Choose the agent command, skill or IDE action from the slash menu.")
+        );
+        Ok(())
+    }
+
+    pub(crate) fn refresh_slash_completions(&self, window: &mut Window, cx: &mut App) {
+        let editor = self.editor.read(cx);
+        if editor.has_visible_completions_menu()
+            && !self.is_composing(cx)
+            && editor.text(cx).starts_with('/')
+        {
+            self.editor.update(cx, |editor, cx| {
+                editor.show_completions(&editor::actions::ShowCompletions, window, cx);
+            });
+        }
     }
 
     fn command_hint(&self, snapshot: &MultiBufferSnapshot) -> Option<Inlay> {
@@ -1011,26 +1136,41 @@ impl MessageEditor {
         full_mention_content: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<(Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>)>> {
+        if self.is_composing(cx) {
+            return Task::ready(Err(anyhow!(ui::t("Finish composing text before sending."))));
+        }
+        let original = self.draft_revision(cx);
         let text = self.editor.read(cx).text(cx);
-        let (available_commands, available_skills) = {
-            let session_capabilities = self.session_capabilities.read();
-            (
-                session_capabilities.available_commands().to_vec(),
-                session_capabilities.available_skills().to_vec(),
-            )
-        };
-        let agent_id = self.agent_id.clone();
+        if let Err(error) = self.validate_command_choice(&text) {
+            return Task::ready(Err(error));
+        }
         let capabilities = self.session_capabilities.clone();
-        let build_task = self.build_content_blocks(full_mention_content, cx);
+        let build_task = self.build_content_blocks(
+            full_mention_content,
+            self.session_capabilities.read().supports_embedded_context(),
+            cx,
+        );
 
-        cx.spawn(async move |_, _cx| {
-            Self::validate_slash_commands(
-                &text,
-                &available_commands,
-                &available_skills,
-                &agent_id,
-            )?;
-            let (blocks, tracked_buffers) = build_task.await?;
+        cx.spawn(async move |this, cx| {
+            let (mut blocks, tracked_buffers) = build_task.await?;
+            let mut seen = collections::HashSet::default();
+            blocks.retain(|block| match block {
+                acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource {
+                    resource: acp_v2::EmbeddedResourceResource::TextResourceContents(resource),
+                    ..
+                }) => seen.insert((resource.uri.clone(), Some(resource.text.clone()))),
+                acp_v2::ContentBlock::ResourceLink(link) => seen.insert((link.uri.clone(), None)),
+                _ => true,
+            });
+            this.update(cx, |this, cx| {
+                anyhow::ensure!(
+                    this.matches_draft(&original, cx),
+                    ui::t("The draft changed. Review it before sending.")
+                );
+                this.validate_command_choice(&text)?;
+                this.append_editor_snapshot(&mut blocks, cx)?;
+                this.validate_context(&blocks, cx)
+            })??;
             for block in &blocks {
                 if let acp_v2::ContentBlock::Image(image) = block {
                     if !capabilities.read().supports_images() {
@@ -1047,13 +1187,26 @@ impl MessageEditor {
         })
     }
 
+    pub(crate) fn attach_session(
+        &mut self,
+        capabilities: SessionCapabilities,
+        roots: Option<&util::path_list::PathList>,
+        cx: &mut Context<Self>,
+    ) -> SharedSessionCapabilities {
+        *self.session_capabilities.write() = capabilities;
+        self.bind_context_worktree(roots);
+        cx.notify();
+        self.session_capabilities.clone()
+    }
+
     pub fn draft_contents(
         &self,
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<acp_v2::ContentBlock>>> {
-        let build_task = self.build_content_blocks(false, cx);
-        cx.spawn(async move |_, _cx| {
+        let build_task = self.build_content_blocks(false, true, cx);
+        cx.spawn(async move |this, cx| {
             let (blocks, _tracked_buffers) = build_task.await?;
+            this.update(cx, |editor, cx| editor.validate_context(&blocks, cx))??;
             Ok(blocks)
         })
     }
@@ -1061,13 +1214,12 @@ impl MessageEditor {
     fn build_content_blocks(
         &self,
         full_mention_content: bool,
+        supports_embedded_context: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<(Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>)>> {
         let pending_paste = self.pending_paste();
         let mention_set = self.mention_set.clone();
         let editor = self.editor.clone();
-        let supports_embedded_context =
-            self.session_capabilities.read().supports_embedded_context();
 
         cx.spawn(async move |_, cx| {
             // File selection and paste insert their creases asynchronously. Resolving
@@ -1105,19 +1257,22 @@ impl MessageEditor {
         let buffer_snapshot = editor.buffer().read(cx).snapshot(cx);
         let text = editor.text(cx);
         let mention_set = self.mention_set.read(cx);
-        let supports_embedded_context =
-            self.session_capabilities.read().supports_embedded_context();
         let (chunks, _tracked_buffers) = build_chunks_from_creases(
             &text,
             &crease_snapshot,
             &buffer_snapshot,
-            supports_embedded_context,
-            |crease_id| mention_set.resolved_mention_for_crease(crease_id),
+            self.session_capabilities.read().supports_embedded_context(),
+            |crease_id| {
+                let (uri, mention) = mention_set.resolved_mention_for_crease(crease_id)?;
+                let mention = mention.filter(|mention| self.can_store_mention(&uri, mention, cx));
+                Some((uri, mention))
+            },
         );
         chunks
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.typed_draft = None;
         self.editor.update(cx, |editor, cx| {
             editor.clear(window, cx);
         });
@@ -1125,7 +1280,9 @@ impl MessageEditor {
     }
 
     fn clear_mentions(&mut self, cx: &mut Context<Self>) {
+        self.selected_command = None;
         self.pending_paste.take();
+        self.paste_edits.clear();
         self.editor.update(cx, |editor, cx| {
             editor.remove_creases(
                 self.mention_set
@@ -1136,6 +1293,9 @@ impl MessageEditor {
     }
 
     pub fn send(&mut self, cx: &mut Context<Self>) {
+        if self.is_composing(cx) {
+            return;
+        }
         if !self.is_empty(cx) {
             self.editor.update(cx, |editor, cx| {
                 editor.clear_inlay_hints(cx);
@@ -1195,7 +1355,7 @@ impl MessageEditor {
     }
 
     fn send_immediately(&mut self, _: &SendImmediately, _: &mut Window, cx: &mut Context<Self>) {
-        if self.is_empty(cx) {
+        if self.is_empty(cx) || self.is_composing(cx) {
             return;
         }
 
@@ -1212,6 +1372,9 @@ impl MessageEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_composing(cx) {
+            return;
+        }
         self.workspace
             .update(cx, |this, cx| {
                 this.follow(CollaboratorId::Agent, window, cx)
@@ -1267,34 +1430,18 @@ impl MessageEditor {
                 _ => None,
             });
 
-        // Insert creases for pasted clipboard selections that:
-        // 1. Contain exactly one selection
-        // 2. Have an associated file path
-        // 3. Span multiple lines (not single-line selections)
-        // 4. Belong to a file that exists in the current project
-        let should_insert_creases = util::maybe!({
-            let selections = editor_clipboard_selections.as_ref()?;
-            if selections.len() > 1 {
-                return Some(false);
-            }
-            let selection = selections.first()?;
-            let file_path = selection.file_path.as_ref()?;
-            let line_range = selection.line_range.as_ref()?;
-
-            if line_range.start() == line_range.end() {
-                return Some(false);
-            }
-
-            Some(
-                workspace
-                    .read(cx)
-                    .project()
-                    .read(cx)
-                    .project_path_for_absolute_path(file_path, cx)
-                    .is_some(),
-            )
-        })
-        .unwrap_or(false);
+        // The clipboard owns the selected bytes. Reopening the file can replace
+        // them with newer lines, including edits the user never selected.
+        let clipboard_text = clipboard.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::String(text) => Some(text.text().to_string()),
+            _ => None,
+        });
+        let should_insert_creases = editor_clipboard_selections
+            .as_deref()
+            .is_some_and(|entries| {
+                matches!(entries, [selection] if selection.file_path.is_some()
+                && selection.line_range.as_ref().is_some_and(|lines| lines.start() != lines.end()))
+            });
 
         if should_insert_creases && let Some(selections) = editor_clipboard_selections {
             let snapshot = self.editor.read(cx).buffer().read(cx).snapshot(cx);
@@ -1307,12 +1454,24 @@ impl MessageEditor {
                 if let (Some(file_path), Some(line_range)) =
                     (selection.file_path, selection.line_range)
                 {
+                    let Some(text) = clipboard_text.clone() else {
+                        return;
+                    };
+                    if let Err(error) = context::checked_path(&project, &file_path, cx)
+                        .and_then(|_| context::check_text(&text))
+                    {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.show_error(error.to_string(), cx)
+                        });
+                        return;
+                    }
+
                     let crease_text =
                         acp_thread::selection_name(Some(file_path.as_ref()), &line_range);
 
                     let mention_uri = MentionUri::Selection {
-                        abs_path: Some(file_path.clone()),
-                        line_range: line_range.clone(),
+                        abs_path: Some(file_path),
+                        line_range,
                         column: None,
                     };
 
@@ -1346,39 +1505,11 @@ impl MessageEditor {
                     };
                     drop(tx);
 
-                    let mention_task = cx
-                        .spawn({
-                            let project = project.clone();
-                            async move |_, cx| {
-                                let project_path = project
-                                    .update(cx, |project, cx| {
-                                        project.project_path_for_absolute_path(&file_path, cx)
-                                    })
-                                    .ok_or_else(|| {
-                                        format!(
-                                            "project path not found for pasted selection {file_path:?}"
-                                        )
-                                    })?;
-
-                                let buffer = project
-                                    .update(cx, |project, cx| project.open_buffer(project_path, cx))
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-
-                                Ok(buffer.update(cx, |buffer, cx| {
-                                    let start =
-                                        Point::new(*line_range.start(), 0).min(buffer.max_point());
-                                    let end = Point::new(*line_range.end() + 1, 0)
-                                        .min(buffer.max_point());
-                                    let content = buffer.text_for_range(start..end).collect();
-                                    Mention::Text {
-                                        content,
-                                        tracked_buffers: vec![cx.entity()],
-                                    }
-                                }))
-                            }
-                        })
-                        .shared();
+                    let mention_task = Task::ready(Ok(Mention::Text {
+                        content: text,
+                        tracked_buffers: Vec::new(),
+                    }))
+                    .shared();
 
                     self.mention_set.update(cx, |mention_set, cx| {
                         mention_set.insert_mention(
@@ -1395,10 +1526,6 @@ impl MessageEditor {
         }
         // Handle text paste with potential markdown mention links before
         // clipboard context entries so markdown text still pastes as text.
-        let clipboard_text = clipboard.entries().iter().find_map(|entry| match entry {
-            ClipboardEntry::String(text) => Some(text.text().to_string()),
-            _ => None,
-        });
         if let Some(clipboard_text) = clipboard_text.as_deref() {
             if clipboard_text.contains("[@") {
                 let selections_before = self.editor.update(cx, |editor, cx| {
@@ -1561,6 +1688,10 @@ impl MessageEditor {
             .filter(|paste| paste.clone().now_or_never().is_none())
     }
 
+    pub(crate) fn record_paste(&mut self, before: DraftRevision, cx: &App) {
+        self.paste_edits.push((before, self.draft_revision(cx)));
+    }
+
     fn handle_pasted_context(
         &mut self,
         clipboard: &ClipboardItem,
@@ -1617,6 +1748,9 @@ impl MessageEditor {
         let entries = clipboard.clone().into_entries().collect::<Vec<_>>();
 
         let previous = self.pending_paste();
+        self.paste_generation += 1;
+        self.paste_edits.clear();
+        let message = cx.weak_entity();
         self.pending_paste = Some(
             window
                 .spawn(cx, async move |cx| {
@@ -1624,15 +1758,15 @@ impl MessageEditor {
                         Some(paste) => paste.await,
                         None => Ok(()),
                     };
-                    let (items, added_worktrees) =
+                    let items =
                         resolve_pasted_context_items(project, project_is_local, entries, cx).await;
                     let result = insert_resolved_pasted_context_items(
                         items,
-                        added_worktrees,
                         editor,
                         mention_set,
                         workspace.clone(),
                         supports_images,
+                        message,
                         cx,
                     )
                     .await;
@@ -1942,6 +2076,7 @@ impl MessageEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.typed_draft = None;
         // This also replaces read-only transcript content; input actions such as
         // Editor::clear intentionally cannot modify those buffers.
         self.editor
@@ -1988,6 +2123,7 @@ impl MessageEditor {
         if message.is_empty() {
             return;
         }
+        self.typed_draft = None;
 
         if let Some(separator) = separator
             && !separator.is_empty()
@@ -2023,6 +2159,9 @@ impl MessageEditor {
         for chunk in message {
             match chunk {
                 acp_v2::ContentBlock::Text(text_content) => {
+                    if !self.in_transcript && self.restore_editor_snapshot(&text_content) {
+                        continue;
+                    }
                     append_normalized(&mut text, text_content.text);
                 }
                 acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource {
@@ -2187,6 +2326,50 @@ impl MessageEditor {
         self.editor.read(cx).text(cx)
     }
 
+    // The same editor receives link prefills, saved drafts, selected text and
+    // generated suggestions. A send gesture alone cannot attest their source.
+    fn track_typed_draft(&mut self, input: Option<&str>, cx: &App) {
+        let editor = self.editor.read(cx);
+        if editor.is_empty(cx) || editor.buffer().read(cx).read(cx).len().0 > 32 * 1024 {
+            self.typed_draft = None;
+            return;
+        }
+        let current = editor.text(cx);
+        let previous = self.typed_draft.as_deref().unwrap_or_default();
+        if current == previous {
+            return;
+        }
+        // IME commits replace a span of the previous draft. Only the newly
+        // inserted portion may originate in the current input event.
+        let prefix = previous
+            .chars()
+            .zip(current.chars())
+            .take_while(|(old, new)| old == new)
+            .map(|(character, _)| character.len_utf8())
+            .sum::<usize>();
+        let suffix = previous[prefix..]
+            .chars()
+            .rev()
+            .zip(current[prefix..].chars().rev())
+            .take_while(|(old, new)| old == new)
+            .map(|(character, _)| character.len_utf8())
+            .sum::<usize>();
+        let added = &current[prefix..current.len() - suffix];
+        self.typed_draft = (added.trim().is_empty()
+            || input.is_some_and(|text| text.contains(added)))
+        .then_some(current);
+    }
+
+    pub(crate) fn ssh_prompt(&self, cx: &App) -> Option<String> {
+        let draft = self.typed_draft.as_ref()?;
+        (!self.in_transcript
+            && !draft.trim().is_empty()
+            && self.pending_paste().is_none()
+            && self.mention_set.read(cx).is_empty()
+            && self.text(cx) == *draft)
+            .then(|| draft.clone())
+    }
+
     pub fn set_cursor_offset(
         &mut self,
         offset: usize,
@@ -2207,6 +2390,7 @@ impl MessageEditor {
             return;
         }
 
+        self.typed_draft = None;
         self.editor.update(cx, |editor, cx| {
             editor.insert(text, window, cx);
         });
@@ -2431,14 +2615,24 @@ impl Render for MessageEditor {
                         ..Default::default()
                     },
                 )
+                .with_placeholder_color(crate::ui::placeholder_color(
+                    cx.theme().colors().panel_background,
+                    cx,
+                ))
             });
-        if let Some(strip) = attachments {
+        let context = self.editor_context_strip(cx);
+        let details = self.attachment_details(cx);
+        if attachments.is_some() || context.is_some() || details.is_some() {
             v_flex()
                 .w_full()
                 .min_w_0()
                 .flex_1()
                 .gap_1()
-                .child(div().w_full().min_w_0().flex_none().pr_3().child(strip))
+                .children(context)
+                .children(details)
+                .when_some(attachments, |column, strip| {
+                    column.child(div().w_full().min_w_0().flex_none().pr_3().child(strip))
+                })
                 .child(editor)
                 .into_any_element()
         } else {
@@ -2496,12 +2690,14 @@ fn build_chunks_from_creases(
         if crease_range.start.0 > ix {
             chunks.push(text[ix..crease_range.start.0].into());
         }
-        chunks.push(mention_to_content_block(
-            &uri,
-            mention.as_ref(),
-            supports_embedded_context,
-            &mut tracked_buffers,
-        ));
+        if let Some(mention) = mention.as_ref() {
+            chunks.push(mention_to_content_block(
+                &uri,
+                mention,
+                supports_embedded_context,
+                &mut tracked_buffers,
+            ));
+        }
         ix = crease_range.end.0;
     }
 
@@ -2541,15 +2737,15 @@ fn image_preview_task_for_mention(
 
 fn mention_to_content_block(
     uri: &MentionUri,
-    mention: Option<&Mention>,
+    mention: &Mention,
     supports_embedded_context: bool,
     tracked_buffers: &mut Vec<Entity<Buffer>>,
 ) -> acp_v2::ContentBlock {
     match mention {
-        Some(Mention::Text {
+        Mention::Text {
             content,
             tracked_buffers: mention_tracked_buffers,
-        }) => {
+        } => {
             tracked_buffers.extend(mention_tracked_buffers.iter().cloned());
             if supports_embedded_context {
                 acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource::new(
@@ -2567,7 +2763,7 @@ fn mention_to_content_block(
                 ))
             }
         }
-        Some(Mention::Image(mention_image)) => acp_v2::ContentBlock::Image(
+        Mention::Image(mention_image) => acp_v2::ContentBlock::Image(
             acp_v2::ImageContent::new(mention_image.data.clone(), mention_image.mime_type.clone())
                 .uri(match uri {
                     MentionUri::File { .. } | MentionUri::PastedImage { .. } => {
@@ -2579,7 +2775,7 @@ fn mention_to_content_block(
                     }
                 }),
         ),
-        _ => acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new(
+        Mention::Link => acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new(
             uri.name(),
             uri.to_uri().to_string(),
         )),
@@ -2655,13 +2851,13 @@ mod tests {
 
     use super::PromptLocalCommand;
     use acp_thread::{AgentDescriptionFormat, MentionUri};
-    use agent::{ThreadStore, outline};
     use agent_client_protocol::v2::schema as acp_v2;
     use base64::Engine as _;
     use editor::{
         AnchorRangeExt as _, Editor, EditorMode, MultiBufferOffset, SelectionEffects,
         actions::{Cut, Paste, Redo, Undo},
     };
+    use ide_ai::{ThreadStore, outline};
 
     use fs::FakeFs;
     use futures::{FutureExt as _, StreamExt as _};
@@ -3042,6 +3238,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree("/project", json!({"file": ""})).await;
         let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        super::context::trust_for_test(&project, cx);
 
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -3568,7 +3765,7 @@ mod tests {
     /// Opening slash-command autocomplete must emit
     /// [`MessageEditorEvent::SlashAutocompleteOpened`]. `ThreadView`
     /// subscribes to that event to fire the global-skills scan trigger
-    /// (see `NativeAgent::ensure_skills_scan_started`); without the
+    /// (see `ide_ai::observe_skills`); without the
     /// event the trigger never runs and lazily-discovered skills never
     /// appear in autocomplete.
     #[gpui::test]
@@ -3734,6 +3931,7 @@ mod tests {
             .await;
 
         let project = Project::test(app_state.fs.clone(), [path!("/dir").as_ref()], cx).await;
+        super::context::trust_for_test(&project, cx);
         let window =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = window
@@ -4274,6 +4472,7 @@ mod tests {
         .await;
 
         let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        super::context::trust_for_test(&project, cx);
 
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -4657,6 +4856,7 @@ mod tests {
         .await;
 
         let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        super::context::trust_for_test(&project, cx);
 
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -4779,6 +4979,7 @@ mod tests {
             .await;
 
         let project = Project::test(app_state.fs.clone(), [path!("/dir").as_ref()], cx).await;
+        super::context::trust_for_test(&project, cx);
         let window =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = window
@@ -4935,6 +5136,7 @@ mod tests {
             .await;
 
         let project = Project::test(app_state.fs.clone(), [path!("/dir").as_ref()], cx).await;
+        super::context::trust_for_test(&project, cx);
         let window =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = window
@@ -5013,6 +5215,7 @@ mod tests {
             .await;
 
         let project = Project::test(app_state.fs.clone(), [path!("/project").as_ref()], cx).await;
+        super::context::trust_for_test(&project, cx);
         let window =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = window
@@ -5600,6 +5803,7 @@ mod tests {
             .await;
 
         let project = Project::test(app_state.fs.clone(), [path!("/project").as_ref()], cx).await;
+        super::context::trust_for_test(&project, cx);
         let window =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = window
@@ -6194,6 +6398,336 @@ mod tests {
         assert_png_attachment(image, &expected);
     }
 
+    async fn workspace_context_editor(
+        message: &Entity<MessageEditor>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<Editor> {
+        let workspace = message.read_with(cx, |message, _| {
+            message.workspace.upgrade().expect("workspace")
+        });
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                let path = workspace
+                    .project()
+                    .read(cx)
+                    .project_path_for_absolute_path(Path::new(path!("/project/file.rs")), cx)
+                    .expect("indexed file");
+                workspace.open_path(path, None, true, window, cx)
+            })
+            .await
+            .expect("source editor")
+            .downcast::<Editor>()
+            .expect("editor type");
+        cx.run_until_parked();
+        editor
+    }
+
+    #[gpui::test]
+    async fn workspace_context_snapshots_are_explicit_versioned_and_memory_only(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (message, _, mut cx) =
+            setup_paste_test_message_editor(json!({"file.rs": "saved contents"}), cx).await;
+        let source = workspace_context_editor(&message, &mut cx).await;
+        source.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("before\n选区内容\nafter", window, cx);
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(1, 0)..Point::new(1, 12)]);
+            });
+        });
+        let plain = message
+            .update_in(&mut cx, |editor, window, cx| {
+                editor.set_text("解释", window, cx);
+                assert!(!editor.editor_context_enabled());
+                editor.contents(false, cx)
+            })
+            .await
+            .expect("plain text")
+            .0;
+        assert_eq!(plain, vec!["解释".into()]);
+        let frozen = message
+            .update(&mut cx, |editor, cx| {
+                editor.toggle_editor_context(cx);
+                assert!(editor.editor_context_enabled());
+                editor.context.pinned = true;
+                editor.track_editor(cx);
+                assert_eq!(editor.draft_content_blocks_snapshot(cx), plain);
+                editor.contents(false, cx)
+            })
+            .await
+            .expect("frozen prompt")
+            .0;
+        let [_, acp_v2::ContentBlock::Text(snapshot)] = frozen.as_slice() else {
+            panic!("expected a separate editor snapshot");
+        };
+        assert!(snapshot.text.contains("unsaved v"));
+        assert!(snapshot.text.contains("file.rs:2–2"));
+        assert!(snapshot.text.ends_with("选区内容"));
+        assert!(!snapshot.text.contains("before"));
+        assert!(!snapshot.text.contains("after"));
+        assert_eq!(MessageEditor::without_editor_context(&frozen), plain);
+        assert_eq!(
+            message
+                .update(&mut cx, |editor, cx| editor.draft_contents(cx))
+                .await
+                .expect("draft"),
+            plain
+        );
+        source.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("later", window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            message
+                .update(&mut cx, |editor, cx| editor.contents(false, cx))
+                .await
+                .expect("same snapshot")
+                .0,
+            frozen
+        );
+        let path_only = message
+            .update(&mut cx, |editor, cx| {
+                editor.context.path_only = true;
+                editor.contents(false, cx)
+            })
+            .await
+            .expect("relative path")
+            .0;
+        assert!(
+            matches!(path_only.last(), Some(acp_v2::ContentBlock::Text(block)) if block.text == "file.rs")
+        );
+        message.update_in(&mut cx, |editor, window, cx| {
+            editor.toggle_editor_context(cx);
+            editor.set_source_message(frozen.clone(), window, cx);
+            assert!(editor.context.pinned);
+            assert_eq!(editor.draft_content_blocks_snapshot(cx), plain);
+            editor.validate_context(&frozen, cx).expect("trusted queue");
+            editor.bind_context_worktree(Some(&util::path_list::PathList::new(&[path!("/other")])));
+            assert!(editor.validate_context(&frozen, cx).is_err());
+            editor.bind_context_worktree(None);
+            project::trusted_worktrees::TrustedWorktrees::try_get_global(cx)
+                .expect("trust store")
+                .update(cx, |trust, cx| trust.clear_trusted_paths(cx));
+            assert!(
+                editor.validate_context(&frozen, cx).is_err(),
+                "revocation blocks queued data"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn workspace_context_uses_bounded_utf8_and_deduplicates_manual_selection(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (message, _, mut cx) =
+            setup_paste_test_message_editor(json!({"file.rs": "源码".repeat(2000)}), cx).await;
+        let source = workspace_context_editor(&message, &mut cx).await;
+        source.update_in(&mut cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(0, 0)..Point::new(0, 12000)]);
+            });
+        });
+        message.update_in(&mut cx, |editor, window, cx| {
+            editor.toggle_editor_context(cx);
+            editor.session_capabilities.write().set_prompt_capabilities(
+                acp_v2::PromptCapabilities::new()
+                    .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
+            );
+            let preview = editor
+                .outgoing_snapshot(cx)
+                .expect("context")
+                .expect("selected text");
+            assert_eq!(preview.preview().len(), 8190);
+            assert!(preview.details().contains(ui::t("Truncated")));
+            let uri = MentionUri::Selection {
+                abs_path: Some(path!("/project/file.rs").into()),
+                line_range: 0..=0,
+                column: None,
+            };
+            editor.set_message(
+                vec![acp_v2::ContentBlock::Resource(
+                    acp_v2::EmbeddedResource::new(
+                        acp_v2::EmbeddedResourceResource::TextResourceContents(
+                            acp_v2::TextResourceContents::new(
+                                preview.preview(),
+                                uri.to_uri().to_string(),
+                            ),
+                        ),
+                    ),
+                )],
+                window,
+                cx,
+            );
+            assert!(
+                editor
+                    .outgoing_snapshot(cx)
+                    .expect("deduplication")
+                    .is_none()
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn workspace_context_rejects_restricted_paths_and_symlink_escapes(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {}, ".gitignore": "excluded.rs\n", "excluded.rs": "ignored",
+                "file.rs": "permitted", "credentials.json": "opaque",
+            }),
+        )
+        .await;
+        fs.insert_tree(path!("/other"), json!({"file.rs":"outside"}))
+            .await;
+        fs.insert_symlink(path!("/project/link.rs"), path!("/other/file.rs").into())
+            .await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        super::context::trust_for_test(&project, cx);
+        cx.update(|cx| {
+            for path in [
+                path!("/other/file.rs"),
+                path!("/project/link.rs"),
+                path!("/project/credentials.json"),
+                path!("/project/excluded.rs"),
+                path!("/project/nonexistent.rs"),
+            ] {
+                assert!(
+                    super::context::checked_path(&project, Path::new(path), cx).is_err(),
+                    "{path}"
+                );
+            }
+            super::context::checked_path(&project, Path::new(path!("/project/file.rs")), cx)
+                .expect("an indexed trusted file");
+        });
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(path!("/other"), true, cx)
+            })
+            .await
+            .expect("second root");
+        cx.update(|cx| assert!(super::context::trusted_folder(&project, cx).is_err()));
+    }
+
+    #[gpui::test]
+    async fn workspace_context_lists_colliding_local_and_remote_commands(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, editor, mut cx) = setup_paste_test_message_editor(json!({}), cx).await;
+        message.update(&mut cx, |message, _| {
+            message.set_local_commands(vec![PromptLocalCommand::Status]);
+            message
+                .session_capabilities
+                .write()
+                .set_available_commands(vec![acp_v2::AvailableCommand::Command(
+                    acp_v2::Command::new("status", "Agent status"),
+                )]);
+        });
+        cx.simulate_input("/status");
+        cx.run_until_parked();
+        let labels = editor.read_with(&cx, |editor, _| current_completion_labels(editor));
+        assert_eq!(labels.len(), 2);
+        assert!(labels.contains(&PromptLocalCommand::Status.menu_label()));
+        assert!(labels.iter().any(|name| name == "status"));
+        let pending = message.update(&mut cx, |message, cx| message.contents(false, cx));
+        assert!(
+            pending.await.is_err(),
+            "an ambiguous keyword needs a choice"
+        );
+    }
+
+    #[gpui::test]
+    async fn workspace_context_rejects_ime_preedit(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, editor, mut cx) = setup_paste_test_message_editor(json!({}), cx).await;
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, "中文", None, window, cx);
+        });
+        let pending = message.update(&mut cx, |message, cx| message.contents(false, cx));
+        assert!(
+            pending.await.is_err(),
+            "IME candidate confirmation must never send"
+        );
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.replace_text_in_range(None, "中文", window, cx);
+        });
+        let committed = message.update(&mut cx, |message, cx| message.contents(false, cx));
+        assert_eq!(
+            committed.await.expect("committed prompt").0,
+            vec!["中文".into()]
+        );
+    }
+
+    #[gpui::test]
+    async fn workspace_context_rejects_changed_prompt_during_resolution(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, _, mut cx) = setup_paste_test_message_editor(json!({}), cx).await;
+        let pending = message.update_in(&mut cx, |message, window, cx| {
+            message.set_text("original", window, cx);
+            let pending = message.contents(false, cx);
+            message.set_text("新草稿", window, cx);
+            pending
+        });
+        assert!(
+            pending.await.is_err(),
+            "a later draft must not be submitted"
+        );
+        assert_eq!(
+            message.read_with(&cx, |message, cx| message.text(cx)),
+            "新草稿"
+        );
+    }
+
+    #[gpui::test]
+    async fn workspace_context_rejects_sensitive_restored_resources(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, _, mut cx) =
+            setup_paste_test_message_editor(json!({"file.rs": "fn main() {}"}), cx).await;
+        let uri = MentionUri::Selection {
+            abs_path: Some(path!("/project/file.rs").into()),
+            line_range: 0..=0,
+            column: None,
+        };
+        let pending = message.update_in(&mut cx, |message, window, cx| {
+            message
+                .session_capabilities
+                .write()
+                .set_prompt_capabilities(
+                    acp_v2::PromptCapabilities::new()
+                        .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
+                );
+            message.set_source_message(
+                vec![acp_v2::ContentBlock::Resource(
+                    acp_v2::EmbeddedResource::new(
+                        acp_v2::EmbeddedResourceResource::TextResourceContents(
+                            acp_v2::TextResourceContents::new(
+                                "API_KEY=example",
+                                uri.to_uri().to_string(),
+                            ),
+                        ),
+                    ),
+                )],
+                window,
+                cx,
+            );
+            message.contents(false, cx)
+        });
+        assert!(
+            pending.await.is_err(),
+            "a restored mention still needs privacy checks"
+        );
+        assert!(!message.read_with(&cx, |message, cx| message.is_empty(cx)));
+        assert!(
+            message
+                .read_with(&cx, |message, cx| message.draft_content_blocks_snapshot(cx))
+                .is_empty()
+        );
+    }
+
     #[gpui::test]
     async fn image_attachment_immediate_send_awaits_paste(cx: &mut TestAppContext) {
         init_test(cx);
@@ -6476,31 +7010,33 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn workspace_context_paste_cannot_create_a_worktree_for_external_text(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (message, _, mut cx) =
+            setup_paste_test_message_editor(json!({"file.txt": ""}), cx).await;
+        let project =
+            message.read_with(&cx, |editor, _| editor.project.upgrade().expect("project"));
+        let fs = project.read_with(&cx, |project, _| project.fs().clone());
+        fs.as_fake()
+            .insert_tree(path!("/other"), json!({"file.txt": "outside"}))
+            .await;
+        paste_external_paths(&message, vec![path!("/other/file.txt").into()], &mut cx);
+        assert!(message.read_with(&cx, |message, cx| message.is_empty(cx)));
+        assert_eq!(
+            project.read_with(&cx, |project, cx| project.worktrees(cx).count()),
+            1
+        );
+    }
+
+    #[gpui::test]
     async fn test_paste_raw_image_keeps_non_image_files(cx: &mut TestAppContext) {
         init_test(cx);
-        let directory = tempfile::tempdir().expect("create clipboard directory");
-        std::fs::write(directory.path().join("notes.txt"), "plain text")
-            .expect("write non-image file");
         let (image, raw_image) = paste_test_image();
-
-        let path = directory.path().join("notes.txt");
-
+        let path = PathBuf::from(path!("/project/notes.txt"));
         let (message_editor, editor, mut cx) =
-            setup_paste_test_message_editor(json!({"file.txt": "content"}), cx).await;
-        let fs = message_editor.read_with(&cx, |message_editor, cx| {
-            message_editor
-                .workspace
-                .upgrade()
-                .expect("workspace")
-                .read(cx)
-                .project()
-                .read(cx)
-                .fs()
-                .clone()
-        });
-        fs.as_fake()
-            .insert_tree(directory.path(), json!({"notes.txt": "plain text"}))
-            .await;
+            setup_paste_test_message_editor(json!({"notes.txt": "plain text"}), cx).await;
         paste_image_context(
             &message_editor,
             vec![
@@ -6591,6 +7127,7 @@ mod tests {
             .await;
 
         let project = Project::test(app_state.fs.clone(), [path!("/project").as_ref()], cx).await;
+        super::context::trust_for_test(&project, cx);
         let window =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = window
@@ -6719,6 +7256,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree("/project", json!({"file.txt": ""})).await;
         let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        super::context::trust_for_test(&project, cx);
 
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -6745,6 +7283,65 @@ mod tests {
 
         cx.run_until_parked();
         (message_editor, cx)
+    }
+
+    #[gpui::test]
+    async fn ssh_prompt_requires_a_fresh_human_draft(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, cx) = setup_message_editor(cx).await;
+        let type_text = |text: &str, cx: &mut VisualTestContext| {
+            message.update_in(cx, |editor, window, cx| {
+                editor.editor.update(cx, |editor, cx| {
+                    editor.replay_insert_event(text, None, window, cx)
+                });
+            });
+            cx.run_until_parked();
+        };
+        message.update_in(cx, |editor, window, cx| {
+            editor.insert_text("投标 UAT", window, cx)
+        });
+        type_text(" 请检查", cx);
+        assert!(
+            message
+                .read_with(cx, |editor, cx| editor.ssh_prompt(cx))
+                .is_none()
+        );
+        message.update_in(cx, |editor, window, cx| editor.clear(window, cx));
+        type_text("帮我看看投标 UAT", cx);
+        type_text(" 的 knowledge 服务", cx);
+        assert_eq!(
+            message
+                .read_with(cx, |editor, cx| editor.ssh_prompt(cx))
+                .as_deref(),
+            Some("帮我看看投标 UAT 的 knowledge 服务")
+        );
+        message.update_in(cx, |editor, window, cx| {
+            let previous = editor.text(cx);
+            editor.set_message(vec![previous.into()], window, cx);
+        });
+        assert!(
+            message
+                .read_with(cx, |editor, cx| editor.ssh_prompt(cx))
+                .is_none()
+        );
+        message.update_in(cx, |editor, window, cx| editor.clear(window, cx));
+        type_text("帮我看看投标 UAT", cx);
+        message.update_in(cx, |editor, window, cx| {
+            editor.insert_text("\n> production", window, cx)
+        });
+        assert!(
+            message
+                .read_with(cx, |editor, cx| editor.ssh_prompt(cx))
+                .is_none()
+        );
+        message.update_in(cx, |editor, window, cx| {
+            editor.set_message(vec!["saved draft".into()], window, cx);
+        });
+        assert!(
+            message
+                .read_with(cx, |editor, cx| editor.ssh_prompt(cx))
+                .is_none()
+        );
     }
 
     #[gpui::test]

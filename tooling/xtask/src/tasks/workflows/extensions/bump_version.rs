@@ -7,8 +7,7 @@ use indoc::indoc;
 use crate::tasks::workflows::{
     GenerateWorkflowArgs, GitSha,
     extensions::WithAppSecrets,
-    runners,
-    steps::{CommonJobConditions, NamedJob, named},
+    steps::{DEFAULT_REPOSITORY_OWNER_GUARD, NamedJob, named},
     vars::{JobOutput, StepOutput, one_workflow_per_non_main_branch_and_token},
 };
 
@@ -70,9 +69,9 @@ pub(crate) fn call_bump_version(
 fn determine_bump_type() -> (NamedJob, StepOutput) {
     let (get_bump_type, output) = get_bump_type();
     let job = Job::default()
-        .with_repository_owner_guard()
+        .cond(Expression::new(DEFAULT_REPOSITORY_OWNER_GUARD))
         .permissions(Permissions::default())
-        .runs_on(runners::LINUX_SMALL)
+        .runs_on("namespace-profile-2x4-ubuntu-2404")
         .add_step(get_bump_type)
         .outputs([(output.name.to_owned(), output.to_string())]);
     (named::job(job), output)

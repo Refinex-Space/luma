@@ -81,11 +81,11 @@ The execution limit is six in-flight dispatches. The integration harness uses fo
 
 To add an engine, implement classification and execution for its supported operations. Validate identifiers, TLS and authentication, define cancellation behavior and bound the decoded result. Add a source form, command examples, safe actions, negative authorization tests and an isolated engine fixture. Keep unsupported actions unavailable.
 
-## Native Agent {#native-agent}
+## Shared database access in Chat {#native-agent}
 
-`agent/src/tools/database_tool.rs` defines one typed tool. Root threads use the native tool registry and profile settings. Restricted workspaces cannot use it. The bridge resolves a local project to a panel without a dependency from Agent back to the UI. The database skill loads on demand.
+The `luma_resources_v1` handler in `agent_servers/src/resources.rs` checks the session, project, connection generation and action. `database_ui/src/integration.rs` binds the current chat to the selected source and access level. A restricted project cannot use the share. See [Resource calls in Chat](./agent-runtimes.md#resource-service).
 
-Use `list` to discover explicit grants. Use `catalog`, `describe`, `browse` and `query` with the returned source ID. Use `show` to open a returned page. Use `read_result` with the result ID and result cursor to read another sample of a cached page. The cache retains up to eight pages per panel and checks thread and session IDs. Disconnecting or changing grants invalidates prior results. `open_console` creates an editable draft. `request_change` requires a separate local review even when the tool permission is set to allow.
+Start with `database.list` and use the returned `reference` for one source. The operations include `database.catalog`, `database.describe`, `database.browse` and `database.query`. Use `database.read_result` for a cached page or `database.open_console` for an editable draft. A `database.request_change` requires a separate local review. Changing or disconnecting a source invalidates its grant. A result view uses the approved snapshot.
 
 Model output samples at most 20 rows and 24 columns with a 4 KiB value budget before JSON encoding. Labels and JSON fields are screened for sensitive names. Detection is heuristic. An alias or a free-text value can hide sensitive data. The current grant covers the source, so restrict the underlying account if narrower access is needed.
 
@@ -104,7 +104,8 @@ node script/test-database.mjs --privileges --mysql57
 node script/test-database-routes.mjs
 node script/test-database-tls.mjs
 cargo test --locked -p database_ui --lib console::
-cargo test --locked -p agent --lib database_tool
+cargo test --locked -p agent_servers --lib resources::
+cargo test --locked -p database_ui --lib console::execution::tests::legacy_database_policy_can_revoke_an_approval_in_progress
 cargo test --locked -p zed --bin zed test_database_panel_coexists_with_outline
 ```
 
@@ -120,13 +121,13 @@ The SQLite bridge test uses an isolated project with a Java record and a MyBatis
 
 The desktop crates use GPL-3.0-or-later. SQLx 0.8.6 is MIT or Apache-2.0. redis 1.8.4 is BSD-3-Clause. sqlparser 0.64 and sqlparser_derive 0.7 are Apache-2.0. arcstr 1.2 is Apache-2.0, MIT or Zlib. combine 4.6.10 is MIT. The CSV reader uses csv 1.4 and csv-core 0.1 under MIT or Unlicense. Redis slot routing uses the existing crc crate for XMODEM checksums. Elasticsearch uses the workspace fork of reqwest. The Docker images are test fixtures and are not bundled.
 
-The [Zed proposal](https://github.com/zed-industries/zed/pull/50877) separates connection management, rendering and tools. Luma keeps protocol code independent of GPUI and uses the current native thread registry. [Oxyn](https://github.com/so-keyldzn/oxyn) separates driver contracts from the application. [DataGrip query consoles](https://www.jetbrains.com/help/datagrip/query-consoles.html), [introspection](https://www.jetbrains.com/help/datagrip/introspection.html) and [AI permissions](https://www.jetbrains.com/help/datagrip/settings-database-ai-tools.html) informed the target binding, object discovery and sharing decisions. No client source or proprietary assets were imported.
+The [Zed proposal](https://github.com/zed-industries/zed/pull/50877) separates connection management, rendering and tools. Luma keeps protocol code independent of GPUI and binds shared resources to the current chat. [Oxyn](https://github.com/so-keyldzn/oxyn) separates driver contracts from the application. [DataGrip query consoles](https://www.jetbrains.com/help/datagrip/query-consoles.html), [introspection](https://www.jetbrains.com/help/datagrip/introspection.html) and [AI permissions](https://www.jetbrains.com/help/datagrip/settings-database-ai-tools.html) informed the target binding, object discovery and sharing decisions. No client source or proprietary assets were imported.
 
 The toolbar follows the current schema model in [DataGrip](https://www.jetbrains.com/help/datagrip/quick-start-guide.html). The object editor combines [Navicat’s object-specific controls](https://www.navicat.com/en/products/navicat-for-mysql) with a [DDL preview](https://www.jetbrains.com/help/datagrip/create-and-modify-dialogs.html). The grid uses the accessed cell as the starting point for [format-aware copying](https://dbeaver.com/docs/dbeaver/Data-Viewing-and-Editing/). The Redis and Elasticsearch editors use the key and request concepts from [Redis Insight](https://redis.io/docs/latest/develop/connect/insight/) and [Kibana Console](https://www.elastic.co/docs/explore-analyze/query-filter/tools/console).
 
 ## Alternatives considered {#alternatives}
 
-The [reference panel](https://github.com/so-keyldzn/zed/tree/feature/database-viewer-panel) uses three GPL-3.0-or-later crates. Its connection manager expects a different credentials API, and its result grid separates DML preview from application. In Luma, the panel and the native tool share request classification and approval, and the grid rechecks the original row under a transaction. Luma's local Zed base uses different GPUI and Agent APIs. We did not merge the fork.
+The [reference panel](https://github.com/so-keyldzn/zed/tree/feature/database-viewer-panel) uses three GPL-3.0-or-later crates. Its connection manager expects a different credentials API, and its result grid separates DML preview from application. In Luma, the panel and the resource handler share request classification and approval, and the grid rechecks the original row under a transaction. Luma's local Zed base uses different GPUI and Agent APIs. We did not merge the fork.
 
 | Reference                                                                                                                                  | Observation from public manifests and documentation                               | Luma decision                                                         |
 | ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------- | --------------------------------------------------------------------- |

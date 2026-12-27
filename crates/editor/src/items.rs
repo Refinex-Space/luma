@@ -2232,7 +2232,12 @@ pub async fn open_resolved_target(
         let opened_item =
             opened_item.with_context(|| format!("opening {:?}", path_to_open.path))?;
         if let Some(row) = path_to_open.row
-            && let Some(editor) = opened_item.downcast::<Editor>()
+            && let Some(editor) = cx.update(|_, cx| {
+                // A Markdown tab can already own this file while displaying its rendered view.
+                (opened_item.buffer_kind(cx) == ItemBufferKind::Singleton)
+                    .then(|| opened_item.act_as::<Editor>(cx))
+                    .flatten()
+            })?
         {
             let column = path_to_open.column.unwrap_or(0);
             editor

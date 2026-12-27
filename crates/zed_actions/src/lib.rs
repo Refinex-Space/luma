@@ -495,18 +495,78 @@ pub mod search {
 
     /// Opens a new project search filtered down to the given directory.
     ///
-    /// An internal forwarding action: the user-facing, keybindable entry
-    /// point is `project_panel::NewSearchInDirectory`, which resolves the
-    /// selected directory and dispatches this action with it.
+    /// Retained for programmatic callers that explicitly want a project search tab.
     #[derive(Clone, Debug, Default, PartialEq, Action)]
     #[action(namespace = search, no_json, no_register)]
     pub struct NewSearchInDirectory {
         pub directory: String,
     }
 
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum FindScope {
+        #[default]
+        Project,
+        Directory,
+        Open,
+        Current,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum FindContext {
+        #[default]
+        Anywhere,
+        Code,
+        Comments,
+        Strings,
+        ExceptComments,
+        ExceptStrings,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Action)]
+    #[action(namespace = search, no_json, no_register)]
+    pub struct OpenFindInFiles {
+        pub query: String,
+        pub replacement: Option<String>,
+        pub case_sensitive: bool,
+        pub whole_word: bool,
+        pub regex: bool,
+        pub include_ignored: bool,
+        pub preserve_case: bool,
+        pub mask: Option<String>,
+        pub directory: Option<FindInDirectory>,
+        pub scope: FindScope,
+        pub context: FindContext,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Action)]
+    #[action(namespace = search, no_json, no_register)]
+    pub struct FindInDirectory {
+        pub replace: bool,
+        pub worktree_id: u64,
+        pub directory: String,
+    }
+
     actions!(
         search,
         [
+            /// Searches across files, symbols, actions, and project text.
+            SearchEverywhere,
+            /// Finds a class or type by name.
+            FindClass,
+            /// Finds a file by path or name.
+            FindFile,
+            /// Finds a symbol in the workspace.
+            FindSymbol,
+            /// Finds an action available in the current context.
+            FindAction,
+            /// Finds text in Search Everywhere.
+            FindText,
+            /// Opens Find in Files with a live preview.
+            FindInFiles,
+            /// Toggles the Find tool window.
+            ToggleFindPanel,
+            /// Opens Replace in Files with a live preview.
+            ReplaceInFiles,
             /// Focuses on the search input field.
             FocusSearch,
             /// Selects the next search match.

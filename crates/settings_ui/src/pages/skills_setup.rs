@@ -23,7 +23,7 @@ pub(crate) fn remote_global_skills_project(
 ) -> Option<Entity<Project>> {
     settings_window
         .active_project(cx)
-        .filter(|project| agent::global_skills_are_remote(project.read(cx)))
+        .filter(|project| ide_ai::global_skills_are_remote(project.read(cx)))
 }
 
 /// A skill hidden after deletion until the skill index stops listing it.
@@ -177,7 +177,7 @@ pub(crate) fn trash_skill(
                 }
             }
             SkillLocation::RemoteGlobal(project) => {
-                cx.update(|cx| agent::trash_remote_global_skill(project, &directory_path, cx))
+                cx.update(|cx| ide_ai::trash_remote_global_skill(project, &directory_path, cx))
                     .await
             }
             SkillLocation::Local => fs

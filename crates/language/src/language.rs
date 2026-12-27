@@ -8,6 +8,7 @@
 //! Notably we do *not* assign a single language to a single file; in real world a single file can consist of multiple programming languages - HTML is a good example of that - and `language` crate tends to reflect that status quo in its API.
 mod available_languages;
 mod buffer;
+mod declarations;
 mod diagnostic;
 mod diagnostic_set;
 mod language_registry;
@@ -109,6 +110,9 @@ use util::rel_path::RelPath;
 pub use available_languages::AvailableLanguage;
 pub use buffer::Operation;
 pub use buffer::*;
+pub use declarations::{
+    Declaration, buffer_declarations, declarations, is_type_declaration, supports_declarations,
+};
 pub use diagnostic::{
     Diagnostic, DiagnosticMessage, DiagnosticSourceKind, RelatedInformation, RelatedLocation,
 };

@@ -8,9 +8,7 @@ use crate::{
     Project, ProjectEnvironment, ProjectItem, ProjectPath,
     buffer_store::{BufferStore, BufferStoreEvent},
     project_settings::ProjectSettings,
-    trusted_worktrees::{
-        PathTrust, TrustedWorktrees, TrustedWorktreesEvent, TrustedWorktreesStore,
-    },
+    trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent},
     worktree_store::{DeltaClone, WorktreeStore, WorktreeStoreEvent},
 };
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -1003,6 +1001,7 @@ impl PermalinkTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitGraphEvent {
+    Invalidated,
     CountUpdated(usize),
     FullyLoaded,
     LoadingError,
@@ -1172,7 +1171,12 @@ impl GitStore {
         ];
 
         if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
-            _subscriptions.push(cx.subscribe(&trusted_worktrees, Self::on_trusted_worktrees_event));
+            let mut pending = HashMap::default();
+            _subscriptions.push(
+                cx.subscribe(&trusted_worktrees, move |store, _, event, cx| {
+                    store.on_trusted_worktrees_event(event, &mut pending, cx);
+                }),
+            );
         }
 
         _subscriptions.push(cx.observe_global::<SettingsStore>(|this, cx| {
@@ -3147,33 +3151,52 @@ impl GitStore {
 
     fn on_trusted_worktrees_event(
         &mut self,
-        _: Entity<TrustedWorktreesStore>,
         event: &TrustedWorktreesEvent,
+        pending: &mut HashMap<RepositoryId, Task<()>>,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.state, GitStoreState::Local { .. }) {
+        let (store, paths, trusted) = match event {
+            TrustedWorktreesEvent::Trusted(store, paths) => (store, paths, true),
+            TrustedWorktreesEvent::Restricted(store, paths) => (store, paths, false),
+        };
+        if !matches!(self.state, GitStoreState::Local { .. })
+            || *store != self.worktree_store.downgrade()
+        {
             return;
         }
 
-        let (is_trusted, event_paths) = match event {
-            TrustedWorktreesEvent::Trusted(_, trusted_paths) => (true, trusted_paths),
-            TrustedWorktreesEvent::Restricted(_, restricted_paths) => (false, restricted_paths),
-        };
-
-        for (repo_id, worktree_ids) in &self.worktree_ids {
-            if worktree_ids
-                .iter()
-                .any(|worktree_id| event_paths.contains(&PathTrust::Worktree(*worktree_id)))
+        // Clearing all trust sends an empty restriction for each store. A worktree
+        // ID by itself is insufficient to identify the event's owning project.
+        let revoke_all = !trusted && paths.is_empty();
+        pending.retain(|id, task| self.repositories.contains_key(id) && !task.is_ready());
+        for (id, repo) in &self.repositories {
+            if !revoke_all
+                && !self.worktree_ids.get(id).is_some_and(|ids| {
+                    ids.iter()
+                        .any(|worktree| paths.contains(&PathTrust::Worktree(*worktree)))
+                })
             {
-                if let Some(repo) = self.repositories.get(repo_id) {
-                    let repository_state = repo.read(cx).repository_state.clone();
-                    cx.background_spawn(async move {
-                        if let Ok(RepositoryState::Local(state)) = repository_state.await {
-                            state.backend.set_trusted(is_trusted);
-                        }
-                    })
-                    .detach();
+                continue;
+            }
+
+            // In-flight repository initialization must not apply an older grant
+            // after an intervening revocation. Ready backends change synchronously.
+            pending.remove(id);
+            let state = repo.read(cx).repository_state.clone();
+            if let Some(state) = state.clone().now_or_never() {
+                if let Ok(RepositoryState::Local(local)) = state {
+                    local.backend.set_trusted(trusted);
+                    repo.update(cx, |_, cx| cx.notify());
                 }
+            } else {
+                let repo = repo.downgrade();
+                let task = cx.spawn(async move |_, cx| {
+                    if let Ok(RepositoryState::Local(local)) = state.await {
+                        local.backend.set_trusted(trusted);
+                        repo.update(cx, |_, cx| cx.notify()).ok();
+                    }
+                });
+                pending.insert(*id, task);
             }
         }
     }
@@ -7374,21 +7397,35 @@ impl Repository {
             }
         });
 
-        let scan_updates_tx =
-            self.git_store()
-                .and_then(|git_store| match &git_store.read(cx).state {
-                    GitStoreState::Local { downstream, .. } => Some(
-                        downstream
-                            .as_ref()
-                            .map(|downstream| downstream.updates_tx.clone()),
-                    ),
-                    _ => None,
-                });
-        if let Some(updates_tx) = scan_updates_tx {
-            self.schedule_scan(updates_tx, cx);
-        }
-
+        self.refresh_status(cx);
         receiver
+    }
+
+    pub fn refresh_status(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.git_store() else {
+            return;
+        };
+        let GitStoreState::Local { downstream, .. } = &store.read(cx).state else {
+            return;
+        };
+        self.schedule_scan(
+            downstream.as_ref().map(|client| client.updates_tx.clone()),
+            cx,
+        );
+    }
+
+    pub fn refresh_history(&mut self, source: LogSource, order: LogOrder, cx: &mut Context<Self>) {
+        let key = (source, order);
+        // A running stream can have other consumers. Let them finish before replacing it.
+        if self
+            .initial_graph_data
+            .get(&key)
+            .is_none_or(|data| data.fetch_task.is_ready())
+        {
+            self.initial_graph_data.remove(&key);
+            cx.emit(RepositoryEvent::GraphEvent(key, GitGraphEvent::Invalidated));
+        }
+        self.refresh_status(cx);
     }
 
     pub fn show(&mut self, commit: String) -> oneshot::Receiver<Result<CommitDetails>> {
@@ -7436,6 +7473,24 @@ impl Repository {
                 })
             }
         }
+    }
+
+    pub fn compare_commits(&self, base: Oid, target: Oid, cx: &App) -> Task<Result<CommitDiff>> {
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.spawn(async move |cx| {
+            let _permit = object_read_limiter.acquire_arc().await;
+            let RepositoryState::Local(local) =
+                repository_state.await.map_err(|err| anyhow!(err))?
+            else {
+                bail!("Commit comparison is only supported locally");
+            };
+            local
+                .backend
+                .compare_commits(base, target, cx.clone())
+                .await
+                .map(decode_commit_diff)
+        })
     }
 
     pub fn load_commit_diff(
@@ -8487,11 +8542,30 @@ impl Repository {
         message: Option<String>,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<()>> {
+        self.stash_entries_with_guard(entries, message, |_, _| async { Ok(()) }, cx)
+    }
+
+    /// Revalidate a user-confirmed selection on the serialized Git queue, after
+    /// any older index writes have completed and before the stash starts.
+    pub fn stash_entries_with_guard<F>(
+        &mut self,
+        entries: Vec<RepoPath>,
+        message: Option<String>,
+        guard: impl FnOnce(RepositoryState, AsyncApp) -> F + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>>
+    where
+        F: Future<Output = Result<()>> + 'static,
+    {
+        if entries.is_empty() || entries.iter().any(|path| path.is_empty()) {
+            return Task::ready(Err(anyhow!("Cannot stash an empty selection")));
+        }
         let id = self.id;
 
         cx.spawn(async move |this, cx| {
             this.update(cx, |this, _| {
-                this.send_job("stash_entries", None, move |git_repo, _cx| async move {
+                this.send_job("stash_entries", None, move |git_repo, cx| async move {
+                    guard(git_repo.clone(), cx).await?;
                     match git_repo {
                         RepositoryState::Local(LocalRepositoryState {
                             backend,
@@ -8812,6 +8886,24 @@ impl Repository {
         askpass: AskPassDelegate,
         _cx: &mut App,
     ) -> oneshot::Receiver<Result<()>> {
+        self.commit_with_guard(message, name_and_email, options, askpass, |_, _| async {
+            Ok(())
+        })
+    }
+
+    /// When the user selected a particular set of staged paths, check that set
+    /// after all older Git jobs have finished, immediately before committing.
+    pub fn commit_with_guard<F>(
+        &mut self,
+        message: SharedString,
+        name_and_email: Option<(SharedString, SharedString)>,
+        options: CommitOptions,
+        askpass: AskPassDelegate,
+        guard: impl FnOnce(RepositoryState, AsyncApp) -> F + 'static,
+    ) -> oneshot::Receiver<Result<()>>
+    where
+        F: Future<Output = Result<()>> + 'static,
+    {
         let id = self.id;
         let askpass_delegates = self.askpass_delegates.clone();
         let askpass_id = util::post_inc(&mut self.latest_askpass_id);
@@ -8819,7 +8911,8 @@ impl Repository {
         self.send_job(
             "commit",
             Some("git commit".into()),
-            move |git_repo, _cx| async move {
+            move |git_repo, cx| async move {
+                guard(git_repo.clone(), cx).await?;
                 match git_repo {
                     RepositoryState::Local(LocalRepositoryState {
                         backend,
@@ -13551,6 +13644,9 @@ mod tests {
         let mut diff = repository.update(cx, |repository, cx| {
             repository.load_commit_diff(sha, false, cx)
         });
+        let mut comparison = repository.read_with(cx, |repository, cx| {
+            repository.compare_commits(oids[0], oids[1], cx)
+        });
         cx.run_until_parked();
         assert!(
             (&mut details).now_or_never().is_none(),
@@ -13560,11 +13656,18 @@ mod tests {
             (&mut diff).now_or_never().is_none(),
             "load_commit_diff skipped the object read limit"
         );
+        assert!(
+            (&mut comparison).now_or_never().is_none(),
+            "compare_commits skipped the object read limit"
+        );
 
         gate.release(oids[0]);
         cx.run_until_parked();
         details.await.unwrap();
         diff.await.unwrap();
+        // The fake repository has no commit objects and can only report this
+        // after it has acquired the same permit as the other object reads.
+        assert!(comparison.await.is_err());
 
         gate.open();
         cx.run_until_parked();

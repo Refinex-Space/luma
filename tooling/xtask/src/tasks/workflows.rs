@@ -5,31 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use strum::IntoEnumIterator;
 
-use crate::tasks::workflow_checks::{self};
+use crate::tasks::workflow_checks;
 
-mod after_release;
-mod autofix_pr;
-mod bump_patch_version;
-mod bump_zed_version;
-mod cherry_pick;
-mod compliance_check;
-mod danger;
-mod deploy_collab;
-mod deploy_docs;
-mod extension_auto_bump;
-mod extension_bump;
-mod extension_tests;
-mod extension_workflow_rollout;
 mod extensions;
-mod nix_build;
-mod publish_extension_cli;
-mod publish_gpui;
-mod release_nightly;
-mod run_bundling;
-
-mod release;
-mod run_tests;
-mod runners;
 mod steps;
 mod vars;
 
@@ -92,43 +70,14 @@ pub(crate) struct GenerateWorkflowArgs {
     pub(crate) sha: Option<GitSha>,
 }
 
-enum WorkflowSource {
-    Contextless(fn() -> Workflow),
-    WithContext(fn(&GenerateWorkflowArgs) -> Workflow),
-}
-
 struct WorkflowFile {
-    source: WorkflowSource,
+    source: fn(&GenerateWorkflowArgs) -> Workflow,
     r#type: WorkflowType,
 }
 
 impl WorkflowFile {
-    fn zed(f: fn() -> Workflow) -> WorkflowFile {
-        WorkflowFile {
-            source: WorkflowSource::Contextless(f),
-            r#type: WorkflowType::Zed,
-        }
-    }
-
-    fn extension(f: fn(&GenerateWorkflowArgs) -> Workflow) -> WorkflowFile {
-        WorkflowFile {
-            source: WorkflowSource::WithContext(f),
-            r#type: WorkflowType::ExtensionCi,
-        }
-    }
-
-    fn extension_shared(f: fn(&GenerateWorkflowArgs) -> Workflow) -> WorkflowFile {
-        WorkflowFile {
-            source: WorkflowSource::WithContext(f),
-            r#type: WorkflowType::ExtensionsShared,
-        }
-    }
-
     fn generate_file(&self, workflow_args: &GenerateWorkflowArgs) -> Result<()> {
-        let workflow = match &self.source {
-            WorkflowSource::Contextless(f) => f(),
-            WorkflowSource::WithContext(f) => f(workflow_args),
-        };
+        let workflow = (self.source)(workflow_args);
         let workflow_folder = self.r#type.folder_path();
 
         fs::create_dir_all(&workflow_folder).with_context(|| {
@@ -137,8 +86,8 @@ impl WorkflowFile {
 
         let workflow_name = workflow
             .name
-            .as_ref()
-            .expect("Workflow must have a name at this point");
+            .as_deref()
+            .context("Missing extension workflow name")?;
         let workflow_path = workflow_folder.join(workflow_filename(workflow_name));
 
         let content = workflow
@@ -157,23 +106,10 @@ fn workflow_filename(workflow_name: &str) -> String {
     format!("{basename}.yml")
 }
 
-pub(crate) fn gpui_publish_filename() -> &'static str {
-    static FILENAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        let workflow = publish_gpui::publish_gpui();
-        workflow_filename(
-            workflow
-                .name
-                .as_deref()
-                .expect("the GPUI publish workflow must have a name"),
-        )
-    });
-    FILENAME.as_str()
-}
-
 #[derive(PartialEq, Eq, strum::EnumIter)]
 pub enum WorkflowType {
-    /// Workflows living in the Zed repository
-    Zed,
+    /// Handwritten Luma workflows are validated alongside extension templates.
+    Luma,
     /// Workflows living in the `zed-extensions/workflows` repository that are
     /// required workflows for PRs to the extension organization
     ExtensionCi,
@@ -193,7 +129,7 @@ impl WorkflowType {
             ),
             preamble = Self::PREAMBLE,
             workflow_name = workflow_name,
-            external_disclaimer = (*self != WorkflowType::Zed)
+            external_disclaimer = (*self != WorkflowType::Luma)
                 .then_some(" within the Zed repository.")
                 .unwrap_or_default(),
         )
@@ -201,7 +137,7 @@ impl WorkflowType {
 
     pub fn folder_path(&self) -> PathBuf {
         match self {
-            WorkflowType::Zed => PathBuf::from(".github/workflows"),
+            WorkflowType::Luma => PathBuf::from(".github/workflows"),
             WorkflowType::ExtensionCi => PathBuf::from("extensions/workflows"),
             WorkflowType::ExtensionsShared => PathBuf::from("extensions/workflows/shared"),
         }
@@ -237,30 +173,14 @@ pub fn run_workflows(args: GenerateWorkflowArgs) -> Result<()> {
     WorkflowType::remove_generated_workflows()?;
 
     let workflows = [
-        WorkflowFile::zed(after_release::after_release),
-        WorkflowFile::zed(autofix_pr::autofix_pr),
-        WorkflowFile::zed(bump_patch_version::bump_patch_version),
-        WorkflowFile::zed(bump_zed_version::bump_zed_version),
-        WorkflowFile::zed(cherry_pick::cherry_pick),
-        WorkflowFile::zed(compliance_check::compliance_check),
-        WorkflowFile::zed(danger::danger),
-        WorkflowFile::zed(deploy_collab::deploy_collab),
-        WorkflowFile::zed(deploy_docs::deploy_docs),
-        WorkflowFile::zed(deploy_docs::deploy_nightly_docs),
-        WorkflowFile::zed(extension_bump::extension_bump),
-        WorkflowFile::zed(extension_auto_bump::extension_auto_bump),
-        WorkflowFile::zed(extension_tests::extension_tests),
-        WorkflowFile::zed(extension_workflow_rollout::extension_workflow_rollout),
-        WorkflowFile::zed(nix_build::nix_build),
-        WorkflowFile::zed(publish_extension_cli::publish_extension_cli),
-        WorkflowFile::zed(publish_gpui::publish_gpui),
-        WorkflowFile::zed(release::release),
-        WorkflowFile::zed(release_nightly::release_nightly),
-        WorkflowFile::zed(run_bundling::run_bundling),
-        WorkflowFile::zed(run_tests::run_tests),
-        /* workflows used for CI/CD in extension repositories */
-        WorkflowFile::extension(extensions::run_tests::run_tests),
-        WorkflowFile::extension_shared(extensions::bump_version::bump_version),
+        WorkflowFile {
+            source: extensions::run_tests::run_tests,
+            r#type: WorkflowType::ExtensionCi,
+        },
+        WorkflowFile {
+            source: extensions::bump_version::bump_version,
+            r#type: WorkflowType::ExtensionsShared,
+        },
     ];
 
     for workflow_file in workflows {

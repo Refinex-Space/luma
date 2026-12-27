@@ -587,8 +587,8 @@ impl Preview {
             return;
         };
         if matches!(
-            agent::java_context_permission(query, Some(&page), cx),
-            agent::ToolPermissionDecision::Deny(_)
+            ide_ai::java_context_permission(query, Some(&page), cx),
+            ide_ai::ToolPermissionDecision::Deny(_)
         ) {
             self.added = false;
             self.error = Some(ui::t("Tool permissions block adding Java context."));
@@ -1727,7 +1727,7 @@ mod tests {
             <dyn fs::Fs>::set_global(fs.clone(), cx);
             trusted_worktrees::init(Default::default(), cx);
             crate::thread_metadata_store::ThreadMetadataStore::init_global(cx);
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             cx.observe_new(|workspace: &mut Workspace, _, _| {
                 workspace.register_action(show);

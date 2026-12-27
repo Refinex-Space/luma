@@ -298,3 +298,51 @@ pub fn active_thread_id(
 ) -> crate::thread_metadata_store::ThreadId {
     panel.read_with(cx, |panel, cx| panel.active_thread_id(cx).unwrap())
 }
+
+pub fn init_resource_draft(cx: &mut App) {
+    crate::thread_metadata_store::ThreadMetadataStore::init_global(cx);
+    ide_ai::ThreadStore::init_global(cx);
+    language_model::LanguageModelRegistry::test(cx);
+}
+
+pub fn open_native_resource_fixture(
+    workspace: &Entity<workspace::Workspace>,
+    program: std::path::PathBuf,
+    args: Vec<String>,
+    cx: &mut VisualTestContext,
+) -> anyhow::Result<()> {
+    let provider = agent_servers::NativeProvider::OpenCode;
+    agent_servers::NativeProvider::use_opencode_fixture(program, args)?;
+    workspace.update_in(cx, |workspace, window, cx| {
+        crate::NewThreadChoice::NativeRuntime(provider).open(
+            workspace,
+            crate::AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+    });
+    Ok(())
+}
+
+pub fn send_typed_resource_prompt(
+    panel: &Entity<AgentPanel>,
+    prompt: &str,
+    cx: &mut VisualTestContext,
+) {
+    let thread = panel
+        .read_with(cx, |panel, cx| panel.active_thread_view(cx))
+        .expect("connected test thread");
+    let editor = thread.read_with(cx, |view, _| view.message_editor.clone());
+    editor.update_in(cx, |message, window, cx| {
+        message.editor().update(cx, |editor, cx| {
+            editor.replay_insert_event(prompt, None, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        editor
+            .read_with(cx, |editor, cx| editor.ssh_prompt(cx))
+            .is_some()
+    );
+    thread.update_in(cx, |view, window, cx| view.send(window, cx));
+}

@@ -276,6 +276,16 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
         _ = (workspace_id, window, cx);
         unimplemented!("clone_on_split() must be implemented if can_split() returns true")
     }
+    /// A non-file item may need a decision that cannot be made by Save All
+    /// or hot exit. Returning a task replaces the file prompt for this close.
+    fn confirm_close(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Task<bool>> {
+        None
+    }
+
     fn is_dirty(&self, _: &App) -> bool {
         false
     }
@@ -527,6 +537,7 @@ pub trait ItemHandle: 'static + Send {
     fn navigate(&self, data: Arc<dyn Any + Send>, window: &mut Window, cx: &mut App) -> bool;
     fn item_id(&self) -> EntityId;
     fn to_any_view(&self) -> AnyView;
+    fn confirm_close(&self, window: &mut Window, cx: &mut App) -> Option<Task<bool>>;
     fn is_dirty(&self, cx: &App) -> bool;
     fn capability(&self, cx: &App) -> Capability;
     fn read_only_toggle_buffer(&self, cx: &App) -> Option<Entity<Buffer>>;
@@ -1047,6 +1058,10 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn to_any_view(&self) -> AnyView {
         self.clone().into()
+    }
+
+    fn confirm_close(&self, window: &mut Window, cx: &mut App) -> Option<Task<bool>> {
+        self.update(cx, |item, cx| item.confirm_close(window, cx))
     }
 
     fn is_dirty(&self, cx: &App) -> bool {

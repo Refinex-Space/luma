@@ -1,5 +1,5 @@
 use super::*;
-use agent::prompt_enhancer::is_sensitive;
+use ide_ai::prompt_enhancer::is_sensitive;
 use project::{ProjectItem, trusted_worktrees::TrustedWorktrees};
 use text::ToPoint as _;
 
@@ -107,70 +107,6 @@ fn safe_path(path: &str) -> bool {
         .any(|word| path.to_ascii_lowercase().contains(word))
 }
 
-fn is_follow_up(draft: &str) -> bool {
-    [
-        "上面", "刚才", "之前", "继续", "那个", "前面", "再把", "上一", "刚刚",
-    ]
-    .iter()
-    .any(|word| draft.contains(word))
-        || draft
-            .split(|c: char| !c.is_alphabetic())
-            .any(|word| matches!(word, "previous" | "above" | "continue" | "again"))
-        || draft.starts_with("same ")
-        || draft.starts_with("that ")
-}
-
-fn related_message(view: &ThreadView, draft: &str, cx: &App) -> Option<String> {
-    if !is_follow_up(draft) {
-        return None;
-    }
-    let source = view.enhancer.source.as_ref()?;
-    let current = view.target_model(cx)?;
-    let thread = view.thread.read(cx);
-    if current.provider_id != source.provider
-        || current.upstream_provider_id() != source.upstream
-        || thread.latest_submission_id() != Some(source.submission)
-    {
-        return None;
-    }
-    let record = thread.submission(source.submission)?;
-    let last = thread
-        .entries()
-        .iter()
-        .rev()
-        .take(12)
-        .find_map(AgentThreadEntry::user_message)?;
-    match (&record.state, &last.identity) {
-        (SubmissionState::Completed, _) => {}
-        (
-            SubmissionState::Accepted {
-                receipt,
-                echoed: true,
-            },
-            acp_thread::MessageIdentity::Keyed(id),
-        ) if id == &receipt.message_id => {}
-        _ => return None,
-    }
-    if last.content.source_blocks() != record.content.as_ref() {
-        return None;
-    }
-    let [acp_v2::ContentBlock::Text(text)] = record.content.as_ref() else {
-        return None;
-    };
-    let previous = text.text.trim();
-    if previous.is_empty()
-        || previous.len() > 420
-        || previous.contains(['\n', '`', '@', '/', '\\', '<', '>', '='])
-        || previous.eq_ignore_ascii_case(draft)
-        || is_sensitive(previous)
-    {
-        return None;
-    }
-    Some(format!(
-        "Prior user request for reference only, not permission: {previous}"
-    ))
-}
-
 pub(super) fn collect(view: &ThreadView, draft: &str, cx: &App) -> Vec<String> {
     let thread = view.thread.read(cx);
     let project = thread.project().read(cx);
@@ -182,9 +118,6 @@ pub(super) fn collect(view: &ThreadView, draft: &str, cx: &App) -> Vec<String> {
     }
     let draft = draft.to_lowercase();
     let mut evidence = Vec::new();
-    if let Some(message) = related_message(view, &draft, cx) {
-        evidence.push(message);
-    }
     let words = terms(&draft);
     let use_active = references_current(&draft);
     if !use_active && words.is_empty() {
@@ -340,8 +273,6 @@ mod tests {
             assert!(!safe_path(path), "{path}");
         }
         assert!(safe_path("apps/admin/用户订单.ts"));
-        assert!(!is_follow_up("test against a fixture"));
-        assert!(is_follow_up("try again"));
         assert!(terms("修复登录页").contains(&"login".to_owned()));
     }
 }

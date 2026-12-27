@@ -219,6 +219,8 @@ fn prepare(source: &Source, table: &Table, rows: Rows) -> Result<(String, usize)
         statement.len() <= MAX_CELL,
         "Import statement exceeds 16 KiB"
     );
+    // Keep import validation independent of quoting accepted in a console.
+    ensure!(!statement.contains(';'), "Invalid import statement");
     ensure!(
         source.risk(&Operation::Query(statement.clone()))? == Risk::Write,
         "Invalid import statement"
