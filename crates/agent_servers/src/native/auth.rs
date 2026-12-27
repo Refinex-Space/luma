@@ -184,6 +184,16 @@ impl Account {
         self.epoch.is_multiple_of(2) && self.epoch == identity_epoch()
     }
 
+    pub(super) fn ssh_profile(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest as _, Sha256};
+        let Identity::ChatGpt(user) = &self.identity else {
+            return None;
+        };
+        let workspace = self.workspace_id.as_ref().or(self.workspace_name.as_ref());
+        let scope = serde_json::to_vec(&(user, workspace, &self.backend_origin)).ok()?;
+        Some(Sha256::digest(scope).into())
+    }
+
     pub(super) fn is_chatgpt(&self) -> bool {
         matches!(self.identity, Identity::ChatGpt(_))
     }

@@ -17,11 +17,13 @@ use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 mod journal;
+mod selection;
 #[cfg(test)]
 mod tests;
 
 use journal::Journal;
 pub use journal::restore;
+pub use selection::Selection;
 
 const BLOCK: usize = 32 * 1024;
 const READ_WINDOW: usize = 8;
@@ -55,7 +57,7 @@ pub struct Options {
     pub compare: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Plan {
     pub id: Uuid,
     pub created: u64,
@@ -70,7 +72,7 @@ pub struct Plan {
     pub available: Option<u64>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Item {
     parent: Option<usize>,
     pub source: Entry,
@@ -78,6 +80,8 @@ pub struct Item {
     pub target: PathBuf,
     pub existing: Option<Entry>,
     previous_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview_hash: Option<String>,
     pub same: Option<bool>,
     pub conflict: bool,
     pub sensitive: bool,
@@ -91,6 +95,7 @@ pub enum Skip {
     Exists,
     TypeMismatch,
     Unreadable,
+    Excluded,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +114,8 @@ pub enum Outcome {
 pub struct ResultRow {
     pub outcome: Outcome,
     pub confirmed: u64,
+    #[serde(default)]
+    pub resumed_at: u64,
     pub digest: Option<String>,
     source_digest: Option<String>,
     temp: Option<Uuid>,
@@ -128,6 +135,7 @@ impl ResultRow {
         Self {
             outcome: item.skip.map_or(Outcome::Pending, Outcome::Skipped),
             confirmed: 0,
+            resumed_at: 0,
             digest: None,
             source_digest: None,
             temp: None,
@@ -177,6 +185,7 @@ pub struct Control {
     pub discovered: AtomicUsize,
     pub index: AtomicUsize,
     pub confirmed: AtomicU64,
+    pub file_confirmed: AtomicU64,
     pub processed: AtomicUsize,
     pub published: AtomicUsize,
     pub verifying: std::sync::atomic::AtomicBool,
@@ -299,25 +308,6 @@ fn path_key(path: &Path, local: bool) -> OsString {
     } else {
         path.as_os_str().to_owned()
     }
-}
-
-fn sensitive(path: &Path) -> bool {
-    path.components().any(|component| {
-        let Some(name) = component.as_os_str().to_str() else {
-            return false;
-        };
-        let name = name.to_ascii_lowercase();
-        matches!(
-            name.as_str(),
-            ".ssh" | ".aws" | ".gnupg" | ".env" | ".netrc" | ".npmrc" | "credentials"
-        ) || name.starts_with(".env.")
-            || name.starts_with("id_rsa")
-            || name.starts_with("id_ed25519")
-            || name.starts_with("id_ecdsa")
-            || name.ends_with(".key")
-            || name.ends_with(".pem")
-            || name.ends_with(".p12")
-    })
 }
 
 fn alternate(target: &Path, index: usize) -> Result<PathBuf> {
@@ -476,6 +466,11 @@ impl Plan {
             }
             if options.contents_only {
                 ensure!(roots.len() == 1 && root.kind == Kind::Directory, UNSAFE);
+                ensure!(
+                    !crate::policy::is_staging_path(&root.path)
+                        && (!crate::policy::private_path(&root.path) || options.include_sensitive),
+                    UNSAFE
+                );
                 for entry in children(source, &root.path, MAX_ENTRIES, control).await? {
                     pending.push_back((None, entry));
                 }
@@ -502,23 +497,34 @@ impl Plan {
             let mut target = directory.join(entry.path.file_name().context(UNSAFE)?);
             validate_path(&target, destination.is_local())?;
             let mut key = path_key(&target, destination.is_local());
-            let sensitive = sensitive(&entry.path);
-            let mut skip = if !matches!(entry.kind, Kind::File | Kind::Directory)
-                || crate::policy::is_staging_path(&entry.path)
-            {
+            let staging = crate::policy::is_staging_path(&entry.path)
+                || crate::policy::is_staging_path(&target);
+            let sensitive = !staging
+                && (crate::policy::private_path(&entry.path)
+                    || crate::policy::private_path(&target));
+            let mut skip = if !matches!(entry.kind, Kind::File | Kind::Directory) || staging {
                 Some(Skip::Special)
             } else if sensitive && !options.include_sensitive {
                 Some(Skip::Sensitive)
             } else {
                 None
             };
-            let mut existing = if exists {
-                destination.stat(&target).await?
+            let mut existing = if exists && skip.is_none() {
+                match destination.stat(&target).await {
+                    Ok(entry) => entry,
+                    Err(error)
+                        if destination.active() && error.to_string() == "Permission denied." =>
+                    {
+                        skip = Some(Skip::Unreadable);
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 None
             };
             let conflict = existing.is_some() || reserved.contains(&key);
-            if conflict && options.conflict == Conflict::KeepBoth {
+            if conflict && skip.is_none() && options.conflict == Conflict::KeepBoth {
                 let original = target;
                 let mut index = 1;
                 loop {
@@ -535,35 +541,54 @@ impl Plan {
             }
             ensure!(reserved.insert(key), COLLISION);
             let mut previous_hash = None;
+            let mut preview_hash = None;
             let mut same = None;
-            if let Some(old) = &existing
-                && skip.is_none()
-            {
-                if old.kind != entry.kind {
-                    skip = Some(Skip::TypeMismatch);
-                } else if old.kind == Kind::File {
-                    let identical_path = source.id() == destination.id()
-                        && source.canonical(&entry.path).await?
-                            == destination.canonical(&target).await?;
-                    if options.conflict == Conflict::Replace && !identical_path {
-                        previous_hash = Some(hash(destination, old, control).await?);
-                    } else {
-                        skip = Some(Skip::Exists);
-                    }
-                    if options.compare {
-                        let identical = if old.size != entry.size {
-                            false
-                        } else {
-                            let old_hash = match previous_hash.as_ref() {
-                                Some(digest) => digest.clone(),
-                                None => hash(destination, old, control).await?,
-                            };
-                            hash(source, &entry, control).await? == old_hash
-                        };
-                        same = Some(identical);
-                        if identical {
-                            skip = Some(Skip::Exists);
+            if skip.is_none() {
+                let comparison = async {
+                    if let Some(old) = &existing {
+                        if old.kind != entry.kind {
+                            skip = Some(Skip::TypeMismatch);
+                            return Ok::<(), anyhow::Error>(());
                         }
+                        if old.kind == Kind::File {
+                            let identical_path = source.id() == destination.id()
+                                && source.canonical(&entry.path).await?
+                                    == destination.canonical(&target).await?;
+                            if options.conflict == Conflict::Replace && !identical_path {
+                                previous_hash = Some(hash(destination, old, control).await?);
+                            } else {
+                                skip = Some(Skip::Exists);
+                            }
+                        }
+                    }
+                    if options.compare && entry.kind == Kind::File {
+                        let source_hash = hash(source, &entry, control).await?;
+                        if let Some(old) = &existing {
+                            let identical = if old.size != entry.size {
+                                false
+                            } else if let Some(old_hash) = previous_hash.as_ref() {
+                                source_hash == *old_hash
+                            } else {
+                                source_hash == hash(destination, old, control).await?
+                            };
+                            same = Some(identical);
+                            if identical {
+                                skip = Some(Skip::Exists);
+                            }
+                        }
+                        preview_hash = Some(source_hash);
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = comparison {
+                    if source.active()
+                        && destination.active()
+                        && error.to_string() == "Permission denied."
+                    {
+                        skip = Some(Skip::Unreadable);
+                    } else {
+                        return Err(error);
                     }
                 }
             }
@@ -591,6 +616,7 @@ impl Plan {
                 target,
                 existing,
                 previous_hash,
+                preview_hash,
                 conflict,
                 same,
                 sensitive,
@@ -652,6 +678,29 @@ impl Batch {
         recovery: Option<&Path>,
         control: &Control,
     ) -> Result<()> {
+        self.execute(source, destination, recovery, control, false)
+            .await
+    }
+
+    pub async fn retry_failed(
+        &mut self,
+        source: &Endpoint,
+        destination: &Endpoint,
+        recovery: Option<&Path>,
+        control: &Control,
+    ) -> Result<()> {
+        self.execute(source, destination, recovery, control, true)
+            .await
+    }
+
+    async fn execute(
+        &mut self,
+        source: &Endpoint,
+        destination: &Endpoint,
+        recovery: Option<&Path>,
+        control: &Control,
+        failures_only: bool,
+    ) -> Result<()> {
         self.bind(source, destination)?;
         if self.journal.is_none()
             && let Some(directory) = recovery
@@ -683,7 +732,13 @@ impl Batch {
             ) {
                 continue;
             }
+            if failures_only && row.outcome != Outcome::Failed {
+                continue;
+            }
             control.index.store(index, Ordering::Relaxed);
+            control
+                .file_confirmed
+                .store(row.confirmed, Ordering::Relaxed);
             control.verifying.store(false, Ordering::Relaxed);
             row.error = None;
             let mut copy = CopyItem {
@@ -828,10 +883,12 @@ impl Batch {
             .map(|(index, (item, row))| {
                 serde_json::json!({
                     "index":index,
-                    "name":item.target.file_name().map(OsStr::to_string_lossy),
+                    "name":item.target.file_name().map(|name| name.to_str().map(str::to_owned).unwrap_or_else(|| format!("{name:?}"))),
                     "kind":item.source.kind,
                     "bytes":item.source.size,
                     "confirmed":row.confirmed,
+                    "resumed_at":row.resumed_at,
+                    "bytes_since_resume":row.confirmed.saturating_sub(row.resumed_at),
                     "outcome":row.outcome,
                     "sha256":row.digest,
                     "permissions_unconfirmed":row.permissions_unconfirmed,
@@ -913,7 +970,11 @@ impl CopyItem<'_> {
 
     async fn transfer(&mut self) -> Result<()> {
         let item = self.item;
-        ensure!(!crate::policy::is_staging_path(&item.source.path), UNSAFE);
+        ensure!(
+            !crate::policy::is_staging_path(&item.source.path)
+                && !crate::policy::is_staging_path(&item.target),
+            UNSAFE
+        );
         ensure!(
             current(self.source, &item.source.path).await? == item.source,
             CHANGED
@@ -938,6 +999,12 @@ impl CopyItem<'_> {
         // entire version before writing so a changed suffix cannot be resumed.
         self.control.verifying.store(true, Ordering::Relaxed);
         let source_digest = hash(self.source, &item.source, self.control).await?;
+        ensure!(
+            item.preview_hash
+                .as_ref()
+                .is_none_or(|preview| *preview == source_digest),
+            CHANGED
+        );
         if self.row.temp.is_some() {
             ensure!(
                 self.row.source_digest.as_ref() == Some(&source_digest),
@@ -1115,6 +1182,7 @@ impl CopyItem<'_> {
                 digest.update(chunk);
                 if matches!(phase, CopyPhase::Source) {
                     self.row.confirmed = offset;
+                    self.control.file_confirmed.store(offset, Ordering::Relaxed);
                     self.control
                         .confirmed
                         .fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -1251,6 +1319,10 @@ impl CopyItem<'_> {
                 .confirmed
                 .fetch_add(staged.size - self.row.confirmed, Ordering::Relaxed);
             self.row.confirmed = staged.size;
+            self.row.resumed_at = staged.size;
+            self.control
+                .file_confirmed
+                .store(staged.size, Ordering::Relaxed);
             self.row.digest = Some(expected);
             self.row.outcome = Outcome::Partial;
             self.record().await?;

@@ -15,10 +15,10 @@ const LIMIT: &str = "Upload too large. Select a smaller build artifact.";
 const MAX_ENTRIES: usize = 8192;
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
-struct Source {
+pub(super) struct Source {
     tree: WorktreeId,
-    root: PathBuf,
-    path: PathBuf,
+    pub(super) root: PathBuf,
+    pub(super) path: PathBuf,
 }
 
 fn allowed_component(path: &Path) -> bool {
@@ -36,7 +36,7 @@ fn allowed_component(path: &Path) -> bool {
 }
 
 impl Source {
-    fn resolve(project: &Project, request: &str, cx: &App) -> Result<Self> {
+    pub(super) fn resolve(project: &Project, request: &str, cx: &App) -> Result<Self> {
         let requested = Path::new(request);
         ensure!(
             !requested.has_root() && allowed_component(requested),

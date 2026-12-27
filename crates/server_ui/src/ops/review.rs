@@ -322,6 +322,8 @@ struct Record {
     call: Uuid,
     action: String,
     outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    details: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -340,6 +342,44 @@ impl Audit {
     }
 
     pub(super) async fn write(self, store: KeyValueStore, outcome: &'static str) -> Result<()> {
+        self.write_details(store, outcome, None).await
+    }
+
+    pub(super) fn record_access(
+        self,
+        outcome: &'static str,
+        provider: &str,
+        host: &Host,
+        expires: i64,
+        cx: &mut App,
+    ) {
+        let account = host.user.chars().next().unwrap_or('?');
+        let environment = if host.production {
+            t("Production")
+        } else {
+            t("Non-production")
+        };
+        let details = format!(
+            "{provider} · {environment} · {account}… · {}",
+            chrono::DateTime::from_timestamp(expires, 0)
+                .map(|time| time.to_rfc3339())
+                .unwrap_or_default()
+        );
+        let store = KeyValueStore::global(cx);
+        cx.background_spawn(self.write_details(
+            store,
+            outcome,
+            Some(policy::redact(&details, false, false, 180)),
+        ))
+        .detach_and_log_err(cx);
+    }
+
+    pub(super) async fn write_details(
+        self,
+        store: KeyValueStore,
+        outcome: &'static str,
+        details: Option<String>,
+    ) -> Result<()> {
         static LOCK: futures::lock::Mutex<()> = futures::lock::Mutex::new(());
         let record = Record {
             time: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -347,6 +387,7 @@ impl Audit {
             call: self.call,
             action: self.action.to_owned(),
             outcome: outcome.to_owned(),
+            details,
         };
         let key = format!("luma.servers.audit.{}", self.host);
         let _guard = LOCK.lock().await;
@@ -387,9 +428,9 @@ impl ServerPanel {
                     t("No Agent activity on this server.").to_owned()
                 } else {
                     records.iter().map(|row| {
-                        let call = row.call.simple().to_string().chars().take(8).collect::<String>();
-                        format!("{}  ·  Agent #{}  ·  {}  ·  {}  ·  {call}",
-                            row.time, row.thread, t(&row.action), t(&row.outcome))
+                        let details=row.details.as_deref().unwrap_or_default();
+                        format!("{}  ·  Agent #{}  ·  {}  ·  {}  ·  {}  {details}",
+                            row.time, row.thread, t(&row.action), t(&row.outcome),row.call)
                     }).collect::<Vec<_>>().join("\n")
                 };
                 let review = ReviewText {

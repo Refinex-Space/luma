@@ -57,7 +57,7 @@ Patterns use Rust regular expressions. Matching is case-insensitive unless you s
 4. An `always_allow` match applies only when all checked inputs qualify.
 5. Otherwise the tool's `default` applies, followed by the global `default`. The choices are `deny`, `confirm` and `allow`. New installations use `confirm`.
 
-The runtime and resource can impose further restrictions. Every SSH command, including a diagnostic command, requires your approval in Luma. Review the account, folder and full command. Uploads and database changes also require separate approval.
+The runtime and resource can impose further restrictions. Luma can run fixed, read-only checks under a matching [project SSH authorization](../servers.md). Review the account, folder and full command each time the agent requests a shell command, including one used for diagnosis. Uploads, configuration changes and database changes also require separate approval.
 
 ## Shell commands {#shell-compatibility}
 

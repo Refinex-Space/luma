@@ -398,6 +398,27 @@ static ANSI: LazyLock<Regex> = LazyLock::new(|| {
 // Redact before truncating. A tail may start in the middle of a private key, or the
 // first line may be the continuation of a secret whose label is outside the window.
 pub fn redact(text: &str, partial_first: bool, partial_last: bool, limit: usize) -> String {
+    redact_from(text, partial_first, partial_last, limit, 0)
+}
+
+pub fn redact_log_tail(text: &str, partial_first: bool, limit: usize) -> String {
+    // Keep the redactor's state across the cut. A key block can start before the last 500 lines.
+    redact_from(
+        text,
+        partial_first,
+        false,
+        limit,
+        text.lines().count().saturating_sub(500),
+    )
+}
+
+fn redact_from(
+    text: &str,
+    partial_first: bool,
+    partial_last: bool,
+    limit: usize,
+    skip: usize,
+) -> String {
     let mut result = String::new();
     let mut block = false;
     let mut continuation = false;
@@ -427,7 +448,10 @@ pub fn redact(text: &str, partial_first: bool, partial_last: bool, limit: usize)
         block = (block || begin) && !cleaned.contains("-----END ");
         let visible = if hidden { "[redacted]" } else { &cleaned };
         let newline = lines.peek().is_some() || text.ends_with('\n');
-        if index >= 500 || visible.len() + result.len() + usize::from(newline) > limit {
+        if index < skip {
+            continue;
+        }
+        if index - skip >= 500 || visible.len() + result.len() + usize::from(newline) > limit {
             if result.len() + marker.len() <= limit {
                 result.push_str(marker);
             }
@@ -444,6 +468,18 @@ pub fn redact(text: &str, partial_first: bool, partial_last: bool, limit: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacted_log_tails_keep_recent_events_and_carry_private_block_state() {
+        let text = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\nlatest event",
+            "opaque\n".repeat(800)
+        );
+        let tail = redact_log_tail(&text, false, 32768);
+        assert!(tail.ends_with("latest event"));
+        assert!(!tail.contains("opaque"));
+        assert_eq!(tail.lines().count(), 500);
+    }
 
     #[test]
     fn staging_files_are_private_in_all_components() {

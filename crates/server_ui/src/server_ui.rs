@@ -50,6 +50,8 @@ actions!(
         NewGroup,
         /// Open the file transfer queue.
         OpenTransfers,
+        /// Review verified hosts for project-scoped Agent diagnostics.
+        ProjectDiagnostics,
         /// Open a temporary SSH or SFTP connection.
         QuickConnect,
     ]
@@ -67,6 +69,8 @@ struct Servers(Entity<Registry>);
 impl Global for Servers {}
 
 struct Registry {
+    bindings: Vec<ops::automation::Binding>,
+    saving_bindings: bool,
     catalog: Catalog,
     queue: Entity<Queue>,
     loaded: bool,
@@ -91,6 +95,11 @@ impl Registry {
                 catalog.validate()?;
                 anyhow::Ok((
                     catalog,
+                    serde_json::from_str::<Vec<ops::automation::Binding>>(
+                        &store
+                            .read_kvp(ops::automation::STORE_KEY)?
+                            .unwrap_or_else(|| "[]".into()),
+                    )?,
                     store
                         .read_kvp("luma.servers.right")?
                         .is_some_and(|v| v == "true"),
@@ -100,7 +109,8 @@ impl Registry {
                 let result = load.await;
                 this.update(cx, |this, cx| {
                     match result {
-                        Ok((catalog, right)) => {
+                        Ok((catalog, bindings, right)) => {
+                            this.bindings = bindings;
                             this.catalog = catalog;
                             this.loaded = true;
                             this.right = right;
@@ -118,6 +128,8 @@ impl Registry {
             .detach();
             Registry {
                 catalog: Catalog::default(),
+                bindings: Vec::new(),
+                saving_bindings: false,
                 queue,
                 loaded: false,
                 saving: false,
@@ -195,9 +207,11 @@ pub struct ServerPanel {
     registry: Entity<Registry>,
     focus: FocusHandle,
     search: Entity<Editor>,
+    interface: panel::PanelState,
     temporary: Vec<Host>,
     selected: Option<Uuid>,
     links: HashMap<Uuid, Link>,
+    automation: ops::automation::Sessions,
     tunnels: HashMap<Uuid, TunnelSession>,
     terminals: Vec<(Uuid, WeakEntity<shell::ShellTab>)>,
     terminal_starts: HashMap<Uuid, shell::TerminalStart>,
@@ -243,9 +257,11 @@ pub fn add_to_workspace(
             queue,
             focus: cx.focus_handle(),
             search,
+            interface: Default::default(),
             temporary: Vec::new(),
             selected: None,
             links: HashMap::new(),
+            automation: Default::default(),
             tunnels: HashMap::new(),
             terminals: Vec::new(),
             terminal_starts: HashMap::new(),
@@ -264,6 +280,11 @@ pub fn add_to_workspace(
     workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
         workspace.toggle_panel_focus::<ServerPanel>(window, cx);
     });
+    workspace.register_action(|workspace, _: &panel::FindServer, window, cx| {
+        if let Some(panel) = workspace.focus_panel::<ServerPanel>(window, cx) {
+            panel.read(cx).search.focus_handle(cx).focus(window, cx);
+        }
+    });
     workspace.register_action(|workspace, _: &NewGroup, window, cx| {
         if let Some(panel) = workspace.focus_panel::<ServerPanel>(window, cx) {
             groups::show(panel, None, window, cx);
@@ -277,6 +298,13 @@ pub fn add_to_workspace(
     workspace.register_action(|workspace, _: &QuickConnect, window, cx| {
         if let Some(panel) = workspace.focus_panel::<ServerPanel>(window, cx) {
             connection::show(panel, None, true, window, cx);
+        }
+    });
+    workspace.register_action(|workspace, _: &ProjectDiagnostics, window, cx| {
+        if let Some(panel) = workspace.panel::<ServerPanel>(cx) {
+            window.defer(cx, move |window, cx| {
+                ops::permissions::show_verified(panel, window, cx)
+            });
         }
     });
     workspace.register_action(|workspace, _: &OpenTransfers, window, cx| {
@@ -313,6 +341,7 @@ impl ServerPanel {
     }
     fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
         self.local_bookmarks = self.registry.read(cx).catalog.local_bookmarks.clone();
+        self.revalidate_diagnostics(cx);
         for link in self.links.values_mut() {
             if let Some(host) = self
                 .registry
@@ -334,6 +363,13 @@ impl ServerPanel {
             .iter()
             .filter(|(id, link)| !valid(**id, &link.configuration))
             .map(|(id, _)| *id)
+            .chain(
+                self.automation
+                    .commands
+                    .iter()
+                    .filter(|(id, (configuration, _, _))| !valid(**id, configuration))
+                    .map(|(id, _)| *id),
+            )
             .chain(
                 self.pending
                     .iter()
@@ -385,6 +421,8 @@ impl ServerPanel {
         cx.notify();
     }
     fn disconnect(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.mark_disconnected(id);
+        self.automation.disconnect(id);
         self.cancel_terminal_start(id, cx);
         self.pending.remove(&id);
         self.revoke_agent(id, cx);
@@ -414,8 +452,9 @@ impl ServerPanel {
             .get(&id)
             .is_some_and(|link| self.queue.read(cx).active_for(link.endpoint.id()));
         let detail = format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
             host.target(),
+            self.disconnect_summary(id, cx),
             t("This closes the server’s terminals, file connection, tunnels and Agent access."),
             if active {
                 t("Active transfers will stop. Check partial files before resuming.")

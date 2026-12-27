@@ -215,6 +215,7 @@ enum Identity {
 #[derive(Clone)]
 pub(crate) struct Authority {
     identity: Identity,
+    pub(super) ssh_profile: Arc<std::sync::RwLock<Option<[u8; 32]>>>,
     instance: Uuid,
     epoch: Arc<AtomicU64>,
     resource_generation: Arc<AtomicU64>,
@@ -239,6 +240,10 @@ pub(crate) struct ResourceOwner {
     generation: u64,
 }
 impl ResourceOwner {
+    pub(crate) fn ssh_profile(&self) -> Option<[u8; 32]> {
+        self.live().then_some(())?;
+        *self.authority.ssh_profile.read().ok()?
+    }
     pub(crate) fn live(&self) -> bool {
         self.generation == self.authority.resource_generation.load(Ordering::Acquire)
             && self.authority.revision().is_multiple_of(2)
@@ -272,6 +277,7 @@ impl Authority {
         Self {
             instance,
             identity: Identity::Codex(super::auth::identity_epoch()),
+            ssh_profile: Arc::default(),
             epoch: Arc::default(),
             resource_generation: Arc::default(),
             last_read: Arc::default(),
@@ -284,6 +290,29 @@ impl Authority {
             identity: Identity::OpenCode,
             ..Self::new(instance)
         }
+    }
+
+    pub(super) fn observe_open_code_model(&self, model: Option<&str>, state: &str) -> Result<()> {
+        use sha2::{Digest as _, Sha256};
+        let requested = model
+            .filter(|id| !id.is_empty())
+            .map(|id| Sha256::digest(id.as_bytes()).into());
+        let mut profile = self
+            .ssh_profile
+            .write()
+            .map_err(|_| anyhow::anyhow!("Agent profile unavailable"))?;
+        // A request can retire a previously confirmed route. Only a receipt may
+        // make a new route eligible for project-scoped authorization.
+        let next = match state {
+            "confirmed" => requested,
+            "requested" if requested == *profile => return Ok(()),
+            _ => None,
+        };
+        if next != *profile || !matches!(state, "confirmed" | "requested") {
+            self.invalidate_pending();
+            *profile = next;
+        }
+        Ok(())
     }
 
     pub fn invalidate_pending(&self) {
@@ -622,6 +651,27 @@ mod tests {
         assert!(old.live() && old.matches(&acp.resource_owner()));
         acp.revoke();
         assert!(!old.live());
+    }
+
+    #[test]
+    fn open_code_profile_changes_invalidate_issued_ssh_tickets() -> Result<()> {
+        let authority = Authority::open_code(Uuid::new_v4());
+        authority.observe_open_code_model(Some("first/model"), "confirmed")?;
+        let first = authority.resource_owner();
+        assert!(first.ssh_profile().is_some());
+        let permit = authority.issue().context("first ticket")?;
+        authority.observe_open_code_model(Some("first/model"), "requested")?;
+        assert!(first.live());
+        authority.observe_open_code_model(Some("second/model"), "redirected")?;
+        assert!(!first.live() && !permit.valid(authority.instance));
+        let blocked = authority.resource_owner();
+        assert!(blocked.ssh_profile().is_none());
+        authority.observe_open_code_model(Some("second/model"), "confirmed")?;
+        let second = authority.resource_owner();
+        assert!(second.ssh_profile().is_some() && !blocked.live());
+        authority.observe_open_code_model(None, "unconfirmed")?;
+        assert!(!second.live() && authority.resource_owner().ssh_profile().is_none());
+        Ok(())
     }
 
     #[test]

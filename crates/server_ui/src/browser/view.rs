@@ -1,10 +1,10 @@
 use super::*;
 use crate::ops::GrantIntent;
 use file_icons::FileIcons;
-use gpui::{ExternalPaths, KeyDownEvent, canvas, uniform_list};
+use gpui::{DragMoveEvent, EntityInputHandler, ExternalPaths, KeyDownEvent, canvas, uniform_list};
 use ui::{Checkbox, ContextMenu, ContextMenuEntry, PopoverMenu, right_click_menu};
 
-fn size(bytes: u64) -> String {
+pub(super) fn size(bytes: u64) -> String {
     for (scale, unit) in [
         (1_u64 << 40, "TiB"),
         (1 << 30, "GiB"),
@@ -18,7 +18,7 @@ fn size(bytes: u64) -> String {
     format!("{bytes} B")
 }
 
-fn modified(entry: &Entry) -> String {
+pub(super) fn modified(entry: &Entry) -> String {
     entry
         .modified
         .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0))
@@ -30,7 +30,7 @@ fn modified(entry: &Entry) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-fn kind(entry: &Entry) -> &'static str {
+pub(super) fn kind(entry: &Entry) -> &'static str {
     match entry.kind {
         Kind::Directory => t("Folder"),
         Kind::File => t("File"),
@@ -56,7 +56,7 @@ pub(super) fn icon(entry: &Entry, cx: &App) -> Icon {
     })
 }
 
-fn caption(text: impl Into<SharedString>) -> Label {
+pub(super) fn caption(text: impl Into<SharedString>) -> Label {
     Label::new(text)
         .single_line()
         .truncate()
@@ -64,7 +64,12 @@ fn caption(text: impl Into<SharedString>) -> Label {
         .color(Color::Muted)
 }
 
-fn tool(side: Side, id: &'static str, name: IconName, label: &'static str) -> IconButton {
+pub(super) fn tool(
+    side: Side,
+    id: &'static str,
+    name: IconName,
+    label: &'static str,
+) -> IconButton {
     IconButton::new((id, side.key()), name)
         .aria_label(label)
         .tooltip(Tooltip::text(label))
@@ -81,6 +86,9 @@ fn transfer_label(source: &Endpoint, destination: &Endpoint) -> &'static str {
 }
 
 struct Drag {
+    owner: WeakEntity<FileBrowser>,
+    side: Side,
+    generation: u64,
     endpoint: Endpoint,
     item: Entry,
     items: std::cell::OnceCell<Vec<Entry>>,
@@ -105,9 +113,12 @@ enum Action {
     Open,
     OpenFolderTab,
     Transfer,
+    Sync,
     CopyPath,
     Favorite,
     Search,
+    Swap,
+    Single,
     Terminal,
     Project,
     Grant(GrantIntent),
@@ -133,7 +144,7 @@ impl FileBrowser {
                 };
                 if let Some(paths) = paths
                     .iter()
-                    .map(|path| path.to_str())
+                    .map(|path| endpoint_path(&pane.endpoint, path))
                     .collect::<Option<Vec<_>>>()
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(paths.join("\n")));
@@ -144,6 +155,22 @@ impl FileBrowser {
                     ));
                     cx.notify();
                 }
+            }
+            Action::Swap => {
+                // Keep logical sides stable: subscriptions, searches and pending directory
+                // reads are bound to their original pane, not its screen position.
+                self.swapped = !self.swapped;
+                window.focus(&self.focus, cx);
+                cx.notify();
+            }
+            Action::Single => {
+                self.active = side;
+                self.single = !self.single;
+                window.focus(&self.focus, cx);
+                cx.notify();
+            }
+            Action::Sync if pane.ready() && self.pane(side.other()).ready() => {
+                self.preview_sync(side, folder, cx);
             }
             Action::Search => self.open_search(side, folder, window, cx),
             Action::Open => {
@@ -204,6 +231,8 @@ impl FileBrowser {
             });
         }
         let browser = entity.read(cx);
+        let single = browser.single;
+        let allow_single = browser.layout != Layout::Narrow;
         let pane = browser.pane(side);
         let count = pane.listing.selection.len();
         let writable = pane.ready() && !browser.working;
@@ -236,7 +265,7 @@ impl FileBrowser {
                     view.update(cx, |this, cx| {
                         if this.pane(side).generation == generation
                             && this.pane(side).listing.selection == *selection
-                            && (!matches!(action, Action::Transfer)
+                            && (!matches!(action, Action::Transfer | Action::Sync)
                                 || this.pane(side.other()).generation == target_generation)
                         {
                             this.perform(side, action, window, cx);
@@ -269,6 +298,14 @@ impl FileBrowser {
                     IconName::Plus,
                     Action::OpenFolderTab,
                     writable,
+                ));
+            }
+            if folder_target {
+                menu = menu.item(entry(
+                    t("Preview one-way sync"),
+                    IconName::Diff,
+                    Action::Sync,
+                    can_transfer,
                 ));
             }
             if count > 0 {
@@ -336,7 +373,27 @@ impl FileBrowser {
                     .item(edit(Operation::Move, IconName::Folder))
                     .item(edit(Operation::Delete, IconName::Trash));
             }
-            menu
+            menu.separator()
+                .item(entry(
+                    t("Swap panes"),
+                    IconName::ArrowRightLeft,
+                    Action::Swap,
+                    true,
+                ))
+                .item(entry(
+                    if single {
+                        t("Show both panes")
+                    } else {
+                        t("Focus this pane")
+                    },
+                    if single {
+                        IconName::Minimize
+                    } else {
+                        IconName::Maximize
+                    },
+                    Action::Single,
+                    allow_single,
+                ))
         }))
     }
 
@@ -345,6 +402,8 @@ impl FileBrowser {
         let panel = self.panel.clone();
         let view = cx.weak_entity();
         let title = machine(&pane.endpoint);
+        let production = production(&self.panel, &pane.endpoint, cx);
+        let generation = pane.generation;
         PopoverMenu::new(("host", side.key()))
             .trigger_with_tooltip(
                 Button::new(("machine", side.key()), title.clone())
@@ -356,7 +415,9 @@ impl FileBrowser {
                             IconName::Server
                         })
                         .size(IconSize::Small)
-                        .color(if pane.endpoint.active() {
+                        .color(if production {
+                            Color::Error
+                        } else if pane.endpoint.active() {
                             Color::Accent
                         } else {
                             Color::Warning
@@ -373,7 +434,9 @@ impl FileBrowser {
                         let view = view.clone();
                         menu = menu.entry(machine(&endpoint), None, move |window, cx| {
                             view.update(cx, |this, cx| {
-                                this.switch(side, endpoint.clone(), window, cx)
+                                if this.pane(side).generation == generation && endpoint.active() {
+                                    this.switch(side, endpoint.clone(), window, cx);
+                                }
                             })
                             .log_err();
                         });
@@ -430,7 +493,13 @@ impl FileBrowser {
                                 let id = id.clone();
                                 let panel = panel.clone();
                                 let folder = folder.clone();
+                                let view = view.clone();
                                 move |_, cx| {
+                                    if !view.upgrade().is_some_and(|view| {
+                                        view.read(cx).pane(side).generation == generation
+                                    }) {
+                                        return;
+                                    }
                                     panel
                                         .update(cx, |panel, cx| {
                                             panel.toggle_bookmark(&id, folder.clone(), cx)
@@ -486,7 +555,7 @@ impl FileBrowser {
         pane.editing = true;
         pane.address.update(cx, |editor, cx| {
             editor.set_text(
-                pane.folder.to_str().unwrap_or_default().to_owned(),
+                endpoint_path(&pane.endpoint, &pane.folder).unwrap_or_default(),
                 window,
                 cx,
             );
@@ -535,9 +604,9 @@ impl FileBrowser {
             "{} → {} · {}",
             transfer,
             machine(&destination.endpoint),
-            display(&destination.folder)
+            display_path(&destination.endpoint, &destination.folder)
         );
-        let transfer_icon = if side == Side::Left {
+        let transfer_icon = if side == self.visual_order()[0] {
             IconName::ArrowRight
         } else {
             IconName::ArrowLeft
@@ -778,6 +847,7 @@ impl FileBrowser {
                                 .size(IconSize::Small)
                                 .color(Color::Muted),
                         )
+                        .child(caption(t("This folder")))
                         .child(div().flex_1().min_w_0().child(pane.filter.clone()))
                         .child(
                             tool(side, "clear", IconName::Close, t("Clear filter")).on_click(
@@ -821,57 +891,7 @@ impl FileBrowser {
                         cx.notify();
                     })),
             )
-            .children(
-                [
-                    (Column::Name, t("Name"), 0., true),
-                    (Column::Size, t("Size"), 70., true),
-                    (
-                        Column::Modified,
-                        t("Modified"),
-                        126.,
-                        matches!(self.layout, Layout::Wide | Layout::Detailed),
-                    ),
-                    (
-                        Column::Mode,
-                        t("Permissions"),
-                        86.,
-                        self.layout == Layout::Detailed,
-                    ),
-                ]
-                .into_iter()
-                .filter(|(_, _, _, show)| *show)
-                .map(|(column, label, width, _)| {
-                    let (current, descending) = listing.sort.unwrap_or((Column::Name, false));
-                    h_flex()
-                        .id(("sort", column as usize))
-                        .gap_0p5()
-                        .cursor_pointer()
-                        .when_else(
-                            width == 0.,
-                            |row| row.flex_1().min_w_0(),
-                            |row| row.w(px(width)).flex_none().justify_end(),
-                        )
-                        .child(caption(label))
-                        .when(current == column, |row| {
-                            row.child(
-                                Icon::new(if descending {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronUp
-                                })
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let listing = &mut this.pane_mut(side).listing;
-                            listing.sort = Some((column, current == column && !descending));
-                            listing.sort_rows();
-                            cx.notify();
-                        }))
-                }),
-            )
-            .child(div().w_5().flex_none())
+            .children(self.headings(side, cx))
     }
 
     fn row(&self, side: Side, index: usize, cx: &Context<Self>) -> Option<AnyElement> {
@@ -907,42 +927,25 @@ impl FileBrowser {
             )
             .child(icon(entry, cx).size(IconSize::Small))
             .child(
-                div().flex_1().min_w_0().overflow_hidden().child(
-                    Label::new(basename(&path))
-                        .truncate()
-                        .single_line()
-                        .size(LabelSize::Small),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(search::highlight(basename(&path), &pane.listing.filter)),
             )
-            .child(h_flex().flex_none().justify_end().w(px(70.)).child(caption(
-                if entry.kind == Kind::File {
-                    size(entry.size)
-                } else {
-                    "—".into()
-                },
-            )))
-            .when(
-                matches!(self.layout, Layout::Wide | Layout::Detailed),
-                |row| {
-                    row.child(
+            .children(
+                pane.columns
+                    .visible(self.pane_width(side))
+                    .into_iter()
+                    .map(|column| {
                         h_flex()
                             .flex_none()
                             .justify_end()
-                            .w(px(126.))
-                            .child(caption(modified(entry))),
-                    )
-                },
+                            .w(pane.columns.width(column))
+                            .overflow_hidden()
+                            .child(caption(column.value(entry)))
+                    }),
             )
-            .when(self.layout == Layout::Detailed, |row| {
-                row.child(
-                    h_flex().flex_none().justify_end().w(px(86.)).child(caption(
-                        entry
-                            .mode
-                            .map(|mode| format!("{mode:04o}"))
-                            .unwrap_or_else(|| "—".into()),
-                    )),
-                )
-            })
             .child({
                 let menu = menu.clone();
                 let path = path.clone();
@@ -981,6 +984,9 @@ impl FileBrowser {
                 |row| {
                     row.on_drag(
                         Drag {
+                            owner: cx.weak_entity(),
+                            side,
+                            generation: pane.generation,
                             endpoint: pane.endpoint.clone(),
                             item: entry.clone(),
                             items: Default::default(),
@@ -1015,14 +1021,14 @@ impl FileBrowser {
         )
     }
 
-    fn pane_view(&self, side: Side, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn pane_view(&self, side: Side, cx: &Context<Self>) -> impl IntoElement {
         let pane = self.pane(side);
         let count = pane.listing.rows.len();
         let colors = cx.theme().colors();
         let id = pane.endpoint.id().to_owned();
         let offline = !pane.endpoint.active();
         let selected = pane.listing.selection.len();
-        let folder = display(&pane.folder);
+        let folder = display_path(&pane.endpoint, &pane.folder);
         let status = if offline {
             format!(
                 "{} · {}",
@@ -1041,21 +1047,24 @@ impl FileBrowser {
         };
         v_flex()
             .id(("pane", side.key()))
-            .flex_1()
+            .w(self.pane_width(side))
+            .flex_none()
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .when(
-                side == Side::Right && self.layout != Layout::Narrow,
-                |column| column.border_l_1().border_color(colors.border),
-            )
+            .when(side == self.active, |column| {
+                column.border_t_1().border_color(colors.border_focused)
+            })
+            .when(side != self.active, |column| {
+                column.border_t_1().border_color(colors.border_variant)
+            })
             .child(self.toolbar(side, cx))
-            .when(self.layout == Layout::Narrow, |column| {
+            .when(self.compact(), |column| {
                 let destination = self.pane(side.other());
                 let target = format!(
                     "→ {} · {}",
                     machine(&destination.endpoint),
-                    display(&destination.folder)
+                    display_path(&destination.endpoint, &destination.folder)
                 );
                 column.child(
                     div()
@@ -1117,9 +1126,37 @@ impl FileBrowser {
                                 style.bg(cx.theme().colors().drop_target_background)
                             })
                     })
+                    .on_drag_move::<Drag>(cx.listener(
+                        move |this, event: &DragMoveEvent<Drag>, _, cx| {
+                            this.edge_scroll(side, event, cx)
+                        },
+                    ))
+                    .on_drag_move::<ExternalPaths>(cx.listener(
+                        move |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                            this.edge_scroll(side, event, cx)
+                        },
+                    ))
+                    .on_drag_move::<DraggedSelection>(cx.listener(
+                        move |this, event: &DragMoveEvent<DraggedSelection>, _, cx| {
+                            this.edge_scroll(side, event, cx)
+                        },
+                    ))
                     .on_drop(cx.listener(move |this, drag: &Drag, window, cx| {
                         cx.stop_propagation();
-                        if let Some(items) = drag.items.get() {
+                        let current = if drag.owner.entity_id() == cx.entity_id() {
+                            this.pane(drag.side).generation == drag.generation
+                        } else {
+                            drag.owner.upgrade().is_some_and(|owner| {
+                                owner.read(cx).pane(drag.side).generation == drag.generation
+                            })
+                        };
+                        if !current {
+                            this.notice = Some((
+                                t("The folder changed. Review the selection again.").into(),
+                                Color::Warning,
+                            ));
+                            cx.notify();
+                        } else if let Some(items) = drag.items.get() {
                             this.transfer(drag.endpoint.clone(), items.clone(), side, window, cx);
                         }
                     }))
@@ -1178,6 +1215,19 @@ impl FileBrowser {
                     .flex_none()
                     .border_t_1()
                     .border_color(colors.border_variant)
+                    .when(pane.origin.is_some(), |row| {
+                        row.child(
+                            Button::new(
+                                ("return-to-origin", side.key()),
+                                t("Return to original folder"),
+                            )
+                            .size(ButtonSize::Compact)
+                            .label_size(LabelSize::Small)
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| this.return_to_origin(side, window, cx),
+                            )),
+                        )
+                    })
                     .child(caption(status))
                     .child(
                         div()
@@ -1188,6 +1238,52 @@ impl FileBrowser {
                     )
                     .tooltip(Tooltip::text(folder)),
             )
+    }
+
+    fn edge_scroll<T: 'static>(
+        &mut self,
+        side: Side,
+        event: &DragMoveEvent<T>,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.pane_mut(side);
+        pane.edge_scroll = None;
+        if !event.bounds.contains(&event.event.position) || event.bounds.size.height <= px(0.) {
+            return;
+        }
+        let fraction = (event.event.position.y - event.bounds.top()) / event.bounds.size.height;
+        let adjustment = if fraction < 0.12 {
+            px(12.)
+        } else if fraction > 0.88 {
+            px(-12.)
+        } else {
+            return;
+        };
+        pane.edge_scroll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                if this
+                    .update(cx, |this, cx| {
+                        if !cx.has_active_drag() {
+                            return false;
+                        }
+                        let scroll = this.pane(side).scroll.0.borrow();
+                        let offset = scroll.base_handle.offset();
+                        scroll
+                            .base_handle
+                            .set_offset(offset + gpui::point(px(0.), adjustment));
+                        cx.notify();
+                        true
+                    })
+                    .ok()
+                    != Some(true)
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(32))
+                    .await;
+            }
+        }));
     }
 
     fn form_view(&self, form: &Form, cx: &Context<Self>) -> impl IntoElement {
@@ -1294,6 +1390,19 @@ impl FileBrowser {
                 body = body.child(caption(t("Special permissions cannot be changed here.")));
             }
             if let Some(mode) = form.mode {
+                if entry.mode.is_some_and(|original| original != mode) && can_chmod {
+                    body = body.child(
+                        caption(format!(
+                            "{} · {} → {mode:04o}",
+                            t("Permissions"),
+                            entry
+                                .mode
+                                .map(|value| format!("{value:04o}"))
+                                .unwrap_or_default()
+                        ))
+                        .color(Color::Warning),
+                    );
+                }
                 for (row, user) in [t("Owner"), t("Owning group"), t("Others")]
                     .into_iter()
                     .enumerate()
@@ -1371,16 +1480,39 @@ impl FileBrowser {
     }
 
     pub(super) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.form = None;
-        self.search = None;
-        for side in Side::ALL {
-            self.pane_mut(side).editing = false;
+        if self.form.take().is_none() && self.search.take().is_none() {
+            let side = self.active;
+            let pane = self.pane_mut(side);
+            if pane.editing {
+                pane.editing = false;
+            } else if pane.filtering {
+                pane.reset_filter(window, cx);
+            } else if self.single {
+                self.single = false;
+            }
         }
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self
+            .search
+            .as_ref()
+            .map(|search| &search.query)
+            .or_else(|| self.form.as_ref().and_then(|form| form.input.as_ref()))
+            .or_else(|| {
+                Side::ALL
+                    .iter()
+                    .map(|side| &self.pane(*side).address)
+                    .find(|editor| editor.focus_handle(cx).is_focused(window))
+            })
+            && input.update(cx, |editor, cx| {
+                editor.marked_text_range(window, cx).is_some()
+            })
+        {
+            return;
+        }
         if self.search.is_some() {
             self.run_search(cx);
             return;
@@ -1471,7 +1603,7 @@ impl FileBrowser {
 impl Render for FileBrowser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
-        let layout = self.layout;
+        let width = self.width;
         v_flex()
             .relative()
             .size_full()
@@ -1486,10 +1618,11 @@ impl Render for FileBrowser {
                 canvas(
                     move |bounds, window, cx| {
                         let next = Layout::for_width(bounds.size.width);
-                        if next != layout {
+                        if bounds.size.width != width {
                             window.defer(cx, move |_, cx| {
                                 view.update(cx, |this, cx| {
                                     this.layout = next;
+                                    this.width = bounds.size.width;
                                     cx.notify();
                                 })
                                 .log_err();
@@ -1515,9 +1648,9 @@ impl Render for FileBrowser {
                 },
                 |column| {
                     column
-                        .when(self.layout == Layout::Narrow, |column| {
+                        .when(self.compact(), |column| {
                             column.child(h_flex().w_full().px_1().py_1().gap_1().children(
-                                Side::ALL.map(|side| {
+                                self.visual_order().map(|side| {
                                     div().flex_1().min_w_0().overflow_hidden().child(
                                         Button::new(
                                             ("side", side.key()),
@@ -1536,16 +1669,7 @@ impl Render for FileBrowser {
                                 }),
                             ))
                         })
-                        .child(
-                            h_flex().flex_1().min_h_0().w_full().children(
-                                Side::ALL
-                                    .into_iter()
-                                    .filter(|side| {
-                                        self.layout != Layout::Narrow || *side == self.active
-                                    })
-                                    .map(|side| self.pane_view(side, cx)),
-                            ),
-                        )
+                        .child(self.panes(cx))
                 },
             )
             .when(self.working || self.pair_job.is_some(), |column| {

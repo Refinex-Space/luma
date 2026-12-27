@@ -185,6 +185,7 @@ pub struct MessageEditor {
     pub(crate) in_transcript: bool,
     placeholder: SharedString,
     prediction: Option<SharedString>,
+    typed_draft: Option<String>,
     attachments: attachments::AttachmentStrip,
     pending_paste: Option<PendingPaste>,
     paste_generation: usize,
@@ -701,6 +702,15 @@ impl MessageEditor {
         subscriptions.push(cx.observe(&mention_set, |_, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe_in(&editor, window, {
             move |this, editor, event, window, cx| {
+                if !this.in_transcript && !editor.read(cx).read_only(cx) {
+                    match event {
+                        EditorEvent::InputHandled { text, .. } => {
+                            this.track_typed_draft(Some(text), cx)
+                        }
+                        EditorEvent::Edited { .. } => this.track_typed_draft(None, cx),
+                        _ => {}
+                    }
+                }
                 let input_attempted_text = match event {
                     EditorEvent::InputHandled { text, .. } => Some(text),
                     EditorEvent::InputIgnored { text } => Some(text),
@@ -781,6 +791,7 @@ impl MessageEditor {
             in_transcript: false,
             placeholder: placeholder.to_owned().into(),
             prediction: None,
+            typed_draft: None,
             attachments: Default::default(),
             pending_paste: None,
             paste_generation: 0,
@@ -1261,6 +1272,7 @@ impl MessageEditor {
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.typed_draft = None;
         self.editor.update(cx, |editor, cx| {
             editor.clear(window, cx);
         });
@@ -2064,6 +2076,7 @@ impl MessageEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.typed_draft = None;
         // This also replaces read-only transcript content; input actions such as
         // Editor::clear intentionally cannot modify those buffers.
         self.editor
@@ -2110,6 +2123,7 @@ impl MessageEditor {
         if message.is_empty() {
             return;
         }
+        self.typed_draft = None;
 
         if let Some(separator) = separator
             && !separator.is_empty()
@@ -2312,6 +2326,50 @@ impl MessageEditor {
         self.editor.read(cx).text(cx)
     }
 
+    // The same editor receives link prefills, saved drafts, selected text and
+    // generated suggestions. A send gesture alone cannot attest their source.
+    fn track_typed_draft(&mut self, input: Option<&str>, cx: &App) {
+        let editor = self.editor.read(cx);
+        if editor.is_empty(cx) || editor.buffer().read(cx).read(cx).len().0 > 32 * 1024 {
+            self.typed_draft = None;
+            return;
+        }
+        let current = editor.text(cx);
+        let previous = self.typed_draft.as_deref().unwrap_or_default();
+        if current == previous {
+            return;
+        }
+        // IME commits replace a span of the previous draft. Only the newly
+        // inserted portion may originate in the current input event.
+        let prefix = previous
+            .chars()
+            .zip(current.chars())
+            .take_while(|(old, new)| old == new)
+            .map(|(character, _)| character.len_utf8())
+            .sum::<usize>();
+        let suffix = previous[prefix..]
+            .chars()
+            .rev()
+            .zip(current[prefix..].chars().rev())
+            .take_while(|(old, new)| old == new)
+            .map(|(character, _)| character.len_utf8())
+            .sum::<usize>();
+        let added = &current[prefix..current.len() - suffix];
+        self.typed_draft = (added.trim().is_empty()
+            || input.is_some_and(|text| text.contains(added)))
+        .then_some(current);
+    }
+
+    pub(crate) fn ssh_prompt(&self, cx: &App) -> Option<String> {
+        let draft = self.typed_draft.as_ref()?;
+        (!self.in_transcript
+            && !draft.trim().is_empty()
+            && self.pending_paste().is_none()
+            && self.mention_set.read(cx).is_empty()
+            && self.text(cx) == *draft)
+            .then(|| draft.clone())
+    }
+
     pub fn set_cursor_offset(
         &mut self,
         offset: usize,
@@ -2332,6 +2390,7 @@ impl MessageEditor {
             return;
         }
 
+        self.typed_draft = None;
         self.editor.update(cx, |editor, cx| {
             editor.insert(text, window, cx);
         });
@@ -7224,6 +7283,65 @@ mod tests {
 
         cx.run_until_parked();
         (message_editor, cx)
+    }
+
+    #[gpui::test]
+    async fn ssh_prompt_requires_a_fresh_human_draft(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, cx) = setup_message_editor(cx).await;
+        let type_text = |text: &str, cx: &mut VisualTestContext| {
+            message.update_in(cx, |editor, window, cx| {
+                editor.editor.update(cx, |editor, cx| {
+                    editor.replay_insert_event(text, None, window, cx)
+                });
+            });
+            cx.run_until_parked();
+        };
+        message.update_in(cx, |editor, window, cx| {
+            editor.insert_text("投标 UAT", window, cx)
+        });
+        type_text(" 请检查", cx);
+        assert!(
+            message
+                .read_with(cx, |editor, cx| editor.ssh_prompt(cx))
+                .is_none()
+        );
+        message.update_in(cx, |editor, window, cx| editor.clear(window, cx));
+        type_text("帮我看看投标 UAT", cx);
+        type_text(" 的 knowledge 服务", cx);
+        assert_eq!(
+            message
+                .read_with(cx, |editor, cx| editor.ssh_prompt(cx))
+                .as_deref(),
+            Some("帮我看看投标 UAT 的 knowledge 服务")
+        );
+        message.update_in(cx, |editor, window, cx| {
+            let previous = editor.text(cx);
+            editor.set_message(vec![previous.into()], window, cx);
+        });
+        assert!(
+            message
+                .read_with(cx, |editor, cx| editor.ssh_prompt(cx))
+                .is_none()
+        );
+        message.update_in(cx, |editor, window, cx| editor.clear(window, cx));
+        type_text("帮我看看投标 UAT", cx);
+        message.update_in(cx, |editor, window, cx| {
+            editor.insert_text("\n> production", window, cx)
+        });
+        assert!(
+            message
+                .read_with(cx, |editor, cx| editor.ssh_prompt(cx))
+                .is_none()
+        );
+        message.update_in(cx, |editor, window, cx| {
+            editor.set_message(vec!["saved draft".into()], window, cx);
+        });
+        assert!(
+            message
+                .read_with(cx, |editor, cx| editor.ssh_prompt(cx))
+                .is_none()
+        );
     }
 
     #[gpui::test]

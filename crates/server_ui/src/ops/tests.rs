@@ -402,6 +402,8 @@ async fn agent_context_menu_opens_servers_without_granting_access(cx: &mut gpui:
         <dyn fs::Fs>::set_global(files.clone(), cx);
         let queue = cx.new(|cx| crate::Queue::new_at(temp.path().join("history"), cx));
         let registry = cx.new(|_| crate::Registry {
+            bindings: Vec::new(),
+            saving_bindings: false,
             queue,
             catalog: Default::default(),
             loaded: true,

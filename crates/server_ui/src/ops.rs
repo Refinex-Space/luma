@@ -1,3 +1,8 @@
+mod artifacts;
+pub(crate) mod automation;
+pub(crate) mod diagnostics;
+mod jobs;
+pub(super) mod permissions;
 mod review;
 mod terminal_access;
 mod upload;
@@ -35,6 +40,7 @@ const MAX_OUTPUT: usize = 32 * 1024;
 
 pub(super) fn register(cx: &mut App) {
     cx.set_global(agent_ui::SshContextMenu(server_menu));
+    resources::register_ssh_resolver(automation::resolve, cx);
 }
 
 fn active(workspace: &Entity<Workspace>, cx: &App) -> bool {
@@ -312,6 +318,66 @@ fn server_menu(
             );
         }
         menu = menu.separator();
+        let owner = panel.downgrade();
+        if !registry.catalog.hosts.is_empty() {
+            menu = menu.submenu(t("Project diagnostics"), move |mut menu, _, cx| {
+                let Some(panel) = owner.upgrade() else {
+                    return menu;
+                };
+                let state = panel.read(cx);
+                let batch = panel.clone();
+                menu = menu
+                    .entry(t("Verified servers"), None, move |window, cx| {
+                        let batch = batch.clone();
+                        window.defer(cx, move |window, cx| {
+                            permissions::show_verified(batch, window, cx)
+                        });
+                    })
+                    .separator();
+                let mut profiles = state
+                    .registry
+                    .read(cx)
+                    .catalog
+                    .hosts
+                    .iter()
+                    .collect::<Vec<_>>();
+                profiles.sort_by_key(|host| (host.production, &host.group, &host.name));
+                let mut production = false;
+                for host in profiles {
+                    if host.production && !production {
+                        production = true;
+                        menu = menu.separator().label(t("Production"));
+                    }
+                    let owner = owner.clone();
+                    let id = host.id;
+                    let enabled = state.diagnostics_enabled(id, cx);
+                    let label = format!("{} · {} · {}", host.group, host.title(), host.target());
+                    menu = menu.item(
+                        ContextMenuEntry::new(label)
+                            .icon(if enabled {
+                                IconName::Check
+                            } else {
+                                IconName::Server
+                            })
+                            .icon_color(if host.production {
+                                Color::Warning
+                            } else {
+                                Color::Muted
+                            })
+                            .handler(move |window, cx| {
+                                if let Some(panel) = owner.upgrade()
+                                    && panel.read(cx).current_thread(cx) == Some(thread)
+                                {
+                                    panel.update(cx, |state, cx| {
+                                        state.configure_diagnostics(id, window, cx)
+                                    });
+                                }
+                            }),
+                    );
+                }
+                menu
+            });
+        }
     }
     let workspace = workspace.downgrade();
     menu.item(
@@ -379,9 +445,17 @@ impl ServerPanel {
         reference: Uuid,
         cx: &App,
     ) -> Option<&Link> {
+        if self.automation.paused.contains(&host) {
+            return None;
+        }
         let grant = self.grants.get(&(host, thread))?;
         let link = self.links.get(&host)?;
         (grant.matches(thread, reference, link.generation)
+            && self
+                .automation
+                .leases
+                .get(&reference)
+                .is_none_or(|lease| lease.current(self, cx))
             && !link.endpoint.is_local()
             && link.endpoint.active()
             && link.endpoint.id() == grant.session
@@ -444,8 +518,25 @@ impl ServerPanel {
                 });
                 return;
             };
+            let caption = panel
+                .read(cx)
+                .host(intent.host, cx)
+                .map(|host| {
+                    let prefix = if host.production {
+                        format!("{} · ", t("Production"))
+                    } else {
+                        String::new()
+                    };
+                    let title = if host.name.is_empty() {
+                        t("Server")
+                    } else {
+                        &host.name
+                    };
+                    format!("{prefix}{}", policy::redact(title, false, false, 80))
+                })
+                .unwrap_or_else(|| t("Server").to_owned());
             let added =
-                agent_ui::append_ssh_server(&workspace, t("Server"), reference, window, cx).is_ok();
+                agent_ui::append_ssh_server(&workspace, &caption, reference, window, cx).is_ok();
             panel.update(cx, |state, cx| {
                 if !added
                     || !current(state, cx)
@@ -595,6 +686,7 @@ impl ServerPanel {
             .get(&key)
             .is_some_and(|grant| grant.registration.reference() == reference)
         {
+            self.automation.retire(reference);
             self.grants.remove(&key);
             Audit {
                 host,
@@ -690,7 +782,15 @@ fn dispatch(
     cx: &mut App,
 ) -> Task<Result<Value>> {
     cx.spawn(async move |cx| {
-        let input = resource_input(&call.action, call.arguments.clone(), call.reference)?;
+        if matches!(call.action.as_str(), "job" | "cancel") {
+            return jobs::status(&panel.upgrade().context(EXPIRED)?, host, &call, cx);
+        }
+        let action = if call.action == "run" {
+            "execute"
+        } else {
+            &call.action
+        };
+        let input = resource_input(action, call.arguments.clone(), call.reference)?;
         let context = cx.update(|cx| {
             call.validate(cx)?;
             let owner = panel.upgrade().context(EXPIRED)?;
@@ -832,6 +932,9 @@ fn resource_data(output: &str, target: &str) -> Result<Value> {
 
 fn audit_outcome(output: &str) -> &'static str {
     if let Ok(response) = serde_json::from_str::<serde_json::Value>(output) {
+        if response["job_id"].is_string() {
+            return "Started · verify state";
+        }
         if response["temporary_files"]
             .as_u64()
             .is_some_and(|count| count > 0)
@@ -852,6 +955,34 @@ fn audit_outcome(output: &str) -> &'static str {
         }
     }
     "Completed"
+}
+
+fn watch_ssh_delivery<'a>(
+    call: &Call,
+    inputs: &[String],
+    commands: impl IntoIterator<Item = &'a str>,
+    cx: &App,
+) -> Result<()> {
+    let inputs = inputs.to_vec();
+    let commands = commands.into_iter().map(str::to_owned).collect::<Vec<_>>();
+    call.watch_delivery_policy(
+        move |cx| {
+            let allowed = |command| {
+                !matches!(
+                    ide_ai::ssh_permission(&inputs, command, cx),
+                    ToolPermissionDecision::Deny(_)
+                )
+            };
+            if commands.is_empty() {
+                allowed(None)
+            } else {
+                commands
+                    .iter()
+                    .all(|command| allowed(Some(command.as_str())))
+            }
+        },
+        cx,
+    )
 }
 
 struct Access {
@@ -943,19 +1074,7 @@ impl Access {
         } else {
             None
         };
-        cx.update(|cx| {
-            let inputs = inputs.clone();
-            let command = command.map(str::to_owned);
-            self.call.watch_delivery_policy(
-                move |cx| {
-                    !matches!(
-                        ide_ai::ssh_permission(&inputs, command.as_deref(), cx),
-                        ToolPermissionDecision::Deny(_)
-                    )
-                },
-                cx,
-            )
-        })?;
+        cx.update(|cx| watch_ssh_delivery(&self.call, &inputs, command, cx))?;
         if cx.update(|cx| self.policy(&inputs, command, cx))? && risk == Review::Routine {
             risk = Review::Policy;
         }
@@ -1054,6 +1173,7 @@ impl Access {
         } else {
             None
         };
+        let progress = (self.call.action == "run").then(jobs::Progress::default);
         let worker = cx.update(|cx| {
             self.policy(&inputs, command, cx)?;
             let panel = self.panel.upgrade().context(EXPIRED)?;
@@ -1061,6 +1181,9 @@ impl Access {
             let link = state.authorized_link(self.audit.host, self.audit.thread, self.call.reference, cx).context(EXPIRED)?;
             let endpoint = link.endpoint.clone();
             let live = self.call.is_live();
+            if self.call.action == "run" {
+                ensure!(state.automation.jobs.len()<16,"busy");
+            }
             let mark_dispatched = || {
                 self.call.mark_dispatched();
                 self.dispatched.set(true);
@@ -1079,13 +1202,14 @@ impl Access {
                     #[cfg(windows)]
                     command_session.as_ref().context(EXPIRED)?,
                 ).context("SSH command unavailable on this connection.")?;
+                let progress = progress.clone();
                 mark_dispatched();
                 Tokio::spawn_result(cx, async move {
                     if let Some((kind, target)) = operation {
                         check_path(&endpoint, kind, Path::new(&target)).await?;
                     }
                     ensure!(endpoint.active() && live(), EXPIRED);
-                    execute(process).await
+                    execute_with_progress(process, progress).await
                 })
             } else if let Some(upload) = upload {
                 mark_dispatched();
@@ -1102,6 +1226,9 @@ impl Access {
             self.audit.record("Approved once", cx);
             anyhow::Ok(worker)
         })?;
+        if let Some(progress) = progress {
+            return cx.update(|cx| jobs::launch(self, worker, progress, inputs, cx));
+        }
         let output = worker.await?;
         cx.update(|cx| self.policy(&inputs, command, cx))?;
         Ok(output)
@@ -1260,7 +1387,14 @@ pub(crate) async fn inspect(
     Ok(json!({"untrusted_entries":names,"truncated":truncated}).to_string())
 }
 
-async fn drain(mut stream: impl AsyncRead + Unpin) -> Result<(String, bool)> {
+async fn drain(stream: impl AsyncRead + Unpin) -> Result<(String, bool)> {
+    drain_updates(stream, None).await
+}
+
+async fn drain_updates(
+    mut stream: impl AsyncRead + Unpin,
+    progress: Option<jobs::Progress>,
+) -> Result<(String, bool)> {
     let mut output = Vec::new();
     let mut buffer = [0; 8192];
     let mut truncated = false;
@@ -1272,6 +1406,9 @@ async fn drain(mut stream: impl AsyncRead + Unpin) -> Result<(String, bool)> {
         let keep = size.min(MAX_OUTPUT.saturating_sub(output.len()));
         output.extend_from_slice(&buffer[..keep]);
         truncated |= keep < size;
+        if let Some(progress) = &progress {
+            progress.update(size, &output);
+        }
     }
     Ok((
         policy::redact(
@@ -1284,14 +1421,21 @@ async fn drain(mut stream: impl AsyncRead + Unpin) -> Result<(String, bool)> {
     ))
 }
 
-pub(crate) async fn execute(mut command: Command) -> Result<String> {
+pub(crate) async fn execute(command: Command) -> Result<String> {
+    execute_with_progress(command, None).await
+}
+async fn execute_with_progress(
+    mut command: Command,
+    progress: Option<jobs::Progress>,
+) -> Result<String> {
     tokio::time::timeout(Duration::from_secs(600), async move {
         let mut child = command.spawn()?;
         let stdout = child.stdout.take().context(INTERRUPTED)?;
         let stderr = child.stderr.take().context(INTERRUPTED)?;
-        let (output, errors, status) = tokio::try_join!(drain(stdout), drain(stderr), async {
-            anyhow::Ok(child.wait().await?)
-        })?;
+        let (output, errors, status) =
+            tokio::try_join!(drain_updates(stdout, progress), drain(stderr), async {
+                anyhow::Ok(child.wait().await?)
+            })?;
         anyhow::Ok(
             json!({
                 "exit_code":status.code(),

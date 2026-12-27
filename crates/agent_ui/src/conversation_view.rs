@@ -121,6 +121,7 @@ fn browser_conversation(
 fn make_resource_target(
     thread: &Entity<AcpThread>,
     workspace: WeakEntity<Workspace>,
+    provider: &AgentId,
     recipient: String,
     cx: &App,
 ) -> crate::resources::Target {
@@ -139,11 +140,16 @@ fn make_resource_target(
             cx,
         );
     }
+    let project = thread.read(cx).project().entity_id();
     crate::resources::Target::new(
         thread,
         workspace.entity_id(),
         recipient,
-        move |_| workspace.upgrade().is_some(),
+        move |cx| {
+            workspace
+                .upgrade()
+                .is_some_and(|workspace| workspace.read(cx).project().entity_id() == project)
+        },
         |group, inputs, cx| {
             use settings::Settings as _;
             !matches!(
@@ -157,6 +163,7 @@ fn make_resource_target(
         },
         cx,
     )
+    .with_provider(provider.to_string())
 }
 
 pub fn resource_target(
@@ -170,6 +177,7 @@ pub fn resource_target(
     let owner = make_resource_target(
         thread,
         workspace.downgrade(),
+        &view.agent_key().id(),
         view.agent_key().label().to_string(),
         cx,
     );

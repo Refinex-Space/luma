@@ -1,16 +1,20 @@
 use super::*;
-use gpui::EntityId;
+use gpui::{EntityId, ScrollStrategy, UniformListScrollHandle};
 use server_core::{
     Entry, Kind,
-    transfer::{self, Batch, Conflict, Control, Options, Outcome, Plan, Skip},
+    transfer::{self, Batch, Conflict, Control, Options, Outcome, Plan, Selection, Skip},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 use workspace::item::Item;
 
+mod details;
+use details::Filter;
+#[cfg(test)]
+use details::Pick;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -67,13 +71,25 @@ enum Stage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Copy,
+    RetryFailed,
     Check,
     Cancel,
+}
+
+impl Operation {
+    fn copying(self) -> bool {
+        matches!(self, Self::Copy | Self::RetryFailed)
+    }
 }
 
 #[derive(Default)]
 struct Summary {
     conflicts: usize,
+    selected: usize,
+    selected_bytes: u64,
+    selected_sensitive: usize,
+    differences: usize,
+    resumed: u64,
     sensitive: usize,
     replaced: usize,
     skipped: usize,
@@ -98,14 +114,27 @@ fn needs_review(item: &transfer::Item, row: &transfer::ResultRow) -> bool {
 }
 
 impl Summary {
-    fn collect(batch: &Batch) -> Self {
+    fn collect(batch: &Batch, selection: Option<&Selection>) -> Self {
         let mut summary = Self::default();
-        for (item, row) in batch.plan.items.iter().zip(&batch.results) {
-            summary.conflicts += usize::from(item.conflict);
+        for (index, (item, row)) in batch.plan.items.iter().zip(&batch.results).enumerate() {
+            summary.conflicts += usize::from(details::conflict(item));
             summary.sensitive += usize::from(item.sensitive);
-            summary.replaced += usize::from(
-                item.existing.is_some() && item.source.kind == Kind::File && item.skip.is_none(),
+            summary.differences += usize::from(details::difference(item));
+            summary.resumed += row.resumed_at;
+            let eligible = matches!(
+                row.outcome,
+                Outcome::Pending | Outcome::Partial | Outcome::Failed
             );
+            if eligible && selection.is_none_or(|selection| selection.includes(index)) {
+                summary.selected += 1;
+                summary.selected_sensitive += usize::from(item.sensitive);
+                summary.replaced += usize::from(details::replaces(item));
+                if item.source.kind == Kind::File {
+                    summary.selected_bytes += item.source.size;
+                }
+            } else if eligible {
+                summary.skipped += 1;
+            }
             summary.bytes += row.confirmed;
             summary.partials += usize::from(row.temporary(item).is_some());
             summary.retained += row.retained_temporaries(item).count();
@@ -140,8 +169,13 @@ struct Job {
     summary: Summary,
     started: Instant,
     details: bool,
-    review_only: bool,
-    page: usize,
+    filter: Filter,
+    visible: Vec<usize>,
+    scroll: UniformListScrollHandle,
+    selection: Option<Selection>,
+    selection_changed: bool,
+    previous: Option<HashSet<PathBuf>>,
+    revision: u64,
     error: Option<String>,
 }
 
@@ -162,22 +196,31 @@ impl Job {
             summary: Summary::default(),
             started: Instant::now(),
             details: false,
-            review_only: false,
-            page: 0,
+            filter: Filter::All,
+            visible: Vec::new(),
+            scroll: UniformListScrollHandle::new(),
+            selection: None,
+            selection_changed: false,
+            previous: None,
+            revision: 0,
             error: None,
         }
     }
 
     fn stopped(&mut self, batch: Batch) {
-        self.summary = Summary::collect(&batch);
+        self.summary = Summary::collect(&batch, None);
         self.plan = Some(batch.plan.clone());
         self.batch = Some(batch);
         self.stage = Stage::Stopped;
-        self.page = 0;
-        self.review_only = self.summary.review_rows > 0;
-        if self.review_only {
+        self.selection = None;
+        self.revision = self.revision.wrapping_add(1);
+        self.filter = if self.summary.review_rows > 0 {
             self.details = true;
-        }
+            Filter::Review
+        } else {
+            Filter::All
+        };
+        self.refilter(true);
     }
 
     fn recovered(batch: Batch) -> Self {
@@ -310,6 +353,18 @@ impl Queue {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.submit_with_options(source, items, destination, folder, Options::default(), cx)
+    }
+
+    pub(super) fn submit_with_options(
+        &mut self,
+        source: Endpoint,
+        items: Vec<Entry>,
+        destination: Endpoint,
+        folder: PathBuf,
+        options: Options,
+        cx: &mut Context<Self>,
+    ) {
         if items.is_empty() {
             return;
         }
@@ -330,7 +385,7 @@ impl Queue {
         self.bind(source, cx);
         self.bind(destination, cx);
         self.jobs.insert(0, job);
-        self.scan(id, Options::default(), cx);
+        self.scan(id, options, cx);
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -378,15 +433,30 @@ impl Queue {
             cx.notify();
             return;
         };
+        if job.selection_changed
+            && let (Some(selection), Some(plan)) = (&job.selection, &job.plan)
+        {
+            job.previous = Some(
+                plan.items
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| selection.includes(*index))
+                    .map(|(_, item)| item.source.path.clone())
+                    .collect(),
+            );
+        }
         job.stage = Stage::Scanning;
         job.options = options;
-        job.page = 0;
+        job.visible.clear();
+        job.selection = None;
+        job.revision = job.revision.wrapping_add(1);
         job.error = None;
         job.plan = None;
         job.batch = None;
         job.control = Arc::default();
         job.summary = Summary::default();
         let control = job.control.clone();
+        let revision = job.revision;
         let roots = job.roots.clone();
         let folder = job.folder.clone();
         let source = source.clone();
@@ -407,16 +477,14 @@ impl Queue {
                     let Some(job) = queue.jobs.iter_mut().find(|job| job.id == id) else {
                         return;
                     };
+                    if job.revision != revision {
+                        return;
+                    }
                     if job.control.cancelled() {
                         queue.jobs.retain(|job| job.id != id);
                     } else {
                         match result {
-                            Ok(batch) => {
-                                job.summary = Summary::collect(&batch);
-                                job.stage = Stage::Preview;
-                                job.plan = Some(batch.plan.clone());
-                                job.batch = Some(batch);
-                            }
+                            Ok(batch) => job.preview(batch),
                             Err(error) => {
                                 job.stage = Stage::ScanFailed;
                                 job.error = Some(t(&error.to_string()).into());
@@ -433,29 +501,74 @@ impl Queue {
     }
 
     fn confirm(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_operation(id, Operation::Copy, window, cx);
+    }
+
+    fn confirm_operation(
+        &mut self,
+        id: Uuid,
+        operation: Operation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(job) = self.jobs.iter().find(|job| job.id == id) else {
             return;
         };
         let Some(batch) = job.batch.as_ref() else {
             return;
         };
-        if job.summary.replaced == 0 && !batch.restored && !job.options.include_sensitive {
-            self.run(id, Operation::Copy, cx);
+        if job.summary.selected == 0
+            || (operation == Operation::RetryFailed && job.summary.failed == 0)
+        {
             return;
         }
-        let plan_id = batch.plan.id;
-        let details = format!(
+        if job.summary.replaced == 0 && !batch.restored && job.summary.selected_sensitive == 0 {
+            self.run(id, operation, cx);
+            return;
+        }
+        let revision = job.revision;
+        let mut details = format!(
             "{}\n{}\n\n{} · {}\n{} · {}\n{}",
             self.route(job),
             self.paths(job),
             t("Files to replace"),
             job.summary.replaced,
             t("Sensitive"),
-            job.summary.sensitive,
+            job.summary.selected_sensitive,
             t(
                 "Check the endpoints and paths. Replacing a file may change its permissions or links."
             )
         );
+        for (index, (_, (item, _))) in batch
+            .plan
+            .items
+            .iter()
+            .zip(&batch.results)
+            .enumerate()
+            .filter(|(index, (item, row))| {
+                job.selection
+                    .as_ref()
+                    .is_none_or(|selection| selection.includes(*index))
+                    && (details::replaces(item) || item.sensitive)
+                    && (row.outcome == Outcome::Failed
+                        || operation == Operation::Copy
+                            && matches!(row.outcome, Outcome::Pending | Outcome::Partial))
+            })
+            .take(9)
+            .enumerate()
+        {
+            if index == 8 {
+                details.push_str(&format!(
+                    "\n{}",
+                    t("More affected paths are listed in Details.")
+                ));
+                break;
+            }
+            details.push_str(&format!(
+                "\n{}",
+                view::path_at(&job.destination, &item.target)
+            ));
+        }
         let prompt = window.prompt(
             PromptLevel::Warning,
             t("Confirm file transfer?"),
@@ -467,10 +580,12 @@ impl Queue {
             if prompt.await == Ok(1) {
                 queue
                     .update(cx, |queue, cx| {
-                        if queue.jobs.iter().any(|job| {
-                            job.id == id && job.plan.as_ref().is_some_and(|plan| plan.id == plan_id)
-                        }) {
-                            queue.run(id, Operation::Copy, cx);
+                        if queue
+                            .jobs
+                            .iter()
+                            .any(|job| job.id == id && job.revision == revision)
+                        {
+                            queue.run(id, operation, cx);
                         }
                     })
                     .log_err();
@@ -497,18 +612,33 @@ impl Queue {
             .filter(|endpoint| endpoint.active())
             .cloned();
         if operation != Operation::Cancel
-            && (destination.is_none() || operation == Operation::Copy && source.is_none())
+            && (destination.is_none() || operation.copying() && source.is_none())
         {
             job.error = Some(t("Reconnect both transfer endpoints").into());
             cx.notify();
             return;
         }
+        if job.stage == Stage::Preview {
+            let (Some(selection), Some(batch)) = (&job.selection, &mut job.batch) else {
+                return;
+            };
+            job.plan = None;
+            let result = batch.restrict(selection);
+            job.plan = Some(batch.plan.clone());
+            if let Err(error) = result {
+                job.error = Some(t(&error.to_string()).into());
+                cx.notify();
+                return;
+            }
+            job.selection = None;
+        }
         let Some(mut batch) = job.batch.take() else {
             return;
         };
+        job.revision = job.revision.wrapping_add(1);
         job.stage = match operation {
             Operation::Cancel => Stage::Cancelling,
-            Operation::Copy => Stage::Running,
+            Operation::Copy | Operation::RetryFailed => Stage::Running,
             Operation::Check => Stage::Checking,
         };
         job.control = Arc::default();
@@ -525,15 +655,13 @@ impl Queue {
                 let _permit = tokio::select! {
                     permit = workers.acquire() => permit?,
                     _ = control.interrupted() => {
-                        if control.cancelled() && operation == Operation::Copy {
+                        if control.cancelled() && operation.copying() {
                             return batch.cancel(destination.as_ref()).await;
                         }
                         return Ok(());
                     }
                 };
-                if operation == Operation::Cancel
-                    || control.cancelled() && operation == Operation::Copy
-                {
+                if operation == Operation::Cancel || control.cancelled() && operation.copying() {
                     return batch.cancel(destination.as_ref()).await;
                 }
                 let destination = destination.as_ref().context("Missing destination")?;
@@ -542,6 +670,16 @@ impl Queue {
                     Operation::Copy => {
                         batch
                             .run(
+                                source.as_ref().context("Missing source")?,
+                                destination,
+                                directory.as_deref(),
+                                &control,
+                            )
+                            .await
+                    }
+                    Operation::RetryFailed => {
+                        batch
+                            .retry_failed(
                                 source.as_ref().context("Missing source")?,
                                 destination,
                                 directory.as_deref(),

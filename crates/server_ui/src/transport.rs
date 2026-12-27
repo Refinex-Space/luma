@@ -32,6 +32,9 @@ pub(super) struct TunnelSession {
 }
 
 pub(super) struct Session {
+    pub(super) pin: Option<String>,
+    #[cfg(unix)]
+    master: Option<tokio::process::Child>,
     authentication: Option<(PasswordProxy, Task<()>)>,
     _directory: tempfile::TempDir,
     pub(super) control: PathBuf,
@@ -446,90 +449,93 @@ pub(super) fn present(
         return;
     };
     workspace.update(cx, |workspace, cx| {
-        if workspace.has_active_modal(window, cx) {
-            return;
-        }
-        workspace.toggle_modal(window, cx, |window, cx: &mut Context<Challenge>| {
-            let prompt = prompt.trim();
-            let mut target = host.target();
-            let (title, kind) = if let Some(identity) = trust_prompt(prompt) {
-                let direct = identity.target == format!("[{}]:{}", host.address, host.port)
-                    || (identity.target == host.address && host.port == 22);
-                if direct && host.auth != Auth::Alias {
-                    if !host.name.is_empty() {
-                        target = format!("{} · {}", host.name, target);
+        connection::show_challenge(
+            workspace,
+            host.id,
+            window,
+            cx,
+            |window, cx: &mut Context<Challenge>| {
+                let prompt = prompt.trim();
+                let mut target = host.target();
+                let (title, kind) = if let Some(identity) = trust_prompt(prompt) {
+                    let direct = identity.target == format!("[{}]:{}", host.address, host.port)
+                        || (identity.target == host.address && host.port == 22);
+                    if direct && host.auth != Auth::Alias {
+                        if !host.name.is_empty() {
+                            target = format!("{} · {}", host.name, target);
+                        }
+                    } else {
+                        target = identity.target.clone();
                     }
-                } else {
-                    target = identity.target.clone();
-                }
-                (t("Verify server identity"), Authentication::Trust(identity))
-            } else if prompt.starts_with("The authenticity of host")
-                || prompt.contains("key fingerprint is")
-                || prompt.contains("continue connecting (yes/no")
-            {
-                (t("Verify server identity"), Authentication::InvalidIdentity)
-            } else {
-                let (title, placeholder, hint) = if let Some(user_host) = prompt
-                    .strip_suffix("'s password:")
-                    .filter(|s| !s.contains(['\n', '\r']))
+                    (t("Verify server identity"), Authentication::Trust(identity))
+                } else if prompt.starts_with("The authenticity of host")
+                    || prompt.contains("key fingerprint is")
+                    || prompt.contains("continue connecting (yes/no")
                 {
-                    if user_host != format!("{}@{}", host.user, host.address) {
-                        target = user_host.to_owned();
-                    }
-                    (
-                        t("SSH password"),
-                        t("Password"),
-                        password_hint.map(str::to_owned),
-                    )
-                } else if let Some(key) = prompt
-                    .strip_prefix("Enter passphrase for key '")
-                    .and_then(|key| key.strip_suffix("':"))
-                {
-                    (
-                        t("Unlock private key"),
-                        t("Passphrase"),
-                        Some(key.to_owned()),
-                    )
-                } else if prompt.eq_ignore_ascii_case("password:") {
-                    (t("SSH password"), t("Password"), None)
+                    (t("Verify server identity"), Authentication::InvalidIdentity)
                 } else {
-                    (
-                        t("SSH authentication"),
-                        t("Response"),
-                        Some(prompt.to_owned()),
-                    )
+                    let (title, placeholder, hint) = if let Some(user_host) = prompt
+                        .strip_suffix("'s password:")
+                        .filter(|s| !s.contains(['\n', '\r']))
+                    {
+                        if user_host != format!("{}@{}", host.user, host.address) {
+                            target = user_host.to_owned();
+                        }
+                        (
+                            t("SSH password"),
+                            t("Password"),
+                            password_hint.map(str::to_owned),
+                        )
+                    } else if let Some(key) = prompt
+                        .strip_prefix("Enter passphrase for key '")
+                        .and_then(|key| key.strip_suffix("':"))
+                    {
+                        (
+                            t("Unlock private key"),
+                            t("Passphrase"),
+                            Some(key.to_owned()),
+                        )
+                    } else if prompt.eq_ignore_ascii_case("password:") {
+                        (t("SSH password"), t("Password"), None)
+                    } else {
+                        (
+                            t("SSH authentication"),
+                            t("Response"),
+                            Some(prompt.to_owned()),
+                        )
+                    };
+                    let editor = connection::field("", placeholder, window, cx);
+                    editor.update(cx, |editor, cx| editor.set_masked(true, cx));
+                    (title, Authentication::Input { editor, hint })
                 };
-                let editor = connection::field("", placeholder, window, cx);
-                editor.update(cx, |editor, cx| editor.set_masked(true, cx));
-                (title, Authentication::Input { editor, hint })
-            };
-            let focus = match &kind {
-                Authentication::Input { editor, .. } => editor.focus_handle(cx),
-                _ => cx.focus_handle(),
-            };
-            // A cancelled connection must dismiss only its own authentication dialog.
-            let dismiss = cx.spawn({
-                let tx = tx.clone();
-                async move |this, cx| {
-                    tx.closed().await;
-                    if let Some(this) = this.upgrade() {
-                        this.update(cx, |this, cx| {
-                            if this.tx.is_some() {
-                                cx.emit(DismissEvent);
-                            }
-                        });
+                let focus = match &kind {
+                    Authentication::Input { editor, .. } => editor.focus_handle(cx),
+                    _ => cx.focus_handle(),
+                };
+                // A cancelled connection must dismiss only its own authentication dialog.
+                let dismiss = cx.spawn({
+                    let tx = tx.clone();
+                    async move |this, cx| {
+                        tx.closed().await;
+                        if let Some(this) = this.upgrade() {
+                            this.update(cx, |this, cx| {
+                                if this.tx.is_some() {
+                                    cx.emit(DismissEvent);
+                                }
+                            });
+                        }
                     }
+                });
+                Challenge {
+                    _dismiss: dismiss,
+                    title,
+                    target,
+                    focus,
+                    kind,
+                    tx: Some(tx),
                 }
-            });
-            Challenge {
-                _dismiss: dismiss,
-                title,
-                target,
-                focus,
-                kind,
-                tx: Some(tx),
-            }
-        })
+            },
+        )
     });
 }
 
@@ -663,6 +669,8 @@ impl Session {
         let directory = tempfile::tempdir()?;
         Ok(Self {
             authentication: None,
+            pin: None,
+            master: None,
             // No SSH master is running. The fixture can only use the connected SFTP pipe.
             control: directory.path().join("no-ssh-master"),
             _directory: directory,
@@ -705,7 +713,7 @@ impl Session {
                 ),
             )?;
         }
-        let args = host.base_args(&known, jump.then_some(config.as_path()))?;
+        let mut args = host.base_args(&known, jump.then_some(config.as_path()))?;
         let (send, receive) = futures::channel::mpsc::unbounded();
         let save = Rc::new(Cell::new(None));
         let handler = LoginPrompts {
@@ -752,7 +760,28 @@ impl Session {
                 socket.as_ref().to_string_lossy().into_owned(),
             );
         }
+        let profile = host.clone();
+        let pinned = directory.path().join("trusted_host");
+        let snapshot = pinned.clone();
+        let pin = cx
+            .background_executor()
+            .spawn(async move {
+                let Some((digest, key)) = ops::automation::verified_key(&profile)? else {
+                    return anyhow::Ok(None);
+                };
+                std::fs::write(snapshot, key)?;
+                Ok(Some(digest))
+            })
+            .await?;
+        if pin.is_some() {
+            args.insert(0, format!("-oUserKnownHostsFile={}", quoted_path(&pinned)?));
+            args.insert(0, "-oGlobalKnownHostsFile=none".into());
+            args.insert(0, "-oStrictHostKeyChecking=yes".into());
+        }
         Ok(Self {
+            pin,
+            #[cfg(unix)]
+            master: None,
             authentication: Some((proxy, prompts)),
             _directory: directory,
             control,
@@ -824,6 +853,10 @@ impl Link {
             ensure!(
                 self.host.auth != Auth::Alias,
                 "Use a managed SSH host for Agent commands on Windows"
+            );
+            ensure!(
+                self.session.pin.is_some() && self.session.pin == session.pin,
+                "stale"
             );
             cmd.arg("-oStrictHostKeyChecking=yes")
                 .args(&session.args)
@@ -905,7 +938,7 @@ impl ServerPanel {
         let owner = self.workspace.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let connect = async {
-                let session = Session::prepare(&host, owner, Login::Sftp, cx).await?;
+                let mut session = Session::prepare(&host, owner, Login::Sftp, cx).await?;
                 if let Some(request) = &request {
                     ensure!(
                         this.read_with(cx, |panel, cx| request.current(panel, cx))?,
@@ -939,6 +972,13 @@ impl ServerPanel {
                 })
                 .await?;
                 ensure!(endpoint.active(), "SSH session has ended");
+                if session.pin.is_none() && host.auth != Auth::Alias {
+                    let profile = host.clone();
+                    session.pin = cx
+                        .background_executor()
+                        .spawn(async move { ops::automation::public_identity(&profile) })
+                        .await?;
+                }
                 anyhow::Ok(Link {
                     endpoint,
                     configuration: host.session_id(),
@@ -1316,5 +1356,156 @@ fn ssh_password_proxy_message_framing() {
         "fake\u{202e}input\0",
     ] {
         assert!(decode_prompt(malformed).is_none());
+    }
+}
+
+impl Session {
+    pub(super) async fn connect_channels(
+        host: &Host,
+        owner: WeakEntity<Workspace>,
+        expected: &str,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<(Self, Option<Endpoint>)> {
+        let mut session = Self::prepare(host, owner, Login::Sftp, cx).await?;
+        if !expected.is_empty() {
+            ensure!(session.pin.as_deref() == Some(expected), "stale");
+            session
+                .args
+                .insert(0, "-oStrictHostKeyChecking=yes".to_owned());
+            session
+                .args
+                .insert(0, "-oGlobalKnownHostsFile=none".to_owned());
+        }
+        let label = format!(
+            "{} · {}{}",
+            host.title(),
+            host.target(),
+            if host.production {
+                format!(" · {}", t("Production"))
+            } else {
+                String::new()
+            }
+        );
+        let key = host.session_id();
+        #[cfg(unix)]
+        let command = {
+            // The master owns authentication, not the optional SFTP subsystem or a user's PTY.
+            let mut master = Command::new(ssh_program()?);
+            master
+                .args([
+                    "-N",
+                    "-T",
+                    "-oControlMaster=yes",
+                    "-oControlPersist=no",
+                    "-S",
+                ])
+                .arg(&session.control)
+                .args(&session.args)
+                .envs(&session.env)
+                .args(["-oClearAllForwardings=yes", "--", &host.address])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let control = session.control.clone();
+            let address = host.address.clone();
+            session.master=Some(Tokio::spawn_result(cx,async move {
+                let mut child=master.spawn()?;
+                tokio::select! {
+                    result=check_terminal_login(control,address)=>result?,
+                    result=child.wait()=>{result?; anyhow::bail!("SSH authentication failed. Check the host key and account.")}
+                }
+                anyhow::Ok(child)
+            }).await?);
+            let mut command = Command::new(ssh_program()?);
+            command.args(session.mux_args()?).args([
+                "-oClearAllForwardings=yes",
+                "-T",
+                "-s",
+                "--",
+                &host.address,
+                "sftp",
+            ]);
+            command
+        };
+        #[cfg(windows)]
+        let command = session.sftp_command(host)?;
+        let endpoint = Tokio::spawn_result(cx, async move {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                Endpoint::connect(command, key, label),
+            )
+            .await?
+        })
+        .await;
+        #[cfg(unix)]
+        let endpoint = match endpoint {
+            Ok(endpoint) => Some(endpoint),
+            Err(_) if session.control.exists() => None,
+            Err(error) => return Err(error),
+        };
+        #[cfg(windows)]
+        let endpoint = match endpoint {
+            Ok(endpoint) => Some(endpoint),
+            Err(_) if !expected.is_empty() => {
+                let mut probe = Command::new(ssh_program()?);
+                probe
+                    .args(&session.args)
+                    .envs(&session.env)
+                    .args([
+                        "-oClearAllForwardings=yes",
+                        "-T",
+                        "--",
+                        &host.address,
+                        "true",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                let status = Tokio::spawn_result(cx, async move {
+                    Ok(tokio::time::timeout(Duration::from_secs(20), probe.status()).await??)
+                })
+                .await?;
+                ensure!(
+                    status.success(),
+                    "SSH authentication failed. Check the host key and account."
+                );
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        let profile = host.clone();
+        let after = cx
+            .background_executor()
+            .spawn(async move { ops::automation::public_identity(&profile) })
+            .await?
+            .context("stale")?;
+        ensure!(
+            session.pin.as_ref().is_none_or(|pin| pin == &after),
+            "stale"
+        );
+        session.pin = Some(after);
+        session.authenticated(host, cx);
+        Ok((session, endpoint))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn diagnostic_command(&self, host: &Host, script: &str) -> Result<Command> {
+        let mut command = Command::new(ssh_program()?);
+        command
+            .args(self.mux_args()?)
+            .args([
+                "-T",
+                "-oClearAllForwardings=yes",
+                "--",
+                &host.address,
+                script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        Ok(command)
     }
 }

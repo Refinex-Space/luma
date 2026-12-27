@@ -14,7 +14,7 @@ fn servers_visual() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires an isolated loopback SSH fixture accepting random UUIDs for Bearer and LUMA_SSH_ASKPASS_EXE"]
+#[ignore = "requires an isolated loopback SSH fixture with a random password for Bearer and LUMA_SSH_ASKPASS_EXE"]
 fn password_login_and_agent_access() -> Result<()> {
     run_preview(Preview::Password)
 }
@@ -125,9 +125,9 @@ fn run_preview(preview: Preview) -> Result<()> {
     });
     cx.foreground_executor().block_test(load)?;
     let viewport = if narrow {
-        size(px(860.), px(620.))
+        size(px(1280.), px(800.))
     } else {
-        size(px(1480.), px(900.))
+        size(px(1920.), px(1080.))
     };
     let window = cx.open_window(viewport, |window, cx| {
         let workspace = cx.new(|cx| Workspace::new(None, project, app, window, cx));
@@ -138,11 +138,24 @@ fn run_preview(preview: Preview) -> Result<()> {
         workspace.update(cx, |workspace, cx| {
             add_to_workspace(workspace, window, cx);
             workspace.focus_panel::<ServerPanel>(window, cx);
+            workspace.left_dock().update(cx, |dock, cx| {
+                dock.resize_panel_sizes(
+                    Some(px(if narrow { 260. } else { 360. })),
+                    None,
+                    window,
+                    cx,
+                );
+            });
         });
         workspace
     })?;
     let handle = window.into();
-    cx.simulate_window_scale_factor_change(handle, 1.);
+    let scale = if env::var_os("LUMA_SSH_VISUAL_HIDPI").is_some() {
+        2.
+    } else {
+        1.
+    };
+    cx.simulate_window_scale_factor_change(handle, scale);
     let screenshot = |cx: &mut HeadlessAppContext, name: &str| {
         capture(cx, handle, &output.join(format!("{prefix}-{name}.png")))
     };
@@ -284,6 +297,27 @@ fn run_preview(preview: Preview) -> Result<()> {
     pump(&mut cx, |cx| !registry.read(cx).saving)?;
     ensure!(registry.read_with(&cx, |registry, _| registry.catalog.hosts.len()) == 2);
     screenshot(&mut cx, "groups")?;
+    if env::var_os("LUMA_SSH_VISUAL_SCALE").is_some() {
+        registry.update(&mut cx, |state, cx| {
+            state.catalog.hosts.extend((0..1000).map(|number| Host {
+                name: format!("knowledge-{number:04}"),
+                address: format!("service-{number}.invalid"),
+                group: "Staging".into(),
+                user: "deploy".into(),
+                production: number % 5 == 0,
+                ..Host::default()
+            }));
+            cx.notify();
+        });
+        screenshot(&mut cx, "thousand")?;
+        cx.update_window(handle, |_, window, cx| {
+            panel.read(cx).search.clone().update(cx, |editor, cx| {
+                editor.set_text("knowledge-0950", window, cx)
+            });
+        })?;
+        screenshot(&mut cx, "search")?;
+        return Ok(());
+    }
     panel.update(&mut cx, |panel, cx| {
         panel.folded.insert(host.group.clone());
         cx.notify();
@@ -442,6 +476,11 @@ fn run_preview(preview: Preview) -> Result<()> {
     })
     .context("First session did not list its home folder")?;
     screenshot(&mut cx, "terminal")?;
+    tab.update(&mut cx, |tab, cx| tab.toggle_overview(cx));
+    let begin = Instant::now();
+    pump(&mut cx, |_| begin.elapsed() >= Duration::from_millis(1800))?;
+    screenshot(&mut cx, "overview")?;
+    tab.update(&mut cx, |tab, cx| tab.toggle_overview(cx));
     let initial = tab.read_with(&cx, |tab, _| tab.generation);
     tab.update(&mut cx, |tab, cx| tab.disconnect(cx));
     screenshot(&mut cx, "disconnected")?;
@@ -559,6 +598,18 @@ fn run_preview(preview: Preview) -> Result<()> {
     pump(&mut cx, |_| ready.get())?;
     ensure!(queue.read_with(&cx, |queue, _| queue.active_for(&host.session_id())));
     screenshot(&mut cx, "queue")?;
+    if env::var_os("LUMA_SSH_VISUAL_TRANSFERS").is_some() {
+        let preview_id = Queue::visual_submit(&queue, &root, &mut cx)?;
+        pump(&mut cx, |cx| queue.read(cx).visual_scanned(preview_id))?;
+        screenshot(&mut cx, "queue-conflicts")?;
+        queue.update(&mut cx, |queue, cx| {
+            queue.visual_select_differences(preview_id, cx)
+        })?;
+        screenshot(&mut cx, "queue-differences")?;
+        let recovered_id = Queue::visual_restore(&queue, preview_id, &root, &mut cx)?;
+        screenshot(&mut cx, "queue-recovery")?;
+        queue.update(&mut cx, |queue, cx| queue.visual_clear(recovered_id, cx));
+    }
     review_operation(
         &mut cx,
         handle,
@@ -599,6 +650,84 @@ fn run_preview(preview: Preview) -> Result<()> {
         "Reused existing file tab: {}. Stale revoke kept access revoked: {revoked}",
         first == reopened
     );
+    if env::var_os("LUMA_SSH_VISUAL_WORKSPACE").is_some() {
+        cx.update_window(handle, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.configure_diagnostics(host.id, window, cx)
+            });
+        })?;
+        cx.run_until_parked();
+        ensure!(
+            cx.update_window(handle, |_, window, cx| workspace
+                .update(cx, |workspace, cx| workspace.has_active_modal(window, cx)))?,
+            "project access dialog missing"
+        );
+        screenshot(&mut cx, "diagnostics")?;
+        cx.update_window(handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.hide_modal(window, cx));
+            ops::permissions::show_verified(panel.clone(), window, cx);
+        })?;
+        screenshot(&mut cx, "verified")?;
+        cx.update_window(handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.hide_modal(window, cx);
+                workspace.set_agent_mode(false, window, cx);
+            });
+            panel.update(cx, |panel, cx| {
+                panel.terminal(host.clone(), None, false, window, cx)
+            });
+        })?;
+        pump(&mut cx, |cx| !panel.read(cx).terminal_pending(host.id))?;
+        let first_shell = panel
+            .read_with(&cx, |state, cx| {
+                state.live_terminals(host.id, cx).into_iter().next()
+            })
+            .context("first live shell")?;
+        cx.update_window(handle, |_, window, cx| {
+            first_shell.update(cx, |tab, cx| tab.new_tab(true, window, cx));
+        })?;
+        pump(&mut cx, |cx| !panel.read(cx).terminal_pending(host.id))?;
+        let second_shell = panel
+            .read_with(&cx, |state, cx| {
+                state
+                    .live_terminals(host.id, cx)
+                    .into_iter()
+                    .find(|other| other != &first_shell)
+            })
+            .context("second live shell")?;
+        ensure!(
+            workspace.read_with(&cx, |state, _| state
+                .pane_for_item_id(first_shell.entity_id())
+                != state.pane_for_item_id(second_shell.entity_id())),
+            "shells must be in separate panes"
+        );
+        first_shell.update(&mut cx, |tab, cx| {
+            tab.test_input("printf 'first-session\\n'\r", cx)
+        });
+        second_shell.update(&mut cx, |tab, cx| {
+            tab.test_input("printf 'second-session\\n'\r", cx)
+        });
+        pump(&mut cx, |cx| {
+            first_shell
+                .read(cx)
+                .test_output(cx)
+                .contains("first-session")
+                && second_shell
+                    .read(cx)
+                    .test_output(cx)
+                    .contains("second-session")
+        })?;
+        ensure!(first_shell.read_with(&cx, |tab, cx| {
+            !tab.test_output(cx).contains("second-session")
+        }));
+        screenshot(&mut cx, "split")?;
+        cx.update_window(handle, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.connect(host.clone(), true, window, cx)
+            });
+        })?;
+        screenshot(&mut cx, "terminal-files")?;
+    }
     panel.update(&mut cx, |panel, cx| panel.disconnect(host.id, cx));
     Ok(())
 }
@@ -655,7 +784,9 @@ fn password_preview(
         })?
     };
     let key = host.credential_key();
-    let value = Uuid::new_v4().to_string();
+    let value = zeroize::Zeroizing::new(std::fs::read_to_string(
+        PathBuf::from(env::var_os("LUMA_SSH_FIXTURE_DIR").context("fixture")?).join("password"),
+    )?);
     respond(cx, &value)?;
     pump(cx, |cx| {
         panel.read(cx).terminals.iter().any(|(id, tab)| {
@@ -771,7 +902,9 @@ fn password_preview(
             panel.editor_text(panel.active_thread_id(cx)?, cx)
         })
         .context("Missing draft")?;
-    ensure!(draft.contains(id) && !draft.contains(&host.target()) && !draft.contains(&value));
+    ensure!(
+        draft.contains(id) && !draft.contains(&host.target()) && !draft.contains(value.as_str())
+    );
     let command = submit(
         serde_json::json!({"action":"execute","reference":id,"command":"whoami"}),
         cx,
@@ -882,6 +1015,7 @@ fn review_operation(
 }
 
 fn capture(cx: &mut HeadlessAppContext, handle: AnyWindowHandle, file: &Path) -> Result<()> {
+    let start = Instant::now();
     for _ in 0..3 {
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
@@ -890,6 +1024,11 @@ fn capture(cx: &mut HeadlessAppContext, handle: AnyWindowHandle, file: &Path) ->
             window.simulate_next_frame(cx);
         })?;
     }
+    eprintln!(
+        "{} three frames {:?} (including GPUI dispatch)",
+        file.display(),
+        start.elapsed()
+    );
     cx.capture_screenshot(handle)?.save(file)?;
     Ok(())
 }

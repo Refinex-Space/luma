@@ -314,6 +314,20 @@ impl Driver {
         } else {
             authority
         };
+        let mut authority = authority;
+        // Resource grants are ephemeral. Only a stable receiving profile can match
+        // a local SSH policy across independent chat processes.
+        let ssh_profile = if open_code {
+            use sha2::{Digest as _, Sha256};
+            info.model
+                .as_ref()
+                .map(|model| Sha256::digest(model.as_bytes()).into())
+        } else if claude {
+            key
+        } else {
+            account.as_ref().and_then(codex::Account::ssh_profile)
+        };
+        authority.ssh_profile = std::sync::Arc::new(std::sync::RwLock::new(ssh_profile));
         let journal = super::domain::Journal::for_instance(
             provider,
             info.session_id.clone(),
@@ -1117,6 +1131,10 @@ impl Driver {
     ) -> Result<(&'static str, Value)> {
         self.verify_account(updates).await?;
         let mut params = serde_json::to_value(input)?;
+        if self.open_code {
+            self.authority
+                .observe_open_code_model(params["model"].as_str(), "requested")?;
+        }
         if self.account.is_some() {
             let prompt = params["content"][0]["text"]
                 .as_str()
@@ -1684,6 +1702,13 @@ impl Driver {
                 Some("accounting" | "configuration" | "catalog" | "commands") => {
                     if !current && turn_id.is_some() {
                         return Ok(());
+                    }
+                    if params["type"] == "configuration" {
+                        self.authority.observe_open_code_model(
+                            params["model"].as_str(),
+                            params["state"].as_str().unwrap_or("unconfirmed"),
+                        )?;
+                        self.withdraw_ide(updates).await?;
                     }
                     if matches!(params["type"].as_str(), Some("catalog" | "commands"))
                         && params["commands"].is_array()

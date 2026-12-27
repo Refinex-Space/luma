@@ -58,9 +58,8 @@ pub(super) fn dispatch_fixture(target: &Target, mut request: Value, cx: &mut App
 #[gpui::test]
 #[ignore = "requires an isolated local Linux SSH server and LUMA_SSH_FIXTURE_DIR"]
 async fn ssh_agent_reviews_changes_and_uploads_on_the_shared_connection(cx: &mut TestAppContext) {
-    let Some(fixture) = std::env::var_os("LUMA_SSH_FIXTURE_DIR") else {
-        return;
-    };
+    let fixture =
+        std::env::var_os("LUMA_SSH_FIXTURE_DIR").expect("start script/ssh-fixture.mjs first");
     cx.executor().allow_parking();
     cx.update(gpui_tokio::init);
     // SSH runs outside the deterministic scheduler. A stalled prompt must not park the test forever.
@@ -610,4 +609,602 @@ pub(super) fn wait_for_review(
         ensure!(Instant::now() < deadline, "SSH review did not open");
         std::thread::yield_now();
     }
+}
+
+#[gpui::test]
+#[ignore = "requires the loopback Linux sshd started by script/ssh-fixture.mjs"]
+async fn cold_start_resolves_an_authorized_host_without_sharing(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(gpui_tokio::init);
+    let timeout = Tokio::spawn(cx, async {
+        tokio::time::sleep(Duration::from_secs(
+            if std::env::var("LUMA_SSH_OPERATIONS").as_deref() == Ok("long") {
+                150
+            } else {
+                55
+            },
+        ))
+        .await
+    });
+    futures::select! {
+        result = cold_start(false,cx).fuse() => result.expect("cold SSH protocol"),
+        _ = timeout.fuse() => panic!("SSH cold start timed out"),
+    }
+}
+
+async fn cold_start(native: bool, cx: &mut TestAppContext) -> Result<()> {
+    let fixture =
+        PathBuf::from(std::env::var_os("LUMA_SSH_FIXTURE_DIR").context("missing sshd fixture")?);
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let mut host = fixture_host(&fixture, &root)?;
+    host.name = "投标 UAT".into();
+    host.directory = format!("{HOME}/logs");
+    agent_ui::test_support::init_test(cx);
+    let files = fs::FakeFs::new(cx.executor());
+    cx.update(|cx| {
+        agent_ui::test_support::init_resource_draft(cx);
+        <dyn fs::Fs>::set_global(files.clone(), cx);
+    });
+    let project_root = root.join("java");
+    std::fs::create_dir_all(&project_root)?;
+    std::fs::write(project_root.join("pom.xml"), "<project/>")?;
+    files
+        .insert_tree_from_real_fs(&project_root, &project_root)
+        .await;
+    let project = project::Project::test(files, [project_root.as_path()], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_random_database_id();
+        add_to_workspace(workspace, window, cx);
+    });
+    let panel = workspace
+        .read_with(cx, |workspace, cx| workspace.panel::<ServerPanel>(cx))
+        .context("servers service")?;
+    let registry = panel.read_with(cx, |state, _| state.registry.clone());
+    cx.run_until_parked();
+    while !registry.read_with(cx, |state, _| state.loaded) {
+        ensure!(
+            registry.read_with(cx, |state, _| state.error.is_none()),
+            "catalog failed"
+        );
+        Tokio::spawn(cx, async {
+            tokio::time::sleep(Duration::from_millis(20)).await
+        })
+        .await?;
+    }
+    registry.update(cx, |state, cx| {
+        state.catalog.hosts.push(host.clone());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let prompt = "帮我看看投标 UAT 的 knowledge 服务最近 15 分钟为什么反复报 502。对照服务状态、应用日志、Nginx 错误日志和磁盘情况，先给结论和证据，不要改任何东西。";
+    if native {
+        return native_prompt(&workspace, &panel, &host, prompt, &root, cx).await;
+    }
+    let _agent = open_fixture_panel(&workspace, cx);
+    let target = cx.read(|cx| agent_ui::resource_target(&workspace, cx))?;
+    let request = json!({"action":"ssh.resolve","value":json!({"alias":"投标 UAT","service":"knowledge","minutes":15}).to_string()});
+    let resolve = |prompt, cx: &mut VisualTestContext| {
+        cx.cx
+            .update(|cx| target.dispatch_ssh_test(prompt, request.clone(), cx))
+    };
+    let list = |cx: &mut VisualTestContext| {
+        cx.cx
+            .update(|cx| dispatch_fixture(&target, json!({"action":"list"}), cx))
+    };
+    assert_eq!(list(cx).await?["resources"], json!([]));
+    assert!(resolve("请分析这个附件", cx).await.is_err());
+    if std::env::var_os("LUMA_SSH_FIRST_USE").is_some() {
+        registry.update(cx, |state, cx| {
+            state.catalog.hosts.push(Host {
+                id: Uuid::new_v4(),
+                revision: Uuid::new_v4(),
+                production: true,
+                group: "Production".into(),
+                ..host.clone()
+            });
+            cx.notify();
+        });
+        let ambiguous = resolve(prompt, cx);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        panel.read_with(cx, |state, _| {
+            assert!(state.pending.is_empty() && state.links.is_empty())
+        });
+        cx.simulate_prompt_answer(t("Cancel"));
+        assert!(ambiguous.await.is_err());
+        registry.update(cx, |state, cx| {
+            state.catalog.hosts.retain(|item| !item.production);
+            cx.notify();
+        });
+        let first = resolve(prompt, cx);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(t("Auto-diagnose this project for 30 days"));
+        let reference = first.await?["reference"].clone();
+        assert!(reference.is_string());
+        panel.update(cx, |state, cx| state.disconnect(host.id, cx));
+        let raw = cx
+            .read(|cx| KeyValueStore::global(cx).read_kvp(ops::automation::STORE_KEY))?
+            .context("saved permission")?;
+        registry.update(cx, |state, cx| {
+            state.bindings = serde_json::from_str(&raw).expect("load saved scope");
+            assert_eq!(state.bindings.len(), 1);
+            cx.notify();
+        });
+        let resolved = resolve(prompt, cx).await?;
+        assert_ne!(resolved["reference"], reference);
+        assert!(!cx.has_pending_prompt());
+        assert!(resolved.to_string().contains("Connection refused"));
+        let waiting = panel.update_in(cx, |state, window, cx| {
+            state.forget_diagnostics(host.id, window, cx);
+            state.registry.clone()
+        });
+        cx.simulate_prompt_answer(t("Revoke"));
+        cx.run_until_parked();
+        assert!(waiting.read_with(cx, |state, _| state.bindings.is_empty()));
+        assert_eq!(list(cx).await?["resources"], json!([]));
+        panel.update(cx, |state, cx| state.disconnect(host.id, cx));
+        return Ok(());
+    }
+    ops::automation::authorize_fixture(&panel, &target, &host, "knowledge", cx).await?;
+    if std::env::var_os("LUMA_SSH_CONCURRENT").is_some() {
+        let other = workspace.read_with(cx, |workspace, cx| {
+            Target::for_test_workspace(
+                workspace.project(),
+                panel.entity_id(),
+                target.workspace_id(),
+                cx,
+            )
+        });
+        let cancelled = resolve(prompt, cx);
+        let second = cx
+            .cx
+            .update(|cx| other.dispatch_ssh_test(prompt, request.clone(), cx));
+        cx.run_until_parked();
+        panel.read_with(cx, |state, _| {
+            assert_eq!(state.pending.len() + state.links.len(), 1);
+        });
+        drop(cancelled);
+        let second = second.await?;
+        let reference = second["reference"].as_str().context("second reference")?;
+        assert!(second.to_string().contains("Connection refused"));
+        let use_other = json!({"action":"tail","reference":reference,"path":"knowledge.log"});
+        assert!(
+            cx.cx
+                .update(|cx| dispatch_fixture(&target, use_other.clone(), cx))
+                .await
+                .is_err()
+        );
+        assert!(
+            cx.cx
+                .update(|cx| dispatch_fixture(&other, use_other.clone(), cx))
+                .await
+                .is_ok()
+        );
+        let resumed = resolve(prompt, cx).await?;
+        assert_eq!(resumed["reused"], true);
+        assert_ne!(resumed["reference"], reference);
+        registry.update(cx, |registry, cx| {
+            for item in &mut registry.catalog.hosts {
+                item.user = "archive".into();
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.cx
+                .update(|cx| dispatch_fixture(&other, use_other, cx))
+                .await
+                .is_err()
+        );
+        panel.read_with(cx, |state, _| {
+            assert!(state.links.is_empty() && state.grants.is_empty())
+        });
+        return Ok(());
+    }
+    let before = cx.update(|window, cx| window.focused(cx));
+    panel.read_with(cx, |state, _| {
+        assert!(state.links.is_empty() && state.grants.is_empty() && state.terminals.is_empty())
+    });
+    let started = Instant::now();
+    let result = resolve(prompt, cx).await.with_context(|| {
+        panel.read_with(cx, |state, cx| {
+            format!(
+                "catalog={} pending={} channels={} grants={} status={:?}",
+                state.registry.read(cx).catalog.hosts.len(),
+                state.pending.len(),
+                state.links.len(),
+                state.grants.len(),
+                state.status.as_ref().map(|value| &value.0)
+            )
+        })
+    })?;
+    eprintln!(
+        "cold SSH first evidence: {} ms",
+        started.elapsed().as_millis()
+    );
+    let reference = result["reference"]
+        .as_str()
+        .context("missing new reference")?;
+    assert_eq!(list(cx).await?["resources"][0]["reference"], reference);
+    assert_eq!(before, cx.update(|window, cx| window.focused(cx)));
+    assert!(cx.read(|cx| ops::review_text(&workspace, cx)).is_none());
+    let output = result.to_string();
+    let mode = serde_json::from_slice::<Value>(&std::fs::read(fixture.join("fixture.json"))?)?;
+    if mode["mode"] != "sftp" {
+        let system = result["untrusted_system"]
+            .as_str()
+            .context("system output")?;
+        ensure!(
+            system.contains("1024-blocks") && system.contains("Inodes") && system.contains("sshd"),
+            "missing actual disk, inode or process rows"
+        );
+        ensure!(
+            !result["untrusted_errors"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("unrecognized option"),
+            "unsupported tool option"
+        );
+    }
+    if mode["mode"] == "inode" {
+        let system = result["untrusted_system"]
+            .as_str()
+            .context("system output")?;
+        let exhausted = system
+            .lines()
+            .find(|line| line.contains("100% /mnt/luma-logs"))
+            .context("expected inode pressure")?;
+        ensure!(output.contains("No space left on device creating /mnt/luma-logs/request-64.log"));
+        eprintln!("verified application write failure and isolated tmpfs inode use: {exhausted}");
+        panel.update(cx, |panel, cx| panel.disconnect(host.id, cx));
+        return Ok(());
+    }
+    if mode["mode"] == "command" {
+        ensure!(
+            result["command"] == true && result["sftp"] == false && output.contains("inode"),
+            "command-only probe"
+        );
+        panel.update(cx, |panel, cx| panel.disconnect(host.id, cx));
+        return Ok(());
+    }
+    if mode["mode"] == "sftp" {
+        ensure!(
+            result["command"] == false
+                && result["sftp"] == true
+                && output.contains("Spring Boot exited"),
+            "SFTP-only probe"
+        );
+        panel.update(cx, |panel, cx| panel.disconnect(host.id, cx));
+        return Ok(());
+    }
+    assert!(output.contains("Spring Boot exited") && output.contains("Connection refused"));
+    assert!(!output.contains("synthetic-fixture-value") && !output.contains("127.0.0.1"));
+    assert!(output.contains("load") && output.contains("inode"));
+    panel.read_with(cx, |state, _| assert!(state.terminals.is_empty()));
+    let invoke =
+        |value, cx: &mut VisualTestContext| cx.cx.update(|cx| dispatch_fixture(&target, value, cx));
+    assert!(
+        invoke(
+            json!({"action":"diagnose","reference":reference,"service":"postgres"}),
+            cx
+        )
+        .await
+        .is_err()
+    );
+    let read = json!({"action":"tail","reference":reference,"path":"knowledge.log","lines":15});
+    assert!(
+        invoke(read.clone(), cx)
+            .await?
+            .to_string()
+            .contains("OutOfMemoryError")
+    );
+    assert!(
+        invoke(
+            json!({"action":"tail","reference":reference,"path":"/etc/passwd"}),
+            cx
+        )
+        .await
+        .is_err()
+    );
+    if let Ok(extra) = std::env::var("LUMA_SSH_OPERATIONS") {
+        operations_roundtrip(
+            &target,
+            &workspace,
+            reference,
+            &project_root,
+            extra == "long",
+            cx,
+        )
+        .await?;
+    }
+    panel.update(cx, |panel, cx| panel.revoke_agent(host.id, cx));
+    assert!(invoke(read, cx).await.is_err());
+    assert_eq!(list(cx).await?["resources"], json!([]));
+    panel.update(cx, |panel, cx| panel.disconnect(host.id, cx));
+    Ok(())
+}
+
+#[gpui::test]
+#[ignore = "requires local Node and isolated Linux sshd from script/ssh-fixture.mjs"]
+async fn cold_start_native_composer_to_linux_ssh(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(gpui_tokio::init);
+    let timeout = Tokio::spawn(cx, async {
+        tokio::time::sleep(Duration::from_secs(75)).await
+    });
+    futures::select! {
+        result=cold_start(true,cx).fuse()=>result.expect("native SSH tool"),
+        _=timeout.fuse()=>panic!("Native SSH turn timed out"),
+    }
+}
+
+async fn native_prompt(
+    workspace: &Entity<Workspace>,
+    panel: &Entity<ServerPanel>,
+    host: &Host,
+    prompt: &str,
+    root: &Path,
+    cx: &mut VisualTestContext,
+) -> Result<()> {
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    cx.cx.update(|cx| {
+        trusted_worktrees::init(Default::default(), cx);
+        let store = project.read(cx).worktree_store();
+        let tree = project
+            .read(cx)
+            .visible_worktrees(cx)
+            .next()
+            .expect("worktree")
+            .read(cx)
+            .id();
+        trusted_worktrees::track_worktree_trust(store.clone(), None, None, None, cx);
+        TrustedWorktrees::try_get_global(cx)
+            .expect("trust")
+            .update(cx, |trust, cx| {
+                trust.trust(
+                    &store,
+                    collections::HashSet::from_iter([PathTrust::Worktree(tree)]),
+                    cx,
+                )
+            });
+    });
+    agent_ui::test_support::register_test_sidebar(false, cx);
+    let agent = workspace.update_in(cx, |workspace, window, cx| {
+        let agent = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+        workspace.add_panel(agent.clone(), window, cx);
+        workspace.focus_panel::<AgentPanel>(window, cx);
+        agent
+    });
+    let script = r#"
+    const send = message => console.log(JSON.stringify(message));
+    const sessionId = "cold_session", turnId = "cold_turn", tool = "luma_resources_v1";
+    const event = params => send({method:"event",params:{sessionId,turnId,...params}});
+    const assert = require("node:assert/strict");
+    require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+        const {method,id,params,result} = JSON.parse(line);
+        if(method==="open") {
+            assert.equal(params.resourceTool.name,tool);
+            assert(params.resourceTool.inputSchema.properties.action.enum.includes("ssh.resolve"));
+            send({id,result:{sessionId,version:"2.6.7",capabilities:["ide-read","model"],
+                model:"fixture/local",models:[{id:"fixture/local",name:"Local",providerID:"fixture"}],
+                openCode:{ideToolName:"luma01_luma_project_overview_v1"}}});
+        } else if(method==="turn/start"){
+            assert(JSON.stringify(params).includes("投标 UAT"));
+            send({id,result:{turn:{id:turnId}}});
+            event({type:"delivery",state:"delivered"});
+            const callId = "cold_1";
+            event({type:"tool",id:callId,kind:"other",title:"luma01_"+tool,status:"running"});
+            send({id:callId,method:"ide/read",params:{sessionId,turnId,callId,tool,
+                arguments:{action:"ssh.resolve",value:JSON.stringify({alias:"投标 UAT",service:"knowledge",minutes:15})}}});
+        } else if(id==="cold_1"){
+            const reply = JSON.stringify(result.structuredContent || {});
+            const ok = result.success && reply.includes("Spring Boot exited") && reply.includes("Connection refused") &&
+                reply.includes("load") && !reply.includes("127.0.0.1") && !reply.includes("synthetic-fixture-value");
+            require("node:fs").writeFileSync(process.argv[1],ok?"verified":result.success?"incomplete":"rejected");
+            event({type:"tool",id,kind:"other",title:"luma01_"+tool,status:ok?"completed":"failed"});
+            send({method:"turn/completed",params:{turn:{id:turnId,status:"completed"}}});
+        }
+    });
+    "#;
+    let marker = root.join("reply");
+    let binary = std::env::split_paths(&std::env::var_os("PATH").context("PATH")?)
+        .map(|folder| folder.join(if cfg!(windows) { "node.exe" } else { "node" }))
+        .find(|path| path.is_absolute() && path.is_file())
+        .context("Node required")?;
+    agent_ui::test_support::open_native_resource_fixture(
+        workspace,
+        binary,
+        vec![
+            "-e".into(),
+            script.into(),
+            marker.to_str().context("path")?.into(),
+        ],
+        cx,
+    )?;
+    let started = Instant::now();
+    let target = loop {
+        cx.run_until_parked();
+        if let Ok(target) = cx.read(|cx| agent_ui::resource_target(workspace, cx)) {
+            break target;
+        }
+        cx.executor().advance_clock(Duration::from_millis(25));
+        ensure!(
+            started.elapsed() < Duration::from_secs(25),
+            "native resource owner did not register"
+        );
+        Tokio::spawn(cx, async {
+            tokio::time::sleep(Duration::from_millis(25)).await
+        })
+        .await?;
+    };
+    ops::automation::authorize_fixture(panel, &target, host, "knowledge", cx).await?;
+    panel.read_with(cx, |state, _| {
+        assert!(state.links.is_empty() && state.terminals.is_empty() && state.grants.is_empty())
+    });
+    let focus = cx.update(|window, cx| window.focused(cx));
+    let submitted = Instant::now();
+    agent_ui::test_support::send_typed_resource_prompt(&agent, prompt, cx);
+    loop {
+        cx.run_until_parked();
+        if marker.exists() {
+            break;
+        }
+        ensure!(
+            submitted.elapsed() < Duration::from_secs(38),
+            "missing native reply"
+        );
+        ensure!(
+            cx.read(|cx| ops::review_text(workspace, cx)).is_none(),
+            "unexpected review"
+        );
+        Tokio::spawn(cx, async {
+            tokio::time::sleep(Duration::from_millis(25)).await
+        })
+        .await?;
+    }
+    assert_eq!(std::fs::read_to_string(marker)?, "verified");
+    assert_eq!(focus, cx.update(|window, cx| window.focused(cx)));
+    eprintln!(
+        "GPUI composer → simulated OpenCode → Linux sshd → tool result in {} ms",
+        submitted.elapsed().as_millis()
+    );
+    panel.update(cx, |panel, cx| panel.disconnect(host.id, cx));
+    Ok(())
+}
+async fn operations_roundtrip(
+    target: &Target,
+    workspace: &Entity<Workspace>,
+    reference: &str,
+    project: &Path,
+    long: bool,
+    cx: &mut VisualTestContext,
+) -> Result<()> {
+    let invoke = |mut request: Value, cx: &mut VisualTestContext| {
+        request["reference"] = json!(reference);
+        cx.cx.update(|cx| dispatch_fixture(target, request, cx))
+    };
+    let download = json!({"action":"download","path":"knowledge.log","local_path":"diagnostics/knowledge.log"});
+    let saved = invoke(download.clone(), cx).await?;
+    let text = std::fs::read_to_string(project.join("diagnostics/knowledge.log"))?;
+    assert!(text.contains("Spring Boot exited") && !text.contains("synthetic-fixture-value"));
+    assert_eq!(saved["bytes"], text.len());
+    assert!(invoke(download, cx).await.is_err());
+    assert!(
+        invoke(
+            json!({"action":"download","path":"knowledge.log","local_path":"../escape.txt"}),
+            cx
+        )
+        .await
+        .is_err()
+    );
+    let filename = format!("{}.json", Uuid::new_v4());
+    let create = |status, cx: &mut VisualTestContext| {
+        invoke(
+            json!({"action":"execute","command":format!("printf '%s' '{{\"health\":{status}}}' > {filename}")}),
+            cx,
+        )
+    };
+    approved(create(1, cx), workspace, cx).await?;
+    let proposal = json!({"action":"diff","path":filename,"text":"{\"health\":3}"});
+    let initial = invoke(proposal.clone(), cx).await?;
+    assert!(
+        initial["untrusted_diff"]
+            .as_str()
+            .is_some_and(|text| text.contains("health"))
+    );
+    approved(create(2, cx), workspace, cx).await?;
+    let apply = |proposal: &Value, cx: &mut VisualTestContext| {
+        invoke(
+            json!({"action":"apply","change_id":proposal["change_id"]}),
+            cx,
+        )
+    };
+    assert!(approved(apply(&initial, cx), workspace, cx).await.is_err());
+    let current = invoke(proposal.clone(), cx).await?;
+    assert!(
+        current["untrusted_diff"]
+            .as_str()
+            .is_some_and(|text| text.contains("{\"health\":2}"))
+    );
+    let updated = approved(apply(&current, cx), workspace, cx).await?;
+    assert_eq!(updated["verified"], true);
+    assert!(invoke(proposal.clone(), cx).await.is_err());
+    assert!(
+        invoke(
+            json!({"action":"apply","change_id":current["change_id"]}),
+            cx
+        )
+        .await
+        .is_err()
+    );
+    let backup = approved(
+        invoke(json!({"action":"tail","path":updated["backup"]}), cx),
+        workspace,
+        cx,
+    )
+    .await?;
+    assert_eq!(backup["untrusted_text"], "{\"health\":2}");
+    let invalid = invoke(
+        json!({"action":"diff","path":filename,"text":"not JSON"}),
+        cx,
+    )
+    .await?;
+    assert!(apply(&invalid, cx).await.is_err());
+    let rollback = invoke(
+        json!({"action":"diff","path":filename,"text":"{\"health\":4}"}),
+        cx,
+    )
+    .await?;
+    let result=approved(invoke(json!({"action":"apply","change_id":rollback["change_id"],"reload":true,"rollback":true}),cx),workspace,cx).await?;
+    assert_eq!(result["success"], false);
+    assert_eq!(result["rollback"]["restored"], true);
+    assert_eq!(result["rollback"]["service_health"], false);
+    assert!(invoke(proposal.clone(), cx).await.is_err());
+    eprintln!(
+        "invalid JSON refused; failed service check restored prior bytes; service health remains unconfirmed"
+    );
+    let job = approved(
+        invoke(json!({"action":"run","command":"sleep 20"}), cx),
+        workspace,
+        cx,
+    )
+    .await?;
+    let status = invoke(json!({"action":"cancel","job_id":job["job_id"]}), cx).await?;
+    assert_eq!(status["state"], "verify_state");
+    if long {
+        let marker = format!("job-{}.log", Uuid::new_v4());
+        let start = Instant::now();
+        let job=approved(invoke(json!({"action":"run","command":format!("echo started >> {marker}; sleep 88; echo completed >> {marker}")}),cx),workspace,cx).await?;
+        assert!(start.elapsed() < Duration::from_secs(15));
+        loop {
+            let result = invoke(json!({"action":"job","job_id":job["job_id"]}), cx).await?;
+            if result["state"] != "running" {
+                assert_eq!(result["state"], "completed");
+                assert!(start.elapsed() > Duration::from_secs(85));
+                break;
+            }
+            Tokio::spawn(cx, async {
+                tokio::time::sleep(Duration::from_secs(2)).await
+            })
+            .await?;
+        }
+        let evidence = approved(
+            invoke(json!({"action":"tail","path":marker}), cx),
+            workspace,
+            cx,
+        )
+        .await?;
+        assert_eq!(evidence["untrusted_text"], "started\ncompleted");
+        eprintln!(
+            "verified once-only server marker after {:?}",
+            start.elapsed()
+        );
+    }
+    Ok(())
 }

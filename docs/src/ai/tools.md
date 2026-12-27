@@ -36,10 +36,10 @@ Choose **Session details → Tools → Shared resources**. The `luma_resources_v
 | Resource                         | What to check                                                                                     |
 | -------------------------------- | ------------------------------------------------------------------------------------------------- |
 | [Database](../database.md#agent) | Select the source and choose metadata or data access. Review proposed changes separately.         |
-| [SSH](../servers.md)             | Check the connected account, host, command or upload list.                                        |
+| [SSH](../servers.md)             | Name a host for scoped diagnostics or share a live connection. Review each command or upload.      |
 | [Browser](../browser.md#sharing) | Share one loopback page or approve an isolated preview. Review screenshots before attaching them. |
 
-Use **Stop sharing** to revoke a resource or **Revoke access** to end the session's IDE access. Earlier disclosures and completed changes remain. New, forked and reopened sessions require a fresh share.
+Use **Stop sharing** to revoke a resource or **Revoke access** to end the session's IDE access. Earlier disclosures and completed changes remain. New, forked and reopened sessions require fresh references. A valid project SSH authorization can issue one after you name the host in the new chat.
 
 ## Other tools {#other-tools}
 

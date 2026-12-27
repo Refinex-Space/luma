@@ -1033,6 +1033,7 @@ impl ThreadView {
                 super::make_resource_target(
                     &thread,
                     workspace.clone(),
+                    &agent_id,
                     agent_display_name.to_string(),
                     cx,
                 ),
@@ -2540,6 +2541,12 @@ impl ThreadView {
             return;
         }
         let from_composer = human && message_editor == self.message_editor;
+        let ssh_prompt =
+            if from_composer && !self.is_subagent() && !self.show_external_source_prompt_warning {
+                message_editor.read(cx).ssh_prompt(cx)
+            } else {
+                None
+            };
         self.invalidate_enhancement(cx);
         let contents = self.resolve_message_contents(&message_editor, cx);
 
@@ -2602,7 +2609,7 @@ impl ThreadView {
             Ok(Some((contents, tracked_buffers)))
         });
 
-        self.submit_content(contents_task, false, from_composer, window, cx);
+        self.submit_content(contents_task, false, from_composer, ssh_prompt, window, cx);
     }
 
     pub fn send_content(
@@ -2614,7 +2621,7 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.submit_content(contents_task, is_native_command, false, window, cx);
+        self.submit_content(contents_task, is_native_command, false, None, window, cx);
     }
 
     fn submit_content(
@@ -2624,6 +2631,7 @@ impl ThreadView {
         >,
         is_native_command: bool,
         from_composer: bool,
+        ssh_prompt: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2744,14 +2752,23 @@ impl ThreadView {
             })?;
             let submission_id = send.id;
 
-            let _ = this.update(cx, |this, cx| {
+            this.update(cx, |this, cx| {
+                if this.thread.entity_id() != thread.entity_id() {
+                    return;
+                }
+                agent_servers::resources::record_submission(
+                    &this.thread,
+                    submission_id,
+                    ssh_prompt,
+                    cx,
+                );
                 this.current_submission = Some(submission_id);
                 if let Some(target) = prediction {
                     this.begin_prediction(submission_id, target, cx);
                 }
                 this.sync_generating_indicator(cx);
                 cx.notify();
-            });
+            })?;
 
             let res = send.await;
             let turn_time_ms = turn_start_time.elapsed().as_millis();
@@ -2850,6 +2867,7 @@ impl ThreadView {
         let original = message_editor.read(cx).draft_revision(cx);
         self.message_queue.pause();
 
+        agent_servers::resources::cancel_submission(&thread, cx);
         let cancelled = thread.update(cx, |thread, cx| thread.cancel(cx));
 
         let pending_read = self.pending_draft_reads.clone();
@@ -2964,6 +2982,7 @@ impl ThreadView {
     }
 
     fn cancel_thread(&self, thread: &Entity<AcpThread>, cx: &mut Context<Self>) -> Task<()> {
+        agent_servers::resources::cancel_submission(thread, cx);
         let cancellation = thread.update(cx, |thread, cx| thread.cancel(cx));
         cx.spawn(async move |this, cx| {
             if let Err(error) = cancellation.await {
@@ -3313,6 +3332,7 @@ impl ThreadView {
         let request =
             acp_v2::PromptRequest::new(thread.session_id().clone(), entry.content.clone());
         let connection = thread.connection().clone();
+        agent_servers::resources::cancel_submission(&self.thread, cx);
         let receipt = connection.steer(request, cx);
         self.thread_error.take();
         self.message_editor.focus_handle(cx).focus(window, cx);
@@ -3476,6 +3496,7 @@ impl ThreadView {
             })
             .is_some();
 
+        agent_servers::resources::cancel_submission(&self.thread, cx);
         let cancelled = self.thread.update(cx, |thread, cx| thread.cancel(cx));
 
         let workspace = self.workspace.clone();
@@ -6848,8 +6869,13 @@ impl ThreadView {
             if self.is_subagent() || connected.active_view()?.entity_id() != cx.entity_id() {
                 return None;
             }
-            let target =
-                super::make_resource_target(&self.thread, owner.downgrade(), String::new(), cx);
+            let target = super::make_resource_target(
+                &self.thread,
+                owner.downgrade(),
+                &self.agent_id,
+                String::new(),
+                cx,
+            );
             target
                 .is_current(cx)
                 .then_some((builder.0, target.thread_id()))

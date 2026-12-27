@@ -46,7 +46,8 @@ fn validate_entry(plan: &Plan, item: &Item, index: usize) -> Result<()> {
             let directory = plan.items.get(parent).context(DAMAGED)?;
             ensure!(
                 directory.source.kind == Kind::Directory
-                    && directory.skip.is_none()
+                    && (directory.skip.is_none()
+                        || directory.skip == Some(Skip::Excluded) && item.skip.is_some())
                     && source.path.parent() == Some(&directory.source.path),
                 DAMAGED
             );
@@ -91,9 +92,15 @@ fn validate_entry(plan: &Plan, item: &Item, index: usize) -> Result<()> {
     }
     if item.skip.is_none() {
         ensure!(matches!(source.kind, Kind::File | Kind::Directory), DAMAGED);
-        ensure!(!crate::policy::is_staging_path(&source.path), DAMAGED);
         ensure!(
-            !sensitive(&source.path) || plan.options.include_sensitive,
+            !crate::policy::is_staging_path(&source.path)
+                && !crate::policy::is_staging_path(&item.target),
+            DAMAGED
+        );
+        ensure!(
+            (!crate::policy::private_path(&source.path)
+                && !crate::policy::private_path(&item.target))
+                || plan.options.include_sensitive,
             DAMAGED
         );
         if let Some(old) = &item.existing {
@@ -272,7 +279,9 @@ impl Journal {
             let item = batch.plan.items.get(index).context(DAMAGED)?;
             let previous = batch.results.get_mut(index).context(DAMAGED)?;
             ensure!(
-                item.skip.is_none() && state.confirmed <= item.source.size,
+                item.skip.is_none()
+                    && state.resumed_at <= state.confirmed
+                    && state.confirmed <= item.source.size,
                 DAMAGED
             );
             let file = item.source.kind == Kind::File;

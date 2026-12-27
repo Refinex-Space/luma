@@ -166,16 +166,16 @@ Run `node script/check-ide-session.mjs` to check the local Maven, TypeScript and
 
 ## Resource calls in Chat {#resource-service}
 
-The four Chat routes advertise `luma_resources_v1` independently of `luma_code_v1`. The paired terminal advertises the overview only. Start with `database.list`, `ssh.list` or `browser.list`. Use the returned `reference` for a single resource. The optional `value` is a JSON object encoded as a string. The host rejects extra routing fields. A tool call carries no connection secrets.
+The four Chat routes advertise `luma_resources_v1` independently of `luma_code_v1`. The paired terminal advertises the overview only. For shared resources start with `database.list`, `ssh.list` or `browser.list`. If the user names a saved server, call `ssh.resolve` directly without a reference. The host checks the original typed turn, target, authorization, provider, project and SSH identity before issuing a short-lived reference. Use the returned `reference` for a single resource. The optional `value` is a JSON object encoded as a string. The host rejects extra routing fields. A tool call carries no connection secrets.
 
-In `agent_servers/src/resources.rs`, `Target::share` binds a grant to the workspace, root conversation and connection generation for up to 30 minutes. Database grants own child sessions. SSH grants pin a connected endpoint. Browser grants pin one tab and origin. The registry stores weak handles and checks for revocation when a reply leaves the host. Database changes, SSH commands and uploads use their existing native review dialogs. Treat `verify_state` as an instruction to inspect the target before retrying.
+In `agent_servers/src/resources.rs`, `Target::share` binds a grant to the workspace, root conversation and connection generation for up to 30 minutes. Database grants own child sessions. SSH grants pin the profile version and connection generation. Fixed diagnostics can use a command channel independently of SFTP. Browser grants pin one tab and origin. The registry stores weak handles and checks for revocation when a reply leaves the host. Database changes, arbitrary SSH commands, configuration changes and uploads use their existing native review dialogs. Treat `verify_state` as an instruction to inspect the target before retrying.
 
-Use the group prefix and action together, for example `ssh.read`. The mode check below follows `resources::mutating`. A list can be empty. To read an item you need a valid share and approval. When the chat has no shared tab, `browser.open` can request a new loopback preview.
+Use the group prefix and action together, for example `ssh.read`. The mode check below follows `resources::mutating`. A list can be empty. A read requires a valid grant and the applicable approval. An authorized `ssh.resolve` can issue a new grant and return initial evidence. For long commands, `ssh.run` returns a job ID after review. Use `ssh.job` or `ssh.cancel` with the original reference. When the chat has no shared tab, `browser.open` can request a new loopback preview.
 
 | Prefix      | Read actions                                                                             | Actions requiring a writable mode                                                                               |
 | ----------- | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `database.` | `list`, `catalog`, `describe`, `browse`, `query`, `read_result`                          | `open_console` (draft only), `request_change`                                                                   |
-| `ssh.`      | `list`, `browse`, `read`                                                                 | `execute`, `upload`                                                                                             |
+| `ssh.`      | `list`, `resolve`, `diagnose`, `browse`, `read`, `stat`, `tail`, `diff`, `job`           | `execute`, `run`, `cancel`, `upload`, `download`, `apply`                                                       |
 | `browser.`  | `list`, `snapshot`, `inspect`, `screenshot`, `diagnostics`, `performance`, `annotations` | `open`, `click`, `hover`, `type`, `select`, `scroll`, `key`, `drag`, `emulate`, `resolve`, `navigate`, `reload` |
 
 On macOS, `node script/agent-replay.mjs --phase=10 ide-420` extends the editor replay with an isolated SQLite file and an ACP peer. Use `node script/check-browser-resource.mjs --gpui` for a separate local browser and TSX replay with a matching installed runtime. These tests use synthetic data.
@@ -188,6 +188,28 @@ Start with the [migration table](./agent-tool-migration.md). If you need the liv
 2. In `code/binding.rs`, validate the root thread, project, mode and current selection. Prepare a preview against the actual document versions. For a resource, use `Target::share`, retain its `Grant` in the owning panel and check `Call::validate` again after asynchronous work. Recheck approval before dispatch and the permit before releasing the reply. Never replay an uncertain write.
 3. For a new tool name, update discovery and dispatch together. Follow `native/codex.rs` for dynamic tools, `native/runtime.rs` and `native/host.mjs` for SDK schemas, `native/claude.mjs` and `native/opencode_ide.mjs` for MCP identity checks, and `native/ide.rs` plus `native/ide/acp.rs` for the ACP relay. Keep the terminal relay limited to the overview.
 4. Add the preview, reason for denial, stop-sharing action and accessible labels to the existing GPUI views. Extend `native/fixtures/code-contract.json` for actions that require a selection reference, or `resources/tests.rs` for grants. Exercise approval, refusal, revocation while waiting, replay after reconnect and a second session. Check the actual editor, service or disk separately from the transport test.
+
+### Exercise SSH against loopback Linux
+
+Run the following from the workspace root with Node, Docker, OpenSSH and the local `testcontainers/sshd:1.3.0` image. Each ignored integration case needs its own test process and test data directory. The helper generates temporary authentication material, publishes a loopback port and checks container ownership before cleanup. It never reads the operator's SSH profile.
+
+```sh
+export LUMA_SSH_FIXTURE_DIR="$(node script/ssh-fixture.mjs start)"
+trap 'node script/ssh-fixture.mjs stop "$LUMA_SSH_FIXTURE_DIR"' EXIT
+cargo test --locked -p server_ui --lib --no-run
+node script/ssh-fixture.mjs refresh
+cargo test --locked -p server_ui --lib cold_start_native_composer -- --ignored --nocapture
+node script/ssh-fixture.mjs counts
+LUMA_SSH_FIRST_USE=1 cargo test --locked -p server_ui --lib cold_start_resolves -- --ignored --nocapture
+LUMA_SSH_CONCURRENT=1 cargo test --locked -p server_ui --lib cold_start_resolves -- --ignored --nocapture
+LUMA_SSH_OPERATIONS=long cargo test --locked -p server_ui --lib cold_start_resolves -- --ignored --nocapture
+cargo test --locked -p server_ui --lib ssh_agent_reviews_changes_and_uploads -- --ignored --nocapture
+cargo test --locked -p server_core --lib isolated_linux_sftp_relay_and_recovery -- --ignored --nocapture
+```
+
+The native composer case sends typed Chinese input through the GPUI chat, a simulated OpenCode driver and the real SSH subsystem. It checks tool registration, delivery, focus, redaction and server evidence. Inspect the counter deltas and confirm each filter ran one test. The other cases exercise typed resource requests, local approval and revocation, a job that runs longer than 85 seconds, and file operations. The Linux fixture has no systemd. A failed service check can validate an approved file rollback but cannot demonstrate a healthy production reload.
+
+Use separate fixtures started with `start command` and `start sftp` for capability tests. Use `start inode` with `cold_start_resolves` to verify a Java write error against a real, isolated 64-inode tmpfs. The mount has free data blocks but no available inodes. A second SFTP fixture in `LUMA_SSH_RELAY_FIXTURE_DIR` exercises independent server identities. On macOS, set `VISUAL_TEST_OUTPUT_DIR` and point `LUMA_SSH_ASKPASS_EXE` to the built desktop binary. Run `servers_visual` and `isolated_ssh_resource_review` one at a time. Enable `LUMA_SSH_VISUAL_TRANSFERS=1` and `LUMA_SSH_VISUAL_WORKSPACE=1` for the extended matrix. Run `password_login_and_agent_access` with a dedicated `start password` fixture. Stop each fixture separately.
 
 ## Verify changes {#verify}
 

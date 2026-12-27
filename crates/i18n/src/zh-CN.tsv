@@ -28,6 +28,7 @@ A SQL query is required	请输入 SQL 查询
 A SQL statement exceeds 16 KiB. No SQL file was created.	单条 SQL 超过 16 KiB，未生成文件。
 A client secret is required to connect this server	连接此服务器需要客户端密钥
 A custom endpoint is configured.	已配置自定义端点。
+A jump host cannot be the destination.	跳板机不能同时作为目标主机。
 A key with that name already exists	已存在同名键
 A mapping from languages to files and file extensions that should be treated as that language.	将文件名和扩展名关联到相应的编程语言。
 A newer version of Luma changed the database.	更新版本的应用更改了数据库。
@@ -36,6 +37,7 @@ A primary key cannot be nullable	主键列不能允许 NULL
 A private file is included in the changes. Unstage it before generating a commit message.	变更中包含私有文件，请将其排除后再生成提交信息。
 A remote operation is already in progress	已有远程操作正在进行
 A remote-tracking branch already contains these commits.	远端跟踪分支已包含所选提交。
+A selected terminal changed. Nothing was inserted.	所选终端已变更，未插入任何内容。
 A unique name used to identify this provider.	用于标识此提供商的唯一名称。
 A worktree creation is already in progress	正在创建工作树
 A worktree with this name already exists	已存在同名工作树
@@ -84,6 +86,8 @@ Active Language Button	当前语言按钮
 Active Line Width	当前参考线宽度
 Active Provider	当前服务商
 Active repository changed. Reopen the menu.	当前仓库已变化，请重新打开菜单。
+Active services	运行中的服务
+Active terminals	活动终端
 Activity unconfirmed	活动状态未确认
 Activity unknown	活动状态未知
 Add	添加
@@ -179,10 +183,14 @@ Agent Review	智能体审阅
 Agent Servers	智能体服务器
 Agent Setup	配置智能体
 Agent Update Available	智能体有可用更新
+Agent access can be requested again	已恢复智能体请求，后续操作将重新核验
 Agent access · Includes data	智能体权限 · 包含业务数据
 Agent access · Metadata only	智能体权限 · 仅元数据
 Agent connection lost. Reconnect to restore the conversation.	与智能体的连接已断开。请重新连接以恢复对话。
+Agent connections	智能体连接
 Agent name is required.	请输入智能体名称。
+Agent paused. Verify any remote work already sent.	已暂停智能体，请核实已发出的远端操作。
+Agent permissions	智能体权限
 Agent refused to respond to this request	智能体拒绝响应此请求
 Agent sharing	正在与智能体共享
 Agent stopped at the output token limit	智能体已达到输出词元上限并停止
@@ -213,14 +221,17 @@ All matching rows · re-run read	所有匹配行 · 重新读取
 All paths except protected Git metadata	受保护的 Git 元数据以外的所有路径
 All pending changes will be committed.	将提交该事务中所有未提交的变更。
 All rows · re-run read	全部行 · 重新读取
+All times	所有时段
 All visible InnoDB base tables	当前账号可见的所有 InnoDB 基表
 Allow	允许
 Allow All Domains	允许访问所有域名
 Allow All File System Writes	允许写入整个文件系统
 Allow NULL	允许 NULL
 Allow Rewrap	允许重新换行
+Allow read-only SSH diagnostics?	允许只读 SSH 诊断？
 Allow reading text, screenshots and diagnostics, entering data and clicking controls. Actions can change server data. Revoke access from the toolbar.	允许读取文本、截图和诊断信息，输入数据和点击控件。操作可能改变服务器数据。可在工具栏撤销访问。
 Allow sending requests to Anthropic models that cannot be offered with Zero Data Retention.	允许向不支持零数据保留的 Anthropic 模型发送请求。
+Allow this Agent to connect and receive system diagnostics and selected logs in future conversations. Commands and changes still require review.	允许此智能体在后续对话中自动连接，读取系统诊断信息和所选日志。命令与变更仍需审批。
 Allowed	允许
 Allowed Domains	允许的域名
 Allowed for this thread:	本次会话允许的权限：
@@ -270,6 +281,8 @@ Append value	追加值
 Application menu	应用菜单
 Apply	应用
 Apply Quick Fix	应用快速修复
+Apply changes	应用更改
+Apply configuration	应用配置
 Apply merge result?	应用合并结果？
 Apply once	仅执行本次
 Apply viewport size	应用视口尺寸
@@ -282,6 +295,7 @@ Arguments	参数
 As a multi-root folder	作为多根文件夹
 Ascending	升序
 Ask Agent to Fix	让智能体修复
+Ask every time	每次询问
 Asks the agent to stop this process. Its output stays here.	请求智能体停止此进程。已生成的输出将保留。
 Assign Keybinding	指定快捷键
 Attach	附加
@@ -302,6 +316,7 @@ Authentication failed. Check user and credentials	身份验证失败，请检查
 Authentication method is configured in settings. Edit settings.json to change.	已在设置中配置身份验证方式。请编辑 settings.json 进行更改。
 Author	作者
 Author Date	作者日期
+Authorize selected servers	授权所选服务器
 Authorized	已授权
 Auto	自动
 Auto Compact	自动压缩
@@ -325,6 +340,7 @@ Auto increment	自增
 Auto increment requires the first primary key column to be an integer	只有主键的第一列可自增，且该列必须为整数类型
 Auto-Generate Thread Titles	自动生成会话标题
 Auto-detect	自动检测
+Auto-diagnose this project for 30 days	此项目自动诊断 30 天
 Autoclose	自动闭合
 Automate Setup	自动配置
 Automate Worktree Setup	自动配置工作树
@@ -347,6 +363,7 @@ Back to Issues	返回问题列表
 Back to top	返回顶部
 Background	背景
 Background Coloring	背景着色
+Backup	备份
 Backup and Update	备份并更新
 Backup reference	备份引用
 Bad Prediction	预测不准确
@@ -416,6 +433,7 @@ C++ support is built-in to Luma!	Luma 已内置 C++ 支持！
 CA certificate	CA 证书
 CHECK expression	CHECK 表达式
 CLI Default Open Behavior	命令行默认打开方式
+CPU	CPU
 CSS property	CSS 属性
 CSS value	CSS 值
 CSV	CSV
@@ -435,6 +453,7 @@ Cancel Restore	取消恢复
 Cancel export	取消导出
 Cancel invite	取消邀请
 Cancel request not accepted	取消请求未被接受
+Cancellation requested · verify state	已请求取消 · 待核实
 Cancelled	已取消
 Cancelling…	正在取消…
 Cannot clear query history	无法清除查询历史
@@ -493,6 +512,8 @@ Change Model	更改模型
 Change Profile	更改配置
 Change Scope	更改范围
 Change Thinking Effort	更改思考强度
+Change line endings	更改换行符
+Change text encoding	更改文本编码
 Changelist Name	变更列表名称
 Changelists	变更列表
 Changes updated	更改已更新
@@ -513,9 +534,11 @@ Check Out Tracking Branch	检出跟踪分支
 Check TTL	查询剩余生存时间
 Check Whitespace and Conflict Markers	检查空白与冲突标记
 Check changed files	检查更改文件
+Check connected servers only. No connections will be opened.	仅检查已连接的服务器，不会新建连接。
 Check constraint	检查约束
 Check for Updates	检查更新
 Check the filter value and column type	请检查筛选值和列类型
+Check the service, log paths and limits. Use a project subfolder for downloads.	请核对服务、日志路径和范围。下载位置须为项目子目录。
 Check your payment status or contact us at billing-support@zed.dev to continue using this feature.	请检查付款状态或联系 billing-support@zed.dev 以继续使用此功能。
 Checking SQL file…	正在检查 SQL 文件…
 Checking for Luma Updates…	正在检查 Luma 更新…
@@ -557,6 +580,7 @@ Choose file…	选择文件…
 Choose format	选择格式
 Choose from Local Folders	从本地文件夹中选择
 Choose one of the following authentication options:	选择以下身份验证方式之一：
+Choose the SSH target	选择 SSH 目标
 Choose whether to use the selected light or dark icon theme or to follow your OS appearance configuration.	使用选定的浅色或深色图标主题，或跟随系统外观。
 Choose whether to use the selected light or dark theme or to follow your OS appearance configuration.	使用选定的浅色或深色主题，或跟随系统外观。
 Class	类
@@ -708,6 +732,7 @@ Compaction Failed	压缩失败
 Compare	比较
 Compare Against Base	与基准分支比较
 Compare Marked Files	比较标记的文件
+Compare configuration	比较配置
 Compare file trees	比较文件树
 Compare revisions	比较版本
 Compare schemas	比较数据库结构
@@ -740,6 +765,7 @@ Configure an LLM provider to generate commit messages.	配置大语言模型提�
 Configure an available model in Git AI Generation.	请在 Git AI 生成设置中选择可用模型。
 Configure authentication in settings or enter static credentials. Luma lists inference profiles in your Region. If AWS listing is unavailable, Luma keeps earlier results or offers models from models.dev. A custom endpoint uses the models.dev list and your settings.	请在设置中配置身份验证，或输入静态凭据。Luma 会列出当前区域的推理配置。如果无法从 AWS 获取列表，Luma 将保留之前的结果或提供 models.dev 中的模型。自定义端点使用 models.dev 列表和你的设置。
 Configure natively-included model providers.	配置内置的模型提供商。
+Configure project diagnostics…	配置项目诊断…
 Configure the model, language, rules, and prompt for Git commit messages.	设置生成 Git 提交信息时使用的模型、语言、规则和提示词。
 Configure the model, language, rules, and prompt for pull request titles and descriptions.	设置生成 PR 标题和描述时使用的模型、语言、规则和提示词。
 Configure unicode confusables warning	配置 Unicode 易混淆字符警告
@@ -772,6 +798,7 @@ Connection failed. Check host and port	连接失败，请检查主机和端口
 Connection failed. Check host, port and TLS mode	连接失败，请检查主机、端口和 TLS 模式
 Connection lost	连接已断开
 Connection successful	连接成功
+Connection test failed. Check the route, identity and SFTP subsystem.	测试失败，请检查路由、身份与 SFTP 子系统。
 Console	控制台
 Constant	常量
 Constraint	约束
@@ -789,6 +816,7 @@ Context Compaction	上下文压缩
 Context Too Large	上下文过大
 Context Variables	上下文变量
 Context Window	上下文窗口
+Context ±2 lines	上下各 2 行
 Continue	继续
 Continue Interactive Rebase	继续交互式变基
 Continue Iterating	继续迭代
@@ -797,6 +825,7 @@ Continue Thread	继续执行线程
 Continue the conversation, @ to include files	继续对话，@ 引用文件
 Continue the conversation, @ to include files, / for commands	继续对话，@ 引用文件，/ 使用命令
 Continue this interactive rebase?	继续本次交互式变基？
+Conversation authorization	对话授权
 Conversation changes	会话更改
 Copied	已复制
 Copies all rows without foreign keys or triggers. If copying fails the new table may remain.	复制全部数据，不含外键和触发器。若复制失败，已创建的新表可能保留。
@@ -817,6 +846,7 @@ Could not load changes	无法加载更改
 Could not load commit changes	无法加载本次提交的更改
 Could not load commit details	无法加载提交详情
 Could not open an Elasticsearch snapshot	无法创建 Elasticsearch 搜索快照
+Could not save Agent permissions. Check before restarting.	智能体权限保存失败，请在重启前核实。
 Could not write the SQL file. Check the connection, permissions and disk space.	无法写入 SQL 文件。请检查连接、权限和磁盘空间。
 Create index	创建索引
 Creates a new SQL file for an existing database. Excludes views, routines, triggers and events. For external restores, use UTC and utf8mb4. Enable STRICT_ALL_TABLES and NO_AUTO_VALUE_ON_ZERO to preserve zero IDs.	生成新文件，恢复到已有数据库。不含视图、存储过程、函数、触发器和事件。使用外部客户端恢复时，请设置 UTC 时区和 utf8mb4 字符集，并启用 STRICT_ALL_TABLES 和 NO_AUTO_VALUE_ON_ZERO，以保留值为 0 的自增主键。
@@ -853,13 +883,17 @@ Describe a task, @ to include files	描述任务，@ 引用文件
 Describe a task, @ to include files, / for commands	描述任务，@ 引用文件，/ 使用命令
 Deselect all	取消全选
 Design table…	设计表…
+Destination newer	目标较新
 Difference in Current File	当前文件中的差异位置
 Disabled · Plain TCP	关闭 · 普通 TCP
 Discard the resolutions and return to the original commit.	将丢弃本次冲突解决结果并回到原始提交。
+Disk	磁盘
 Do Not Ignore Whitespace	保留空白
 Document exceeds the preview limit. Copy is disabled.	文档超出预览上限，已禁用复制。
 Document source is unavailable	无法获取文档原文
 Documents	文档
+Download redacted log	下载脱敏日志
+Draft kept. Compare it against the current version before writing.	已保留草稿。写入前请先与当前版本比较。
 Drop column	删除列
 Drop constraint	删除约束
 Drop database	删除数据库
@@ -893,17 +927,21 @@ Enter a finite Redis score	请输入有限数值作为分数
 Enter a name of up to 80 characters	请输入不超过 80 个字符的名称
 Enter a new field or member name	请输入未使用的字段或成员名称
 Enter a repository-relative path	请输入仓库内的相对路径
+Enter a search term of up to 256 bytes.	请输入不超过 256 字节的搜索词。
 Enter a unique changelist name.	请输入不重复的变更列表名称。
 Enter a user name	请输入用户名
 Enter a valid number	请输入有效数字
+Enter one line without credentials or control characters.	请输入不含凭据或控制字符的单行内容。
 Enter one unqualified table name	请输入单个表名，不含库名或架构名
 Enter the exact Redis key to confirm deletion	输入完整键名确认删除
 Enter the exact target	请输入完整目标名称
 Enter true or false	请输入 true 或 false
+Entire file	完整文件
 Exclude Merge Commits	排除合并提交
 Existing rows violate the new SQLite constraints	现有数据不符合新的 SQLite 约束
 Existing tables and stored routines keep their character sets.	已有表和存储例程的字符集保持不变。
 Exists	存在
+Expires in days	有效期（天）
 Explain current file	解释当前文件
 Explain the purpose and main logic of this file.	请解释这个文件的用途和主要逻辑。
 Explore documents	浏览文档
@@ -918,6 +956,7 @@ Export timed out	导出超时
 Export wizard…	导出向导…
 Export writer stopped	导出写入已停止
 Exporting rows	正在导出行
+Failed services	异常服务
 Fields	字段
 File column	文件列
 File not present in this revision	此版本中没有该文件
@@ -929,13 +968,16 @@ Filter by this value	按此值筛选
 Filter databases	筛选数据库
 Filter value	筛选值
 Find fields	搜索字段
+Find in loaded text	在已加载内容中查找
 Find in this page	在本页查找
 Finish the current Git operation first.	请先完成当前 Git 操作。
 First Parent	父提交
 First page	第一页
 Fixup	合并到前一项
 Focus conversation	专注会话
+Focus this pane	聚焦此栏
 Fold into the previous commit	合并到前一个提交
+Folder exceeds 250,000 entries. Partial listing is read-only.	目录超过 25 万项。当前仅列出部分内容，已切换至只读。
 Foreign key	外键
 Foreign keys require other tables or form a cycle. No SQL file was created.	外键依赖未包含的表或存在循环依赖，未生成 SQL 文件。
 Git could not complete the rebase. Check repository status.	Git 未能完成变基，请检查仓库状态。
@@ -943,6 +985,7 @@ Git environment overrides the repository or index.	Git 环境覆盖了仓库或�
 Git operation in progress	Git 操作正在进行
 Go to Parent Commit	跳转到父提交
 Grid editing requires a base table with a primary key, supported columns and verifiable original values.	编辑需要带主键的普通表、受支持的列类型和可核验的原始值。触发器或元数据权限也可能限制编辑。
+Hex preview · Up to 4 KiB	十六进制预览 · 最多 4 KiB
 Hide Editor	收起编辑器
 Hide Git Tool Window	隐藏 Git 工具窗口
 Hide Navigation	收起导航栏
@@ -951,6 +994,7 @@ I accept connecting without certificate verification	我接受不验证服务器
 I accept sending credentials and data in plaintext	我接受凭据和数据可能以明文传输的风险
 I accept skipping hostname verification	我接受不验证服务器主机名的风险
 I accept that TLS may fall back to plaintext	我接受 TLS 不可用时使用明文连接
+Identity	身份
 Ignore All Whitespace	忽略全部空白
 Ignore Leading and Trailing Whitespace	忽略行首和行尾空白
 Import up to 10000 rows with 64 columns	请选择 1 至 10,000 行且不超过 64 列的数据
@@ -961,6 +1005,8 @@ Incomplete search results	检索结果不完整
 Index	索引
 Index name	索引名
 Indices	索引
+Insert into multiple terminals…	插入多个终端…
+Insert into the selected terminals?	插入所选终端？
 Interactive Rebase	交互式变基
 Interactive Rebase from Here…	从此提交开始交互式变基…
 Interactive rebase aborted	已中止交互式变基
@@ -980,24 +1026,32 @@ Invalid table view	表格筛选、排序或分页设置无效
 JSON array	JSON 数组
 Jump to Branch Tip	跳转到分支最新提交
 Jump to Source	跳转到源文件
+Jump to end	跳到末尾
+Keep draft against current version	对照当前版本保留草稿
 Keeps the current expiration. This change may be irreversible.	保留当前过期时间。此变更可能无法撤销。
 Key details	键详情
 Keys	键
 Kind	种类
+Last 15 minutes	最近 15 分钟
 Last Commit	上次提交
 Legacy protection	旧版保护
 Length	长度
+Lines	行
 List remotes	读取远端列表
 List stashes	读取储藏列表
+Load	负载
 Load Merge Versions	读取合并版本
 Load Older Commits	加载更早的提交
 Load commit template	读取提交模板
 Load comparison revisions	读取比较版本
+Loaded excerpt only	仅已加载片段
 Loading metadata…	正在加载元数据…
 Loading parameters…	正在加载参数…
 Local commits, oldest first	本地提交，最早的在前
 Locate Current Branch	定位当前分支
 Lock Editing	锁定编辑
+Log files (comma separated)	日志文件（逗号分隔）
+Log window (minutes)	日志时段（分钟）
 Manage key…	管理键…
 Map or skip each source column	请为每个源字段选择目标列或跳过
 Mapping changed. Reset the filters and sort.	字段映射已变化，请重置筛选与排序。
@@ -1007,18 +1061,21 @@ Match	匹配
 Match all conditions	满足所有条件
 Match phrase	短语匹配
 Maximize Editor	放大编辑器
+Memory	内存
 Merge Base	合并基点
 Merge cancelled. Your draft is still open.	合并已取消，草稿仍保留在当前标签页。
 Missing	缺失
 Modify column	修改列
 Modify table	修改表
 Modify table…	修改表…
+More affected paths are listed in Details.	其余受影响路径见详情。
 Move Earlier	上移
 Move Later	下移
 Move to Changelist	移至变更列表
 Navigation	导航栏
 New Changelist…	新建变更列表…
 New Log Tab	新建日志标签页
+New SSH terminal	新建 SSH 终端
 New column name	新列名
 New command	新建命令
 New database	新建数据库
@@ -1036,21 +1093,29 @@ Next Conflict	下一个冲突
 Next File	下一个文件
 Next document	下一条文档
 Next file	下一个文件
+No Enter key will be sent.	不会发送回车键。
 No Git tasks yet	暂无 Git 任务
 No auth	无认证
+No automatic rollback.	不自动回退。
 No changes for this file	此文件没有更改
 No documents found	未找到文档
 No expiration	永不过期
+No favorites	暂无收藏
 No fields found	未找到字段
+No matching items	无匹配项
 No parameters	无参数
 No pending changes in this conversation	此会话暂无待审查的更改
 No removable constraints	没有可移除的约束
 No text differences	没有文本差异
 No writable columns to copy	没有可复制的可写列
+Non-production	非生产
+Not applied	未应用
 Not null	非空
 Number	数字
 On delete	删除时
+On failure, restore the unchanged previous version, reload it and check again.	如检查失败且文件未再次变化，恢复上个版本，重新加载并复查。
 On update	更新时
+One-way sync · Destination-only files are kept.	单向同步 · 保留仅在目标中存在的文件
 Only InnoDB tables can be dumped consistently	仅支持对 InnoDB 表进行一致性转储
 Only changes tracked in this conversation are shown. They may include manual edits.	仅显示此会话跟踪的更改，可能包含手动编辑。
 Only lossless type widening is supported	仅支持可无损扩大的列类型
@@ -1058,6 +1123,7 @@ Only read-only results can be exported in full	仅只读结果支持全量导出
 Only the grouping will be removed. Files and staged changes will be kept.	只移除分组，文件和已暂存的更改都会保留。
 Open DSL in console	在控制台打开 DSL
 Open SQL as draft…	打开 SQL 草稿…
+Open a compatible Agent conversation in this project first.	请先在此项目中打开支持 IDE 工具的智能体对话。
 Open a file to explain it	请先打开要解释的文件
 Open a local preview or control a shared browser tab	打开本地预览或控制已共享的浏览器标签页
 Control characters are not supported in imports	导入数据不能包含控制字符
@@ -1212,13 +1278,24 @@ Cursors	光标位置
 Custom	自定义
 Custom answer	自填答案
 Enter a custom answer	请输入自填答案
+Open or focus terminal	打开或聚焦终端
 Other files are staged. Unstage them before continuing.	还有其他文件已暂存，请先取消暂存。
 Ours	当前版本
+PROD	生产
 Parents	父提交
+Paste blocked. Remove control characters or use a smaller selection.	已阻止粘贴，请移除控制字符或缩短所选内容。
+Paste multiple lines into this terminal?	将多行内容粘贴到此终端？
+Pasting may immediately run commands.	粘贴后可能立即执行命令。
 Pick	保留
 Prepare commit message	准备提交信息
+Preview one-way sync	预览单向同步
 Previous Conflict	上一个冲突
 Previous File	上一个文件
+Project alias	项目别名
+Project authorization	项目授权
+Project diagnostics	项目诊断
+Project diagnostics enabled	已启用项目诊断
+Project diagnostics revoked	已撤销项目诊断授权
 Publication check uses local remote-tracking refs only.	发布状态仅根据本地远端跟踪引用判断。
 Push all outgoing commits?	推送此分支所有待推送的提交？
 Push is unavailable in a shared session	协作会话中无法推送
@@ -1226,52 +1303,100 @@ Queue Time	排队时间
 Read Only	只读
 Read commit details	读取提交详情
 Read current revision	读取当前版本
+Read only	只读
 Read remote configuration	读取远端配置
+Read-only diagnostics · changes require approval	只读诊断 · 变更须审批
+Read-only directory	只读目录
 Recent Commit Messages	近期提交信息
+Redact credentials and addresses before saving. Existing files are never replaced.	保存前将隐藏凭据与地址，不覆盖已有文件。
+Redacted logs · project folder	脱敏日志 · 项目子目录
 Refresh comparison revisions	刷新比较版本
 Refresh repository status	刷新仓库状态
 Regular Expression	正则表达式
 Remove from Changelist	移出变更列表
 Rename Changelist…	重命名变更列表…
 Replace conflict markers in the open file. Review the result, then save and stage it separately.	将替换当前文件中的冲突标记。请检查合并结果，再保存并暂存文件。
+Replace this file and verify its contents. Reload and rollback require separate approval.	替换文件并核验内容。重载和回退需另行审批。
 Repository, author, subject or hash…	仓库、作者、提交标题或哈希…
 Repository-relative file or folder…	仓库内的文件或目录…
 Requires a trusted local repository with write access.	仅支持可信且可写的本地仓库。
 Reset Conflict	重置当前冲突
+Reset columns	重置列
 Resolve Conflicts…	解决冲突…
 Resolve all conflicts before applying.	请先解决所有冲突。
 Resolve and stage the conflicts, then right-click a log entry to continue or abort.	解决冲突并暂存后，右键单击日志中的提交以继续或中止。
 Restore this commit	恢复此提交
 Result	合并结果
+Resume Agent requests	恢复智能体请求
+Resumed from	续传起点
+Return to original folder	回到原目录
+Revoke diagnostics for this host in all projects?	撤销所有项目对此主机的诊断授权？
+Revoke project diagnostics	撤销项目诊断授权
 Rewrite local history?	改写本地提交历史？
+Route override	覆盖分组路由
 Run Git hook	运行 Git 钩子
 Run Time	运行时间
+Running jobs	运行中的任务
+SSH and SFTP connected	SSH 与 SFTP 已连接
+SSH authentication failed. Check the host key and account.	SSH 认证失败，请检查主机公钥和账号。
+SSH connected · SFTP unavailable	SSH 已连接 · SFTP 不可用
+SSH connected, SFTP unavailable	SSH 已连接，SFTP 不可用
+SSH diagnostics	SSH 诊断
+SSH disconnected	SSH 已断开
+SSH identity changed. Verify the host before authorizing again.	SSH 身份已变化，请核实主机后重新授权。
+SSH task details	SSH 任务详情
+Same name	同名
+Save a named server with an explicit SSH account first.	请先保存服务器名称并指定 SSH 账号。
+Save changes before configuring project diagnostics.	请先保存修改，再配置项目诊断。
 Save changes in this repository before rebasing.	变基前请保存该仓库中编辑的文件。
+Save copy	保存副本
 Save the selected files and resolve conflicts before continuing.	请先保存所选文件并解决冲突。
+Save the server before configuring project diagnostics.	请先保存服务器，再配置项目诊断。
+Search history	查找历史
+Search stopped. Partial results.	已停止搜索，保留部分结果。
+Search terminal	在终端中搜索
 Select Diff Base	选择比较基准
 Select a commit to see changes	选择要查看更改的提交
 Select an answer	请选择一项
 Select at least one answer	请至少选择一项
 Interactive questions	交互式提问
+Select at least two terminals.	请至少选择两个终端。
 Select changed files first.	请先选择有更改的文件。
+Select differences	仅选差异
+Select eligible	选择所有可传输项
 Select up to 32 linear commits on the current branch, excluding the root.	请选择当前分支上不含根提交的线性历史，最多 32 个提交。
+Server overview	服务器概览
+Service or container	服务或容器
 Shallow clone boundary	已到浅克隆历史边界
+Shared with Agent	已与智能体共享
 Shelve	搁置
 Shelve Selected Changes…	搁置所选更改…
 Shelve selected files?	搁置所选文件？
 Show Merge Base	显示共同基线
 Show Project Diff	查看项目差异
+Show both panes	显示双栏
 Show in Repository Log	在仓库日志中显示
 Side by Side	并排
 Some files could not be compared	部分文件无法比较
+Source newer	源文件较新
 Stage Changelist	暂存此列表
 Stage all changes in these files?	暂存这些文件中的全部更改？
 Stage all resolutions and remove unrelated changes first.	请先暂存所有解决结果，并移除无关的暂存项。
 Stage files before committing a changelist.	提交变更列表前请先暂存文件。
 Staged changes check failed. Review whitespace and conflict markers.	已暂存更改检查失败，请检查空白和冲突标记。
 Staging Area	暂存区
+Stale	已过期
 Start Rebase	开始变基
+Started · verify state	已启动 · 待核实
+Starting directory	起始目录
+Swap panes	交换两栏
 Synchronize Scrolling	同步滚动
+System diagnostics only	仅系统诊断
+System information unavailable	无法读取系统信息
+System only	仅系统信息
+Take over · pause Agent	接手 · 暂停智能体
+Text only · validate the service separately	仅检查文本 · 需另行验证服务
+The local listening port is unavailable.	本地监听端口不可用。
 The rebase plan is invalid or out of date.	变基计划无效或已过期。
 The repository or selection changed. Check the selected files and try again.	仓库或选择已变化，请核对所选文件后重试。
 The repository, branch or remote changed. Push cancelled.	仓库、分支或远端已变更，已取消推送。
@@ -2887,13 +3012,26 @@ The staged resolutions will be committed.	将提交已暂存的冲突解决结�
 The upstream is missing, changed or has diverged.	上游分支缺失、已变更或已分叉。
 Theirs	传入版本
 This branch is protected.	此分支受保护。
+This conversation	当前对话
+This folder	当前目录
+This listening port is already used by another tunnel.	其他隧道已占用此监听端口。
 This push will not set an upstream. Use Publish to set one.	这次推送不会设置上游分支。可通过“发布”设置上游。
 This rebase was started elsewhere or its state changed.	变基由其他操作发起，或其状态已变化。
+This target already exists in this group. Use a different name or edit the existing server.	组内已有相同目标，请修改名称或编辑已有服务器。
 Toggle Soft Wrap	切换自动换行
 Topological Order	拓扑顺序
+Type	类型
+Undated lines skipped	已跳过无时间戳的行
+Unreadable item skipped	已跳过无法读取的项
 Unrecognized conflict markers. Resolve this file manually.	无法识别冲突标记，请手动解决此文件的冲突。
 Update staged files	更新暂存文件
 Update the index	更新暂存区
+Use an absolute Linux path without traversal or controls.	请使用 Linux 绝对路径，不能包含目录跳转或控制字符。
+Use local time for timestamps without a time zone.	无时区的时间戳按本地时间处理。
+Verified servers	已验证服务器
+Verify and authorize	验证并授权
+Verify the SSH identity before granting access.	请先验证 SSH 身份，再授权。
+Verifying SSH identity…	正在验证 SSH 身份…
 Waiting for build synchronization.	正在等待构建工具同步。
 Unresolved classpath entries	未解析的类路径条目
 Unresolved module	未解析的模块

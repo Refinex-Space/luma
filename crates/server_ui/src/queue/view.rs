@@ -1,8 +1,6 @@
 use super::*;
 use ui::{ButtonSize, ProgressBar};
 
-const PAGE: usize = 12;
-
 fn display(text: &str) -> String {
     let mut result = String::new();
     for character in text.chars() {
@@ -17,11 +15,23 @@ fn display(text: &str) -> String {
     result
 }
 
-fn path_text(path: &Path) -> String {
-    display(&path.to_string_lossy())
+pub(super) fn path_text(path: &Path) -> String {
+    path.to_str()
+        .map(display)
+        .unwrap_or_else(|| format!("{:?}", path.as_os_str()))
 }
 
-fn bytes(size: u64) -> String {
+pub(super) fn path_at(endpoint: &str, path: &Path) -> String {
+    if cfg!(windows)
+        && endpoint != "local"
+        && let Some(text) = path.to_str()
+    {
+        return display(&text.replace('\\', "/"));
+    }
+    path_text(path)
+}
+
+pub(super) fn bytes(size: u64) -> String {
     if size < 1024 {
         return format!("{size} B");
     }
@@ -35,8 +45,45 @@ fn bytes(size: u64) -> String {
     format!("{size} B")
 }
 
-fn detail(text: impl Into<SharedString>, color: Color) -> Label {
+pub(super) fn detail(text: impl Into<SharedString>, color: Color) -> Label {
     Label::new(text).size(LabelSize::Small).color(color)
+}
+
+pub(super) fn marked(button: Button, selected: bool, tint: TintColor) -> Button {
+    button
+        .toggle_state(selected)
+        .selected_style(ButtonStyle::Tinted(tint))
+        .selected_label_color(Color::Default)
+        .when(selected, |button| {
+            button.start_icon(
+                Icon::new(IconName::Check)
+                    .size(IconSize::Small)
+                    .color(Color::from(tint)),
+            )
+        })
+}
+
+fn summary_line(stats: Vec<String>, replacements: usize) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .flex_wrap()
+        .gap_2()
+        .child(detail(stats.join(" · "), Color::Muted))
+        .when(replacements > 0, |line| {
+            line.child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Icon::new(IconName::Warning)
+                            .size(IconSize::Small)
+                            .color(Color::Warning),
+                    )
+                    .child(detail(
+                        format!("{} {replacements}", t("Files to replace")),
+                        Color::Warning,
+                    )),
+            )
+        })
 }
 
 fn skip_reason(reason: Skip) -> &'static str {
@@ -45,11 +92,12 @@ fn skip_reason(reason: Skip) -> &'static str {
         Skip::Exists => t("Existing file skipped"),
         Skip::TypeMismatch => t("Type mismatch skipped"),
         Skip::Special => t("Link or special file skipped"),
-        Skip::Unreadable => t("Unreadable folder skipped"),
+        Skip::Unreadable => t("Unreadable item skipped"),
+        Skip::Excluded => t("Excluded"),
     }
 }
 
-fn outcome(outcome: &Outcome) -> (&'static str, Color) {
+pub(super) fn outcome(outcome: &Outcome) -> (&'static str, Color) {
     match outcome {
         Outcome::Verified => (t("Content verified"), Color::Success),
         Outcome::Written => (t("Write confirmed"), Color::Success),
@@ -232,7 +280,7 @@ impl Queue {
         let mut source = job
             .roots
             .first()
-            .map(|entry| path_text(&entry.path))
+            .map(|entry| path_at(&job.origin, &entry.path))
             .unwrap_or_default();
         if job.roots.len() > 1 {
             source.push_str(&format!(" +{}", job.roots.len() - 1));
@@ -246,17 +294,17 @@ impl Queue {
         } else {
             &job.folder
         };
-        format!("{source} → {}", path_text(target))
+        format!("{source} → {}", path_at(&job.destination, target))
     }
 
-    fn button(
+    pub(super) fn button(
         &self,
         label: &'static str,
         callback: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Button {
         let handle = self.handle.clone();
         Button::new(label, label)
-            .size(ButtonSize::Compact)
+            .size(ButtonSize::Default)
             .label_size(LabelSize::Small)
             .on_click(move |_, window, cx| {
                 handle
@@ -268,96 +316,157 @@ impl Queue {
             })
     }
 
-    fn scan_button(
-        &self,
-        job: &Job,
-        label: &'static str,
-        selected: bool,
-        options: Options,
-    ) -> Button {
+    fn scan_button(&self, job: &Job, label: &'static str, options: Options) -> Button {
         let id = job.id;
-        self.button(label, move |queue, _, cx| queue.scan(id, options, cx))
-            .toggle_state(selected)
+        let revision = job.revision;
+        self.button(label, move |queue, _, cx| {
+            if queue
+                .jobs
+                .iter()
+                .any(|job| job.id == id && job.revision == revision && job.options != options)
+            {
+                queue.scan(id, options, cx);
+            }
+        })
     }
 
     fn preview_options(&self, job: &Job) -> AnyElement {
         let options = job.options;
         let id = job.id;
-        let mut buttons = h_flex().flex_wrap().gap_1();
-        if matches!(job.roots.as_slice(), [root] if root.kind == Kind::Directory) {
-            buttons = buttons.child(self.scan_button(
-                job,
-                t("Folder contents only"),
-                options.contents_only,
-                Options {
-                    contents_only: !options.contents_only,
-                    ..options
-                },
-            ));
-        }
-        if job.summary.conflicts > 0 {
-            buttons = buttons.child(detail(t("Conflicts"), Color::Muted));
+        let revision = job.revision;
+        let mut buttons = h_flex().w_full().min_w_0().flex_wrap().gap_2();
+        let show_conflicts =
+            job.summary.conflicts > 0 || options.compare || options.conflict != Conflict::Skip;
+        if show_conflicts {
+            let mut policy = h_flex()
+                .flex_wrap()
+                .gap_1()
+                .child(detail(t("Conflicts"), Color::Muted));
             for (conflict, label) in [
                 (Conflict::Skip, t("Skip")),
                 (Conflict::KeepBoth, t("Keep both")),
                 (Conflict::Replace, t("Replace")),
             ] {
-                buttons = buttons.child(self.scan_button(
-                    job,
-                    label,
+                let tint = if conflict == Conflict::Replace {
+                    TintColor::Warning
+                } else {
+                    TintColor::Accent
+                };
+                policy = policy.child(marked(
+                    self.scan_button(
+                        job,
+                        label,
+                        Options {
+                            conflict,
+                            ..options
+                        },
+                    ),
                     options.conflict == conflict,
-                    Options {
-                        conflict,
-                        ..options
-                    },
+                    tint,
                 ));
             }
-            if options.conflict != Conflict::KeepBoth {
-                buttons = buttons.child(self.scan_button(
+            buttons = buttons.child(policy);
+        }
+        if matches!(job.roots.as_slice(), [root] if root.kind == Kind::Directory) {
+            buttons = buttons.child(marked(
+                self.scan_button(
+                    job,
+                    t("Folder contents only"),
+                    Options {
+                        contents_only: !options.contents_only,
+                        ..options
+                    },
+                ),
+                options.contents_only,
+                TintColor::Accent,
+            ));
+        }
+        if show_conflicts && options.conflict != Conflict::KeepBoth {
+            buttons = buttons.child(marked(
+                self.scan_button(
                     job,
                     t("Compare content"),
-                    options.compare,
                     Options {
                         compare: !options.compare,
                         ..options
                     },
-                ));
-            }
+                ),
+                options.compare,
+                TintColor::Accent,
+            ));
         }
-        if job.summary.sensitive > 0 {
+        if job.summary.conflicts > 0 && (!options.compare || options.conflict != Conflict::Replace)
+        {
             buttons = buttons.child(
                 self.scan_button(
                     job,
+                    t("Preview one-way sync"),
+                    Options {
+                        compare: true,
+                        conflict: Conflict::Replace,
+                        ..options
+                    },
+                )
+                .start_icon(Icon::new(IconName::Diff).size(IconSize::Small)),
+            );
+        }
+        if job.summary.sensitive > 0 {
+            buttons = buttons.child(marked(
+                self.scan_button(
+                    job,
                     t("Include sensitive files"),
-                    options.include_sensitive,
                     Options {
                         include_sensitive: !options.include_sensitive,
                         ..options
                     },
                 )
                 .color(Color::Warning),
-            );
+                options.include_sensitive,
+                TintColor::Warning,
+            ));
         }
         buttons
-            .child(
+            .child(marked(
                 self.button(t("Save recovery record"), move |queue, _, _| {
-                    if let Some(job) = queue.jobs.iter_mut().find(|job| job.id == id) {
+                    if let Some(job) = queue.jobs.iter_mut().find(|job| {
+                        job.id == id && job.revision == revision && job.stage == Stage::Preview
+                    }) {
                         job.recovery = !job.recovery;
+                        job.revision = job.revision.wrapping_add(1);
                     }
-                })
-                .toggle_state(job.recovery),
-            )
+                }),
+                job.recovery,
+                TintColor::Accent,
+            ))
             .into_any_element()
     }
 
     fn actions(&self, job: &Job, view: EntityId, standalone: bool) -> AnyElement {
         let id = job.id;
-        let mut actions = h_flex().flex_wrap().gap_1();
+        let mut actions = h_flex().w_full().flex_wrap().gap_2();
+        let warning = job.summary.replaced > 0 || job.summary.selected_sensitive > 0;
         let confirm = |label| {
             self.button(label, move |queue, window, cx| {
                 queue.confirm(id, window, cx)
             })
-            .style(ButtonStyle::Filled)
+            .style(ButtonStyle::Tinted(if warning {
+                TintColor::Warning
+            } else {
+                TintColor::Accent
+            }))
+            .start_icon(
+                Icon::new(if warning {
+                    IconName::Warning
+                } else {
+                    IconName::PlayOutlined
+                })
+                .size(IconSize::Small)
+                .color(if warning {
+                    Color::Warning
+                } else {
+                    Color::Accent
+                }),
+            )
         };
         let control = job.control.clone();
         let dismiss = self.button(t("Cancel"), move |queue, _, cx| queue.remove(id, cx));
@@ -373,7 +482,18 @@ impl Queue {
                 actions = actions.child(self.button(t("Cancel"), move |_, _, _| control.cancel()));
             }
             Stage::Preview => {
-                actions = actions.child(confirm(t("Confirm transfer"))).child(dismiss);
+                actions = actions
+                    .child(
+                        confirm(t("Confirm transfer")).disabled(
+                            job.summary.selected == 0
+                                || job
+                                    .plan
+                                    .as_ref()
+                                    .and_then(|plan| plan.available)
+                                    .is_some_and(|space| space < job.summary.selected_bytes),
+                        ),
+                    )
+                    .child(dismiss);
             }
             Stage::ScanFailed => {
                 let options = job.options;
@@ -381,7 +501,6 @@ impl Queue {
                     actions = actions.child(self.scan_button(
                         job,
                         t("Keep both"),
-                        false,
                         Options {
                             conflict: Conflict::KeepBoth,
                             ..options
@@ -402,18 +521,25 @@ impl Queue {
                         }));
                 }
                 if job.summary.remaining + job.summary.failed > 0 && job.batch.is_some() {
-                    let label = if job.batch.as_ref().is_some_and(|batch| batch.restored) {
-                        t("Review and resume")
-                    } else if job.summary.remaining > 0 {
-                        t("Resume")
-                    } else {
-                        t("Retry failed")
-                    };
-                    actions = actions.child(confirm(label)).child(
-                        self.button(t("Cancel"), move |queue, _, cx| {
-                            queue.run(id, Operation::Cancel, cx)
-                        }),
-                    );
+                    if job.summary.remaining > 0 {
+                        let label = if job.batch.as_ref().is_some_and(|batch| batch.restored) {
+                            t("Review and resume")
+                        } else {
+                            t("Resume")
+                        };
+                        actions = actions.child(confirm(label));
+                    }
+                    if job.summary.failed > 0 {
+                        actions = actions.child(self.button(
+                            t("Retry failed"),
+                            move |queue, window, cx| {
+                                queue.confirm_operation(id, Operation::RetryFailed, window, cx);
+                            },
+                        ));
+                    }
+                    actions = actions.child(self.button(t("Cancel"), move |queue, _, cx| {
+                        queue.run(id, Operation::Cancel, cx)
+                    }));
                 }
                 if !standalone {
                     let destination = job.destination.clone();
@@ -454,122 +580,18 @@ impl Queue {
                         job.details = !job.details;
                     }
                 })
-                .toggle_state(job.details),
+                .aria_expanded(job.details)
+                .start_icon(
+                    Icon::new(if job.details {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(IconSize::Small),
+                ),
             );
         }
         actions.into_any_element()
-    }
-
-    fn details(&self, job: &Job, batch: &Batch) -> AnyElement {
-        let id = job.id;
-        let mut details = v_flex().gap_1().pt_1();
-        let mut pager = h_flex().flex_wrap().gap_1();
-        let mut count = batch.results.len();
-        if job.summary.review_rows > 0 {
-            pager = pager.child(
-                self.button(t("Items to review"), move |queue, _, _| {
-                    if let Some(job) = queue.jobs.iter_mut().find(|job| job.id == id) {
-                        job.review_only = !job.review_only;
-                        job.page = 0;
-                    }
-                })
-                .toggle_state(job.review_only),
-            );
-            if job.review_only {
-                count = job.summary.review_rows;
-            }
-        }
-        if count > PAGE {
-            let pages = count.div_ceil(PAGE);
-            pager = pager
-                .child(
-                    self.button(t("Previous"), move |queue, _, _| {
-                        if let Some(job) = queue.jobs.iter_mut().find(|job| job.id == id) {
-                            job.page = job.page.saturating_sub(1);
-                        }
-                    })
-                    .disabled(job.page == 0),
-                )
-                .child(detail(format!("{} / {pages}", job.page + 1), Color::Muted))
-                .child(
-                    self.button(t("Next"), move |queue, _, _| {
-                        if let Some(job) = queue.jobs.iter_mut().find(|job| job.id == id) {
-                            job.page = (job.page + 1).min(pages - 1);
-                        }
-                    })
-                    .disabled(job.page + 1 >= pages),
-                );
-        }
-        details = details.child(pager);
-        for (index, (item, row)) in batch
-            .plan
-            .items
-            .iter()
-            .zip(&batch.results)
-            .enumerate()
-            .filter(|(_, (item, row))| !job.review_only || needs_review(item, row))
-            .skip(job.page * PAGE)
-            .take(PAGE)
-        {
-            let (status, color) = match item.same {
-                Some(true) => (t("Identical · skipped"), Color::Muted),
-                Some(false) if job.stage == Stage::Preview => {
-                    (t("Different content"), Color::Warning)
-                }
-                _ if job.stage == Stage::Preview
-                    && item.skip.is_none()
-                    && item.existing.is_some() =>
-                {
-                    if item.source.kind == Kind::Directory {
-                        (t("Merge folder"), Color::Muted)
-                    } else {
-                        (t("Replace"), Color::Warning)
-                    }
-                }
-                _ => outcome(&row.outcome),
-            };
-            let mut description = format!(
-                "{} → {}",
-                path_text(&item.source.path),
-                path_text(&item.target)
-            );
-            if let Some(path) = row.temporary(item) {
-                description.push_str(&format!("\n{} · {}", t("Temporary file"), path_text(&path)));
-            }
-            for path in row.retained_temporaries(item) {
-                description.push_str(&format!(
-                    "\n{} · {}",
-                    t("Previous temporary file"),
-                    path_text(&path)
-                ));
-            }
-            let name = item
-                .target
-                .file_name()
-                .map(|name| display(&name.to_string_lossy()))
-                .unwrap_or_default();
-            details = details.child(
-                v_flex()
-                    .id(("transfer-detail", index))
-                    .gap_0p5()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(detail(name, Color::Default).truncate_middle()),
-                            )
-                            .child(detail(status, color)),
-                    )
-                    .child(detail(description, Color::Muted))
-                    .when_some(row.error.as_ref(), |view, error| {
-                        view.child(detail(t(error).to_owned(), Color::Error))
-                    }),
-            );
-        }
-        details.into_any_element()
     }
 
     fn row(&self, job: &Job, view: EntityId, standalone: bool, cx: &App) -> AnyElement {
@@ -607,13 +629,17 @@ impl Queue {
                             "{count} {}",
                             if count == 1 { t("item") } else { t("items") }
                         ),
-                        bytes(plan.bytes),
+                        format!(
+                            "{} {} · {}",
+                            t("Selected"),
+                            summary.selected,
+                            bytes(summary.selected_bytes)
+                        ),
                     ];
                     for (number, label) in [
                         (summary.conflicts, t("Conflicts")),
                         (summary.skipped, t("Skipped")),
                         (summary.sensitive, t("Sensitive")),
-                        (summary.replaced, t("Files to replace")),
                     ] {
                         if number > 0 {
                             stats.push(format!("{label} {number}"));
@@ -622,12 +648,21 @@ impl Queue {
                     if let Some(available) = plan.available {
                         stats.push(format!("{} {}", t("Available"), bytes(available)));
                     }
-                    row = row.child(detail(stats.join(" · "), Color::Muted));
-                    if plan.available.is_some_and(|space| space < plan.bytes) {
+                    row = row.child(summary_line(stats, summary.replaced));
+                    if plan
+                        .available
+                        .is_some_and(|space| space < summary.selected_bytes)
+                    {
                         row =
                             row.child(detail(t("Not enough space for all files"), Color::Warning));
                     }
                     row = row.child(self.preview_options(job));
+                    if job.options.compare && job.options.conflict == Conflict::Replace {
+                        row = row.child(detail(
+                            t("One-way sync · Destination-only files are kept."),
+                            Color::Muted,
+                        ));
+                    }
                 }
                 Stage::Running => {
                     let confirmed = job.control.confirmed.load(Ordering::Relaxed);
@@ -640,8 +675,35 @@ impl Queue {
                         ));
                     }
                     if let Some(item) = plan.items.get(job.control.index.load(Ordering::Relaxed)) {
-                        row = row
-                            .child(detail(path_text(&item.target), Color::Muted).truncate_middle());
+                        let confirmed = job
+                            .control
+                            .file_confirmed
+                            .load(Ordering::Relaxed)
+                            .min(item.source.size);
+                        row = row.child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        detail(
+                                            path_at(&job.destination, &item.target),
+                                            Color::Muted,
+                                        )
+                                        .truncate_middle(),
+                                    ),
+                                )
+                                .when(item.source.kind == Kind::File, |line| {
+                                    line.child(detail(
+                                        format!(
+                                            "{} / {}",
+                                            bytes(confirmed),
+                                            bytes(item.source.size)
+                                        ),
+                                        Color::Muted,
+                                    ))
+                                }),
+                        );
                     }
                     row = row.child(detail(job.progress(plan), Color::Muted));
                 }
@@ -651,7 +713,7 @@ impl Queue {
                             "{count} {}",
                             if count == 1 { t("item") } else { t("items") }
                         ),
-                        bytes(summary.bytes),
+                        format!("{} / {}", bytes(summary.bytes), bytes(plan.bytes)),
                     ];
                     for (number, label) in [
                         (summary.written, t("Write confirmed")),
@@ -666,7 +728,10 @@ impl Queue {
                             results.push(format!("{label} {number}"));
                         }
                     }
-                    row = row.child(detail(results.join(" · "), Color::Muted));
+                    if summary.resumed > 0 {
+                        results.push(format!("{} {}", t("Resumed from"), bytes(summary.resumed)));
+                    }
+                    row = row.child(summary_line(results, summary.replaced));
                     if summary.retained > 0 {
                         row = row.child(detail(
                             format!("{} · {}", t("Review previous temporary files in Details before removing them."), summary.retained),
@@ -704,7 +769,7 @@ impl Queue {
         if job.details
             && let Some(batch) = &job.batch
         {
-            row = row.child(self.details(job, batch));
+            row = row.child(self.details(job, batch, standalone, cx));
         }
         row.into_any_element()
     }

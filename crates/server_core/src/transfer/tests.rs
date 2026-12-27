@@ -1,3 +1,7 @@
+#[cfg(unix)]
+#[path = "linux.rs"]
+mod linux;
+
 use super::*;
 use std::fs;
 
@@ -240,7 +244,12 @@ async fn pause_restore_and_verify_contiguous_offset() -> Result<()> {
     drop(batch);
     let mut batch = fixture.recover().await?;
     assert!(batch.confirmed() >= BLOCK as u64);
+    let resumed = batch.confirmed();
     fixture.run(&mut batch).await?;
+    assert_eq!(
+        batch.results.first().context("resumed")?.resumed_at,
+        resumed
+    );
     assert_eq!(
         fs::read(fixture.source.join("large.bin"))?,
         fs::read(fixture.target.join("large.bin"))?
@@ -312,6 +321,7 @@ async fn lost_commit_acknowledgement_is_reconciled_without_replay() -> Result<()
         owned: true,
         identity: None,
         confirmed: item.source.size,
+        resumed_at: 0,
         digest: Some(hex::encode(Sha256::digest(payload))),
         error: None,
     };
@@ -1173,5 +1183,150 @@ async fn compare_sequential_and_windowed_reads_at_fixed_latency() -> Result<()> 
             hex::encode(Sha256::digest(&bytes)),
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn preflight_checks_shared_privacy_policy_on_both_sides() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.source.join("report.txt"), b"fixture")?;
+    fs::write(fixture.source.join("auth.json"), b"fixture")?;
+    let plan = fixture.contents(Conflict::Skip).await?;
+    let auth = plan
+        .plan
+        .items
+        .iter()
+        .find(|item| item.source.path.ends_with("auth.json"))
+        .context("auth entry")?;
+    assert_eq!(auth.skip, Some(Skip::Sensitive));
+
+    let private_folder = fixture.target.join(".kube");
+    fs::create_dir(&private_folder)?;
+    let plan = Plan::scan(
+        &fixture.local,
+        vec![current(&fixture.local, &fixture.source.join("report.txt")).await?],
+        &fixture.local,
+        private_folder,
+        Options::default(),
+        &Control::default(),
+    )
+    .await?;
+    assert_eq!(
+        plan.items.first().context("report")?.skip,
+        Some(Skip::Sensitive)
+    );
+    assert_eq!(plan.bytes, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_different_source_with_the_preview_timestamp_requires_new_review() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let source = fixture.source.join("notes");
+    let target = fixture.target.join("notes");
+    fs::write(&source, b"new")?;
+    fs::write(&target, b"old")?;
+    let timestamp = fs::metadata(&source)?.modified()?;
+    let mut batch = fixture
+        .plan(Options {
+            conflict: Conflict::Replace,
+            contents_only: true,
+            compare: true,
+            ..Options::default()
+        })
+        .await?;
+    fs::write(&source, b"bad")?;
+    fs::File::options()
+        .write(true)
+        .open(&source)?
+        .set_modified(timestamp)?;
+    fixture.run(&mut batch).await?;
+    assert_eq!(fs::read(&target)?, b"old");
+    assert_eq!(
+        batch.results.first().context("result")?.outcome,
+        Outcome::Failed
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn selected_differences_preserve_ancestors_exclusions_and_recovery() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for folder in [&fixture.source, &fixture.target] {
+        fs::create_dir_all(folder.join("nested"))?;
+        fs::write(folder.join("same"), b"same")?;
+    }
+    fs::write(fixture.source.join("nested/one"), b"one")?;
+    fs::write(fixture.source.join("nested/two"), b"two")?;
+    fs::write(fixture.source.join("auth.json"), b"private")?;
+    fs::write(fixture.target.join("destination-only"), b"keep")?;
+    let options = Options {
+        conflict: Conflict::Replace,
+        compare: true,
+        contents_only: true,
+        ..Default::default()
+    };
+    let mut batch = fixture.plan(options).await?;
+    let index = |path: &str| {
+        batch
+            .plan
+            .items
+            .iter()
+            .position(|item| item.source.path == fixture.source.join(path))
+            .context("item")
+    };
+    let folder = index("nested")?;
+    let one = index("nested/one")?;
+    let two = index("nested/two")?;
+    let same = index("same")?;
+    let private = index("auth.json")?;
+    let mut selection = Selection::new(&batch.plan);
+    selection.differences(&batch.plan)?;
+    assert!(selection.includes(one) && selection.includes(two) && selection.includes(folder));
+    assert!(!selection.includes(same));
+    assert!(selection.set(&batch.plan, private, true).is_err());
+    selection.set(&batch.plan, folder, false)?;
+    assert!(!selection.includes(one) && !selection.includes(two));
+    selection.set(&batch.plan, two, true)?;
+    assert!(selection.includes(folder) && selection.includes(two) && !selection.includes(one));
+    let mut other = fixture.plan(options).await?;
+    assert!(other.restrict(&selection).is_err());
+    batch.restrict(&selection)?;
+    assert_eq!(batch.plan.bytes, 3);
+    fixture.run(&mut batch).await?;
+    assert!(batch.restrict(&selection).is_err());
+    drop(batch);
+    let mut restored = fixture.recover().await?;
+    assert_eq!(
+        restored.results.get(one).context("one")?.outcome,
+        Outcome::Skipped(Skip::Excluded)
+    );
+    fixture.run(&mut restored).await?;
+    assert!(!fixture.target.join("nested/one").exists());
+    assert_eq!(fs::read(fixture.target.join("nested/two"))?, b"two");
+    assert_eq!(fs::read(fixture.target.join("destination-only"))?, b"keep");
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_failed_does_not_start_pending_or_unknown_items() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for name in ["failed", "unknown", "pending"] {
+        fs::write(fixture.source.join(name), name)?;
+    }
+    let mut batch = fixture.contents(Conflict::Skip).await?;
+    for (item, result) in batch.plan.items.iter().zip(&mut batch.results) {
+        if item.target.ends_with("failed") {
+            result.outcome = Outcome::Failed;
+        } else if item.target.ends_with("unknown") {
+            result.outcome = Outcome::Check;
+        }
+    }
+    batch
+        .retry_failed(&fixture.local, &fixture.local, None, &Control::default())
+        .await?;
+    assert!(fixture.target.join("failed").is_file());
+    assert!(!fixture.target.join("pending").exists());
+    assert!(!fixture.target.join("unknown").exists());
     Ok(())
 }
