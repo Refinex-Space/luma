@@ -894,6 +894,13 @@ impl DisplayMap {
     ) {
         let buffer_ids: Vec<_> = buffer_ids.into_iter().collect();
 
+        // A batch edit emits notifications for every participating buffer.
+        // Synchronizing all excerpts here on every notification is quadratic.
+        // A split diff may still need the corresponding folds on its other side.
+        if self.companion.is_none() && !buffer_ids.iter().any(|id| self.is_buffer_folded(*id)) {
+            return;
+        }
+
         let (self_wrap_snapshot, self_wrap_edits) = self.sync_through_wrap(cx);
 
         Self::with_synced_companion_mut(

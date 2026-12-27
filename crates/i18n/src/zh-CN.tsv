@@ -8207,3 +8207,6 @@ References to the symbol at the cursor	光标所在符号的引用
 Text in the project	项目中的文本
 Find Tool Window	查找工具窗口
 Use a project-relative file mask	文件掩码请使用项目相对路径
+Indexing symbols…	正在索引符号…
+Indexing symbols {done}/{total}	正在索引符号 {done}/{total}
+Declaration changed. Search again.	声明已变动，请重新搜索。

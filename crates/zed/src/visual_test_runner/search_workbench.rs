@@ -125,6 +125,7 @@ pub(super) fn preview(
         app_state.languages.set_theme(cx.theme().clone());
         trusted_worktrees::init(Default::default(), cx);
         file_finder::init_search_everywhere(cx, command_palette::searchable_command_name);
+        project_symbols::init_with_search(cx, Some(|| Box::new(zed_actions::search::FindSymbol)));
         cx.bind_keys(settings::KeymapFile::load_asset_allow_partial_failure(
             "keymaps/default-macos.json",
             cx,
@@ -207,6 +208,27 @@ pub(super) fn preview(
         })
     };
     shot("01-editor", cx)?;
+    press("cmd-t", cx);
+    ensure!(
+        modal(cx)?,
+        "Project symbols shortcut did not open the unified search"
+    );
+    input("summary", cx);
+    shot("01-symbols", cx)?;
+    press("alt-p", cx);
+    shot("01-symbol-preview", cx)?;
+    press("enter", cx);
+    let destination = workspace.read_with(cx, |workspace, cx| workspace.active_project_path(cx));
+    ensure!(
+        destination.is_some_and(|path| path.path.as_unix_str() == "src/summary.rs"),
+        "Did not navigate to the unopened symbol"
+    );
+    shot("01-symbol-jump", cx)?;
+    press("cmd-w", cx);
+    cx.dispatch_action(handle.into(), zed_actions::search::FindClass);
+    input("Inv", cx);
+    shot("01-classes", cx)?;
+    press("escape", cx);
     cx.simulate_click(
         handle.into(),
         point(px(width - 47.), px(17.)),

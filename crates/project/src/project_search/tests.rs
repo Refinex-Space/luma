@@ -115,6 +115,28 @@ async fn missing_file_does_not_hide_other_matches(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn literal_candidates_do_not_depend_on_stale_sizes_or_utf8_chunk_boundaries(
+    cx: &mut TestAppContext,
+) {
+    let (fs, project) = test_project(cx).await;
+    fs.pause_events();
+    fs.insert_file(
+        util::path!("/project/one.txt"),
+        format!("{}éX", "a".repeat(8 * 1024 - 1)).into_bytes(),
+    )
+    .await;
+    fs.insert_file(
+        util::path!("/project/two.txt"),
+        format!("{}界x", "b".repeat(64 * 1024 - 1)).into_bytes(),
+    )
+    .await;
+    let results = project.update(cx, |project, cx| project.search(query(), cx));
+    assert_eq!(collect_counts(&results.rx).await, (2, 0));
+    assert!(!results.incomplete());
+    fs.unpause_events_and_flush();
+}
+
+#[gpui::test]
 async fn missing_file_after_candidate_scan_is_not_a_new_buffer(cx: &mut TestAppContext) {
     let (_, project) = test_project(cx).await;
     let (buffer_store, worktree_id) = project.read_with(cx, |project, cx| {

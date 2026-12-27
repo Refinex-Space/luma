@@ -1940,6 +1940,17 @@ impl Editor {
         Self::new(EditorMode::full(), buffer, project, window, cx)
     }
 
+    /// Bind an existing transaction to the first selection of a new results
+    /// editor. There was no visible caret before the batch started.
+    pub fn record_initial_transaction(&mut self, transaction: TransactionId) {
+        let selection = self.selections.disjoint_anchors_arc();
+        self.selection_history
+            .insert_transaction(transaction, selection.clone(), None);
+        if let Some(entry) = self.selection_history.transaction_mut(transaction) {
+            entry.redo = Some(selection);
+        }
+    }
+
     pub fn clone(&self, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut clone = Self::new(
             self.mode.clone(),

@@ -13,7 +13,17 @@ Click the magnifying glass beside Settings or press {#kb search::SearchEverywher
 - Type a path and a position, such as `src/lib.rs:42:5`. Use the arrow keys to pick a result. Press `Enter` to open it or `Alt+Enter` to open it on the right.
 - Use the filter to choose which categories appear together. Repeat {#kb search::SearchEverywhere} to toggle the wider search scope. This includes ignored files and external symbols where available.
 
-Class and symbol results depend on language server support and parsed file outlines. Without a running language server, use at least two characters of the name to include declarations in unopened files.
+### Find classes and symbols
+
+Open **Classes** to find a type, or **Symbols** to include functions, methods, fields, and other declarations. The workspace symbol shortcut {#kb project_symbols::Toggle} opens the same symbol list.
+
+- Type an abbreviation such as `BSB` for `BufferSearchBar`.
+- Type `Project::open_buffer` to limit matches to a container. Java names also accept forms such as `app.Order$Item` and `Order#refund`.
+- Turn on **Preview** to check the declaration before opening it. If the declaration changes, run the query again.
+
+Luma indexes local source files in the background, including files you have never opened. You can use results as they arrive. Unsaved edits take precedence over the saved file. Language servers contribute additional symbols when available.
+
+The local index follows the files visible in your project. It skips private files, symbolic links, and files over 8 MiB. It uses supported language outlines and can recognize common Java type and member declarations before the Java extension loads. Trusted local projects can reuse a cache of saved declarations across sessions. Remote projects use open documents and language server results.
 
 ## Find and replace in a file
 

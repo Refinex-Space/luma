@@ -422,6 +422,8 @@ impl SearchEverywhere {
 
     fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selection = self.hits.get(self.selected);
+        let progress = self.index.read(cx).progress();
+        let indexing = self.search.index_pending && progress.building;
         h_flex()
             .flex_none()
             .h_8()
@@ -437,13 +439,29 @@ impl SearchEverywhere {
                     ),
                 )
             })
-            .when(selection.is_some() && self.search.pending(), |footer| {
-                footer.child(
-                    Label::new(ui::t("Searching…"))
-                        .color(Color::Muted)
-                        .size(LabelSize::Small),
-                )
+            .when(indexing, |footer| {
+                let text = if progress.total == 0 {
+                    ui::t("Indexing symbols…").to_owned()
+                } else {
+                    ui::t("Indexing symbols {done}/{total}")
+                        .replace(
+                            "{done}",
+                            &(progress.reused + progress.parsed + progress.skipped).to_string(),
+                        )
+                        .replace("{total}", &progress.total.to_string())
+                };
+                footer.child(Label::new(text).color(Color::Muted).size(LabelSize::Small))
             })
+            .when(
+                selection.is_some() && self.search.pending() && !indexing,
+                |footer| {
+                    footer.child(
+                        Label::new(ui::t("Searching…"))
+                            .color(Color::Muted)
+                            .size(LabelSize::Small),
+                    )
+                },
+            )
             .when(self.truncated && self.tab == Tab::Text, |footer| {
                 footer.child(
                     Label::new(ui::t("More results in Find in Files"))

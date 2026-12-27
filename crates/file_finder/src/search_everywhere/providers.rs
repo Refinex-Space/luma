@@ -6,7 +6,7 @@ use fuzzy_nucleo::{
     match_strings, match_strings_async,
 };
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Window};
-use language::{Anchor, Bias, Buffer, BufferSnapshot, Point, SymbolKind, ToOffset, ToPoint};
+use language::{Anchor, Bias, Buffer, BufferSnapshot, Point, ToOffset, ToPoint};
 use project::{
     Candidates, PathMatchCandidateSet, Project, ProjectPath, Symbol,
     lsp_store::SymbolLocation,
@@ -19,6 +19,7 @@ use crate::{
     FileSearchQuery, parse_file_search_query, project_path_for_search_match,
     should_hide_root_in_entry_path,
 };
+use project::symbol_index::{IndexedSymbol, SymbolQuery, can_navigate};
 
 const ALL_LIMIT: usize = 32;
 const TAB_LIMIT: usize = 300;
@@ -216,6 +217,179 @@ impl SearchEverywhere {
             }));
     }
 
+    pub(super) fn search_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let enabled = |tab| {
+            self.tab == tab || (self.tab == Tab::All && !self.filters.disabled.contains(&tab))
+        };
+        let all_symbols = self.tab == Tab::Symbols;
+        let types = enabled(Tab::Classes) || all_symbols;
+        let members = enabled(Tab::Symbols);
+        let query = self.query.trim().to_owned();
+        if (!types && !members)
+            || (self.tab == Tab::All && (query.is_empty() || query.starts_with('/')))
+        {
+            return;
+        }
+
+        let index = self.index.read(cx);
+        let snapshot = index.snapshot();
+        let building = index.progress().building;
+        let include_ignored = self.filters.include_external;
+        let project = self.project.read(cx);
+        // A dirty document masks its entire on-disk version, including when the
+        // last declaration was removed. A clean open file is useful during warmup.
+        let mut excluded = collections::HashSet::default();
+        let overlays = self
+            .buffers
+            .iter()
+            .filter_map(|buffer| {
+                let path = buffer_path(buffer, cx)?;
+                excluded.insert(path.clone());
+                if !can_navigate(project, &path, include_ignored, cx)
+                    || buffer
+                        .read(cx)
+                        .file()
+                        .is_some_and(|file| file.disk_state().is_deleted() || file.is_private())
+                {
+                    return None;
+                }
+                Some((path, buffer.read(cx).snapshot()))
+            })
+            .collect::<Vec<_>>();
+        let cancelled = self.search.cancelled.clone();
+        let max_results = self.limit();
+        let limit = if self.tab == Tab::All {
+            ALL_LIMIT
+        } else {
+            TAB_LIMIT
+        };
+        self.search.index_generation += 1;
+        let generation = self.search.index_generation;
+        self.search.index_pending = true;
+        self.search.index_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let (matches, live) = cx
+                .background_spawn({
+                    let cancelled = cancelled.clone();
+                    let query = query.clone();
+                    async move {
+                        let matches = snapshot.search(
+                            SymbolQuery {
+                                text: &query,
+                                types,
+                                members,
+                                include_ignored,
+                                limit,
+                                excluded: &excluded,
+                            },
+                            &cancelled,
+                        );
+                        let (qualifier, leaf) = SymbolQuery::parts(&query);
+                        let mut live = Vec::new();
+                        for (path, snapshot) in overlays {
+                            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            let Some(declarations) =
+                                language::buffer_declarations(&snapshot, path.path.as_std_path())
+                                    .log_err()
+                            else {
+                                continue;
+                            };
+                            let source = snapshot.text();
+                            for declaration in declarations {
+                                let is_type = language::is_type_declaration(declaration.kind);
+                                if (is_type && !types)
+                                    || (!is_type && !members)
+                                    || !SymbolQuery::matches_container(
+                                        qualifier,
+                                        &declaration.container,
+                                        &path.path,
+                                    )
+                                {
+                                    continue;
+                                }
+                                let symbol = IndexedSymbol {
+                                    path: path.clone(),
+                                    point: snapshot.offset_to_point_utf16(declaration.range.start),
+                                    name: declaration.name.into(),
+                                    container: declaration.container.into(),
+                                    kind: declaration.kind,
+                                    signature: project::symbol_index::signature(
+                                        &source,
+                                        &declaration.range,
+                                        declaration.kind,
+                                    ),
+                                    range: declaration.range,
+                                };
+                                live.push(Hit {
+                                    tab: if is_type && !all_symbols {
+                                        Tab::Classes
+                                    } else {
+                                        Tab::Symbols
+                                    },
+                                    title: symbol.name.clone(),
+                                    location: SharedString::default(),
+                                    detail: SharedString::default(),
+                                    positions: vec![],
+                                    target: Target::Indexed(symbol),
+                                    rank: (0, 0),
+                                });
+                            }
+                        }
+                        (
+                            matches,
+                            match_symbol_hits(live, leaf, max_results, &cancelled),
+                        )
+                    }
+                })
+                .await;
+            if this
+                .update_in(cx, |this, window, cx| {
+                    if !Arc::ptr_eq(&this.search.cancelled, &cancelled)
+                        || this.search.index_generation != generation
+                    {
+                        return;
+                    }
+                    let project = this.project.read(cx);
+                    let (_, leaf) = SymbolQuery::parts(&query);
+                    let live = live.into_iter().filter_map(|hit| {
+                        let Target::Indexed(symbol) = hit.target else {
+                            return None;
+                        };
+                        indexed_hit(project, symbol, hit.positions, hit.rank, hit.tab, cx)
+                    });
+                    let indexed =
+                        matches
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(ordinal, matched)| {
+                                let symbol = matched.symbol;
+                                let tab =
+                                    if !all_symbols && language::is_type_declaration(symbol.kind) {
+                                        Tab::Classes
+                                    } else {
+                                        Tab::Symbols
+                                    };
+                                if !can_navigate(project, &symbol.path, include_ignored, cx) {
+                                    return None;
+                                }
+                                let rank = (2 + match_quality(&symbol.name, leaf), ordinal);
+                                indexed_hit(project, symbol, matched.positions, rank, tab, cx)
+                            });
+                    let mut hits = live.chain(indexed).collect::<Vec<_>>();
+                    hits.sort_by_key(|hit| hit.rank);
+                    hits.truncate(limit);
+                    this.search.index_pending = building;
+                    this.merge(hits, true, window, cx);
+                })
+                .is_err()
+            {
+                return;
+            }
+        }));
+        cx.notify();
+    }
+
     pub(super) fn search_symbols(
         &mut self,
         query: &str,
@@ -224,67 +398,15 @@ impl SearchEverywhere {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.index.read(cx).prioritize(query);
+        self.search_index(window, cx);
         let project = self.project.clone();
         let include_external = self.filters.include_external;
         let cancelled = self.search.cancelled.clone();
         let max_results = self.limit();
         let query = query.to_owned();
-        let filter = query.rsplit("::").next().unwrap_or(&query).to_owned();
         let all_symbols = self.tab == Tab::Symbols;
-        let category = move |is_type| {
-            if is_type && classes {
-                Some(Tab::Classes)
-            } else if all_symbols || (symbols && !is_type) {
-                Some(Tab::Symbols)
-            } else {
-                None
-            }
-        };
-
-        // Parser outlines are available without any running language server. Only inspect
-        // real editor buffers, not transient buffers loaded by a project text search.
-        if !self.buffers.is_empty() {
-            let snapshots = self
-                .buffers
-                .iter()
-                .filter_map(|buffer| {
-                    let path = buffer_path(buffer, cx)?;
-                    if !include_external && !in_project(project.read(cx), &path, cx) {
-                        return None;
-                    }
-                    let location = location(project.read(cx), &path, cx)?;
-                    Some((buffer.clone(), buffer.read(cx).snapshot(), path, location))
-                })
-                .collect::<Vec<_>>();
-            let filter = filter.clone();
-            let cancelled = cancelled.clone();
-            self.search
-                .tasks
-                .push(cx.spawn_in(window, async move |this, cx| {
-                    let outline = cx
-                        .background_spawn({
-                            let cancelled = cancelled.clone();
-                            async move {
-                                let mut hits = Vec::new();
-                                for (buffer, snapshot, path, location) in snapshots {
-                                    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                                        break;
-                                    }
-                                    collect_outline(
-                                        &mut hits, &snapshot, &buffer, &path, &location, category,
-                                    );
-                                }
-                                match_symbol_hits(hits, &filter, max_results, &cancelled)
-                            }
-                        })
-                        .await;
-                    this.update_in(cx, |this, window, cx| {
-                        this.receive(&cancelled, outline, true, window, cx)
-                    })
-                    .log_err();
-                }));
-        }
-
+        let members = symbols;
         self.search
             .tasks
             .push(cx.spawn_in(window, async move |this, cx| {
@@ -305,15 +427,39 @@ impl SearchEverywhere {
                         return;
                     }
                 };
+                let (qualifier, leaf) = SymbolQuery::parts(&query);
                 let hits = project.read_with(cx, |project, cx| {
                     symbols
                         .into_iter()
                         .filter_map(|symbol| {
-                            let tab = category(is_type_symbol(symbol.kind))?;
+                            let is_type = language::is_type_declaration(symbol.kind);
+                            let tab = if is_type && classes {
+                                Tab::Classes
+                            } else if all_symbols || (members && !is_type) {
+                                Tab::Symbols
+                            } else {
+                                return None;
+                            };
+                            if let SymbolLocation::InProject(path) = &symbol.path {
+                                if project
+                                    .get_open_buffer(path, cx)
+                                    .is_some_and(|buffer| buffer.read(cx).is_dirty())
+                                {
+                                    return None;
+                                }
+                                if let Some(container) = symbol.container_name.as_deref()
+                                    && !SymbolQuery::matches_container(
+                                        qualifier, container, &path.path,
+                                    )
+                                {
+                                    return None;
+                                }
+                            }
                             language_hit(project, symbol, tab, include_external, cx)
                         })
                         .collect()
                 });
+                let filter = leaf.to_owned();
                 let matches = cx
                     .background_spawn({
                         let cancelled = cancelled.clone();
@@ -327,14 +473,7 @@ impl SearchEverywhere {
             }));
     }
 
-    pub(super) fn search_text(
-        &mut self,
-        text: bool,
-        classes: bool,
-        symbols: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn search_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text_tab = self.tab == Tab::Text;
         let whole_word = text_tab && self.filters.whole_word;
         let case_sensitive = text_tab && self.filters.case_sensitive;
@@ -375,14 +514,6 @@ impl SearchEverywhere {
         } else {
             TAB_LIMIT
         };
-        let max_results = self.limit();
-        let filter = self.query.trim().to_owned();
-        let all_symbols = self.tab == Tab::Symbols;
-        let opened = self
-            .buffers
-            .iter()
-            .map(|buffer| buffer.entity_id())
-            .collect::<collections::HashSet<_>>();
         let cancelled = self.search.cancelled.clone();
         let project = self.project.clone();
         self.search
@@ -393,10 +524,7 @@ impl SearchEverywhere {
                 let mut results = std::pin::pin!(search.rx.clone().ready_chunks(16));
                 let mut count = 0;
                 let mut truncated = false;
-                let mut symbol_count = 0;
-                let mut inspected = 0;
                 while let Some(batch) = results.next().await {
-                    let mut outlines = Vec::new();
                     let hits = project.read_with(cx, |project, cx| {
                         let mut hits = Vec::new();
                         for item in batch {
@@ -408,17 +536,6 @@ impl SearchEverywhere {
                                     let Some(location) = location(project, &path, cx) else {
                                         continue;
                                     };
-                                    if (classes || symbols) && !opened.contains(&buffer.entity_id())
-                                    {
-                                        outlines.push((
-                                            buffer.clone(),
-                                            path.clone(),
-                                            location.clone(),
-                                        ));
-                                    }
-                                    if !text {
-                                        continue;
-                                    }
                                     let snapshot = buffer.read(cx).snapshot();
                                     for range in ranges {
                                         if count == limit {
@@ -449,66 +566,7 @@ impl SearchEverywhere {
                     {
                         return;
                     }
-                    // Without a server, use the same candidate stream as text search.
-                    // A mention only becomes a symbol when the parser finds a declaration.
-                    if !outlines.is_empty() {
-                        let mut snapshots = Vec::new();
-                        for (buffer, path, location) in outlines {
-                            if inspected >= TAB_LIMIT {
-                                truncated = true;
-                                break;
-                            }
-                            inspected += 1;
-                            buffer
-                                .read_with(cx, |buffer, _| buffer.parsing_idle())
-                                .await;
-                            let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
-                            snapshots.push((buffer, path, location, snapshot));
-                        }
-                        let mut hits = cx
-                            .background_spawn({
-                                let cancelled = cancelled.clone();
-                                let filter = filter.clone();
-                                async move {
-                                    let mut hits = Vec::new();
-                                    for (buffer, path, location, snapshot) in snapshots {
-                                        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                                            break;
-                                        }
-                                        collect_outline(
-                                            &mut hits,
-                                            &snapshot,
-                                            &buffer,
-                                            &path,
-                                            &location,
-                                            |is_type| {
-                                                if is_type && classes {
-                                                    Some(Tab::Classes)
-                                                } else if all_symbols || (symbols && !is_type) {
-                                                    Some(Tab::Symbols)
-                                                } else {
-                                                    None
-                                                }
-                                            },
-                                        );
-                                    }
-                                    match_symbol_hits(hits, &filter, max_results, &cancelled)
-                                }
-                            })
-                            .await;
-                        hits.truncate(limit - symbol_count);
-                        symbol_count += hits.len();
-                        if !hits.is_empty()
-                            && this
-                                .update_in(cx, |this, window, cx| {
-                                    this.receive(&cancelled, hits, false, window, cx);
-                                })
-                                .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    if truncated || symbol_count == limit {
+                    if truncated {
                         break;
                     }
                 }
@@ -593,81 +651,32 @@ fn buffer_path(buffer: &Entity<Buffer>, cx: &App) -> Option<ProjectPath> {
     })
 }
 
-fn in_project(project: &Project, path: &ProjectPath, cx: &App) -> bool {
-    project
-        .worktree_for_id(path.worktree_id, cx)
-        .is_some_and(|tree| tree.read(cx).is_visible())
-        && project
-            .entry_for_path(path, cx)
-            .is_some_and(|entry| !entry.is_ignored)
-}
-
-fn collect_outline(
-    hits: &mut Vec<Hit>,
-    snapshot: &BufferSnapshot,
-    buffer: &Entity<Buffer>,
-    path: &ProjectPath,
-    location: &str,
-    category: impl Fn(bool) -> Option<Tab>,
-) {
-    for item in snapshot.outline(None).items {
-        let Some(range) = item.name_ranges.first() else {
-            continue;
-        };
-        let Some(name) = item.text.get(range.clone()) else {
-            continue;
-        };
-        let node = snapshot.syntax_ancestor(item.selection_range.clone());
-        let is_type = node.is_some_and(|node| is_type_declaration(node.kind()));
-        let Some(tab) = category(is_type) else {
-            continue;
-        };
-        let line = item.selection_range.start.to_point(snapshot).row + 1;
-        hits.push(Hit {
-            tab,
-            title: name.to_owned().into(),
-            detail: format!("{}:{line}", path.path.as_unix_str()).into(),
-            location: format!("{location}:{line}").into(),
-            positions: Vec::new(),
-            target: Target::Buffer {
-                buffer: buffer.clone(),
-                range: item.selection_range,
-            },
-            rank: (0, 0),
-        });
-    }
-}
-
-fn is_type_symbol(kind: SymbolKind) -> bool {
-    matches!(
-        kind,
-        SymbolKind::Class | SymbolKind::Interface | SymbolKind::Struct | SymbolKind::Enum
-    )
-}
-
-fn is_type_declaration(kind: &str) -> bool {
-    matches!(
-        kind,
-        "class_declaration"
-            | "class_definition"
-            | "class_specifier"
-            | "class"
-            | "struct_declaration"
-            | "struct_item"
-            | "struct_specifier"
-            | "struct_definition"
-            | "interface_declaration"
-            | "interface_definition"
-            | "trait_item"
-            | "trait_declaration"
-            | "enum_declaration"
-            | "enum_item"
-            | "enum_specifier"
-            | "record_declaration"
-            | "annotation_type_declaration"
-            | "object_declaration"
-            | "union_item"
-    )
+fn indexed_hit(
+    project: &Project,
+    symbol: IndexedSymbol,
+    positions: Vec<usize>,
+    rank: (u8, usize),
+    tab: Tab,
+    cx: &App,
+) -> Option<Hit> {
+    let path = symbol.path.path.display(project.path_style(cx));
+    let line = symbol.point.row.saturating_add(1);
+    let column = symbol.point.column.saturating_add(1);
+    let detail = if symbol.container.is_empty() {
+        format!("{path}:{line}:{column}")
+    } else {
+        format!("{}  ·  {path}:{line}:{column}", symbol.container)
+    };
+    let location = format!("{}:{line}", location(project, &symbol.path, cx)?);
+    Some(Hit {
+        tab,
+        title: symbol.name.clone(),
+        detail: detail.into(),
+        location: location.into(),
+        positions,
+        target: Target::Indexed(symbol),
+        rank,
+    })
 }
 
 fn language_hit(
@@ -679,7 +688,7 @@ fn language_hit(
 ) -> Option<Hit> {
     let (detail, location) = match &symbol.path {
         SymbolLocation::InProject(path) => {
-            if !include_external && !in_project(project, path, cx) {
+            if !can_navigate(project, path, include_external, cx) {
                 return None;
             }
             (
@@ -696,14 +705,19 @@ fn language_hit(
         }
         _ => return None,
     };
-    let line = symbol.range.start.0.row + 1;
+    let revision = if let SymbolLocation::InProject(path) = &symbol.path {
+        Some(Arc::new(project.entry_for_path(path, cx)?.clone()))
+    } else {
+        None
+    };
+    let line = symbol.range.start.0.row.saturating_add(1);
     Some(Hit {
         tab,
         title: symbol.label.filter_text().to_owned().into(),
         detail: format!("{detail}:{line}").into(),
         location: format!("{location}:{line}").into(),
         positions: vec![],
-        target: Target::Symbol(Arc::new(symbol)),
+        target: Target::Symbol(Arc::new(symbol), revision),
         rank: (0, 0),
     })
 }

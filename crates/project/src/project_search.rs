@@ -885,6 +885,7 @@ impl Worker {
         let mut find_all_matches = pin!(self.find_all_matches_rx.fuse());
         let mut find_first_match = pin!(confirm_contents_will_match_rx.fuse());
         let mut scan_path = pin!(input_paths_rx.fuse());
+        let mut file_start = Vec::new();
 
         loop {
             let handler = RequestHandler {
@@ -906,8 +907,8 @@ impl Worker {
                     handler.handle_find_all_matches(matches).await;
                 },
                 find_first_match = find_first_match.next() => {
-                    if let Some(buffer_with_at_least_one_match) = find_first_match {
-                        handler.handle_find_first_match(buffer_with_at_least_one_match).await;
+                    if let Some(entry) = find_first_match {
+                        handler.handle_find_first_match(entry, &mut file_start).await;
                     }
                 },
                 scan_path = scan_path.next() => {
@@ -977,7 +978,7 @@ impl RequestHandler<'_> {
         _ = report_matches.send((buffer, ranges)).await;
     }
 
-    async fn handle_find_first_match(&self, mut entry: MatchingEntry) {
+    async fn handle_find_first_match(&self, mut entry: MatchingEntry, file_start: &mut Vec<u8>) {
         if self.progress.limit_reached.load(Ordering::Relaxed) {
             return;
         }
@@ -988,8 +989,11 @@ impl RequestHandler<'_> {
                 .context("Trying to query filesystem in remote project search")?;
             let mut file = fs.open_sync(&abs_path).await?;
 
-            let mut file_start = Vec::with_capacity(8 * 1024);
-            (&mut *file).take(8 * 1024).read_to_end(&mut file_start)?;
+            const HEADER_BYTES: usize = 8 * 1024;
+            file_start.clear();
+            (&mut *file)
+                .take(HEADER_BYTES as u64)
+                .read_to_end(file_start)?;
             let (bom_encoding, byte_content) =
                 decode_byte_header(&file_start[..file_start.len().min(FILE_ANALYSIS_BYTES)]);
             if byte_content == ByteContent::Binary {
@@ -999,13 +1003,13 @@ impl RequestHandler<'_> {
 
             let is_plain_utf8 = bom_encoding.is_none()
                 && byte_content == ByteContent::Unknown
-                && is_utf8_prefix(&file_start);
+                && is_utf8_prefix(file_start);
             let encoding = bom_encoding.or(byte_content.encoding());
 
             let first_match = if is_plain_utf8 {
                 match self
                     .query
-                    .detect(&mut Cursor::new(file_start).chain(&mut *file))
+                    .detect(&mut Cursor::new(file_start.as_slice()).chain(&mut *file))
                     .await
                 {
                     Ok(line_hint) => line_hint,

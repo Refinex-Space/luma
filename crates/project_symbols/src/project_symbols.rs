@@ -18,10 +18,20 @@ use workspace::{
 };
 
 pub fn init(cx: &mut App) {
+    init_with_search(cx, None);
+}
+
+/// Retain user bindings for the original picker when an application supplies
+/// a unified symbol search. Standalone hosts still use the LSP picker.
+pub fn init_with_search(cx: &mut App, search: Option<fn() -> Box<dyn gpui::Action>>) {
     cx.observe_new(
-        |workspace: &mut Workspace, _window, _: &mut Context<Workspace>| {
+        move |workspace: &mut Workspace, _window, _: &mut Context<Workspace>| {
             workspace.register_action(
-                |workspace, _: &workspace::ToggleProjectSymbols, window, cx| {
+                move |workspace, _: &workspace::ToggleProjectSymbols, window, cx| {
+                    if let Some(action) = search {
+                        window.dispatch_action(action(), cx);
+                        return;
+                    }
                     let project = workspace.project().clone();
                     let handle = cx.entity().downgrade();
                     workspace.toggle_modal(window, cx, move |window, cx| {

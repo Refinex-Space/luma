@@ -198,28 +198,33 @@ impl FindDialog {
         let query = Arc::new(query);
         self.applying = Some(cx.spawn_in(window, async move |dialog, cx| {
             let result = async {
-                let mut edits = Vec::new();
-                for target in &targets {
-                    let file = &target.file;
-                    let replacements = if operation == Operation::Open {
-                        vec![Arc::<str>::from(""); target.ranges.len()]
-                    } else {
-                        let snapshot = file.snapshot.clone();
-                        let query = query.clone();
+                let executor = cx.background_executor().clone();
+                let concurrency = executor.num_cpus().clamp(1, 8);
+                // Keep the results in path order, but let workers revalidate the next files
+                // while the foreground installs excerpts. Dropping this stream cancels its tasks.
+                let mut prepared = futures::stream::iter(&targets)
+                    .map(|target| {
+                        let snapshot = target.file.snapshot.clone();
                         let ranges = target.ranges.clone();
-                        cx.background_spawn(async move {
-                            prepare_replacements(&snapshot, &query, &ranges).await
-                        })
-                        .await?
-                    };
-                    let ranges = target
-                        .ranges
-                        .iter()
-                        .map(|range| {
-                            file.snapshot.anchor_before(range.start)
-                                ..file.snapshot.anchor_after(range.end)
-                        })
-                        .collect();
+                        let query = query.clone();
+                        let task = executor.spawn(async move {
+                            let replacements = if operation == Operation::Open {
+                                vec![Arc::<str>::from(""); ranges.len()]
+                            } else {
+                                prepare_replacements(&snapshot, &query, &ranges).await?
+                            };
+                            let anchors = ranges
+                                .into_iter()
+                                .map(|range| snapshot.anchor_range_outside(range))
+                                .collect();
+                            anyhow::Ok((anchors, replacements))
+                        });
+                        async move { (&target.file, task.await) }
+                    })
+                    .buffered(concurrency);
+                let mut edits = Vec::new();
+                while let Some((file, prepared)) = prepared.next().await {
+                    let (ranges, replacements) = prepared?;
                     let mapped = excerpts
                         .update(cx, |excerpts, cx| {
                             anyhow::ensure!(
@@ -324,29 +329,28 @@ impl FindDialog {
                 "{readonly}"
             );
         }
-        let editor =
-            cx.new(|cx| Editor::for_multibuffer(excerpts, Some(self.project.clone()), window, cx));
-        if writing {
-            anyhow::ensure!(!editor.read(cx).read_only(cx), "{readonly}");
-            editor.update(cx, |editor, cx| {
-                editor.finalize_last_transaction(cx);
-                editor.transact(window, cx, |editor, _, cx| editor.edit(edits, cx));
-                editor.finalize_last_transaction(cx);
+        let (transaction, highlights) = if writing {
+            anyhow::ensure!(!excerpts.read(cx).read_only(), "{readonly}");
+            // The result view has no selections or display state to preserve yet.
+            // Attach it after committing, so it need not lay out both versions.
+            let transaction = excerpts.update(cx, |excerpts, cx| {
+                excerpts.finalize_last_transaction(cx);
+                excerpts.start_transaction(cx);
+                excerpts.edit(edits, None, cx);
+                let transaction = excerpts.end_transaction(cx);
+                excerpts.finalize_last_transaction(cx);
+                transaction
             });
+            (transaction, Vec::new())
         } else {
-            let ranges = edits
-                .into_iter()
-                .map(|(range, _)| range)
-                .collect::<Vec<_>>();
-            editor.update(cx, |editor, cx| {
-                editor.highlight_background(
-                    HighlightKey::Editor,
-                    &ranges,
-                    |_, theme| theme.colors().search_match_background,
-                    cx,
-                );
-            });
-        }
+            (
+                None,
+                edits
+                    .into_iter()
+                    .map(|(range, _)| range)
+                    .collect::<Vec<_>>(),
+            )
+        };
         if operation == Operation::Selected {
             if let Some(target) = targets.first() {
                 workspace.update(cx, |workspace, cx| {
@@ -369,6 +373,26 @@ impl FindDialog {
             cx.emit(DismissEvent);
             window.defer(cx, move |window, cx| {
                 workspace.update(cx, |workspace, cx| {
+                    let editor = cx.new(|cx| {
+                        let mut editor = Editor::for_multibuffer(
+                            excerpts,
+                            Some(workspace.project().clone()),
+                            window,
+                            cx,
+                        );
+                        if let Some(transaction) = transaction {
+                            editor.record_initial_transaction(transaction);
+                        }
+                        if !highlights.is_empty() {
+                            editor.highlight_background(
+                                HighlightKey::Editor,
+                                &highlights,
+                                |_, theme| theme.colors().search_match_background,
+                                cx,
+                            );
+                        }
+                        editor
+                    });
                     workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
                 });
             });
@@ -415,6 +439,7 @@ async fn prepare_replacements(
     let text = query
         .replacement_requires_context()
         .then(|| snapshot.text());
+    let literal = query.replacement().map(Arc::<str>::from);
     for range in ranges {
         while candidates
             .peek()
@@ -432,7 +457,7 @@ async fn prepare_replacements(
                 .replacement_for(text, range.clone())
                 .map(|value| Arc::<str>::from(value.as_ref()))
         } else {
-            query.replacement().map(Arc::from)
+            literal.clone()
         };
         edits.push(replacement.ok_or_else(|| anyhow::anyhow!(ui::t("Invalid replacement")))?);
     }

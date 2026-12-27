@@ -759,7 +759,7 @@ fn main() {
         outline::init(cx);
         call_hierarchy::init(cx);
         project_bookmarks::init(cx);
-        project_symbols::init(cx);
+        project_symbols::init_with_search(cx, Some(|| Box::new(zed_actions::search::FindSymbol)));
         project_panel::init(cx);
         outline_panel::init(cx);
         tasks_ui::init(cx);

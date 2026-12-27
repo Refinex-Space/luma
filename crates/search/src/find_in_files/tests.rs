@@ -6,11 +6,7 @@ use settings::SettingsStore;
 use util::path;
 use workspace::MultiWorkspace;
 
-async fn setup(
-    cx: &mut TestAppContext,
-    files: serde_json::Value,
-    code: &str,
-) -> (VisualTestContext, Entity<Workspace>, Entity<FindDialog>) {
+fn init(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let settings = SettingsStore::test(cx);
         cx.set_global(settings);
@@ -19,6 +15,14 @@ async fn setup(
         editor::init(cx);
         crate::init(cx);
     });
+}
+
+async fn setup(
+    cx: &mut TestAppContext,
+    files: serde_json::Value,
+    code: &str,
+) -> (VisualTestContext, Entity<Workspace>, Entity<FindDialog>) {
+    init(cx);
     let fs = FakeFs::new(cx.background_executor.clone());
     fs.insert_tree(path!("/sample"), files).await;
     let project = Project::test(fs, [path!("/sample").as_ref()], cx).await;
@@ -93,6 +97,188 @@ fn contents(files: &[Entity<Buffer>], cx: &VisualTestContext) -> Vec<String> {
         .iter()
         .map(|file| file.read_with(cx, |buffer, _| buffer.text()))
         .collect()
+}
+
+#[gpui::test]
+#[ignore = "set LUMA_SEARCH_FIXTURE to an isolated copy of the tracked Luma Rust sources"]
+async fn benchmark_luma_find_replace(cx: &mut TestAppContext) {
+    use gpui::UpdateGlobal;
+    use std::{path::PathBuf, time::Instant};
+
+    let root = PathBuf::from(std::env::var_os("LUMA_SEARCH_FIXTURE").expect("LUMA_SEARCH_FIXTURE"));
+    assert!(root.is_absolute() && root.is_dir() && !root.join(".git").exists());
+    cx.executor().allow_parking();
+    init(cx);
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                // The isolated fixture has no .git directory to exempt it from the scan depth.
+                settings.project.worktree.file_scan_depth = Some(0);
+            });
+        });
+    });
+    let start = Instant::now();
+    let project = Project::test(fs::RealFs::new(None, cx.executor()), [root.as_path()], cx).await;
+    let paths = project.read_with(cx, |project, cx| {
+        project.languages().add(language::rust_lang());
+        let tree = project.visible_worktrees(cx).next().expect("fixture");
+        tree.read(cx)
+            .snapshot()
+            .files(false, 0)
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>()
+    });
+    eprintln!("scan {:?} files={}", start.elapsed(), paths.len());
+    assert!(!paths.is_empty());
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = window
+        .read_with(cx, |multi, _| multi.workspace().clone())
+        .expect("workspace");
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let replacement = "cx.notify_benchmark()";
+    for query in ["fn prepare_replacements", "cx.notify()"] {
+        let replace_all = query == "cx.notify()";
+        let start = Instant::now();
+        cx.dispatch_action(OpenFindInFiles {
+            query: query.into(),
+            replacement: replace_all.then(|| replacement.into()),
+            mask: Some("*.rs".into()),
+            case_sensitive: true,
+            ..Default::default()
+        });
+        let dialog = workspace
+            .read_with(&cx, |workspace, cx| {
+                workspace.active_modal::<FindDialog>(cx)
+            })
+            .expect("find in files");
+        let mut first_result = false;
+        let _subscription = cx.cx.update(|cx| {
+            cx.observe(&dialog, move |dialog, cx| {
+                if !first_result && !dialog.read(cx).results.hits.is_empty() {
+                    first_result = true;
+                    eprintln!("first {query:?} {:?}", start.elapsed());
+                }
+            })
+        });
+        settle(&mut cx);
+        cx.condition(&dialog, |dialog, _| {
+            !matches!(dialog.phase, Phase::Waiting | Phase::Scanning)
+        })
+        .await;
+        let elapsed = start.elapsed();
+        dialog.read_with(&cx, |dialog, _| {
+            assert!(dialog.phase == Phase::Ready, "{:?}", dialog.error);
+            eprintln!(
+                "complete {query:?} {elapsed:?} files={} hits={}",
+                dialog.results.files.len(),
+                dialog.results.hits.len()
+            );
+        });
+        let files = buffers(&dialog, &cx);
+        let original = contents(&files, &cx);
+        if replace_all {
+            run(&dialog, Operation::All, &mut cx);
+            assert!(dialog.read_with(&cx, |dialog, _| dialog.confirming));
+            let start = Instant::now();
+            run(&dialog, Operation::All, &mut cx);
+            cx.condition(&dialog, |dialog, _| dialog.applying.is_none())
+                .await;
+            eprintln!("replace {:?}", start.elapsed());
+            dialog.read_with(&cx, |dialog, _| {
+                assert!(dialog.error.is_none(), "{:?}", dialog.error)
+            });
+            for (buffer, source) in files.iter().zip(&original) {
+                let expected = source.replace(query, replacement);
+                assert!(buffer.read_with(&cx, |buffer, _| buffer.text() == expected));
+            }
+            let editor = workspace
+                .read_with(&cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+                .expect("undoable editor");
+            let start = Instant::now();
+            editor.update_in(&mut cx, |editor, window, cx| {
+                editor.undo(&editor::actions::Undo, window, cx)
+            });
+            settle(&mut cx);
+            eprintln!("undo {:?}", start.elapsed());
+            assert!(contents(&files, &cx) == original);
+        } else {
+            workspace.update_in(&mut cx, |workspace, window, cx| {
+                workspace.hide_modal(window, cx)
+            });
+        }
+        let expected = paths
+            .iter()
+            .filter_map(|path| {
+                let source =
+                    std::fs::read_to_string(root.join(path.as_unix_str())).expect("read source");
+                let count = source.matches(query).count();
+                (count > 0).then_some((path, count))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        dialog.read_with(&cx, |dialog, _| {
+            assert!(!expected.is_empty());
+            assert_eq!(dialog.results.files.len(), expected.len());
+            assert_eq!(dialog.results.hits.len(), expected.values().sum::<usize>());
+            for (file, source) in dialog.results.files.iter().zip(&original) {
+                assert_eq!(
+                    expected.get(&file.key.path),
+                    Some(&source.matches(query).count())
+                );
+                assert!(
+                    std::fs::read_to_string(root.join(file.key.path.as_unix_str()))
+                        .expect("read source")
+                        == *source
+                );
+            }
+        });
+    }
+}
+
+#[gpui::test]
+async fn search_reuses_unchanged_entries_and_refreshes_changed_files(cx: &mut TestAppContext) {
+    let (mut cx, _, dialog) = setup(cx, json!({"one.txt": "word", "two.txt": "word"}), "").await;
+    let (tree, fs) = dialog.read_with(&cx, |dialog, cx| {
+        let project = dialog.project.read(cx);
+        (
+            project.visible_worktrees(cx).next().expect("fixture"),
+            project.fs().as_fake(),
+        )
+    });
+    let original = tree.read_with(&cx, |tree, _| tree.snapshot());
+    fs.pause_events();
+    fs.insert_file(path!("/sample/two.txt"), b"word word".to_vec())
+        .await;
+    dialog.update_in(&mut cx, |dialog, window, cx| {
+        dialog
+            .query
+            .update(cx, |editor, cx| editor.set_text("word", window, cx));
+    });
+    settle(&mut cx);
+    assert_eq!(contents(&buffers(&dialog, &cx), &cx), ["word", "word word"]);
+    let current = tree.read_with(&cx, |tree, _| tree.snapshot());
+    fs.unpause_events_and_flush();
+    let changed = RelPath::from_unix_str("two.txt").expect("path");
+    assert_eq!(current.entry_for_path(changed).expect("updated").size, 9);
+    let unchanged = RelPath::from_unix_str("one.txt").expect("path");
+    assert!(Arc::ptr_eq(
+        &original.entry_for_path(unchanged).expect("original").path,
+        &current.entry_for_path(unchanged).expect("unchanged").path,
+    ));
+}
+
+#[gpui::test]
+async fn cancelling_confirmed_replace_discards_pending_work(cx: &mut TestAppContext) {
+    let (mut cx, _workspace, dialog) = setup(cx, json!({"a.txt":"one","b.txt":"one"}), "one").await;
+    replace(&dialog, "two", &mut cx);
+    let files = buffers(&dialog, &cx);
+    run(&dialog, Operation::All, &mut cx);
+    dialog.update_in(&mut cx, |dialog, window, cx| {
+        dialog.confirm_all(window, cx);
+        assert!(dialog.applying.is_some());
+        dialog.cancel_confirmation(cx);
+    });
+    settle(&mut cx);
+    assert_eq!(contents(&files, &cx), ["one", "one"]);
 }
 
 #[gpui::test]
@@ -195,6 +381,10 @@ async fn excluded_occurrences_captures_and_multifile_undo(cx: &mut TestAppContex
         editor.undo(&editor::actions::Undo, window, cx)
     });
     assert_eq!(contents(&files, &cx), ["甲 item1 item2", "item3"]);
+    editor.update_in(&mut cx, |editor, window, cx| {
+        editor.redo(&editor::actions::Redo, window, cx)
+    });
+    assert_eq!(contents(&files, &cx), ["甲 part1 item2", "part3"]);
 }
 
 #[gpui::test]
@@ -575,5 +765,51 @@ fn desktop_search_shortcuts_resolve_in_editor_and_modal_contexts(cx: &mut TestAp
                 );
             }
         }
+    });
+}
+
+#[gpui::test]
+async fn editor_unfolds_only_changed_buffers_after_replacement(cx: &mut TestAppContext) {
+    let (mut cx, workspace, dialog) = setup(
+        cx,
+        json!({"one.rs":"fn one() {}", "two.rs":"fn two() {}"}),
+        "fn",
+    )
+    .await;
+    replace(&dialog, "pub fn", &mut cx);
+    let files = buffers(&dialog, &cx);
+    run(&dialog, Operation::All, &mut cx);
+    run(&dialog, Operation::All, &mut cx);
+    let editor = workspace
+        .read_with(&cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+        .expect("results");
+    let first = files.first().expect("first file");
+    let first_id = first.read_with(&cx, |buffer, _| buffer.remote_id());
+    let second_id = files
+        .last()
+        .expect("last file")
+        .read_with(&cx, |buffer, _| buffer.remote_id());
+    editor.update(&mut cx, |editor, cx| {
+        assert!(editor.display_text(cx).contains("pub fn one"));
+        editor.fold_buffer(first_id, cx);
+        editor.fold_buffer(second_id, cx);
+    });
+    cx.run_until_parked();
+    editor.update_in(&mut cx, |editor, window, cx| {
+        let start = editor
+            .buffer()
+            .read(cx)
+            .snapshot(cx)
+            .anchor_in_buffer(first.read(cx).anchor_before(0))
+            .expect("first excerpt");
+        editor.transact(window, cx, |editor, _, cx| {
+            editor.edit([(start..start, "unsafe ")], cx)
+        });
+    });
+    cx.run_until_parked();
+    editor.update(&mut cx, |editor, cx| {
+        assert!(!editor.is_buffer_folded(first_id, cx));
+        assert!(editor.is_buffer_folded(second_id, cx));
+        assert!(editor.display_text(cx).contains("unsafe pub fn one"));
     });
 }

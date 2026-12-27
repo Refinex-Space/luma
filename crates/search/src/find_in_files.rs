@@ -819,9 +819,8 @@ impl FindDialog {
                                 let syntax = SyntaxFilter::new(context, snapshot);
                                 let hits = ranges
                                     .filter_map(|range| {
-                                        let start: usize =
-                                            snapshot.summary_for_anchor(&range.start);
-                                        let end: usize = snapshot.summary_for_anchor(&range.end);
+                                        let start = snapshot.offset_for_anchor(&range.start);
+                                        let end = snapshot.offset_for_anchor(&range.end);
                                         if start > end || !syntax.includes(start..end) {
                                             return None;
                                         }

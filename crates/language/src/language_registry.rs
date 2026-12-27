@@ -642,6 +642,15 @@ impl LanguageRegistry {
         async move { rx.await? }
     }
 
+    /// Only native grammars share the application's cache invalidation version.
+    pub fn is_native_language(&self, id: LanguageId) -> bool {
+        self.state
+            .read()
+            .available_languages
+            .get_language(id)
+            .is_some_and(|language| language.origin == LanguageOrigin::Native)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn language_name_for_id(&self, id: LanguageId) -> Option<LanguageName> {
         self.state.read().available_languages.name_for_id(id)

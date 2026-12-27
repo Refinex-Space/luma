@@ -580,3 +580,421 @@ async fn unopened_declarations_are_searchable_without_a_server(cx: &mut TestAppC
         );
     });
 }
+
+#[gpui::test]
+#[ignore = "requires an isolated Luma source snapshot"]
+async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
+    use std::{path::PathBuf, time::Instant};
+    let root = PathBuf::from(
+        std::env::var_os("LUMA_SYMBOL_BENCH_ROOT").expect("set LUMA_SYMBOL_BENCH_ROOT"),
+    );
+    assert!(
+        root.is_absolute()
+            && root
+                .join("crates/file_finder/src/search_everywhere.rs")
+                .is_file()
+    );
+    let _state = crate::file_finder_tests::init_test(cx);
+    let cache = std::env::var_os("LUMA_SYMBOL_BENCH_CACHE").map(PathBuf::from);
+    cx.update(|cx| {
+        register_search(
+            cx,
+            |_, _| None,
+            move |project, cx| match cache.as_ref() {
+                Some(dir) => SymbolIndex::test_with_cache(project, dir.clone(), cx),
+                None => SymbolIndex::new(project, cx),
+            },
+        )
+    });
+    cx.background_executor.allow_parking();
+    cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.project.worktree.file_scan_depth = Some(0)
+        });
+    });
+    let fs = project::RealFs::new(None, cx.background_executor.clone());
+    let started = Instant::now();
+    let project = Project::test(fs, [root.as_path()], cx).await;
+    project.read_with(cx, |project, cx| {
+        project.languages().add(language::rust_lang());
+        let count: usize = project
+            .visible_worktrees(cx)
+            .map(|tree| tree.read(cx).snapshot().files(false, 0).count())
+            .sum();
+        assert!(count > 2_000, "only {count} source files scanned");
+        eprintln!(
+            "SYMBOL scan={:.2}ms files={count}",
+            started.elapsed().as_secs_f64() * 1000.
+        );
+    });
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let started = Instant::now();
+    cx.dispatch_action(search::FindClass);
+    let picker = modal(&workspace, cx);
+    let index = picker.read_with(cx, |picker, _| picker.index.clone());
+    let mut matched = false;
+    let _matches = cx.cx.update(|cx| {
+        cx.observe(&picker, move |picker, cx| {
+            let modal = picker.read(cx);
+            if !matched && modal.hits.iter().any(|hit| hit.title == "BufferSearchBar") {
+                eprintln!(
+                    "SYMBOL first_target_ms={:.2} building={}",
+                    started.elapsed().as_secs_f64() * 1000.,
+                    modal.index.read(cx).progress().building
+                );
+                matched = true;
+            }
+        })
+    });
+    cx.simulate_input("BSB");
+    let mut first = true;
+    let _subscription = picker.update(cx, |_, cx| {
+        cx.observe(&index, move |_, index, cx| {
+            let progress = index.read(cx).progress();
+            if progress.declarations > 0 && first {
+                eprintln!(
+                    "SYMBOL first_segment_ms={:.2} records={}",
+                    started.elapsed().as_secs_f64() * 1000.,
+                    progress.declarations
+                );
+                first = false;
+            }
+        })
+    });
+    settle(cx);
+    let progress = index.read_with(cx, |index, _| index.progress());
+    eprintln!("SYMBOL index={progress:?}");
+    assert!(!progress.building && progress.declarations > 10_000 && progress.skipped == 0);
+    eprintln!(
+        "SYMBOL initial={:.2}ms",
+        started.elapsed().as_secs_f64() * 1000.
+    );
+    let project_search = "crates/search/src/project_search.rs";
+    let find_dialog = "crates/search/src/find_in_files.rs";
+    let queries = [
+        (
+            Tab::Classes,
+            "BSB",
+            "BufferSearchBar",
+            "crates/search/src/buffer_search.rs",
+        ),
+        (
+            Tab::Classes,
+            "ProjectSearchView",
+            "ProjectSearchView",
+            project_search,
+        ),
+        (Tab::Classes, "FindDialog", "FindDialog", find_dialog),
+        (
+            Tab::Symbols,
+            "FindDialog::focus_next",
+            "focus_next",
+            find_dialog,
+        ),
+        (
+            Tab::Symbols,
+            "Project::open_buffer",
+            "open_buffer",
+            "crates/project/src/project.rs",
+        ),
+        (Tab::Classes, "PSV", "ProjectSearchView", project_search),
+    ];
+    for (tab, query, expected, path) in queries {
+        for round in 0..3 {
+            let tick = Instant::now();
+            picker.update_in(cx, |picker, window, cx| {
+                picker.switch_to(tab, window, cx);
+                picker
+                    .input
+                    .update(cx, |editor, cx| editor.set_text(query, window, cx));
+            });
+            settle(cx);
+            picker.read_with(cx, |picker, cx| {
+                let rank = picker.hits.iter().position(|hit| {
+                    matches!(&hit.target, Target::Indexed(symbol)
+                        if symbol.name == expected && symbol.path.path.as_unix_str() == path)
+                }).map(|rank| rank + 1);
+                let open = project.read(cx).opened_buffers(cx).len();
+                eprintln!("SYMBOL query={query} round={round} wall_ms={:.3} results={} expected_rank={rank:?} buffers={open}",
+                    tick.elapsed().as_secs_f64() * 1000., picker.hits.len());
+                assert!(!picker.search.pending(), "query still pending: {query}");
+                assert_eq!(open, 0);
+                assert_eq!(rank, Some(1), "{query}");
+            });
+        }
+    }
+    // Finish the unopened-file measurements before any navigation creates a buffer.
+    drop(picker);
+    for (ordinal, (tab, query, expected, path)) in queries.into_iter().rev().enumerate() {
+        if ordinal != 0 {
+            if tab == Tab::Classes {
+                cx.dispatch_action(search::FindClass);
+            } else {
+                cx.dispatch_action(search::FindSymbol);
+            }
+            modal(&workspace, cx).update_in(cx, |picker, window, cx| {
+                picker
+                    .input
+                    .update(cx, |editor, cx| editor.set_text(query, window, cx));
+            });
+            settle(cx);
+        }
+        let jump = Instant::now();
+        cx.dispatch_action(menu::Confirm);
+        settle(cx);
+        let editor = workspace.read_with(cx, |workspace, cx| {
+            let selected = workspace.active_project_path(cx).expect("selected file");
+            assert_eq!(selected.path.as_unix_str(), path);
+            workspace
+                .active_item_as::<Editor>(cx)
+                .expect("opened declaration")
+        });
+        editor.read_with(cx, |editor, cx| {
+            let selection = editor.selections.newest_anchor();
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let selected: String = snapshot
+                .text_for_range(selection.start..selection.end)
+                .collect();
+            assert_eq!(selected, expected);
+        });
+        eprintln!(
+            "SYMBOL jump_ms={:.2} query={query} path={path}",
+            jump.elapsed().as_secs_f64() * 1000.
+        );
+    }
+    cx.background_executor.forbid_parking();
+}
+
+#[gpui::test]
+async fn index_handles_short_names_and_qualified_members_without_opening_files(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, cx) = setup(cx).await;
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+    let mut files = serde_json::Map::new();
+    for number in 0..320 {
+        files.insert(
+            format!("noise-{number:03}.rs"),
+            json!("// RemoteCacheStore\nfn unrelated() {}"),
+        );
+    }
+    files.insert(
+        "z.rs".to_string(),
+        json!("// 中文\r\npub struct RemoteCacheStore;\r\nimpl RemoteCacheStore { fn invalidate(&self) {} }"),
+    );
+    files.insert(
+        "other.rs".to_string(),
+        json!("struct Another; impl Another { fn invalidate(&self) {} }"),
+    );
+    fs.insert_tree(path!("/workspace/other"), serde_json::Value::Object(files))
+        .await;
+    let before = project.read_with(cx, |project, cx| project.opened_buffers(cx).len());
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("RCS");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    picker.read_with(cx, |picker, cx| {
+        assert!(!picker.index.read(cx).progress().building);
+        assert_eq!(
+            picker.hits.first().expect("abbreviation").title,
+            "RemoteCacheStore"
+        );
+        assert_eq!(project.read(cx).opened_buffers(cx).len(), before);
+    });
+    cx.dispatch_action(search::FindSymbol);
+    picker.update_in(cx, |picker, window, cx| {
+        picker.input.update(cx, |editor, cx| {
+            editor.set_text("RemoteCacheStore::invalidate", window, cx)
+        })
+    });
+    settle(cx);
+    picker.read_with(cx, |picker, _| {
+        assert_eq!(picker.hits.len(), 1);
+        let matched = picker.hits.first().expect("qualified member");
+        assert!(matched.detail.contains("RemoteCacheStore"));
+        assert!(matched.location.ends_with("z.rs:3"));
+    });
+    cx.dispatch_action(menu::SecondaryConfirm);
+    settle(cx);
+    let editor = workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.panes().len(), 2);
+        workspace.active_item_as::<Editor>(cx).expect("editor")
+    });
+    editor.read_with(cx, |editor, cx| {
+        let selected = editor.selections.newest_anchor();
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        assert_eq!(
+            snapshot
+                .text_for_range(selected.start..selected.end)
+                .collect::<String>(),
+            "invalidate"
+        );
+    });
+}
+
+#[gpui::test]
+async fn dirty_removal_masks_disk_and_restores_live_results(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    let buffer = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_item_as::<Editor>(cx)
+            .expect("active editor")
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single file")
+    });
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("Search");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    assert!(picker.read_with(cx, |picker, _| {
+        picker.hits.iter().any(|hit| hit.title == "Search")
+    }));
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text("// struct Search;\n", cx);
+    });
+    settle(cx);
+    assert!(picker.read_with(cx, |picker, _| picker.hits.is_empty()));
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text("struct SearchRenamed;", cx);
+    });
+    settle(cx);
+    picker.read_with(cx, |picker, _| {
+        assert_eq!(picker.hits.len(), 1);
+        assert_eq!(picker.hits.first().expect("live").title, "SearchRenamed");
+    });
+}
+
+#[gpui::test]
+async fn index_tracks_rename_delete_and_ignored_entries(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    use project::Fs as _;
+    let fs = workspace.read_with(cx, |workspace, cx| {
+        workspace.project().read(cx).fs().as_fake()
+    });
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("Shipment");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    fs.rename(
+        path!("/workspace/src/shipment.rs").as_ref(),
+        path!("/workspace/src/renamed.rs").as_ref(),
+        Default::default(),
+    )
+    .await
+    .expect("rename");
+    settle(cx);
+    picker.read_with(cx, |picker, _| {
+        assert_eq!(picker.hits.len(), 1);
+        assert!(
+            picker
+                .hits
+                .first()
+                .expect("moved")
+                .location
+                .ends_with("renamed.rs:1")
+        );
+    });
+    fs.remove_file(
+        path!("/workspace/src/renamed.rs").as_ref(),
+        Default::default(),
+    )
+    .await
+    .expect("delete fixture");
+    settle(cx);
+    assert!(picker.read_with(cx, |picker, _| picker.hits.is_empty()));
+    fs.insert_file(
+        path!("/workspace/.gitignore"),
+        b"hidden.txt\nprivate.rs\n".to_vec(),
+    )
+    .await;
+    fs.insert_file(path!("/workspace/private.rs"), b"struct Shipment;".to_vec())
+        .await;
+    settle(cx);
+    assert!(picker.read_with(cx, |picker, _| picker.hits.is_empty()));
+    cx.dispatch_action(search::ToggleIncludeIgnored);
+    settle(cx);
+    assert_eq!(picker.read_with(cx, |picker, _| picker.hits.len()), 1);
+}
+
+#[gpui::test]
+async fn java_types_without_a_server_jump_to_unicode_name(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    let fs = workspace.read_with(cx, |workspace, cx| {
+        workspace.project().read(cx).fs().as_fake()
+    });
+    fs.insert_file(
+        path!("/workspace/Order.java"),
+        "package app;\r\n// class Duplicate {}\r\nclass Order { class 订单 { void refund() {} } }"
+            .as_bytes()
+            .to_vec(),
+    )
+    .await;
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("app.Order$订单");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    picker.read_with(cx, |picker, _| {
+        assert_eq!(picker.hits.first().expect("inner type").title, "订单")
+    });
+    cx.dispatch_action(menu::Confirm);
+    settle(cx);
+    let selected = selection(&workspace, cx);
+    assert_eq!(selected.start.row, 2);
+    assert_eq!(selected.end.column - selected.start.column, 6);
+}
+
+#[gpui::test]
+async fn same_line_overloads_stay_separate_and_cannot_jump_to_another_overload(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, cx) = setup(cx).await;
+    let fs = workspace.read_with(cx, |workspace, cx| {
+        workspace.project().read(cx).fs().as_fake()
+    });
+    fs.insert_file(
+        path!("/workspace/Api.java"),
+        b"class Api { void call(A bc) {} void call(Ab c) {} }".to_vec(),
+    )
+    .await;
+    cx.dispatch_action(search::FindSymbol);
+    cx.simulate_input("Api.call");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    let before = picker.read_with(cx, |picker, _| {
+        assert_eq!(picker.hits.len(), 2);
+        picker
+            .hits
+            .iter()
+            .map(|hit| match &hit.target {
+                Target::Indexed(symbol) => symbol.clone(),
+                _ => panic!("expected indexed overload"),
+            })
+            .collect::<Vec<_>>()
+    });
+    let newer = cx.new(|cx| Buffer::local("class Api { void call(Ab c) {} }", cx));
+    newer.read_with(cx, |buffer, _| {
+        let snapshot = buffer.snapshot();
+        assert!(
+            before
+                .first()
+                .expect("deleted overload")
+                .resolve(&snapshot)
+                .expect("resolve")
+                .is_none()
+        );
+        assert_eq!(
+            before
+                .last()
+                .expect("surviving overload")
+                .resolve(&snapshot)
+                .expect("resolve"),
+            Some(17..21)
+        );
+    });
+}
