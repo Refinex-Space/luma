@@ -8134,3 +8134,76 @@ Edit blocks in the rendered document	在排版后的文档中直接编辑段落
 Read the rendered document	阅读排版后的文档
 Show selection in source	在源码中定位选区
 Open Markdown preview to the side	在侧边打开 Markdown 预览
+File name or path:line:column	文件名或路径:行:列
+Find in Files	在文件中查找
+Include non-project items	包括非项目条目
+More results in Find in Files	在文件中查找更多结果
+No recent files	暂无最近文件
+Open in Right Split	在右侧拆分中打开
+Search Everywhere	随处搜索
+Search actions	搜索操作
+Search classes	搜索类
+Search results	搜索结果
+Search symbols	搜索符号
+Search text	搜索文本
+Select a search category	请选择搜索分类
+Text	文本
+This action is no longer available	当前无法执行此操作
+Type / to see commands	输入 / 以查看命令
+Clear history	清空历史记录
+Clear replacement	清空替换内容
+Exclude	排除
+Include	包含
+Include all	全部包含
+Insert newline	插入换行符
+Invalid regex	正则表达式无效
+No history	暂无历史记录
+No selection	未选择文本
+Preserve case	保留大小写
+Replace all	全部替换
+Replacement history	替换历史
+{} excluded	已排除 {} 处
+*.rs, *.toml, !**/target/**	*.rs, *.toml, !**/target/**
+Check the search pattern and filters	请检查搜索表达式和筛选条件
+Choose a project root	选择项目根目录
+Enter text to search	输入要查找的文本
+Except comments	排除注释
+Except comments and strings	排除注释和字符串
+Except string literals	排除字符串
+File mask	文件掩码
+Files changed. Refresh the search.	文件已变动，请刷新搜索结果。
+Go to Class	转到类
+In comments	仅注释
+In string literals	仅字符串
+Include in replacement	包含在替换范围内
+Invalid replacement	替换表达式无效
+Missing exclusion pattern	请在 ! 后输入要排除的文件模式
+No recent searches	暂无搜索记录
+Open Results in Editor	在编辑器中打开结果
+Preparing matches…	正在核对匹配项…
+Read-only or conflicting files. No replacements made.	存在只读文件或文件冲突，未执行替换。
+Read-only project	项目只读
+Remote results may be incomplete. Replace in open files.	无法确认远程结果是否完整，请在已打开的文件中替换。
+Replace in Files	在文件中替换
+Replace {count} occurrences in {files} files?	替换 {files} 个文件中的 {count} 处匹配项？
+Reset Filters	重置筛选条件
+Result limit reached. Narrow the search to replace.	已达结果上限，请缩小查找范围后再替换。
+Search stopped	搜索已停止
+Some files could not be searched. Replacement is disabled.	部分文件无法搜索，已停用替换。
+Stop searching	停止搜索
+Toggle Preview	切换预览
+{count} matches in {files} files	{files} 个文件中有 {count} 处匹配
+A case modifier requires a pattern	请在大小写修饰符后输入查找内容
+Replace in Folder…	在文件夹中替换…
+Show in Find Window	在查找窗口中显示
+No matching symbols in language servers or open files	在语言服务和已打开的文件中找不到匹配符号
+Classes, files, actions and text	类、文件、操作和文本
+Clear Search Results	清除搜索结果
+Edit Search	编辑搜索
+Find Usages	查找用法
+Maximize Panel	最大化面板
+Preview changes across files	预览多个文件中的更改
+References to the symbol at the cursor	光标所在符号的引用
+Text in the project	项目中的文本
+Find Tool Window	查找工具窗口
+Use a project-relative file mask	文件掩码请使用项目相对路径

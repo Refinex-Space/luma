@@ -18,6 +18,8 @@ pub use search_status_button::SEARCH_ICON;
 use crate::project_search::ProjectSearchBar;
 
 pub mod buffer_search;
+pub mod find_in_files;
+pub mod find_panel;
 pub mod project_search;
 pub(crate) mod search_bar;
 pub mod search_status_button;
@@ -28,6 +30,7 @@ pub fn init(cx: &mut App) {
     buffer_search::init(cx);
     project_search::init(cx);
     text_finder::init(cx);
+    find_in_files::init(cx);
 }
 
 actions!(
@@ -41,6 +44,8 @@ actions!(
         ToggleReplace,
         /// Toggles searching within selection only.
         ToggleSelection,
+        /// Includes or excludes the selected occurrence from replacement.
+        ToggleExcluded,
         /// Selects all search matches.
         SelectAllMatches,
         /// Navigates to the next query in search history.
@@ -148,6 +153,7 @@ impl SearchOption {
         let label = self.label();
 
         IconButton::new((label, search_source.discriminant()), self.icon())
+            .aria_label(label)
             .map(|button| match search_source {
                 SearchSource::Buffer => {
                     let focus_handle = focus_handle.clone();

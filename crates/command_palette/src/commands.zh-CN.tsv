@@ -1229,3 +1229,16 @@ SaveConnection	保存连接
 FindInTree	在树中定位
 RevealSearchResult	在树中定位搜索结果
 OpenSearchResultInNewTab	在新标签页中打开搜索结果
+FindInFiles	在文件中查找
+OpenResults	在查找窗口中显示结果
+ReplaceInFiles	在文件中替换
+ResetFilters	重置筛选条件
+SearchEverywhere	随处搜索
+ToggleExcluded	切换排除当前匹配项
+FindAction	查找操作
+FindClass	查找类
+FindFile	查找文件
+FindSymbol	查找符号
+FindText	查找文本
+ToggleFindPanel	切换查找工具窗口
+NewReplaceInDirectory	在文件夹中替换

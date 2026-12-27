@@ -243,7 +243,7 @@ impl Render for TitleBar {
 
         let show_menus = show_menus(cx);
 
-        let mut children = <ArrayVec<_, 3>>::new();
+        let mut children = <ArrayVec<_, 2>>::new();
         let width = workbench::TitleBarWidth::for_window(self, window, cx);
         let workspace = self.workspace.upgrade();
         let workspace = workspace.as_ref().map(|workspace| workspace.read(cx));
@@ -385,13 +385,11 @@ impl Render for TitleBar {
                 .into_any_element(),
         );
 
-        children.push(workbench::quick_open(width, cx).into_any_element());
-
         let status = self.client.status();
         let status = &*status.borrow();
         children.push(
             h_flex()
-                .flex_1()
+                .flex_none()
                 .justify_end()
                 .pr_1()
                 .gap_1()
@@ -410,6 +408,7 @@ impl Render for TitleBar {
                         .child(self.render_call_controls(window, cx))
                         .children(self.render_connection_status(status, cx))
                         .child(self.update_version.clone())
+                        .child(workbench::search_button())
                         .when(title_bar_settings.show_user_menu, |this| {
                             this.child(self.render_settings_menu())
                         }),
@@ -1471,8 +1470,8 @@ mod tests {
             let tools = cx.debug_bounds("agent-editor-tools").expect("tool windows");
             let area = cx.debug_bounds("agent-editor-region").expect("editor area");
             let settings = cx.debug_bounds("ICON-Gear").expect("settings");
-            assert!(search.right() <= layout.left());
-            assert!(layout.right() <= editor.left() && editor.right() <= settings.left());
+            assert!(layout.right() <= editor.left() && editor.right() <= search.left());
+            assert!(search.right() <= settings.left() && search.size.width <= px(36.));
             assert!(tools.top() >= editor.bottom());
             assert!(area.left() <= tools.left() && tools.right() <= area.right());
             assert!(settings.right() <= width);
@@ -1850,19 +1849,40 @@ mod tests {
 
     #[gpui::test]
     async fn workbench_controls_fit_narrow_title_bar(cx: &mut TestAppContext) {
-        let (_workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
+        let (workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        workspace.update(cx, |workspace, _| {
+            let opened = opened.clone();
+            workspace.register_action(move |_, _: &zed_actions::search::SearchEverywhere, _, _| {
+                opened.set(opened.get() + 1);
+            });
+        });
+        cx.update(|window, cx| {
+            window.replace_root(cx, |window, cx| {
+                MultiWorkspace::new(workspace.clone(), window, cx)
+            });
+            window.focus(&workspace.focus_handle(cx), cx);
+        });
         let mut wide_controls = None;
-        for width in [px(1440.), px(640.), px(1440.)] {
+        for width in [px(1440.), px(640.), px(524.), px(1440.)] {
             cx.simulate_resize(gpui::size(width, px(800.)));
             cx.run_until_parked();
             let search = cx
                 .debug_bounds("titlebar-quick-open")
-                .expect("file and command search");
+                .expect("Search Everywhere button");
             let layout = cx
                 .debug_bounds("titlebar-layout-controls")
                 .expect("layout menu");
-            assert!(search.size.width > px(0.) && search.left() >= px(0.));
-            assert!(search.right() <= layout.left() && layout.right() <= width);
+            assert!(search.size.width > px(0.) && search.size.width <= px(36.));
+            assert!(layout.right() <= search.left() && search.right() <= width);
+            assert!(search.left() >= width - px(120.));
+            if let Some(settings) = cx.debug_bounds("ICON-Gear") {
+                assert!(search.right() <= settings.left() && settings.right() <= width);
+            }
+            let previous = opened.get();
+            cx.simulate_click(search.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(opened.get(), previous + 1);
             if width == px(1440.) {
                 assert_eq!(
                     layout.size.width,

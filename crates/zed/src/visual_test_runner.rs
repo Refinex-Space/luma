@@ -35,6 +35,7 @@
 //!   UPDATE_BASELINE - Set to update baseline images instead of comparing
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
 //!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, compact, or rust directory.
+//!   LUMA_SEARCH_VISUAL - Capture native search interactions in a light, dark or compact directory.
 //!   LUMA_MARKDOWN_VISUAL - Exercise the Markdown document in an absolute light, dark or compact directory.
 //!   LUMA_GIT_VISUAL - Capture the isolated Git workbench in an absolute dark, light, or compact directory.
 //!   LUMA_JDK_VISUAL - Capture the isolated JDK manager in this absolute directory.
@@ -86,6 +87,10 @@ mod annotation_processing;
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/git_workbench.rs"]
 mod git_workbench;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/search_workbench.rs"]
+mod search_workbench;
 
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/markdown_document.rs"]
@@ -185,6 +190,14 @@ fn main() {
     env_logger::builder()
         .filter_level(log::LevelFilter::Info)
         .init();
+
+    if let Some(output) = std::env::var_os("LUMA_SEARCH_VISUAL") {
+        if let Err(error) = search_workbench::run_isolated(Path::new(&output)) {
+            eprintln!("Search visual test failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     if let Some(output) = std::env::var_os("LUMA_MARKDOWN_VISUAL") {
         if let Err(error) = markdown_document::run_isolated(Path::new(&output)) {
@@ -485,6 +498,7 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     if std::env::var_os("LUMA_NATIVE_VISUAL").is_some()
         || std::env::var_os("LUMA_ORM_PROBE").is_some()
         || std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL").is_some()
+        || std::env::var_os("LUMA_SEARCH_VISUAL").is_some()
         || std::env::var_os("LUMA_MARKDOWN_VISUAL").is_some()
         || std::env::var_os("LUMA_GIT_VISUAL").is_some()
         || std::env::var_os("LUMA_JAVA_CONTEXT_VISUAL").is_some()
@@ -588,6 +602,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     }
     if let Some(output) = std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL") {
         return run_tool_window_preview(&project_path, Path::new(&output), app_state, &mut cx);
+    }
+    if let Some(output) = std::env::var_os("LUMA_SEARCH_VISUAL") {
+        return search_workbench::preview(&project_path, Path::new(&output), app_state, &mut cx);
     }
     if let Some(output) = std::env::var_os("LUMA_MARKDOWN_VISUAL") {
         return markdown_document::preview(&project_path, Path::new(&output), app_state, &mut cx);

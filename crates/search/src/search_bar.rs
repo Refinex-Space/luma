@@ -54,6 +54,7 @@ pub(super) fn render_local_action_button<T: 'static, A: Action>(
         icon,
     )
     .shape(IconButtonShape::Square)
+    .aria_label(tooltip)
     .on_click(cx.listener({
         let focus_handle = focus_handle.clone();
         move |this, _: &ClickEvent, window, cx| {

@@ -1,0 +1,600 @@
+mod providers;
+mod render;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::VecDeque,
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use collections::HashSet;
+use editor::Editor;
+use fuzzy_nucleo::StringMatchCandidate;
+use gpui::{
+    Action, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    ScrollStrategy, SharedString, Task, UniformListScrollHandle, WeakEntity, Window, prelude::*,
+};
+use language::{Anchor, Bias, Buffer, Point, ToOffset, ToPoint};
+use picker::{MatchLocation, PreviewBackend, PreviewUpdate};
+use project::{Project, ProjectPath, Symbol};
+use settings::Settings;
+use workspace::{
+    DismissDecision, MAX_RECENT_SELECTIONS, ModalView, SplitDirection, Workspace,
+    item::PreviewTabsSettings, notifications::NotifyResultExt,
+};
+use zed_actions::search;
+
+use providers::file_query;
+
+type CommandName = fn(&dyn Action, &App) -> Option<SharedString>;
+type History = VecDeque<(Tab, String)>;
+
+pub fn init_search_everywhere(cx: &mut App, command_name: CommandName) {
+    cx.observe_new(move |workspace: &mut Workspace, _, cx| {
+        let history = cx.new(|_| History::new());
+        register::<search::SearchEverywhere>(workspace, Tab::All, command_name, &history);
+        register::<search::FindClass>(workspace, Tab::Classes, command_name, &history);
+        register::<search::FindFile>(workspace, Tab::Files, command_name, &history);
+        register::<search::FindSymbol>(workspace, Tab::Symbols, command_name, &history);
+        register::<search::FindAction>(workspace, Tab::Actions, command_name, &history);
+        register::<search::FindText>(workspace, Tab::Text, command_name, &history);
+    })
+    .detach();
+}
+
+fn register<A: Action>(
+    workspace: &mut Workspace,
+    tab: Tab,
+    command_name: CommandName,
+    history: &Entity<History>,
+) {
+    let history = history.clone();
+    workspace.register_action(move |workspace, _: &A, window, cx| {
+        if let Some(modal) = workspace.active_modal::<SearchEverywhere>(cx) {
+            modal.update(cx, |modal, cx| {
+                if tab == Tab::All {
+                    modal.toggle_scope(window, cx);
+                } else {
+                    modal.switch_to(tab, window, cx);
+                }
+            });
+            return;
+        }
+        if workspace.has_active_modal(window, cx) && !workspace.hide_modal(window, cx) {
+            return;
+        }
+
+        let focus = window
+            .focused(cx)
+            .unwrap_or_else(|| workspace.focus_handle(cx));
+        let handle = cx.weak_entity();
+        let history = history.clone();
+        let project = workspace.project().clone();
+        let active_path = workspace
+            .active_item(cx)
+            .and_then(|item| item.project_path(cx));
+        let mut recent = workspace
+            .recent_navigation_history(Some(MAX_RECENT_SELECTIONS), cx)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
+        // The file just left is usually a more useful first choice than the current one.
+        recent.sort_by_key(|path| Some(path) == active_path.as_ref());
+        let mut seen = HashSet::default();
+        let buffers = workspace
+            .items_of_type::<Editor>(cx)
+            .filter_map(|editor| editor.read(cx).buffer().read(cx).as_singleton())
+            .filter(|buffer| seen.insert(buffer.entity_id()))
+            .collect();
+
+        workspace.toggle_modal::<SearchEverywhere, _>(window, cx, move |window, cx| {
+            // Capture the actions before focus moves to the query editor. Its own bindings
+            // must never replace those of the original pane (including terminal panes).
+            let mut commands = window
+                .available_actions(cx)
+                .into_iter()
+                .filter_map(|action| {
+                    let name = command_name(&*action, cx)?;
+                    Some(Command { name, action })
+                })
+                .collect::<Vec<_>>();
+            commands.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+            let command_candidates = commands
+                .iter()
+                .enumerate()
+                .map(|(index, command)| StringMatchCandidate::new(index, command.name.clone()))
+                .collect::<Vec<_>>()
+                .into();
+
+            let input = cx.new(|cx| Editor::single_line(window, cx));
+            cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+                if let editor::EditorEvent::BufferEdited = event {
+                    this.query = input.read(cx).text(cx);
+                    this.refresh(window, cx);
+                }
+            })
+            .detach();
+
+            let mut modal = SearchEverywhere {
+                workspace: handle,
+                history,
+                project,
+                focus,
+                input,
+                active_path,
+                recent,
+                buffers,
+                command_name,
+                commands,
+                command_candidates,
+                tab,
+                query: String::new(),
+                filters: Filters::default(),
+                show_filters: false,
+                preview: None,
+                hits: Vec::new(),
+                selected: 0,
+                moved: false,
+                scroll: UniformListScrollHandle::new(),
+                search: Session::default(),
+                error: None,
+                truncated: false,
+            };
+            modal.refresh(window, cx);
+            modal
+        });
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Tab {
+    All,
+    Classes,
+    Files,
+    Symbols,
+    Actions,
+    Text,
+}
+
+impl Tab {
+    const TABS: [Self; 6] = [
+        Self::All,
+        Self::Classes,
+        Self::Files,
+        Self::Symbols,
+        Self::Actions,
+        Self::Text,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => ui::t("All"),
+            Self::Classes => ui::t("Classes"),
+            Self::Files => ui::t("Files"),
+            Self::Symbols => ui::t("Symbols"),
+            Self::Actions => ui::t("Actions"),
+            Self::Text => ui::t("Text"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Filters {
+    include_external: bool,
+    disabled: HashSet<Tab>,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
+}
+
+#[derive(Default)]
+struct Session {
+    cancelled: Arc<AtomicBool>,
+    tasks: Vec<Task<()>>,
+    completed: usize,
+    confirm_when_ready: Option<bool>,
+}
+
+impl Session {
+    fn pending(&self) -> bool {
+        self.completed < self.tasks.len()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Nucleo workers run outside the foreground task and can still be matching.
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+struct Command {
+    name: SharedString,
+    action: Box<dyn Action>,
+}
+
+#[derive(Clone)]
+enum Target {
+    File(ProjectPath),
+    Symbol(Arc<Symbol>),
+    Buffer {
+        buffer: Entity<Buffer>,
+        range: Range<Anchor>,
+    },
+    Action(usize),
+}
+
+struct Hit {
+    tab: Tab,
+    title: SharedString,
+    detail: SharedString,
+    location: SharedString,
+    positions: Vec<usize>,
+    target: Target,
+    rank: (u8, usize),
+}
+
+impl Hit {
+    fn key(&self) -> (Tab, SharedString, SharedString) {
+        (self.tab, self.location.clone(), self.title.clone())
+    }
+
+    fn preview(&self, project: &Project, cx: &App) -> Option<PreviewUpdate> {
+        match &self.target {
+            Target::File(path) => Some(PreviewUpdate::from_path(project.absolute_path(path, cx)?)),
+            Target::Symbol(symbol) => Some(PreviewUpdate::from_symbol((**symbol).clone())),
+            Target::Buffer { buffer, range } => {
+                let snapshot = buffer.read(cx).as_text_snapshot();
+                Some(PreviewUpdate::from_buffer(
+                    buffer.clone(),
+                    MatchLocation {
+                        anchor_range: range.clone(),
+                        range: range.start.to_offset(snapshot)..range.end.to_offset(snapshot),
+                    },
+                ))
+            }
+            Target::Action(_) => None,
+        }
+    }
+}
+
+struct SearchEverywhere {
+    workspace: WeakEntity<Workspace>,
+    history: Entity<History>,
+    project: Entity<Project>,
+    focus: FocusHandle,
+    input: Entity<Editor>,
+    active_path: Option<ProjectPath>,
+    recent: Vec<ProjectPath>,
+    buffers: Vec<Entity<Buffer>>,
+    command_name: CommandName,
+    commands: Vec<Command>,
+    command_candidates: Arc<[StringMatchCandidate]>,
+    tab: Tab,
+    query: String,
+    filters: Filters,
+    show_filters: bool,
+    preview: Option<Arc<dyn PreviewBackend>>,
+    hits: Vec<Hit>,
+    selected: usize,
+    moved: bool,
+    scroll: UniformListScrollHandle,
+    search: Session,
+    error: Option<SharedString>,
+    truncated: bool,
+}
+
+impl ModalView for SearchEverywhere {
+    fn on_before_dismiss(&mut self, _: &mut Window, cx: &mut Context<Self>) -> DismissDecision {
+        self.search = Session::default();
+        self.preview = None;
+        if !self.query.trim().is_empty() {
+            self.history.update(cx, |history, _| {
+                history.retain(|(tab, query)| *tab != self.tab || *query != self.query);
+                history.push_front((self.tab, self.query.clone()));
+                history.truncate(60);
+            });
+        }
+        DismissDecision::Dismiss(true)
+    }
+}
+
+impl EventEmitter<DismissEvent> for SearchEverywhere {}
+
+impl Focusable for SearchEverywhere {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
+    }
+}
+
+impl SearchEverywhere {
+    fn switch_to(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.show_filters = false;
+            self.refresh(window, cx);
+        }
+        window.focus(&self.focus_handle(cx), cx);
+    }
+
+    fn cycle(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let count = Tab::TABS.len() as isize;
+        let index = (self.tab as isize + step).rem_euclid(count) as usize;
+        if let Some(tab) = Tab::TABS.get(index) {
+            self.switch_to(*tab, window, cx);
+        }
+    }
+
+    fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.hits.len() {
+            return;
+        }
+        self.moved = true;
+        self.search.confirm_when_ready = None;
+        self.selected = index;
+        self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        self.update_preview(window, cx);
+        cx.notify();
+    }
+
+    fn step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.hits.is_empty() {
+            let index = (self.selected as isize + delta).rem_euclid(self.hits.len() as isize);
+            self.select(index as usize, window, cx);
+        }
+    }
+
+    fn toggle_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filters.include_external = !self.filters.include_external;
+        self.refresh(window, cx);
+    }
+
+    fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview.take().is_none() {
+            self.preview = Some(picker_preview::editor_preview(
+                self.project.clone(),
+                window,
+                cx,
+            ));
+            self.update_preview(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn update_preview(&self, window: &mut Window, cx: &mut App) {
+        if let Some(preview) = &self.preview {
+            let update = self
+                .hits
+                .get(self.selected)
+                .and_then(|hit| hit.preview(self.project.read(cx), cx));
+            if let Some(update) = update {
+                preview.update(update, window, cx);
+            } else {
+                preview.clear(cx);
+            }
+        }
+    }
+
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search = Session::default();
+        self.error = None;
+        self.truncated = false;
+        self.hits.clear();
+        self.moved = false;
+        self.selected = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.update_preview(window, cx);
+
+        let query = self.query.trim().to_owned();
+        let commands_only = query.strip_prefix('/').is_some_and(|command| {
+            self.tab == Tab::Actions || (self.tab == Tab::All && !command.contains('/'))
+        });
+        let enabled = |tab| {
+            self.tab == tab || (self.tab == Tab::All && !self.filters.disabled.contains(&tab))
+        };
+        let files = enabled(Tab::Files);
+        let classes = enabled(Tab::Classes);
+        let symbols = enabled(Tab::Symbols);
+        let actions = enabled(Tab::Actions);
+        let text = enabled(Tab::Text);
+        if commands_only {
+            self.search_actions(query.trim_start_matches('/').trim(), window, cx);
+        } else {
+            if files {
+                self.search_files(&query, window, cx);
+            }
+            if (classes || symbols) && (!query.is_empty() || self.tab != Tab::All) {
+                self.search_symbols(&query, classes, symbols, window, cx);
+            }
+            if actions && (!query.is_empty() || self.tab == Tab::Actions) {
+                self.search_actions(&query, window, cx);
+            }
+            let outlines = (classes || symbols)
+                && query.chars().count() >= 2
+                && self
+                    .project
+                    .read(cx)
+                    .language_server_statuses(cx)
+                    .next()
+                    .is_none();
+            if (text || outlines) && !self.query.is_empty() {
+                self.search_text(text, classes && outlines, symbols && outlines, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn receive(
+        &mut self,
+        cancelled: &Arc<AtomicBool>,
+        hits: Vec<Hit>,
+        complete: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !Arc::ptr_eq(cancelled, &self.search.cancelled) {
+            return;
+        }
+        if complete {
+            self.search.completed += 1;
+        }
+        let old_selection = self.hits.get(self.selected).map(Hit::key);
+        if !hits.is_empty() {
+            self.hits.extend(hits);
+            // The language server and a parsed outline can describe the same declaration.
+            // Prefer the server for navigation without changing an explicit selection.
+            self.hits
+                .sort_by_key(|hit| (hit.rank, !matches!(hit.target, Target::Symbol(_))));
+            let mut seen = HashSet::default();
+            self.hits.retain(|hit| seen.insert(hit.key()));
+            if self.moved
+                && let Some(previous) = &old_selection
+            {
+                self.selected = self
+                    .hits
+                    .iter()
+                    .position(|hit| &hit.key() == previous)
+                    .unwrap_or(0);
+                self.scroll
+                    .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+            }
+            if old_selection != self.hits.get(self.selected).map(Hit::key) {
+                self.update_preview(window, cx);
+            }
+        }
+        if !self.search.pending()
+            && let Some(split) = self.search.confirm_when_ready.take()
+        {
+            self.confirm(split, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn dispatch(&mut self, action: Box<dyn Action>, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        cx.emit(DismissEvent);
+        window.dispatch_action(action, cx);
+    }
+
+    fn confirm(&mut self, split: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.hits.get(self.selected) else {
+            if self.search.pending() {
+                self.search.confirm_when_ready = Some(split);
+            }
+            return;
+        };
+        let target = hit.target.clone();
+        if let Target::Action(index) = target {
+            let Some(command) = self.commands.get(index) else {
+                return;
+            };
+            if (self.command_name)(&*command.action, cx).is_none()
+                || !window.is_action_available_in(&*command.action, &self.focus, cx)
+            {
+                self.error = Some(ui::t("This action is no longer available").into());
+                cx.notify();
+                return;
+            }
+            self.dispatch(command.action.boxed_clone(), window, cx);
+            return;
+        }
+
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let allow_preview = PreviewTabsSettings::get_global(cx).enable_preview_from_file_finder;
+        let query = self.query.clone();
+        cx.emit(DismissEvent);
+        cx.spawn_in(window, async move |_, cx| {
+            let outcome = async {
+                match target {
+                    Target::File(path) => {
+                        let item = workspace
+                            .update_in(cx, |workspace, window, cx| {
+                                if split {
+                                    workspace.split_path_preview(
+                                        path,
+                                        allow_preview,
+                                        Some(SplitDirection::Right),
+                                        window,
+                                        cx,
+                                    )
+                                } else {
+                                    workspace.open_path_preview(
+                                        path,
+                                        None,
+                                        true,
+                                        allow_preview,
+                                        true,
+                                        window,
+                                        cx,
+                                    )
+                                }
+                            })?
+                            .await?;
+                        if let Some(editor) = item.downcast::<Editor>() {
+                            editor.update_in(cx, |editor, window, cx| {
+                                if let Some(buffer) = editor.buffer().read(cx).as_singleton()
+                                    && let Some(range) = file_query(&query)
+                                        .selection_range(&buffer.read(cx).snapshot())
+                                {
+                                    editor.go_to_singleton_buffer_range(range, window, cx);
+                                }
+                            })?;
+                        }
+                    }
+                    Target::Symbol(symbol) => {
+                        let buffer = workspace
+                            .update(cx, |workspace, cx| {
+                                workspace.project().update(cx, |project, cx| {
+                                    project.open_buffer_for_symbol(&symbol, cx)
+                                })
+                            })
+                            .await?;
+                        workspace.update_in(cx, |workspace, window, cx| {
+                            let snapshot = buffer.read(cx).as_text_snapshot();
+                            let position = snapshot.point_utf16_to_point(
+                                snapshot.clip_point_utf16(symbol.range.start, Bias::Left),
+                            );
+                            open_buffer(workspace, buffer, position..position, split, window, cx);
+                        })?;
+                    }
+                    Target::Buffer { buffer, range } => {
+                        workspace.update_in(cx, |workspace, window, cx| {
+                            let snapshot = buffer.read(cx).as_text_snapshot();
+                            let range =
+                                range.start.to_point(snapshot)..range.end.to_point(snapshot);
+                            open_buffer(workspace, buffer, range, split, window, cx);
+                        })?;
+                    }
+                    Target::Action(_) => {}
+                }
+                anyhow::Ok(())
+            }
+            .await;
+            outcome.notify_workspace_async_err(workspace.downgrade(), cx);
+        })
+        .detach();
+    }
+}
+
+fn open_buffer(
+    workspace: &mut Workspace,
+    buffer: Entity<Buffer>,
+    range: Range<Point>,
+    split: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let pane = split.then(|| workspace.adjacent_pane(window, cx));
+    let editor =
+        workspace.open_project_item::<Editor>(pane, buffer, true, true, true, false, window, cx);
+    editor.update(cx, |editor, cx| {
+        editor.go_to_singleton_buffer_range(range, window, cx);
+    });
+}

@@ -1,15 +1,29 @@
 ---
-title: Finding and Navigating Code - Zed
-description: Navigate your codebase in Zed with file finder, project search, go to definition, symbol search, and the command palette.
+title: Finding and Navigating Code - Luma
+description: Find a file, class, symbol, action, or string in Luma. Preview replacements, exclude matches, and return to saved results.
 ---
 
 # Finding & Navigating
 
-Zed provides several ways to move around your codebase quickly. Here's an overview of the main navigation tools.
+## Search Everywhere
+
+Click the magnifying glass beside Settings or press {#kb search::SearchEverywhere}. Start with recent files, or type to search files, classes, symbols, actions, and text together.
+
+- Use `Tab` and `Shift+Tab` to switch categories without losing your query. Type `/` to search actions.
+- Type a path and a position, such as `src/lib.rs:42:5`. Use the arrow keys to pick a result. Press `Enter` to open it or `Alt+Enter` to open it on the right.
+- Use the filter to choose which categories appear together. Repeat {#kb search::SearchEverywhere} to toggle the wider search scope. This includes ignored files and external symbols where available.
+
+Class and symbol results depend on language server support and parsed file outlines. Without a running language server, use at least two characters of the name to include declarations in unopened files.
+
+## Find and replace in a file
+
+Press {#kb buffer_search::Deploy} to find text or {#kb buffer_search::DeployReplace} to replace it. Select text first to start with that selection. Use the selection filter to limit changes to a block.
+
+Check the match count and move between occurrences with the arrows. In the replacement row, choose **Exclude** to skip an occurrence. **Preserve case** applies to literal replacements.
 
 ## Command Palette
 
-The Command Palette ({#kb command_palette::Toggle}) is your gateway to almost everything in Zed. Type a few characters to filter commands, then press Enter to execute.
+Open the Command Palette with {#kb command_palette::Toggle}. Type a few characters to filter commands, then press `Enter` to run one.
 
 [Learn more about the Command Palette →](./command-palette.md)
 
@@ -29,9 +43,14 @@ Quickly find any string in your project and open the file with {#kb project_sear
 
 ## Project Search
 
-Search across all files with {#kb pane::DeploySearch}. Type the query in the search field, then press Enter to run the search.
+Open **Find in Files** with {#kb search::FindInFiles} or **Replace in Files** with {#kb search::ReplaceInFiles}. From the project tree, the selected directory sets the initial scope.
 
-Results appear in a [multibuffer](./multibuffers.md), letting you edit matches in place.
+1. Choose the project, a directory, open files, or the current file. To search Rust files and skip tests, enable **File mask** and enter `*.rs, !*_test.rs`.
+2. Type your query. The list groups hits on the same line. Select a result to preview its context. Press `Enter` in the query field to jump to the match.
+3. To keep the results open while you work, press {#kb search::OpenResults}. The Find tool window groups matches by file. You can also open a read-only results tab.
+4. In replace mode, review individual occurrences and clear the checkboxes for matches to skip. Choose **Replace** for one match or **Replace all** to review the file and occurrence counts. Confirm to apply the edits.
+
+You can undo the batch in the resulting [multibuffer](./multibuffers.md). If a file changes before confirmation, refresh your search. Narrow the scope if you hit a result limit. For remote searches with unverified results, use **Open Files** to replace text.
 
 ## Go to Definition
 
@@ -75,7 +94,11 @@ Quickly switch between open tabs with {#kb tab_switcher::Toggle}. Tabs are sorte
 | ------------------ | ------------------------------------ |
 | Command Palette    | {#kb command_palette::Toggle}        |
 | Open file          | {#kb file_finder::Toggle}            |
-| Project search     | {#kb pane::DeploySearch}             |
+| Search Everywhere  | {#kb search::SearchEverywhere}       |
+| Find in file       | {#kb buffer_search::Deploy}          |
+| Replace in file    | {#kb buffer_search::DeployReplace}   |
+| Find in Files      | {#kb search::FindInFiles}            |
+| Replace in Files   | {#kb search::ReplaceInFiles}         |
 | Text search picker | {#kb project_search::OpenTextFinder} |
 | Go to definition   | {#kb editor::GoToDefinition}         |
 | Find references    | {#kb editor::FindAllReferences}      |

@@ -46,25 +46,25 @@ impl Render for SearchButton {
                 })
                 .icon_color(Color::Muted)
                 .tab_index(0isize)
-                .aria_label(ui::t("Project Search"))
+                .aria_label(ui::t("Find in Files"))
                 .tooltip(move |_window, cx| {
                     if let Some(focus_handle) = &focus_handle {
                         Tooltip::for_action_in(
-                            ui::t("Project Search"),
-                            &workspace::DeploySearch::default(),
+                            ui::t("Find in Files"),
+                            &zed_actions::search::FindInFiles,
                             focus_handle,
                             cx,
                         )
                     } else {
                         Tooltip::for_action(
-                            ui::t("Project Search"),
-                            &workspace::DeploySearch::default(),
+                            ui::t("Find in Files"),
+                            &zed_actions::search::FindInFiles,
                             cx,
                         )
                     }
                 })
                 .on_click(cx.listener(|_this, _, window, cx| {
-                    window.dispatch_action(Box::new(workspace::DeploySearch::default()), cx);
+                    window.dispatch_action(Box::new(zed_actions::search::FindInFiles), cx);
                 })),
         )
     }

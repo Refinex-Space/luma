@@ -40,6 +40,8 @@ pub enum SearchInputKind {
 #[derive(Clone, Debug)]
 pub struct SearchInputs {
     query: Arc<str>,
+    preserve_case: bool,
+    directory: Option<crate::ProjectPath>,
     files_to_include: PathMatcher,
     files_to_exclude: PathMatcher,
     match_full_paths: bool,
@@ -140,6 +142,8 @@ impl SearchQuery {
             .build([&query])?;
         let inner = SearchInputs {
             query: query.into(),
+            preserve_case: false,
+            directory: None,
             files_to_exclude,
             files_to_include,
             match_full_paths,
@@ -174,6 +178,8 @@ impl SearchQuery {
         let query = query.to_string();
         let inner = SearchInputs {
             query: Arc::from(query.as_str()),
+            preserve_case: false,
+            directory: None,
             files_to_include,
             files_to_exclude,
             match_full_paths,
@@ -209,6 +215,8 @@ impl SearchQuery {
         text::LineEnding::normalize(&mut query);
         let inner = SearchInputs {
             query: Arc::from(query.as_str()),
+            preserve_case: false,
+            directory: None,
             files_to_include,
             files_to_exclude,
             match_full_paths,
@@ -238,20 +246,29 @@ impl SearchQuery {
             Self::case_sensitive_from_pattern(&pattern)
         {
             case_sensitive = case_sensitive_from_pattern;
-            pattern = new_pattern
+            anyhow::ensure!(
+                !new_pattern.is_empty(),
+                i18n::t("A case modifier requires a pattern")
+            );
+            pattern = new_pattern;
         }
 
-        if whole_word {
+        if whole_word && !escaped {
+            // Apply the assertions outside every branch without adding a capture.
+            // Only word characters at an actual match edge require a boundary.
+            pattern = format!(r"(?:\b|(?=\W))(?:{pattern})(?:\b|(?<=\W))");
+        } else if whole_word {
             let mut word_pattern = String::new();
-            if let Some(first) = pattern.get(0..1)
-                && WORD_MATCH_TEST.is_match(first).is_ok_and(|x| !x)
-            {
+            let word_character = |character: char| {
+                WORD_MATCH_TEST
+                    .is_match(character.encode_utf8(&mut [0; 4]))
+                    .is_ok_and(|matched| !matched)
+            };
+            if pattern.chars().next().is_some_and(word_character) {
                 word_pattern.push_str("\\b");
             }
             word_pattern.push_str(&pattern);
-            if let Some(last) = pattern.get(pattern.len() - 1..)
-                && WORD_MATCH_TEST.is_match(last).is_ok_and(|x| !x)
-            {
+            if pattern.chars().next_back().is_some_and(word_character) {
                 word_pattern.push_str("\\b");
             }
             pattern = word_pattern
@@ -384,6 +401,39 @@ impl SearchQuery {
         self
     }
 
+    /// Use the matched words' capitalization for literal replacements. Unicode
+    /// literals may use the regex engine internally, but never expand captures.
+    pub fn with_preserve_case(mut self, enabled: bool) -> Self {
+        match &mut self {
+            Self::Text { inner, .. }
+            | Self::Regex {
+                inner,
+                escaped: true,
+                ..
+            } => {
+                inner.preserve_case = enabled;
+            }
+            Self::Regex { escaped: false, .. } => {}
+        }
+        self
+    }
+
+    /// A directory restricts the worktree independently of the file mask.
+    /// Worktree identifiers are local, so the caller must also check the
+    /// returned paths when the candidate provider is remote.
+    pub fn with_directory(mut self, directory: crate::ProjectPath) -> Self {
+        match &mut self {
+            Self::Text { inner, .. } | Self::Regex { inner, .. } => {
+                inner.directory = Some(directory)
+            }
+        }
+        self
+    }
+
+    pub fn directory(&self) -> Option<&crate::ProjectPath> {
+        self.as_inner().directory.as_ref()
+    }
+
     pub fn to_proto(&self) -> proto::SearchQuery {
         let mut files_to_include = self.files_to_include().sources();
         let mut files_to_exclude = self.files_to_exclude().sources();
@@ -446,12 +496,22 @@ impl SearchQuery {
     /// Expands `hit` against its line so lookaround assertions retain context.
     pub fn replacement_for<'a>(&self, line: &'a str, hit: Range<usize>) -> Option<Cow<'a, str>> {
         match self {
-            SearchQuery::Text { replacement, .. }
+            SearchQuery::Text {
+                replacement, inner, ..
+            }
             | SearchQuery::Regex {
                 replacement,
+                inner,
                 escaped: true,
                 ..
-            } => replacement.clone().map(Cow::from),
+            } => {
+                let replacement = replacement.as_deref()?;
+                Some(Cow::Owned(if inner.preserve_case {
+                    preserve_word_case(line.get(hit)?, replacement)
+                } else {
+                    replacement.to_owned()
+                }))
+            }
 
             SearchQuery::Regex {
                 regex,
@@ -497,10 +557,26 @@ impl SearchQuery {
         subrange: Option<Range<usize>>,
         max_matches: usize,
     ) -> Vec<Range<usize>> {
+        self.try_search_with_limit(buffer, subrange, max_matches)
+            .await
+            .unwrap_or_else(|error| {
+                log::error!("Buffer search failed: {error}");
+                Vec::new()
+            })
+    }
+
+    /// Callers that need to know whether it is safe to replace the results must
+    /// distinguish an incomplete scan from a completed scan without matches.
+    pub async fn try_search_with_limit(
+        &self,
+        buffer: &BufferSnapshot,
+        subrange: Option<Range<usize>>,
+        max_matches: usize,
+    ) -> Result<Vec<Range<usize>>> {
         const YIELD_INTERVAL: usize = 20000;
 
         if self.as_str().is_empty() || max_matches == 0 {
-            return Default::default();
+            return Ok(Vec::new());
         }
 
         let range_offset = subrange.as_ref().map(|r| r.start).unwrap_or(0);
@@ -523,7 +599,7 @@ impl SearchQuery {
                         yield_now().await;
                     }
 
-                    let mat = mat.unwrap();
+                    let mat = mat?;
                     if *whole_word {
                         let classifier = buffer.char_classifier_at(range_offset + mat.start());
 
@@ -561,30 +637,23 @@ impl SearchQuery {
                         yield_now().await;
                     }
 
-                    if let std::result::Result::Ok(mat) = mat {
-                        let should_push = if *one_match_per_line {
-                            // Ensure that only one match per line is returned.
-                            // Match offsets are relative to `text`, so convert
-                            // them to buffer offsets before looking up the row,
-                            // otherwise we could end up marking rows before
-                            // `subrange` as seen.
-                            let pos = buffer.offset_to_point(range_offset + mat.start());
-                            seen_lines.insert(pos.row)
-                        } else {
-                            true
-                        };
-                        if should_push {
-                            matches.push(mat.start()..mat.end());
-                            if matches.len() >= max_matches {
-                                break;
-                            }
+                    let mat = mat?;
+                    if *one_match_per_line {
+                        // Convert the subrange-relative position back to a buffer offset.
+                        let pos = buffer.offset_to_point(range_offset + mat.start());
+                        if !seen_lines.insert(pos.row) {
+                            continue;
                         }
+                    }
+                    matches.push(mat.start()..mat.end());
+                    if matches.len() >= max_matches {
+                        break;
                     }
                 }
             }
         }
 
-        matches
+        Ok(matches)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -625,7 +694,7 @@ impl SearchQuery {
     }
 
     pub fn replacement_requires_context(&self) -> bool {
-        matches!(self, Self::Regex { escaped: false, .. })
+        self.as_inner().preserve_case || matches!(self, Self::Regex { escaped: false, .. })
     }
 
     pub fn files_to_include(&self) -> &PathMatcher {
@@ -708,6 +777,53 @@ impl SearchQuery {
         }
         matches
     }
+}
+
+fn preserve_word_case(found: &str, mut replacement: &str) -> String {
+    let separator = |character: char| !character.is_alphanumeric();
+    let mut words = found.split(separator).filter(|word| !word.is_empty());
+    let Some(mut source) = words.next() else {
+        return replacement.to_owned();
+    };
+    let mut result = String::with_capacity(replacement.len());
+    while !replacement.is_empty() {
+        let prefix = replacement.len() - replacement.trim_start_matches(separator).len();
+        result.push_str(&replacement[..prefix]);
+        replacement = &replacement[prefix..];
+        let (word, rest) =
+            replacement.split_at(replacement.find(separator).unwrap_or(replacement.len()));
+        replacement = rest;
+
+        let mut letters = source
+            .chars()
+            .filter(|c| c.is_uppercase() || c.is_lowercase());
+        match letters.next() {
+            None => result.push_str(word),
+            Some(first) if first.is_uppercase() && letters.all(char::is_uppercase) => {
+                result.push_str(&word.to_uppercase());
+            }
+            Some(first) => {
+                // Keep internal capitals in identifiers like newName, while
+                // allowing an all-caps replacement to become Newname or newname.
+                let mut characters = word.chars();
+                if let Some(initial) = characters.next() {
+                    if first.is_uppercase() {
+                        result.extend(initial.to_uppercase());
+                    } else {
+                        result.extend(initial.to_lowercase());
+                    }
+                    if word.chars().any(char::is_lowercase) {
+                        result.push_str(characters.as_str());
+                    } else {
+                        result.push_str(&characters.as_str().to_lowercase());
+                    }
+                }
+            }
+        }
+        // Extra replacement words inherit the final source word's case.
+        source = words.next().unwrap_or(source);
+    }
+    result
 }
 
 /// Resolves the escape sequences supported in replacements and delimits capture references, so
@@ -920,6 +1036,7 @@ fn invalid_data() -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::SearchQuery;
+    use gpui::AppContext as _;
     use util::paths::PathMatcher;
 
     fn regex_query(pattern: &str, replacement: &str) -> SearchQuery {
@@ -944,6 +1061,163 @@ mod tests {
         query
             .replacement_for(line, hit)
             .map(|replacement| replacement.into_owned())
+    }
+
+    #[test]
+    fn test_unicode_whole_words_dont_replace_substrings() {
+        let query = SearchQuery::text(
+            "été",
+            true,
+            false,
+            false,
+            PathMatcher::default(),
+            PathMatcher::default(),
+            false,
+            None,
+        )
+        .expect("valid literal");
+        let line = "cété Été étéx";
+        let matches: Vec<_> = query
+            .search_str(line)
+            .into_iter()
+            .map(|hit| &line[hit])
+            .collect();
+        assert_eq!(matches, ["Été"]);
+    }
+
+    #[test]
+    fn whole_word_regex_binds_alternatives_and_keeps_capture_numbers() {
+        let text = "foobar foo bar foobar";
+        for pattern in ["foo|bar", "(foo|bar)", "[a-z]{3}"] {
+            let query = SearchQuery::regex(
+                pattern,
+                true,
+                true,
+                false,
+                false,
+                PathMatcher::default(),
+                PathMatcher::default(),
+                false,
+                None,
+            )
+            .expect("word pattern")
+            .with_replacement("[$1]".into());
+            assert_eq!(query.search_str(text), vec![7..10, 11..14], "{pattern}");
+            if pattern.starts_with('(') {
+                assert_eq!(query.replacement_for(text, 7..10).as_deref(), Some("[foo]"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_whole_word_case_modifier_without_pattern() {
+        let query = SearchQuery::regex(
+            r"\c",
+            true,
+            true,
+            false,
+            false,
+            PathMatcher::default(),
+            PathMatcher::default(),
+            false,
+            None,
+        );
+        assert!(query.is_err());
+    }
+
+    #[test]
+    fn test_preserve_case_for_literal_matches() {
+        for (needle, found, replacement, expected) in [
+            ("name", "name", "VALUE", "value"),
+            ("name", "Name", "value", "Value"),
+            ("name", "NAME", "value", "VALUE"),
+            ("name", "Name", "newName", "NewName"),
+            ("name", "NaMe", "NEW", "New"),
+            ("file_path", "FILE_Path", "base-name.ext", "BASE-Name.Ext"),
+            ("red\nblue", "Red\nBLUE", "one\ntwo", "One\nTWO"),
+            ("123", "123", "New", "New"),
+            ("...", "...", "New", "New"),
+            ("straße", "STRAßE", "weg", "Weg"),
+            ("ö", "Ö", "straße", "STRASSE"),
+            ("café", "Café", "école", "École"),
+            ("中文", "中文", "MixedCase", "MixedCase"),
+            ("a", "A", "$1", "$1"),
+            ("x", "X", "", ""),
+        ] {
+            let literal = SearchQuery::text(
+                needle,
+                false,
+                false,
+                false,
+                PathMatcher::default(),
+                PathMatcher::default(),
+                false,
+                None,
+            )
+            .expect("valid literal")
+            .with_replacement(replacement.to_string());
+            let line = format!("before {found} after");
+            let hit = literal
+                .search_str(&line)
+                .into_iter()
+                .next()
+                .expect("literal match");
+            assert!(!literal.replacement_requires_context());
+            assert_eq!(
+                literal.replacement_for(&line, hit.clone()).as_deref(),
+                Some(replacement)
+            );
+            let query = literal.with_preserve_case(true);
+            assert!(query.replacement_requires_context());
+            assert_eq!(
+                query.replacement_for(&line, hit).as_deref(),
+                Some(expected),
+                "{found}"
+            );
+            assert!(query.replacement_for(&line, 0..usize::MAX).is_none());
+            assert!(
+                !query
+                    .with_preserve_case(false)
+                    .replacement_requires_context()
+            );
+        }
+    }
+
+    #[test]
+    fn test_preserve_case_never_changes_regex_expansion() {
+        let query = regex_query("(NAME)", "new-$1").with_preserve_case(true);
+        assert!(query.replacement_requires_context());
+        assert_eq!(
+            query.replacement_for("NAME", 0..4).as_deref(),
+            Some("new-NAME")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_search_with_limit_reports_incomplete_regex(cx: &mut gpui::TestAppContext) {
+        let pattern = "(x+x+)+(?>y)";
+        let mut query = regex_query(pattern, "");
+        if let SearchQuery::Regex { regex, .. } = &mut query {
+            *regex = fancy_regex::RegexBuilder::new(pattern)
+                .backtrack_limit(1)
+                .build()
+                .expect("valid expression");
+        }
+        let buffer = cx.new(|cx| language::Buffer::local("xxxxxxxxxxy", cx));
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        assert!(
+            query
+                .try_search_with_limit(&snapshot, None, 1)
+                .await
+                .is_err()
+        );
+        assert!(
+            query
+                .try_search_with_limit(&snapshot, None, 0)
+                .await
+                .expect("no search")
+                .is_empty()
+        );
     }
 
     #[test]

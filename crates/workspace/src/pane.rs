@@ -1,7 +1,7 @@
 use crate::{
     CloseWindow, NewCenterTerminal, NewFile, NewTerminal, OpenInTerminal, OpenOptions,
-    OpenTerminal, OpenVisible, SplitDirection, ToggleFileFinder, ToggleProjectSymbols, ToggleZoom,
-    Workspace, WorkspaceItemBuilder, ZoomIn, ZoomOut,
+    OpenTerminal, OpenVisible, SplitDirection, ToggleFileFinder, ToggleZoom, Workspace,
+    WorkspaceItemBuilder, ZoomIn, ZoomOut,
     agent_workspace::AgentToolTab,
     focus_follows_mouse::FocusFollowsMouse as _,
     invalid_item_view::InvalidItemView,
@@ -4582,9 +4582,12 @@ fn default_render_tab_bar_buttons(
                             .separator()
                             .action(
                                 ui::t("Search Project"),
-                                DeploySearch::default().boxed_clone(),
+                                zed_actions::search::FindInFiles.boxed_clone(),
                             )
-                            .action(ui::t("Search Symbols"), ToggleProjectSymbols.boxed_clone())
+                            .action(
+                                ui::t("Search Symbols"),
+                                zed_actions::search::FindSymbol.boxed_clone(),
+                            )
                             .separator()
                             .action(ui::t("New browser tab"), OpenBrowser.boxed_clone())
                             .action(ui::t("New Terminal"), NewTerminal::default().boxed_clone())

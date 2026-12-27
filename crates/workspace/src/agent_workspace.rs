@@ -673,7 +673,7 @@ impl Workspace {
             AgentTool {
                 label: ui::t("Project Search"),
                 icon: IconName::FolderSearch,
-                action: Box::new(crate::DeploySearch::default()),
+                action: Box::new(zed_actions::search::FindInFiles),
                 target: AgentToolTarget::Command("idle-search"),
             },
             AgentTool {
@@ -727,7 +727,7 @@ impl Workspace {
                         .action_with_icon(
                             ui::t("Search Symbols"),
                             IconName::Code,
-                            Box::new(crate::ToggleProjectSymbols),
+                            Box::new(zed_actions::search::FindSymbol),
                         )
                         .action_with_icon(
                             ui::t("New Terminal"),

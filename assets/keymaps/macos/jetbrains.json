@@ -82,8 +82,8 @@
       "cmd-r": ["buffer_search::Deploy", { "replace_enabled": true }],
       "cmd-l": "go_to_line::Toggle",
       "cmd-e": "file_finder::Toggle",
-      "cmd-shift-o": "file_finder::Toggle",
-      "cmd-shift-n": "file_finder::Toggle",
+      "cmd-shift-o": "search::FindFile",
+      "cmd-shift-n": "search::FindFile",
       "alt-enter": "editor::ToggleCodeActions",
       "ctrl-space": "editor::ShowCompletions",
       "cmd-j": "editor::Hover",
@@ -127,19 +127,19 @@
     "context": "Workspace",
     "bindings": {
       "cmd-shift-f12": "workspace::ToggleAllDocks",
-      "cmd-shift-r": ["pane::DeploySearch", { "replace_enabled": true }],
+      "cmd-shift-r": "search::ReplaceInFiles",
       "ctrl-alt-r": "task::Spawn",
       "shift-f10": "task::Spawn",
       "cmd-f5": "task::Rerun",
       "cmd-e": "file_finder::Toggle",
       "cmd-k": "git_panel::FocusEditor",
-      "cmd-shift-o": "file_finder::Toggle",
-      "cmd-shift-n": "file_finder::Toggle",
-      "cmd-n": "project_symbols::Toggle",
-      "cmd-shift-a": "command_palette::Toggle",
-      "shift shift": "command_palette::Toggle",
-      "cmd-alt-o": "project_symbols::Toggle", // JetBrains: Go to Symbol
-      "cmd-o": "project_symbols::Toggle", // JetBrains: Go to Class
+      "cmd-shift-o": "search::FindFile",
+      "cmd-shift-n": "search::FindFile",
+      "cmd-n": "search::FindClass",
+      "cmd-shift-a": "search::FindAction",
+      "shift shift": "search::SearchEverywhere",
+      "cmd-alt-o": "search::FindSymbol", // JetBrains: Go to Symbol
+      "cmd-o": "search::FindClass", // JetBrains: Go to Class
       "cmd-1": "project_panel::ToggleFocus",
       "cmd-5": "debug_panel::ToggleFocus",
       "cmd-6": "diagnostics::Deploy",
@@ -151,7 +151,7 @@
     "bindings": {
       "cmd-1": "project_panel::ToggleFocus",
       "cmd-2": null, // Bookmarks (left dock)
-      "cmd-3": null, // Find Panel (bottom dock)
+      "cmd-3": "search::ToggleFindPanel",
       "cmd-4": null, // Run Panel (bottom dock)
       "cmd-5": "debug_panel::ToggleFocus",
       "cmd-6": "diagnostics::Deploy",

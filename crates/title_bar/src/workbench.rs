@@ -1,11 +1,8 @@
 use gpui::{Action, Anchor, Entity, MouseButton, Window};
-use ui::{
-    ButtonLike, ContextMenu, ContextMenuEntry, KeyBinding, PopoverMenu, TintColor, Tooltip,
-    prelude::*,
-};
+use ui::{ButtonLike, ContextMenu, ContextMenuEntry, PopoverMenu, TintColor, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
-    ToggleAllDocks, ToggleFileFinder, Workspace,
+    ToggleAllDocks, Workspace,
     dock::{Dock, DockPosition},
     notifications::NotifyTaskExt as _,
 };
@@ -47,73 +44,19 @@ impl TitleBarWidth {
     }
 }
 
-pub(super) fn quick_open(width: TitleBarWidth, cx: &App) -> Div {
-    let file_finder = ToggleFileFinder::default();
-    let find = ui::t("Find File");
-    let palette = ui::t("Command Palette");
-    let colors = cx.theme().colors();
-    h_flex()
+pub(super) fn search_button() -> Div {
+    let label = ui::t("Search Everywhere");
+    let action = zed_actions::search::SearchEverywhere;
+    div()
         .debug_selector(|| "titlebar-quick-open".into())
         .flex_none()
-        .gap_0p5()
-        .px_0p5()
-        .rounded_md()
-        .border_1()
-        .border_color(colors.border_variant)
-        .bg(colors.editor_background.opacity(0.68))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
-            ButtonLike::new("titlebar-find-file")
-                .aria_label(find)
+            IconButton::new("titlebar-search-everywhere", IconName::MagnifyingGlass)
+                .aria_label(label)
                 .tab_index(0isize)
-                .height(rems_from_px(24_f32).into())
-                .child(
-                    Icon::new(IconName::MagnifyingGlass)
-                        .size(IconSize::Small)
-                        .color(Color::Muted),
-                )
-                .when(width >= TitleBarWidth::Medium, |button| {
-                    button.child(
-                        h_flex()
-                            .w(if width == TitleBarWidth::Wide {
-                                rems(15.)
-                            } else {
-                                rems(9.)
-                            })
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                Label::new(find)
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                                    .truncate(),
-                            )
-                            .child(
-                                KeyBinding::for_action(&file_finder, cx)
-                                    .size(rems_from_px(11_f32))
-                                    .color(Color::Muted),
-                            ),
-                    )
-                })
-                .tooltip(Tooltip::for_action_title(find, &file_finder))
-                .on_click(move |_, window, cx| {
-                    window.dispatch_action(file_finder.boxed_clone(), cx)
-                }),
-        )
-        .child(div().w_px().h_3().bg(colors.border))
-        .child(
-            IconButton::new("titlebar-command-palette", IconName::Command)
-                .icon_size(IconSize::Small)
                 .icon_color(Color::Muted)
-                .aria_label(palette)
-                .tab_index(0isize)
-                .tooltip(Tooltip::for_action_title(
-                    palette,
-                    &zed_actions::command_palette::Toggle,
-                ))
-                .on_click(|_, window, cx| {
-                    window.dispatch_action(zed_actions::command_palette::Toggle.boxed_clone(), cx)
-                }),
+                .tooltip(Tooltip::for_action_title(label, &action))
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx)),
         )
 }
 

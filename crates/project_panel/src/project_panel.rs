@@ -428,6 +428,8 @@ actions!(
         ToggleHideHidden,
         /// Starts a new search in the selected directory.
         NewSearchInDirectory,
+        /// Opens Replace in Files for the selected directory.
+        NewReplaceInDirectory,
         /// Unfolds the selected directory.
         UnfoldDirectory,
         /// Folds the selected directory.
@@ -1370,6 +1372,11 @@ impl ProjectPanel {
                                 ui::t("Find in Folder…"),
                                 IconName::FolderSearch,
                                 Box::new(NewSearchInDirectory),
+                            )
+                            .action_with_icon(
+                                ui::t("Replace in Folder…"),
+                                IconName::Replace,
+                                Box::new(NewReplaceInDirectory),
                             )
                             .when(is_unfoldable, |menu| {
                                 menu.action_with_icon(
@@ -4576,36 +4583,22 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.search_in_directory(false, window, cx);
+    }
+
+    fn search_in_directory(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((worktree, entry)) = self.selected_sub_entry(cx) {
-            let dir_path = if entry.is_dir() {
-                entry.path.clone()
+            let directory = if entry.is_dir() {
+                entry.path.as_ref()
             } else {
-                // entry is a file, use its parent directory
-                match entry.path.parent() {
-                    Some(parent) => Arc::from(parent),
-                    None => {
-                        // File at root, open search with empty filter
-                        window.dispatch_action(
-                            Box::new(zed_actions::search::NewSearchInDirectory::default()),
-                            cx,
-                        );
-                        return;
-                    }
-                }
+                entry.path.parent().unwrap_or(RelPath::empty())
             };
-
-            let include_root = self.project.read(cx).visible_worktrees(cx).count() > 1;
-            let dir_path = if include_root {
-                worktree.read(cx).root_name().join(&dir_path)
-            } else {
-                dir_path.to_rel_path_buf()
-            };
-
-            let directory = dir_path
-                .display(self.project.read(cx).path_style(cx))
-                .into_owned();
             window.dispatch_action(
-                Box::new(zed_actions::search::NewSearchInDirectory { directory }),
+                Box::new(zed_actions::search::FindInDirectory {
+                    replace,
+                    worktree_id: worktree.read(cx).id().to_proto(),
+                    directory: directory.as_unix_str().to_owned(),
+                }),
                 cx,
             );
         }
@@ -8233,22 +8226,25 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::compare_marked_files))
                 .on_action(cx.listener(Self::open_context_menu))
                 .when(!project.is_read_only(cx), |el| {
-                    el.on_action(cx.listener(Self::new_file))
-                        .on_action(cx.listener(Self::new_directory))
-                        .on_action(cx.listener(Self::rename))
-                        .on_action(cx.listener(Self::delete))
-                        .on_action(cx.listener(Self::cut))
-                        .on_action(cx.listener(Self::copy))
-                        .on_action(cx.listener(Self::paste))
-                        .on_action(cx.listener(Self::duplicate))
-                        .on_action(cx.listener(Self::restore_file))
-                        .on_action(cx.listener(Self::add_to_gitignore))
-                        .on_action(cx.listener(Self::add_to_git_info_exclude))
-                        .when(!is_collab, |el| el.on_action(cx.listener(Self::trash)))
-                        .when(!is_collab, |el| {
-                            el.on_action(cx.listener(Self::undo))
-                                .on_action(cx.listener(Self::redo))
-                        })
+                    el.on_action(cx.listener(|this, _: &NewReplaceInDirectory, window, cx| {
+                        this.search_in_directory(true, window, cx);
+                    }))
+                    .on_action(cx.listener(Self::new_file))
+                    .on_action(cx.listener(Self::new_directory))
+                    .on_action(cx.listener(Self::rename))
+                    .on_action(cx.listener(Self::delete))
+                    .on_action(cx.listener(Self::cut))
+                    .on_action(cx.listener(Self::copy))
+                    .on_action(cx.listener(Self::paste))
+                    .on_action(cx.listener(Self::duplicate))
+                    .on_action(cx.listener(Self::restore_file))
+                    .on_action(cx.listener(Self::add_to_gitignore))
+                    .on_action(cx.listener(Self::add_to_git_info_exclude))
+                    .when(!is_collab, |el| el.on_action(cx.listener(Self::trash)))
+                    .when(!is_collab, |el| {
+                        el.on_action(cx.listener(Self::undo))
+                            .on_action(cx.listener(Self::redo))
+                    })
                 })
                 .when(
                     project.is_local() || project.is_via_wsl_with_host_interop(cx),

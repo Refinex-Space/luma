@@ -754,6 +754,7 @@ fn main() {
 
         go_to_line::init(cx);
         file_finder::init(cx);
+        file_finder::init_search_everywhere(cx, command_palette::searchable_command_name);
         tab_switcher::init(cx);
         outline::init(cx);
         call_hierarchy::init(cx);

@@ -5,7 +5,10 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     pin::pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -68,17 +71,57 @@ pub struct SearchResultsHandle {
     results: Receiver<SearchResult>,
     matching_buffers: Receiver<(Entity<Buffer>, MatchPositionHint)>,
     trigger_search: Box<dyn FnOnce(&mut App) -> Task<()> + Send + Sync>,
+    progress: Arc<SearchProgress>,
 }
 
 pub struct SearchResults<T> {
     pub task_handle: Task<()>,
     pub rx: Receiver<T>,
+    progress: Arc<SearchProgress>,
 }
+
+#[derive(Default)]
+struct SearchProgress {
+    finished: AtomicBool,
+    failed: AtomicBool,
+    limit_reached: AtomicBool,
+}
+
+impl SearchProgress {
+    fn limit_candidates<T>(&self, candidates: &mut Vec<T>, remaining: &mut usize) {
+        if candidates.len() > *remaining {
+            candidates.truncate(*remaining);
+            self.limit_reached.store(true, Ordering::Relaxed);
+        }
+        *remaining -= candidates.len();
+    }
+
+    fn record_result(&self, result: anyhow::Result<()>) {
+        // Reaching a limit also closes outstanding workers' reply channels.
+        if result.is_err() && !self.limit_reached.load(Ordering::Relaxed) {
+            self.failed.store(true, Ordering::Relaxed);
+            result.log_err();
+        }
+    }
+}
+
+impl<T> SearchResults<T> {
+    /// Drain the receiver before relying on the results for a bulk edit.
+    /// A closed channel alone does not distinguish success from cancellation.
+    pub fn incomplete(&self) -> bool {
+        !self.progress.finished.load(Ordering::Acquire)
+            || self.progress.failed.load(Ordering::Relaxed)
+            || self.progress.limit_reached.load(Ordering::Relaxed)
+            || !self.rx.is_empty()
+    }
+}
+
 impl SearchResultsHandle {
     pub fn results(self, cx: &mut App) -> SearchResults<SearchResult> {
         SearchResults {
             task_handle: (self.trigger_search)(cx),
             rx: self.results,
+            progress: self.progress,
         }
     }
     pub fn matching_buffers(
@@ -88,6 +131,7 @@ impl SearchResultsHandle {
         SearchResults {
             task_handle: (self.trigger_search)(cx),
             rx: self.matching_buffers,
+            progress: self.progress,
         }
     }
 }
@@ -163,7 +207,7 @@ impl Search {
         }
     }
 
-    pub(crate) const MAX_SEARCH_RESULT_FILES: usize = 5_000;
+    pub const MAX_SEARCH_RESULT_FILES: usize = 5_000;
     pub const MAX_SEARCH_RESULT_RANGES: usize = 10_000;
     /// Prepares a project search run. The resulting [`SearchResultsHandle`] has to be used to specify whether you're interested in matching buffers
     /// or full search results.
@@ -176,6 +220,14 @@ impl Search {
         let buffers = self.buffer_store.read(cx);
         for handle in buffers.buffers() {
             let buffer = handle.read(cx);
+            if let Some(directory) = query.directory()
+                && !buffer.file().is_some_and(|file| {
+                    file.worktree_id(cx) == directory.worktree_id
+                        && file.path().starts_with(&directory.path)
+                })
+            {
+                continue;
+            }
             if !buffers.is_searchable(&buffer.remote_id()) {
                 continue;
             } else if buffer
@@ -188,32 +240,40 @@ impl Search {
             } else if searches_all_unnamed_buffers {
                 match (&self.kind, buffer.file()) {
                     (SearchKind::Local { .. }, Some(file)) => {
-                        self.limit = self.limit.saturating_sub(1);
                         let sort_key = (file.worktree_id(cx).to_proto(), file.path().clone());
                         entryless_file_buffers.push((sort_key, handle));
                     }
                     (SearchKind::Remote { .. }, _) => {}
-                    _ => {
-                        self.limit = self.limit.saturating_sub(1);
-                        unnamed_buffers.push(handle);
-                    }
+                    _ => unnamed_buffers.push(handle),
                 }
             };
         }
         unnamed_buffers.sort_by_cached_key(|buffer| path_key_sort_key(buffer, cx));
         entryless_file_buffers.sort_by(|(key_a, _), (key_b, _)| key_a.cmp(key_b));
+        let progress = Arc::new(SearchProgress::default());
+        progress.limit_candidates(&mut unnamed_buffers, &mut self.limit);
+        progress.limit_candidates(&mut entryless_file_buffers, &mut self.limit);
         let open_buffers = Arc::new(open_buffers);
         let executor = cx.background_executor().clone();
         let (tx, rx) = unbounded();
         let (grab_buffer_snapshot_tx, grab_buffer_snapshot_rx) =
             unbounded::<(Entity<Buffer>, MatchPositionHint)>();
         let matching_buffers = grab_buffer_snapshot_rx.clone();
+        let results_progress = progress.clone();
         let trigger_search = Box::new(move |cx: &mut App| {
             cx.spawn(async move |cx| {
+                // Keep the chosen output stream open until every worker has published its status.
+                let should_find_all_matches = !tx.is_closed();
+                let _matching_buffers_tx =
+                    (!should_find_all_matches).then(|| grab_buffer_snapshot_tx.clone());
                 for buffer in unnamed_buffers {
-                    _ = grab_buffer_snapshot_tx
+                    if grab_buffer_snapshot_tx
                         .send((buffer, MatchPositionHint::default()))
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
 
                 let (find_all_matches_tx, find_all_matches_rx) =
@@ -221,7 +281,8 @@ impl Search {
                 let query = Arc::new(query);
                 let (candidate_searcher, tasks) = match self.kind {
                     SearchKind::OpenBuffersOnly => {
-                        let open_buffers = cx.update(|cx| self.all_loaded_buffers(&query, cx));
+                        let mut open_buffers = cx.update(|cx| self.all_loaded_buffers(&query, cx));
+                        progress.limit_candidates(&mut open_buffers, &mut self.limit);
                         let fill_requests = cx
                             .background_spawn(async move {
                                 for buffer in open_buffers {
@@ -254,6 +315,7 @@ impl Search {
                                 input_paths_tx,
                                 sorted_search_results_tx,
                                 tx.clone(),
+                                progress.clone(),
                             ))
                             .boxed_local(),
                             Self::open_buffers(
@@ -261,6 +323,7 @@ impl Search {
                                 get_buffer_for_full_scan_rx,
                                 grab_buffer_snapshot_tx,
                                 entryless_file_buffers,
+                                progress.clone(),
                                 cx.clone(),
                             )
                             .boxed_local(),
@@ -268,6 +331,7 @@ impl Search {
                                 sorted_search_results_rx,
                                 get_buffer_for_full_scan_tx,
                                 self.limit,
+                                progress.clone(),
                             ))
                             .boxed_local(),
                         ];
@@ -286,6 +350,9 @@ impl Search {
                         remote_id,
                         models,
                     } => {
+                        // FindSearchCandidatesDone cannot attest that the host read every file.
+                        // Only searches of a known set of open buffers are verifiable remotely.
+                        progress.failed.store(true, Ordering::Relaxed);
                         let (handle, rx) = self
                             .buffer_store
                             .update(cx, |this, _| this.register_project_search_result_handle());
@@ -318,7 +385,7 @@ impl Search {
 
                         let issue_remote_buffers_request = cx
                             .spawn(async move |cx| {
-                                let _ = maybe!(async move {
+                                maybe!(async move {
                                     request.await?;
 
                                     let (buffer_tx, buffer_rx) = bounded(24);
@@ -337,19 +404,17 @@ impl Search {
 
                                     let forward_buffers = cx.background_spawn(async move {
                                         while let Ok(buffer) = buffer_rx.recv().await {
-                                            let _ = grab_buffer_snapshot_tx
+                                            grab_buffer_snapshot_tx
                                                 .send((buffer.await?, MatchPositionHint::default()))
-                                                .await;
+                                                .await?;
                                         }
                                         anyhow::Ok(())
                                     });
-                                    let (left, right) = futures::future::join(
+                                    futures::future::try_join(
                                         wait_for_remote_buffers,
                                         forward_buffers,
                                     )
-                                    .await;
-                                    left?;
-                                    right?;
+                                    .await?;
 
                                     drop(guard);
                                     cancel_ongoing_search.abort();
@@ -366,9 +431,8 @@ impl Search {
                     }
                 };
 
-                let should_find_all_matches = !tx.is_closed();
-
                 let _executor = executor.clone();
+                let worker_progress = progress.clone();
                 let worker_pool = executor.spawn(async move {
                     let num_cpus = _executor.num_cpus();
 
@@ -382,6 +446,7 @@ impl Search {
                                     open_buffers: open_buffers.clone(),
                                     candidates: candidate_searcher.clone(),
                                     find_all_matches_rx: find_all_matches_rx.clone(),
+                                    progress: worker_progress.clone(),
                                 };
                                 scope.spawn(worker.run());
                             }
@@ -405,6 +470,7 @@ impl Search {
                             grab_buffer_snapshot_rx,
                             find_all_matches_tx,
                             sorted_matches_tx,
+                            progress.clone(),
                             cx.clone(),
                         )
                         .boxed_local(),
@@ -415,12 +481,14 @@ impl Search {
                 };
                 let ensure_matches_are_reported_in_order = if should_find_all_matches {
                     Some(
-                        Self::ensure_matched_ranges_are_reported_in_order(sorted_matches_rx, tx)
-                            .boxed_local(),
+                        Self::ensure_matched_ranges_are_reported_in_order(
+                            sorted_matches_rx,
+                            &tx,
+                            &progress,
+                        )
+                        .boxed_local(),
                     )
                 } else {
-                    drop(tx);
-
                     None
                 };
 
@@ -432,6 +500,7 @@ impl Search {
                         .chain(tasks),
                 )
                 .await;
+                progress.finished.store(true, Ordering::Release);
             })
         });
 
@@ -439,6 +508,7 @@ impl Search {
             results: rx,
             matching_buffers,
             trigger_search,
+            progress: results_progress,
         }
     }
 
@@ -448,12 +518,22 @@ impl Search {
         tx: Sender<InputPath>,
         results: Sender<oneshot::Receiver<(ProjectPath, MatchPositionHint)>>,
         results_tx: Sender<SearchResult>,
+        progress: Arc<SearchProgress>,
     ) -> impl AsyncFnOnce(&mut AsyncApp) {
         async move |cx| {
-            _ = maybe!(async move {
+            let scan_progress = progress.clone();
+            let result = maybe!(async move {
                 let gitignored_tracker = PathInclusionMatcher::new(query.clone());
                 let include_ignored = query.include_ignored();
                 for worktree in worktrees {
+                    if scan_progress.limit_reached.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Some(directory) = query.directory()
+                        && worktree.read_with(cx, |tree, _| tree.id()) != directory.worktree_id
+                    {
+                        continue;
+                    }
                     let scan_complete = worktree.read_with(cx, |worktree, _| {
                         worktree.as_local().map(|local| local.scan_complete())
                     });
@@ -462,6 +542,9 @@ impl Search {
                         if scan_complete.as_mut().now_or_never().is_none() {
                             _ = results_tx.send(SearchResult::WaitingForScan).await;
                             scan_complete.await;
+                            if scan_progress.limit_reached.load(Ordering::Relaxed) {
+                                break;
+                            }
                             _ = results_tx.send(SearchResult::Searching).await;
                         }
                     }
@@ -476,6 +559,12 @@ impl Search {
                         let mut entries_to_refresh = vec![];
 
                         for entry in snapshot.entries(query.include_ignored(), 0) {
+                            if let Some(directory) = query.directory()
+                                && !entry.path.starts_with(&directory.path)
+                                && !directory.path.starts_with(&entry.path)
+                            {
+                                continue;
+                            }
                             if gitignored_tracker.should_scan_gitignored_dir(
                                 entry,
                                 &snapshot,
@@ -500,10 +589,17 @@ impl Search {
                     let tx = tx.clone();
                     let results = results.clone();
                     let snapshot = Arc::new(snapshot);
+                    let directory = query.directory().map(|directory| directory.path.clone());
 
                     cx.background_executor()
                         .spawn(async move {
                             for entry in snapshot.files(include_ignored, 0) {
+                                if directory
+                                    .as_ref()
+                                    .is_some_and(|directory| !entry.path.starts_with(directory))
+                                {
+                                    continue;
+                                }
                                 let (should_scan_tx, should_scan_rx) = oneshot::channel();
 
                                 let Ok(_) = tx
@@ -526,6 +622,7 @@ impl Search {
                 anyhow::Ok(())
             })
             .await;
+            progress.record_result(result);
         }
     }
 
@@ -533,25 +630,31 @@ impl Search {
         rx: Receiver<oneshot::Receiver<(ProjectPath, MatchPositionHint)>>,
         paths_for_full_scan: Sender<(ProjectPath, MatchPositionHint)>,
         limit: usize,
+        progress: Arc<SearchProgress>,
     ) {
         let mut rx = pin!(rx);
         let mut matched = 0;
         while let Some(mut next_path_result) = rx.next().await {
+            if progress.limit_reached.load(Ordering::Relaxed) {
+                break;
+            }
             let Some((successful_path, line_hint)) = next_path_result.next().await else {
                 // This file did not produce a match, hence skip it.
                 continue;
             };
+            if matched == limit {
+                progress.limit_reached.store(true, Ordering::Relaxed);
+                break;
+            }
             if paths_for_full_scan
                 .send((successful_path, line_hint))
                 .await
                 .is_err()
             {
+                progress.failed.store(true, Ordering::Relaxed);
                 return;
             };
             matched += 1;
-            if matched >= limit {
-                break;
-            }
         }
     }
 
@@ -561,11 +664,13 @@ impl Search {
         rx: Receiver<(ProjectPath, MatchPositionHint)>,
         find_all_matches_tx: Sender<(Entity<Buffer>, MatchPositionHint)>,
         sorted_entryless_file_buffers: Vec<((u64, Arc<RelPath>), Entity<Buffer>)>,
+        progress: Arc<SearchProgress>,
         mut cx: AsyncApp,
     ) {
         let mut entryless_file_buffers = sorted_entryless_file_buffers.into_iter().peekable();
         let mut rx = pin!(rx.ready_chunks(64));
-        _ = maybe!(async move {
+        let buffer_progress = progress.clone();
+        let result = maybe!(async move {
             while let Some(requested_paths) = rx.next().await {
                 let line_hints: Vec<MatchPositionHint> =
                     requested_paths.iter().map(|(_, line)| *line).collect();
@@ -592,8 +697,16 @@ impl Search {
                                 .await?;
                         }
                     }
-                    if let Some(buffer) = buffer.log_err() {
+                    // BufferStore opens a missing path as a new document. This path came from
+                    // the worktree scan, so it must still refer to an existing file.
+                    if let Some(buffer) = buffer.log_err()
+                        && buffer.read_with(&cx, |buffer, _| {
+                            buffer.file().is_some_and(|file| file.disk_state().exists())
+                        })
+                    {
                         find_all_matches_tx.send((buffer, line_hint)).await?;
+                    } else {
+                        buffer_progress.failed.store(true, Ordering::Relaxed);
                     }
                 }
             }
@@ -605,15 +718,19 @@ impl Search {
             Result::<_, anyhow::Error>::Ok(())
         })
         .await;
+        if result.is_err() {
+            progress.failed.store(true, Ordering::Relaxed);
+        }
     }
 
     async fn grab_buffer_snapshots(
         rx: Receiver<(Entity<Buffer>, MatchPositionHint)>,
         find_all_matches_tx: Sender<FindAllMatchesRequest>,
         results: Sender<oneshot::Receiver<(Entity<Buffer>, Vec<Range<language::Anchor>>)>>,
+        progress: Arc<SearchProgress>,
         mut cx: AsyncApp,
     ) {
-        _ = maybe!(async move {
+        let result = maybe!(async move {
             while let Ok((buffer, line_hint)) = rx.recv().await {
                 let snapshot = buffer.read_with(&mut cx, |buffer, _| buffer.snapshot());
                 let (tx, rx) = oneshot::channel();
@@ -631,41 +748,45 @@ impl Search {
             Result::<_, anyhow::Error>::Ok(())
         })
         .await;
+        if result.is_err() {
+            progress.failed.store(true, Ordering::Relaxed);
+        }
     }
 
     async fn ensure_matched_ranges_are_reported_in_order(
         rx: Receiver<oneshot::Receiver<(Entity<Buffer>, Vec<Range<language::Anchor>>)>>,
-        tx: Sender<SearchResult>,
+        tx: &Sender<SearchResult>,
+        progress: &SearchProgress,
     ) {
         use postage::stream::Stream;
-        _ = maybe!(async move {
-            let mut matched_buffers = 0;
-            let mut matches = 0;
-            while let Ok(mut next_buffer_matches) = rx.recv().await {
-                let Some((buffer, ranges)) = next_buffer_matches.recv().await else {
-                    continue;
-                };
-
-                if matched_buffers > Search::MAX_SEARCH_RESULT_FILES
-                    || matches > Search::MAX_SEARCH_RESULT_RANGES
-                {
-                    _ = tx.send(SearchResult::LimitReached).await;
-                    break;
-                }
-                matched_buffers += 1;
-                matches += ranges.len();
-
-                // This buffer may have been cut short, and no other buffer may follow to report it.
-                let truncated = ranges.len() > Search::MAX_SEARCH_RESULT_RANGES;
-                tx.send(SearchResult::Buffer { buffer, ranges }).await?;
-                if truncated {
-                    tx.send(SearchResult::LimitReached).await?;
-                    break;
-                }
+        let mut matched_buffers = 0;
+        let mut matches = 0;
+        while let Ok(mut next_buffer_matches) = rx.recv().await {
+            let Some((buffer, ranges)) = next_buffer_matches.recv().await else {
+                progress.failed.store(true, Ordering::Relaxed);
+                continue;
+            };
+            matched_buffers += 1;
+            matches += ranges.len();
+            if tx
+                .send(SearchResult::Buffer { buffer, ranges })
+                .await
+                .is_err()
+            {
+                progress.failed.store(true, Ordering::Relaxed);
+                return;
             }
-            anyhow::Ok(())
-        })
-        .await;
+            // The last candidate may be the first one over either cumulative limit.
+            if matched_buffers > Self::MAX_SEARCH_RESULT_FILES
+                || matches > Self::MAX_SEARCH_RESULT_RANGES
+            {
+                progress.limit_reached.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+        if progress.limit_reached.load(Ordering::Relaxed) {
+            _ = tx.send(SearchResult::LimitReached).await;
+        }
     }
 
     fn all_loaded_buffers(&self, search_query: &SearchQuery, cx: &App) -> Vec<Entity<Buffer>> {
@@ -676,6 +797,14 @@ impl Search {
             .flatten()
             .filter(|buffer| {
                 let b = buffer.read(cx);
+                if let Some(directory) = search_query.directory()
+                    && !b.file().is_some_and(|file| {
+                        file.worktree_id(cx) == directory.worktree_id
+                            && file.path().starts_with(&directory.path)
+                    })
+                {
+                    return false;
+                }
                 if let Some(file) = b.file() {
                     if file.disk_state().is_deleted() {
                         return false;
@@ -722,6 +851,7 @@ struct Worker {
     query: Arc<SearchQuery>,
     open_buffers: Arc<HashMap<ProjectEntryId, Rope>>,
     candidates: FindSearchCandidates,
+    progress: Arc<SearchProgress>,
     /// Ok, we're back in background: run full scan & find all matches in a given buffer snapshot.
     /// Then, when you're done, share them via the channel you were given.
     find_all_matches_rx: Receiver<FindAllMatchesRequest>,
@@ -762,6 +892,7 @@ impl Worker {
                 open_entries: &self.open_buffers,
                 fs: fs.as_deref(),
                 confirm_contents_will_match_tx: &confirm_contents_will_match_tx,
+                progress: &self.progress,
             };
             // Whenever we notice that some step of a pipeline is closed, we don't want to close subsequent
             // steps straight away. Another worker might be about to produce a value that will
@@ -802,6 +933,7 @@ struct RequestHandler<'worker> {
     fs: Option<&'worker dyn Fs>,
     open_entries: &'worker HashMap<ProjectEntryId, Rope>,
     confirm_contents_will_match_tx: &'worker Sender<MatchingEntry>,
+    progress: &'worker SearchProgress,
 }
 
 impl RequestHandler<'_> {
@@ -813,6 +945,8 @@ impl RequestHandler<'_> {
             mut report_matches,
         } = request;
         let range_offset = match line_hint {
+            // Slicing at the first match would remove lookbehind and change boundary assertions.
+            _ if self.query.is_regex() => 0,
             MatchPositionHint::Line(line_number) if line_number > 0 => {
                 snapshot.point_to_offset(Point::new(line_number, 0))
             }
@@ -823,11 +957,17 @@ impl RequestHandler<'_> {
         let subrange = (range_offset > 0).then(|| range_offset..snapshot.len());
         // One over the limit, so the results stream can detect that it was exceeded.
         let max_matches = Search::MAX_SEARCH_RESULT_RANGES + 1;
-        let ranges = self
+        let Some(matches) = self
             .query
-            .search_with_limit(&snapshot, subrange, max_matches)
+            .try_search_with_limit(&snapshot, subrange, max_matches)
             .await
-            .iter()
+            .log_err()
+        else {
+            self.progress.failed.store(true, Ordering::Relaxed);
+            return;
+        };
+        let ranges = matches
+            .into_iter()
             .map(|range| {
                 snapshot.anchor_before(range.start + range_offset)
                     ..snapshot.anchor_after(range.end + range_offset)
@@ -838,14 +978,15 @@ impl RequestHandler<'_> {
     }
 
     async fn handle_find_first_match(&self, mut entry: MatchingEntry) {
-        async move {
+        if self.progress.limit_reached.load(Ordering::Relaxed) {
+            return;
+        }
+        let result = async move {
             let abs_path = entry.worktree_root.join(entry.path.path.as_std_path());
             let fs = self
                 .fs
                 .context("Trying to query filesystem in remote project search")?;
-            let Some(mut file) = fs.open_sync(&abs_path).await.log_err() else {
-                return anyhow::Ok(());
-            };
+            let mut file = fs.open_sync(&abs_path).await?;
 
             let mut file_start = Vec::with_capacity(8 * 1024);
             (&mut *file).take(8 * 1024).read_to_end(&mut file_start)?;
@@ -888,10 +1029,10 @@ impl RequestHandler<'_> {
                     .send((entry.path, MatchPositionHint::default()))
                     .await?;
             }
-            Ok(())
+            anyhow::Ok(())
         }
-        .await
-        .ok();
+        .await;
+        self.progress.record_result(result);
     }
 
     async fn detect_in_decoded_file(
@@ -914,7 +1055,10 @@ impl RequestHandler<'_> {
     }
 
     async fn handle_scan_path(&self, req: InputPath) {
-        _ = maybe!(async move {
+        if self.progress.limit_reached.load(Ordering::Relaxed) {
+            return;
+        }
+        let result = maybe!(async move {
             let InputPath {
                 entry,
                 snapshot,
@@ -972,6 +1116,7 @@ impl RequestHandler<'_> {
             anyhow::Ok(())
         })
         .await;
+        self.progress.record_result(result);
     }
 }
 
@@ -1205,3 +1350,6 @@ impl<T: 'static + Send> AdaptiveBatcher<T> {
         self._batch_task.await;
     }
 }
+
+#[cfg(test)]
+mod tests;

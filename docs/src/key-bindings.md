@@ -279,20 +279,20 @@ the sequence, or if you want to disable multikey bindings starting with that key
 
 A `null` binding follows the same precedence rules as normal actions, so it disables all bindings that would match further up in the tree too. If you'd like a binding that matches further up in the tree to take precedence over a lower binding, you need to rebind it to the action you want in the context you want.
 
-This is useful for preventing Zed from falling back to a default key binding when the action you specified is conditional and propagates. For example, `buffer_search::DeployReplace` only triggers when the search bar is not in view. If the search bar is in view, it would propagate and trigger the default action set for that key binding, such as opening the right dock. To prevent this from happening:
+For example, if you use replacement in the editor and want to prevent a fallback to a workspace action elsewhere, unbind the shortcut in the workspace. The narrower editor binding still applies.
 
 ```json [keymap]
 [
   {
     "context": "Workspace",
     "bindings": {
-      "cmd-r": null // cmd-r will do nothing when the search bar is in view
+      "cmd-r": null
     }
   },
   {
-    "context": "Workspace",
+    "context": "Editor && mode == full",
     "bindings": {
-      "cmd-r": "buffer_search::DeployReplace" // cmd-r will deploy replace when the search bar is not in view
+      "cmd-r": "buffer_search::DeployReplace"
     }
   }
 ]
