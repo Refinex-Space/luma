@@ -509,6 +509,8 @@ pub enum ToggleFormat {
 actions!(
     markdown,
     [
+        /// Opens the table of contents for the current Markdown document.
+        ShowTableOfContents,
         /// Toggles a block quote (`> `) prefix on the selected lines (or the
         /// current line) while in Markdown files.
         ToggleBlockQuote,

@@ -4,7 +4,6 @@ use settings::{IntoGpui, MarkdownOpenMode, RegisterSetting, Settings};
 /// The settings for the markdown preview.
 #[derive(Clone, Copy, Debug, Default, RegisterSetting)]
 pub struct MarkdownPreviewSettings {
-    pub show_table_of_contents: bool,
     pub show_selection_toolbar: bool,
     pub default_mode: MarkdownOpenMode,
     /// The maximum width of the rendered markdown content, or `None` to render
@@ -21,7 +20,6 @@ impl Settings for MarkdownPreviewSettings {
             None
         };
         Self {
-            show_table_of_contents: content.show_table_of_contents.unwrap_or(true),
             show_selection_toolbar: content.show_selection_toolbar.unwrap_or(true),
             default_mode: content.configured_open_mode().copied().unwrap_or_default(),
             max_width,

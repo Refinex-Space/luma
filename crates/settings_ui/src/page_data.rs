@@ -1896,27 +1896,6 @@ fn markdown_page() -> SettingsPage {
         ],
         [
             SettingsPageItem::SectionHeader("Reading"),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Show Table of Contents",
-                description: "Show the heading navigator along the right edge of a Markdown document.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("markdown_preview.show_table_of_contents"),
-                    pick: |content| content
-                        .markdown_preview
-                        .as_ref()?
-                        .show_table_of_contents
-                        .as_ref(),
-                    write: |content, value, _| {
-                        content
-                            .markdown_preview
-                            .get_or_insert_default()
-                            .show_table_of_contents = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
             SettingsPageItem::DynamicItem(DynamicItem {
                 discriminant: SettingItem {
                     files: USER,

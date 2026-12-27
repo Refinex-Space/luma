@@ -19,6 +19,12 @@ async fn markdown_document_default_is_ready_before_language_load(cx: &mut TestAp
         ("preview", "markdown-mode-preview"),
     ] {
         let control = visual.debug_bounds(selector).expect("mode button");
+        if let Some(zoom) = visual.debug_bounds("ICON-Maximize") {
+            assert!(
+                zoom.bottom() <= control.top(),
+                "duplicate zoom inside Markdown toolbar"
+            );
+        }
         visual.simulate_click(control.center(), Modifiers::default());
         visual.run_until_parked();
         workspace.read_with(visual, |workspace, cx| {
@@ -39,6 +45,51 @@ async fn markdown_document_default_is_ready_before_language_load(cx: &mut TestAp
             );
             assert!(!preview.read(cx).is_dirty(cx));
         });
+    }
+}
+
+#[gpui::test]
+async fn document_outline_action_opens_the_same_rail_in_all_modes(cx: &mut TestAppContext) {
+    let (project, workspace, window) = markdown_workspace(
+        cx,
+        json!({
+            "guide.md":"# Guide\n\n## Details\n\ntext",
+            "plain.md":"No headings"
+        }),
+        false,
+    )
+    .await;
+    for (name, has_headings) in [("guide.md", true), ("plain.md", false)] {
+        open_project_file(cx, &project, &window, name, None, true).await;
+        let view = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item_as::<MarkdownPreviewView>(cx)
+                .expect("document")
+        });
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        for mode in [
+            MarkdownOpenMode::Preview,
+            MarkdownOpenMode::Write,
+            MarkdownOpenMode::Source,
+        ] {
+            view.update_in(visual, |view, window, cx| {
+                view.set_document_mode(mode, window, cx)
+            });
+            visual.run_until_parked();
+            assert_eq!(
+                visual.debug_bounds("markdown-outline-marks").is_some(),
+                has_headings
+            );
+            visual.dispatch_action(crate::ShowTableOfContents);
+            visual.run_until_parked();
+            assert_eq!(
+                visual.debug_bounds("markdown-outline-row-1").is_some(),
+                has_headings
+            );
+            visual.simulate_keystrokes("escape");
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("markdown-outline-row-1").is_none());
+        }
     }
 }
 

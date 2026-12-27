@@ -116,6 +116,7 @@ pub struct OutlinePanel {
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     active: bool,
+    markdown_active: bool,
     pinned: bool,
     scroll_handle: UniformListScrollHandle,
     rendered_entries_len: usize,
@@ -1004,10 +1005,14 @@ struct SerializedOutlinePanel {
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
-            workspace.toggle_panel_focus::<OutlinePanel>(window, cx);
+            if !open_document_outline(workspace, window, cx) {
+                workspace.toggle_panel_focus::<OutlinePanel>(window, cx);
+            }
         });
         workspace.register_action(|workspace, _: &Toggle, window, cx| {
-            if !workspace.toggle_panel_focus::<OutlinePanel>(window, cx) {
+            if !open_document_outline(workspace, window, cx)
+                && !workspace.toggle_panel_focus::<OutlinePanel>(window, cx)
+            {
                 workspace.close_panel::<OutlinePanel>(window, cx);
             }
         });
@@ -1094,21 +1099,8 @@ impl OutlinePanel {
                 window,
                 move |outline_panel, workspace, event, window, cx| {
                     if let workspace::Event::ActiveItemChanged = event {
-                        if let Some((new_active_item, new_active_editor)) =
-                            workspace_active_editor(workspace.read(cx), cx)
-                        {
-                            if outline_panel.should_replace_active_item(new_active_item.as_ref()) {
-                                outline_panel.replace_active_editor(
-                                    new_active_item,
-                                    new_active_editor,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        } else {
-                            outline_panel.clear_previous(window, cx);
-                            cx.notify();
-                        }
+                        let target = workspace_active_editor(workspace.read(cx), cx);
+                        outline_panel.follow_document(target, window, cx);
                     }
                 },
             );
@@ -1251,6 +1243,7 @@ impl OutlinePanel {
             let mut outline_panel = Self {
                 mode: ItemsDisplayMode::Outline,
                 active: serialized.and_then(|s| s.active).unwrap_or(false),
+                markdown_active: false,
                 pinned: false,
                 workspace: workspace_handle,
                 project,
@@ -1292,9 +1285,7 @@ impl OutlinePanel {
                 outline_children_cache: HashMap::default(),
                 hide_symbols_override: None,
             };
-            if let Some((item, editor)) = workspace_active_editor(workspace, cx) {
-                outline_panel.replace_active_editor(item, editor, window, cx);
-            }
+            outline_panel.follow_document(workspace_active_editor(workspace, cx), window, cx);
             outline_panel
         })
     }
@@ -3487,6 +3478,37 @@ impl OutlinePanel {
         });
     }
 
+    fn follow_document(
+        &mut self,
+        target: Option<(Box<dyn ItemHandle>, Entity<Editor>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let markdown = target
+            .as_ref()
+            .is_some_and(|(_, editor)| editor.read(cx).is_markdown_document(cx));
+        if self.markdown_active != markdown {
+            self.markdown_active = markdown;
+            cx.notify();
+        }
+        if markdown {
+            if !self.pinned && self.active_item.is_some() {
+                self.clear_previous(window, cx);
+            }
+            if self.active {
+                // Closing the entire dock would also hide the project tree after a tab switch.
+                cx.emit(PanelEvent::Close);
+            }
+        } else if let Some((item, editor)) = target {
+            if self.should_replace_active_item(item.as_ref()) {
+                self.replace_active_editor(item, editor, window, cx);
+            }
+        } else {
+            self.clear_previous(window, cx);
+            cx.notify();
+        }
+    }
+
     fn replace_active_editor(
         &mut self,
         new_active_item: Box<dyn ItemHandle>,
@@ -5606,6 +5628,20 @@ impl OutlinePanel {
     }
 }
 
+fn open_document_outline(workspace: &Workspace, window: &mut Window, cx: &mut App) -> bool {
+    if let Some((item, editor)) = workspace_active_editor(workspace, cx)
+        && editor.read(cx).is_markdown_document(cx)
+    {
+        let focus = item.item_focus_handle(cx);
+        // Native source tabs handle this action at the workspace, which is still borrowed here.
+        window.defer(cx, move |window, cx| {
+            focus.dispatch_action(&editor::actions::ShowTableOfContents, window, cx);
+        });
+        return true;
+    }
+    false
+}
+
 fn workspace_active_editor(
     workspace: &Workspace,
     cx: &App,
@@ -5668,9 +5704,12 @@ impl Panel for OutlinePanel {
         OutlinePanelSettings::get_global(cx).default_width
     }
 
+    fn enabled(&self, _: &App) -> bool {
+        !self.markdown_active
+    }
+
     fn icon(&self, _: &Window, cx: &App) -> Option<IconName> {
-        OutlinePanelSettings::get_global(cx)
-            .button
+        (self.enabled(cx) && OutlinePanelSettings::get_global(cx).button)
             .then_some(IconName::ListTree)
     }
 
@@ -5682,14 +5721,18 @@ impl Panel for OutlinePanel {
         Box::new(ToggleFocus)
     }
 
-    fn starts_open(&self, _window: &Window, _: &App) -> bool {
-        self.active
+    fn starts_open(&self, _window: &Window, cx: &App) -> bool {
+        self.active && self.enabled(cx)
     }
 
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |outline_panel, cx| {
             outline_panel
                 .update_in(cx, |outline_panel, window, cx| {
+                    if active && outline_panel.markdown_active {
+                        cx.emit(PanelEvent::Close);
+                        return;
+                    }
                     let old_active = outline_panel.active;
                     outline_panel.active = active;
                     if old_active != active {
@@ -12041,7 +12084,73 @@ outline: struct Foo  <==== selected
     }
 
     #[gpui::test]
-    async fn test_markdown_outline_selection_at_heading_boundaries(cx: &mut TestAppContext) {
+    async fn markdown_documents_use_only_the_document_outline(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                "main.rs":"fn main() {}",
+                "guide.md":"# Title\n\n## Details\n\nBody",
+                "empty.md":""
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        project.read_with(cx, |project, _| {
+            project.languages().add(rust_lang());
+            project.languages().add(markdown_lang());
+        });
+        let (window, workspace) = add_outline_panel(&project, cx).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let panel = outline_panel(&workspace, cx);
+        let open = async |name: &str, cx: &mut VisualTestContext| {
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_abs_path(
+                        PathBuf::from(path!("/project")).join(name),
+                        OpenOptions::default(),
+                        window,
+                        cx,
+                    )
+                })
+                .await
+                .expect("open test file");
+            cx.run_until_parked();
+        };
+        open("main.rs", cx).await;
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_panel::<OutlinePanel>(window, cx)
+        });
+        wait_for_outline_tasks(&panel, cx).await;
+        assert!(panel.read_with(cx, |panel, _| panel.active_editor().is_some()));
+        for name in ["guide.md", "empty.md"] {
+            open(name, cx).await;
+            for action in [ToggleFocus.boxed_clone(), Toggle.boxed_clone()] {
+                cx.update(|window, cx| window.dispatch_action(action, cx));
+                cx.run_until_parked();
+                panel.update_in(cx, |panel, window, cx| {
+                    assert!(panel.icon(window, cx).is_none());
+                    assert!(!panel.enabled(cx));
+                    assert!(!panel.active);
+                    assert!(panel.active_editor().is_none());
+                    assert!(panel.cached_entries.is_empty());
+                });
+            }
+        }
+        open("main.rs", cx).await;
+        cx.dispatch_action(ToggleFocus);
+        wait_for_outline_tasks(&panel, cx).await;
+        panel.update_in(cx, |panel, window, cx| {
+            assert!(panel.icon(window, cx).is_some());
+            assert!(panel.enabled(cx));
+            assert!(panel.active);
+            assert!(panel.active_editor().is_some());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_multibuffer_outline_selection_at_heading_boundaries(cx: &mut TestAppContext) {
         init_test(cx);
 
         let fs = FakeFs::new(cx.background_executor.clone());
@@ -12071,22 +12180,8 @@ outline: struct Foo  <==== selected
             outline_panel.set_active(true, window, cx)
         });
 
-        let editor = workspace
-            .update_in(cx, |workspace, window, cx| {
-                workspace.open_abs_path(
-                    PathBuf::from("/test/doc.md"),
-                    OpenOptions {
-                        visible: Some(OpenVisible::All),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            })
-            .await
-            .unwrap()
-            .downcast::<Editor>()
-            .unwrap();
+        let buffer = open_buffer(&project, path!("/test/doc.md"), cx).await;
+        let editor = add_multi_buffer_editor(&workspace, &project, &[(&buffer, Vec::new())], cx);
 
         wait_for_outline_tasks(&outline_panel, cx).await;
 

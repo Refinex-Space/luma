@@ -1,6 +1,30 @@
 use super::*;
 
 impl Editor {
+    pub fn is_markdown_document(&self, cx: &App) -> bool {
+        let Some(buffer) = self.buffer().read(cx).as_singleton() else {
+            return false;
+        };
+        let buffer = buffer.read(cx);
+        if !self.mode().is_full() {
+            return false;
+        }
+        if let Some(language) = buffer.language() {
+            return language.name() == "Markdown";
+        }
+        let Some(file) = buffer.file() else {
+            return false;
+        };
+        let Some(project) = self.project() else {
+            return false;
+        };
+        let languages = project.read(cx).languages();
+        let Some(markdown) = languages.available_language_for_name("Markdown") else {
+            return false;
+        };
+        languages.language_for_file(file, None, cx) == Some(markdown.id())
+    }
+
     pub fn toggle_markdown_block_quote(
         &mut self,
         _: &ToggleBlockQuote,

@@ -131,8 +131,6 @@
     "default_mode": null,
     // Copy selected images here, relative to the document. Empty references the original file.
     "image_asset_directory": "assert",
-    // Show the heading navigator along the right edge of a Markdown document.
-    "show_table_of_contents": true,
     // Show Markdown block commands when typing a slash at the start of a paragraph.
     "enable_slash_menu": true,
     // Show formatting actions beside selected Markdown text.

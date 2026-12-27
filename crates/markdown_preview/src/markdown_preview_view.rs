@@ -168,7 +168,7 @@ impl MarkdownPreviewView {
                 let Some(editor) = item.downcast::<Editor>() else {
                     return;
                 };
-                if !Self::is_markdown_file(&editor, cx) {
+                if !editor.read(cx).is_markdown_document(cx) {
                     return;
                 }
                 let Some(pane) = workspace.pane_for_item_id(item.item_id()) else {
@@ -203,7 +203,7 @@ impl MarkdownPreviewView {
             if let Some(editor) = workspace
                 .item_for_action(window, cx)
                 .and_then(|item| item.downcast::<Editor>())
-                && Self::is_markdown_file(&editor, cx)
+                && editor.read(cx).is_markdown_document(cx)
                 && !editor.read(cx).read_only(cx)
                 && let Some(pane) = workspace.pane_for_item_id(editor.entity_id())
             {
@@ -230,7 +230,7 @@ impl MarkdownPreviewView {
         workspace.register_action(move |workspace, _: &OpenPreview, window, cx| {
             if let Some(item) = workspace.item_for_action(window, cx)
                 && let Some(editor) = item.act_as::<Editor>(cx)
-                && Self::is_markdown_file(&editor, cx)
+                && editor.read(cx).is_markdown_document(cx)
                 && let Some(pane) = workspace.pane_for_item_id(item.item_id())
             {
                 Self::open_preview_in_pane(workspace, editor, pane, window, cx);
@@ -431,7 +431,7 @@ impl MarkdownPreviewView {
         if let Some(editor) = workspace
             .active_item(cx)
             .and_then(|item| item.act_as::<Editor>(cx))
-            && Self::is_markdown_file(&editor, cx)
+            && editor.read(cx).is_markdown_document(cx)
         {
             return Some(editor);
         }
@@ -578,7 +578,7 @@ impl MarkdownPreviewView {
         if let Some(item) = active_item
             && item.item_id() != cx.entity_id()
             && let Some(editor) = item.act_as::<Editor>(cx)
-            && Self::is_markdown_file(&editor, cx)
+            && editor.read(cx).is_markdown_document(cx)
         {
             self.set_editor(editor, window, cx);
         }
@@ -621,30 +621,6 @@ impl MarkdownPreviewView {
                 .log_err();
         })
         .detach();
-    }
-
-    pub fn is_markdown_file(editor: &Entity<Editor>, cx: &App) -> bool {
-        let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() else {
-            return false;
-        };
-        let buffer = buffer.read(cx);
-        if !editor.read(cx).mode().is_full() {
-            return false;
-        }
-        if let Some(language) = buffer.language() {
-            return language.name() == "Markdown";
-        }
-        let Some(file) = buffer.file() else {
-            return false;
-        };
-        let Some(project) = editor.read(cx).project() else {
-            return false;
-        };
-        let languages = project.read(cx).languages();
-        let Some(markdown) = languages.available_language_for_name("Markdown") else {
-            return false;
-        };
-        languages.language_for_file(file, None, cx) == Some(markdown.id())
     }
 
     fn set_editor(&mut self, editor: Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
@@ -2679,7 +2655,6 @@ impl Render for MarkdownPreviewView {
             .image_cache(self.image_cache.clone())
             .id("MarkdownPreview")
             .debug_selector(|| "document-pane".into())
-            .group("markdown-document")
             .key_context("MarkdownPreview")
             .track_focus(&self.focus_handle(cx))
             .on_hover(cx.listener(|view, hovered, _window, cx| {
@@ -2747,13 +2722,12 @@ impl Render for MarkdownPreviewView {
                                 .px(px(24.))
                                 .pb(px(56.))
                                 .when(
-                                    MarkdownPreviewSettings::get_global(cx).show_table_of_contents
-                                        && !self
-                                            .markdown
-                                            .read(cx)
-                                            .parsed_markdown_snapshot()
-                                            .headings
-                                            .is_empty(),
+                                    !self
+                                        .markdown
+                                        .read(cx)
+                                        .parsed_markdown_snapshot()
+                                        .headings
+                                        .is_empty(),
                                     |element| element.pr(px(40.)),
                                 )
                                 .child({
@@ -2790,23 +2764,6 @@ impl Render for MarkdownPreviewView {
                     )
                     .into_any_element()
             })
-            .when_some(
-                self.workspace
-                    .upgrade()
-                    .filter(|_| self.mode == MarkdownPreviewMode::Follow)
-                    .and_then(|workspace| workspace.read(cx).pane_for_item_id(cx.entity_id())),
-                |view, pane| {
-                    view.child(
-                        div()
-                            .absolute()
-                            .top(px(8.))
-                            .right_3()
-                            .invisible()
-                            .group_hover("markdown-document", |el| el.visible())
-                            .child(modes::zoom_button(pane, cx)),
-                    )
-                },
-            )
             .when(
                 self.writing.source.is_none() && self.show_back_to_top,
                 |view| {

@@ -21,7 +21,7 @@ impl QuickActionBar {
         let editor = active_item.act_as::<Editor>(cx);
 
         if let Some(editor) = &editor
-            && MarkdownPreviewView::is_markdown_file(editor, cx)
+            && editor.read(cx).is_markdown_document(cx)
         {
             let editor = editor.clone();
             let workspace = self.workspace.clone();

@@ -2,10 +2,12 @@ use super::*;
 use anyhow::ensure;
 use gpui::{AnyWindowHandle, MouseButton};
 use markdown_preview::markdown_preview_view::MarkdownPreviewView;
+use outline_panel::OutlinePanel;
 use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
 use serde_json::json;
 use std::{env, fs};
 use theme::ActiveTheme as _;
+use workspace::dock::Panel as _;
 
 const DOCUMENT: &str = "# 版本发布指南\n\n使用本地工作区核对变更，记录测试结果，再邀请团队成员审阅。\n\n## 发布前检查\n\n- [x] 在独立环境验证构建\n- [ ] 更新使用说明和示例\n\n| 平台 | 测试范围 | 负责人 |\n| --- | --- | --- |\n| macOS | 字体、快捷键与输入法 | 设计组 |\n| Windows | 安装和文件关联 | 桌面组 |\n| Linux | 打包和窗口管理 | 工具组 |\n\n## 变更记录\n\n在 **发布说明** 中标明功能变化。用 `git diff` 核对最终内容。\n\n> 保存文档后，再检查一次相对路径。\n";
 
@@ -127,11 +129,15 @@ pub(super) fn preview(
         (multi.workspace().clone(), window.to_async(cx))
     })?;
     cx.background_executor.allow_parking();
+    let outline = cx
+        .foreground_executor
+        .block_test(OutlinePanel::load(workspace.downgrade(), context.clone()))?;
     let panel = cx
         .foreground_executor
         .block_test(ProjectPanel::load(workspace.downgrade(), context))?;
     let task = handle.update(cx, |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
+            workspace.add_panel(outline.clone(), window, cx);
             workspace.add_panel(panel.clone(), window, cx);
             workspace.open_panel::<ProjectPanel>(window, cx);
             workspace.open_path(path.clone(), None, true, window, cx)
@@ -156,7 +162,22 @@ pub(super) fn preview(
         settle(cx);
     };
     let shot = |name: &str, cx: &mut VisualTestAppContext| capture(handle.into(), name, cx);
+    let check_outline = |cx: &mut VisualTestAppContext| -> Result<()> {
+        let hidden = handle.update(cx, |_, window, cx| {
+            outline.read(cx).icon(window, cx).is_none() && !outline.read(cx).enabled(cx)
+        })?;
+        ensure!(
+            hidden,
+            "Markdown should not duplicate the document outline in the dock"
+        );
+        Ok(())
+    };
     shot("01-preview", cx)?;
+    check_outline(cx)?;
+    cx.dispatch_action(handle.into(), outline_panel::ToggleFocus);
+    shot("01a-contents", cx)?;
+    check_outline(cx)?;
+    click(490., 186., cx);
     let document = workspace
         .read_with(cx, |workspace, cx| {
             workspace.active_item_as::<MarkdownPreviewView>(cx)
@@ -200,6 +221,7 @@ pub(super) fn preview(
     shot("04-reading-selection", cx)?;
     click(center, 86., cx);
     shot("05-selection", cx)?;
+    check_outline(cx)?;
     let first_tool = point(px(if compact { 280. } else { 293. }), px(159.));
     cx.simulate_mouse_move(handle.into(), first_tool, None, Modifiers::none());
     settle(cx);
@@ -235,6 +257,7 @@ pub(super) fn preview(
     click(left + 30., 188., cx);
     click(center - 32., 86., cx);
     shot("07-source", cx)?;
+    check_outline(cx)?;
     let title = document.read_with(cx, |view, cx| {
         workspace::item::Item::tab_content_text(view, 0, cx)
     });

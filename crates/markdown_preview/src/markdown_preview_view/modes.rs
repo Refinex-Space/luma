@@ -60,24 +60,6 @@ fn switcher(
         }))
 }
 
-pub(super) fn zoom_button(pane: Entity<Pane>, cx: &App) -> IconButton {
-    let (icon, label) = if pane.read(cx).is_zoomed() {
-        (IconName::Minimize, ui::t("Restore document pane"))
-    } else {
-        (IconName::Maximize, ui::t("Expand document pane"))
-    };
-    IconButton::new("expand-markdown-document", icon)
-        .icon_color(Color::Muted)
-        .icon_size(IconSize::Small)
-        .aria_label(label)
-        .tooltip(ui::Tooltip::text(label))
-        .on_click(move |_, window, cx| {
-            pane.update(cx, |pane, cx| {
-                pane.toggle_zoom(&workspace::ToggleZoom, window, cx)
-            });
-        })
-}
-
 impl MarkdownPreviewView {
     pub(super) fn document_toolbar(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if self.mode == MarkdownPreviewMode::Follow {
@@ -85,21 +67,15 @@ impl MarkdownPreviewView {
         }
         let owner = &self.active_editor.as_ref()?.editor;
         let view = cx.weak_entity();
-        let pane = self
-            .workspace
-            .upgrade()
-            .and_then(|workspace| workspace.read(cx).pane_for_item_id(cx.entity_id()));
         Some(
             h_flex()
                 .w_full()
                 .flex_none()
                 .justify_end()
-                .gap_2()
                 .px_3()
                 .py_1()
                 .border_b_1()
                 .border_color(cx.theme().colors().border_variant)
-                .when_some(pane, |bar, pane| bar.child(zoom_button(pane, cx)))
                 .child(switcher(
                     self.writing.mode(),
                     owner.read(cx).read_only(cx),
@@ -152,7 +128,7 @@ impl ToolbarItemView for SourceToolbar {
     ) -> ToolbarItemLocation {
         self.editor = item
             .and_then(|item| item.downcast::<Editor>())
-            .filter(|editor| MarkdownPreviewView::is_markdown_file(editor, cx));
+            .filter(|editor| editor.read(cx).is_markdown_document(cx));
         cx.notify();
         if self.editor.is_some() {
             ToolbarItemLocation::PrimaryRight

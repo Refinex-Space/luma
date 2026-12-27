@@ -1873,7 +1873,6 @@ Expand Outlines With Depth	大纲展开深度
 Expand Selection	扩大选区
 Expand Subchannels	展开子频道
 Expand Terminal Card	展开终端卡片
-Expand document pane	展开文档窗格
 Expand image	放大图片
 Expanded	展开
 Expected METHOD /path followed by optional JSON on the next line	请输入请求方法和路径，下一行可填写 JSON
@@ -3619,7 +3618,6 @@ Restore Panels	还原面板
 Restore Selected Hunks	还原所选差异块
 Restore Tracked Files	还原已跟踪的文件
 Restore Unsaved Buffers	恢复未保存的缓冲区
-Restore document pane	还原文档窗格
 Restore previous file state when reopening.	重新打开文件时恢复上次的状态。
 Restore the default prompt?	恢复默认提示词？
 Restore window size	恢复窗口大小
@@ -4079,7 +4077,6 @@ Show Symbol Outline	显示符号大纲
 Show Symbols	显示符号
 Show Tab Bar	显示标签栏
 Show Tab Bar Buttons	显示标签栏按钮
-Show Table of Contents	显示目录
 Show Thread History	显示会话历史
 Show Title Bar	显示标题栏
 Show Tree View	显示树形视图
@@ -4155,7 +4152,6 @@ Show the cursor position button in the status bar.	在状态栏中显示光标�
 Show the debugger button in the status bar.	在状态栏中显示调试器按钮。
 Show the edit prediction button in the status bar.	在状态栏中显示编辑预测按钮。
 Show the file icon for a tab.	在标签页上显示文件图标。
-Show the heading navigator along the right edge of a Markdown document.	在 Markdown 文档右侧显示标题导航。
 Show the informational hover box when moving the mouse over symbols in the editor.	鼠标悬停在编辑器中的符号上时显示信息提示框。
 Show the menus in the titlebar.	在标题栏中显示菜单。
 Show the name of the active file in the status bar.	在状态栏中显示当前文件的名称。
