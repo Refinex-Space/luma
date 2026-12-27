@@ -34,7 +34,7 @@
 //!
 //!   UPDATE_BASELINE - Set to update baseline images instead of comparing
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
-//!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, or compact directory.
+//!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, compact, or rust directory.
 //!   LUMA_MARKDOWN_VISUAL - Exercise the Markdown document in an absolute light, dark or compact directory.
 //!   LUMA_GIT_VISUAL - Capture the isolated Git workbench in an absolute dark, light, or compact directory.
 //!   LUMA_JDK_VISUAL - Capture the isolated JDK manager in this absolute directory.
@@ -287,8 +287,9 @@ fn main() {
     let canonical_temp = temp_path
         .canonicalize()
         .expect("Failed to canonicalize temp directory");
-    if std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL").is_some() {
-        let project_path = canonical_temp.join("inventory");
+    if let Some(output) = std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL") {
+        let rust = Path::new(&output).ends_with("rust");
+        let project_path = canonical_temp.join(if rust { "workbench" } else { "inventory" });
         let home = canonical_temp.join("home");
         std::fs::create_dir_all(home.join("bin")).expect("isolated home");
         // SAFETY: before GPUI starts. Never load the developer's Maven or database configuration.
@@ -300,6 +301,21 @@ fn main() {
         }
         ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
         assert!(paths::settings_file().starts_with(&home) && paths::data_dir().starts_with(&home));
+        if rust {
+            let fixture = project_path.join("crates/cli/tests/fixtures");
+            std::fs::create_dir_all(&fixture).expect("fixture directory");
+            std::fs::write(fixture.join("pom.xml"), "<project/>").expect("fixture POM");
+            std::fs::write(
+                project_path.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"crates/cli\"]\n",
+            )
+            .expect("Rust workspace");
+            if let Err(error) = run_visual_tests(project_path, false) {
+                eprintln!("Rust workbench preview failed: {error:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
         let config = project_path
             .join("inventory-service/src/main/resources/config/warehouse/stock/reservations");
         std::fs::create_dir_all(&config).expect("sample resources");
@@ -3385,10 +3401,12 @@ fn run_tool_window_preview(
         Ok(())
     })?;
     let project = create_project_with_worktree(root, &app_state, cx)?;
-    let (path, store) = spring::wait_for(cx, 10, "POM", |cx| {
+    let rust = output.ends_with("rust");
+    let manifest = if rust { "Cargo.toml" } else { "pom.xml" };
+    let (path, store) = spring::wait_for(cx, 10, manifest, |cx| {
         let project = project.read(cx);
         Ok(project
-            .find_project_path(root.join("pom.xml"), cx)
+            .find_project_path(root.join(manifest), cx)
             .filter(|path| project.entry_for_path(path, cx).is_some())
             .map(|path| (path, project.worktree_store())))
     })?;
@@ -3496,6 +3514,36 @@ fn run_tool_window_preview(
         Ok(())
     };
     capture("01-project", cx)?;
+    handle.update(cx, |multi, window, cx| {
+        window.focus(&multi.workspace().focus_handle(cx), cx);
+    })?;
+    let gear = point(px(width - 16.), px(17.));
+    cx.simulate_click(handle.into(), gear, Modifiers::none());
+    for _ in 0..2 {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx)
+        })?;
+        cx.run_until_parked();
+    }
+    capture("01-gear", cx)?;
+    if rust {
+        cx.dispatch_action(handle.into(), menu::SelectFirst);
+        cx.dispatch_action(handle.into(), menu::Confirm);
+        cx.run_until_parked();
+        let settings = cx
+            .read(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|window| window.downcast::<SettingsWindow>())
+            })
+            .context("Expected the first gear action to open project settings")?;
+        settings.update(cx, |_, window, _| window.remove_window())?;
+        cx.update_window(handle.into(), |_, window, _| window.remove_window())?;
+        cx.run_until_parked();
+        return Ok(());
+    }
+    cx.dispatch_action(handle.into(), menu::Cancel);
+    cx.run_until_parked();
     let button = point(px(width - 17.), px(53.));
     cx.simulate_mouse_move(handle.into(), button, None, Modifiers::none());
     capture("01-hover", cx)?;

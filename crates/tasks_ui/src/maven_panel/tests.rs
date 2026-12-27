@@ -187,6 +187,42 @@ async fn non_maven_workspace_has_no_maven_status_icon(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn maven_icon_ignores_fixtures_and_tracks_real_modules(cx: &mut TestAppContext) {
+    use project::Fs as _;
+
+    crate::tests::init_test(cx);
+    let root = Path::new(util::path!("/repo"));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        root,
+        serde_json::json!({
+            "Cargo.toml": "",
+            "crates": {"cli": {"tests": {"fixtures": {"app": {"pom.xml": "<project/>"}}}}},
+            "tooling": {"fixtures": {"reports": {"pom.xml": "<project/>"}}},
+            "examples": {"demo": {"pom.xml": "<project/>"}},
+            "services": {"inventory": {"build.gradle.kts": ""}}
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [root], cx).await;
+    let (_, cx) = cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let check_icon = |visible, cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("ICON-Maven").is_some(), visible);
+    };
+    check_icon(false, cx);
+    let pom = root.join("services/inventory/pom.xml");
+    fs.insert_file(&pom, b"<project/>".to_vec()).await;
+    check_icon(true, cx);
+    fs.remove_file(&pom, Default::default())
+        .await
+        .expect("remove POM");
+    check_icon(false, cx);
+}
+
+#[gpui::test]
 async fn pom_reload_button_tracks_discovery_and_exclusions(cx: &mut TestAppContext) {
     crate::tests::init_test(cx);
     let root = Path::new(util::path!("/repo"));

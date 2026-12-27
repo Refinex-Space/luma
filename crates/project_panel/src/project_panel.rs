@@ -1194,8 +1194,10 @@ impl ProjectPanel {
                 && project.is_local()
                 && !project.is_shared()
                 && project::maven::directory_edit::module_pom(worktree, &entry.path).is_some();
-            let show_structure = is_root
-                || (!entry.is_external
+            let show_structure = if is_root {
+                project.has_java_project(worktree)
+            } else {
+                !entry.is_external
                     && !entry.is_private
                     && ((is_dir
                         && (project.java_project_hint(&structure_target, cx).is_some()
@@ -1209,7 +1211,8 @@ impl ProjectPanel {
                         || matches!(
                             entry.path.file_name(),
                             Some("pom.xml" | "build.gradle" | "build.gradle.kts")
-                        )));
+                        ))
+            };
             let module_root = is_dir
                 && !is_root
                 && project

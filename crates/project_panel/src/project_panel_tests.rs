@@ -12551,6 +12551,31 @@ async fn test_preserve_temporary_unfolded_active_index_on_blur_from_context_menu
 }
 
 #[gpui::test]
+async fn root_menu_shows_project_structure_only_for_java(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let (panel, mut cx) = open_panel_with_files(1, DockSide::Left, cx).await;
+    let root = find_project_entry(&panel, "root", &mut cx).expect("project folder");
+    let fs = panel.read_with(&cx, |panel, cx| panel.project.read(cx).fs().as_fake());
+    for java in [false, true] {
+        if java {
+            fs.insert_file(path!("/root/Main.java"), Vec::new()).await;
+            cx.run_until_parked();
+        }
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.deploy_context_menu(ContextMenuPlacement::AtEntry, root, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("MENU_ITEM-Project Settings…").is_some());
+        assert_eq!(
+            cx.debug_bounds("MENU_ITEM-Project Structure…").is_some(),
+            java
+        );
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
 async fn test_context_menu_opens_at_mouse_position(cx: &mut gpui::TestAppContext) {
     init_test(cx);
     let (panel, mut cx) = open_panel_with_files(3, DockSide::Left, cx).await;

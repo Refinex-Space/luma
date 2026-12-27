@@ -1291,19 +1291,39 @@ impl TitleBar {
                 Tooltip::text(label),
             )
             .menu(move |window, cx| {
+                let owner = workspace.upgrade()?;
                 Some(ContextMenu::build(window, cx, |menu, _, cx| {
                     let account = github::GitHub::menu_entry(github.clone(), workspace.clone(), cx);
-                    menu.action_with_icon(
-                        ui::t("Project Structure…"),
-                        IconName::FileTree,
-                        Box::new(workspace::OpenProjectStructure::default()),
-                    )
-                    .action_with_icon(
-                        ui::t("Project Settings…"),
-                        IconName::Folder,
-                        Box::new(zed_actions::OpenProjectSettings),
-                    )
-                    .separator()
+                    let owner = owner.read(cx);
+                    let project = owner.project().read(cx);
+                    let active = owner.active_project_path(cx);
+                    let mut folders = project
+                        .visible_worktrees(cx)
+                        .filter(|tree| !tree.read(cx).is_single_file())
+                        .peekable();
+                    let has_folder = folders.peek().is_some();
+                    let show_structure = folders.any(|tree| {
+                        let tree = tree.read(cx);
+                        active
+                            .as_ref()
+                            .is_none_or(|path| path.worktree_id == tree.id())
+                            && project.has_java_project(tree)
+                    });
+                    menu.when(show_structure, |menu| {
+                        menu.action_with_icon(
+                            ui::t("Project Structure…"),
+                            IconName::FileTree,
+                            Box::new(workspace::OpenProjectStructure::default()),
+                        )
+                    })
+                    .when(has_folder, |menu| {
+                        menu.action_with_icon(
+                            ui::t("Project Settings…"),
+                            IconName::Folder,
+                            Box::new(zed_actions::OpenProjectSettings),
+                        )
+                        .separator()
+                    })
                     .action_with_icon(
                         ui::t("Settings"),
                         IconName::Settings,
@@ -1589,13 +1609,161 @@ mod tests {
         assert_eq!(chrome(&workspace, cx), Chrome::SHOWN);
     }
 
-    #[gpui::test]
-    async fn gear_contains_project_settings_appearance_and_github(cx: &mut TestAppContext) {
+    async fn settings_workspace(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, &mut VisualTestContext) {
         let (workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
         cx.update(|window, cx| {
-            window.replace_root(cx, |window, cx| MultiWorkspace::new(workspace, window, cx));
+            window.replace_root(cx, |window, cx| {
+                MultiWorkspace::new(workspace.clone(), window, cx)
+            });
         });
         cx.simulate_resize(gpui::size(px(1440.), px(800.)));
+        (workspace, cx)
+    }
+
+    async fn add_settings_folder(
+        workspace: &Entity<Workspace>,
+        root: &Path,
+        files: &[&str],
+        cx: &mut VisualTestContext,
+    ) -> project::WorktreeId {
+        let project = workspace.read_with(&*cx, |workspace, _| workspace.project().clone());
+        let fs = project.read_with(&*cx, |project, _| project.fs().as_fake());
+        for path in files {
+            let file = root.join(path);
+            fs.create_dir(file.parent().expect("parent"))
+                .await
+                .expect("directory");
+            fs.insert_file(file, Vec::new()).await;
+        }
+        let (tree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(root, true, cx)
+            })
+            .await
+            .expect("open project");
+        workspace
+            .read_with(&*cx, |workspace, cx| workspace.worktree_scans_complete(cx))
+            .await;
+        tree.read_with(&*cx, |tree, _| tree.id())
+    }
+
+    fn check_gear(folder: bool, java: bool, case: &str, cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        let gear = cx
+            .debug_bounds("ICON-Gear")
+            .expect("settings gear")
+            .center();
+        cx.simulate_click(gear, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("MENU_ITEM-Settings").is_some());
+        assert_eq!(
+            cx.debug_bounds("MENU_ITEM-Project Settings…").is_some(),
+            folder,
+            "{case}"
+        );
+        assert_eq!(
+            cx.debug_bounds("MENU_ITEM-Project Structure…").is_some(),
+            java,
+            "{case}"
+        );
+        cx.simulate_click(gear, gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn gear_tracks_java_project_markers_without_a_language_server(cx: &mut TestAppContext) {
+        let (workspace, cx) = settings_workspace(cx).await;
+        let fs = workspace.read_with(&*cx, |workspace, cx| {
+            workspace.project().read(cx).fs().as_fake()
+        });
+        check_gear(false, false, "empty workspace", cx);
+        let root = Path::new(util::path!("/repo"));
+        add_settings_folder(
+            &workspace,
+            root,
+            &[
+                "Cargo.toml",
+                "tooling/Inspector.java",
+                "crates/tests/fixtures/app/pom.xml",
+                "crates/tests/fixtures/app/src/main/java/Example.java",
+                "crates/gradle/fixtures/build.gradle.kts",
+                "node_modules/lib/pom.xml",
+                "target/generated/Main.java",
+            ],
+            cx,
+        )
+        .await;
+        check_gear(true, false, "Rust with fixtures", cx);
+        for marker in [
+            "services/api/pom.xml",
+            "build.gradle.kts",
+            "settings.gradle",
+            "src/org/Main.java",
+        ] {
+            let file = root.join(marker);
+            fs.create_dir(file.parent().expect("parent"))
+                .await
+                .expect("directory");
+            fs.insert_file(&file, Vec::new()).await;
+            check_gear(true, true, marker, cx);
+            fs.remove_file(&file, Default::default())
+                .await
+                .expect("remove marker");
+            check_gear(true, false, marker, cx);
+        }
+
+        // Eclipse metadata is excluded by default. Only indexed files should affect the menu.
+        fs.insert_file(root.join(".classpath"), Vec::new()).await;
+        check_gear(true, false, "excluded .classpath", cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.file_scan_exclusions =
+                    Some(settings::SplicingVec::from(vec!["**/.git".to_owned()]));
+            });
+        });
+        check_gear(true, true, "indexed .classpath", cx);
+    }
+
+    #[gpui::test]
+    async fn gear_follows_the_active_folder_in_mixed_workspaces(cx: &mut TestAppContext) {
+        use workspace::item::test::{TestItem, TestProjectItem};
+
+        let (workspace, cx) = settings_workspace(cx).await;
+        let rust = add_settings_folder(
+            &workspace,
+            Path::new(util::path!("/repo")),
+            &["Cargo.toml"],
+            cx,
+        )
+        .await;
+        let java = add_settings_folder(
+            &workspace,
+            Path::new(util::path!("/fixtures/api")),
+            &["pom.xml"],
+            cx,
+        )
+        .await;
+        check_gear(true, true, "no active file", cx);
+        for (id, tree, file, show_structure) in
+            [(1, rust, "Cargo.toml", false), (2, java, "pom.xml", true)]
+        {
+            let item = cx.new(|cx| {
+                TestItem::new(cx)
+                    .with_project_items(&[TestProjectItem::new_in_worktree(id, file, tree, cx)])
+            });
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx)
+            });
+            check_gear(true, show_structure, file, cx);
+        }
+    }
+
+    #[gpui::test]
+    async fn gear_contains_project_settings_appearance_and_github(cx: &mut TestAppContext) {
+        let (workspace, cx) = settings_workspace(cx).await;
+        add_settings_folder(&workspace, Path::new(util::path!("/app")), &["pom.xml"], cx).await;
         cx.run_until_parked();
         assert!(cx.debug_bounds("github-button").is_none());
         assert!(cx.debug_bounds("ICON-Maximize").is_none());

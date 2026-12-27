@@ -62,6 +62,7 @@ pub struct MavenProject {
     pub build: Option<MavenBuild>,
     pub revision: u64,
     worktree: WorktreeId,
+    pub is_workspace_project: bool,
 }
 
 pub struct MavenBuild {
@@ -124,6 +125,7 @@ impl MavenProject {
             environment_revision: 0,
             build_options: Default::default(),
             worktree,
+            is_workspace_project: false,
             profiles: initial_profiles(config),
             offline: config.offline.unwrap_or(false),
             model: None,
@@ -925,12 +927,12 @@ impl MavenStore {
                     .upgrade()
                     .and_then(|project| project.read(cx).worktree_for_id(tree, cx))
                 {
-                    reactor.build_options = project_options(
-                        tree,
-                        &reactor.directory,
-                        &worktree.read(cx).abs_path(),
-                        cx,
-                    );
+                    let root = worktree.read(cx).abs_path();
+                    reactor.is_workspace_project = reactor
+                        .directory
+                        .strip_prefix(&root)
+                        .is_ok_and(crate::java_project::is_project_directory);
+                    reactor.build_options = project_options(tree, &reactor.directory, &root, cx);
                 }
                 if restricted
                     .as_ref()
