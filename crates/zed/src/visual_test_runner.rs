@@ -3531,17 +3531,56 @@ fn run_tool_window_preview(
         Ok(())
     };
     capture("01-project", cx)?;
+    let open_header_menu = |position, cx: &mut VisualTestAppContext| -> Result<()> {
+        cx.simulate_click(handle.into(), position, Modifiers::none());
+        for _ in 0..2 {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })?;
+            cx.run_until_parked();
+        }
+        Ok(())
+    };
+    if !rust {
+        use project_panel::project_panel_settings::ProjectPanelSettings;
+
+        // The menu writes through the normal settings store. Seed its isolated file
+        // with the same theme and offline settings used for the initial window.
+        let settings_file = paths::settings_file();
+        let home = root.parent().context("Missing fixture root")?.join("home");
+        anyhow::ensure!(
+            settings_file.starts_with(home),
+            "Expected isolated settings"
+        );
+        std::fs::create_dir_all(paths::config_dir())?;
+        serde_json::to_writer(std::fs::File::create_new(settings_file)?, &settings)?;
+        for (compact_dirs, menu_shot, tree_shot) in [
+            (false, "01a-compact-menu", "01b-directory-levels"),
+            (true, "01c-levels-menu", "01d-compact-directories"),
+        ] {
+            open_header_menu(point(px(268.), px(52.)), cx)?;
+            capture(menu_shot, cx)?;
+            let row = if compact_dirs { 115. } else { 83. };
+            cx.simulate_click(handle.into(), point(px(172.), px(row)), Modifiers::none());
+            spring::wait_for(cx, 5, "directory layout change", |cx| {
+                Ok(
+                    (ProjectPanelSettings::get_global(cx).auto_fold_dirs == compact_dirs)
+                        .then_some(()),
+                )
+            })?;
+            let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(settings_file)?)?;
+            anyhow::ensure!(
+                saved["project_panel"]["auto_fold_dirs"] == compact_dirs
+                    && saved["theme"] == theme_name,
+                "Directory layout was not saved alongside the existing settings"
+            );
+            capture(tree_shot, cx)?;
+        }
+    }
     handle.update(cx, |multi, window, cx| {
         window.focus(&multi.workspace().focus_handle(cx), cx);
     })?;
-    let gear = point(px(width - 16.), px(17.));
-    cx.simulate_click(handle.into(), gear, Modifiers::none());
-    for _ in 0..2 {
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.simulate_next_frame(cx)
-        })?;
-        cx.run_until_parked();
-    }
+    open_header_menu(point(px(width - 16.), px(17.)), cx)?;
     capture("01-gear", cx)?;
     if rust {
         cx.dispatch_action(handle.into(), menu::SelectFirst);

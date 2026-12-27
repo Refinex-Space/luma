@@ -101,6 +101,7 @@ struct VisibleEntriesForWorktree {
 }
 
 struct State {
+    auto_fold_dirs: bool,
     last_worktree_root_id: Option<ProjectEntryId>,
     /// Maps from leaf project entry ID to the currently selected ancestor.
     /// Relevant only for auto-fold dirs, where a single project panel entry may actually consist of several
@@ -125,8 +126,28 @@ impl State {
             })
     }
 
-    fn derive(old: &Self) -> Self {
+    fn derive(old: &Self, auto_fold_dirs: bool) -> Self {
+        let mut expanded_dir_ids = old.expanded_dir_ids.clone();
+        if old.auto_fold_dirs && !auto_fold_dirs {
+            // Compacted rows skip the expansion check for their intermediate directories.
+            // Materialize only those levels so their children stay visible after switching.
+            for worktree in &old.visible_entries {
+                let Some(expanded) = expanded_dir_ids.get_mut(&worktree.worktree_id) else {
+                    continue;
+                };
+                expanded.extend(
+                    worktree
+                        .entries
+                        .iter()
+                        .filter_map(|entry| old.ancestors.get(&entry.id))
+                        .flat_map(|chain| chain.ancestors.iter().skip(1).copied()),
+                );
+                expanded.sort_unstable();
+                expanded.dedup();
+            }
+        }
         Self {
+            auto_fold_dirs,
             last_worktree_root_id: None,
             ancestors: Default::default(),
             visible_entries: Default::default(),
@@ -134,8 +155,12 @@ impl State {
             max_width_item_index: None,
             edit_state: old.edit_state.clone(),
             temporarily_unfolded_pending_state: None,
-            unfolded_dir_ids: old.unfolded_dir_ids.clone(),
-            expanded_dir_ids: old.expanded_dir_ids.clone(),
+            unfolded_dir_ids: if auto_fold_dirs == old.auto_fold_dirs {
+                old.unfolded_dir_ids.clone()
+            } else {
+                HashSet::default()
+            },
+            expanded_dir_ids,
         }
     }
 }
@@ -872,20 +897,16 @@ impl ProjectPanel {
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
                 let new_settings = *ProjectPanelSettings::get_global(cx);
                 if project_panel_settings != new_settings {
-                    if project_panel_settings.hide_gitignore != new_settings.hide_gitignore {
-                        this.update_visible_entries(None, false, false, window, cx);
-                    }
-                    if project_panel_settings.hide_root != new_settings.hide_root {
-                        this.update_visible_entries(None, false, false, window, cx);
-                    }
-                    if project_panel_settings.hide_hidden != new_settings.hide_hidden {
-                        this.update_visible_entries(None, false, false, window, cx);
-                    }
-                    if project_panel_settings.sort_mode != new_settings.sort_mode {
-                        this.update_visible_entries(None, false, false, window, cx);
-                    }
-                    if project_panel_settings.sort_order != new_settings.sort_order {
-                        this.update_visible_entries(None, false, false, window, cx);
+                    let folding_changed =
+                        project_panel_settings.auto_fold_dirs != new_settings.auto_fold_dirs;
+                    if folding_changed
+                        || project_panel_settings.hide_gitignore != new_settings.hide_gitignore
+                        || project_panel_settings.hide_root != new_settings.hide_root
+                        || project_panel_settings.hide_hidden != new_settings.hide_hidden
+                        || project_panel_settings.sort_mode != new_settings.sort_mode
+                        || project_panel_settings.sort_order != new_settings.sort_order
+                    {
+                        this.update_visible_entries(None, false, folding_changed, window, cx);
                     }
                     if project_panel_settings.sticky_scroll && !new_settings.sticky_scroll {
                         this.sticky_items_count = 0;
@@ -924,6 +945,7 @@ impl ProjectPanel {
                 sticky_items_count: 0,
                 last_reported_update: Instant::now(),
                 state: State {
+                    auto_fold_dirs: project_panel_settings.auto_fold_dirs,
                     max_width_item_index: None,
                     edit_state: None,
                     temporarily_unfolded_pending_state: None,
@@ -4932,6 +4954,46 @@ impl ProjectPanel {
         }
     }
 
+    fn remap_directory_selection(&mut self, next: &mut State) {
+        if self.selection.is_none() && self.marked_entries.is_empty() {
+            return;
+        }
+        let selected = self
+            .selection
+            .iter_mut()
+            .chain(self.marked_entries.iter_mut());
+        if !next.auto_fold_dirs {
+            for row in selected {
+                if let Some(component) = self
+                    .state
+                    .ancestors
+                    .get(&row.entry_id)
+                    .and_then(FoldedAncestors::active_ancestor)
+                {
+                    row.entry_id = component;
+                }
+            }
+            return;
+        }
+
+        // A compact row is keyed by its leaf, but file actions must keep targeting
+        // the exact component that was selected before the row was compacted.
+        let mut rows = HashMap::default();
+        for (leaf, chain) in &next.ancestors {
+            for (depth, component) in chain.ancestors.iter().enumerate().skip(1) {
+                rows.insert(*component, (*leaf, depth));
+            }
+        }
+        for row in selected {
+            if let Some(&(leaf, depth)) = rows.get(&row.entry_id)
+                && let Some(chain) = next.ancestors.get_mut(&leaf)
+            {
+                chain.current_ancestor_depth = depth;
+                row.entry_id = leaf;
+            }
+        }
+    }
+
     fn update_visible_entries(
         &mut self,
         new_selected_entry: Option<(WorktreeId, ProjectEntryId)>,
@@ -4942,7 +5004,12 @@ impl ProjectPanel {
     ) {
         let now = Instant::now();
         let settings = ProjectPanelSettings::get_global(cx);
-        let auto_collapse_dirs = settings.auto_fold_dirs;
+        // Renaming and creating entries use the current row's component offsets.
+        let auto_collapse_dirs = if self.state.edit_state.is_some() {
+            self.state.auto_fold_dirs
+        } else {
+            settings.auto_fold_dirs
+        };
         let hide_gitignore = settings.hide_gitignore;
         let sort_mode = settings.sort_mode;
         let sort_order = settings.sort_order;
@@ -4951,7 +5018,21 @@ impl ProjectPanel {
 
         let old_ancestors = self.state.ancestors.clone();
         let temporary_unfolded_pending_state = self.state.temporarily_unfolded_pending_state.take();
-        let mut new_state = State::derive(&self.state);
+        let folding_changed = self.state.auto_fold_dirs != auto_collapse_dirs;
+        let mut new_state = State::derive(&self.state, auto_collapse_dirs);
+        if folding_changed && auto_collapse_dirs && !self.marked_entries.is_empty() {
+            // Keyboard navigation can leave the cursor on an unmarked child of
+            // a marked folder. One compact row cannot address both independently.
+            let targets: HashSet<_> = self
+                .marked_entries
+                .iter()
+                .chain(&self.selection)
+                .map(|entry| entry.entry_id)
+                .collect();
+            if targets.len() > 1 {
+                new_state.unfolded_dir_ids = targets;
+            }
+        }
         new_state.last_worktree_root_id = project
             .visible_worktrees(cx)
             .next_back()
@@ -4970,7 +5051,7 @@ impl ProjectPanel {
         let hide_hidden = settings.hide_hidden;
 
         let visible_entries_task = cx.spawn_in(window, async move |this, cx| {
-            let new_state = cx
+            let mut new_state = cx
                 .background_spawn(async move {
                     for (worktree_snapshot, is_local) in visible_worktrees {
                         let worktree_id = worktree_snapshot.id();
@@ -5227,13 +5308,16 @@ impl ProjectPanel {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                this.state = new_state;
                 if let Some((worktree_id, entry_id)) = new_selected_entry {
                     this.selection = Some(SelectedEntry {
                         worktree_id,
                         entry_id,
                     });
                 }
+                if folding_changed {
+                    this.remap_directory_selection(&mut new_state);
+                }
+                this.state = new_state;
                 let elapsed = now.elapsed();
                 if this.last_reported_update.elapsed() > Duration::from_secs(3600) {
                     telemetry::event!(
@@ -7980,6 +8064,50 @@ fn item_width_estimate(depth: usize, item_text_chars: usize, is_symlink: bool) -
 }
 
 impl ProjectPanel {
+    fn directory_view_menu(&self, button: IconButton) -> impl IntoElement + use<> {
+        let fs = self.fs.clone();
+        let workspace = self.workspace.clone();
+        PopoverMenu::new("project-view-menu")
+            .trigger_with_tooltip(button, Tooltip::text(ui::t("View Options")))
+            .anchor(Anchor::TopRight)
+            .menu(move |window, cx| {
+                let compact = ProjectPanelSettings::get_global(cx).auto_fold_dirs;
+                Some(ContextMenu::build(window, cx, |mut menu, _, _| {
+                    for (label, enabled) in [
+                        (ui::t("Show Each Directory Level"), false),
+                        (ui::t("Compact Empty Middle Directories"), true),
+                    ] {
+                        let fs = fs.clone();
+                        let workspace = workspace.clone();
+                        menu = menu.toggleable_entry(
+                            label,
+                            compact == enabled,
+                            IconPosition::Start,
+                            None,
+                            move |window, cx| {
+                                if compact == enabled {
+                                    return;
+                                }
+                                let result = settings::update_settings_file_with_completion(
+                                    fs.clone(),
+                                    cx,
+                                    move |settings, _| {
+                                        settings
+                                            .project_panel
+                                            .get_or_insert_default()
+                                            .auto_fold_dirs = Some(enabled);
+                                    },
+                                );
+                                cx.spawn(async move |_| -> Result<()> { result.await? })
+                                    .detach_and_notify_err(workspace.clone(), window, cx);
+                            },
+                        );
+                    }
+                    menu
+                }))
+            })
+    }
+
     fn render_header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let editing = self.state.edit_state.is_some();
         let active_entry = self.project.read(cx).active_entry();
@@ -8055,6 +8183,16 @@ impl ProjectPanel {
                         }),
                 )
             })
+            .child(
+                self.directory_view_menu(
+                    button(
+                        "project-view-options",
+                        IconName::Ellipsis,
+                        ui::t("View Options"),
+                    )
+                    .disabled(editing),
+                ),
+            )
             .child(
                 button("close-project-panel", IconName::Dash, ui::t("Close Panel"))
                     .tooltip(Tooltip::text(ui::t("Close Panel")))

@@ -195,7 +195,7 @@ pub(super) fn preview(
         Modifiers::none(),
     );
     shot("01b-table-hover", cx)?;
-    click(187., 52., cx);
+    click(165., 52., cx);
     shot("02-reveal", cx)?;
     ensure!(
         panel.read_with(cx, |panel, cx| panel.selected_entry_project_path(cx)) == Some(path),

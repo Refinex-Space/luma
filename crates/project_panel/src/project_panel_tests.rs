@@ -8855,6 +8855,198 @@ pub(crate) fn toggle_expand_dir(
     cx.run_until_parked();
 }
 
+fn set_compact_directories(compact: bool, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .project_panel
+                    .get_or_insert_default()
+                    .auto_fold_dirs = Some(compact);
+            });
+        });
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_compact_directories_live_switch_preserves_selected_component(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({
+            "com": { "example": { "app": { "Main.java": "" } } },
+            "docs": { "api": {}, "guide": {} },
+            "empty": { "nested": {} },
+        }),
+        size(px(1000.), px(700.)),
+        cx,
+    )
+    .await;
+    let cx = &mut cx;
+    set_compact_directories(true, cx);
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..20, cx),
+        &[
+            "v root",
+            "    > com/example/app",
+            "    > docs",
+            "    > empty/nested",
+        ]
+    );
+    toggle_expand_dir(&panel, "root/com/example/app", cx);
+    select_folded_path_with_mark(&panel, "root/com/example/app", "root/com/example", cx);
+    set_compact_directories(false, cx);
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..20, cx),
+        &[
+            "v root",
+            "    v com",
+            "        v example  <== selected  <== marked",
+            "            v app",
+            "                  Main.java",
+            "    > docs",
+            "    v empty",
+            "        > nested",
+        ]
+    );
+    set_compact_directories(true, cx);
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..20, cx),
+        &[
+            "v root",
+            "    v com/example/app  <== selected  <== marked",
+            "          Main.java",
+            "    > docs",
+            "    > empty/nested",
+        ]
+    );
+    panel.read_with(cx, |panel, cx| {
+        assert_eq!(
+            panel
+                .selected_entry_project_path(cx)
+                .expect("selected directory")
+                .path
+                .as_ref(),
+            rel_path("com/example")
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_compact_directories_menu_keyboard_selection(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({ "src": { "main": { "java": {} } } }),
+        size(px(900.), px(600.)),
+        cx,
+    )
+    .await;
+    for compact in [true, false] {
+        let trigger = cx.debug_bounds("ICON-Ellipsis").expect("View Options");
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        for _ in 0..2 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        assert!(
+            cx.debug_bounds("MENU_ITEM-Show Each Directory Level")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("MENU_ITEM-Compact Empty Middle Directories")
+                .is_some()
+        );
+        if compact {
+            cx.dispatch_action(menu::SelectLast);
+        } else {
+            cx.dispatch_action(menu::SelectFirst);
+        }
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(ProjectPanelSettings::get_global(cx).auto_fold_dirs, compact);
+            assert_eq!(panel.state.auto_fold_dirs, compact);
+        });
+    }
+}
+
+#[gpui::test]
+async fn test_compact_directories_defers_layout_while_renaming(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({ "src": { "main": { "java": {} } } }),
+        size(px(900.), px(600.)),
+        cx,
+    )
+    .await;
+    set_compact_directories(true, &mut cx);
+    select_folded_path_with_mark(&panel, "root/src/main/java", "root/src/main", &mut cx);
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.rename(&Rename, window, cx)
+    });
+    cx.run_until_parked();
+    set_compact_directories(false, &mut cx);
+    panel.read_with(&cx, |panel, cx| {
+        assert!(panel.state.edit_state.is_some());
+        assert_eq!(panel.filename_editor.read(cx).text(cx), "main");
+        assert!(panel.state.auto_fold_dirs);
+    });
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.cancel(&Cancel, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, &mut cx),
+        &[
+            "v root",
+            "    v src",
+            "        v main  <== selected",
+            "            > java"
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_compact_directories_keeps_distinct_marked_levels(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({ "src": { "main": { "java": {} } }, "other": { "child": {} } }),
+        size(px(900.), px(600.)),
+        cx,
+    )
+    .await;
+    toggle_expand_dir(&panel, "root/src", &mut cx);
+    select_path_with_mark(&panel, "root/src", &mut cx);
+    select_path(&panel, "root/src/main", &mut cx);
+    let target = panel.read_with(&cx, |panel, _| panel.effective_entries());
+    set_compact_directories(true, &mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.effective_entries()),
+        target,
+        "An unmarked selection must not inherit the marked parent's file actions"
+    );
+    set_compact_directories(false, &mut cx);
+    select_path_with_mark(&panel, "root/src/main", &mut cx);
+    let marked = panel.read_with(&cx, |panel, _| panel.effective_entries());
+    assert_eq!(marked.len(), 2);
+    set_compact_directories(true, &mut cx);
+    assert_eq!(
+        panel.read_with(&cx, |panel, _| panel.effective_entries()),
+        marked
+    );
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..10, &mut cx),
+        &[
+            "v root",
+            "    > other/child",
+            "    v src  <== marked",
+            "        > main  <== selected  <== marked"
+        ]
+    );
+}
+
 #[gpui::test]
 async fn test_expand_all_for_entry(cx: &mut gpui::TestAppContext) {
     init_test_with_editor(cx);

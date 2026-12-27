@@ -731,6 +731,7 @@ Commit or stash all changes before rebasing.	变基前请提交或储藏所有�
 Commit transaction?	提交事务？
 Committing…	正在提交…
 Compact	紧凑
+Compact Empty Middle Directories	压缩空的中间目录
 Compacting Context…	正在压缩上下文…
 Compaction Canceled	已取消压缩
 Compaction Failed	压缩失败
@@ -4032,6 +4033,7 @@ Show Completion Documentation	显示补全文档
 Show Completions On Input	输入时显示补全
 Show Count Badge	显示数量徽标
 Show Diagnostics	显示诊断
+Show Each Directory Level	逐级显示目录
 Show Edit Predictions	显示编辑预测
 Show Edit Predictions For	显示编辑预测的范围
 Show Edit Predictions in Normal Mode	普通模式下显示编辑预测
@@ -5108,7 +5110,7 @@ Whether to enable automatic language detection in unsaved buffers.	自动检测�
 Whether to enable drag-and-drop operations in the project panel.	在项目面板中启用拖放操作。
 Whether to enable word diff highlighting in the editor. When enabled, changed words within modified lines are highlighted to show exactly what changed.	在编辑器中高亮显示修改行内发生变化的单词，便于准确查看改动。
 Whether to fetch LSP completions or not.	从语言服务器获取补全项。
-Whether to fold directories automatically and show compact folders when a directory has only one subdirectory inside.	目录内只有一个子目录时自动折叠，以紧凑形式显示文件夹。
+Show directories that contain only one subdirectory and no files in a single row, such as src/main/java. Turn this off to show each level separately.	将只有一个子目录且没有文件的中间目录合并为一行，例如 src/main/java。关闭后逐级显示目录。
 Whether to fold directories automatically when a directory contains only one subdirectory.	目录内只有一个子目录时自动折叠。
 Whether to follow-up empty Go to definition responses from the language server.	语言服务器未返回定义时，是否继续尝试查找。
 Whether to format DAP messages when adding them to debug adapter logger.	将 DAP 消息写入调试适配器日志时进行格式化。

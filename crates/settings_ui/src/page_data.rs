@@ -6197,8 +6197,8 @@ fn panels_page() -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Auto Fold Directories",
-                description: "Whether to fold directories automatically and show compact folders when a directory has only one subdirectory inside.",
+                title: "Compact Empty Middle Directories",
+                description: "Show directories that contain only one subdirectory and no files in a single row, such as src/main/java. Turn this off to show each level separately.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("project_panel.auto_fold_dirs"),
