@@ -7,12 +7,11 @@ use acp_thread::{
 };
 use acp_thread::{AgentConnection, Plan, PlanContent};
 use action_log::{ActionLog, ActionLogTelemetry, DiffStats};
-use agent::{NativeAgentServer, NoModelConfiguredError, ThreadStore};
 use agent_client_protocol::{schema::ProtocolVersion, v2::schema as acp_v2};
 #[cfg(test)]
 use agent_servers::AgentServerDelegate;
 use agent_servers::{AgentServer, GEMINI_TERMINAL_AUTH_METHOD_ID};
-use agent_settings::{AgentProfileId, AgentSettings};
+use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
 #[cfg(feature = "audio")]
 use audio::{Audio, Sound};
@@ -31,15 +30,13 @@ use gpui::{
     ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun, TextStyle, WeakEntity,
     Window, div, ease_in_out, img, linear_color_stop, linear_gradient, list, pulsating_between,
 };
+use ide_ai::ThreadStore;
 use language::{Buffer, Language};
-use language_model::{
-    LanguageModelCompletionError, ProviderErrorCategory, ZED_CLOUD_PROVIDER_NAME,
-};
 use markdown::{
     CodeBlockRenderer, CopyButtonVisibility, Markdown, MarkdownElement, MarkdownFont, MarkdownStyle,
 };
 use parking_lot::{Mutex, RwLock};
-use project::{AgentId, AgentServerStore, Project, ProjectEntryId, ProjectPath};
+use project::{AgentId, AgentServerStore, Project, ProjectPath};
 
 use crate::conversation_view::elicitation::{
     ElicitationCard, ElicitationCardHandlers, ElicitationFormState, should_render_elicitation,
@@ -84,10 +81,9 @@ use crate::agent_connection_store::{
     AgentConnectedState, AgentConnectionEntryEvent, AgentConnectionStore,
 };
 use crate::agent_diff::AgentDiff;
-use crate::completion_provider::{AgentContextSelection, AvailableSkill};
+use crate::completion_provider::AgentContextSelection;
 use crate::entry_view_state::{EntryViewEvent, ViewEvent};
 use crate::message_editor::{InputAttempt, MessageEditor, MessageEditorEvent, QualityContext};
-use crate::profile_selector::{ProfileProvider, ProfileSelector};
 
 use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore};
 use crate::{
@@ -95,11 +91,10 @@ use crate::{
     AuthorizeToolCall, ClearMessageQueue, CycleFavoriteModels, CycleModeSelector,
     CycleThinkingEffort, EditFirstQueuedMessage, ExpandMessageEditor, Follow, KeepAll, NewThread,
     OpenAddContextMenu, OpenAgentDiff, RejectAll, RejectOnce, RemoveFirstQueuedMessage,
-    ResetThreadToDefaults, SaveThreadAsDefaults, ScrollOutputLineDown, ScrollOutputLineUp,
-    ScrollOutputPageDown, ScrollOutputPageUp, ScrollOutputToBottom, ScrollOutputToNextMessage,
-    ScrollOutputToPreviousMessage, ScrollOutputToTop, SendImmediately, SendNextQueuedMessage,
-    ToggleFastMode, ToggleProfileSelector, ToggleSteerFirstQueuedMessage, ToggleThinkingEffortMenu,
-    ToggleThinkingMode, UndoLastReject,
+    ScrollOutputLineDown, ScrollOutputLineUp, ScrollOutputPageDown, ScrollOutputPageUp,
+    ScrollOutputToBottom, ScrollOutputToNextMessage, ScrollOutputToPreviousMessage,
+    ScrollOutputToTop, SendImmediately, SendNextQueuedMessage, ToggleFastMode,
+    ToggleProfileSelector, ToggleSteerFirstQueuedMessage, ToggleThinkingEffortMenu, UndoLastReject,
 };
 
 const STOPWATCH_THRESHOLD: Duration = Duration::from_secs(30);
@@ -121,16 +116,6 @@ fn browser_conversation(
         .context(ui::t(
             "Open an editable Agent conversation in this trusted local workspace.",
         ))
-}
-
-#[cfg(test)]
-fn native_browser_thread(workspace: &Entity<Workspace>, cx: &App) -> Result<Entity<agent::Thread>> {
-    let conversation = browser_conversation(workspace, cx)?;
-    let view = conversation.read(cx);
-    view.browser_thread(workspace, cx)?;
-    view.as_native_thread(cx)
-        .filter(|thread| thread.read(cx).project() == workspace.read(cx).project())
-        .context(ui::t("Open a native Agent conversation to share this tab."))
 }
 
 fn make_resource_target(
@@ -162,12 +147,12 @@ fn make_resource_target(
         |group, inputs, cx| {
             use settings::Settings as _;
             !matches!(
-                agent::decide_permission_from_settings(
+                ide_ai::decide_permission_from_settings(
                     group.name(),
                     inputs,
                     agent_settings::AgentSettings::get_global(cx)
                 ),
-                agent::ToolPermissionDecision::Deny(_)
+                ide_ai::ToolPermissionDecision::Deny(_)
             )
         },
         cx,
@@ -254,23 +239,9 @@ pub fn append_ssh_server(
 }
 
 pub fn browser_thread_id(workspace: &Entity<Workspace>, cx: &App) -> Result<gpui::EntityId> {
-    #[cfg(test)]
-    if let Ok(thread) = native_browser_thread(workspace, cx) {
-        return Ok(thread.entity_id());
-    }
     let conversation = browser_conversation(workspace, cx)?;
     let view = conversation.read(cx).browser_thread(workspace, cx)?;
     Ok(view.read(cx).thread.entity_id())
-}
-
-#[cfg(test)]
-pub fn share_browser_tab(
-    workspace: &Entity<Workspace>,
-    handler: impl Fn(serde_json::Value, &mut App) -> Task<Result<serde_json::Value>> + 'static,
-    cx: &mut App,
-) -> Result<agent::browser::BrowserShare> {
-    let thread = native_browser_thread(workspace, cx)?;
-    agent::browser::share(&thread, handler, cx)
 }
 
 fn focus_browser_draft(
@@ -389,38 +360,9 @@ enum ThreadFeedback {
 
 #[derive(Debug)]
 pub(crate) enum ThreadError {
-    ZedPaymentRequired,
-    DataRetentionConsentRequired,
     Refusal,
     AuthenticationRequired(SharedString),
-    RateLimitExceeded {
-        provider: SharedString,
-    },
-    ServerOverloaded {
-        provider: SharedString,
-    },
-    PromptTooLarge,
-    NoCredentials {
-        provider: SharedString,
-    },
-    StreamError {
-        provider: SharedString,
-    },
-    AuthenticationFailed {
-        provider: SharedString,
-    },
-    PermissionDenied {
-        provider: SharedString,
-        message: Option<SharedString>,
-    },
-    ProviderRejection {
-        message: SharedString,
-    },
     MaxOutputTokens,
-    NoModelSelected,
-    ApiError {
-        provider: SharedString,
-    },
     Other {
         message: SharedString,
         acp_error_code: Option<SharedString>,
@@ -470,7 +412,7 @@ fn diagnostic_reason(message: &str) -> &'static str {
 fn safe_diagnostics(category: &'static str, message: &str) -> String {
     let reason = diagnostic_reason(message);
     format!(
-        "Luma Agent\ncategory={category}\nplatform={}-{}\nreason={reason}",
+        "Luma\ncategory={category}\nplatform={}-{}\nreason={reason}",
         std::env::consts::OS,
         std::env::consts::ARCH
     )
@@ -498,8 +440,6 @@ impl From<&anyhow::Error> for ThreadError {
         let protocol_error = ProtocolErrorInfo::from_error(error);
         if error.is::<MaxOutputTokensError>() {
             Self::MaxOutputTokens
-        } else if error.is::<NoModelConfiguredError>() {
-            Self::NoModelSelected
         } else if let Some(auth_error) = AuthRequired::from_error(error) {
             Self::AuthenticationRequired(
                 auth_error
@@ -508,66 +448,6 @@ impl From<&anyhow::Error> for ThreadError {
                     .unwrap_or_else(|| auth_error.to_string())
                     .into(),
             )
-        } else if let Some(lm_error) = error.downcast_ref::<LanguageModelCompletionError>() {
-            use LanguageModelCompletionError::*;
-            match lm_error {
-                ProviderRejection {
-                    provider,
-                    message,
-                    category,
-                    ..
-                } => match category {
-                    ProviderErrorCategory::RateLimit => Self::RateLimitExceeded {
-                        provider: provider.to_string().into(),
-                    },
-                    ProviderErrorCategory::Overloaded => Self::ServerOverloaded {
-                        provider: provider.to_string().into(),
-                    },
-                    ProviderErrorCategory::PromptTooLarge { .. } => Self::PromptTooLarge,
-                    ProviderErrorCategory::PaymentRequired
-                        if provider == &ZED_CLOUD_PROVIDER_NAME =>
-                    {
-                        Self::ZedPaymentRequired
-                    }
-                    ProviderErrorCategory::Authentication => Self::AuthenticationFailed {
-                        provider: provider.to_string().into(),
-                    },
-                    ProviderErrorCategory::Permission => Self::PermissionDenied {
-                        provider: provider.to_string().into(),
-                        message: Some(message.clone().into()),
-                    },
-                    ProviderErrorCategory::EndpointNotFound => Self::ApiError {
-                        provider: provider.to_string().into(),
-                    },
-                    ProviderErrorCategory::InvalidEncryptedContent
-                    | ProviderErrorCategory::ContentPolicy
-                    | ProviderErrorCategory::PaymentRequired
-                    | ProviderErrorCategory::InvalidRequest
-                    | ProviderErrorCategory::Conflict
-                    | ProviderErrorCategory::Timeout
-                    | ProviderErrorCategory::InternalServer
-                    | ProviderErrorCategory::Other => Self::ProviderRejection {
-                        message: message.clone().into(),
-                    },
-                },
-                NoApiKey { provider } => Self::NoCredentials {
-                    provider: provider.to_string().into(),
-                },
-                StreamEndedUnexpectedly { provider }
-                | ApiReadResponseError { provider, .. }
-                | DeserializeResponse { provider, .. }
-                | HttpSend { provider, .. } => Self::StreamError {
-                    provider: provider.to_string().into(),
-                },
-                DataRetentionConsentRequired { .. } => Self::DataRetentionConsentRequired,
-                _ => {
-                    let message: SharedString = format!("{:#}", error).into();
-                    Self::Other {
-                        message,
-                        acp_error_code: None,
-                    }
-                }
-            }
         } else {
             let message: SharedString = format!("{:#}", error).into();
 
@@ -579,50 +459,6 @@ impl From<&anyhow::Error> for ThreadError {
                 acp_error_code,
             }
         }
-    }
-}
-
-impl ProfileProvider for Entity<agent::Thread> {
-    fn profile_id(&self, cx: &App) -> AgentProfileId {
-        self.read(cx).profile().clone()
-    }
-
-    fn set_profile(&self, profile_id: AgentProfileId, cx: &mut App) {
-        self.update(cx, |thread, cx| {
-            // Apply the profile and let the thread swap to its default model.
-            thread.set_profile(profile_id, cx);
-        });
-    }
-
-    fn profiles_supported(&self, cx: &App) -> bool {
-        self.read(cx)
-            .model()
-            .is_some_and(|model| model.supports_tools())
-    }
-
-    fn model_selected(&self, cx: &App) -> bool {
-        self.read(cx).model().is_some()
-    }
-
-    fn pick_profile(&self, profile_id: AgentProfileId, thread_only: bool, cx: &mut App) {
-        self.update(cx, |thread, cx| {
-            if thread_only {
-                thread.mark_thread_only(cx);
-            }
-            thread.set_profile(profile_id, cx);
-            thread.save_default_profile(cx);
-        });
-    }
-
-    fn is_restricted(&self, cx: &App) -> bool {
-        project::trusted_worktrees::TrustedWorktrees::has_restricted_worktrees(
-            &self.read(cx).project().read(cx).worktree_store(),
-            cx,
-        )
-    }
-
-    fn profile_downgraded(&self, cx: &App) -> bool {
-        self.read(cx).profile_was_downgraded()
     }
 }
 
@@ -1185,6 +1021,7 @@ pub struct ConversationView {
     created_here: bool,
     server_state: ServerState,
     local_draft: Option<Entity<MessageEditor>>,
+    local_enhancer: thread_view::enhancer::Enhancer,
     external_draft: bool,
     pub(crate) local_draft_transferred: bool,
     local_draft_dirs: Option<PathList>,
@@ -1237,9 +1074,6 @@ impl ConversationView {
             return self.agent_key().label();
         }
         let id = self.agent.agent_id();
-        if id == *agent::ZED_AGENT_ID {
-            return agent::NATIVE_AGENT_NAME.into();
-        }
         let name = self
             .agent_server_store
             .read(cx)
@@ -1573,7 +1407,7 @@ impl ConversationView {
                 .downcast::<agent_servers::NativeProvider>()
                 .is_some();
         let defer_connection = resume_session_id.is_none()
-            && (connection_key.is_native()
+            && (connection_key.is_legacy_history()
                 || (managed
                     && connection_key
                         .unavailable_reason(project.read(cx), cx)
@@ -1666,6 +1500,7 @@ impl ConversationView {
                 )
             },
             local_draft,
+            local_enhancer: Default::default(),
             external_draft,
             local_draft_transferred: false,
             recovery: None,
@@ -1688,6 +1523,7 @@ impl ConversationView {
     }
 
     fn set_server_state(&mut self, state: ServerState, cx: &mut Context<Self>) {
+        self.local_enhancer = Default::default();
         if matches!(&state, ServerState::LoadError { .. }) {
             self.auth_task.take();
         }
@@ -1812,7 +1648,9 @@ impl ConversationView {
                     .as_ref()
                     .and_then(|id| {
                         let store = ThreadMetadataStore::try_global(cx)?;
-                        let entry = store.read(cx).entry_by_session(id)?;
+                        let entry = store
+                            .read(cx)
+                            .entry_by_agent_session(&self.connection_key.id(), id)?;
                         Some((Some(entry.folder_paths().clone()), entry.title()))
                     })
                     .unwrap_or((None, None));
@@ -1859,9 +1697,12 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ServerState {
-        if project.read(cx).is_via_collab()
-            && agent.clone().downcast::<NativeAgentServer>().is_none()
-        {
+        if connection_key.is_legacy_history() {
+            return ServerState::LoadError {
+                error: LoadError::Other(ui::t("Legacy conversation · Read-only").into()),
+            };
+        }
+        if project.read(cx).is_via_collab() {
             return ServerState::LoadError {
                 error: LoadError::Other(
                     ui::t("External agents are not yet supported in shared projects.").into(),
@@ -2261,17 +2102,11 @@ impl ConversationView {
     ) -> Entity<ThreadView> {
         let agent_id = self.agent.agent_id();
         let connection = thread.read(cx).connection().clone();
-        let session_id = thread.read(cx).session_id().clone();
-        let available_skills = connection
-            .clone()
-            .downcast::<agent::NativeAgentConnection>()
-            .map(|native_connection| native_available_skills(&native_connection, &session_id, cx))
-            .unwrap_or_default();
         let capabilities = SessionCapabilities::new(
             connection.description_format(),
             thread.read(cx).prompt_capabilities().clone(),
             thread.read(cx).available_commands().to_vec(),
-            available_skills,
+            Vec::new(),
         );
         // Reuse the live editor across authentication. A serialized prompt cannot
         // represent pending pastes, a marked text range or unresolved attachments.
@@ -2410,16 +2245,6 @@ impl ConversationView {
             .detach();
         }
 
-        let profile_selector: Option<Rc<agent::NativeAgentConnection>> =
-            connection.clone().downcast();
-        let profile_selector = profile_selector
-            .and_then(|native_connection| native_connection.thread(&session_id, cx))
-            .map(|native_thread| {
-                cx.new(|cx| {
-                    ProfileSelector::new(Arc::new(native_thread), self.focus_handle(cx), cx)
-                })
-            });
-
         let agent_display_name = self.agent_display_name(connection.as_ref(), cx);
 
         let agent_icon = self.agent.logo();
@@ -2456,7 +2281,6 @@ impl ConversationView {
                 codex_session,
                 mode_selector,
                 model_selector,
-                profile_selector,
                 list_state,
                 session_capabilities,
                 resumed_without_history,
@@ -3008,7 +2832,7 @@ impl ConversationView {
                     });
                 }
                 if !is_subagent {
-                    let model_or_agent_name = self.current_model_name(cx);
+                    let model_or_agent_name = self.agent_key().label();
                     let notification_message =
                         format!("{} refused to respond to this request", model_or_agent_name);
                     self.notify_with_sound(&notification_message, window, cx);
@@ -3091,16 +2915,6 @@ impl ConversationView {
             }
             AcpThreadEvent::AvailableCommandsUpdated(available_commands) => {
                 if let Some(thread_view) = self.thread_view(&session_id) {
-                    let available_skills = thread
-                        .read(cx)
-                        .connection()
-                        .clone()
-                        .downcast::<agent::NativeAgentConnection>()
-                        .map(|native_connection| {
-                            native_available_skills(&native_connection, &session_id, cx)
-                        })
-                        .unwrap_or_default();
-
                     let agent_display_name =
                         self.agent_display_name(thread.read(cx).connection().as_ref(), cx);
 
@@ -3108,7 +2922,6 @@ impl ConversationView {
                         let has_slash_completions = {
                             let mut session_capabilities = thread_view.session_capabilities.write();
                             session_capabilities.set_available_commands(available_commands.clone());
-                            session_capabilities.set_available_skills(available_skills);
                             session_capabilities.has_slash_completions()
                         };
                         thread_view.message_editor.update(cx, |editor, cx| {
@@ -3118,11 +2931,8 @@ impl ConversationView {
                             cx.notify();
                             return;
                         }
-                        let new_placeholder = placeholder_text(
-                            &thread_view.agent_id,
-                            &agent_display_name,
-                            has_slash_completions,
-                        );
+                        let new_placeholder =
+                            placeholder_text(&agent_display_name, has_slash_completions);
                         thread_view.message_editor.update(cx, |editor, cx| {
                             editor.set_placeholder_text(&new_placeholder, window, cx);
                         });
@@ -3869,17 +3679,24 @@ impl ConversationView {
     }
 
     pub(crate) fn can_close_external_thread(&self, cx: &App) -> bool {
-        !self.agent_key().is_native()
-            && self.root_thread(cx).is_some_and(|thread| {
-                let thread = thread.read(cx);
-                (!self.created_here || !thread.is_draft_thread())
-                    && (thread.connection().supports_load_session()
-                        || thread.connection().supports_resume_session())
-            })
+        self.root_thread(cx).is_some_and(|thread| {
+            let thread = thread.read(cx);
+            (!self.created_here || !thread.is_draft_thread())
+                && (thread.connection().supports_load_session()
+                    || thread.connection().supports_resume_session())
+        })
+    }
+
+    pub fn has_work_plan(&self, cx: &App) -> bool {
+        self.root_thread_view().map_or_else(
+            || has_work_plan(self.thread_id, cx),
+            |view| view.read(cx).has_work_plan(),
+        )
     }
 
     pub(crate) fn has_pending_work_or_input(&self, cx: &App) -> bool {
-        self.has_saved_input()
+        self.has_work_plan(cx)
+            || self.has_saved_input()
             || self.has_pending_selections()
             || self.has_local_draft(cx)
             || self.root_thread_is_waiting_for_input(cx)
@@ -4600,7 +4417,7 @@ impl ConversationView {
                         .w_full()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .child(preview.to_string()),
+                        .child(preview),
                 ),
         )
     }
@@ -4738,22 +4555,6 @@ impl ConversationView {
                 ),
             )
             .into_any_element()
-    }
-
-    pub(crate) fn as_native_connection(
-        &self,
-        cx: &App,
-    ) -> Option<Rc<agent::NativeAgentConnection>> {
-        self.root_thread(cx)?
-            .read(cx)
-            .connection()
-            .clone()
-            .downcast()
-    }
-
-    pub fn as_native_thread(&self, cx: &App) -> Option<Entity<agent::Thread>> {
-        self.as_native_connection(cx)?
-            .thread(self.root_session_id.as_ref()?, cx)
     }
 
     fn render_markdown(
@@ -5147,7 +4948,7 @@ impl ConversationView {
         anyhow::ensure!(
             self.workspace.entity_id() == workspace.entity_id()
                 && workspace.read(cx).project() == &self.project
-                && agent::browser::trusted_project(self.project.read(cx), cx),
+                && ide_ai::browser::trusted_project(self.project.read(cx), cx),
             unavailable
         );
         self.as_connected()
@@ -5216,7 +5017,6 @@ impl ConversationView {
                 &project.worktree_store(),
                 cx,
             )
-            || self.as_native_connection(cx).is_some()
             || self.has_saved_input()
             || self.has_pending_selections()
         {
@@ -5286,34 +5086,6 @@ impl ConversationView {
         Ok(())
     }
 
-    pub fn insert_database_reference(
-        &mut self,
-        reference: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        anyhow::ensure!(
-            self.as_native_thread(cx).is_some(),
-            "Native thread required"
-        );
-        let thread = self
-            .as_connected()
-            .filter(|state| state.auth_state.is_ok() && state.active_id == self.root_session_id)
-            .and_then(ConnectedServerState::active_view)
-            .context("No active thread")?;
-        let thread = thread.read(cx);
-        let editor = thread.message_editor.clone();
-        anyhow::ensure!(
-            !thread.is_submitting_draft()
-                && thread.editing_message.is_none()
-                && !editor.read(cx).editor().read(cx).read_only(cx),
-            "Draft unavailable"
-        );
-        editor.update(cx, |editor, cx| editor.insert_text(reference, window, cx));
-        editor.focus_handle(cx).focus(window, cx);
-        Ok(())
-    }
-
     pub(crate) fn insert_quality_context(
         &mut self,
         context: QualityContext,
@@ -5358,22 +5130,6 @@ impl ConversationView {
             editor.append_quality_context(context, window, cx)
         });
         Ok(())
-    }
-
-    fn current_model_name(&self, cx: &App) -> SharedString {
-        // For native agent (Zed Agent), use the specific model name (e.g., "Claude 3.5 Sonnet")
-        // For ACP agents, use the agent name (e.g., "Claude Agent", "Gemini CLI")
-        // This provides better clarity about what refused the request
-        if self.as_native_connection(cx).is_some() {
-            self.root_thread_view()
-                .and_then(|active| active.read(cx).model_selector.clone())
-                .and_then(|selector| selector.read(cx).active_model(cx))
-                .map(|model| model.name.clone())
-                .unwrap_or_else(|| SharedString::from("The model"))
-        } else {
-            // ACP agent - use the agent name (e.g., "Claude Agent", "Gemini CLI")
-            self.agent_key().label()
-        }
     }
 
     pub(crate) fn reauthenticate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5465,39 +5221,15 @@ fn loading_contents_spinner(size: IconSize) -> AnyElement {
         .into_any_element()
 }
 
-fn native_available_skills(
-    native_connection: &agent::NativeAgentConnection,
-    session_id: &acp_v2::SessionId,
-    cx: &App,
-) -> Vec<AvailableSkill> {
-    native_connection
-        .available_skills(session_id, cx)
-        .into_iter()
-        .map(|skill| AvailableSkill {
-            name: skill.name.into(),
-            description: skill.description.into(),
-            source: skill.source,
-            skill_file_path: skill.skill_file_path,
-            warning: skill.warning,
-        })
-        .collect()
-}
-
-fn placeholder_text(agent_id: &AgentId, agent_name: &str, has_commands: bool) -> String {
-    let is_native = agent_id == &*agent::ZED_AGENT_ID;
+fn placeholder_text(agent_name: &str, has_commands: bool) -> String {
     if ui::is_chinese() {
-        return if has_commands || is_native {
+        return if has_commands {
             format!("向 {agent_name} 发送消息，@ 添加上下文，/ 使用命令")
         } else {
             format!("向 {agent_name} 发送消息，@ 添加上下文")
         };
     }
-    if is_native {
-        format!(
-            "Message the {}, @ to include context, / for commands",
-            agent_name
-        )
-    } else if has_commands {
+    if has_commands {
         format!(
             "Message {} — @ to include context, / for commands",
             agent_name
@@ -5620,6 +5352,13 @@ impl Render for ConversationView {
                     )
                     .into_any()
             }
+            ServerState::LoadError { .. } if self.connection_key.is_legacy_history() => v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .debug_selector(|| "legacy-read-only".into())
+                .child(Label::new(ui::t("Legacy conversation · Read-only")).color(Color::Muted))
+                .into_any_element(),
             ServerState::LoadError { error: e, .. } => v_flex()
                 .flex_1()
                 .size_full()
@@ -5984,7 +5723,6 @@ fn plan_label_markdown_style(
 pub(crate) mod tests {
     use acp_thread::{ClientUserMessageId, StubAgentConnection};
     use action_log::ActionLog;
-    use agent::{AgentTool, EditFileTool, FetchTool, TerminalTool, ToolPermissionContext};
     use agent_client_protocol::v1::schema as acp_v1;
     use agent_servers::FakeAcpAgentServer;
     use editor::MultiBufferOffset;
@@ -6126,117 +5864,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_thread_error_preserves_native_error_precedence() {
-        let provider_error = LanguageModelCompletionError::from_provider_response(
-            language_model::OPEN_AI_PROVIDER_NAME,
-            None,
-            None,
-            "Try again later".to_string(),
-            None,
-            ProviderErrorCategory::RateLimit,
-        );
-        let error = anyhow!(acp_v2::Error::internal_error()).context(provider_error);
+    fn test_thread_error_preserves_output_limit_and_authentication_precedence() {
+        let error = anyhow!(acp_v2::Error::internal_error()).context(AuthRequired::new());
         assert!(matches!(
             ThreadError::from(&error),
-            ThreadError::RateLimitExceeded { provider }
-                if provider.as_ref() == language_model::OPEN_AI_PROVIDER_NAME.to_string().as_str()
+            ThreadError::AuthenticationRequired(_)
         ));
         assert!(matches!(
             ThreadError::from(&error.context(MaxOutputTokensError)),
             ThreadError::MaxOutputTokens
         ));
-        let error = anyhow!(AuthRequired::new()).context(NoModelConfiguredError);
-        assert!(matches!(
-            ThreadError::from(&error),
-            ThreadError::NoModelSelected
-        ));
     }
-
-    #[test]
-    fn test_data_retention_error_maps_from_provider_error() {
-        // The agent wraps the provider error in a fresh `anyhow::Error`, so
-        // the mapping must downcast to `LanguageModelCompletionError` rather
-        // than matching on the anyhow error directly.
-        let provider_error = LanguageModelCompletionError::DataRetentionConsentRequired {
-            model_name: "Claude Fable 5".to_string(),
-        };
-        let error = ThreadError::from(anyhow!(provider_error));
-        assert!(
-            matches!(error, ThreadError::DataRetentionConsentRequired),
-            "expected ThreadError::DataRetentionConsentRequired, got: {error:?}"
-        );
-    }
-
-    #[test]
-    fn test_provider_rejection_preserves_provider_message() {
-        let provider_error = LanguageModelCompletionError::from_provider_response(
-            language_model::OPEN_AI_PROVIDER_NAME,
-            None,
-            Some("cyber_policy".to_string()),
-            "This content was flagged as potentially violating our terms of use.".to_string(),
-            None,
-            ProviderErrorCategory::Other,
-        );
-
-        let error = ThreadError::from(anyhow!(provider_error));
-
-        assert!(matches!(
-            error,
-            ThreadError::ProviderRejection { message }
-                if message == "This content was flagged as potentially violating our terms of use."
-        ));
-    }
-
-    #[test]
-    fn test_payment_required_preserves_non_zed_provider_message() {
-        for provider in [
-            language_model::LanguageModelProviderName::new("OpenRouter"),
-            language_model::OPEN_AI_PROVIDER_NAME,
-            language_model::ANTHROPIC_PROVIDER_NAME,
-        ] {
-            for status in [None, Some(http_client::StatusCode::PAYMENT_REQUIRED)] {
-                let provider_error = LanguageModelCompletionError::from_provider_response(
-                    provider.clone(),
-                    status,
-                    Some("402".to_string()),
-                    "Insufficient credits. Add credits to your account.".to_string(),
-                    None,
-                    ProviderErrorCategory::PaymentRequired,
-                );
-
-                let error = ThreadError::from(anyhow!(provider_error));
-
-                assert!(
-                    matches!(
-                        &error,
-                        ThreadError::ProviderRejection { message }
-                            if message == "Insufficient credits. Add credits to your account."
-                    ),
-                    "expected provider billing message for {provider}, got: {error:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_payment_required_from_zed_uses_upgrade_prompt() {
-        let provider_error = LanguageModelCompletionError::from_provider_response(
-            ZED_CLOUD_PROVIDER_NAME,
-            Some(http_client::StatusCode::PAYMENT_REQUIRED),
-            None,
-            "Payment required".to_string(),
-            None,
-            ProviderErrorCategory::PaymentRequired,
-        );
-
-        let error = ThreadError::from(anyhow!(provider_error));
-
-        assert!(
-            matches!(error, ThreadError::ZedPaymentRequired),
-            "expected Zed upgrade prompt, got: {error:?}"
-        );
-    }
-
     #[gpui::test]
     async fn test_drop(cx: &mut TestAppContext) {
         init_test(cx);
@@ -6246,471 +5884,6 @@ pub(crate) mod tests {
         let weak_view = conversation_view.downgrade();
         drop(conversation_view);
         assert!(!weak_view.is_upgradable());
-    }
-
-    async fn setup_native_thread(
-        cx: &mut TestAppContext,
-    ) -> (
-        Entity<ConversationView>,
-        Entity<agent::Thread>,
-        Arc<language_model::fake_provider::FakeLanguageModelProvider>,
-        &mut VisualTestContext,
-    ) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        let (server, fake_provider) = cx.update(|cx| {
-            let fake_provider = language_model::LanguageModelRegistry::test(cx);
-            <dyn fs::Fs>::set_global(fs.clone(), cx);
-            let thread_store = cx.new(|cx| ThreadStore::new(cx));
-            (NativeAgentServer::new(fs, thread_store), fake_provider)
-        });
-        let (conversation_view, cx) =
-            setup_conversation_view(crate::agent_connection_store::LegacyFixture(server), cx).await;
-        let native_thread = conversation_view
-            .read_with(cx, |view, cx| view.as_native_thread(cx))
-            .expect("native thread");
-        (conversation_view, native_thread, fake_provider, cx)
-    }
-
-    fn thread_model_selection(
-        thread: &Entity<agent::Thread>,
-        cx: &mut VisualTestContext,
-    ) -> serde_json::Value {
-        thread.read_with(cx, |thread, _cx| {
-            let model = thread.model().expect("default model");
-            json!({ "provider": model.provider_id().0, "model": model.id().0 })
-        })
-    }
-
-    async fn write_agent_settings(
-        thread: &Entity<agent::Thread>,
-        agent_settings: serde_json::Value,
-        cx: &mut VisualTestContext,
-    ) -> Arc<dyn Fs> {
-        let fs = thread.read_with(cx, |thread, cx| thread.project().read(cx).fs().clone());
-        fs.create_dir(paths::settings_file().parent().unwrap())
-            .await
-            .unwrap();
-        fs.write(
-            paths::settings_file(),
-            json!({ "agent": agent_settings }).to_string().as_bytes(),
-        )
-        .await
-        .unwrap();
-        fs
-    }
-
-    async fn saved_agent_settings(fs: &Arc<dyn Fs>) -> serde_json::Value {
-        let settings: serde_json::Value =
-            serde_json::from_str(&fs.load(paths::settings_file()).await.unwrap()).unwrap();
-        settings["agent"].clone()
-    }
-
-    #[gpui::test]
-    async fn test_picking_profile_saves_it_unless_the_thread_is_thread_only(
-        cx: &mut TestAppContext,
-    ) {
-        let (_conversation_view, native_thread, _fake_provider, cx) = setup_native_thread(cx).await;
-        let settings_fs = write_agent_settings(&native_thread, json!({}), cx).await;
-
-        for (profile, thread_only, expected_default_profile, expected_thread_only) in [
-            ("ask", false, "ask", false),
-            ("minimal", true, "ask", true),
-            ("write", false, "ask", true),
-        ] {
-            cx.update(|_window, cx| {
-                native_thread.pick_profile(AgentProfileId(profile.into()), thread_only, cx);
-            });
-            cx.run_until_parked();
-
-            assert_eq!(
-                saved_agent_settings(&settings_fs).await["default_profile"],
-                expected_default_profile
-            );
-            native_thread.read_with(cx, |thread, _cx| {
-                assert_eq!(thread.is_thread_only(), expected_thread_only);
-                assert_eq!(thread.profile().as_str(), profile);
-            });
-        }
-    }
-
-    #[gpui::test]
-    async fn test_picking_thinking_effort_saves_it_unless_the_thread_is_thread_only(
-        cx: &mut TestAppContext,
-    ) {
-        let (conversation_view, native_thread, _fake_provider, cx) = setup_native_thread(cx).await;
-        let model = thread_model_selection(&native_thread, cx);
-        let settings_fs = write_agent_settings(
-            &native_thread,
-            json!({ "default_model": model, "favorite_models": [model] }),
-            cx,
-        )
-        .await;
-        let thread_view = active_thread(&conversation_view, cx);
-
-        for (effort, thread_only, expected_saved_effort, expected_thread_only) in [
-            ("high", false, "high", false),
-            ("low", true, "high", true),
-            ("medium", false, "high", true),
-        ] {
-            thread_view.update(cx, |view, cx| {
-                view.pick_native_agent_thinking_effort(effort.to_string(), thread_only, cx);
-            });
-            cx.run_until_parked();
-
-            let settings = saved_agent_settings(&settings_fs).await;
-            assert_eq!(settings["default_model"]["effort"], expected_saved_effort);
-            assert_eq!(
-                settings["favorite_models"][0]["effort"],
-                expected_saved_effort
-            );
-            native_thread.read_with(cx, |thread, _cx| {
-                assert_eq!(thread.is_thread_only(), expected_thread_only);
-                assert_eq!(thread.thinking_effort().map(String::as_str), Some(effort));
-            });
-        }
-    }
-
-    #[gpui::test]
-    async fn test_picking_thinking_effort_leaves_a_different_default_model_untouched(
-        cx: &mut TestAppContext,
-    ) {
-        let (conversation_view, native_thread, _fake_provider, cx) = setup_native_thread(cx).await;
-        let thread_model = thread_model_selection(&native_thread, cx);
-        let mut default_model = thread_model.clone();
-        default_model["model"] = json!("not-the-thread-model");
-        let settings_fs = write_agent_settings(
-            &native_thread,
-            json!({ "default_model": default_model, "favorite_models": [thread_model] }),
-            cx,
-        )
-        .await;
-        let thread_view = active_thread(&conversation_view, cx);
-
-        thread_view.update(cx, |view, cx| {
-            view.pick_native_agent_thinking_effort("high".to_string(), false, cx);
-        });
-        cx.run_until_parked();
-
-        let settings = saved_agent_settings(&settings_fs).await;
-        assert_eq!(settings["default_model"], default_model);
-        assert_eq!(settings["favorite_models"][0]["effort"], "high");
-        native_thread.read_with(cx, |thread, _cx| assert!(!thread.is_thread_only()));
-    }
-
-    #[gpui::test]
-    async fn test_resetting_thread_only_thread_restores_defaults_in_place(cx: &mut TestAppContext) {
-        let (conversation_view, native_thread, fake_provider, cx) = setup_native_thread(cx).await;
-        let thread_view = active_thread(&conversation_view, cx);
-        let session_id =
-            thread_view.read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
-        let message_editor = thread_view.read_with(cx, |view, _cx| view.message_editor.clone());
-        message_editor.update_in(cx, |editor, window, cx| {
-            editor.set_text("Keep this prompt", window, cx);
-        });
-
-        let model_options = |thread: &agent::Thread| {
-            (
-                thread.profile().clone(),
-                thread.model().map(|model| model.id().0.to_string()),
-                thread.thinking_enabled(),
-                thread.thinking_effort().cloned(),
-                thread.speed(),
-            )
-        };
-        let selector_model = |cx: &mut VisualTestContext| {
-            thread_view.read_with(cx, |view, cx| {
-                view.model_selector
-                    .as_ref()
-                    .and_then(|selector| selector.read(cx).active_model(cx))
-                    .map(|model| model.id.clone())
-            })
-        };
-        let defaults = native_thread.read_with(cx, |thread, _cx| model_options(thread));
-        let default_selector_model = selector_model(cx);
-        assert!(default_selector_model.is_some());
-        native_thread.update(cx, |thread, cx| {
-            thread.set_profile(agent_settings::AgentProfileId("ask".into()), cx);
-            thread.set_model(fake_provider.model("other"), cx);
-            thread.set_thinking_enabled(!defaults.2, cx);
-            thread.set_thinking_effort(Some("high".to_string()), cx);
-            thread.set_speed(Some(language_model::Speed::Fast), cx);
-            thread.mark_thread_only(cx);
-        });
-        cx.run_until_parked();
-        assert_ne!(
-            native_thread.read_with(cx, |thread, _cx| model_options(thread)),
-            defaults
-        );
-        assert_ne!(selector_model(cx), default_selector_model);
-
-        native_thread.update(cx, |thread, cx| thread.reset_to_defaults(cx));
-        cx.run_until_parked();
-
-        native_thread.read_with(cx, |thread, _cx| {
-            assert_eq!(model_options(thread), defaults);
-            assert!(!thread.is_thread_only());
-        });
-        assert_eq!(selector_model(cx), default_selector_model);
-        thread_view.read_with(cx, |view, cx| {
-            assert_eq!(view.thread.read(cx).session_id(), &session_id);
-            assert_eq!(view.message_editor.read(cx).text(cx), "Keep this prompt");
-        });
-
-        thread_view.update(cx, |view, cx| {
-            view.thread.update(cx, |thread, cx| {
-                thread.push_user_content_block(None, "Hello".into(), cx);
-            });
-        });
-        let change_options = |thread: &mut agent::Thread, cx: &mut Context<agent::Thread>| {
-            thread.set_model(fake_provider.model("other"), cx);
-            thread.set_thinking_effort(Some("high".to_string()), cx);
-            thread.mark_thread_only(cx);
-        };
-        native_thread.update(cx, change_options);
-        native_thread.update(cx, |thread, cx| thread.reset_to_defaults(cx));
-        cx.run_until_parked();
-        native_thread.read_with(cx, |thread, _cx| {
-            assert_eq!(model_options(thread), defaults);
-            assert!(!thread.is_thread_only());
-        });
-        thread_view.read_with(cx, |view, cx| {
-            assert_eq!(view.thread.read(cx).session_id(), &session_id);
-        });
-
-        cx.update(|_window, cx| {
-            language_model::LanguageModelRegistry::global(cx)
-                .update(cx, |registry, cx| registry.set_default_model(None, cx));
-        });
-        native_thread.update(cx, change_options);
-        let thread_only_options = native_thread.read_with(cx, |thread, _cx| model_options(thread));
-        native_thread.update(cx, |thread, cx| thread.reset_to_defaults(cx));
-        cx.run_until_parked();
-        native_thread.read_with(cx, |thread, _cx| {
-            assert_eq!(model_options(thread), thread_only_options);
-            assert!(thread.is_thread_only());
-        });
-    }
-
-    #[gpui::test]
-    async fn test_reset_thread_to_defaults_action_only_resets_thread_only_threads(
-        cx: &mut TestAppContext,
-    ) {
-        let (conversation_view, native_thread, fake_provider, cx) = setup_native_thread(cx).await;
-        add_to_workspace(conversation_view.clone(), cx);
-        let thread_view = active_thread(&conversation_view, cx);
-        let message_editor = thread_view.read_with(cx, |view, _cx| view.message_editor.clone());
-        cx.focus(&message_editor);
-
-        let model_options = |thread: &agent::Thread| {
-            (
-                thread.model().map(|model| model.id().0.to_string()),
-                thread.thinking_effort().cloned(),
-            )
-        };
-        let defaults = native_thread.read_with(cx, |thread, _cx| model_options(thread));
-        native_thread.update(cx, |thread, cx| {
-            thread.set_model(fake_provider.model("other"), cx);
-            thread.set_thinking_effort(Some("high".to_string()), cx);
-        });
-        let changed = native_thread.read_with(cx, |thread, _cx| model_options(thread));
-        assert_ne!(changed, defaults);
-
-        cx.dispatch_action(ResetThreadToDefaults);
-        cx.run_until_parked();
-        native_thread.read_with(cx, |thread, _cx| {
-            assert_eq!(model_options(thread), changed);
-        });
-
-        native_thread.update(cx, |thread, cx| thread.mark_thread_only(cx));
-        cx.dispatch_action(ResetThreadToDefaults);
-        cx.run_until_parked();
-        native_thread.read_with(cx, |thread, _cx| {
-            assert_eq!(model_options(thread), defaults);
-            assert!(!thread.is_thread_only());
-        });
-    }
-
-    #[gpui::test]
-    async fn test_save_thread_as_defaults_action_only_saves_thread_only_threads(
-        cx: &mut TestAppContext,
-    ) {
-        let (conversation_view, native_thread, fake_provider, cx) = setup_native_thread(cx).await;
-        add_to_workspace(conversation_view.clone(), cx);
-        let thread_view = active_thread(&conversation_view, cx);
-        let message_editor = thread_view.read_with(cx, |view, _cx| view.message_editor.clone());
-        cx.focus(&message_editor);
-
-        let default_model = thread_model_selection(&native_thread, cx);
-        let mut favorite_model = default_model.clone();
-        favorite_model["model"] = json!("other");
-        let saved_settings = json!({
-            "default_profile": "write",
-            "default_model": default_model,
-            "favorite_models": [favorite_model],
-        });
-        let settings_fs = write_agent_settings(&native_thread, saved_settings.clone(), cx).await;
-        native_thread.update(cx, |thread, cx| {
-            thread.set_profile(AgentProfileId("ask".into()), cx);
-            thread.set_model(fake_provider.model("other"), cx);
-            thread.set_thinking_effort(Some("high".to_string()), cx);
-        });
-
-        cx.dispatch_action(SaveThreadAsDefaults);
-        cx.run_until_parked();
-        assert_eq!(saved_agent_settings(&settings_fs).await, saved_settings);
-
-        native_thread.update(cx, |thread, cx| thread.mark_thread_only(cx));
-        cx.dispatch_action(SaveThreadAsDefaults);
-        cx.run_until_parked();
-        let settings = saved_agent_settings(&settings_fs).await;
-        assert_eq!(settings["default_profile"], "ask");
-        assert_eq!(settings["default_model"]["model"], "other");
-        assert_eq!(settings["default_model"]["effort"], "high");
-        assert_eq!(settings["favorite_models"][0]["effort"], "high");
-        native_thread.read_with(cx, |thread, _cx| assert!(!thread.is_thread_only()));
-    }
-
-    #[gpui::test]
-    async fn test_secondary_confirm_in_selectors_makes_thread_thread_only(cx: &mut TestAppContext) {
-        use settings::KeybindSource;
-
-        fn bind_keymap(path: &'static str, source: KeybindSource, cx: &mut App) {
-            let mut bindings =
-                settings::KeymapFile::load_asset_allow_partial_failure(path, cx).unwrap();
-            for binding in &mut bindings {
-                binding.set_meta(source.meta());
-            }
-            cx.bind_keys(bindings);
-        }
-
-        // A popover takes focus two frames after it opens, which tests don't drive,
-        // so remember each menu's focus handle to focus it directly.
-        fn latest_focus_handle<T: Focusable>(cx: &mut App) -> Rc<RefCell<Option<FocusHandle>>> {
-            let focus_handle = Rc::new(RefCell::new(None));
-            cx.observe_new({
-                let focus_handle = focus_handle.clone();
-                move |menu: &mut T, _window, cx| {
-                    *focus_handle.borrow_mut() = Some(menu.focus_handle(cx));
-                }
-            })
-            .detach();
-            focus_handle
-        }
-
-        init_test(cx);
-        let fs = FakeFs::new(cx.executor());
-        let (server, model_selector_focus, context_menu_focus) = cx.update(|cx| {
-            let model_selector_focus = latest_focus_handle::<crate::ModelSelector>(cx);
-            let context_menu_focus = latest_focus_handle::<ui::ContextMenu>(cx);
-
-            let fake_provider = language_model::LanguageModelRegistry::test(cx);
-            let model = fake_provider.update_model("fake", |model| {
-                model.supports_tools = true;
-                model.supports_thinking = true;
-                model.supports_disabling_thinking = false;
-                model.supported_effort_levels = [language_model::LanguageModelEffortLevel {
-                    name: "Low".into(),
-                    value: "low".into(),
-                    is_default: true,
-                    supports_disabling_thinking: None,
-                }]
-                .into();
-            });
-            language_model::LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
-                registry.set_default_model(Some(model), cx)
-            });
-            <dyn fs::Fs>::set_global(fs.clone(), cx);
-            let thread_store = cx.new(|cx| ThreadStore::new(cx));
-            let server = NativeAgentServer::new(fs, thread_store);
-            (server, model_selector_focus, context_menu_focus)
-        });
-        let (conversation_view, cx) =
-            setup_conversation_view(crate::agent_connection_store::LegacyFixture(server), cx).await;
-        add_to_workspace(conversation_view.clone(), cx);
-        let native_thread = conversation_view
-            .read_with(cx, |view, cx| view.as_native_thread(cx))
-            .expect("native thread");
-        let thread_view = active_thread(&conversation_view, cx);
-        let message_editor = thread_view.read_with(cx, |view, _cx| view.message_editor.clone());
-
-        // A plain pick would change every value saved here.
-        let saved_settings = json!({
-            "agent": {
-                "default_profile": "write",
-                "default_model": { "provider": "fake", "model": "fake", "effort": "high" },
-            }
-        })
-        .to_string();
-        let settings_fs =
-            native_thread.read_with(cx, |thread, cx| thread.project().read(cx).fs().clone());
-        settings_fs
-            .create_dir(paths::settings_file().parent().unwrap())
-            .await
-            .unwrap();
-        settings_fs
-            .write(paths::settings_file(), saved_settings.as_bytes())
-            .await
-            .unwrap();
-
-        // The JetBrains keymap rebinds keys in editors, so try with and without it.
-        for (default_keymap, jetbrains_keymap, keystroke) in [
-            ("keymaps/default-linux.json", None, "ctrl-enter"),
-            (
-                "keymaps/default-linux.json",
-                Some("keymaps/linux/jetbrains.json"),
-                "ctrl-enter",
-            ),
-            ("keymaps/default-macos.json", None, "cmd-enter"),
-            (
-                "keymaps/default-macos.json",
-                Some("keymaps/macos/jetbrains.json"),
-                "cmd-enter",
-            ),
-        ] {
-            cx.update(|_window, cx| {
-                cx.clear_key_bindings();
-                bind_keymap(default_keymap, KeybindSource::Default, cx);
-                if let Some(jetbrains_keymap) = jetbrains_keymap {
-                    bind_keymap(jetbrains_keymap, KeybindSource::Base, cx);
-                }
-            });
-            for selector in ["model", "profile", "thinking effort"] {
-                cx.focus(&message_editor);
-                let menu_focus = match selector {
-                    "model" => {
-                        cx.dispatch_action(ToggleModelSelector);
-                        model_selector_focus.borrow().clone()
-                    }
-                    "profile" => {
-                        cx.dispatch_action(ToggleProfileSelector);
-                        thread_view.read_with(cx, |view, cx| {
-                            let profile_selector = view.profile_selector.as_ref()?;
-                            Some(profile_selector.focus_handle(cx))
-                        })
-                    }
-                    _ => {
-                        cx.dispatch_action(ToggleThinkingEffortMenu);
-                        context_menu_focus.borrow().clone()
-                    }
-                }
-                .expect("menu should be built");
-                cx.update(|window, cx| window.focus(&menu_focus, cx));
-                cx.simulate_keystrokes("down");
-                cx.simulate_keystrokes(keystroke);
-                cx.run_until_parked();
-
-                let case = format!("{selector} selector, {default_keymap}, {jetbrains_keymap:?}");
-                let thread_only = native_thread.read_with(cx, |thread, _| thread.is_thread_only());
-                assert!(thread_only, "{case}");
-                let settings = settings_fs.load(paths::settings_file()).await.unwrap();
-                assert_eq!(settings, saved_settings, "{case}");
-
-                native_thread.update(cx, |thread, cx| thread.reset_to_defaults(cx));
-                assert!(!native_thread.read_with(cx, |thread, _cx| thread.is_thread_only()));
-            }
-        }
     }
 
     #[gpui::test]
@@ -7020,14 +6193,48 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn external_database_draft_excludes_native_threads(cx: &mut TestAppContext) {
-        let (conversation, _, _, cx) = setup_native_thread(cx).await;
-        conversation.read_with(cx, |view, cx| {
+    async fn external_database_draft_excludes_read_only_and_unauthenticated_sessions(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let editor = message_editor(&conversation, cx);
+        conversation.update_in(cx, |view, window, cx| {
             let workspace = view.workspace.upgrade().expect("workspace");
+            let target = view
+                .external_database_draft(&workspace, cx)
+                .expect("active chat");
+            let key = std::mem::replace(&mut view.connection_key, Agent::LegacyHistory);
             assert!(view.external_database_draft(&workspace, cx).is_none());
+            assert!(
+                view.append_external_database_schema(&workspace, target, "schema", window, cx)
+                    .is_err()
+            );
+            view.connection_key = key;
+            assert!(
+                view.append_external_database_schema(
+                    &workspace,
+                    view.external_database_draft(&workspace, cx)
+                        .expect("active chat"),
+                    "secret\0value",
+                    window,
+                    cx
+                )
+                .is_err()
+            );
+            let target = view
+                .external_database_draft(&workspace, cx)
+                .expect("active chat");
+            view.as_connected_mut().expect("connected").auth_state = AuthState::SigningOut;
+            assert!(view.external_database_draft(&workspace, cx).is_none());
+            assert!(
+                view.append_external_database_schema(&workspace, target, "schema", window, cx)
+                    .is_err()
+            );
+            assert!(editor.read(cx).is_empty(cx));
         });
     }
-
     #[gpui::test]
     async fn test_external_source_prompt_requires_manual_send(cx: &mut TestAppContext) {
         init_test(cx);
@@ -7693,6 +6900,9 @@ pub(crate) mod tests {
                 Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn))
             })
         }
+        fn validate_prompt_content(&self, content: &[acp_v2::ContentBlock]) -> Result<()> {
+            acp_thread::content::validate_prompt_content_for_v1(content)
+        }
         fn supports_steering(&self, id: &acp_v2::SessionId) -> bool {
             id.0.as_ref() == "steering"
         }
@@ -7794,69 +7004,39 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_queued_message_steer_defaults_off_and_toggles(cx: &mut TestAppContext) {
+    async fn test_queued_message_steer_requires_runtime_support_and_valid_content(
+        cx: &mut TestAppContext,
+    ) {
         init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        let server = cx.update(|cx| {
-            language_model::LanguageModelRegistry::test(cx);
-            <dyn fs::Fs>::set_global(fs.clone(), cx);
-            let thread_store = cx.new(|cx| ThreadStore::new(cx));
-            NativeAgentServer::new(fs, thread_store)
-        });
-        let (conversation_view, cx) =
-            setup_conversation_view(crate::agent_connection_store::LegacyFixture(server), cx).await;
-        add_to_workspace(conversation_view.clone(), cx);
-        let native_thread = conversation_view
-            .read_with(cx, |view, cx| view.as_native_thread(cx))
-            .expect("native steering target");
-
-        let id = active_thread(&conversation_view, cx).update_in(cx, |thread, window, cx| {
-            thread.add_to_queue(
-                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
-                    "queued".to_string(),
-                ))],
-                vec![],
-                window,
-                cx,
-            );
-            thread.message_queue.first_id().unwrap()
+        let connection = SteeringConnection::default();
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation.clone(), cx);
+        let view = active_thread(&conversation, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.message_editor
+                .update(cx, |editor, cx| editor.set_text("start", window, cx));
+            view.send(window, cx);
         });
         cx.run_until_parked();
-
-        // Default: steering is off, so the message waits for end-of-generation
-        // rather than interrupting the agent at the next boundary.
-        active_thread(&conversation_view, cx).read_with(cx, |thread, _cx| {
-            assert!(
-                !thread.message_queue.front_wants_steer(),
-                "steering should default off"
-            );
-        });
-
-        assert!(!native_thread.read_with(cx, |thread, _| thread.end_turn_at_next_boundary()));
-        active_thread(&conversation_view, cx).update(cx, |thread, cx| {
-            thread.message_queue.toggle_steer(id);
-            thread.sync_queue_flag_to_native_thread(cx);
-        });
-        active_thread(&conversation_view, cx).read_with(cx, |thread, _cx| {
-            assert!(
-                thread.message_queue.front_wants_steer(),
-                "steering should be on after toggling"
-            );
-        });
-        assert!(native_thread.read_with(cx, |thread, _| thread.end_turn_at_next_boundary()));
-        active_thread(&conversation_view, cx).update(cx, |view, cx| {
+        view.update_in(cx, |view, window, cx| {
+            view.add_to_queue(vec!["queued".into()], vec![], window, cx);
+            let id = view.message_queue.first_id().expect("queued");
+            assert!(connection.receipt.lock().is_none());
+            assert_eq!(view.message_queue.pending_steer(), None);
             view.message_queue
                 .entry_by_id_mut(id)
-                .expect("front source")
+                .expect("queued")
                 .content = vec![acp_v2::ContentBlock::Other(acp_v2::OtherContentBlock::new(
                 "_future",
                 Default::default(),
             ))];
-            view.sync_queue_flag_to_native_thread(cx);
-            assert!(view.message_queue.front_wants_steer());
+            view.send_queued_message_now(id, window, cx);
+            assert_eq!(view.message_queue.first_id(), Some(id));
+            assert_eq!(view.message_queue.pending_steer(), None);
+            assert!(connection.receipt.lock().is_none());
+            assert!(matches!(&view.thread_error, Some(ThreadError::Other {message,..}) if message.contains("not supported by ACP v1")));
         });
-        assert!(!native_thread.read_with(cx, |thread, _| thread.end_turn_at_next_boundary()));
     }
 
     #[gpui::test]
@@ -9136,6 +8316,243 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn offline_enhancement_uses_only_an_explicit_provider_and_restores_the_draft(
+        cx: &mut TestAppContext,
+    ) {
+        use language_model::{LanguageModelCompletionEvent, LanguageModelRegistry, StopReason};
+        init_test(cx);
+        let provider = cx.update(LanguageModelRegistry::test);
+        let model = provider.model("draft-only");
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let connections = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+        let target = Agent::Custom {
+            id: "uninstalled".into(),
+        };
+        let draft = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ConversationView::new(
+                    Rc::new(StubAgentServer::default_response()),
+                    connections.clone(),
+                    target.clone(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    workspace.downgrade(),
+                    project.clone(),
+                    None,
+                    AgentThreadSource::AgentWorkspace,
+                    window,
+                    cx,
+                )
+            })
+        });
+        add_to_workspace_with_size(draft.clone(), true, cx);
+        let editor = draft.read_with(cx, |view, _| {
+            view.local_draft_editor().cloned().expect("editor")
+        });
+        let original = "修复登录失败的问题";
+        let improved = "修复登录失败的问题，先复现并确认原因，再验证正常登录和拒绝错误密码的行为。";
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text(original, window, cx)
+        });
+        cx.run_until_parked();
+        let click = |cx: &mut VisualTestContext| {
+            let button = cx
+                .debug_bounds("enhance-local-prompt")
+                .expect("offline enhancement action");
+            cx.simulate_click(button.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        click(cx);
+        assert!(provider.pending_completions().is_empty());
+        assert_eq!(editor.read_with(cx, |editor, cx| editor.text(cx)), original);
+        cx.update(|_, cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.prompt_enhancer_model = Some(settings::LanguageModelSelection {
+                provider: model.provider_id().0.to_string().into(),
+                model: model.id().0.to_string(),
+                enable_thinking: false,
+                speed: None,
+                effort: None,
+            });
+            AgentSettings::override_global(settings, cx);
+        });
+        cx.run_until_parked();
+        let start = |cx: &mut VisualTestContext| {
+            click(cx);
+            let requests = provider.pending_completions_for(&model);
+            let [request] = requests.as_slice() else {
+                panic!("Expected one independent request, found {}", requests.len())
+            };
+            assert!(
+                request.tools.is_empty()
+                    && request.prompt_cache_key.is_none()
+                    && request.thread_id.is_none()
+            );
+            assert_eq!(request.messages.len(), 2);
+            let data: serde_json::Value =
+                serde_json::from_str(&request.messages.last().expect("payload").string_contents())
+                    .expect("structured request");
+            assert_eq!(data["draft"], original);
+            assert_eq!(data["evidence"], json!([]));
+            request.clone()
+        };
+        let cancelled = start(cx);
+        click(cx);
+        assert!(provider.is_stream_closed(&model, &cancelled));
+        provider.end_stream(&model, &cancelled);
+        start(cx);
+        provider.send_last_text(&model, json!({"prompt":improved}).to_string());
+        provider.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
+        );
+        provider.end_last(&model);
+        cx.run_until_parked();
+        assert_eq!(editor.read_with(cx, |editor, cx| editor.text(cx)), improved);
+        click(cx);
+        assert_eq!(editor.read_with(cx, |editor, cx| editor.text(cx)), original);
+        let stale = start(cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("another draft", window, cx)
+        });
+        cx.run_until_parked();
+        assert!(provider.is_stream_closed(&model, &stale));
+        provider.end_stream(&model, &stale);
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "another draft"
+        );
+        draft.read_with(cx, |draft, cx| {
+            assert!(matches!(draft.server_state, ServerState::LocalDraft));
+            assert!(draft.root_thread(cx).is_none());
+            assert!(connections.read(cx).entry(&target).is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn worktree_ai_opt_out_blocks_standalone_enhancement(cx: &mut TestAppContext) {
+        use gpui::BorrowAppContext as _;
+        use settings::{LocalSettingsKind, LocalSettingsPath};
+        init_test(cx);
+        let provider = cx.update(language_model::LanguageModelRegistry::test);
+        let model = provider.model("standalone");
+        let (conversation, cx) = setup_conversation_view_with_initial_content_opt(
+            StubAgentServer::default_response(),
+            None,
+            true,
+            cx,
+        )
+        .await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let project = conversation.read_with(cx, |view, _| view.project.clone());
+        cx.update(|_, cx| {
+            let tree = project
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()
+                .expect("trusted project")
+                .read(cx)
+                .id();
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_local_settings(
+                        tree,
+                        LocalSettingsPath::InWorktree(RelPath::empty().into()),
+                        LocalSettingsKind::Settings,
+                        Some(r#"{"disable_ai":true}"#),
+                        cx,
+                    )
+                    .expect("worktree AI policy");
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            // Keep the worktree opt-out independent of the aggregate switch.
+            project::DisableAiSettings::override_global(
+                project::DisableAiSettings { disable_ai: false },
+                cx,
+            );
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.prompt_enhancer_model = Some(settings::LanguageModelSelection {
+                provider: model.provider_id().0.to_string().into(),
+                model: model.id().0.to_string(),
+                enable_thinking: false,
+                speed: None,
+                effort: None,
+            });
+            AgentSettings::override_global(settings, cx);
+        });
+        cx.run_until_parked();
+        let view = active_thread(&conversation, cx);
+        view.update_in(cx, |view, window, cx| {
+            assert!(crate::agent_panel::ai_disabled(project.read(cx), cx));
+            assert!(AgentSettings::get_global(cx).enabled(cx));
+            view.message_editor.update(cx, |editor, cx| {
+                editor.set_text("Review the migration", window, cx)
+            });
+            view.enhance_prompt(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(provider.pending_completions().is_empty());
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.message_editor.read(cx).text(cx),
+                "Review the migration"
+            );
+            assert!(view.thread.read(cx).entries().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn legacy_resume_never_opens_a_transport_or_an_editable_chat(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let connections = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+        let history = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ConversationView::new(
+                    Rc::new(StubAgentServer::default_response()),
+                    connections.clone(),
+                    Agent::LegacyHistory,
+                    Some("old-session".into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    workspace.downgrade(),
+                    project,
+                    None,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            })
+        });
+        add_to_workspace_with_size(history.clone(), true, cx);
+        cx.run_until_parked();
+        history.read_with(cx, |history, cx| {
+            assert!(matches!(
+                history.server_state,
+                ServerState::LoadError { .. }
+            ));
+            assert!(history.local_draft_editor().is_none());
+            assert!(history.root_thread(cx).is_none());
+            assert!(connections.read(cx).entry(&Agent::LegacyHistory).is_none());
+        });
+        assert!(cx.debug_bounds("legacy-read-only").is_some());
+        assert!(cx.debug_bounds("agent-composer").is_none());
+    }
+
+    #[gpui::test]
     async fn test_workspace_checks_are_local_and_preserve_history(cx: &mut TestAppContext) {
         init_test(cx);
         let (conversation, cx) =
@@ -9465,19 +8882,17 @@ pub(crate) mod tests {
                 .expect("running local work");
             thread
                 .report_local_execution_error(
-                    Arc::new(anyhow!(LanguageModelCompletionError::NoApiKey {
-                        provider: ZED_CLOUD_PROVIDER_NAME,
-                    })),
+                    Arc::new(anyhow!("The runtime configuration is unavailable")),
                     cx,
                 )
                 .expect("failed local work");
         });
         cx.run_until_parked();
         thread_view.read_with(cx, |view, _| {
-            let Some(ThreadError::NoCredentials { provider }) = &view.thread_error else {
-                panic!("local provider error classification should be retained");
-            };
-            assert_eq!(provider.to_string(), ZED_CLOUD_PROVIDER_NAME.to_string());
+            assert!(
+                matches!(&view.thread_error, Some(ThreadError::Other {message, acp_error_code:None})
+                if message.as_ref() == "The runtime configuration is unavailable")
+            );
             assert_eq!(view.message_queue.len(), 1);
             assert!(view.message_queue.auto_send_candidate(false).is_none());
         });
@@ -12950,7 +12365,7 @@ pub(crate) mod tests {
 
         cx.update(|cx| {
             cx.update_flags(true, vec!["agent-v2".to_string()]);
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn Fs>::set_global(fs.clone(), cx);
         });
@@ -13052,7 +12467,7 @@ pub(crate) mod tests {
 
         cx.update(|cx| {
             cx.update_flags(true, vec!["agent-v2".to_string()]);
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn Fs>::set_global(fs.clone(), cx);
         });
@@ -13136,7 +12551,7 @@ pub(crate) mod tests {
 
         cx.update(|cx| {
             cx.update_flags(true, vec!["agent-v2".to_string()]);
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn Fs>::set_global(fs.clone(), cx);
         });
@@ -13207,7 +12622,7 @@ pub(crate) mod tests {
 
         cx.update(|cx| {
             cx.update_flags(true, vec!["agent-v2".to_string()]);
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn Fs>::set_global(fs.clone(), cx);
         });
@@ -13291,7 +12706,7 @@ pub(crate) mod tests {
         let fs = FakeFs::new(cx.executor());
 
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn Fs>::set_global(fs.clone(), cx);
         });
@@ -14099,7 +13514,7 @@ pub(crate) mod tests {
             .await
     }
 
-    async fn setup_conversation_view_with_initial_content_opt(
+    pub(super) async fn setup_conversation_view_with_initial_content_opt(
         agent: impl AgentServer + 'static,
         initial_content: Option<AgentInitialContent>,
         trusted_folder: bool,
@@ -14154,7 +13569,7 @@ pub(crate) mod tests {
         add_to_workspace_with_size(conversation_view, false, cx);
     }
 
-    fn add_to_workspace_with_size(
+    pub(super) fn add_to_workspace_with_size(
         conversation_view: Entity<ConversationView>,
         fill_space: bool,
         cx: &mut VisualTestContext,
@@ -14213,16 +13628,8 @@ pub(crate) mod tests {
                 .active_thread()
                 .map(|t| t.read(cx).title_editor.clone());
 
-            // The legacy selector still has its own keyboard contract but
-            // has no entry point in the workbench.
-            let profile = self
-                .conversation_view
-                .read(cx)
-                .active_thread()
-                .and_then(|thread| thread.read(cx).profile_selector.clone());
             v_flex()
                 .when(self.fill_space, |this| this.size_full())
-                .children(profile)
                 .children(title_editor)
                 .child(self.conversation_view.clone())
         }
@@ -15192,7 +14599,7 @@ pub(crate) mod tests {
         });
     }
 
-    fn active_thread(
+    pub(super) fn active_thread(
         conversation_view: &Entity<ConversationView>,
         cx: &TestAppContext,
     ) -> Entity<ThreadView> {
@@ -21933,6 +21340,74 @@ pub(crate) mod tests {
         assert_floating_terminal_permission_buttons_visible(&long_command, "", cx).await;
     }
 
+    // These are incoming protocol choices. The UI must preserve their order,
+    // IDs and pattern payloads without deriving permissions from command text.
+    fn permission_options(tool: &str, patterns: &[&str]) -> PermissionOptions {
+        use acp_v2::PermissionOptionKind::{AllowAlways, AllowOnce, RejectAlways, RejectOnce};
+        let choice = |label: String,
+                      allow_id: String,
+                      deny_id: String,
+                      allow_kind,
+                      deny_kind,
+                      sub_patterns| PermissionOptionChoice {
+            allow: acp_v2::PermissionOption::new(
+                acp_v2::PermissionOptionId::new(allow_id),
+                label.clone(),
+                allow_kind,
+            ),
+            deny: acp_v2::PermissionOption::new(
+                acp_v2::PermissionOptionId::new(deny_id),
+                label,
+                deny_kind,
+            ),
+            sub_patterns,
+        };
+        let persistent = |label, patterns| {
+            choice(
+                label,
+                format!("always_allow:{tool}"),
+                format!("always_deny:{tool}"),
+                AllowAlways,
+                RejectAlways,
+                patterns,
+            )
+        };
+        let mut choices = vec![persistent(
+            format!("Always for {}", tool.replace('_', " ")),
+            Vec::new(),
+        )];
+        if let [pattern] = patterns {
+            let suffix = if tool == "terminal" { " commands" } else { "" };
+            choices.push(persistent(
+                format!("Always for `{pattern}`{suffix}"),
+                vec![format!("^{pattern}")],
+            ));
+        }
+        choices.push(choice(
+            "Only this time".into(),
+            "allow".into(),
+            "deny".into(),
+            AllowOnce,
+            RejectOnce,
+            Vec::new(),
+        ));
+        if patterns.len() > 1 {
+            PermissionOptions::DropdownWithPatterns {
+                choices,
+                patterns: patterns
+                    .iter()
+                    .map(|name| PermissionPattern {
+                        pattern: format!("^{name}"),
+                        display_name: name.to_string(),
+                    })
+                    .collect(),
+                tool_name: tool.to_string(),
+            }
+        } else {
+            PermissionOptions::Dropdown(choices)
+        }
+    }
+
     async fn assert_floating_terminal_permission_buttons_visible(
         command: &str,
         output: &str,
@@ -21940,9 +21415,7 @@ pub(crate) mod tests {
     ) {
         let terminal_id = acp_v1::TerminalId::new("floating-terminal");
         let tool_call_id = acp_v2::ToolCallId::new("floating-terminal");
-        let permission_options =
-            ToolPermissionContext::new(TerminalTool::NAME, vec![command.to_string()])
-                .build_permission_options();
+        let permission_options = permission_options("terminal", &[]);
         let connection =
             StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
                 tool_call_id.clone(),
@@ -22042,11 +21515,7 @@ pub(crate) mod tests {
         )
         .kind(acp_v1::ToolKind::Edit);
 
-        let permission_options = ToolPermissionContext::new(
-            TerminalTool::NAME,
-            vec!["cargo build --release".to_string()],
-        )
-        .build_permission_options();
+        let permission_options = permission_options("terminal", &["cargo build"]);
 
         let connection =
             StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
@@ -22158,9 +21627,7 @@ pub(crate) mod tests {
         )
         .kind(acp_v1::ToolKind::Edit);
 
-        let permission_options =
-            ToolPermissionContext::new(EditFileTool::NAME, vec!["src/main.rs".to_string()])
-                .build_permission_options();
+        let permission_options = permission_options("edit_file", &["src/"]);
 
         let connection =
             StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
@@ -22253,9 +21720,7 @@ pub(crate) mod tests {
         )
         .kind(acp_v1::ToolKind::Fetch);
 
-        let permission_options =
-            ToolPermissionContext::new(FetchTool::NAME, vec!["https://docs.rs/gpui".to_string()])
-                .build_permission_options();
+        let permission_options = permission_options("fetch", &["docs.rs"]);
 
         let connection =
             StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
@@ -22349,11 +21814,7 @@ pub(crate) mod tests {
         .kind(acp_v1::ToolKind::Edit);
 
         // No pattern button since ./deploy.sh doesn't match the alphanumeric pattern
-        let permission_options = ToolPermissionContext::new(
-            TerminalTool::NAME,
-            vec!["./deploy.sh --production".to_string()],
-        )
-        .build_permission_options();
+        let permission_options = permission_options("terminal", &[]);
 
         let connection =
             StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
@@ -22457,9 +21918,7 @@ pub(crate) mod tests {
         )
         .kind(acp_v1::ToolKind::Edit);
 
-        let permission_options =
-            ToolPermissionContext::new(TerminalTool::NAME, vec!["cargo test".to_string()])
-                .build_permission_options();
+        let permission_options = permission_options("terminal", &["cargo test"]);
 
         let connection =
             StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
@@ -22540,9 +21999,7 @@ pub(crate) mod tests {
         )
         .kind(acp_v1::ToolKind::Edit);
 
-        let permission_options =
-            ToolPermissionContext::new(TerminalTool::NAME, vec!["npm install".to_string()])
-                .build_permission_options();
+        let permission_options = permission_options("terminal", &["npm install"]);
 
         let connection =
             StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
@@ -22627,9 +22084,7 @@ pub(crate) mod tests {
         )
         .kind(acp_v1::ToolKind::Edit);
 
-        let permission_options =
-            ToolPermissionContext::new(TerminalTool::NAME, vec!["cargo build".to_string()])
-                .build_permission_options();
+        let permission_options = permission_options("terminal", &["cargo build"]);
 
         let connection =
             StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
@@ -22732,11 +22187,7 @@ pub(crate) mod tests {
             });
         let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
         // A chained command gets one pattern row per sub-command (`ls`, `git status`, `git log`).
-        let options = ToolPermissionContext::new(
-            TerminalTool::NAME,
-            vec!["ls && git status && git log".into()],
-        )
-        .build_permission_options();
+        let options = permission_options("terminal", &["ls", "git status", "git log"]);
         let (request_id, _response) =
             request_test_tool_authorization_with_options(&thread, "pipeline", options, cx);
 
@@ -22779,9 +22230,7 @@ pub(crate) mod tests {
         )
         .kind(acp_v1::ToolKind::Edit);
 
-        let permission_options =
-            ToolPermissionContext::new(TerminalTool::NAME, vec!["npm install".to_string()])
-                .build_permission_options();
+        let permission_options = permission_options("terminal", &["npm install"]);
 
         // Verify we have the expected options
         let PermissionOptions::Dropdown(choices) = &permission_options else {
@@ -22884,9 +22333,7 @@ pub(crate) mod tests {
         )
         .kind(acp_v1::ToolKind::Edit);
 
-        let permission_options =
-            ToolPermissionContext::new(TerminalTool::NAME, vec!["git push".to_string()])
-                .build_permission_options();
+        let permission_options = permission_options("terminal", &["git push"]);
 
         let connection =
             StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
@@ -22940,19 +22387,33 @@ pub(crate) mod tests {
 
     #[gpui::test]
     async fn test_option_id_transformation_for_allow() {
-        let permission_options = ToolPermissionContext::new(
-            TerminalTool::NAME,
-            vec!["cargo build --release".to_string()],
-        )
-        .build_permission_options();
+        let permission_options = permission_options("terminal", &["cargo build"]);
 
-        let PermissionOptions::Dropdown(choices) = permission_options else {
+        let PermissionOptions::Dropdown(choices) = &permission_options else {
             panic!("Expected dropdown permission options");
         };
 
         let allow_ids: Vec<String> = choices
             .iter()
-            .map(|choice| choice.allow.option_id.0.to_string())
+            .enumerate()
+            .map(|(index, choice)| {
+                let selected = thread_view::PermissionSelection::Choice(index);
+                let outcome = super::resolve_outcome_from_selection(
+                    &permission_options,
+                    Some(&selected),
+                    true,
+                )
+                .expect("configured choice");
+                assert_eq!(outcome.option_kind, choice.allow.kind);
+                match outcome.params {
+                    Some(acp_thread::SelectedPermissionParams::Terminal { patterns }) => {
+                        assert_eq!(patterns, vec!["^cargo build"]);
+                        assert_eq!(index, 1);
+                    }
+                    None => assert_ne!(index, 1),
+                }
+                outcome.option_id.0.to_string()
+            })
             .collect();
 
         assert!(allow_ids.contains(&"allow".to_string()));
@@ -22968,19 +22429,33 @@ pub(crate) mod tests {
 
     #[gpui::test]
     async fn test_option_id_transformation_for_deny() {
-        let permission_options = ToolPermissionContext::new(
-            TerminalTool::NAME,
-            vec!["cargo build --release".to_string()],
-        )
-        .build_permission_options();
+        let permission_options = permission_options("terminal", &["cargo build"]);
 
-        let PermissionOptions::Dropdown(choices) = permission_options else {
+        let PermissionOptions::Dropdown(choices) = &permission_options else {
             panic!("Expected dropdown permission options");
         };
 
         let deny_ids: Vec<String> = choices
             .iter()
-            .map(|choice| choice.deny.option_id.0.to_string())
+            .enumerate()
+            .map(|(index, choice)| {
+                let selected = thread_view::PermissionSelection::Choice(index);
+                let outcome = super::resolve_outcome_from_selection(
+                    &permission_options,
+                    Some(&selected),
+                    false,
+                )
+                .expect("configured choice");
+                assert_eq!(outcome.option_kind, choice.deny.kind);
+                match outcome.params {
+                    Some(acp_thread::SelectedPermissionParams::Terminal { patterns }) => {
+                        assert_eq!(patterns, vec!["^cargo build"]);
+                        assert_eq!(index, 1);
+                    }
+                    None => assert_ne!(index, 1),
+                }
+                outcome.option_id.0.to_string()
+            })
             .collect();
 
         assert!(deny_ids.contains(&"deny".to_string()));
@@ -23102,9 +22577,7 @@ pub(crate) mod tests {
 
     #[test]
     fn resolve_outcome_from_selection_dropdown_defaults_to_last_choice_when_no_selection() {
-        let options =
-            ToolPermissionContext::new(TerminalTool::NAME, vec!["cargo build".to_string()])
-                .build_permission_options();
+        let options = permission_options("terminal", &["cargo build"]);
 
         let outcome = super::resolve_outcome_from_selection(&options, None, true).unwrap();
 
@@ -23115,9 +22588,7 @@ pub(crate) mod tests {
 
     #[test]
     fn resolve_outcome_from_selection_dropdown_uses_selected_choice() {
-        let options =
-            ToolPermissionContext::new(TerminalTool::NAME, vec!["cargo build".to_string()])
-                .build_permission_options();
+        let options = permission_options("terminal", &["cargo build"]);
         let selection = thread_view::PermissionSelection::Choice(0);
 
         let outcome =
@@ -23133,9 +22604,7 @@ pub(crate) mod tests {
 
     #[test]
     fn resolve_outcome_from_selection_dropdown_out_of_range_falls_back_to_last() {
-        let options =
-            ToolPermissionContext::new(TerminalTool::NAME, vec!["cargo build".to_string()])
-                .build_permission_options();
+        let options = permission_options("terminal", &["cargo build"]);
         let selection = thread_view::PermissionSelection::Choice(999);
 
         let outcome =
@@ -23149,11 +22618,7 @@ pub(crate) mod tests {
     fn resolve_outcome_from_selection_pattern_mode_with_empty_checked_falls_back_to_last_choice() {
         // Pipeline commands produce `DropdownWithPatterns`, which is required for
         // `SelectedPatterns` to be meaningful.
-        let options = ToolPermissionContext::new(
-            TerminalTool::NAME,
-            vec!["cargo test 2>&1 | tail".to_string()],
-        )
-        .build_permission_options();
+        let options = permission_options("terminal", &["cargo test", "tail"]);
         assert!(matches!(
             options,
             PermissionOptions::DropdownWithPatterns { .. }
@@ -23172,11 +22637,7 @@ pub(crate) mod tests {
 
     #[test]
     fn resolve_outcome_from_selection_pattern_mode_with_checked_uses_always_with_params() {
-        let options = ToolPermissionContext::new(
-            TerminalTool::NAME,
-            vec!["cargo test 2>&1 | tail".to_string()],
-        )
-        .build_permission_options();
+        let options = permission_options("terminal", &["cargo test", "tail"]);
         assert!(matches!(
             options,
             PermissionOptions::DropdownWithPatterns { .. }
@@ -23618,9 +23079,7 @@ pub(crate) mod tests {
             child_view
         });
         let child = child_view.read_with(cx, |view, _| view.thread.clone());
-        let parent_options =
-            ToolPermissionContext::new(TerminalTool::NAME, vec!["cargo build".into()])
-                .build_permission_options();
+        let parent_options = permission_options("terminal", &["cargo build"]);
         let (parent_id, parent_response) = request_test_tool_authorization_with_options(
             &root,
             "unrelated-parent",
@@ -23657,13 +23116,14 @@ pub(crate) mod tests {
 
         let mut child_request_ids = HashSet::default();
         for with_patterns in [false, true] {
-            let command = if with_patterns {
-                "cargo test | sort"
-            } else {
-                "cargo build"
-            };
-            let options = ToolPermissionContext::new(TerminalTool::NAME, vec![command.into()])
-                .build_permission_options();
+            let options = permission_options(
+                "terminal",
+                if with_patterns {
+                    &["cargo test", "sort"]
+                } else {
+                    &["cargo build"]
+                },
+            );
             let expected_outcome = if with_patterns {
                 options
                     .build_outcome_for_checked_patterns(&[0], true)
@@ -23860,8 +23320,7 @@ pub(crate) mod tests {
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
         let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
-        let options = ToolPermissionContext::new(TerminalTool::NAME, vec!["cargo build".into()])
-            .build_permission_options();
+        let options = permission_options("terminal", &["cargo build"]);
 
         for cancel in [false, true] {
             let (request_id, response) = thread.update(cx, |thread, cx| {
@@ -25509,8 +24968,7 @@ pub(crate) mod tests {
         let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
         let request = generic_permission_prompt(&thread, None, cx);
         let (generic_id, generic_response) = request_test_generic_permission(&thread, request, cx);
-        let options = ToolPermissionContext::new(TerminalTool::NAME, vec!["cargo build".into()])
-            .build_permission_options();
+        let options = permission_options("terminal", &["cargo build"]);
         let (legacy_id, legacy_response) =
             request_test_tool_authorization_with_options(&thread, "legacy", options, cx);
         cx.run_until_parked();

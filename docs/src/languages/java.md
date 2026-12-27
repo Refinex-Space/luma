@@ -42,7 +42,7 @@ Open a trusted, unshared local folder. Let JDT LS import the Java project. Impor
 
 Run **Agent: Show Java Context** (`agent::ShowJavaContext`) on a saved Java symbol. Choose a query, set the scope and press Enter. Use the source and related links to check the origin. **Add to Agent draft** appends the selected record to an editable conversation without sending it. You can expand the JSON to review it. If you change the file, permissions or project, refresh the preview. The material you already added stays in your draft.
 
-The native Agent can request `java_context` in its Write and Ask profiles, subject to [tool permissions](../ai/tool-permissions.md). Use the visible worktree name in `path`. For a symbol, supply its file and zero-based UTF-16 line and column. The editor displays one-based positions.
+In a compatible chat, review the [IDE editor tools](../ai/native-runtimes.md#editor-tools) before sharing a selection. A separate Java MCP client can request `java_context` after you approve the connection, subject to [tool permissions](../ai/tool-permissions.md). Use the visible worktree name in `path`. For a symbol, supply its file and zero-based UTF-16 line and column. The editor displays one-based positions.
 
 | Question                                                  | Operations and inputs                                                                                                           |
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |

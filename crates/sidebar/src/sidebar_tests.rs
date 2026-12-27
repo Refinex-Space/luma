@@ -1,6 +1,5 @@
 use super::*;
 use acp_thread::{AcpThread, PermissionOptions, StubAgentConnection};
-use agent::ThreadStore;
 use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp_v2};
 use agent_settings::AgentSettings;
 use agent_ui::{
@@ -21,6 +20,7 @@ use gpui::{
     AnyView, App, Bounds, Corners, Decorations, Hsla, Point, Rgba, ScaledPixels, TestAppContext,
     Tiling, UpdateGlobal, VisualTestContext, point,
 };
+use ide_ai::ThreadStore;
 use language_model::LanguageModelRegistry;
 use platform_title_bar::PlatformTitleBar;
 use pretty_assertions::assert_eq;
@@ -1978,21 +1978,25 @@ async fn thread_menu_opens_stored_markdown_in_the_closed_source_project(cx: &mut
     cx.read(ThreadMetadataStore::global)
         .update(cx, |store, cx| {
             let mut metadata = store.entry_by_session(&session).expect("metadata").clone();
-            metadata.agent_id = agent::ZED_AGENT_ID.clone();
+            metadata.agent_id = ide_ai::LEGACY_AGENT_ID.clone();
             store.save(metadata, cx);
         });
-    let saved = serde_json::from_value(serde_json::json!({
-        "title": "Saved title",
-        "messages": [
-            {"User": {"id": "message-1", "content": [{"Text":"Stored content"}]}},
-            {"Compaction": {"Summary": "hidden compaction"}}
-        ],
-        "updated_at": Utc::now()
-    }))
+    let saved = ide_ai::DbThread::from_json(
+        &serde_json::to_vec(&serde_json::json!({
+            "version":"0.3.0",
+            "title": "Saved title",
+            "messages": [
+                {"User": {"id": "message-1", "content": [{"Text":"Stored content"}]}},
+                {"Compaction": {"Summary": "hidden compaction"}}
+            ],
+            "updated_at": Utc::now()
+        }))
+        .expect("serialize old reply"),
+    )
     .expect("stored conversation");
     cx.read(ThreadStore::global)
         .update(cx, |store, cx| {
-            store.save_thread(session.clone(), saved, source_key.path_list().clone(), cx)
+            store.seed_for_test(session.clone(), saved, source_key.path_list().clone(), cx)
         })
         .await
         .expect("persist conversation");
@@ -2017,6 +2021,11 @@ async fn thread_menu_opens_stored_markdown_in_the_closed_source_project(cx: &mut
         .debug_bounds("MENU_ICON-FileMarkdown")
         .expect("open stored Markdown");
     cx.simulate_click(open.center(), Modifiers::none());
+    simulate_frames(cx);
+    let markdown = cx
+        .debug_bounds("open-legacy-markdown")
+        .expect("read-only history preview");
+    cx.simulate_click(markdown.center(), Modifiers::none());
     simulate_frames(cx);
     multi.read_with(cx, |multi, cx| {
         assert_ne!(multi.workspace(), &original);
@@ -2044,7 +2053,7 @@ async fn legacy_sidebar_actions_keep_metadata_read_only(cx: &mut TestAppContext)
     let original = ThreadMetadata {
         thread_id,
         session_id: Some(session_id.clone()),
-        agent_id: agent::ZED_AGENT_ID.clone(),
+        agent_id: ide_ai::LEGACY_AGENT_ID.clone(),
         title: Some("Legacy record".into()),
         title_override: None,
         updated_at: Utc::now(),
@@ -2073,7 +2082,10 @@ async fn legacy_sidebar_actions_keep_metadata_read_only(cx: &mut TestAppContext)
         assert_eq!(stored.interacted_at, None);
         assert_eq!(stored.title, original.title);
     });
+    let thread_id = ThreadId::new();
     let archived = ThreadMetadata {
+        thread_id,
+        session_id: Some(acp::SessionId::new("archived-only")),
         archived: true,
         ..original
     };
@@ -3061,7 +3073,6 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
             workspace: ThreadEntryWorkspace::Open(workspace.clone()),
             is_live: false,
             is_background: false,
-            is_title_generating: false,
             draft: None,
             highlight_positions: Vec::new(),
             worktrees: Vec::new(),
@@ -3153,7 +3164,6 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 workspace: ThreadEntryWorkspace::Open(workspace.clone()),
                 is_live: false,
                 is_background: false,
-                is_title_generating: false,
                 draft: None,
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
@@ -3180,7 +3190,6 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 workspace: ThreadEntryWorkspace::Open(workspace.clone()),
                 is_live: true,
                 is_background: false,
-                is_title_generating: false,
                 draft: None,
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
@@ -3207,7 +3216,6 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 workspace: ThreadEntryWorkspace::Open(workspace.clone()),
                 is_live: true,
                 is_background: false,
-                is_title_generating: false,
                 draft: None,
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
@@ -3235,7 +3243,6 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 workspace: ThreadEntryWorkspace::Open(workspace.clone()),
                 is_live: false,
                 is_background: false,
-                is_title_generating: false,
                 draft: None,
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
@@ -3263,7 +3270,6 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 workspace: ThreadEntryWorkspace::Open(workspace.clone()),
                 is_live: true,
                 is_background: true,
-                is_title_generating: false,
                 draft: None,
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
@@ -4289,9 +4295,9 @@ async fn agent_workspace_thread_menus_create_only_in_the_requested_project(
     simulate_frames(cx);
     assert!(
         cx.debug_bounds(if ui::is_chinese() {
-            "MENU_ITEM-对话"
+            "MENU_ITEM-新建对话"
         } else {
-            "MENU_ITEM-Chat"
+            "MENU_ITEM-New chat session"
         })
         .is_some()
     );
@@ -9355,7 +9361,7 @@ async fn saved_legacy_thread_cannot_regenerate_a_title_or_start_a_model_request(
             .entry_by_session(&session_id)
             .expect("saved thread")
             .clone();
-        metadata.agent_id = agent::ZED_AGENT_ID.clone();
+        metadata.agent_id = ide_ai::LEGACY_AGENT_ID.clone();
         let id = metadata.thread_id;
         store.save(metadata, cx);
         id
@@ -16385,7 +16391,7 @@ async fn test_legacy_thread_with_canonical_path_opens_main_repo_workspace(cx: &m
         let metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(legacy_session.clone()),
-            agent_id: agent::ZED_AGENT_ID.clone(),
+            agent_id: ide_ai::LEGACY_AGENT_ID.clone(),
             title: Some("Legacy Main Thread".into()),
             title_override: None,
             updated_at: chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),

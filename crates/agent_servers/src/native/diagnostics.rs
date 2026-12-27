@@ -199,7 +199,14 @@ impl NativeProvider {
                 Self::Claude | Self::OpenCode => Some(
                     launch::prepare_sdk(self, &project, &cwd, false, cx)
                         .await
-                        .map_err(|_| Dependencies)?,
+                        .map_err(|error| {
+                            if error.is::<launch::IncompatibleOpenCode>() {
+                                cx.update(|cx| {
+                                    super::status::NativeRuntimeActivity::failed(self, &error, cx)
+                                });
+                            }
+                            Dependencies
+                        })?,
                 ),
             };
             cx.update(|cx| trust.check(cx)).map_err(|_| TrustRequired)?;

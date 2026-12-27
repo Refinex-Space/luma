@@ -123,7 +123,7 @@ test("Luma Browser selects, annotates and verifies the corrected Checkout.tsx co
     const electron = read(join(runtime, "version")).trim();
     assert.equal(electron, "45.7.0");
     const proof = resolve(execFileSync("git", ["rev-parse", "--git-path", "luma-agent-rebuild"],
-        { encoding: "utf8" }).trim(), "10-resources");
+        { encoding: "utf8" }).trim(), process.env.LUMA_REBUILD_PHASE === "11" ? "11-retire" : "10-resources");
     mkdirSync(proof, { recursive: true });
     const directory = mkdtempSync(join(proof, "browser-tsx-"));
     context.diagnostic(directory);

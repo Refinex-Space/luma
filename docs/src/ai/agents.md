@@ -1,37 +1,29 @@
 ---
-title: AI Agents in Luma
-description: Choose the built-in agent, a native runtime, an ACP agent or a terminal thread.
+title: Agents in Luma
+description: Choose a chat runtime, an ACP connection or a terminal session for your project.
 ---
 
 # Agents
 
-Open **New Thread** and choose which agent should run your tools and manage context.
+Open **New Thread** and choose the agent that should receive your request. New chats start in **Chat**. Choose **New terminal session** to use the agent's command line in the project folder.
 
-| Agent path                                | Runs in                                             | Uses                                                                                        | Best when                                                                              |
-| ----------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| [Luma Agent](./zed-agent.md)              | [Agent Panel](./agent-panel.md) and Threads Sidebar | Luma-configured LLM providers, native tools, skills, [instructions](./instructions.md), MCP | You want Luma's native agent integration                                               |
-| [Native runtimes](./native-runtimes.md)   | Agent Panel and Threads Sidebar                     | Provider authentication, tools and session history                                          | You want Codex App Server, Claude Agent SDK or OpenCode Server                         |
-| [External Agents](./external-agents.md)   | Agent Panel and Threads Sidebar                     | ACP agent process and its own auth/config                                                   | You want Claude, Codex, OpenCode, Copilot, Cursor, Pi, or another ACP-integrated agent |
-| [Terminal Threads](./terminal-threads.md) | Threads Sidebar and terminal                        | Native CLI/TUI auth/config                                                                  | You want the tool's command-line experience organized in Luma                          |
+| Agent                                      | Chat connection             | Terminal command                            |
+| ------------------------------------------ | --------------------------- | ------------------------------------------- |
+| [Codex](./native-runtimes.md#codex)        | Codex App Server            | `codex`                                     |
+| [Claude Code](./native-runtimes.md#claude) | Claude Agent SDK            | `claude`                                    |
+| [OpenCode](./native-runtimes.md#opencode)  | OpenCode 2 Server           | `opencode`                                  |
+| [Other agents](./external-agents.md)       | Agent Client Protocol (ACP) | Use the agent's CLI separately if available |
 
-The agent harness manages the model loop, context, tools and permissions. Changing the model in Luma Agent keeps Luma in charge of those decisions.
+A known ACP adapter for the same product appears under **Advanced connections**. A custom connection keeps its identity even if its name matches another agent. Reopen existing threads with their original connection.
 
-## Agent Path vs. LLM Provider {#agent-path-vs-llm-provider}
+## Agent or model provider? {#agent-path-vs-llm-provider}
 
-| Question                                   | Start here                          |
-| ------------------------------------------ | ----------------------------------- |
-| Which agent or CLI should run the work?    | This page                           |
-| Which model should power Luma AI features? | [LLM Providers](./llm-providers.md) |
+The agent runs the conversation, chooses tools and maintains the history it supports. Each connection has its own model options and sign-in. You can use an agent without configuring an IDE model.
 
-The [Luma Agent](./zed-agent.md) uses models configured in Luma. [External Agents](./external-agents.md) and [Terminal Threads](./terminal-threads.md) may use their own model setup.
+For a [Git commit message](../git.md#ai-support-in-git), a [prompt rewrite](./prompt-enhancer.md) or a [context summary](./agent-panel.md#token-usage), choose a model under [AI Assistance](./agent-settings.md#feature-specific-models). These requests run separately from the agent.
 
-## Thread Types {#thread-types}
+## Thread types {#thread-types}
 
-Threads are the units shown in the [Threads Sidebar](./parallel-agents.md#threads-sidebar). Thread types include:
+The [Threads Sidebar](./parallel-agents.md#threads-sidebar) groups chats and [terminal sessions](./terminal-threads.md) by project. A new terminal session starts separately. To pass selected text to another agent, create a [handoff draft](./native-runtimes.md#handoff) and review it before sending.
 
-- [Luma Agent](./zed-agent.md) threads
-- [Native runtime](./native-runtimes.md) threads
-- [External Agent](./external-agents.md) threads
-- [Terminal Threads](./terminal-threads.md)
-
-Use [Parallel Agents](./parallel-agents.md) to run and manage multiple threads at once.
+Previous built-in conversations appear in [read-only history](./zed-agent.md). No agent receives their contents automatically.

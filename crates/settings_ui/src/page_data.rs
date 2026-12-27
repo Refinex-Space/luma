@@ -15,7 +15,7 @@ use crate::{
     pages::{
         open_audio_test_window, render_edit_prediction_setup_page, render_external_agents_page,
         render_llm_providers_page, render_mcp_servers_page, render_native_runtimes_page,
-        render_sandbox_settings_page, render_skills_setup_page, render_tool_permissions_setup_page,
+        render_skills_setup_page, render_tool_permissions_setup_page,
     },
 };
 
@@ -9841,7 +9841,7 @@ fn ai_page(cx: &App) -> SettingsPage {
         ]
     }
 
-    fn assistance_section() -> [SettingsPageItem; 3] {
+    fn assistance_section() -> [SettingsPageItem; 6] {
         [
             SettingsPageItem::SectionHeader("AI Assistance"),
             SettingsPageItem::SubPageLink(SubPageLink {
@@ -9880,6 +9880,23 @@ fn ai_page(cx: &App) -> SettingsPage {
                 render: render_llm_providers_page,
             }),
             SettingsPageItem::SettingItem(SettingItem {
+                title: "IDE Assistance Model",
+                description: "Used for inline assistance and as the default for summaries and commit messages. Your provider may charge for requests.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.default_model"),
+                    pick: |content| content.agent.as_ref()?.default_model.as_ref(),
+                    write: |content, value, _| {
+                        content.agent.get_or_insert_default().default_model = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
                 title: "Prompt Enhancement Model",
                 description: "Choose the model the IDE uses to improve drafts. The original text remains available.",
                 field: Box::new(SettingField {
@@ -9888,6 +9905,40 @@ fn ai_page(cx: &App) -> SettingsPage {
                     pick: |content| content.agent.as_ref()?.prompt_enhancer_model.as_ref(),
                     write: |content, value, _| {
                         content.agent.get_or_insert_default().prompt_enhancer_model = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Context Summary Model",
+                description: "Summarize reviewed text on request. Leave unset to use the IDE assistance model.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.thread_summary_model"),
+                    pick: |content| content.agent.as_ref()?.thread_summary_model.as_ref(),
+                    write: |content, value, _| {
+                        content.agent.get_or_insert_default().thread_summary_model = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Git Commit Message Model",
+                description: "Generate a commit message from the selected changes. Leave unset to use the IDE assistance model.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.commit_message_model"),
+                    pick: |content| content.agent.as_ref()?.commit_message_model.as_ref(),
+                    write: |content, value, _| {
+                        content.agent.get_or_insert_default().commit_message_model = value;
                     },
                 }),
                 metadata: Some(Box::new(SettingsFieldMetadata {
@@ -9984,27 +10035,6 @@ fn ai_page(cx: &App) -> SettingsPage {
                 in_json: false,
                 files: USER | PROJECT,
                 render: render_skills_setup_page,
-            }),
-            SettingsPageItem::SubPageLink(SubPageLink {
-                title: "Sandbox".into(),
-                r#type: Default::default(),
-                json_path: Some(zed_actions::AGENT_SANDBOX_SETTINGS_PATH),
-                description: Some(
-                    "Review and change the elevated terminal sandbox permissions that are always allowed without prompting."
-                        .into(),
-                ),
-                search_aliases: &[
-                    "allow",
-                    "domain",
-                    "filesystem",
-                    "network",
-                    "sandbox",
-                    "unsandboxed",
-                    "permissions",
-                ],
-                in_json: true,
-                files: USER,
-                render: render_sandbox_settings_page,
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "Tool Permissions".into(),
@@ -10222,29 +10252,6 @@ fn ai_page(cx: &App) -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Terminal Output Limit (Bytes)",
-                description: "Maximum size in bytes of a terminal tool command's output that is sent to the agent, when the command didn't request specific head/tail lines. Output beyond this limit is truncated.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent.terminal_output_limit_bytes"),
-                    pick: |settings_content| {
-                        settings_content
-                            .agent
-                            .as_ref()?
-                            .terminal_output_limit_bytes
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .agent
-                            .get_or_insert_default()
-                            .terminal_output_limit_bytes = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
                 title: "Thinking Display",
                 description: "How thinking blocks should be displayed by default. 'Auto' fully expands during streaming, then auto-collapses when done. 'Preview' auto-expands with a height constraint during streaming. 'Always Expanded' shows full content. 'Always Collapsed' keeps them collapsed.",
                 field: Box::new(SettingField {
@@ -10388,66 +10395,6 @@ fn ai_page(cx: &App) -> SettingsPage {
                     },
                 }),
                 metadata: None,
-                files: USER,
-            }),
-        ]);
-
-        items.extend([
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Auto Compact",
-                description: "Automatically compact the agent's context when it grows too large, summarizing earlier messages to free up room in the model's context window.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent.auto_compact.enabled"),
-                    pick: |settings_content| {
-                        settings_content
-                            .agent
-                            .as_ref()?
-                            .auto_compact
-                            .as_ref()?
-                            .enabled
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .agent
-                            .get_or_insert_default()
-                            .auto_compact
-                            .get_or_insert_default()
-                            .enabled = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Auto Compact Threshold",
-                description: "When auto compaction runs. A percentage string like \"90%\" is measured against the context window. A positive integer is the number of used tokens to compact after. A negative integer is the number of tokens remaining in the context window before compacting.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent.auto_compact.threshold"),
-                    pick: |settings_content| {
-                        settings_content
-                            .agent
-                            .as_ref()?
-                            .auto_compact
-                            .as_ref()?
-                            .threshold
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .agent
-                            .get_or_insert_default()
-                            .auto_compact
-                            .get_or_insert_default()
-                            .threshold = value;
-                    },
-                }),
-                metadata: Some(Box::new(SettingsFieldMetadata {
-                    placeholder: Some("90%"),
-                    ..Default::default()
-                })),
                 files: USER,
             }),
         ]);

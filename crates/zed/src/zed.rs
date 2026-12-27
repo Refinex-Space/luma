@@ -916,7 +916,6 @@ async fn initialize_agent_panel(
         // We need to do this here instead of within the individual `init`
         // functions so that we only register the actions once.
         //
-        // Once we ship `assistant2` we can push this back down into `agent::agent_panel::init`.
         if !cfg!(test) {
             workspace
                 .register_action(agent_ui::AgentPanel::toggle_focus)
@@ -6808,13 +6807,7 @@ mod tests {
                 app_state.fs.clone(),
                 app_state.client.http_client(),
             );
-            agent_ui::init(
-                app_state.fs.clone(),
-                app_state.languages.clone(),
-                true,
-                false,
-                cx,
-            );
+            agent_ui::init(app_state.fs.clone(), app_state.languages.clone(), true, cx);
 
             repl::init(app_state.fs.clone(), cx);
             repl::notebook::init(cx);

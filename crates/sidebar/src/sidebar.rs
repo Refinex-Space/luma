@@ -4,7 +4,6 @@ mod thread_switcher;
 
 use acp_thread::{ThreadStatus, TurnProgress};
 use action_log::DiffStats;
-use agent::{ThreadStore, ZED_AGENT_ID};
 use agent_client_protocol::v2::schema as acp;
 use agent_settings::{AgentSettings, THREADS_LIST_MAX_WIDTH, THREADS_LIST_MIN_WIDTH};
 use agent_ui::terminal_thread_metadata_store::{
@@ -35,6 +34,7 @@ use gpui::{
     TaskExt, WeakEntity, Window, WindowBackgroundAppearance, WindowHandle, linear_color_stop,
     linear_gradient, list, prelude::*, px,
 };
+use ide_ai::LEGACY_AGENT_ID;
 use itertools::Itertools;
 use menu::{
     Cancel, Confirm, SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious,
@@ -274,14 +274,13 @@ impl ActiveEntry {
 struct ActiveThreadInfo {
     thread_id: ThreadId,
     queued: bool,
-    phase: Option<agent::WorkPhase>,
+    has_plan: bool,
     session_id: acp::SessionId,
     title: SharedString,
     status: AgentThreadStatus,
     icon: IconName,
     icon_from_external_svg: Option<SharedString>,
     is_background: bool,
-    is_title_generating: bool,
     diff_stats: DiffStats,
 }
 
@@ -397,7 +396,7 @@ fn draft_display_label_for_thread_metadata(
 }
 
 fn is_legacy_thread(metadata: &ThreadMetadata) -> bool {
-    metadata.agent_id.as_ref() == ZED_AGENT_ID.as_ref()
+    metadata.agent_id.as_ref() == LEGACY_AGENT_ID.as_ref()
 }
 
 fn thread_metadata_would_render_sidebar_row(
@@ -427,7 +426,6 @@ struct ThreadEntry {
     workspace: ThreadEntryWorkspace,
     is_live: bool,
     is_background: bool,
-    is_title_generating: bool,
     draft: Option<DraftKind>,
     highlight_positions: Vec<usize>,
     worktrees: Vec<ThreadItemWorktreeInfo>,
@@ -477,7 +475,6 @@ impl ThreadEntry {
         self.icon_from_external_svg = info.icon_from_external_svg.clone();
         self.is_live = true;
         self.is_background = info.is_background;
-        self.is_title_generating = info.is_title_generating;
         self.diff_stats = info.diff_stats;
     }
 }
@@ -2072,7 +2069,6 @@ impl Sidebar {
                             workspace,
                             is_live: false,
                             is_background: false,
-                            is_title_generating: false,
                             draft,
                             highlight_positions: Vec::new(),
                             worktrees,
@@ -4485,7 +4481,7 @@ impl Sidebar {
             return;
         };
         let agent = Agent::from(metadata.agent_id.clone());
-        if agent.is_native() {
+        if agent.is_legacy_history() {
             return;
         }
         let workspace =
@@ -4498,7 +4494,9 @@ impl Sidebar {
             return;
         };
         let connections = panel.read(cx).connection_store().clone();
-        let server = agent.server(<dyn fs::Fs>::global(cx), ThreadStore::global(cx));
+        let Some(server) = agent.server() else {
+            return;
+        };
         let entry = connections.update(cx, |connections, cx| {
             connections.request_connection(agent, server, cx)
         });
@@ -6940,7 +6938,6 @@ impl Sidebar {
                             .collect(),
                         diff_stats: thread.diff_stats,
                         is_draft: thread.draft.is_some(),
-                        is_title_generating: thread.is_title_generating,
                         notified,
                         timestamp,
                     }))
@@ -7391,7 +7388,6 @@ impl Sidebar {
                 })
         });
         let pinned = self.pinned_threads.contains(&thread_id_for_actions);
-        let title_generating = thread.is_title_generating;
 
         let thread_item = ThreadItem::new(id, title.clone())
             .rounded(embedded)
@@ -7409,7 +7405,6 @@ impl Sidebar {
             .worktrees(worktrees)
             .timestamp(timestamp)
             .highlight_positions(thread.highlight_positions.to_vec())
-            .title_generating(title_generating)
             .notified(has_notification)
             .when(thread.diff_stats.lines_added > 0, |this| {
                 this.added(thread.diff_stats.lines_added as usize)
@@ -7428,31 +7423,28 @@ impl Sidebar {
                 }
                 cx.notify();
             }))
-            .when(
-                (pinned || brand.is_some()) && !is_renaming && !title_generating,
-                |this| {
-                    this.title_slot(
-                        h_flex()
-                            .min_w_0()
-                            .gap_1()
-                            .when_some(brand, |row, icon| row.child(icon))
-                            .when(pinned, |row| {
-                                row.child(
-                                    Icon::new(IconName::Pin)
-                                        .size(IconSize::XSmall)
-                                        .color(Color::Muted),
-                                )
-                            })
-                            .child(
-                                HighlightedLabel::new(
-                                    title.clone(),
-                                    thread.highlight_positions.clone(),
-                                )
-                                .truncate(),
-                            ),
-                    )
-                },
-            )
+            .when((pinned || brand.is_some()) && !is_renaming, |this| {
+                this.title_slot(
+                    h_flex()
+                        .min_w_0()
+                        .gap_1()
+                        .when_some(brand, |row, icon| row.child(icon))
+                        .when(pinned, |row| {
+                            row.child(
+                                Icon::new(IconName::Pin)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                        })
+                        .child(
+                            HighlightedLabel::new(
+                                title.clone(),
+                                thread.highlight_positions.clone(),
+                            )
+                            .truncate(),
+                        ),
+                )
+            })
             .when_some(rename_title_editor, |this, title_editor| {
                 this.is_truncated(false).title_slot(title_editor)
             })
@@ -9669,9 +9661,6 @@ fn all_thread_infos_for_workspace(
             let title = thread
                 .title()
                 .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into());
-            let is_title_generating = thread_view_ref
-                .as_native_thread(cx)
-                .is_some_and(|native_thread| native_thread.read(cx).is_generating_title());
             let session_id = thread.session_id().clone();
             let is_background = agent_panel.is_retained_thread(&conversation_thread_id);
 
@@ -9696,16 +9685,13 @@ fn all_thread_infos_for_workspace(
             Some(ActiveThreadInfo {
                 thread_id: conversation_thread_id,
                 queued: thread_view_ref.has_queued_messages(),
-                phase: thread_view_ref
-                    .as_native_thread(cx)
-                    .and_then(|native| native.read(cx).work_plan().map(|plan| plan.phase)),
+                has_plan: conversation_view.read(cx).has_work_plan(cx),
                 session_id,
                 title,
                 status,
                 icon,
                 icon_from_external_svg,
                 is_background,
-                is_title_generating,
                 diff_stats,
             })
         });

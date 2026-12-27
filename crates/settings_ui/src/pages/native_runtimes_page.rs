@@ -410,6 +410,7 @@ fn connection_badges(status: NativeRuntimeStatus, cx: &App) -> Div {
     {
         let reason = match failure {
             NativeRuntimeFailure::SignIn => ui::t("Sign-in required"),
+            NativeRuntimeFailure::Incompatible => ui::t("Incompatible"),
             NativeRuntimeFailure::Connection => ui::t("Last connection failed"),
         };
         badges = badges.child(catalog::badge(reason, Color::Warning, cx));

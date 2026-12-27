@@ -683,7 +683,6 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::EditPredictionPromptFormatContent>(render_dropdown)
         .add_basic_renderer::<settings::EditPredictionDataCollectionChoice>(render_dropdown)
         .add_basic_renderer::<f32>(render_editable_number_field)
-        .add_basic_renderer::<settings::AutoCompactThreshold>(render_text_field)
         .add_basic_renderer::<u32>(|field, file, metadata, title, description, window, cx| {
             if field.json_path == Some("maven.test_reruns") {
                 maven_settings::test_option(field, file, title, &[0,1,2,3,4,5,6,7,8,9,10], &["Inherit","0","1","2","3","4","5","6","7","8","9","10"], cx)
@@ -1118,7 +1117,6 @@ pub struct SettingsWindow {
     shown_errors: HashSet<String>,
     pub(crate) hidden_deleted_skills: HashSet<crate::pages::DeletedSkill>,
     pub(crate) regex_validation_error: Option<String>,
-    pub(crate) sandbox_host_validation_error: Option<String>,
     last_copied_link_path: Option<&'static str>,
     /// Cached configuration views per provider, created lazily.
     pub(crate) provider_configuration_views:
@@ -2261,7 +2259,6 @@ impl SettingsWindow {
             shown_errors: HashSet::default(),
             hidden_deleted_skills: HashSet::default(),
             regex_validation_error: None,
-            sandbox_host_validation_error: None,
             list_state,
             bottom_spacer_height: px(0.),
             last_copied_link_path: None,
@@ -4683,7 +4680,6 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<SettingsWindow>,
     ) {
-        self.sandbox_host_validation_error = None;
         let mut page = SubPage::new(sub_page_link, section_header);
         if let SubPageType::AgentCatalog(kind) = page.link.r#type {
             page.catalog = Some(AgentCatalog::new(
@@ -4858,7 +4854,6 @@ impl SettingsWindow {
 
     pub(crate) fn pop_sub_page(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
         self.regex_validation_error = None;
-        self.sandbox_host_validation_error = None;
         if let Some(popped) = self.sub_page_stack.pop()
             && popped.link.r#type == SubPageType::SkillCreator
         {
@@ -6146,7 +6141,6 @@ pub mod test {
                 shown_errors: HashSet::default(),
                 hidden_deleted_skills: HashSet::default(),
                 regex_validation_error: None,
-                sandbox_host_validation_error: None,
                 last_copied_link_path: None,
                 provider_configuration_views: HashMap::default(),
                 configuring_provider: None,
@@ -6549,7 +6543,6 @@ pub mod test {
             shown_errors: HashSet::default(),
             hidden_deleted_skills: HashSet::default(),
             regex_validation_error: None,
-            sandbox_host_validation_error: None,
             last_copied_link_path: None,
             provider_configuration_views: HashMap::default(),
             configuring_provider: None,
@@ -8294,7 +8287,16 @@ pub mod test {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(assistance, ["llm_providers", "Prompt Enhancement Model"]);
+            assert_eq!(
+                assistance,
+                [
+                    "llm_providers",
+                    "IDE Assistance Model",
+                    "Prompt Enhancement Model",
+                    "Context Summary Model",
+                    "Git Commit Message Model"
+                ]
+            );
             assert!(settings.navigate_to_sub_page("native_runtimes", window, cx));
             let page = settings
                 .sub_page_stack
@@ -8544,9 +8546,9 @@ pub mod test {
         cx.run_until_parked();
         click_catalog_control(cx, "catalog-filter-1");
         assert!(cx.debug_bounds("configure-terminal").is_none());
-        assert!(cx.debug_bounds("configure-skill").is_some());
+        assert!(cx.debug_bounds("configure-java_context").is_some());
         click_catalog_control(cx, "catalog-filter-3");
-        assert!(cx.debug_bounds("configure-skill").is_none());
+        assert!(cx.debug_bounds("configure-java_context").is_none());
         click_catalog_control(cx, "configure-terminal");
         settings_window.read_with(cx, |settings, cx| {
             assert!(settings.sub_page_stack.last().is_some_and(|page| {
@@ -8576,7 +8578,7 @@ pub mod test {
                 .clone()
         });
         cx.run_until_parked();
-        let last_tool = "configure-search_web";
+        let last_tool = "configure-database";
         assert!(cx.debug_bounds(last_tool).expect("last tool").bottom() > scroll.bounds().bottom());
         click_catalog_control(cx, "agent-catalog-search");
         for _ in 0..20 {

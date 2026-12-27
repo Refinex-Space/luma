@@ -189,9 +189,24 @@ impl ConversationView {
                     .gap_2()
                     .child(editor.clone())
                     .child(
-                        Label::new(ui::t("Local draft · Not sent"))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(
+                                Label::new(ui::t("Local draft · Not sent"))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .when(
+                                matches!(
+                                    self.server_state,
+                                    ServerState::LocalDraft | ServerState::LoadError { .. }
+                                ),
+                                |row| row.child(self.render_local_enhancer(editor, cx)),
+                            ),
                     ),
             )
     }
@@ -204,7 +219,7 @@ impl ConversationView {
 
     pub(crate) fn connect_local_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.server_state, ServerState::LocalDraft)
-            || self.connection_key.is_native()
+            || self.connection_key.is_legacy_history()
             || self
                 .connection_key
                 .unavailable_reason(self.project.read(cx), cx)
@@ -243,7 +258,7 @@ impl ConversationView {
                 .unwrap_or_else(|| self.connection_key.label()),
             agent => agent.label(),
         };
-        let legacy = self.connection_key.is_native();
+        let legacy = self.connection_key.is_legacy_history();
         let reason = self
             .connection_key
             .unavailable_reason(self.project.read(cx), cx);

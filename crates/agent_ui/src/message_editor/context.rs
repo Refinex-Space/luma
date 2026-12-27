@@ -1,7 +1,7 @@
 use super::*;
-use agent::prompt_enhancer::is_sensitive;
 use anyhow::{Context as _, ensure};
 use gpui::EntityId;
+use ide_ai::prompt_enhancer::is_sensitive;
 use project::{DisableAiSettings, ProjectItem as _, trusted_worktrees::TrustedWorktrees};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
@@ -283,6 +283,32 @@ pub(crate) fn check_excerpt(
     Ok(snapshot.text_for_range(range).collect())
 }
 
+pub(crate) fn check_history_origin(
+    project: &Entity<Project>,
+    id: &agent_client_protocol::v2::schema::SessionId,
+    cx: &mut App,
+) -> Result<()> {
+    let folder = trusted_folder(project, cx)?;
+    let root = folder.read(cx).abs_path();
+    let history = ide_ai::ThreadStore::try_global(cx).context(unavailable())?;
+    let index =
+        crate::thread_metadata_store::ThreadMetadataStore::try_global(cx).context(unavailable())?;
+    let source = history
+        .read(cx)
+        .thread_from_session_id(id)
+        .context(unavailable())?;
+    ensure!(
+        !history.read(cx).read_failed()
+            && matches!(source.folder_paths.paths(),[path] if path.as_path()==root.as_ref())
+            && index
+                .read(cx)
+                .history_for_mention(id, root.as_ref())
+                .is_some(),
+        unavailable()
+    );
+    Ok(())
+}
+
 pub(crate) fn check_mention(
     project: &Entity<Project>,
     uri: &MentionUri,
@@ -328,6 +354,7 @@ pub(crate) fn check_mention(
                 cx,
             )?;
         }
+        MentionUri::Thread { id, .. } => check_history_origin(project, id, cx)?,
         MentionUri::Rule { .. } => anyhow::bail!(unavailable()),
         MentionUri::Fetch { url } => {
             ensure!(

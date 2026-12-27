@@ -160,7 +160,7 @@ impl Browser {
     ) -> Task<Result<Value>> {
         cx.spawn(async move |cx| {
             ensure!(call.action != "open", "invalid_arguments");
-            let request = agent::browser::validated_request(&call.action, call.arguments.clone())?;
+            let request = ide_ai::browser::validated_request(&call.action, call.arguments.clone())?;
             let (sender, receiver) = oneshot::channel();
             let (guard, serial, revision) = cx.update(|cx| {
                 call.validate(cx)?;

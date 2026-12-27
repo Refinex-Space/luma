@@ -20,7 +20,7 @@ test-support = [
     "language/test-support",
     "language_model/test-support",
     "workspace/test-support",
-    "agent/test-support",
+    "ide_ai/test-support",
 ]
 audio = ["dep:audio"]
 
@@ -28,12 +28,11 @@ audio = ["dep:audio"]
 acp_thread.workspace = true
 action_log.workspace = true
 agent-client-protocol.workspace = true
-agent.workspace = true
+ide_ai.workspace = true
 async-channel.workspace = true
 agent_servers.workspace = true
 agent_settings.workspace = true
 agent_skills.workspace = true
-ai_onboarding.workspace = true
 anyhow.workspace = true
 heapless.workspace = true
 audio = { workspace = true, optional = true }
@@ -42,7 +41,6 @@ buffer_diff.workspace = true
 chrono.workspace = true
 client.workspace = true
 clock.workspace = true
-cloud_api_types.workspace = true
 collections.workspace = true
 command_palette_hooks.workspace = true
 component.workspace = true
@@ -90,7 +88,6 @@ remote.workspace = true
 remote_connection.workspace = true
 reqwest_client.workspace = true
 rope.workspace = true
-sandbox.workspace = true
 schemars.workspace = true
 search.workspace = true
 serde.workspace = true
@@ -118,7 +115,7 @@ image.workspace = true
 
 [dev-dependencies]
 acp_thread = { workspace = true, features = ["test-support"] }
-agent = { workspace = true, features = ["test-support"] }
+ide_ai = { workspace = true, features = ["test-support"] }
 agent_servers = { workspace = true, features = ["test-support"] }
 buffer_diff = { workspace = true, features = ["test-support"] }
 client = { workspace = true, features = ["test-support"] }

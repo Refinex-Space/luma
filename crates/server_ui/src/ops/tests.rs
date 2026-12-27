@@ -288,12 +288,12 @@ fn listing_checks_every_granted_host_and_directory(cx: &mut gpui::TestAppContext
             server("second", "/sensitive"),
         ];
         assert_eq!(
-            agent::ssh_permission(&list_inputs(&servers), None, cx),
+            ide_ai::ssh_permission(&list_inputs(&servers), None, cx),
             ToolPermissionDecision::Confirm
         );
         servers.push(server("blocked-host", "/home/test"));
         assert!(matches!(
-            agent::ssh_permission(&list_inputs(&servers), None, cx),
+            ide_ai::ssh_permission(&list_inputs(&servers), None, cx),
             ToolPermissionDecision::Deny(_)
         ));
     });

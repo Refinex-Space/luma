@@ -1,9 +1,9 @@
-use agent::{AgentTool, TerminalTool, ToolPermissionDecision};
 use agent_settings::{AgentSettings, ToolPermissions};
 use gpui::{
     Focusable, HighlightStyle, ReadGlobal, ScrollHandle, StyledText, TextStyleRefinement, point,
     prelude::*,
 };
+use ide_ai::{TERMINAL_PERMISSION, ToolPermissionDecision};
 use settings::{Settings as _, SettingsStore, ToolPermissionMode};
 use shell_command_parser::extract_commands;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use crate::{SettingsWindow, components::SettingsInputField};
 
 const HARDCODED_RULES_DESCRIPTION: &str =
     "`rm -rf` commands are always blocked when run on `$HOME`, `~`, `.`, `..`, or `/`";
-const SETTINGS_DISCLAIMER: &str = "Note: custom tool permissions only apply to the Luma native agent and don’t extend to external agents connected through the Agent Client Protocol (ACP).";
+const SETTINGS_DISCLAIMER: &str = "These rules limit shared IDE tools. Each agent controls its own tools. Sharing a resource still requires your approval.";
 
 /// Tools that support permission rules
 const TOOLS: &[ToolInfo] = &[
@@ -28,64 +28,8 @@ const TOOLS: &[ToolInfo] = &[
         group: ToolGroup::Commands,
         icon: IconName::Terminal,
         name: "Terminal",
-        description: "Commands executed in the terminal",
+        description: "Command restrictions inherited by shared SSH tools",
         regex_explanation: "Patterns are matched against each command in the input. Commands chained with &&, ||, ;, or pipes are split and checked individually.",
-    },
-    ToolInfo {
-        id: "edit_file",
-        group: ToolGroup::Files,
-        icon: IconName::Pencil,
-        name: "Edit File",
-        description: "File editing operations",
-        regex_explanation: "Patterns are matched against the file path being edited.",
-    },
-    ToolInfo {
-        id: "write_file",
-        group: ToolGroup::Files,
-        icon: IconName::FileDoc,
-        name: "Write File",
-        description: "File creation and overwrite operations",
-        regex_explanation: "Patterns are matched against the file path being written.",
-    },
-    ToolInfo {
-        id: "delete_path",
-        group: ToolGroup::Files,
-        icon: IconName::Trash,
-        name: "Delete Path",
-        description: "File and directory deletion",
-        regex_explanation: "Patterns are matched against the path being deleted.",
-    },
-    ToolInfo {
-        id: "copy_path",
-        group: ToolGroup::Files,
-        icon: IconName::Copy,
-        name: "Copy Path",
-        description: "File and directory copying",
-        regex_explanation: "Patterns are matched independently against the source path and the destination path. Enter either path below to test.",
-    },
-    ToolInfo {
-        id: "move_path",
-        group: ToolGroup::Files,
-        icon: IconName::ArrowRightLeft,
-        name: "Move Path",
-        description: "File and directory moves/renames",
-        regex_explanation: "Patterns are matched independently against the source path and the destination path. Enter either path below to test.",
-    },
-    ToolInfo {
-        id: "create_directory",
-        group: ToolGroup::Files,
-        icon: IconName::FolderAdd,
-        name: "Create Directory",
-        description: "Directory creation",
-        regex_explanation: "Patterns are matched against the directory path being created.",
-    },
-    ToolInfo {
-        id: "fetch",
-        group: ToolGroup::Network,
-        icon: IconName::Link,
-        name: "Fetch",
-        description: "HTTP requests to URLs",
-        regex_explanation: "Patterns are matched against the URL being fetched.",
     },
     ToolInfo {
         id: "browser",
@@ -118,22 +62,6 @@ const TOOLS: &[ToolInfo] = &[
         name: "Database",
         description: "Access explicitly shared database sources",
         regex_explanation: "Patterns match the operation and data source ID. Changes still require separate approval.",
-    },
-    ToolInfo {
-        id: "search_web",
-        group: ToolGroup::Network,
-        icon: IconName::MagnifyingGlass,
-        name: "Web Search",
-        description: "Web search queries",
-        regex_explanation: "Patterns are matched against the search query.",
-    },
-    ToolInfo {
-        id: "skill",
-        group: ToolGroup::Commands,
-        icon: IconName::AgentSkill,
-        name: "Skill",
-        description: "Loading agent skill instructions",
-        regex_explanation: "Patterns are matched against the absolute path to the skill's SKILL.md file.",
     },
 ];
 
@@ -461,19 +389,10 @@ fn get_tool_render_fn(
 ) -> fn(&SettingsWindow, &ScrollHandle, &mut Window, &mut Context<SettingsWindow>) -> AnyElement {
     match tool_id {
         "terminal" => render_terminal_tool_config,
-        "edit_file" => render_edit_file_tool_config,
-        "write_file" => render_write_file_tool_config,
-        "delete_path" => render_delete_path_tool_config,
-        "copy_path" => render_copy_path_tool_config,
-        "move_path" => render_move_path_tool_config,
-        "create_directory" => render_create_directory_tool_config,
-        "fetch" => render_fetch_tool_config,
         "browser" => render_browser_tool_config,
         "ssh" => render_ssh_tool_config,
         "database" => render_database_tool_config,
         "java_context" => render_java_context_config,
-        "search_web" => render_web_search_tool_config,
-        "skill" => render_skill_tool_config,
         _ => render_terminal_tool_config, // fallback
     }
 }
@@ -531,7 +450,7 @@ pub(crate) fn render_tool_config_page(
                         .color(Color::Muted),
                 ),
         )
-        .when(tool.id == TerminalTool::NAME, |this| {
+        .when(tool.id == TERMINAL_PERMISSION, |this| {
             this.child(render_hardcoded_security_banner(cx))
         })
         .child(render_verification_section(tool.id, window, cx))
@@ -793,7 +712,7 @@ fn find_matched_patterns(tool_id: &str, input: &str, cx: &App) -> Vec<MatchedPat
     // matches the real permission engine's behavior.
     // When parsing fails (extract_commands returns None), the real engine
     // ignores always_allow rules, so we track parse success to mirror that.
-    let (inputs_to_check, allow_enabled) = if matches!(tool_id, TerminalTool::NAME | "ssh") {
+    let (inputs_to_check, allow_enabled) = if matches!(tool_id, TERMINAL_PERMISSION | "ssh") {
         match extract_commands(input) {
             Some(mut cmds) => {
                 if tool_id == "ssh" {
@@ -902,7 +821,7 @@ fn evaluate_test_input(tool_id: &str, input: &str, cx: &App) -> ToolPermissionDe
     let settings = AgentSettings::get_global(cx);
 
     if tool_id == "ssh" {
-        return agent::ssh_permission(&[input.to_owned()], Some(input), cx);
+        return ide_ai::ssh_permission(&[input.to_owned()], Some(input), cx);
     }
     // ShellKind is only used for terminal tool's hardcoded security rules;
     // for other tools, the check returns None immediately.
@@ -1605,19 +1524,10 @@ macro_rules! tool_config_page_fn {
 }
 
 tool_config_page_fn!(render_terminal_tool_config, "terminal");
-tool_config_page_fn!(render_edit_file_tool_config, "edit_file");
-tool_config_page_fn!(render_write_file_tool_config, "write_file");
-tool_config_page_fn!(render_delete_path_tool_config, "delete_path");
-tool_config_page_fn!(render_copy_path_tool_config, "copy_path");
-tool_config_page_fn!(render_move_path_tool_config, "move_path");
-tool_config_page_fn!(render_create_directory_tool_config, "create_directory");
-tool_config_page_fn!(render_fetch_tool_config, "fetch");
 tool_config_page_fn!(render_browser_tool_config, "browser");
 tool_config_page_fn!(render_database_tool_config, "database");
 tool_config_page_fn!(render_java_context_config, "java_context");
 tool_config_page_fn!(render_ssh_tool_config, "ssh");
-tool_config_page_fn!(render_web_search_tool_config, "search_web");
-tool_config_page_fn!(render_skill_tool_config, "skill");
 
 #[cfg(test)]
 mod tests {
@@ -1660,66 +1570,11 @@ mod tests {
     }
 
     #[test]
-    fn test_all_tools_are_in_tool_info_or_excluded() {
-        // Tools that intentionally don't appear in the permissions UI.
-        // If you add a new tool and this test fails, either:
-        //   1. Add a ToolInfo entry to TOOLS (if the tool has permission checks), or
-        //   2. Add it to this list with a comment explaining why it's excluded.
-        const EXCLUDED_TOOLS: &[&str] = &[
-            // Read-only / low-risk tools that don't call decide_permission_from_settings
-            "apply_code_action",
-            // Interactive prompt: always asks the user via prompt_for_decision,
-            // so it has no settings-driven permission rules.
-            "ask_user",
-            "diagnostics",
-            "find_path",
-            "find_references",
-            "get_code_actions",
-            "go_to_definition",
-            "grep",
-            "list_agents_and_models",
-            "list_directory",
-            "open",
-            "read_file",
-            "rename_symbol",
-            "thinking",
-            // streaming_edit_file uses "edit_file" for permission lookups,
-            // so its rules are configured under the edit_file entry.
-            "streaming_edit_file",
-            // Sibling/subagent thread creation delegates permission checks to
-            // tool calls inside the spawned thread, not the spawning itself.
-            "create_thread",
-            "spawn_agent",
-        ];
-
-        let tool_info_ids: Vec<&str> = TOOLS.iter().map(|t| t.id).collect();
-
-        for tool_name in agent::ALL_TOOL_NAMES {
-            if EXCLUDED_TOOLS.contains(tool_name) {
-                assert!(
-                    !tool_info_ids.contains(tool_name),
-                    "Tool '{}' is in both EXCLUDED_TOOLS and TOOLS — pick one.",
-                    tool_name,
-                );
-                continue;
-            }
-            assert!(
-                tool_info_ids.contains(tool_name),
-                "Tool '{}' is in ALL_TOOL_NAMES but has no entry in TOOLS and \
-                 is not in EXCLUDED_TOOLS. Either add a ToolInfo entry (if the \
-                 tool has permission checks) or add it to EXCLUDED_TOOLS with \
-                 a comment explaining why.",
-                tool_name,
-            );
-        }
-
-        for tool_id in &tool_info_ids {
-            assert!(
-                agent::ALL_TOOL_NAMES.contains(tool_id),
-                "TOOLS contains '{}' but it is not in ALL_TOOL_NAMES. \
-                 Is this a valid built-in tool?",
-                tool_id,
-            );
-        }
+    fn settings_only_list_permissions_used_by_ide_tools() {
+        let mut displayed = TOOLS.iter().map(|tool| tool.id).collect::<Vec<_>>();
+        let mut supported = ide_ai::IDE_TOOL_PERMISSION_NAMES.to_vec();
+        displayed.sort_unstable();
+        supported.sort_unstable();
+        assert_eq!(displayed, supported);
     }
 }

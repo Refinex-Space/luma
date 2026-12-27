@@ -254,8 +254,12 @@ impl ThreadView {
             .read(cx)
             .agent_key()
             .clone();
-        let existing = ThreadMetadataStore::try_global(cx)
-            .and_then(|store| store.read(cx).entry_by_session(&session).cloned());
+        let existing = ThreadMetadataStore::try_global(cx).and_then(|store| {
+            store
+                .read(cx)
+                .entry_by_agent_session(&self.agent_id, &session)
+                .cloned()
+        });
         if let Some(metadata) = &existing {
             anyhow::ensure!(
                 metadata.agent_id == self.agent_id
@@ -309,7 +313,11 @@ impl ThreadView {
         let Some(session) = entry.session_id().log_err() else {
             return;
         };
-        let Some(mut metadata) = store.read(cx).entry_by_session(&session).cloned() else {
+        let Some(mut metadata) = store
+            .read(cx)
+            .entry_by_agent_session(&self.agent_id, &session)
+            .cloned()
+        else {
             return;
         };
         if metadata.agent_id != self.agent_id

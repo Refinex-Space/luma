@@ -245,90 +245,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agent"
-version = "0.1.0"
-dependencies = [
- "acp_thread",
- "action_log",
- "agent-client-protocol",
- "agent_servers",
- "agent_settings",
- "agent_skills",
- "anyhow",
- "async-channel 2.5.0",
- "async-io",
- "chrono",
- "client",
- "clock",
- "cloud_api_types",
- "cloud_llm_client",
- "collections",
- "const_format",
- "context_server",
- "ctor",
- "db",
- "dunce",
- "editor",
- "env_logger 0.11.8",
- "eval_utils",
- "feature_flags",
- "fs",
- "futures 0.3.34",
- "git",
- "gpui",
- "gpui_tokio",
- "handlebars 4.5.0",
- "heck 0.5.0",
- "html_to_markdown",
- "http_client",
- "http_proxy",
- "indoc",
- "itertools 0.14.0",
- "language",
- "language_model",
- "language_models",
- "log",
- "lsp",
- "parking_lot",
- "paths",
- "pretty_assertions",
- "project",
- "prompt_store",
- "proptest",
- "quick-xml 0.41.0",
- "rand 0.9.4",
- "regex",
- "reqwest_client",
- "sandbox",
- "schemars 1.0.4",
- "serde",
- "serde_json",
- "settings",
- "shell_command_parser",
- "smallvec",
- "sqlez",
- "streaming_diff",
- "strsim",
- "task",
- "telemetry",
- "tempfile",
- "text",
- "theme",
- "theme_settings",
- "thiserror 2.0.21",
- "ui",
- "unindent",
- "url",
- "util",
- "uuid",
- "watch",
- "web_search",
- "zed_env_vars",
- "zlog",
- "zstd",
-]
-
-[[package]]
 name = "agent-client-protocol"
 version = "5.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -431,7 +347,6 @@ dependencies = [
  "watch",
  "which",
  "worktree",
- "zed_credentials_provider",
 ]
 
 [[package]]
@@ -440,7 +355,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "collections",
- "convert_case 0.11.0",
  "fs",
  "futures 0.3.34",
  "gpui",
@@ -449,12 +363,9 @@ dependencies = [
  "paths",
  "project",
  "regex",
- "schemars 1.0.4",
- "serde",
  "serde_json",
  "serde_json_lenient",
  "settings",
- "util",
 ]
 
 [[package]]
@@ -483,12 +394,10 @@ version = "0.1.0"
 dependencies = [
  "acp_thread",
  "action_log",
- "agent",
  "agent-client-protocol",
  "agent_servers",
  "agent_settings",
  "agent_skills",
- "ai_onboarding",
  "anyhow",
  "async-channel 2.5.0",
  "audio",
@@ -497,7 +406,6 @@ dependencies = [
  "chrono",
  "client",
  "clock",
- "cloud_api_types",
  "collections",
  "command_palette_hooks",
  "component",
@@ -519,6 +427,7 @@ dependencies = [
  "html_to_markdown",
  "http_client",
  "http_proxy",
+ "ide_ai",
  "idna",
  "image",
  "indoc",
@@ -549,7 +458,6 @@ dependencies = [
  "remote_connection",
  "reqwest_client",
  "rope",
- "sandbox",
  "schemars 1.0.4",
  "search",
  "semver",
@@ -2217,7 +2125,6 @@ name = "benchmarks"
 version = "0.1.0"
 dependencies = [
  "action_log",
- "agent",
  "agent_settings",
  "assets",
  "criterion",
@@ -2497,7 +2404,6 @@ dependencies = [
 name = "browser_ui"
 version = "0.1.0"
 dependencies = [
- "agent",
  "agent_ui",
  "anyhow",
  "assets",
@@ -2507,6 +2413,7 @@ dependencies = [
  "futures 0.3.34",
  "gpui",
  "gpui_apple",
+ "ide_ai",
  "image",
  "language",
  "log",
@@ -6067,47 +5974,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "eval_cli"
-version = "0.1.0"
-dependencies = [
- "acp_thread",
- "agent",
- "agent-client-protocol",
- "agent_ui",
- "anyhow",
- "clap",
- "client",
- "ctrlc",
- "db",
- "debug_adapter_extension",
- "env_logger 0.11.8",
- "extension",
- "feature_flags",
- "fs",
- "futures 0.3.34",
- "gpui",
- "gpui_platform",
- "gpui_tokio",
- "language",
- "language_extension",
- "language_model",
- "language_models",
- "languages",
- "managed_resources",
- "paths",
- "project",
- "release_channel",
- "reqwest_client",
- "serde",
- "serde_json",
- "settings",
- "terminal_view",
- "theme",
- "theme_settings",
- "util",
-]
-
-[[package]]
 name = "eval_utils"
 version = "0.1.0"
 dependencies = [
@@ -8085,21 +7951,6 @@ dependencies = [
 
 [[package]]
 name = "handlebars"
-version = "4.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "faa67bab9ff362228eb3d00bd024a4965d8231bbb7921167f0cfa66c6626b225"
-dependencies = [
- "log",
- "pest",
- "pest_derive",
- "rust-embed",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "handlebars"
 version = "5.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d08485b96a0e6393e9e4d1b8d48cf74ad6c063cd905eb33f42c1ce3f0377539b"
@@ -8853,6 +8704,47 @@ name = "id-arena"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d3067d79b975e8844ca9eb072e16b31c3c1c36928edf9c6789548c524d0d954"
+
+[[package]]
+name = "ide_ai"
+version = "0.1.0"
+dependencies = [
+ "acp_thread",
+ "agent-client-protocol",
+ "agent_servers",
+ "agent_settings",
+ "agent_skills",
+ "anyhow",
+ "async-io",
+ "chrono",
+ "client",
+ "collections",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "http_client",
+ "language",
+ "language_model",
+ "log",
+ "lsp",
+ "paths",
+ "project",
+ "prompt_store",
+ "regex",
+ "reqwest_client",
+ "serde",
+ "serde_json",
+ "settings",
+ "shell_command_parser",
+ "sqlez",
+ "tempfile",
+ "text",
+ "url",
+ "util",
+ "uuid",
+ "zed_env_vars",
+ "zstd",
+]
 
 [[package]]
 name = "ident_case"
@@ -11020,7 +10912,7 @@ dependencies = [
  "clap_complete",
  "elasticlunr-rs",
  "env_logger 0.11.8",
- "handlebars 5.1.2",
+ "handlebars",
  "log",
  "memchr",
  "once_cell",
@@ -12768,8 +12660,6 @@ name = "onboarding"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "client",
- "cloud_api_types",
  "collections",
  "component",
  "db",
@@ -15836,10 +15726,6 @@ dependencies = [
 name = "remote_server"
 version = "0.1.0"
 dependencies = [
- "acp_thread",
- "action_log",
- "agent",
- "agent-client-protocol",
  "agent_servers",
  "agent_skills",
  "anyhow",
@@ -15864,11 +15750,11 @@ dependencies = [
  "gpui_platform",
  "gpui_tokio",
  "http_client",
+ "ide_ai",
  "image",
  "json_schema_store",
  "language",
  "language_extension",
- "language_model",
  "languages",
  "libc",
  "log",
@@ -17182,7 +17068,6 @@ dependencies = [
 name = "server_ui"
 version = "0.1.0"
 dependencies = [
- "agent",
  "agent_ui",
  "anyhow",
  "askpass",
@@ -17200,6 +17085,7 @@ dependencies = [
  "gpui",
  "gpui_apple",
  "gpui_tokio",
+ "ide_ai",
  "image",
  "indexmap 2.14.2",
  "language",
@@ -17342,7 +17228,6 @@ dependencies = [
 name = "settings_ui"
 version = "0.1.0"
 dependencies = [
- "agent",
  "agent_servers",
  "agent_settings",
  "agent_skills",
@@ -17371,6 +17256,7 @@ dependencies = [
  "heck 0.5.0",
  "http_client",
  "http_proxy",
+ "ide_ai",
  "itertools 0.14.0",
  "language",
  "language_model",
@@ -17520,7 +17406,6 @@ version = "0.1.0"
 dependencies = [
  "acp_thread",
  "action_log",
- "agent",
  "agent-client-protocol",
  "agent_settings",
  "agent_ui",
@@ -17538,6 +17423,7 @@ dependencies = [
  "git_ui_core",
  "gpui",
  "http_client",
+ "ide_ai",
  "itertools 0.14.0",
  "language",
  "language_model",
@@ -23452,7 +23338,6 @@ dependencies = [
  "acp_tools",
  "action_log",
  "activity_indicator",
- "agent",
  "agent-client-protocol",
  "agent_servers",
  "agent_settings",
@@ -23517,6 +23402,7 @@ dependencies = [
  "gpui_tokio",
  "hang_telemetry",
  "http_client",
+ "ide_ai",
  "image",
  "image_viewer",
  "input_latency_ui",

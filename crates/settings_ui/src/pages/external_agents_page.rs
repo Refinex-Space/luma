@@ -351,7 +351,7 @@ impl AcpTest {
     }
 
     fn problem(&self, cx: &App) -> Option<&'static str> {
-        if self.id == *agent::ZED_AGENT_ID || NativeProvider::from_id(&self.id).is_some() {
+        if self.id == *ide_ai::LEGACY_AGENT_ID || NativeProvider::from_id(&self.id).is_some() {
             return Some(ui::t("Reserved agent ID"));
         }
         let Some(project) = self.project.upgrade() else {

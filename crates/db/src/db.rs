@@ -30,9 +30,8 @@ use zed_env_vars::ZED_STATELESS;
 /// A migration registered via `static_connection!` and collected at link time.
 pub struct DomainMigration {
     pub name: &'static str,
-    pub migrations: &'static [&'static str],
     pub dependencies: &'static [&'static str],
-    pub should_allow_migration_change: fn(usize, &str, &str) -> bool,
+    pub migrate: fn(&sqlez::connection::Connection) -> anyhow::Result<()>,
 }
 
 inventory::collect!(DomainMigration);
@@ -51,8 +50,7 @@ impl Migrator for AppMigrator {
         let registrations: Vec<&DomainMigration> = inventory::iter::<DomainMigration>().collect();
         let sorted = topological_sort(&registrations);
         for reg in &sorted {
-            let mut should_allow = reg.should_allow_migration_change;
-            connection.migrate(reg.name, reg.migrations, &mut should_allow)?;
+            (reg.migrate)(connection)?;
         }
         Ok(())
     }
@@ -313,9 +311,8 @@ macro_rules! static_connection {
         $crate::inventory::submit! {
             $crate::DomainMigration {
                 name: <$t as $crate::sqlez::domain::Domain>::NAME,
-                migrations: <$t as $crate::sqlez::domain::Domain>::MIGRATIONS,
                 dependencies: &[$(<$d as $crate::sqlez::domain::Domain>::NAME),*],
-                should_allow_migration_change: <$t as $crate::sqlez::domain::Domain>::should_allow_migration_change,
+                migrate: <$t as $crate::sqlez::domain::Migrator>::migrate,
             }
         }
     }

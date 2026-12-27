@@ -1,10 +1,304 @@
 use super::*;
-use agent::{WorkPhase, WorkPlan, WorkStepState};
+use db::kvp::KeyValueStore;
 use gpui::DismissEvent;
+use serde::{Deserialize, Serialize};
 use workspace::ModalView;
+
+const NAMESPACE: &str = "agent_workbench_plans_v1";
+const MAX_STEPS: usize = 32;
+const MAX_TITLE: usize = 300;
+const MAX_NOTE: usize = 2048;
+
+// Pending writes also cover a view closed and immediately reopened, including
+// a deletion that arrives while an older revision is still being written.
+#[derive(Default)]
+struct PendingPlans(HashMap<ThreadId, Option<String>>);
+
+impl gpui::Global for PendingPlans {}
+
+fn read_plan(id: ThreadId, cx: &App) -> Result<Option<String>> {
+    if let Some(value) = cx
+        .try_global::<PendingPlans>()
+        .and_then(|plans| plans.0.get(&id))
+    {
+        return Ok(value.clone());
+    }
+    KeyValueStore::global(cx)
+        .scoped(NAMESPACE)
+        .read(&id.to_key_string())
+}
+
+pub(crate) fn has_work_plan(id: ThreadId, cx: &App) -> bool {
+    !matches!(read_plan(id, cx), Ok(None))
+}
+
+pub(crate) fn forget_work_plan(id: ThreadId, cx: &mut App) {
+    persist_plan(id, None, None, cx);
+}
+
+fn persist_plan(
+    id: ThreadId,
+    value: Option<String>,
+    view: Option<WeakEntity<ThreadView>>,
+    cx: &mut App,
+) {
+    if !cx.has_global::<PendingPlans>() {
+        cx.set_global(PendingPlans::default());
+    }
+    if cx
+        .global_mut::<PendingPlans>()
+        .0
+        .insert(id, value.clone())
+        .is_some()
+    {
+        return;
+    }
+    let store = KeyValueStore::global(cx);
+    cx.spawn(async move |cx| {
+        let mut value = value;
+        loop {
+            let scope = store.scoped(NAMESPACE);
+            let result = match &value {
+                Some(data) => scope.write(id.to_key_string(),data.clone()).await,
+                None => scope.delete(id.to_key_string()).await,
+            };
+            let next = cx.update(|cx| {
+                let pending = &mut cx.global_mut::<PendingPlans>().0;
+                if let Some(new) = pending.get(&id) && *new != value {
+                    return Some(new.clone());
+                }
+                pending.remove(&id);
+                if let Err(error) = result {
+                    log::error!("Failed to save workbench plan: {error}");
+                    if let Some(owner) = view.as_ref().and_then(|view| view.upgrade()) {
+                        owner.update(cx, |owner, cx| {
+                            owner.handle_thread_error(anyhow!("{}",ui::t("Could not save this plan. Keep the conversation open and try again.")),cx);
+                        });
+                    }
+                }
+                None
+            });
+            let Some(new) = next else { break; };
+            value = new;
+        }
+    }).detach();
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Step {
+    id: uuid::Uuid,
+    title: String,
+    dependencies: Vec<usize>,
+    remaining: Option<String>,
+    evidence: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WorkPlan {
+    agent: String,
+    folders: Vec<PathBuf>,
+    goal: bool,
+    objective: String,
+    steps: Vec<Step>,
+}
+
+impl WorkPlan {
+    fn valid(&self) -> bool {
+        if self.steps.len() > MAX_STEPS || self.objective.chars().count() > MAX_TITLE {
+            return false;
+        }
+        let mut ids = HashSet::default();
+        if self.steps.iter().any(|step| {
+            !ids.insert(step.id)
+                || step.title.trim().is_empty()
+                || step.title.chars().count() > MAX_TITLE
+                || step.dependencies.len() > self.steps.len()
+                || [&step.evidence, &step.remaining]
+                    .into_iter()
+                    .flatten()
+                    .any(|note| note.trim().is_empty() || note.chars().count() > MAX_NOTE)
+        }) {
+            return false;
+        }
+        // A dependency must already be resolved before including the step in
+        // the ordering. A cycle, self-reference or missing index cannot advance.
+        let mut resolved = HashSet::default();
+        while resolved.len() < self.steps.len() {
+            let before = resolved.len();
+            for (index, step) in self.steps.iter().enumerate() {
+                if step
+                    .dependencies
+                    .iter()
+                    .all(|required| resolved.contains(required))
+                {
+                    resolved.insert(index);
+                }
+            }
+            if resolved.len() == before {
+                return false;
+            }
+        }
+        self.steps
+            .iter()
+            .all(|step| step.evidence.is_none() || self.prerequisites_met(step))
+    }
+
+    fn prerequisites_met(&self, step: &Step) -> bool {
+        step.dependencies.iter().all(|index| {
+            self.steps
+                .get(*index)
+                .is_some_and(|required| required.evidence.is_some())
+        })
+    }
+
+    fn verified_count(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|step| step.evidence.is_some())
+            .count()
+    }
+
+    fn apply(
+        &mut self,
+        action: StepAction,
+        index: usize,
+        value: String,
+        dependencies: Vec<usize>,
+    ) -> bool {
+        if value.trim().is_empty() {
+            return false;
+        }
+        match action {
+            StepAction::Objective => self.objective = value,
+            StepAction::Edit => {
+                let step = Step {
+                    id: uuid::Uuid::new_v4(),
+                    title: value,
+                    dependencies,
+                    remaining: None,
+                    evidence: None,
+                };
+                if index == self.steps.len() {
+                    self.steps.push(step);
+                } else if let Some(existing) = self.steps.get_mut(index)
+                    && existing.evidence.is_none()
+                {
+                    *existing = Step {
+                        remaining: existing.remaining.take(),
+                        ..step
+                    };
+                } else {
+                    return false;
+                }
+            }
+            StepAction::Verify | StepAction::Revise => {
+                if !self
+                    .steps
+                    .get(index)
+                    .is_some_and(|step| step.evidence.is_none() && self.prerequisites_met(step))
+                {
+                    return false;
+                }
+                let Some(step) = self.steps.get_mut(index) else {
+                    return false;
+                };
+                if action == StepAction::Verify {
+                    step.evidence = Some(value);
+                    step.remaining = None;
+                } else {
+                    step.remaining = Some(value);
+                    step.id = uuid::Uuid::new_v4();
+                }
+            }
+        }
+        self.valid()
+    }
+
+    fn remove(&mut self, index: usize) -> bool {
+        if !self
+            .steps
+            .get(index)
+            .is_some_and(|step| step.evidence.is_none())
+        {
+            return false;
+        }
+        self.steps.remove(index);
+        for step in &mut self.steps {
+            step.dependencies.retain(|dependency| *dependency != index);
+            for dependency in &mut step.dependencies {
+                if *dependency > index {
+                    *dependency -= 1;
+                }
+            }
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+pub(in crate::conversation_view::thread_view) struct WorkPlanState {
+    plan: Option<WorkPlan>,
+    unavailable: bool,
+}
+
+impl WorkPlanState {
+    pub(in crate::conversation_view::thread_view) fn load(
+        id: ThreadId,
+        agent: &AgentId,
+        thread: &AcpThread,
+        cx: &App,
+    ) -> Self {
+        if thread.parent_session_id().is_some() {
+            return Self::default();
+        }
+        let plan = read_plan(id, cx).and_then(|raw| {
+            raw.map(|raw| serde_json::from_str::<WorkPlan>(&raw))
+                .transpose()
+                .map_err(Into::into)
+        });
+        match plan {
+            Ok(None) => Self::default(),
+            Ok(Some(plan)) if plan.valid() && Self::matches(&plan, agent, thread, cx) => Self {
+                plan: Some(plan),
+                unavailable: false,
+            },
+            _ => Self {
+                plan: None,
+                unavailable: true,
+            },
+        }
+    }
+
+    fn folders(thread: &AcpThread, cx: &App) -> Vec<PathBuf> {
+        thread
+            .work_dirs()
+            .cloned()
+            .unwrap_or_else(|| thread.project().read(cx).default_path_list(cx))
+            .paths()
+            .to_vec()
+    }
+
+    fn matches(plan: &WorkPlan, agent: &AgentId, thread: &AcpThread, cx: &App) -> bool {
+        plan.agent == agent.as_ref() && plan.folders == Self::folders(thread, cx)
+    }
+
+    pub(super) fn permits(&self, agent: &AgentId, thread: &AcpThread, cx: &App) -> bool {
+        !self.unavailable
+            && self
+                .plan
+                .as_ref()
+                .is_none_or(|plan| Self::matches(plan, agent, thread, cx))
+            && !thread.project().read(cx).is_shared()
+            && !project::trusted_worktrees::TrustedWorktrees::has_restricted_worktrees(
+                &thread.project().read(cx).worktree_store(),
+                cx,
+            )
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum StepAction {
+    Objective,
     Edit,
     Verify,
     Revise,
@@ -12,8 +306,8 @@ enum StepAction {
 
 struct StepDialog {
     view: WeakEntity<ThreadView>,
-    native: Entity<agent::Thread>,
     snapshot: WorkPlan,
+    generation: u64,
     index: usize,
     action: StepAction,
     editor: Entity<Editor>,
@@ -31,16 +325,28 @@ impl Focusable for StepDialog {
 }
 
 impl StepDialog {
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.snapshot.objective.is_empty()
+            && self.snapshot.steps.is_empty()
+            && let Some(view) = self.view.upgrade()
+        {
+            view.update(cx, |view, cx| {
+                if view.work_plan.plan.as_ref() == Some(&self.snapshot) {
+                    view.work_plan.plan = None;
+                    view.show_work_steps = false;
+                    cx.notify();
+                }
+            });
+        }
+        cx.emit(DismissEvent);
+    }
+
     fn confirm(&mut self, cx: &mut Context<Self>) {
         let value = self.editor.read(cx).text(cx);
-        let value = value.trim();
-        let limit = if self.action == StepAction::Edit {
-            300
-        } else {
-            2048
-        };
-        if value.is_empty() || value.chars().count() > limit {
-            self.error = Some(if self.action == StepAction::Edit {
+        let mut text = value.trim().to_owned();
+        let title = matches!(self.action, StepAction::Edit | StepAction::Objective);
+        if text.is_empty() || text.chars().count() > if title { MAX_TITLE } else { MAX_NOTE } {
+            self.error = Some(if title {
                 ui::t("Enter a step of up to 300 characters.")
             } else {
                 ui::t("Enter a note of up to 2048 characters.")
@@ -48,59 +354,42 @@ impl StepDialog {
             cx.notify();
             return;
         }
-
         let Some(view) = self.view.upgrade() else {
             cx.emit(DismissEvent);
             return;
         };
-        let view = view.read(cx);
-        if view.as_native_thread(cx).as_ref() != Some(&self.native)
-            || !view.can_run_work_action(cx)
-            || self.native.read(cx).work_plan() != Some(&self.snapshot)
-        {
-            self.error = Some(ui::t("Plan changed. Review it again."));
-            cx.notify();
-            return;
-        }
-        let verified = self.action == StepAction::Verify;
-        let attempt = self.snapshot.step_execution(self.index);
-        let mut text = value.to_owned();
-        if verified
-            && let Some((batch, session)) = attempt
-            && let Some(validation) = &self.validation
-        {
-            if view.verification_evidence(batch, session, cx).as_ref() != Some(validation) {
-                self.error = Some(ui::t("Verification expired. Review the latest result."));
-                cx.notify();
-                return;
+        let result = view.update(cx, |view, cx| {
+            if !view.can_run_work_action(cx)
+                || !view.owns_composer(cx)
+                || view.thread.read(cx).activity_generation() != self.generation
+                || view.work_plan.plan.as_ref() != Some(&self.snapshot)
+            {
+                return Err(ui::t("Plan changed. Review it again."));
             }
-            text.push('\n');
-            text.push_str(validation);
-        }
-        let success = self.native.update(cx, |thread, cx| match self.action {
-            StepAction::Edit => {
-                thread.edit_work_step(self.index, text, self.dependencies.clone(), cx)
-            }
-            StepAction::Verify | StepAction::Revise => {
-                let Some((batch, _)) = attempt else {
-                    return false;
-                };
-                if verified {
-                    thread.verify_work_step(self.index, batch, text, cx)
-                } else {
-                    thread.revise_unfinished_step(self.index, batch, text, cx)
+            if let Some(validation) = &self.validation {
+                if view.step_evidence(self.index, cx).as_ref() != Some(validation) {
+                    return Err(ui::t("Verification expired. Review the latest result."));
                 }
+                text.push('\n');
+                text.push_str(validation);
             }
+            let mut plan = self.snapshot.clone();
+            if !plan.apply(self.action, self.index, text, self.dependencies.clone()) {
+                return Err(if self.action == StepAction::Edit {
+                    ui::t("Steps cannot depend on each other in a cycle.")
+                } else {
+                    ui::t("Check the prerequisites and note length.")
+                });
+            }
+            view.save_work_plan(plan, cx);
+            Ok(())
         });
-        if success {
-            cx.emit(DismissEvent);
-        } else {
-            self.error = Some(if self.action == StepAction::Edit {
-                ui::t("Steps cannot depend on each other in a cycle.")
-            } else {
-                ui::t("Check the prerequisites and note length.")
-            });
-            cx.notify();
+        match result {
+            Ok(()) => cx.emit(DismissEvent),
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+            }
         }
     }
 }
@@ -108,6 +397,7 @@ impl StepDialog {
 impl Render for StepDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (title, placeholder, submit) = match self.action {
+            StepAction::Objective => (ui::t("Edit goal"), ui::t("Goal"), ui::t("Save")),
             StepAction::Edit => (ui::t("Plan step"), ui::t("Task"), ui::t("Save")),
             StepAction::Verify => (
                 ui::t("Verify step"),
@@ -115,7 +405,7 @@ impl Render for StepDialog {
                 ui::t("Mark verified"),
             ),
             StepAction::Revise => (
-                ui::t("Review changes before retrying"),
+                ui::t("Revise"),
                 ui::t("Unfinished work only"),
                 ui::t("Save"),
             ),
@@ -127,18 +417,25 @@ impl Render for StepDialog {
             .p_3()
             .gap_2()
             .key_context("WorkStepDialog")
-            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
+            .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| this.confirm(cx)))
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.cancel(cx)))
             .child(
-                Label::new(format!("{} · {}", title, self.index + 1))
-                    .weight(gpui::FontWeight::MEDIUM),
-            )
-            .when(self.action != StepAction::Edit, |dialog| {
-                dialog.when_some(self.snapshot.steps.get(self.index), |dialog, title| {
-                    dialog.child(Label::new(title.clone()).size(LabelSize::Small))
+                Label::new(if self.action == StepAction::Objective {
+                    title.to_owned()
+                } else {
+                    format!("{} · {}", title, self.index + 1)
                 })
-            })
+                .weight(gpui::FontWeight::MEDIUM),
+            )
+            .when(
+                matches!(self.action, StepAction::Verify | StepAction::Revise),
+                |dialog| {
+                    dialog.when_some(self.snapshot.steps.get(self.index), |dialog, title| {
+                        dialog.child(Label::new(title.title.clone()).size(LabelSize::Small))
+                    })
+                },
+            )
             .when_some(self.validation.clone(), |dialog, validation| {
                 dialog.child(
                     Label::new(validation)
@@ -191,7 +488,7 @@ impl Render for StepDialog {
                                                     ToggleState::Unselected
                                                 },
                                             )
-                                            .label(format!("{}. {title}", index + 1))
+                                            .label(format!("{}. {}", index + 1, title.title))
                                             .label_size(LabelSize::Small)
                                             .on_click(
                                                 cx.listener(
@@ -221,7 +518,7 @@ impl Render for StepDialog {
                     .gap_2()
                     .child(
                         Button::new("step-cancel", ui::t("Cancel"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                     )
                     .child(
                         Button::new("step-confirm", submit)
@@ -233,6 +530,90 @@ impl Render for StepDialog {
 }
 
 impl ThreadView {
+    pub(in crate::conversation_view) fn has_work_plan(&self) -> bool {
+        self.work_plan.plan.is_some() || self.work_plan.unavailable
+    }
+
+    pub(in crate::conversation_view::thread_view) fn start_work_plan(
+        &mut self,
+        goal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_run_work_action(cx) || !self.owns_composer(cx) || self.has_work_plan() {
+            return;
+        }
+        self.details = None;
+        self.show_work_steps = true;
+        self.work_plan.plan = Some(WorkPlan {
+            agent: self.agent_id.to_string(),
+            folders: WorkPlanState::folders(self.thread.read(cx), cx),
+            goal,
+            objective: String::new(),
+            steps: Vec::new(),
+        });
+        self.open_step_dialog(
+            0,
+            if goal {
+                StepAction::Objective
+            } else {
+                StepAction::Edit
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn save_work_plan(&mut self, plan: WorkPlan, cx: &mut Context<Self>) {
+        let value = match serde_json::to_string(&plan) {
+            Ok(value) => value,
+            Err(error) => {
+                self.handle_thread_error(anyhow!(error), cx);
+                return;
+            }
+        };
+        persist_plan(self.root_thread_id, Some(value), Some(cx.weak_entity()), cx);
+        self.checks.plan_changed();
+        self.work_plan.plan = Some(plan);
+        self.show_work_steps = true;
+        cx.notify();
+    }
+
+    pub(in crate::conversation_view::thread_view) fn review_targets(
+        &self,
+        cx: &App,
+    ) -> Vec<(usize, (String, String))> {
+        let Some(plan) = self.work_plan.plan.as_ref() else {
+            return Vec::new();
+        };
+        if !self.can_run_work_action(cx) {
+            return Vec::new();
+        }
+        let generation = self.thread.read(cx).activity_generation();
+        plan.steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step.evidence.is_none() && plan.prerequisites_met(step))
+            .map(|(index, step)| {
+                (
+                    index,
+                    (
+                        step.id.to_string(),
+                        format!("{}:{generation}", self.session_id),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    fn step_evidence(&self, index: usize, cx: &App) -> Option<String> {
+        let (_, (step, turn)) = self
+            .review_targets(cx)
+            .into_iter()
+            .find(|(target, _)| *target == index)?;
+        self.verification_evidence(&step, &turn, cx)
+    }
+
     fn open_step_dialog(
         &mut self,
         index: usize,
@@ -240,26 +621,26 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_run_work_action(cx) {
+        if !self.can_run_work_action(cx) || !self.owns_composer(cx) {
             return;
         }
-        let Some(native) = self.as_native_thread(cx) else {
+        let Some(snapshot) = self.work_plan.plan.clone() else {
             return;
         };
-        let Some(snapshot) = native.read(cx).work_plan().cloned() else {
-            return;
+        let validation = if action == StepAction::Verify {
+            self.step_evidence(index, cx)
+        } else {
+            None
         };
-        let validation = snapshot.step_execution(index).and_then(|(batch, session)| {
-            if action == StepAction::Verify {
-                self.verification_evidence(batch, session, cx)
-            } else {
-                None
-            }
-        });
+        let generation = self.thread.read(cx).activity_generation();
         let dependencies = if index == snapshot.steps.len() {
             index.checked_sub(1).into_iter().collect()
         } else {
-            snapshot.dependencies(index).to_vec()
+            snapshot
+                .steps
+                .get(index)
+                .map(|step| step.dependencies.clone())
+                .unwrap_or_default()
         };
         let view = cx.weak_entity();
         self.show_work_steps = true;
@@ -268,17 +649,26 @@ impl ThreadView {
                 workspace.toggle_modal(window, cx, |window, cx| {
                     let editor = cx.new(|cx| {
                         let mut editor = Editor::single_line(window, cx);
-                        if action == StepAction::Edit
-                            && let Some(step) = snapshot.steps.get(index)
-                        {
-                            editor.set_text(step.clone(), window, cx);
+                        let initial = match action {
+                            StepAction::Objective => Some(snapshot.objective.clone()),
+                            StepAction::Edit => {
+                                snapshot.steps.get(index).map(|step| step.title.clone())
+                            }
+                            StepAction::Revise => snapshot
+                                .steps
+                                .get(index)
+                                .and_then(|step| step.remaining.clone()),
+                            StepAction::Verify => None,
+                        };
+                        if let Some(text) = initial {
+                            editor.set_text(text, window, cx);
                         }
                         editor
                     });
                     StepDialog {
                         view,
-                        native,
                         snapshot,
+                        generation,
                         index,
                         action,
                         editor,
@@ -292,65 +682,99 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn run_approved_plan(
-        &mut self,
-        snapshot: &WorkPlan,
-        renew_budget: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.can_run_work_action(cx) || !self.message_editor.read(cx).is_empty(cx) {
+    fn clear_work_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_run_work_action(cx) || !self.owns_composer(cx) {
             return;
         }
-        let Some(connection) = self.as_native_connection(cx) else {
+        let Some(snapshot) = self.work_plan.plan.clone() else {
             return;
         };
-        let task = match connection.execute_plan_batch(&self.thread, snapshot, renew_budget, cx) {
-            Ok(task) => task,
-            Err(error) => {
-                self.handle_thread_error(error, cx);
+        let confirm = (!snapshot.steps.is_empty() || !snapshot.objective.is_empty()).then(|| {
+            window.prompt(
+                gpui::PromptLevel::Warning,
+                ui::t("Clear this plan?"),
+                Some(ui::t(
+                    "This removes the steps and your verification notes from this conversation.",
+                )),
+                &[
+                    gpui::PromptButton::cancel(ui::t("Cancel")),
+                    gpui::PromptButton::new(ui::t("Clear plan")),
+                ],
+                cx,
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            if let Some(confirm) = confirm
+                && !matches!(confirm.await, Ok(1))
+            {
                 return;
             }
-        };
-        self.show_work_steps = true;
-        self.thread_error.take();
-        let parent = self.thread.downgrade();
-        cx.spawn(async move |this, cx| {
-            if let Err(error) = task.await {
-                this.update(cx, |this, cx| {
-                    if parent == this.thread {
-                        this.handle_thread_error(error, cx);
-                    }
-                })
-                .log_err();
-            }
+            this.update(cx, |this, cx| {
+                if this.work_plan.plan.as_ref() == Some(&snapshot)
+                    && this.can_run_work_action(cx)
+                    && this.owns_composer(cx)
+                {
+                    this.checks.plan_changed();
+                    this.work_plan.plan = None;
+                    persist_plan(this.root_thread_id, None, Some(cx.weak_entity()), cx);
+                    this.show_work_steps = false;
+                    cx.notify();
+                }
+            })
+            .log_err();
         })
         .detach();
-        cx.notify();
+    }
+
+    fn draft_step(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_run_work_action(cx)
+            || !self.owns_composer(cx)
+            || !self.message_editor.read(cx).is_empty(cx)
+        {
+            return;
+        }
+        let Some(plan) = self.work_plan.plan.as_ref() else {
+            return;
+        };
+        let Some(step) = plan.steps.get(index) else {
+            return;
+        };
+        if step.evidence.is_some() || !plan.prerequisites_met(step) {
+            return;
+        }
+        let draft = [
+            Some(plan.objective.as_str()),
+            Some(step.title.as_str()),
+            step.remaining.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|value| !value.is_empty())
+        .join("\n\n");
+        self.message_editor
+            .update(cx, |editor, cx| editor.insert_text(&draft, window, cx));
+        self.message_editor.focus_handle(cx).focus(window, cx);
     }
 
     fn render_work_step(
         &self,
         index: usize,
-        title: &str,
+        step: &Step,
         plan: &WorkPlan,
         idle: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let state = plan.step_state(index);
-        let (label, color) = step_label(state);
-        let dependencies = plan
-            .dependencies(index)
-            .iter()
-            .map(|index| index + 1)
-            .join(", ");
-        let review =
-            idle && matches!(
-                state,
-                WorkStepState::Review | WorkStepState::Failed | WorkStepState::Unknown
-            ) && plan
-                .dependencies(index)
-                .iter()
-                .all(|required| plan.step_state(*required) == WorkStepState::Verified);
+        let verified = step.evidence.is_some();
+        let ready = !verified && plan.prerequisites_met(step);
+        let (label, color) = if verified {
+            (ui::t("Verified by you"), Color::Success)
+        } else if ready {
+            (ui::t("Ready"), Color::Accent)
+        } else {
+            (ui::t("Blocked"), Color::Muted)
+        };
+        let dependencies = step.dependencies.iter().map(|index| index + 1).join(", ");
+        let id = step.id;
         v_flex()
             .w_full()
             .min_w_0()
@@ -363,26 +787,18 @@ impl ThreadView {
                     .gap_1()
                     .items_start()
                     .child(
-                        h_flex()
-                            .flex_none()
-                            .justify_center()
-                            .rounded_full()
-                            .size_5()
-                            .bg(color.color(cx).opacity(0.12))
-                            .child(
-                                Label::new((index + 1).to_string())
-                                    .size(LabelSize::Small)
-                                    .color(color),
-                            ),
+                        Label::new((index + 1).to_string())
+                            .color(color)
+                            .size(LabelSize::Small),
                     )
                     .child(
                         div().flex_1().min_w_0().child(
-                            Label::new(title.to_owned())
+                            Label::new(step.title.clone())
                                 .size(LabelSize::Small)
                                 .weight(gpui::FontWeight::MEDIUM),
                         ),
                     )
-                    .when(idle && plan.phase == WorkPhase::Planning, |row| {
+                    .when(idle && !verified, |row| {
                         row.child(
                             IconButton::new(("edit-step", index), IconName::Pencil)
                                 .icon_size(IconSize::Small)
@@ -397,11 +813,12 @@ impl ThreadView {
                                 .tooltip(Tooltip::text(ui::t("Remove step")))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if this.can_run_work_action(cx)
-                                        && let Some(thread) = this.as_native_thread(cx)
+                                        && this.owns_composer(cx)
+                                        && let Some(mut plan) = this.work_plan.plan.clone()
+                                        && plan.steps.get(index).is_some_and(|step| step.id == id)
+                                        && plan.remove(index)
                                     {
-                                        thread.update(cx, |thread, cx| {
-                                            thread.remove_work_step(index, cx)
-                                        });
+                                        this.save_work_plan(plan, cx)
                                     }
                                 })),
                         )
@@ -419,12 +836,22 @@ impl ThreadView {
                                 .color(Color::Muted),
                         )
                     })
-                    .when(review, |row| {
+                    .when(idle && ready, |row| {
                         row.child(div().flex_1())
+                            .child(
+                                Button::new(("draft-step", index), ui::t("Create draft"))
+                                    .disabled(!self.message_editor.read(cx).is_empty(cx))
+                                    .label_size(LabelSize::Small)
+                                    .tooltip(Tooltip::text(ui::t(
+                                        "Copy this step into the empty composer for review.",
+                                    )))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.draft_step(index, window, cx)
+                                    })),
+                            )
                             .child(
                                 Button::new(("revise-step", index), ui::t("Revise"))
                                     .label_size(LabelSize::Small)
-                                    .tooltip(Tooltip::text(ui::t("Review changes before retrying")))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_step_dialog(index, StepAction::Revise, window, cx)
                                     })),
@@ -439,63 +866,17 @@ impl ThreadView {
                             )
                     }),
             )
-            .when_some(plan.remaining(index), |row, text| {
+            .when_some(step.remaining.as_deref(), |row, text| {
                 row.child(
                     Label::new(format!("{} · {text}", ui::t("Unfinished work only")))
                         .size(LabelSize::Small),
                 )
             })
-            .when_some(plan.evidence(index), |row, text| {
+            .when_some(step.evidence.as_deref(), |row, text| {
                 row.child(
                     Label::new(format!("{} · {text}", ui::t("User verification")))
                         .size(LabelSize::Small)
                         .color(Color::Muted),
-                )
-            })
-            .when(plan.step_execution(index).is_some(), |row| {
-                row.child(
-                    h_flex().flex_wrap().gap_1().children(
-                        plan.step_history(index)
-                            .enumerate()
-                            .filter(|(_, (_, session, _))| !session.is_empty())
-                            .map(|(number, (batch, session, state))| {
-                                let session = acp_v2::SessionId::new(session.to_owned());
-                                let short_batch = batch.chars().take(8).collect::<String>();
-                                let tooltip = format!(
-                                    "{} · {}\n{batch}\n{session}",
-                                    ui::t("Open subagent"),
-                                    step_label(state).0
-                                );
-                                Button::new(format!("work-step-{index}-{number}"), short_batch)
-                                    .label_size(LabelSize::Small)
-                                    .start_icon(
-                                        Icon::new(IconName::ArrowUpRight)
-                                            .size(IconSize::XSmall)
-                                            .color(step_label(state).1),
-                                    )
-                                    .tooltip(Tooltip::text(tooltip))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let parent = this.thread.read(cx).session_id().clone();
-                                        this.server_view
-                                            .update(cx, |server, cx| {
-                                                if server.thread_view(&session).is_some() {
-                                                    server.navigate_to_thread(
-                                                        session.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                } else {
-                                                    server.load_subagent_session(
-                                                        session.clone(),
-                                                        parent,
-                                                        cx,
-                                                    );
-                                                }
-                                            })
-                                            .log_err();
-                                    }))
-                            }),
-                    ),
                 )
             })
     }
@@ -504,39 +885,34 @@ impl ThreadView {
         &self,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let native = self.as_native_thread(cx)?;
-        let thread = native.read(cx);
-        let plan = thread.work_plan()?;
-        let title = match plan.phase {
-            WorkPhase::Planning if plan.persistent => ui::t("Goal · Read-only"),
-            WorkPhase::Planning => ui::t("Plan · Read-only"),
-            WorkPhase::Running => ui::t("Executing plan"),
-            WorkPhase::Paused => ui::t("Paused"),
-            WorkPhase::Review if plan.completed() => ui::t("Verified by you"),
-            WorkPhase::Review => ui::t("Awaiting verification"),
-        };
+        if self.work_plan.unavailable
+            || (self.work_plan.plan.is_some()
+                && !self
+                    .work_plan
+                    .permits(&self.agent_id, self.thread.read(cx), cx))
+        {
+            return Some(
+                div()
+                    .px_3()
+                    .child(
+                        Label::new(ui::t(
+                            "This plan is unavailable. Its saved copy has been kept.",
+                        ))
+                        .color(Color::Warning)
+                        .size(LabelSize::Small),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let plan = self.work_plan.plan.as_ref()?;
         let idle = self.can_run_work_action(cx);
-        let ready = plan.ready_steps();
-        let supported = ready.is_empty() || thread.can_delegate_plan(cx);
-        let renew_budget = thread.plan_budget_exhausted();
-        let label = if renew_budget {
-            ui::t("Renew budget and run")
-        } else if plan.phase == WorkPhase::Planning {
-            ui::t("Approve and run")
+        let title = if plan.goal {
+            ui::t("Goal")
         } else {
-            ui::t("Continue")
+            ui::t("Plan")
         };
-        let hint = if plan.objective.is_empty() {
-            ui::t("Describe the task below to draft a plan.")
-        } else if !supported {
-            ui::t("Subagents unavailable for this plan")
-        } else if renew_budget && !ready.is_empty() {
-            ui::t("Goal budget reached. Review progress before resuming.")
-        } else if ready.len() > 1 {
-            ui::t("Parallel steps share this workspace. Check for overlapping changes.")
-        } else {
-            &plan.objective
-        };
+        let count = plan.steps.len();
+        let verified = plan.verified_count();
         Some(
             v_flex()
                 .id("work-plan")
@@ -561,59 +937,63 @@ impl ThreadView {
                                 .size(IconSize::Small)
                                 .color(Color::Accent),
                         )
-                        .child(Label::new(title).weight(gpui::FontWeight::MEDIUM))
+                        .child(
+                            Button::new("work-steps", format!("{title} · {verified}/{count}"))
+                                .start_icon(
+                                    Icon::new(if self.show_work_steps {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size(IconSize::XSmall),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_work_steps = !this.show_work_steps;
+                                    cx.notify();
+                                })),
+                        )
                         .child(div().flex_1())
-                        .when(plan.phase == WorkPhase::Running, |row| {
-                            row.child(
-                                Button::new("pause-goal", ui::t("Pause"))
-                                    .label_size(LabelSize::Small)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.cancel_generation(cx)),
-                                    ),
-                            )
-                        })
-                        .when(!ready.is_empty(), |row| {
-                            let snapshot = plan.clone();
-                            row.child(
-                                Button::new(
-                                    "execute-plan",
-                                    format!(
-                                        "{label} · {}",
-                                        ready.iter().map(|index| index + 1).join(", ")
-                                    ),
-                                )
-                                .label_size(LabelSize::Small)
-                                .style(ButtonStyle::Tinted(TintColor::Accent))
-                                .disabled(
-                                    !idle
-                                        || !supported
-                                        || !self.message_editor.read(cx).is_empty(cx),
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.run_approved_plan(&snapshot, renew_budget, cx)
-                                    },
-                                )),
-                            )
-                        })
                         .when(idle, |row| {
                             row.child(
+                                IconButton::new("edit-goal", IconName::Pencil)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text(ui::t("Edit goal")))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_step_dialog(0, StepAction::Objective, window, cx)
+                                    })),
+                            )
+                            .when(count < MAX_STEPS, |row| {
+                                row.child(
+                                    IconButton::new("add-step", IconName::Plus)
+                                        .tooltip(Tooltip::text(ui::t("Add step")))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_step_dialog(
+                                                count,
+                                                StepAction::Edit,
+                                                window,
+                                                cx,
+                                            )
+                                        })),
+                                )
+                            })
+                            .child(
                                 IconButton::new("clear-plan", IconName::Close)
                                     .icon_size(IconSize::Small)
-                                    .tooltip(Tooltip::text(ui::t("Clear plan and leave this mode")))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.can_run_work_action(cx)
-                                            && let Some(native) = this.as_native_thread(cx)
-                                        {
-                                            native.update(cx, |thread, cx| thread.clear_plan(cx));
-                                            this.show_work_steps = false;
-                                            cx.notify();
-                                        }
+                                    .tooltip(Tooltip::text(ui::t("Clear plan")))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.clear_work_plan(window, cx)
                                     })),
                             )
                         }),
                 )
-                .when(!plan.steps.is_empty(), |panel| {
+                .when(!plan.objective.is_empty(), |panel| {
+                    panel.child(
+                        Label::new(plan.objective.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                })
+                .when(count > 0, |panel| {
                     panel.child(
                         div()
                             .w_full()
@@ -625,92 +1005,14 @@ impl ThreadView {
                                     .h_full()
                                     .rounded_full()
                                     .bg(cx.theme().status().success)
-                                    .w(relative(
-                                        plan.verified_count() as f32 / plan.steps.len() as f32,
-                                    )),
-                            ),
-                    )
-                })
-                .child(
-                    Label::new(hint.to_owned())
-                        .size(LabelSize::Small)
-                        .when(supported && ready.len() <= 1 && !renew_budget, |label| {
-                            label.truncate()
-                        })
-                        .color(if supported && ready.len() <= 1 {
-                            Color::Muted
-                        } else {
-                            Color::Warning
-                        }),
-                )
-                .when(!plan.objective.is_empty(), |panel| {
-                    panel.child(
-                        h_flex()
-                            .gap_1()
-                            .flex_wrap()
-                            .child(
-                                Button::new(
-                                    "work-steps",
-                                    format!(
-                                        "{} {}/{}",
-                                        ui::t("Steps"),
-                                        plan.verified_count(),
-                                        plan.steps.len()
-                                    ),
-                                )
-                                .label_size(LabelSize::Small)
-                                .start_icon(
-                                    Icon::new(if self.show_work_steps {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .size(IconSize::Small),
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.show_work_steps = !this.show_work_steps;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .when(
-                                idle && plan.phase == WorkPhase::Planning
-                                    && plan.steps.len() < WorkPlan::MAX_STEPS,
-                                |row| {
-                                    let index = plan.steps.len();
-                                    row.child(
-                                        IconButton::new("add-step", IconName::Plus)
-                                            .tooltip(Tooltip::text(ui::t("Add step")))
-                                            .icon_size(IconSize::Small)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_step_dialog(
-                                                    index,
-                                                    StepAction::Edit,
-                                                    window,
-                                                    cx,
-                                                )
-                                            })),
-                                    )
-                                },
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                Label::new(format!(
-                                    "{} / {} · {}",
-                                    plan.requests,
-                                    WorkPlan::REQUEST_LIMIT,
-                                    ui::t("250k tokens · 30 min")
-                                ))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
+                                    .w(relative(verified as f32 / count as f32)),
                             ),
                     )
                 })
                 .when(self.show_work_steps, |panel| {
                     panel.children(
-                        plan.steps.iter().enumerate().map(|(index, title)| {
-                            self.render_work_step(index, title, plan, idle, cx)
+                        plan.steps.iter().enumerate().map(|(index, step)| {
+                            self.render_work_step(index, step, plan, idle, cx)
                         }),
                     )
                 })
@@ -719,14 +1021,221 @@ impl ThreadView {
     }
 }
 
-fn step_label(state: WorkStepState) -> (&'static str, Color) {
-    match state {
-        WorkStepState::Blocked => (ui::t("Blocked"), Color::Muted),
-        WorkStepState::Ready => (ui::t("Ready"), Color::Accent),
-        WorkStepState::Running => (ui::t("Running"), Color::Accent),
-        WorkStepState::Review => (ui::t("Awaiting verification"), Color::Warning),
-        WorkStepState::Unknown => (ui::t("Result unknown"), Color::Warning),
-        WorkStepState::Failed => (ui::t("Failed"), Color::Error),
-        WorkStepState::Verified => (ui::t("Verified by you"), Color::Success),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conversation_view::tests::{
+        StubAgentServer, active_thread, add_to_workspace_with_size, init_test,
+        setup_conversation_view_with_initial_content_opt,
+    };
+    use gpui::TestAppContext;
+
+    fn manual_plan() -> WorkPlan {
+        WorkPlan {
+            agent: "runtime".into(),
+            folders: vec![PathBuf::from("project")],
+            goal: true,
+            objective: "Verify startup".into(),
+            steps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn work_plan_requires_verified_dependencies_and_rejects_cycles() {
+        let mut plan = manual_plan();
+        assert!(plan.apply(StepAction::Edit, 0, "inspect file".into(), vec![]));
+        assert!(plan.apply(StepAction::Edit, 1, "check".into(), vec![0]));
+        for (index, dependencies) in [(0, vec![1]), (1, vec![1]), (1, vec![2])] {
+            assert!(
+                !plan
+                    .clone()
+                    .apply(StepAction::Edit, index, "invalid".into(), dependencies)
+            );
+        }
+        assert!(
+            !plan
+                .clone()
+                .apply(StepAction::Verify, 1, "blocked".into(), vec![])
+        );
+        assert!(
+            !plan
+                .clone()
+                .apply(StepAction::Verify, 0, "  ".into(), vec![])
+        );
+        assert!(
+            !plan
+                .clone()
+                .apply(StepAction::Verify, 0, "u".repeat(MAX_NOTE + 1), vec![])
+        );
+        let mut removed = plan.clone();
+        assert!(removed.remove(0));
+        assert!(
+            removed
+                .steps
+                .first()
+                .expect("retained step")
+                .dependencies
+                .is_empty()
+        );
+        let previous = plan.steps.first().expect("step").id;
+        assert!(plan.apply(StepAction::Revise, 0, "need unit test".into(), vec![]));
+        assert_ne!(plan.steps.first().expect("updated step").id, previous);
+        assert_eq!(
+            plan.steps.first().expect("step").remaining.as_deref(),
+            Some("need unit test")
+        );
+        assert!(plan.apply(StepAction::Verify, 0, "five tests passed".into(), vec![]));
+        assert!(!plan.remove(0));
+        assert!(plan.apply(StepAction::Verify, 1, "verified startup".into(), vec![]));
+        assert_eq!(plan.verified_count(), 2);
+        let json = serde_json::to_string(&plan).expect("saved plan");
+        assert_eq!(
+            serde_json::from_str::<WorkPlan>(&json).expect("restored plan"),
+            plan
+        );
+    }
+
+    #[gpui::test]
+    async fn test_work_plan_lifecycle_and_permissions(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation, cx) = setup_conversation_view_with_initial_content_opt(
+            StubAgentServer::default_response(),
+            None,
+            true,
+            cx,
+        )
+        .await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let workspace = view.read_with(cx, |view, _| view.workspace.upgrade().expect("workspace"));
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.can_run_work_action(cx));
+            view.message_editor
+                .update(cx, |editor, cx| editor.set_text("/goal", window, cx));
+            view.send(window, cx);
+            assert!(view.message_editor.read(cx).is_empty(cx));
+        });
+        cx.run_until_parked();
+        let dialog = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<StepDialog>(cx)
+                .expect("goal dialog")
+        });
+        dialog.update_in(cx, |dialog, window, cx| {
+            dialog
+                .editor
+                .update(cx, |editor, cx| editor.set_text("Smoke test", window, cx));
+            dialog.confirm(cx);
+        });
+        cx.run_until_parked();
+        let id = view.update_in(cx, |view, window, cx| {
+            let mut plan = view.work_plan.plan.clone().expect("saved plan");
+            assert_eq!(plan.objective, "Smoke test");
+            assert!(plan.goal);
+            assert!(plan.apply(StepAction::Edit, 0, "Inspect the status".into(), vec![]));
+            assert!(plan.apply(StepAction::Edit, 1, "Verify".into(), vec![0]));
+            view.save_work_plan(plan.clone(), cx);
+            view.draft_step(1, window, cx);
+            assert!(view.message_editor.read(cx).is_empty(cx));
+            view.draft_step(0, window, cx);
+            assert_eq!(
+                view.message_editor.read(cx).text(cx),
+                "Smoke test\n\nInspect the status"
+            );
+            assert_eq!(
+                view.review_targets(cx)
+                    .into_iter()
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>(),
+                vec![0]
+            );
+            assert!(plan.apply(StepAction::Verify, 0, "confirmed in IDE".into(), vec![]));
+            view.save_work_plan(plan.clone(), cx);
+            let thread = view.thread.read(cx);
+            assert!(thread.entries().is_empty() && thread.latest_submission_id().is_none());
+            assert!(thread.subagents().next().is_none());
+            let immediate = WorkPlanState::load(view.root_thread_id, &view.agent_id, thread, cx);
+            assert_eq!(immediate.plan, Some(plan));
+            view.root_thread_id
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            let thread = view.thread.read(cx);
+            assert!(has_work_plan(id, cx));
+            let restored = WorkPlanState::load(id, &view.agent_id, thread, cx);
+            let plan = restored.plan.expect("restore by owner");
+            assert_eq!(plan.verified_count(), 1);
+            assert_eq!(
+                plan.steps.first().expect("first").evidence.as_deref(),
+                Some("confirmed in IDE")
+            );
+            assert_eq!(plan.steps.last().expect("next").dependencies, vec![0]);
+            assert!(WorkPlanState::load(id, &"other".into(), thread, cx).unavailable);
+            assert!(!has_work_plan(ThreadId::new(), cx));
+            assert!(thread.entries().is_empty());
+            view.open_step_dialog(1, StepAction::Verify, window, cx);
+        });
+        cx.run_until_parked();
+        let dialog = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<StepDialog>(cx)
+                .expect("verification dialog")
+        });
+        view.update(cx, |view, cx| {
+            view.message_editor
+                .update(cx, |editor, cx| editor.set_read_only(true, cx));
+            assert!(!view.can_run_work_action(cx));
+        });
+        dialog.update_in(cx, |dialog, window, cx| {
+            dialog
+                .editor
+                .update(cx, |editor, cx| editor.set_text("expired", window, cx));
+            dialog.confirm(cx);
+            assert_eq!(dialog.error, Some(ui::t("Plan changed. Review it again.")));
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.work_plan
+                    .plan
+                    .as_ref()
+                    .expect("original")
+                    .verified_count(),
+                1
+            );
+            assert!(view.thread.read(cx).entries().is_empty());
+        });
+        cx.update(|_, cx| forget_work_plan(id, cx));
+        cx.run_until_parked();
+        cx.read(|cx| assert!(!has_work_plan(id, cx)));
+    }
+
+    #[gpui::test]
+    async fn corrupt_work_plan_cannot_be_overwritten_by_a_new_plan(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation, cx) = setup_conversation_view_with_initial_content_opt(
+            StubAgentServer::default_response(),
+            None,
+            true,
+            cx,
+        )
+        .await;
+        let view = active_thread(&conversation, cx);
+        view.update(cx, |view, cx| {
+            let id = view.root_thread_id;
+            persist_plan(id, Some("{broken".into()), None, cx);
+            let state = WorkPlanState::load(id, &view.agent_id, view.thread.read(cx), cx);
+            assert!(state.unavailable && state.plan.is_none());
+            assert!(!state.permits(&view.agent_id, view.thread.read(cx), cx));
+            assert!(has_work_plan(id, cx));
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                read_plan(view.root_thread_id, cx)
+                    .expect("raw plan")
+                    .as_deref(),
+                Some("{broken")
+            )
+        });
     }
 }

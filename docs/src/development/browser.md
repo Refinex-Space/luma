@@ -37,7 +37,7 @@ The helper uses [Chromium offscreen rendering](https://www.electronjs.org/docs/l
 
 ```sh
 cargo test --locked -p browser_ui --lib
-cargo test --locked -p agent -p agent_ui --lib browser
+cargo test --locked -p ide_ai -p agent_ui --lib browser
 node script/check-i18n.mjs
 ./script/check-keymaps
 ```

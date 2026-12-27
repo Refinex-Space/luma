@@ -48,6 +48,21 @@ pub(super) struct Checks {
     result: Option<CheckResult>,
 }
 
+impl Checks {
+    pub(super) fn plan_changed(&mut self) {
+        self.selected_step = None;
+        if self.task.is_some()
+            || self
+                .result
+                .as_ref()
+                .is_some_and(|result| result.step.is_some())
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.result = None;
+        }
+    }
+}
+
 #[derive(PartialEq)]
 struct Revision {
     trees: Vec<(gpui::EntityId, usize)>,
@@ -80,16 +95,10 @@ struct CheckResult {
 }
 
 impl CheckResult {
-    fn belongs_to(
-        &self,
-        batch_id: &str,
-        worker_session_id: &str,
-        generation: u64,
-        revision: &Revision,
-    ) -> bool {
+    fn belongs_to(&self, step_id: &str, turn: &str, generation: u64, revision: &Revision) -> bool {
         self.step
             .as_ref()
-            .is_some_and(|(batch, worker)| batch == batch_id && worker == worker_session_id)
+            .is_some_and(|(step, session)| step == step_id && session == turn)
             && self.generation == generation
             && &self.revision == revision
             && self.image.as_ref().is_some_and(|image| image.is_file())
@@ -267,24 +276,6 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn review_targets(&self, cx: &App) -> Vec<(usize, (String, String))> {
-        self.as_native_thread(cx)
-            .and_then(|native| {
-                let plan = native.read(cx).work_plan()?;
-                Some(
-                    (0..plan.steps.len())
-                        .filter(|index| plan.step_state(*index) == agent::WorkStepState::Review)
-                        .filter_map(|index| {
-                            plan.step_execution(index).map(|(batch, session)| {
-                                (index, (batch.to_owned(), session.to_owned()))
-                            })
-                        })
-                        .collect(),
-                )
-            })
-            .unwrap_or_default()
-    }
-
     fn run_browser_check(&mut self, cx: &mut Context<Self>) {
         if self.checks.task.is_some() || !self.browser_available(cx) {
             return;
@@ -353,15 +344,15 @@ impl ThreadView {
 
     pub(super) fn verification_evidence(
         &self,
-        batch_id: &str,
-        worker_session_id: &str,
+        step_id: &str,
+        turn: &str,
         cx: &App,
     ) -> Option<String> {
         let result = self.checks.result.as_ref()?;
         if !self.browser_available(cx)
             || !result.belongs_to(
-                batch_id,
-                worker_session_id,
+                step_id,
+                turn,
                 self.checks.generation,
                 &Revision::capture(self.thread.read(cx).project().read(cx), cx),
             )

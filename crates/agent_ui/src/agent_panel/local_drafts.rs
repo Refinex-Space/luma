@@ -171,7 +171,7 @@ impl AgentPanel {
             {
                 continue;
             }
-            let thread = self.create_agent_thread_with_server(
+            let Some(thread) = self.create_agent_thread_with_server(
                 draft.agent.clone(),
                 None,
                 Some(*id),
@@ -181,11 +181,12 @@ impl AgentPanel {
                     blocks: draft.blocks.to_vec(),
                     auto_submit: false,
                 }),
-                None,
                 AgentThreadSource::Handoff,
                 window,
                 cx,
-            );
+            ) else {
+                continue;
+            };
             let view = thread.conversation_view;
             if self.draft_thread.is_none() && serialized.new_draft_thread_id == Some(*id) {
                 self.observe_draft_editor(&view, cx);

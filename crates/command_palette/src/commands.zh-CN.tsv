@@ -482,7 +482,7 @@ LineDown	向下一行
 LineUp	向上一行
 LoadThreadFromClipboard	从剪贴板加载会话
 LogoutAgent	退出智能体登录
-ManageProfiles	管理配置文件
+ManageProfiles	打开智能体设置
 ManageSkills	管理技能
 MergeAllWindows	合并所有窗口
 Minimize	最小化
@@ -1014,7 +1014,7 @@ ToggleOutline	切换大纲
 TogglePinTab	切换标签页固定状态
 TogglePreview	切换预览
 TogglePreviewTab	切换预览标签页
-ToggleProfileSelector	切换配置文件选择器
+ToggleProfileSelector	选择会话模式
 ToggleProjectBookmarks	切换项目书签
 ToggleProjectSymbols	切换项目符号
 ToggleReadOnlyFile	切换文件只读状态
@@ -1126,7 +1126,7 @@ MoveUpByLines	向上移动指定行数
 NewCenterTerminal	在中央窗格中新建终端
 NewExternalAgentThread	新建外部智能体会话
 NewFileSplit	在拆分窗格中新建文件
-NewNativeAgentThreadFromSummary	根据摘要新建内置智能体会话
+OpenLegacyHistory	打开旧版只读会话
 OpenAtCommit	打开指定提交版本
 OpenBrowser	打开浏览器
 OpenChannelNotesById	按 ID 打开频道笔记

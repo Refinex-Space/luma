@@ -6,7 +6,6 @@ mod resource;
 #[cfg(all(test, target_os = "macos", feature = "e2e"))]
 mod visual;
 
-use agent::browser::trusted_project;
 use agent_ui::resources::{Call, Target, register_browser_opener};
 use anyhow::{Context as _, Result, ensure};
 use controls::{Layout, PageHistory};
@@ -17,6 +16,7 @@ use gpui::{
     Bounds, ClipboardItem, Entity, EventEmitter, FocusHandle, Focusable, Point, PromptLevel,
     Render, RenderImage, Task, WeakEntity, actions,
 };
+use ide_ai::browser::trusted_project;
 use resource::SharedPage;
 use serde_json::{Value, json};
 use std::{
@@ -78,7 +78,7 @@ pub fn init(cx: &mut App) {
 
 fn open_preview(target: Target, call: Call, url: String, cx: &mut App) -> Task<Result<Value>> {
     cx.spawn(async move |cx| {
-        let request = agent::browser::validated_request("open", call.arguments.clone())?;
+        let request = ide_ai::browser::validated_request("open", call.arguments.clone())?;
         ensure!(
             request["url"] == url && target.thread_id() == call.thread,
             "restricted"

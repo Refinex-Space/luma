@@ -43,12 +43,7 @@ The implementations are highly platform-specific:
   AppContainer-based process isolation API in recent Windows 11 builds. Windows
   10 is not supported.
 
-Though not defined in this crate, the default grants provided by the Zed agent is:
-- read-only access to all files
-- read/write access to current project directories
-  - read-only access to any Git metadata, including those in project directories
-- read/write access to an isolated tempdir, cleared between terminals
-  - on MacOS, this is set via the `$TMPDIR` variable and is not at `/tmp`
+The caller supplies the policy for each invocation. The sandbox does not grant access based on saved chat settings.
 
 ## Architecture
 
@@ -106,7 +101,7 @@ Consider the following case:
 
 ```mermaid
 sequenceDiagram
-    participant Agent as Zed Agent
+    participant Agent as Example caller
     participant S1 as Subagent 1 swapper
     participant S2 as Subagent 2 writer
     participant Zed as Zed path validation
@@ -357,9 +352,7 @@ mixture of Codex and Chromium's rules.
 Some of the denied services are somewhat questionable (i.e.
 `com.apple.FontObjectsServer`) - there are legitimate uses for an application to
 use this, but on the other hand, fonts can contain executable code, and have
-historically been exploited to achieve RCE. Given that, in the Zed agent, it is
-easy to opt-out of the sandbox, denying seems like a good choice. But we may
-want to revisit this.
+historically been exploited to achieve RCE. Denying these services limits the exposure of processes running under this policy.
 
 ## Code design
 

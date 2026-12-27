@@ -1,7 +1,6 @@
 use std::{ops::Range, sync::Arc};
 
 use acp_thread::{AcpThread, AgentThreadEntry, AssistantMessageChunk, ToolCall};
-use agent::ThreadStore;
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::AgentSettings;
 use collections::{HashMap, HashSet};
@@ -13,6 +12,7 @@ use gpui::{
     AnyEntity, App, AppContext as _, Corners, Entity, EntityId, EventEmitter, FocusHandle,
     Focusable, ScrollHandle, TextStyleRefinement, WeakEntity, Window,
 };
+use ide_ai::ThreadStore;
 use language::language_settings::SoftWrap;
 use multi_buffer::MultiBuffer;
 use project::{AgentId, Project, project_settings::DiagnosticSeverity};

@@ -4,7 +4,6 @@ use ui::{ContextMenuSubmenu, IconPosition};
 
 #[derive(Clone)]
 pub enum NewThreadChoice {
-    Native,
     NativeRuntime(NativeProvider),
     AgentTerminal(NativeProvider),
     PairedCodexTerminal,
@@ -284,7 +283,7 @@ impl NewThreadChoice {
             .map(|(_, name, _)| name.trim().to_lowercase())
             .counts();
         for (id, name, icon) in agents {
-            if NativeProvider::from_id(id).is_some() || *id == *agent::ZED_AGENT_ID {
+            if NativeProvider::from_id(id).is_some() || *id == *ide_ai::LEGACY_AGENT_ID {
                 menu = menu.item(
                     ContextMenuEntry::new(
                         ui::t("Reserved agent ID · {id}").replace("{id}", id.as_ref()),
@@ -418,7 +417,6 @@ impl NewThreadChoice {
         }
         let project = workspace.project().read(cx);
         match self {
-            Self::Native => false,
             Self::AddMoreAgents | Self::Settings => true,
             Self::PairedCodexTerminal
             | Self::PairedClaudeTerminal
@@ -474,13 +472,24 @@ impl NewThreadChoice {
                 }
                 Self::Terminal => panel.new_terminal(Some(workspace), source, window, cx),
                 Self::Settings => panel.open_configuration(window, cx),
-                Self::Native | Self::AddMoreAgents => {}
+                Self::AddMoreAgents => {}
             });
             if source == AgentThreadSource::Sidebar {
                 workspace.focus_panel::<AgentPanel>(window, cx);
             }
         }
     }
+}
+
+pub(super) fn codex_ready(panel: &AgentPanel, cx: &App) -> bool {
+    let status = NativeProvider::Codex.status(cx);
+    native_runtime_available(panel.project.read(cx), cx)
+        && (status.connected > 0
+            || (status.last_failure.is_none()
+                && panel
+                    .runtime_dependencies
+                    .as_ref()
+                    .is_some_and(|check| check.codex_cli && check.codex_home_valid)))
 }
 
 fn agent_status(
@@ -499,6 +508,7 @@ fn agent_status(
     if let Some(error) = status.last_failure {
         return match error {
             NativeRuntimeFailure::SignIn => ui::t("Sign in required"),
+            NativeRuntimeFailure::Incompatible => ui::t("Incompatible"),
             NativeRuntimeFailure::Connection => ui::t("Connection failed"),
         };
     }
@@ -542,6 +552,7 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let replaced_default = self.selected_agent.is_legacy_history();
         let migration = self.active_conversation_view().and_then(|view| {
             let view = view.read(cx);
             if view.agent_key() == &agent
@@ -605,6 +616,11 @@ impl AgentPanel {
                 window,
                 cx,
             );
+            return;
+        }
+        if replaced_default {
+            // Changing the saved choice alone never starts a provider process.
+            self.activate_new_chat(true, AgentThreadSource::Handoff, window, cx);
             return;
         }
         let native = matches!(agent, Agent::NativeRuntime(_));

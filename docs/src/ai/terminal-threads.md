@@ -1,17 +1,17 @@
 ---
-title: Terminal Threads - Zed
-description: Run agent CLIs and TUIs directly in terminal-backed threads in Zed.
+title: Terminal Threads - Luma
+description: Run agent CLIs and TUIs directly in terminal-backed threads in Luma.
 ---
 
 # Terminal Threads
 
-Terminal Threads are terminal-backed threads in the [Threads Sidebar](./parallel-agents.md#threads-sidebar). Use them when you want to run an agent CLI or TUI directly in Zed.
+Choose **New terminal session** under an agent in **New Thread** to start its CLI in the project folder. For a regular shell, choose **Terminal**. Both appear in the [Threads Sidebar](./parallel-agents.md#threads-sidebar).
 
-Terminal Threads are different from [External Agents](./external-agents.md). External Agents integrate with Zed through ACP and render as agent threads. Terminal Threads run the native command-line tool in a terminal that Zed organizes as a thread.
+A terminal has its own history. Luma doesn't reconstruct a chat from terminal output. To continue in a chat, check the original agent's resume options or prepare a draft and send it yourself.
 
-## What Zed Owns {#what-zed-owns}
+## What Luma Owns {#what-zed-owns}
 
-Zed owns the thread surface:
+Luma owns the thread surface:
 
 - the terminal-backed thread in the Threads Sidebar
 - thread grouping by project
@@ -28,29 +28,25 @@ The CLI or TUI running inside the terminal owns its own:
 - skills and instruction files
 - MCP configuration
 
-[Zed Agent profiles](./agent-profiles.md), Zed Agent tool permissions, Zed Skills, and Zed Agent MCP settings do not automatically apply to Terminal Threads.
+An IDE resource share belongs to its chat. On supported systems, [terminal pairing](./native-runtimes.md#acp-ide-tools) lets an approved CLI request the indexed file count. It doesn't share database connections, SSH accounts or browser tabs.
 
-## Opening a Terminal Thread {#opening-a-terminal-thread}
+## Opening a terminal thread {#opening-a-terminal-thread}
 
-Open the new-thread menu from the [Agent Panel](./agent-panel.md) using the agent selector button on the left or the `+` icon in the top-right of the panel toolbar, then choose **Terminal**. The Terminal Thread opens in the panel body, just like switching to an agent thread.
+Open the new-thread menu from the [Agent Panel](./agent-panel.md) or Threads Sidebar. Check the selected project before launching a CLI. Each terminal has a separate entry in the sidebar.
 
-You can open as many Terminal Threads as you like. Each gets its own entry in the Threads Sidebar.
+## Running a command automatically {#terminal-thread-init-command}
 
-## Running a Command Automatically {#terminal-thread-init-command}
-
-If you always run the same CLI in Terminal Threads, set the `agent.terminal_init_command` setting to have Zed run a command automatically whenever Zed creates a Terminal Thread shell:
+Use **Terminal Thread Init Command** under **Settings → AI** to run a command when Luma creates an ordinary Terminal Thread shell. A new agent terminal launches its CLI directly and ignores this command.
 
 ```json [settings]
 {
   "agent": {
-    "terminal_init_command": "claude"
+    "terminal_init_command": "pwd"
   }
 }
 ```
 
-The command is sent to the shell as if you had typed it, so it is interpreted by your configured shell—including on Windows and in remote or WSL projects—and the terminal remains a regular interactive shell after the command exits. It runs when creating a new Terminal Thread and when recreating a saved Terminal Thread after reopening a project.
-
-You can also configure this from the Settings UI under **AI**, via the "Terminal Thread Init Command" field.
+Your configured shell interprets the text, including on Windows and remote or WSL projects. A saved shell can run the command again when recreated. Use an empty string to turn it off.
 
 ## Terminal Thread Titles {#terminal-thread-titles}
 
@@ -60,7 +56,7 @@ To edit the title of the active Terminal Thread from the Agent Panel, custom-map
 
 ## Notifications {#terminal-thread-notifications}
 
-When a terminal produces a bell character while not in focus, Zed notifies you the same way it does when an agent finishes: with an operating system notification and an optional sound. Clicking the notification brings the terminal into focus and clears the indicator.
+When a terminal produces a bell character while not in focus, Luma notifies you the same way it does when an agent finishes: with an operating system notification and an optional sound. Clicking the notification brings the terminal into focus and clears the indicator.
 
 The same `agent.notify_when_agent_waiting` and `agent.play_sound_when_agent_done` settings apply.
 
@@ -70,7 +66,7 @@ Unlike agent threads, Terminal Threads are closed rather than archived. They do 
 
 ## CLI/TUI Setup Notes {#cli-setup}
 
-Some agent CLIs and TUIs can send terminal signals, such as bell notifications or title updates, that Zed uses to show useful context in the sidebar.
+Some agent CLIs and TUIs can send terminal signals, such as bell notifications or title updates, that Luma uses to show useful context in the sidebar.
 
 ### Claude Code Notifications {#claude-code-notifications}
 
@@ -94,7 +90,7 @@ For more, see the [Claude Code documentation](https://code.claude.com/docs/en/te
 
 ### Amp Notifications {#amp-notifications}
 
-Amp updates terminal titles automatically and can also notify you when it needs your attention. To enable notifications in Zed Terminal Threads, add `AMP_FORCE_BEL=1` to your terminal environment settings:
+Amp updates terminal titles automatically and can also notify you when it needs your attention. To enable notifications in Luma Terminal Threads, add `AMP_FORCE_BEL=1` to your terminal environment settings:
 
 ```json [settings]
 {
@@ -110,7 +106,7 @@ Restart Amp after adding the environment variable.
 
 ### OpenCode Notifications {#opencode-notifications}
 
-OpenCode can update terminal titles automatically. For Zed notifications, add an OpenCode plugin that emits a terminal bell when OpenCode needs your attention.
+OpenCode can update terminal titles automatically. For Luma notifications, add an OpenCode plugin that emits a terminal bell when OpenCode needs your attention.
 
 Create `.opencode/plugins/zed-bell.js` in your project, or `~/.config/opencode/plugins/zed-bell.js` to use it globally:
 
@@ -148,7 +144,7 @@ Restart Pi after adding the extension, or run `/reload` if the extension is in o
 
 ### Codex Terminal Titles {#codex-terminal-titles}
 
-Codex can update the terminal title as it works, which Zed uses to show useful context for Codex Terminal Threads in the sidebar, such as the project, current status, branch, model, or task progress.
+Codex can update the terminal title as it works, which Luma uses to show useful context for Codex Terminal Threads in the sidebar, such as the project, current status, branch, model, or task progress.
 
 To configure this from within Codex, run `/title` and use the picker to choose which fields appear and in what order. Codex saves the selection to `tui.terminal_title` in `~/.codex/config.toml`. You can also edit it directly:
 
@@ -161,7 +157,7 @@ terminal_title = ["spinner", "project-name", "run-state", "thread-title"]
 
 Credentials come from the terminal session and the CLI/TUI running inside it.
 
-In remote projects, the CLI may read the remote shell environment and remote config files. In local Terminal Threads, it reads the local shell environment and local config files. Zed does not copy [API keys from LLM provider settings](./use-api-access.md) into Terminal Threads.
+In remote projects, the CLI may read the remote shell environment and remote config files. In local Terminal Threads, it reads the local shell environment and local config files. Luma does not copy [API keys from LLM provider settings](./use-api-access.md) into Terminal Threads.
 
 ## When to Use Terminal Threads {#when-to-use-terminal-threads}
 

@@ -729,7 +729,6 @@ fn main() {
             app_state.fs.clone(),
             app_state.languages.clone(),
             is_new_install,
-            false,
             cx,
         );
         zed::watch_user_agents_md(app_state.fs.clone(), cx);

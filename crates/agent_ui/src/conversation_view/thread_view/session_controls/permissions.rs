@@ -269,7 +269,7 @@ mod tests {
         let fs = fs::FakeFs::new(cx.executor());
         cx.update(|cx| {
             ThreadMetadataStore::init_global(cx);
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
         });

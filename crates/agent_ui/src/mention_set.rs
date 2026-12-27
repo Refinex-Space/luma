@@ -1,6 +1,5 @@
 use crate::diagnostics::{DiagnosticsOptions, codeblock_fence_for_path, collect_diagnostics};
 use acp_thread::{MentionUri, selection_name};
-use agent::{ThreadStore, outline};
 use agent_client_protocol::v2::schema as acp;
 use anyhow::{Context as _, Result, anyhow};
 use collections::{HashMap, HashSet};
@@ -16,6 +15,7 @@ use gpui::{
     StyledImage, Task, WeakEntity,
 };
 use http_client::{AsyncBody, HttpClientWithUrl};
+use ide_ai::{ThreadStore, outline};
 use language::Buffer;
 use language_model::{LanguageModelImage, LanguageModelImageExt};
 use multi_buffer::MultiBufferRow;
@@ -620,7 +620,7 @@ impl MentionSet {
         if let Some(project) = self.project.upgrade()
             && let Some(buffer) = project.update(cx, |project, cx| {
                 if source == agent_skills::SkillSource::Global.display_label()
-                    && agent::global_skills_are_remote(project)
+                    && ide_ai::global_skills_are_remote(project)
                 {
                     return Some(project.open_local_buffer(&skill_file_path, cx));
                 }
@@ -756,9 +756,9 @@ impl MentionSet {
         cx: &mut Context<Self>,
     ) -> Task<Result<Mention>> {
         let Some(thread_store) = self.thread_store.clone() else {
-            return Task::ready(Err(anyhow!(
-                "Thread mentions are only supported for the native agent"
-            )));
+            return Task::ready(Err(anyhow!(ui::t(
+                "Read-only history is unavailable in this project."
+            ))));
         };
         let Some(project) = self.project.upgrade() else {
             return Task::ready(Err(anyhow!("project not found")));
@@ -769,52 +769,19 @@ impl MentionSet {
                 .read_with(cx, |store, _| store.reload_task())
                 .await;
             let task = cx.update(|cx| {
-                let folder = trusted_folder(&project, cx)?;
-                let root = folder.read(cx).abs_path();
-                let metadata = thread_store
-                    .read(cx)
-                    .thread_from_session_id(&id)
-                    .context(unavailable())?;
-                anyhow::ensure!(
-                    matches!(metadata.folder_paths.paths(), [path] if path == root.as_ref()),
-                    unavailable()
-                );
+                crate::message_editor::context::check_history_origin(&project, &id, cx)?;
+                let id = id.clone();
                 anyhow::Ok(thread_store.update(cx, |store, cx| store.load_thread(id, cx)))
             })?;
             let thread = task.await?.context(unavailable())?;
+            cx.update(|cx| {
+                crate::message_editor::context::check_history_origin(&project, &id, cx)
+            })?;
             // Legacy exports include tool payloads, attachments and reasoning. Only
             // explicitly selected, visible conversation text may cross into a prompt.
-            let mut content = String::new();
-            let mut append = |text: &str| {
-                let remaining = (16 * 1024usize).saturating_sub(content.len() + 1);
-                if remaining > 0 {
-                    content.push_str(&text[..text.floor_char_boundary(remaining.min(text.len()))]);
-                    content.push('\n');
-                }
-            };
-            for message in thread.messages {
-                match message.as_ref() {
-                    agent::Message::User(user) => {
-                        for part in user.content.iter() {
-                            if let agent::UserMessageContent::Text(text) = part {
-                                append(text);
-                            }
-                        }
-                    }
-                    agent::Message::Agent(answer) => {
-                        for message in answer.to_request() {
-                            if message.role == language_model::Role::Assistant {
-                                for part in message.content {
-                                    if let language_model::MessageContent::Text(text) = part {
-                                        append(&text);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let mut content = thread.handoff_text();
+            check_text(&content)?;
+            content.truncate(content.floor_char_boundary(content.len().min(16 * 1024)));
             anyhow::ensure!(!content.trim().is_empty(), unavailable());
             check_text(&content)?;
             Ok(Mention::Text {
@@ -1014,7 +981,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("Thread mentions are only supported for the native agent"),
+                .contains(ui::t("Read-only history is unavailable in this project.")),
             "Unexpected error: {error:#}"
         );
     }

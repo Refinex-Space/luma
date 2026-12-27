@@ -1,82 +1,36 @@
 ---
-title: Agent Profiles - Zed
-description: Configure Zed Agent profiles for model selection, built-in tool availability, and MCP tool availability.
+title: Migrating agent profiles in Luma
+description: Check which restrictions survive an upgrade and where to choose a runtime, model and tool permissions.
 ---
 
-# Agent Profiles
+# Migrating agent profiles
 
-Agent profiles control how the [Zed Agent](./zed-agent.md) behaves in a thread. A profile can set a default model and choose which [built-in tools](./tools.md) and MCP tools are available.
+If you used Write, Ask, Minimal or a custom profile, choose an [agent](./agents.md) in **New Thread**. The connected runtime supplies its own modes. Check its permissions before sending a request.
 
-Profiles do not decide whether a tool call is allowed automatically. Use [Tool Permissions](./tool-permissions.md) to control allow, deny, and confirm behavior.
+## Previous modes {#built-in-profiles}
 
-## Built-in Profiles {#built-in-profiles}
+The former built-in profiles belonged to [read-only conversations](./zed-agent.md). Selecting a model or signing in to a provider cannot reactivate a profile.
 
-Zed includes three built-in profiles:
+## Choose a mode {#switch-profiles}
 
-- `Write`: enables tools for reading, editing, and running commands.
-- `Ask`: focuses on read-only codebase questions.
-- `Minimal`: uses no project tools.
+Open the permission menu in a connected chat. The available choices depend on the runtime, account and project. For example, a Codex session can require a separate confirmation before you grant full access. Check the mode again after changing sessions.
 
-## Switch Profiles {#switch-profiles}
+## Configure tools {#configure-profiles}
 
-Picking a profile in the [Agent Panel](./agent-panel.md) also saves it as `agent.default_profile`, so new threads start with it. To change it for the current thread only, pick it with {#kb menu::SecondaryConfirm}; see [Changing Models](./agent-panel.md#changing-models).
+Use **Settings → AI → Tool Permissions** for [IDE tool rules](./tool-permissions.md). Use the runtime's own settings for its tools, model and [MCP servers](./mcp.md). Select an [IDE assistance model](./agent-settings.md#feature-specific-models) separately.
 
-Cycling profiles with {#kb agent::CycleModeSelector} only changes the current thread.
+## Reading old settings {#settings}
 
-## Configure Profiles {#configure-profiles}
+Luma reads explicit restrictions from the old `agent.profiles` entry selected by `agent.default_profile`. If the selection was omitted, the historical default was `write`. If a named entry is missing, Luma doesn't substitute another profile.
 
-Open the profile selector in the [Agent Panel](./agent-panel.md), then click `Configure`.
+Luma leaves the saved profile in your settings file. You can inspect it with {#action zed::OpenSettingsFile}. The old profile editor is no longer available.
 
-You can also run {#action agent::ManageProfiles} from the command palette.
+## How restrictions apply {#profiles-vs-tool-permissions}
 
-From the profile modal, you can:
+A disabled tool or a deny default in that entry still blocks the corresponding IDE operation. This applies to `browser`, `database`, `java_context`, `ssh` and `terminal`. Terminal rules also restrict commands on shared SSH servers.
 
-- create a custom profile
-- fork an existing profile
-- configure a profile default model
-- configure built-in tools
-- configure MCP tools
-- delete custom profiles
+For example, if you disabled `browser` in the selected profile, an allow pattern for `open` cannot override that restriction. Check the original file if a rule appears to have no effect. Enabling a tool in an old profile never grants access.
 
-## Profiles and Settings {#settings}
+## Session boundaries {#agent-path-boundaries}
 
-Profiles are stored under `agent.profiles` in your settings.
-
-```json [settings]
-{
-  "agent": {
-    "profiles": {
-      "ask": {
-        "name": "Ask",
-        "tools": {
-          "read_file": true,
-          "grep": true,
-          "terminal": false,
-          "edit_file": false
-        },
-        "enable_all_context_servers": false,
-        "context_servers": {},
-        "default_model": {
-          "provider": "zed.dev",
-          "model": "claude-sonnet-4-5"
-        }
-      }
-    }
-  }
-}
-```
-
-The exact model IDs and provider IDs depend on your configured [LLM Providers](./llm-providers.md).
-
-## Profiles vs. Tool Permissions {#profiles-vs-tool-permissions}
-
-| Setting          | Controls                                                              | Example                                   |
-| ---------------- | --------------------------------------------------------------------- | ----------------------------------------- |
-| Agent profile    | Whether a tool is available in a profile                              | Disable `terminal` in a read-only profile |
-| Tool permissions | Whether a permission-gated tool call is allowed, denied, or confirmed | Always confirm `terminal` commands        |
-
-If a tool is not available in the active profile, the Zed Agent cannot use it. If the tool is available and permission-gated, [Tool Permissions](./tool-permissions.md) still controls whether the tool call requires approval.
-
-## Agent Path Boundaries {#agent-path-boundaries}
-
-Agent profiles apply to the Zed Agent. External Agents and [Terminal Threads](./terminal-threads.md) do not use Zed Agent profiles unless their integration explicitly supports similar behavior.
+Profile model choices, automatic approvals, saved sandbox exceptions and permissions to use MCP servers don't transfer. A new chat needs its own [resource shares](./native-runtimes.md#resources). A [terminal session](./terminal-threads.md) uses its CLI's configuration.

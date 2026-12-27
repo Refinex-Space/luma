@@ -165,6 +165,12 @@ impl ThreadView {
             return;
         }
         self.motion.hidden = hidden;
+        if hidden {
+            // A rapid switch back can make the editor look current again
+            // before the panel's deferred selection events are processed.
+            self.cancel_enhancement(cx);
+            self.dismiss_prediction(false, cx);
+        }
         self.motion.entering.clear();
         self.motion.disclosure = None;
         self.sync_streaming_policy(cx);

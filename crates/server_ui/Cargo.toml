@@ -13,7 +13,7 @@ path = "src/server_ui.rs"
 doctest = false
 
 [dependencies]
-agent.workspace = true
+ide_ai.workspace = true
 agent_ui.workspace = true
 anyhow.workspace = true
 askpass.workspace = true
@@ -61,7 +61,7 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "proce
 uuid = { workspace = true, features = ["v4", "serde"] }
 
 [dev-dependencies]
-agent = { workspace = true, features = ["test-support"] }
+ide_ai = { workspace = true, features = ["test-support"] }
 agent_ui = { workspace = true, features = ["test-support"] }
 language_model = { workspace = true, features = ["test-support"] }
 recent_projects = { workspace = true, features = ["test-support"] }

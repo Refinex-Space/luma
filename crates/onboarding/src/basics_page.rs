@@ -1,14 +1,9 @@
 use std::sync::Arc;
 
-use collections::HashMap;
 use fs::Fs;
 use gpui::{Action, App, IntoElement};
-use project::agent_server_store::AllAgentServersSettings;
 use project::project_settings::ProjectSettings;
-use project::{AgentRegistryStore, RegistryAgent};
-use settings::{
-    BaseKeymap, CustomAgentServerSettings, Settings, SettingsStore, update_settings_file,
-};
+use settings::{BaseKeymap, Settings, update_settings_file};
 use theme::{Appearance, SystemAppearance, ThemeRegistry};
 use theme_settings::{ThemeAppearanceMode, ThemeName, ThemeSelection, ThemeSettings};
 use ui::{
@@ -464,126 +459,37 @@ fn render_import_settings_section(tab_index: &mut isize, cx: &mut App) -> impl I
         .child(h_flex().gap_1().child(vscode).child(cursor))
 }
 
-pub(crate) const FEATURED_AGENT_IDS: &[&str] =
-    &["claude-acp", "codex-acp", "github-copilot-cli", "cursor"];
-
-fn render_registry_agent_button(
-    agent: &RegistryAgent,
-    installed: bool,
-    cx: &mut App,
-) -> impl IntoElement {
-    let agent_id = agent.id().to_string();
-    let element_id = format!("{}-onboarding", agent_id);
-
-    let icon = match agent.icon_path() {
-        Some(icon_path) => Icon::from_external_svg(icon_path.clone()),
-        None => Icon::new(IconName::Sparkle),
-    }
-    .size(IconSize::XSmall)
-    .color(Color::Muted);
-
-    let fs = <dyn Fs>::global(cx);
-
-    let state_element = if installed {
-        Icon::new(IconName::Check)
-            .size(IconSize::Small)
-            .color(Color::Success)
-            .into_any_element()
-    } else {
-        Label::new(ui::t("Install"))
-            .size(LabelSize::XSmall)
-            .color(Color::Muted)
-            .into_any_element()
-    };
-
-    AgentSetupButton::new(element_id)
-        .icon(icon)
-        .name(agent.name().clone())
-        .state(state_element)
-        .disabled(installed)
-        .on_click(move |_, window, cx| {
-            telemetry::event!("Welcome Agent Install Clicked", agent = agent_id.as_str());
-            update_settings_file(fs.clone(), cx, {
-                let agent_id = agent_id.clone();
-                move |settings, _| {
-                    let agent_servers = settings.agent_servers.get_or_insert_default();
-                    agent_servers.entry(agent_id).or_insert_with(|| {
-                        CustomAgentServerSettings::Registry {
-                            env: Default::default(),
-                            default_mode: None,
-                            default_config_options: HashMap::default(),
-                            favorite_config_option_values: HashMap::default(),
-                        }
-                    });
-                }
-            });
-            window.dispatch_action(
-                Box::new(zed_actions::agent::SelectAgent {
-                    agent: agent_id.clone(),
-                }),
-                cx,
-            );
-        })
-}
-
-fn render_luma_agent_button() -> impl IntoElement {
-    AgentSetupButton::new("luma-agent-onboarding")
-        .icon(
-            Icon::new(IconName::LumaAgent)
-                .size(IconSize::XSmall)
-                .color(Color::Muted),
-        )
-        .name("Luma Agent")
-        .state(
-            Label::new(ui::t("Settings"))
-                .size(LabelSize::XSmall)
-                .color(Color::Muted),
-        )
-        .on_click(|_, window, cx| crate::open_agent_settings(window, cx))
-}
-
-fn render_ai_section(cx: &mut App) -> impl IntoElement {
-    let registry_agents = AgentRegistryStore::try_global(cx)
-        .map(|store| store.read(cx).agents().to_vec())
-        .unwrap_or_default();
-
-    let installed_agents = cx
-        .global::<SettingsStore>()
-        .get::<AllAgentServersSettings>(None)
-        .clone();
-
-    let column_count = 1 + FEATURED_AGENT_IDS.len() as u16;
-
-    let grid = FEATURED_AGENT_IDS.iter().fold(
-        div()
-            .w_full()
-            .mt_1p5()
-            .grid()
-            .grid_cols(column_count)
-            .gap_2()
-            .child(render_luma_agent_button()),
-        |grid, agent_id| {
-            let Some(agent) = registry_agents
-                .iter()
-                .find(|a| a.id().as_ref() == *agent_id)
-            else {
-                return grid;
-            };
-            let is_installed = installed_agents.contains_key(*agent_id);
-            grid.child(render_registry_agent_button(agent, is_installed, cx))
-        },
-    );
-
+fn render_ai_section(_cx: &mut App) -> impl IntoElement {
     v_flex()
-        .gap_0p5()
+        .gap_1()
         .child(Label::new(ui::t("Agent Setup")))
         .child(
             Label::new(ui::t(
-                "Install your favorite agents and start your first thread.",
+                "Choose Codex, Claude Code, OpenCode or an ACP connection in the workbench.",
             ))
             .color(Color::Muted),
         )
-        .child(grid)
+        .child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .mt_1p5()
+                .child(
+                    AgentSetupButton::new("open-agent-workbench")
+                        .icon(Icon::new(IconName::Sparkle).size(IconSize::XSmall))
+                        .name(ui::t("Open Agent Workbench"))
+                        .on_click(|_, window, cx| {
+                            window
+                                .dispatch_action(Box::new(zed_actions::assistant::ToggleFocus), cx)
+                        }),
+                )
+                .child(
+                    AgentSetupButton::new("agent-settings")
+                        .icon(Icon::new(IconName::Settings).size(IconSize::XSmall))
+                        .name(ui::t("Agent Settings"))
+                        .on_click(|_, window, cx| crate::open_agent_settings(window, cx)),
+                ),
+        )
 }
 
 pub(crate) fn render_basics_page(cx: &mut App) -> impl IntoElement {

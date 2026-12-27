@@ -10,7 +10,8 @@ const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 const args = process.argv.slice(2);
 const workspace = args[0] === "--phase=03";
 const blocks = args[0] === "--phase=04";
-const resources = args[0] === "--phase=10";
+const retire = args[0] === "--phase=11";
+const resources = retire || args[0] === "--phase=10";
 const ide = resources || args[0] === "--phase=09";
 const acp = ide || args[0] === "--phase=08";
 const openCode = acp || args[0] === "--phase=07";
@@ -18,7 +19,7 @@ const claude = openCode || args[0] === "--phase=06";
 const motion = claude || args[0] === "--phase=05";
 const current = motion || blocks || workspace || args[0] === "--phase=02";
 if (current) args.shift();
-const phase = resources ? "10-resources" : ide ? "09-ide" : acp ? "08-acp" : openCode ? "07-opencode" : claude ? "06-claude" : motion ? "05-motion" : blocks ? "04-blocks"
+const phase = retire ? "11-retire" : resources ? "10-resources" : ide ? "09-ide" : acp ? "08-acp" : openCode ? "07-opencode" : claude ? "06-claude" : motion ? "05-motion" : blocks ? "04-blocks"
     : workspace ? "03-workspace" : current ? "02-codex" : "01-baseline";
 const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), phase);
 const scenarios = ["narrow-dark", "narrow-light", "wide-dark", "wide-light", "narrow-targets",
@@ -34,6 +35,7 @@ if (claude) scenarios.push("claude-420");
 if (openCode) scenarios.push("opencode-420", "opencode-320-zoom", "opencode-640-en", "opencode-960-light");
 if (acp) scenarios.push("acp-420");
 if (ide) scenarios.push("ide-420");
+if (retire) scenarios.push("legacy-420", ...layouts);
 const available = claude ? [...scenarios, ...layouts, "claude-320-zoom", "claude-640-en", "claude-960-light"] : scenarios;
 const requested = args;
 assert.equal(new Set(requested).size, requested.length, "Duplicate case");
@@ -131,6 +133,12 @@ function measure(directory, scenario, log) {
         assert(frame, "Missing " + name);
         return frame;
     };
+    if (scenario === "legacy-420") {
+        for (const name of ["choose", "menu", "dismissed", "history", "search", "review", "target", "handoff"]) {
+            assert.equal(at(name).state, null, "History must not open a live session");
+        }
+        return summary;
+    }
     if (scenario === "ide-420") {
         verifyIdeSession(directory);
         for (const name of ["unsaved", "tools", "share-edits", "shared", "selection", "definition",
@@ -384,7 +392,7 @@ for (const scenario of requested.length ? requested : scenarios) {
             ...session,
             LUMA_NATIVE_VISUAL: output, LUMA_NATIVE_REPLAY: scenario,
             ...(motion ? { LUMA_CAPTURE_FRAME_TIMES: "1" } : {}),
-            ...(scenario.endsWith("luma") || /^(group|claude|opencode|acp|ide)-/.test(scenario) ? { LUMA_NATIVE_DARK: "1" } : {}),
+            ...(scenario.endsWith("luma") || /^(group|claude|opencode|acp|ide|legacy)-/.test(scenario) ? { LUMA_NATIVE_DARK: "1" } : {}),
             ...(scenario.endsWith("login") ? { LUMA_NATIVE_SIGNED_OUT: "1" } : {}),
             ...(scenario.endsWith("light") ? { LUMA_NATIVE_LIGHT: "1" } : {}) },
     });

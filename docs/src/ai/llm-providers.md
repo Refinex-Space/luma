@@ -1,16 +1,13 @@
 ---
-title: LLM Providers - Zed
-description: Choose how Zed gets language models: Zed-hosted models, API access, subscriptions, gateways, or local models.
+title: LLM Providers in Luma
+description: Configure an IDE model provider for prompt enhancement, summaries and Git assistance.
 ---
 
 # LLM Providers
 
-Use this page to choose which models power [the Zed Agent](./zed-agent.md) and
-other Zed-owned AI features, including Git commit generation, thread summaries, and similar model-backed features.
+Open {#action agent::OpenSettings}, then choose **AI Assistance → LLM Providers**. Configure a provider and select the [model for each feature](./agent-settings.md#feature-specific-models). The IDE starts without a default model.
 
-Model access paths do not configure [External Agents](./external-agents.md) or
-[Terminal Threads](./terminal-threads.md). External Agents and Terminal Threads
-usually own their own model access, auth, and configuration.
+You can use these features without an agent connection. Each [chat or terminal session](./agents.md) has its own account, model selection and tools. Signing in to that agent doesn't authorize a separate request from the IDE.
 
 ## Choose a Model Access Path {#choose-a-model-access-path}
 
@@ -22,12 +19,11 @@ usually own their own model access, auth, and configuration.
 | [Use a Gateway](./use-a-gateway.md)                               | You route through OpenRouter, Bedrock, Vercel, or a similar platform  | Use a Gateway                         |
 | [Use a Local Model](./use-a-local-model.md)                       | You run models locally or self-hosted                                 | Use a Local Model                     |
 
-Use the setup pages for provider-specific details. See [Agents](./agents.md) for
-the difference between the Zed Agent, External Agents, and Terminal Threads.
+Use the setup pages for provider-specific instructions. To work with an agent's own tools and history, see [Agents](./agents.md).
 
 ## Edit Prediction {#edit-prediction}
 
-[Edit Prediction](./edit-prediction.md) has its own provider setup under `edit_predictions`. LLM providers on this page apply to model-backed Zed AI features such as Zed Agent, Git commit generation, and thread summaries.
+[Edit Prediction](./edit-prediction.md) has its own provider setup under `edit_predictions`. Use [Composer Predictions](./agent-panel.md#composer-predictions) for a suggested follow-up in a chat. It has separate controls.
 
 ## Anthropic-Compatible Providers {#anthropic-api-compatible}
 

@@ -7,6 +7,14 @@ pub trait Domain: 'static {
     fn should_allow_migration_change(_index: usize, _old: &str, _new: &str) -> bool {
         false
     }
+
+    fn run_migrations(connection: &Connection) -> anyhow::Result<()> {
+        connection.migrate(
+            Self::NAME,
+            Self::MIGRATIONS,
+            &mut Self::should_allow_migration_change,
+        )
+    }
 }
 
 pub trait Migrator: 'static {
@@ -21,11 +29,7 @@ impl Migrator for () {
 
 impl<D: Domain> Migrator for D {
     fn migrate(connection: &Connection) -> anyhow::Result<()> {
-        connection.migrate(
-            Self::NAME,
-            Self::MIGRATIONS,
-            &mut Self::should_allow_migration_change,
-        )
+        D::run_migrations(connection)
     }
 }
 

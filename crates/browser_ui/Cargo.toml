@@ -16,7 +16,7 @@ doctest = false
 e2e = ["agent_ui/test-support"]
 
 [dependencies]
-agent.workspace = true
+ide_ai.workspace = true
 agent_ui.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true

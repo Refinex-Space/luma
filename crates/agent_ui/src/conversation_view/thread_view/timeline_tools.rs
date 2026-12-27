@@ -520,7 +520,7 @@ impl ThreadView {
                         div()
                             .min_w_0()
                             .id(output_id.clone())
-                            .debug_selector(move || output_id.clone())
+                            .debug_selector(move || output_id)
                             .child(output),
                     );
                 }
@@ -734,10 +734,7 @@ impl ThreadView {
         div()
             .w_full()
             .min_w_0()
-            .debug_selector({
-                let key = key.clone();
-                move || key.clone()
-            })
+            .debug_selector(|| key.clone())
             .child(
                 ButtonLike::new(key)
                     .full_width()
@@ -931,30 +928,25 @@ impl ThreadView {
                         cx,
                     )))
                     .child(
-                        div()
-                            .debug_selector({
-                                let quote_id = quote_id.clone();
-                                move || quote_id.clone()
-                            })
-                            .child(
-                                IconButton::new(quote_id, IconName::ArrowDown)
-                                    .tab_index(0isize)
-                                    .aria_label(quote)
-                                    .tooltip(Tooltip::text(quote))
-                                    .icon_size(IconSize::Small)
-                                    .icon_color(Color::Muted)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(text) = this.timeline_patch_text(
-                                            index,
-                                            &id,
-                                            revision,
-                                            Some((file_ix, hunk_ix)),
-                                            cx,
-                                        ) {
-                                            this.quote_into_draft(&text, window, cx);
-                                        }
-                                    })),
-                            ),
+                        div().debug_selector(|| quote_id.clone()).child(
+                            IconButton::new(quote_id, IconName::ArrowDown)
+                                .tab_index(0isize)
+                                .aria_label(quote)
+                                .tooltip(Tooltip::text(quote))
+                                .icon_size(IconSize::Small)
+                                .icon_color(Color::Muted)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(text) = this.timeline_patch_text(
+                                        index,
+                                        &id,
+                                        revision,
+                                        Some((file_ix, hunk_ix)),
+                                        cx,
+                                    ) {
+                                        this.quote_into_draft(&text, window, cx);
+                                    }
+                                })),
+                        ),
                     );
                 let diff = div()
                     .id(format!("patch-body-{file_ix}-{hunk_ix}"))
@@ -1203,7 +1195,7 @@ mod tests {
     async fn timeline_file_and_details_have_separate_targets(cx: &mut gpui::TestAppContext) {
         crate::conversation_view::tests::init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             LanguageModelRegistry::test(cx);
         });
         let fs = fs::FakeFs::new(cx.executor());

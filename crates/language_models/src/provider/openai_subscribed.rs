@@ -19,9 +19,7 @@ use std::sync::Arc;
 use ui::{ConfiguredApiCard, prelude::*};
 
 fn subscription_description() -> &'static str {
-    ui::t(
-        "Sign in to use ChatGPT models with Luma Agent. For the Codex runtime, choose Codex · App Server in New Thread.",
-    )
+    ui::t("Sign in here for IDE assistance. To chat with Codex, choose Codex in New Thread.")
 }
 
 fn subscription_error_message(error: SubscriptionError) -> &'static str {
@@ -325,7 +323,7 @@ impl Render for ConfigurationView {
                 .unwrap_or_else(|| ui::t("Signed in").to_string());
             let model_catalog_error = state.model_catalog_error();
             let source = if state.uses_account_models() {
-                ui::t("ChatGPT models for Luma Agent")
+                ui::t("ChatGPT models for IDE assistance")
             } else if model_catalog_error.is_none() {
                 ui::t("Using built-in models while loading your account’s list…")
             } else {

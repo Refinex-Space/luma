@@ -1,13 +1,10 @@
 ---
-title: Text Threads (Removed)
-description: Text threads have been removed from Zed. Use the Agent Panel for all AI conversations.
-redirect_to: ./agent-panel.md
+title: Earlier text threads
+description: Find recoverable read-only history and prepare a new draft in Luma.
 ---
 
-# Text Threads
+# Earlier text threads
 
-Text threads have been removed from Zed.
+Open [read-only history](./zed-agent.md) to look for recoverable text and original drafts from older versions. If the source record is unavailable, keep any backups. A new conversation can't reconstruct missing messages.
 
-All AI conversations now happen through the [Agent Panel](./agent-panel.md), which supports agentic workflows including tool calls, file editing, terminal access, and [External Agents](./external-agents.md).
-
-See the [Agent Panel documentation](./agent-panel.md) to get started.
+Choose an [agent](./agents.md) in the [Agent Panel](./agent-panel.md) to start a new chat. Review any text you transfer before sending.

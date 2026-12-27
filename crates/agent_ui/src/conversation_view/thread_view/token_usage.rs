@@ -1,6 +1,5 @@
 use super::*;
 use crate::humanize_token_count;
-use agent_settings::UserAgentsMd;
 use gpui::{anchored, deferred, point};
 
 impl ThreadView {
@@ -65,41 +64,6 @@ impl ThreadView {
             });
         };
 
-        let native = self.as_native_thread(cx);
-        let native = native.as_ref().map(|thread| thread.read(cx));
-        let split = native.and_then(|thread| {
-            let model = thread
-                .model()
-                .filter(|model| model.supports_split_token_display())?;
-            Some([
-                SplitUsage {
-                    name: ui::t("Input:"),
-                    icon: IconName::ArrowUp,
-                    used: usage.input_tokens,
-                    limit: thread.input_token_capacity().or(capacity),
-                },
-                SplitUsage {
-                    name: ui::t("Output:"),
-                    icon: IconName::ArrowDown,
-                    used: usage.output_tokens,
-                    limit: model.max_output_tokens().or(usage.max_output_tokens),
-                },
-            ])
-        });
-        let project_entry_ids = native
-            .map(|thread| {
-                let project_context = thread.project_context().read(cx);
-                project_context
-                    .rules_files()
-                    .chain(project_context.memory_file.iter())
-                    .map(|file| ProjectEntryId::from_usize(file.project_entry_id))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let global_agents_md_loaded = UserAgentsMd::global(cx)
-            .and_then(|md| md.content())
-            .is_some();
-
         let ratio = used as f32 / total as f32;
         let percentage =
             ui::t("{percent}% used").replace("{percent}", &(ratio * 100.).round().to_string());
@@ -130,24 +94,7 @@ impl ThreadView {
             .aria_label(format!("{} · {}", ui::t("Context window"), ui::t("Usage")))
             .aria_description(format!("{percentage}, {counts}"))
             .on_click(cx.listener(|this, _, _, cx| this.open_session_usage(cx)));
-        let button = if let Some(split) = &split {
-            button.children(split.iter().map(|part| {
-                let ratio = part
-                    .limit
-                    .filter(|limit| *limit > 0)
-                    .map_or(0., |limit| part.used as f32 / limit as f32);
-                h_flex()
-                    .gap_0p5()
-                    .child(
-                        Icon::new(part.icon)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(ring(ratio))
-            }))
-        } else {
-            button.child(ring(ratio))
-        };
+        let button = button.child(ring(ratio));
 
         Some(
             TokenUsageIndicator {
@@ -156,11 +103,7 @@ impl ThreadView {
                     ratio,
                     percentage,
                     counts,
-                    split,
                     cost,
-                    global_agents_md_loaded,
-                    project_entry_ids,
-                    workspace: self.workspace.clone(),
                 },
             }
             .into_any_element(),
@@ -257,22 +200,11 @@ impl RenderOnce for TokenUsageIndicator {
     }
 }
 
-struct SplitUsage {
-    name: &'static str,
-    icon: IconName,
-    used: u64,
-    limit: Option<u64>,
-}
-
 struct TokenUsageTooltip {
     ratio: f32,
     percentage: String,
     counts: String,
-    split: Option<[SplitUsage; 2]>,
     cost: Option<String>,
-    global_agents_md_loaded: bool,
-    project_entry_ids: Vec<ProjectEntryId>,
-    workspace: WeakEntity<Workspace>,
 }
 
 impl TokenUsageTooltip {
@@ -286,7 +218,6 @@ impl TokenUsageTooltip {
             cx.theme().colors().icon_accent
         };
         let separator = cx.theme().colors().border_variant;
-        let rules_count = self.project_entry_ids.len();
 
         v_flex()
             .id("context-tooltip")
@@ -336,99 +267,21 @@ impl TokenUsageTooltip {
                 ),
             )
             .child(Label::new(self.counts).color(Color::Muted))
-            .when(self.split.is_some() || self.cost.is_some(), |card| {
-                let row = |name, value| {
+            .when_some(self.cost, |card, cost| {
+                card.child(
                     h_flex()
                         .justify_between()
                         .flex_wrap()
                         .gap_1()
-                        .child(Label::new(name).size(LabelSize::Small).color(Color::Muted))
-                        .child(Label::new(value).size(LabelSize::Small))
-                };
-                card.child(
-                    v_flex()
                         .border_t_1()
                         .border_color(separator)
                         .pt_1p5()
-                        .gap_0p5()
-                        .children(self.split.into_iter().flatten().map(|part| {
-                            let limit = part
-                                .limit
-                                .filter(|limit| *limit > 0)
-                                .map(humanize_token_count)
-                                .unwrap_or_else(|| "—".to_owned());
-                            row(
-                                part.name,
-                                format!("{} / {limit}", humanize_token_count(part.used)),
-                            )
-                        }))
-                        .when_some(self.cost, |list, cost| list.child(row(ui::t("Cost"), cost))),
-                )
-            })
-            .when(self.global_agents_md_loaded || rules_count > 0, |card| {
-                let icon = || {
-                    Icon::new(IconName::ArrowUpRight)
-                        .size(IconSize::XSmall)
-                        .color(Color::Muted)
-                };
-                card.child(
-                    v_flex()
-                        .pt_1p5()
-                        .gap_0p5()
-                        .border_t_1()
-                        .border_color(separator)
                         .child(
-                            Label::new(ui::t("Rules"))
+                            Label::new(ui::t("Cost"))
                                 .size(LabelSize::Small)
                                 .color(Color::Muted),
                         )
-                        .when(self.global_agents_md_loaded, |list| {
-                            let workspace = self.workspace.clone();
-                            list.child(
-                                Button::new("open-global-agents-md", ui::t("1 global rule"))
-                                    .end_icon(icon())
-                                    .on_click(move |_, window, cx| {
-                                        workspace
-                                            .update(cx, |workspace, cx| {
-                                                crate::agent_panel::open_global_rules(
-                                                    workspace, window, cx,
-                                                );
-                                            })
-                                            .log_err();
-                                    }),
-                            )
-                        })
-                        .when(rules_count > 0, |list| {
-                            let template = if rules_count == 1 {
-                                ui::t("{count} project rule")
-                            } else {
-                                ui::t("{count} project rules")
-                            };
-                            list.child(
-                                Button::new(
-                                    "open-project-rules",
-                                    template.replace("{count}", &rules_count.to_string()),
-                                )
-                                .end_icon(icon())
-                                .on_click(move |_, window, cx| {
-                                    self.workspace
-                                        .update(cx, |workspace, cx| {
-                                            let project = workspace.project().read(cx);
-                                            let paths = self
-                                                .project_entry_ids
-                                                .iter()
-                                                .filter_map(|id| project.path_for_entry(*id, cx))
-                                                .collect::<Vec<_>>();
-                                            for path in paths {
-                                                workspace
-                                                    .open_path(path, None, true, window, cx)
-                                                    .detach_and_log_err(cx);
-                                            }
-                                        })
-                                        .log_err();
-                                }),
-                            )
-                        }),
+                        .child(Label::new(cost).size(LabelSize::Small)),
                 )
             })
     }
@@ -445,7 +298,7 @@ mod tests {
     async fn context_indicator_opens_above_and_stays_reachable(cx: &mut TestAppContext) {
         crate::conversation_view::tests::init_test(cx);
         cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
+            ide_ai::ThreadStore::init_global(cx);
             LanguageModelRegistry::test(cx);
         });
         let project = Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;

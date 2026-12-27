@@ -14,7 +14,7 @@ Open one trusted local folder. In the Agent Panel or Threads Sidebar, choose **N
 | OpenCode                                  | OpenCode 2 Server with your OpenCode provider      | `opencode`                                                                    |
 | [Additional agents](./external-agents.md) | An installed ACP connection                        | Use a separately configured CLI in a [terminal thread](./terminal-threads.md) |
 
-For a known ACP connection to the same product, expand the agent's menu and check **Advanced connections**. Custom connections retain their own identities. Older built-in agent conversations open as read-only history. You can edit a local draft before signing in. Connecting does not submit the draft.
+For a known ACP connection to the same product, expand the agent's menu and check **Advanced connections**. Custom connections retain their own identities. Older built-in conversations open as [read-only history](./zed-agent.md). You can edit a local draft before signing in. Connecting does not submit the draft.
 
 A project with several root folders, a shared project or a remote connection can't start these local runtimes. Open each folder or worktree as a separate project to run them side by side. Review the project's configuration before granting trust. Native tools, plugins and hooks may run code with your local permissions.
 
@@ -58,7 +58,7 @@ A final answer can appear before Codex finishes a hook or starts a follow-up ste
 
 Start Luma with `ANTHROPIC_API_KEY` available in its environment. Keep the value out of project files and terminal history. Choose **Claude Code → Chat**. If you have a personal subscription, choose **New terminal session** to use your Claude CLI login. The first connection uses Luma's managed Node and npm setup to install the pinned [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview). The SDK runs its own Claude Code process. This integration requires an API key and does not offer Claude subscription sign-in.
 
-Open **Settings → Native Runtimes → Claude Code → SDK configuration**. **Isolated** is the default. **Dedicated user settings** lets new connections load the rules, skills, plugins, hooks, MCP servers and subagents configured for this API profile. Hooks and plugins can execute commands. Enable this option only for configuration you trust. Project and local settings stay excluded. The user setting is `agent.claude_sdk_user_config`.
+Open **Settings → AI → Agent Connections → Claude Code → SDK configuration**. **Isolated** is the default. **Dedicated user settings** lets new connections load the rules, skills, plugins, hooks, MCP servers and subagents configured for this API profile. Hooks and plugins can execute commands. Enable this option only for configuration you trust. Project and local settings stay excluded. The user setting is `agent.claude_sdk_user_config`.
 
 Each API key gets a separate folder under `external_agents/native/claude-config` in Luma’s application data. Changing keys starts a new profile. Earlier histories without verified ownership stay in their original folders. To resume or fork a chat, use the original profile and project folder.
 

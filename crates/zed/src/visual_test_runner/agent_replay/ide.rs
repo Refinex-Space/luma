@@ -547,6 +547,19 @@ pub(super) fn run(
                     .spring_project(tree)
                     .is_some_and(|slot| slot.status == SpringStatus::Incomplete)
             }) {
+                let report_index = |cx: &App| {
+                    if let Some(slot) = project.read(cx).spring_project(tree) {
+                        println!(
+                            "Spring import revision={} modules={} pending={} issues={:?} omitted={:?}",
+                            slot.revision,
+                            slot.modules.len(),
+                            slot.pending_modules.len(),
+                            slot.issues.values().collect::<Vec<_>>(),
+                            slot.index.as_ref().map(|index| index.omitted)
+                        );
+                    }
+                };
+                cx.read(report_index);
                 println!("Incomplete initial Spring index. Reindexing after Java import.");
                 project.update(cx, |project, cx| project.restart_spring_tools(tree, cx));
                 pump(cx, "Spring index after import", |cx| {
@@ -554,7 +567,8 @@ pub(super) fn run(
                         .read(cx)
                         .spring_project(tree)
                         .is_some_and(|slot| slot.status == SpringStatus::Ready)
-                })?;
+                })
+                .inspect_err(|_| cx.read(report_index))?;
             }
             select(&editor, ORIGINAL, recording, cx)?;
             cx.simulate_input(recording.handle.into(), UNSAVED);

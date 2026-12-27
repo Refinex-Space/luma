@@ -301,6 +301,6 @@ pub fn active_thread_id(
 
 pub fn init_resource_draft(cx: &mut App) {
     crate::thread_metadata_store::ThreadMetadataStore::init_global(cx);
-    agent::ThreadStore::init_global(cx);
+    ide_ai::ThreadStore::init_global(cx);
     language_model::LanguageModelRegistry::test(cx);
 }

@@ -2,7 +2,7 @@
 
 [简体中文](#zh)
 
-Type a request in the [Agent Panel](./agent-panel.md) and choose **Enhance Prompt**, the sparkle next to **Add Context**. Luma asks the enhancement model to revise the draft in place. Review the result, edit it, then send it when ready. The model can leave a clear request unchanged.
+Type a request in a chat or a local draft in the [Agent Panel](./agent-panel.md) and choose **Enhance Prompt**, the sparkle next to **Add Context**. Luma asks the enhancement model to revise the draft in place. Review the result, edit it, then send it when ready. The model can leave a clear request unchanged.
 
 For example, if you write “Fix pagination here” with a relevant editor open, the revision can name that file and describe the behavior to check. File matches are leads to investigate. Check any assumptions before sending.
 
@@ -12,9 +12,9 @@ For example, if you write “Fix pagination here” with a relevant editor open,
 
 ## Choose the model
 
-Go to **Settings → AI → Agent Configuration → Prompt Enhancement Model**, or open **Session details → Enhancement model**. Luma Agent uses the current model until you choose another. The selection applies to prompt enhancement across threads. Select **No dedicated model** or click the reset icon to clear it. The model that receives the final message and its permission settings stay the same.
+Open **Settings → AI → AI Assistance → Prompt Enhancement Model** and select an authenticated provider and model. In a chat, you can also use **Session details → Enhancement model**. This selection applies across threads. Clear it to disable enhancement.
 
-For an external ACP agent, choose an authenticated model available through Luma. The agent's login alone does not supply a separate inference endpoint. If the selected model is unavailable, Luma keeps the draft and offers a model picker.
+A new installation has no enhancement model. Luma keeps your draft if the model is missing or unavailable. You can enhance a local draft before connecting an agent. The IDE never borrows the agent's sign-in or sends your rewrite to the chat automatically.
 
 Each enhancement can use provider quota even if you cancel or keep the original. Hover over the sparkle to check the provider and model before clicking.
 
@@ -22,11 +22,11 @@ Each enhancement can use provider quota even if you cancel or keep the original.
 
 The chosen model receives the draft in a separate request with no tools or main thread ID. Luma uses placeholders for native references, files and images. Anything you paste as plain text is part of the request. Remove private information before enhancing. Automatic checks catch some common credentials and unsafe changes, but cannot guarantee a safe or accurate rewrite.
 
-For a trusted local project and matching providers, Luma can include project-relative paths, active lines and a symbol name, up to three filename matches and one short prior user message for a follow-up. External agents, shared or restricted projects and cross-provider calls use the draft alone. The enhancer does not run repository scripts or read attachment bodies.
+In a connected chat with a trusted, unshared local project, Luma can include a project-relative path, line numbers, a symbol name and up to three filename matches. These hints can go to a different provider than your agent. A local draft without a connected chat sends only the draft. The enhancer excludes chat history, attachment bodies and repository scripts.
 
 To send only the draft, set `agent.prompt_enhancer_context` to `false` in your user settings. The following example also selects a local model. Use a model that is already available in [LLM Providers](./llm-providers.md).
 
-```json
+```json [settings]
 {
   "agent": {
     "prompt_enhancer_model": {
@@ -52,9 +52,9 @@ Drafts and rewrites are limited to 24 KiB each. A small model context window may
 
 ### 模型与费用
 
-在 **设置 → AI → 智能体配置 → 提示词强化模型** 中选择或切换模型。也可以在 **会话详情 → 强化模型** 中修改。内置 Luma Agent 默认使用会话当前模型。单独指定后，这个选择适用于所有会话的强化操作。在设置中选择 **不指定独立模型** 或点击重置图标即可清除。正常发送使用的模型、思考深度和权限保持不变。
+在 **设置 → AI → AI 辅助功能 → 提示词强化模型** 中选择已登录的服务商和模型。已连接的会话也可从 **会话详情 → 强化模型** 更改。这个选择适用于所有会话，清除后暂停强化。
 
-外部 ACP 会话需要单独指定 Luma 能调用的模型。外部智能体的登录状态无法直接用于独立请求。模型不可用时可以重新选择，Luma 不会自动改用其他服务商。
+初次安装时没有默认强化模型。你可以先写本地草稿，选好模型后直接强化，无需启动智能体。Luma 不会借用智能体的登录状态。模型不可用时，草稿会保留。
 
 悬停在星光图标上可以核对服务商和模型。每次强化均可能消耗模型额度，取消等待或保留原稿也可能产生费用。
 
@@ -62,6 +62,6 @@ Drafts and rewrites are limited to 24 KiB each. A small model context window may
 
 强化模型会收到草稿正文。请求不带主会话标识或工具。原生引用、文件和图片在请求中使用占位符，附件正文留在本地。直接粘贴进正文的代码或日志会随草稿发送。请先移除敏感信息，自动检查只能识别部分常见凭据和越权改写。
 
-当内置会话和强化模型的服务商及上游一致时，Luma 可以从可信本地项目选取相对路径、当前行范围、符号名和最多三个匹配文件名。追问时还可能带上一条简短的用户消息。外部 ACP、远程、共享或受限项目及跨服务商请求仅使用草稿。
+在已连接的会话中，如果本地项目可信且未参与协作，强化模型还可能收到项目相对路径、行号、符号名和最多三个匹配的文件名。请留意强化模型与会话可能属于不同的服务商。尚未连接的本地草稿只发送草稿正文。强化请求不会附带会话历史。
 
 如需仅发送草稿，在用户设置中把 `agent.prompt_enhancer_context` 设为 `false`。上面的 JSON 还演示了如何用 `agent.prompt_enhancer_model` 指定独立模型，请替换为本机已配置的模型。草稿与结果各限 24 KiB，小上下文模型可能需要更短的输入。请求等待上限为 35 秒。

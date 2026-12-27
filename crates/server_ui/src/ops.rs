@@ -3,10 +3,10 @@ mod terminal_access;
 mod upload;
 
 use super::*;
-use agent::{SshAction, SshInput, ToolPermissionDecision};
 use agent_ui::resources::{self, Call, Group, Target};
 use futures::FutureExt as _;
 use gpui::{AnyWindowHandle, AsyncApp, EntityId};
+use ide_ai::{SshAction, SshInput, ToolPermissionDecision};
 use review::{Audit, ReviewText};
 use serde_json::{Value, json};
 use server_core::{
@@ -525,7 +525,7 @@ impl ServerPanel {
                         };
                         state.authorized_link(host, thread, reference, cx).is_some()
                             && !matches!(
-                                agent::ssh_permission(
+                                ide_ai::ssh_permission(
                                     &list_inputs(&listed_servers(state, thread, cx)),
                                     None,
                                     cx
@@ -880,7 +880,7 @@ impl Access {
 
     fn policy(&self, inputs: &[String], command: Option<&str>, cx: &App) -> Result<bool> {
         self.valid(cx)?;
-        match agent::ssh_permission(inputs, command, cx) {
+        match ide_ai::ssh_permission(inputs, command, cx) {
             ToolPermissionDecision::Deny(_) => Err(anyhow!(DENIED)),
             ToolPermissionDecision::Confirm => Ok(true),
             ToolPermissionDecision::Allow => Ok(false),

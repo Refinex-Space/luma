@@ -157,7 +157,7 @@ To change the default, add this to your `settings.json`:
 }
 ```
 
-See [Configuring Zed](./configuring-zed.md) for more about the Settings Editor.
+See [All Settings](./reference/all-settings.md) for the Settings Editor reference.
 
 #### Split vs unified
 
@@ -381,11 +381,13 @@ To view a stash's contents, select it in the stash picker and press {#kb stash_p
 
 ## AI Support in Git
 
-In **Settings → Version Control → Git AI Generation**, open **Commit Message** or **Pull Request**. Each page has its own model, output language, project rules switch and editable prompt. Configure a [model provider](./ai/quick-start.md) to generate text.
+In **Settings → Version Control → Git AI Generation**, open **Commit Message** or **Pull Request**. Each page has its own model, output language, project rules switch and editable prompt. Configure a [model provider](./ai/llm-providers.md) for IDE assistance. You can generate a draft without an agent connection.
 
 The built-in prompts follow the display language when Luma starts. **Output Language** can follow the interface or use English or Simplified Chinese independently. Choose **Save** to keep a custom prompt across language changes. **Restore Default** removes only that prompt override. Other settings stay in place.
 
 ### Commit messages
+
+Choose **Git Commit Message Model** in [AI Assistance](./ai/agent-settings.md#feature-specific-models) or set an explicit **IDE Assistance Model** as the default. With neither set, select a model before generating. A chat login doesn't supply one.
 
 Click the generation icon in the Git panel or use {#action git::GenerateCommitMessage}. Luma uses the staged diff when available and otherwise uses tracked changes. The built-in template requests Conventional Commits. The editor offers variables for the subject, recent commits and diff. Unused context is included automatically.
 

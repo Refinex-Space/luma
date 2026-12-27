@@ -210,7 +210,6 @@ All databases	所有数据库
 All domains (unrestricted)	所有域名（无限制）
 All highlights are filtered out	已筛除所有高亮项
 All matching rows · re-run read	所有匹配行 · 重新读取
-All native Agent threads in this workspace can use this source until disconnect. Metadata or sampled data can be sent to your model provider. Changes require separate approval.	此工作区的所有内置智能体会话都可使用该数据源，直至断开。元数据或抽样数据可能发送给模型服务商。每次变更均需单独审批。
 All paths except protected Git metadata	受保护的 Git 元数据以外的所有路径
 All pending changes will be committed.	将提交该事务中所有未提交的变更。
 All rows · re-run read	全部行 · 重新读取
@@ -1360,7 +1359,6 @@ Enable full access for this thread	为当前会话开启完整权限
 Enable full access for this thread?	为当前会话开启完整权限？
 Restore default permissions for this thread	恢复当前会话的默认权限
 Full access requires a trusted local project that is not shared.	仅可在受信任且未共享的本地项目中开启完整权限。
-Luma Agent can run commands, change or delete files, and use MCP tools to send data or change external systems. It can access specific hosts and write to selected folders outside the project, including their contents. Without a sandbox, commands can have wider access.\n\nOnly new tool calls in this thread are affected. Deny rules, required confirmations and requests to remove sandbox limits still apply.	Luma Agent 可以执行命令、修改或删除文件，也能通过 MCP 工具发送数据或写入外部系统。它可自行访问指定网站，并写入项目外的指定目录及其子目录。未启用沙箱时，命令的访问范围可能更大。\n\n仅对当前会话后续的工具调用生效。拒绝规则和强制确认仍然有效，解除沙箱限制仍需审批。
 Default Prettier options, in the format as in package.json section for Prettier.	Prettier 的默认选项，格式与 package.json 中的 Prettier 配置相同。
 Default Speed and Usage	默认速度和用量
 Default Width	默认宽度
@@ -2791,7 +2789,6 @@ Not attached to an editor	未关联到编辑器
 Not authenticated	未验证身份
 Not supported on this platform	当前平台不支持
 Note	说明
-Note: custom tool permissions only apply to the Luma native agent and don’t extend to external agents connected through the Agent Client Protocol (ACP).	自定义工具权限仅适用于内置智能体，不适用于通过智能体客户端协议（ACP）连接的外部智能体。
 Nothing configured	尚未配置
 Nothing running	没有正在运行的任务
 Nothing staged	尚未暂存任何更改
@@ -2962,14 +2959,12 @@ Open Threads Sidebar	打开会话侧栏
 Open WebUI	打开 WebUI
 Open Worktrees	打开工作树
 Open a directory first	请先打开目录
-Open a native Agent conversation to share this tab.	请先打开内置智能体会话，再共享此标签页。
 Open a project to load a thread	请先打开项目以加载会话
 Open a site or local development server	打开网站或本地开发服务器
 Open a trusted local workspace first.	请先打开受信任的本地工作区。
 Open an Agent thread to add this issue. Terminal sessions do not support drafts.	请打开智能体会话以添加此问题。终端会话不支持草稿。
 Open an editable Agent conversation in this trusted local workspace.	请先在此受信任的本地工作区中打开可编辑的智能体会话。
 Open an editable Agent draft to add this issue.	请打开可编辑的智能体草稿以添加此问题。
-Open an editable native Agent thread first	请先打开可编辑的内置智能体会话
 Open an idle, editable external ACP conversation in this trusted workspace first	请先在受信任的工作区中打开空闲且可编辑的外部 ACP 会话
 Open and reanalyze the file before applying this fix	请先打开并重新分析文件，再应用此修复
 Open as Tab	在标签页中打开
@@ -4942,7 +4937,6 @@ Whether to allow horizontal scrolling in the project panel. When disabled, the v
 Whether to always use cmd-enter (or ctrl-enter on Linux or Windows) to send messages.	始终使用 Cmd+Enter 发送消息，在 Linux 或 Windows 上使用 Ctrl+Enter。
 Whether to automatically close JSX tags.	自动补齐 JSX 闭合标签。
 Whether to automatically enable case-sensitive search based on the search query.	根据搜索词自动决定是否区分大小写。
-Whether to automatically generate a title for Luma Agent threads using the summary model. When disabled, titles are only created when manually requested.	使用摘要模型为内置智能体会话自动生成标题。关闭后仅在手动请求时生成标题。
 Whether to automatically open Markdown files in the preview.	自动以预览模式打开 Markdown 文件。
 Whether to automatically open files after pasting or duplicating them.	粘贴文件或创建副本后自动打开文件。
 Whether to automatically open files dropped from external sources.	自动打开从外部拖入的文件。
@@ -5190,9 +5184,7 @@ Remaining	剩余
 Limit	上限
 Available	可用
 Resets	重置时间
-Sign in to use ChatGPT models with Luma Agent. For the Codex runtime, choose Codex · App Server in New Thread.	登录后，Luma 智能体可使用 ChatGPT 模型。要使用 Codex 原生运行时，请在新建会话时选择 Codex · App Server。
 Signed in as {}	已登录为 {}
-ChatGPT models for Luma Agent	供 Luma 智能体使用的 ChatGPT 模型
 Using built-in models while loading your account’s list…	正在加载账号模型列表，暂用内置列表…
 Using the built-in model list. Availability may vary.	正在使用内置模型列表，实际可用性取决于账号。
 Sign in to ChatGPT again.	请重新登录 ChatGPT。
@@ -5338,7 +5330,6 @@ Finish typing or add text to enhance this draft.	请先完成输入或添加正�
 Remove sensitive information before enhancing.	请移除敏感信息后再强化。
 Shorten the draft and try again.	请缩短草稿后重试。
 Prompt Enhancement Model	提示词强化模型
-Choose a model to enhance drafts across threads. When unset, Luma Agent uses the current model and external agents ask you to choose one.	所有会话共用此强化模型。未指定时，内置智能体使用当前模型，外部智能体会提示你选择模型。
 No dedicated model	不指定独立模型
 The model returned an unexpected format. Original kept.	模型返回的格式不正确，已保留原稿。
 The model did not finish the rewrite. Original kept.	模型未完整返回强化结果，已保留原稿。
@@ -6167,7 +6158,6 @@ Composer Predictions	下一步提示词预测
 Enable Prompt Suggestions	启用提示词预测
 Show an editable suggestion after replies. Tab or Right accepts without sending. Predictions may use plan allowance or incur API charges.	回复结束后显示一条建议。按 Tab 或右方向键填入草稿，不会发送。预测可能消耗套餐额度或产生 API 费用。
 Prediction Model	预测模型
-Send recent text to this model for Luma predictions. Leave unset to use the current Luma Agent model and prevent external fallback.	选择后，Luma 会将近期对话文本交给该模型预测。留空时沿用 Luma Agent 当前模型，并停用外部会话回退。
 Prediction Reasoning Effort	预测思考强度
 Request this reasoning effort for Luma and Codex predictions when supported.	Luma 和 Codex 预测在模型支持时使用此思考强度。
 ACP Prompt Suggestions	ACP 原生预测
@@ -7767,3 +7757,61 @@ Source for local review	来源仅供本机核对
 View result	查看结果
 The result is no longer available.	结果已过期，请重新获取。
 Saved result · Read-only	结果快照 · 只读
+Cancel summary	取消摘要
+Choose a target for this draft	选择草稿的接收方
+Choose an agent for new chats	为新对话选择智能体
+No safe message text is available to hand off.	没有可安全交接的消息文本。
+Review the draft before sending. No files, tool results or permissions are shared.	发送前请检查草稿。不会分享文件、工具结果或权限。
+Summarize last exchange…	总结最近一轮对话…
+Use Codex	使用 Codex
+Your previous conversations are in read-only history.	以往的会话可在只读历史中查看。
+Choose an available context summary model in AI Assistance.	请在「AI 辅助功能」中选择可用的上下文摘要模型。
+Context summary	上下文摘要
+Send the text below to {model} for a summary? Your provider may charge for this request.	将以下文本发送给 {model} 生成摘要？服务商可能会收费。
+Summarize	生成摘要
+Summary timed out. Please try again.	生成摘要超时，请重试。
+The model did not return a complete text summary.	模型未返回完整的文本摘要。
+Choose a mode offered by the connected agent.	选择已连接的智能体提供的会话模式。
+Keep a goal for this session without starting a task.	记录本次会话的目标，不启动任务。
+Maintain steps, dependencies and verification notes here.	手动维护步骤、依赖关系和验证笔记。
+Work plan	工作计划
+IDE Assistance Model	IDE 辅助模型
+Context Summary Model	上下文摘要模型
+Git Commit Message Model	Git 提交信息模型
+Choose a model in AI Assistance to use this feature.	请在「AI 辅助功能」中选择模型后使用此功能。
+Used for inline assistance and as the default for summaries and commit messages. Your provider may charge for requests.	用于行内辅助，也是摘要和提交信息的默认模型。服务商可能会收费。
+Summarize reviewed text on request. Leave unset to use the IDE assistance model.	经你确认后总结所选文本。留空时使用 IDE 辅助模型。
+Generate a commit message from the selected changes. Leave unset to use the IDE assistance model.	根据所选更改生成提交信息。留空时使用 IDE 辅助模型。
+Command restrictions inherited by shared SSH tools	共享 SSH 工具遵循的命令限制
+These rules limit shared IDE tools. Each agent controls its own tools. Sharing a resource still requires your approval.	这些规则限制共享的 IDE 工具。各智能体自行管理其工具，共享资源仍需你批准。
+Legacy session · Read-only	旧版会话 · 只读
+Original draft	原草稿
+Export Markdown…	导出 Markdown…
+Hand off draft	交接原草稿
+Tool result	工具结果
+Parent session	父会话
+Could not read the saved draft. The original was kept.	无法读取已保存的草稿，原稿已保留。
+Could not read the saved history. The original was kept.	无法读取已保存的历史，原记录已保留。
+Attach project memory to the {agent} draft?	将项目记忆添加到 {agent} 的草稿？
+Clear plan	清除计划
+Clear this plan?	清除这份计划？
+Copy this step into the empty composer for review.	将此步骤复制到空白输入框，检查后再发送。
+Could not save this plan. Keep the conversation open and try again.	计划保存失败。请保持会话打开，稍后再试。
+Create draft	创建草稿
+Edit goal	编辑目标
+Edit project memory. Share notes from a preview when needed.	编辑项目记忆。需要分享时，先预览笔记。
+Goal	目标
+Legacy conversation · Read-only	旧版会话 · 只读
+Only the draft text is shared. Provider charges may apply.	仅分享草稿文本。服务商可能会收费。
+Preview project memory	预览项目记忆
+Project memory exceeds 8 KB. Open the file and share a selection.	项目记忆超过 8 KB。请打开文件并选择要分享的内容。
+Review empty or sensitive project memory before sharing.	项目记忆为空或含敏感信息，请检查后再分享。
+The draft or memory changed. Preview it again.	草稿或项目记忆已更改，请重新预览。
+This plan is unavailable. Its saved copy has been kept.	此计划暂不可用，已保留保存的副本。
+This removes the steps and your verification notes from this conversation.	这会删除本次会话中的计划步骤和验证笔记。
+Choose Codex, Claude Code, OpenCode or an ACP connection in the workbench.	在工作台选择 Codex、Claude Code、OpenCode 或 ACP 连接。
+Open Agent Workbench	打开智能体工作台
+Read-only history is unavailable in this project.	此项目无法读取旧版会话。
+Sign in here for IDE assistance. To chat with Codex, choose Codex in New Thread.	在此登录以使用 IDE 辅助功能。要与 Codex 对话，请在新建会话时选择 Codex。
+ChatGPT models for IDE assistance	用于 IDE 辅助功能的 ChatGPT 模型
+Sensitive content hidden	已隐藏敏感内容

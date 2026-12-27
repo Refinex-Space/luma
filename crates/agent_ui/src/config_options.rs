@@ -1539,10 +1539,7 @@ impl ConfigOptionPickerDelegate {
                 option.name.clone()
             };
             div()
-                .debug_selector({
-                    let selector = selector.clone();
-                    move || selector.clone()
-                })
+                .debug_selector(|| selector.clone())
                 .child(
                     ui::Button::new(ElementId::Name(selector.into()), title)
                         .size(ButtonSize::Medium)

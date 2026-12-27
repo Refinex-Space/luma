@@ -633,6 +633,74 @@ pub(super) fn run(
         elapsed: 0,
         continuous: case.starts_with("motion-"),
     };
+    if case == "legacy-420" {
+        recording.frame("choose", 400, cx)?;
+        cx.simulate_click(handle.into(), point(px(854.), px(494.)), Modifiers::none());
+        recording.frame("menu", 200, cx)?;
+        cx.simulate_click(handle.into(), point(px(702.), px(315.)), Modifiers::none());
+        recording.frame("dismissed", 150, cx)?;
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.preview_history_fixture(window, cx))
+        })??;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if cx.update_window(handle.into(), |_, window, cx| {
+                workspace.update(cx, |workspace, cx| workspace.has_active_modal(window, cx))
+            })? {
+                break;
+            }
+            ensure!(Instant::now() < deadline, "archive dialog did not appear");
+            std::thread::yield_now();
+        }
+        recording.frame("history", 450, cx)?;
+        ensure!(
+            cx.read(|cx| {
+                let panel = panel.read(cx);
+                let store = panel.connection_store().read(cx);
+                panel.active_conversation_view().is_none()
+                    && store.entry(&Agent::LegacyHistory).is_none()
+                    && NativeProvider::ALL
+                        .into_iter()
+                        .all(|provider| store.entry(&Agent::NativeRuntime(provider)).is_none())
+            }),
+            "preview opened a session"
+        );
+        cx.simulate_click(handle.into(), point(px(829.), px(114.)), Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_input(handle.into(), "幂等键");
+        recording.frame("search", 250, cx)?;
+        cx.update_window(handle.into(), |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.finish_fixture_search(window, cx))
+        })??;
+        recording.frame("review", 200, cx)?;
+        cx.simulate_click(handle.into(), point(px(833.), px(572.)), Modifiers::none());
+        cx.run_until_parked();
+        cx.dispatch_action(handle.into(), menu::SelectNext);
+        recording.frame("target", 200, cx)?;
+        cx.dispatch_action(handle.into(), menu::Confirm);
+        cx.run_until_parked();
+        recording.frame("handoff", 300, cx)?;
+        ensure!(
+            cx.read(|cx| {
+                let panel = panel.read(cx);
+                panel
+                    .active_thread_id(cx)
+                    .and_then(|id| panel.editor_text(id, cx))
+                    .as_deref()
+                    == Some("请补一条响应丢失后，使用相同幂等键重试的测试。")
+                    && panel.active_thread_is_draft(cx)
+                    && panel
+                        .connection_store()
+                        .read(cx)
+                        .entry(&Agent::NativeRuntime(NativeProvider::Codex))
+                        .is_none()
+            }),
+            "unexpected handoff content or a runtime was started"
+        );
+        return Ok(());
+    }
     if case.ends_with("-login") {
         recording.frame("login", 400, cx)?;
         cx.simulate_click(handle.into(), point(px(715.), px(724.)), Modifiers::none());
@@ -1644,7 +1712,12 @@ pub(super) fn run(
             .and_then(|item| item.text())
             .context("no diagnostic")?;
         ensure!(
-            message.starts_with("Luma Agent\ncategory=")
+            message.starts_with(&format!(
+                "Luma\ncategory={}\nplatform={}-{}\nreason=",
+                ui::t("Connection lost"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )) && message.lines().count() == 4
                 && !message.contains("orders")
                 && !message.contains("disconnect\n"),
             "expected safe diagnostic"

@@ -529,13 +529,7 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
             app_state.fs.clone(),
             app_state.client.http_client(),
         );
-        agent_ui::init(
-            app_state.fs.clone(),
-            app_state.languages.clone(),
-            true,
-            false,
-            cx,
-        );
+        agent_ui::init(app_state.fs.clone(), app_state.languages.clone(), true, cx);
         settings_ui::init(cx);
 
         // Load default keymaps so tooltips can show keybindings like "f9" for ToggleBreakpoint
@@ -5653,6 +5647,9 @@ fn run_native_runtime_preview(
         }
         settings::SettingsStore::update_global(cx, |store, cx| {
             store.update_user_settings(cx, |content| {
+                if replay.as_deref() == Some("legacy-420") {
+                    content.workspace.use_system_prompts = Some(false);
+                }
                 if reduced_motion {
                     content.reduce_motion = Some(settings::ReduceMotionMode::On);
                 }
@@ -5714,6 +5711,9 @@ fn run_native_runtime_preview(
     let panel = cx.update_window(handle.into(), |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
             let panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+            if replay.as_deref() == Some("legacy-420") {
+                panel.update(cx, |panel, cx| panel.test_retired_default(cx));
+            }
             workspace.add_panel(panel.clone(), window, cx);
             workspace.set_agent_mode(true, window, cx);
             panel
@@ -5754,6 +5754,15 @@ fn run_native_runtime_preview(
                 capture("menu", cx)?;
             }
         }
+    }
+    if replay.as_deref() == Some("legacy-420") {
+        cx.update(ui_prompt::init);
+        agent_replay::run("legacy-420", None, output, handle, workspace, panel, cx)?;
+        cleanup_sidebar_test_window(handle, cx)?;
+        cx.run_until_parked();
+        agent_replay::measure_resources("after-window-close")?;
+        println!("Replay finished");
+        return Ok(());
     }
     if replay.as_deref() == Some("layout-420-en") {
         let paint_menu = |cx: &mut VisualTestAppContext| -> Result<()> {
@@ -6531,7 +6540,6 @@ fn run_agent_thread_view_test(
     cx: &mut VisualTestAppContext,
     update_baseline: bool,
 ) -> Result<TestResult> {
-    use agent::{AgentTool, ToolInput};
     use agent_ui::AgentPanel;
 
     // Create a temporary directory with the test image
@@ -6578,67 +6586,18 @@ fn run_agent_thread_view_test(
 
     let worktree_name = cx.read(|cx| worktree.read(cx).root_name_str().to_string());
 
-    // Create the necessary entities for the ReadFileTool
-    let action_log = cx.update(|cx| cx.new(|_| action_log::ActionLog::new(project.clone())));
-
-    // Create the ReadFileTool
-    let tool = Arc::new(agent::ReadFileTool::new(project.clone(), action_log, true));
-
-    // Create a test event stream to capture tool output
-    let (event_stream, mut event_receiver) = agent::ToolCallEventStream::test();
-
-    // Run the real ReadFileTool to get the actual image content
-    let input = agent::ReadFileToolInput {
-        path: format!("{}/test-image.png", worktree_name),
-        start_line: None,
-        end_line: None,
-    };
-    let run_task = cx.update(|cx| {
-        tool.clone()
-            .run(ToolInput::resolved(input), event_stream, cx)
-    });
-
-    cx.background_executor.allow_parking();
-    let run_result = cx.foreground_executor.block_test(run_task);
-    cx.background_executor.forbid_parking();
-    run_result.map_err(|e| match e {
-        language_model::LanguageModelToolResultContent::Text(text) => {
-            anyhow::anyhow!("ReadFileTool failed: {text}")
-        }
-        other => anyhow::anyhow!("ReadFileTool failed: {other:?}"),
-    })?;
-
-    cx.run_until_parked();
-
-    // Collect the events from the tool execution
-    let mut tool_content: Vec<acp_v2::ToolCallContent> = Vec::new();
-    let mut tool_locations: Vec<acp_v2::ToolCallLocation> = Vec::new();
-
-    while let Ok(event) = event_receiver.try_recv() {
-        if let Ok(agent::ThreadEvent::ToolCallUpdate(acp_thread::ToolCallUpdate::V2(update))) =
-            event
-        {
-            if let Some(content) = update.content.take() {
-                for content in content {
-                    let acp_v2::ToolCallContent::Content(content) = content else {
-                        anyhow::bail!(
-                            "ReadFileTool produced non-content output in the image fixture"
-                        );
-                    };
-                    tool_content.push(acp_v2::ToolCallContent::Content(content));
-                }
-            }
-            if let Some(locations) = update.locations.take() {
-                tool_locations.extend(locations);
-            }
-        }
-    }
-
-    if tool_content.is_empty() {
-        return Err(anyhow::anyhow!("ReadFileTool did not produce any content"));
-    }
-
-    // Create stub connection with the real tool output
+    // Exercise the same ACP content boundary as a runtime read without granting the
+    // fixture any tool or filesystem access beyond its temporary worktree.
+    use base64::Engine as _;
+    let pixels = std::fs::read(&image_path)?;
+    let dimensions = image::load_from_memory(&pixels)?;
+    anyhow::ensure!(dimensions.width() > 0 && dimensions.height() > 0);
+    let encoded = base64::prelude::BASE64_STANDARD.encode(pixels);
+    let image = acp_v2::ImageContent::new(encoded, "image/png");
+    let tool_content = vec![acp_v2::ToolCallContent::Content(Box::new(
+        acp_v2::Content::new(acp_v2::ContentBlock::Image(image)),
+    ))];
+    let tool_locations = vec![acp_v2::ToolCallLocation::new(image_path.clone())];
     let connection = StubAgentConnection::new();
     let tool_call = acp_v2::ToolCallUpdate::new("read_file")
         .title(format!("Read file `{}/test-image.png`", worktree_name))
@@ -7226,7 +7185,7 @@ fn run_multi_workspace_sidebar_visual_tests(
     // Save test threads to the ThreadStore for each workspace
     let save_tasks = multi_workspace_window
         .update(cx, |multi_workspace, _window, cx| {
-            let thread_store = agent::ThreadStore::global(cx);
+            let thread_store = ide_ai::ThreadStore::global(cx);
             let workspaces: Vec<_> = multi_workspace.workspaces().cloned().collect();
             let mut tasks = Vec::new();
 
@@ -7258,29 +7217,13 @@ fn run_multi_workspace_sidebar_visual_tests(
                 };
 
                 let task = thread_store.update(cx, |store, cx| {
-                    store.save_thread(
+                    store.seed_for_test(
                         acp_v2::SessionId::new(Arc::from(session_id)),
-                        agent::DbThread {
+                        ide_ai::DbThread {
                             title: title.to_string().into(),
                             messages: Vec::new(),
                             updated_at,
-                            detailed_summary: None,
-                            initial_project_snapshot: None,
-                            cumulative_token_usage: Default::default(),
-                            request_token_usage: Default::default(),
-                            model: None,
-                            profile: None,
-                            subagent_context: None,
-                            speed: None,
-                            thinking_enabled: false,
-                            thinking_effort: None,
-                            thread_only: false,
-                            profile_downgraded_for_restricted_workspace: false,
-                            ui_scroll_position: None,
-                            draft_prompt: None,
-                            sandboxed_terminal_temp_dir: None,
-                            sandbox_grants: Default::default(),
-                            work_plan: None,
+                            ..Default::default()
                         },
                         path_list,
                         cx,

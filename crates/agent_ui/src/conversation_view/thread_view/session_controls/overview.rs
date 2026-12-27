@@ -174,7 +174,6 @@ impl ThreadView {
     ) -> Stateful<Div> {
         let thread = self.thread.read(cx);
         let connection = thread.connection();
-        let native = self.as_native_thread(cx);
         let selected = |category| {
             self.config_options_view
                 .as_ref()
@@ -206,17 +205,7 @@ impl ThreadView {
                         mode,
                     ));
                 }
-                let profile = native.as_ref().and_then(|_| {
-                    let id = agent_settings::AgentProfileId(mode.as_str().into());
-                    AgentSettings::get_global(cx)
-                        .profiles
-                        .get(&id)
-                        .map(|profile| {
-                            crate::profile_selector::profile_display_name(&id, &profile.name)
-                                .to_string()
-                        })
-                });
-                panel.child(Self::session_row(ui::t("Mode"), profile.unwrap_or(mode)))
+                panel.child(Self::session_row(ui::t("Mode"), mode))
             })
             .when_some(
                 catalog
@@ -280,7 +269,7 @@ impl ThreadView {
                 },
             )
             .child(div().px_1p5().child(self.render_enhancement_settings(cx)));
-        if native.is_none() && agent_servers::NativeProvider::from_id(&self.agent_id).is_none() {
+        if agent_servers::NativeProvider::from_id(&self.agent_id).is_none() {
             let features = [
                 (connection.supports_load_session(), ui::t("History")),
                 (connection.supports_resume_session(), ui::t("Resume")),

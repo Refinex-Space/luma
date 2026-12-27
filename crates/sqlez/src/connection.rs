@@ -65,6 +65,15 @@ impl Connection {
         Self::open(uri, true).unwrap_or_else(|_| Self::open_memory(Some(uri)))
     }
 
+    /// Open an existing local database without creating a file or silently replacing
+    /// an unavailable database with an empty in-memory one.
+    pub fn open_read_only(path: &str) -> Result<Self> {
+        let connection =
+            Self::open_with_flags(path, true, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX)?;
+        connection.write.replace(false);
+        Ok(connection)
+    }
+
     pub fn open_memory(uri: Option<&str>) -> Self {
         if let Some(uri) = uri {
             let in_memory_path = format!("file:{}?mode=memory&cache=shared", uri);

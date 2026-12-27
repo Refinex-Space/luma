@@ -7,9 +7,9 @@ description: Use ChatGPT, Claude, Copilot, OpenCode, Cursor, and other existing 
 
 Use this page when you already pay for an AI product and want to know how it fits into Zed.
 
-Some subscriptions work as Zed model providers. Others are used through an External Agent or terminal CLI.
+For an eligible model provider, [choose an IDE assistance model](./agent-settings.md#feature-specific-models) after signing in. A [chat runtime](./native-runtimes.md), ACP connection or terminal CLI uses its own sign-in. Check which account receives each request.
 
-| Subscription                  | Zed AI features                                      | External Agent via ACP                | Terminal Thread                | Notes                                                            |
+| Subscription                  | IDE assistance                                       | External Agent via ACP                | Terminal Thread                | Notes                                                            |
 | ----------------------------- | ---------------------------------------------------- | ------------------------------------- | ------------------------------ | ---------------------------------------------------------------- |
 | Zed Pro, Business, or Student | [Zed-hosted models](../account/zed-hosted-models.md) | No                                    | No                             | Billed through Zed                                               |
 | ChatGPT Plus / Pro            | ChatGPT Subscription                                 | Codex where supported                 | Codex CLI                      | Sign in with OpenAI in Zed; separate from OpenAI API keys        |
@@ -20,7 +20,7 @@ Some subscriptions work as Zed model providers. Others are used through an Exter
 
 ## ChatGPT Plus / Pro {#chatgpt}
 
-To use your eligible ChatGPT plan with Codex tools and history, select [Codex · App Server](./native-runtimes.md#codex) in **New Thread**. Codex manages sign-in. The separate **ChatGPT Subscription** model provider keeps the Luma Agent loop and uses its own credentials.
+To use your eligible ChatGPT plan with Codex tools and history, select [Codex → Chat](./native-runtimes.md#codex) in **New Thread**. Codex manages sign-in. The **ChatGPT Subscription** provider for IDE assistance has its own credentials. Selecting it won't start Codex or open Codex history.
 
 OpenAI API access is separate. If you have OpenAI API credits or API billing, use [Use API Access](./use-api-access.md#openai).
 
@@ -28,19 +28,19 @@ OpenAI API access is separate. If you have OpenAI API credits or API billing, us
 
 Claude Pro and Max subscriptions are separate from Anthropic API credits. Use Claude Agent or Claude Code where supported if you want subscription-backed Claude behavior.
 
-The [Claude Code · SDK](./native-runtimes.md#claude) runtime requires an Anthropic API key. For Anthropic models in Luma Agent, see [Use API Access](./use-api-access.md#anthropic).
+The [Claude Code → Chat](./native-runtimes.md#claude) connection uses an Anthropic API key. For Anthropic models in IDE assistance, see [Use API Access](./use-api-access.md#anthropic).
 
 See [What Anthropic's New Claude Billing Means for Zed Users](https://zed.dev/blog/anthropic-subscription-changes) for more context.
 
 ## GitHub Copilot {#github-copilot}
 
-GitHub Copilot can be used as a Copilot Chat model provider for Zed AI features where supported. Copilot can also be used for [Edit Prediction](./edit-prediction.md).
+GitHub Copilot can be used as a Copilot Chat model provider for IDE assistance where supported. Copilot can also be used for [Edit Prediction](./edit-prediction.md).
 
 If you use a Copilot agent or CLI, that setup is owned by Copilot. See [External Agents](./external-agents.md) and [Terminal Threads](./terminal-threads.md).
 
 ### GitHub Copilot Enterprise {#copilot-enterprise}
 
-To use your enterprise instance for Copilot Chat and edit predictions, add this to your settings file ([how to edit](../configuring-zed.md#settings-files)):
+To use your enterprise instance for Copilot Chat and edit predictions, add this to your settings file ([how to edit](./quick-start.md#ai-settings)):
 
 ```json [settings]
 {

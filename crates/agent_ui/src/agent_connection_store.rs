@@ -210,7 +210,7 @@ impl AgentConnectionStore {
         }
         // Legacy links and old settings can still carry an executable-shaped
         // key. Reject before touching either the cache or the server delegate.
-        if key.id() == *agent::ZED_AGENT_ID || server.agent_id() == *agent::ZED_AGENT_ID {
+        if key.id() == *ide_ai::LEGACY_AGENT_ID || server.agent_id() == *ide_ai::LEGACY_AGENT_ID {
             return cx.new(|_| AgentConnectionEntry::Error {
                 error: LoadError::Other(
                     ui::t("Luma Agent history is read-only. Choose an agent to start a chat.")
@@ -361,7 +361,8 @@ impl AgentConnectionStore {
     ) {
         let store = store.read(cx);
         self.entries.retain(|key, _| match key {
-            Agent::NativeAgent | Agent::NativeRuntime(_) => true,
+            Agent::LegacyHistory => false,
+            Agent::NativeRuntime(_) => true,
             Agent::Custom { id } => store.external_agents.contains_key(id),
             #[cfg(any(test, feature = "test-support"))]
             Agent::Stub => true,
@@ -601,32 +602,5 @@ mod tests {
             "late success cannot outlive its owner"
         );
         assert_eq!(connection.shutdown_calls(), 1);
-    }
-}
-
-#[cfg(test)]
-pub(crate) struct LegacyFixture(pub agent::NativeAgentServer);
-
-#[cfg(test)]
-impl AgentServer for LegacyFixture {
-    fn logo(&self) -> ui::IconName {
-        self.0.logo()
-    }
-
-    fn agent_id(&self) -> project::AgentId {
-        "legacy-model-fixture".into()
-    }
-
-    fn connect(
-        &self,
-        delegate: AgentServerDelegate,
-        project: Entity<Project>,
-        cx: &mut App,
-    ) -> Task<Result<Rc<dyn AgentConnection>>> {
-        self.0.connect(delegate, project, cx)
-    }
-
-    fn into_any(self: Rc<Self>) -> Rc<dyn std::any::Any> {
-        self
     }
 }

@@ -99,90 +99,6 @@ fn context_map(usage: &acp_thread::TokenUsage, cx: &App) -> impl IntoElement {
 }
 
 impl ThreadView {
-    fn request_history(&self, cx: &Context<Self>) -> Option<Div> {
-        let native = self.as_native_thread(cx)?;
-        let thread = native.read(cx);
-        let mut recent = self
-            .thread
-            .read(cx)
-            .entries()
-            .iter()
-            .enumerate()
-            .rev()
-            .filter_map(|(index, entry)| {
-                let message = entry.user_message()?;
-                let usage = thread.request_usage_for_message(message.client_id.as_ref()?)?;
-                Some((index, usage.total_tokens()))
-            })
-            .take(18)
-            .collect::<Vec<_>>();
-        if recent.len() < 2 {
-            return None;
-        }
-        let peak = recent
-            .iter()
-            .map(|(_, tokens)| *tokens)
-            .max()
-            .filter(|peak| *peak > 0)?;
-        recent.reverse();
-        Some(
-            v_flex()
-                .flex_none()
-                .w_full()
-                .px_1p5()
-                .gap_1()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .child(
-                            Label::new(ui::t("Latest requests"))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            Label::new(tokens(peak))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        ),
-                )
-                .child(h_flex().w_full().h_12().gap_1().items_end().children(
-                    recent.into_iter().map(|(index, total)| {
-                        let label = ui::t("{count} tokens used").replace("{count}", &tokens(total));
-                        div()
-                            .id(("usage-turn", index))
-                            .debug_selector(move || format!("usage-turn-{index}"))
-                            .flex_1()
-                            .h_full()
-                            .max_w_8()
-                            .flex()
-                            .items_end()
-                            .cursor_pointer()
-                            .tab_index(0isize)
-                            .tab_stop(true)
-                            .role(gpui::Role::Button)
-                            .aria_label(label.clone())
-                            .tooltip(Tooltip::text(label))
-                            .group("usage-bar")
-                            .child(
-                                div()
-                                    .rounded_sm()
-                                    .w_full()
-                                    .min_h(px(2.))
-                                    .h(relative(total as f32 / peak as f32))
-                                    .bg(cx.theme().colors().icon_accent.opacity(0.65))
-                                    .group_hover("usage-bar", |bar| {
-                                        bar.bg(cx.theme().colors().icon_accent)
-                                    }),
-                            )
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.scroll_to_entry(index, cx)),
-                            )
-                    }),
-                )),
-        )
-    }
-
     fn render_context_usage(
         &self,
         usage: acp_thread::TokenUsage,
@@ -843,23 +759,12 @@ impl ThreadView {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let thread = self.thread.read(cx);
-        let native = self.as_native_thread(cx);
-        let native = native.as_ref().map(|native| native.read(cx));
-        let model = native.and_then(|thread| thread.model());
         let usage = thread.token_usage();
-        let cumulative = native
-            .map(|thread| thread.cumulative_token_usage().total_tokens())
-            .filter(|tokens| *tokens > 0);
 
         let catalog = NativeCatalog::for_thread(&self.thread, cx);
         let limit = usage
             .and_then(|usage| usage.max_tokens)
             .filter(|limit| *limit > 0)
-            .or_else(|| {
-                model
-                    .map(|model| model.max_token_count())
-                    .filter(|limit| *limit > 0)
-            })
             .or_else(|| catalog.as_ref()?.open_code_model.as_ref()?.context_window);
         let account = details.account.as_ref().or_else(|| thread.reported_quota());
         let snapshot = catalog
@@ -1017,16 +922,12 @@ impl ThreadView {
                     }),
                 )
             })
-            .when_some(cumulative, |panel, total| {
-                panel.child(Self::session_row(ui::t("Session tokens"), tokens(total)))
-            })
             .when_some(thread.cost(), |panel, cost| {
                 panel.child(Self::session_row(
                     ui::t("Cost"),
                     format!("{:.4} {}", cost.amount, cost.currency),
                 ))
             })
-            .children(self.request_history(cx))
             .child(
                 v_flex()
                     .flex_none()

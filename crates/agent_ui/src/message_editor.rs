@@ -16,7 +16,6 @@ use crate::{
     mention_set::{Mention, MentionImage, MentionSet, insert_crease_for_mention},
 };
 use acp_thread::{AgentDescriptionFormat, MentionUri};
-use agent::ThreadStore;
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::{Result, anyhow};
 use base64::Engine as _;
@@ -37,6 +36,7 @@ use gpui::{
     Focusable, Image, ImageFormat, KeyContext, SharedString, Subscription, Task, TaskExt,
     TextStyle, WeakEntity,
 };
+use ide_ai::ThreadStore;
 use language::{Buffer, CodeLabel, language_settings::InlayHintKind};
 use parking_lot::RwLock;
 use project::AgentId;
@@ -218,7 +218,7 @@ pub enum MessageEditorEvent {
     Edited,
     /// Emitted when the user opens slash-command autocomplete in this
     /// editor. Used by `ThreadView` to fire the global-skills scan
-    /// trigger; see `NativeAgent::ensure_skills_scan_started`.
+    /// trigger; see `ide_ai::observe_skills`.
     SlashAutocompleteOpened,
     /// Emitted when the user confirms a local slash command (scrolling,
     /// exporting, feedback) in this editor's completion popup. `ThreadView`
@@ -1458,8 +1458,8 @@ impl MessageEditor {
                         acp_thread::selection_name(Some(file_path.as_ref()), &line_range);
 
                     let mention_uri = MentionUri::Selection {
-                        abs_path: Some(file_path.clone()),
-                        line_range: line_range.clone(),
+                        abs_path: Some(file_path),
+                        line_range,
                         column: None,
                     };
 
@@ -2788,13 +2788,13 @@ mod tests {
 
     use super::PromptLocalCommand;
     use acp_thread::{AgentDescriptionFormat, MentionUri};
-    use agent::{ThreadStore, outline};
     use agent_client_protocol::v2::schema as acp_v2;
     use base64::Engine as _;
     use editor::{
         AnchorRangeExt as _, Editor, EditorMode, MultiBufferOffset, SelectionEffects,
         actions::{Cut, Paste, Redo, Undo},
     };
+    use ide_ai::{ThreadStore, outline};
 
     use fs::FakeFs;
     use futures::{FutureExt as _, StreamExt as _};
@@ -3702,7 +3702,7 @@ mod tests {
     /// Opening slash-command autocomplete must emit
     /// [`MessageEditorEvent::SlashAutocompleteOpened`]. `ThreadView`
     /// subscribes to that event to fire the global-skills scan trigger
-    /// (see `NativeAgent::ensure_skills_scan_started`); without the
+    /// (see `ide_ai::observe_skills`); without the
     /// event the trigger never runs and lazily-discovered skills never
     /// appear in autocomplete.
     #[gpui::test]

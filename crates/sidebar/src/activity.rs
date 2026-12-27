@@ -10,8 +10,6 @@ enum State {
     Running,
     Finalizing,
     Queued,
-    Review,
-    Paused,
     Planning,
 }
 
@@ -41,13 +39,7 @@ impl State {
             Self::Running => (IconName::PlayFilled, ui::t("Running"), Color::Accent),
             Self::Finalizing => (IconName::Clock, ui::t("Finalizing"), Color::Muted),
             Self::Queued => (IconName::Clock, ui::t("Queued"), Color::Muted),
-            Self::Review => (
-                IconName::Diff,
-                ui::t("Awaiting verification"),
-                Color::Accent,
-            ),
-            Self::Paused => (IconName::Clock, ui::t("Paused"), Color::Muted),
-            Self::Planning => (IconName::ListTodo, ui::t("Plan · Read-only"), Color::Muted),
+            Self::Planning => (IconName::ListTodo, ui::t("Work plan"), Color::Muted),
         }
     }
 }
@@ -59,7 +51,6 @@ pub(super) struct Activity {
 
 impl Activity {
     pub(super) fn add(&mut self, workspace: &Entity<Workspace>, info: &ActiveThreadInfo) {
-        use agent::WorkPhase;
         let state = match info.status {
             AgentThreadStatus::WaitingForConfirmation => Some(State::Approval),
             AgentThreadStatus::WaitingForInput => Some(State::Input),
@@ -67,12 +58,7 @@ impl Activity {
             AgentThreadStatus::Unconfirmed => Some(State::Unknown),
             AgentThreadStatus::Running => Some(State::Running),
             AgentThreadStatus::Finalizing => Some(State::Finalizing),
-            AgentThreadStatus::Completed => info.phase.map(|phase| match phase {
-                WorkPhase::Planning => State::Planning,
-                WorkPhase::Paused => State::Paused,
-                WorkPhase::Review => State::Review,
-                WorkPhase::Running => State::Unknown,
-            }),
+            AgentThreadStatus::Completed => info.has_plan.then_some(State::Planning),
         };
         if let Some(state) = state {
             self.items.push((state, info.thread_id, workspace.clone()));

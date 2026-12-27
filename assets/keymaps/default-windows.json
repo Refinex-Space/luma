@@ -261,7 +261,7 @@
       "ctrl-n": "agent::NewThread",
       "ctrl--": "pane::GoBack",
       "shift-alt-l": "agent::ManageSkills",
-      "shift-alt-p": "agent::ManageProfiles",
+      "shift-alt-p": "agent::OpenSettings",
       "ctrl-i": "agent::ToggleProfileSelector",
       "shift-tab": "agent::CycleModeSelector",
       "shift-alt-/": "agent::ToggleModelSelector",

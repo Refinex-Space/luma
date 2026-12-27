@@ -300,11 +300,19 @@ const OPENCODE_CLIENT: SdkPackage = SdkPackage {
 
 const OPEN_CODE_VERSIONS: [&str; 3] = ["2.4.4", "2.6.4", "2.6.7"];
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Install a supported OpenCode 2 release (2.4.4, 2.6.4 or 2.6.7), or choose Terminal or ACP."
+)]
+pub(super) struct IncompatibleOpenCode;
+
 fn open_code_version(output: &[u8]) -> Result<&'static str> {
     let version = std::str::from_utf8(output)?.trim();
     let version = version.strip_prefix("opencode v").unwrap_or(version);
-    OPEN_CODE_VERSIONS.into_iter().find(|known|*known==version)
-        .context("Install a supported OpenCode 2 release (2.4.4, 2.6.4 or 2.6.7), or choose Terminal or ACP.")
+    OPEN_CODE_VERSIONS
+        .into_iter()
+        .find(|known| *known == version)
+        .context(IncompatibleOpenCode)
 }
 
 async fn open_code_client(
@@ -1256,7 +1264,9 @@ mod tests {
             "2.17.9",
             "",
         ] {
-            assert!(open_code_version(text.as_bytes()).is_err());
+            let error =
+                open_code_version(text.as_bytes()).expect_err("only known versions may connect");
+            assert!(error.is::<IncompatibleOpenCode>());
         }
         Ok(())
     }

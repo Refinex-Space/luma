@@ -1,91 +1,61 @@
 ---
-title: AI Quick Start - Zed
-description: Choose the right Zed AI setup path for agents, models, subscriptions, local models, edit prediction, and privacy.
+title: AI Quick Start in Luma
+description: Choose an agent, prepare a local draft and configure optional models for IDE features.
 ---
 
 # AI Quick Start
 
-Use this page to choose the right AI setup path in Zed. If you already know the company, subscription, model provider, agent, or CLI you want to use, start with [AI by Company](./by-company.md).
+Open a project and run {#action agent::NewThread} in the command palette. You can write a local draft before an agent is ready. Connecting or signing in leaves the draft unsent.
 
-## Use the Zed Agent {#zed-agent}
+## Start a chat {#zed-agent}
 
-Use [Zed Agent](./zed-agent.md) when you want Zed's native agent to read, edit, search, and run code in your project.
+1. Open **New Thread** and choose **Codex**, **Claude Code**, **OpenCode** or an installed [ACP agent](./external-agents.md).
+2. Choose **Chat**. Follow the actions shown for installation, sign-in, version compatibility or project access. The [three direct connections](./native-runtimes.md) require a trusted, unshared local project with one root.
+3. Check the account, model and permission mode. Add context with `@` or **+**. Review the draft and send it.
 
-Zed Agent uses Zed-configured models from [LLM Providers](./llm-providers.md). It also uses Zed's built-in tools, [Agent Profiles](./agent-profiles.md), [Skills](./skills.md), [Instructions](./instructions.md), and [MCP servers](./mcp.md).
+If your previous default was the built-in agent, choose a replacement. A suggested agent still needs your selection. You can open [previous sessions](./zed-agent.md) without signing in.
 
-Start in the [Agent Panel](./agent-panel.md) to prompt the agent, add context, review changes, and manage threads.
+### Configure the connection {#configure-zed-agent}
 
-### Configure the Zed Agent {#configure-zed-agent}
+Under **Settings → AI**, open **Agent Connections** for the direct runtimes or **External Agents** to install an ACP adapter. A known adapter for the same product can appear under **Advanced connections**. Choose the same connection when reopening its threads.
 
-| If you want to...                         | Use                                       |
-| ----------------------------------------- | ----------------------------------------- |
-| Control tools and permissions             | [Agent Profiles](./agent-profiles.md)     |
-| Approve or deny individual tools          | [Tool Permissions](./tool-permissions.md) |
-| Add reusable task instructions            | [Skills](./skills.md)                     |
-| Add always-on personal or project context | [Instructions](./instructions.md)         |
-| Connect external tools and context        | [Model Context Protocol](./mcp.md)        |
+For resource access, read [IDE tools](./tools.md) and [Tool Permissions](./tool-permissions.md). Your runtime can also load its own [skills](./skills.md), [instructions](./instructions.md) and [MCP servers](./mcp.md).
 
-## Use Another Coding Agent in Zed {#agent-cli}
+## Use a command-line agent {#agent-cli}
 
-Use this path for Claude, Codex, OpenCode, Copilot, Cursor, Pi Coding Agent, Gemini CLI, or another coding agent.
+Choose **New terminal session** under the desired agent to start its CLI in the project folder. For an ordinary shell, choose **Terminal**. See [Terminal Threads](./terminal-threads.md) for configuration and restoration.
 
-| If the agent...                 | Use                                       |
-| ------------------------------- | ----------------------------------------- |
-| Integrates with Zed through ACP | [External Agents](./external-agents.md)   |
-| Runs as a CLI or TUI            | [Terminal Threads](./terminal-threads.md) |
+## Choose models for IDE assistance {#model-access}
 
-External Agents and Terminal Threads usually own their own auth, model configuration, subscriptions, tools, instructions, and MCP configuration.
+1. Open {#action agent::OpenSettings}. In **AI Assistance**, configure [LLM Providers](./llm-providers.md).
+2. Select a model for [the feature you want](./agent-settings.md#feature-specific-models). For example, choose **Prompt Enhancement Model** to rewrite a draft. To generate a Git message, select **Git Commit Message Model** or an **IDE Assistance Model**.
+3. Review the recipient before requesting a rewrite, summary or commit message. The provider may charge for each request.
 
-## Choose Which Models the Zed Agent Uses {#model-access}
+You can leave all these models unset and still use Chat, Terminal and the IDE tools available to your agent. [AI by Company](./by-company.md) lists provider and account options.
 
-The Zed Agent and other model-backed Zed AI features use models configured through [LLM Providers](./llm-providers.md).
+## Change AI settings {#ai-settings}
 
-| If you want to...                                                             | Use                                                               |
-| ----------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| Use models billed through Zed                                                 | [Zed-Hosted Models](../account/zed-hosted-models.md)              |
-| Bring your own provider API key, credits, top-ups, or usage billing           | [Use API Access](./use-api-access.md)                             |
-| Use a subscription you already pay for                                        | [Use an Existing Subscription](./use-an-existing-subscription.md) |
-| Use OpenRouter, Vercel AI Gateway, Amazon Bedrock, or another gateway         | [Use a Gateway](./use-a-gateway.md)                               |
-| Use Ollama, LM Studio, local OpenAI-compatible servers, or self-hosted models | [Use a Local Model](./use-a-local-model.md)                       |
+Use {#action agent::OpenSettings} for the [AI pages](./agent-settings.md), {#action zed::OpenSettings} for the Settings Editor or {#action zed::OpenSettingsFile} for JSON. See [All Settings](../reference/all-settings.md).
 
-Provider keys saved through Zed are stored in the system keychain, not in `settings.json`.
+## Choose a feature {#features}
 
-## Change AI Settings {#ai-settings}
+- [Agent Panel](./agent-panel.md) for context, messages and change review
+- [Parallel Agents](./parallel-agents.md) for multiple threads and worktrees
+- [Edit Prediction](./edit-prediction.md) for code completions
+- [Git assistance](../git.md#ai-support-in-git) for commit messages and pull request drafts
 
-| If you want to...                                                           | Go to                                                                    |
-| --------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| Configure LLM providers, External Agents, or MCP servers                    | [Agent Settings](./agent-settings.md) with {#action agent::OpenSettings} |
-| Disable AI, configure tool permissions, or set up edit prediction providers | Settings Editor with {#action zed::OpenSettings}                         |
-| Edit advanced JSON-only settings                                            | Settings file with {#action zed::OpenSettingsFile}                       |
+## Privacy and billing {#learn-more}
 
-For general settings mechanics, see [Configuring Zed](../configuring-zed.md).
+Check [AI Privacy](./privacy-and-security.md) and [Feedback and Training Data](./ai-improvement.md). For Zed-hosted services, see [Plans & Pricing](../account/plans-and-pricing.md), [Zed-Hosted Models](../account/zed-hosted-models.md) and [Billing](../account/billing.md). Other agents and providers use their own accounts.
 
-## Use a Specific AI Feature {#features}
+## Turn AI off {#turn-ai-off}
 
-| If you want to...                              | Use                                                  |
-| ---------------------------------------------- | ---------------------------------------------------- |
-| Prompt agents, add context, and review changes | [Agent Panel](./agent-panel.md)                      |
-| Accept AI completions while typing             | [Edit Prediction](./edit-prediction.md)              |
-| Run multiple AI tasks at once                  | [Parallel Agents](./parallel-agents.md)              |
-| Generate commit messages                       | [Git commit generation](../git.md#ai-support-in-git) |
+Open {#action zed::OpenSettings}, search for **Disable AI** and enable it. This disables AI features including the Threads Sidebar, Agent Panel and Edit Prediction.
 
-## Learn More {#learn-more}
-
-| If you want to...                    | Use                                                                                                                                            |
-| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Understand privacy and data controls | [AI Privacy](./privacy-and-security.md) and [Feedback and Training Data](./ai-improvement.md)                                                  |
-| Understand plans, usage, and billing | [Plans & Pricing](../account/plans-and-pricing.md), [Zed-Hosted Models](../account/zed-hosted-models.md), and [Billing](../account/billing.md) |
-
-## Turn AI Off {#turn-ai-off}
-
-Open the Settings Editor with {#action zed::OpenSettings}, search for `Disable AI`, and enable it.
-
-You can also add this to your settings file:
+The corresponding setting is available in `settings.json`.
 
 ```json [settings]
 {
   "disable_ai": true
 }
 ```
-
-When AI is turned off, all AI features are disabled. This includes the Threads Sidebar, Agent Panel, and Edit Prediction.

@@ -1,12 +1,9 @@
-use collections::{HashMap, IndexMap};
+use collections::{BTreeSet, HashMap};
 use schemars::{JsonSchema, json_schema};
 use serde::{Deserialize, Serialize};
 use settings_macros::{MergeFrom, with_fallible_options};
 use std::sync::Arc;
-use std::{
-    borrow::Cow,
-    path::{Path, PathBuf},
-};
+use std::{borrow::Cow, path::PathBuf};
 
 use crate::ExtendingVec;
 
@@ -97,123 +94,6 @@ pub enum ThinkingBlockDisplay {
     AlwaysCollapsed,
 }
 
-/// Threshold at which agent auto-compaction runs. See
-/// [`AutoCompactSettingsContent::threshold`] for the accepted formats.
-///
-/// The canonical textual form is stored verbatim so it can round-trip through
-/// the settings UI; it is serialized back as a JSON string for percentages and
-/// as a JSON integer for token counts.
-#[derive(Clone, Debug, PartialEq, Eq, MergeFrom)]
-pub struct AutoCompactThreshold(pub String);
-
-impl From<String> for AutoCompactThreshold {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
-}
-
-impl From<AutoCompactThreshold> for String {
-    fn from(value: AutoCompactThreshold) -> Self {
-        value.0
-    }
-}
-
-impl AsRef<str> for AutoCompactThreshold {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Serialize for AutoCompactThreshold {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.0.ends_with('%') {
-            serializer.serialize_str(&self.0)
-        } else if let Ok(tokens) = self.0.parse::<i64>() {
-            serializer.serialize_i64(tokens)
-        } else {
-            serializer.serialize_str(&self.0)
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for AutoCompactThreshold {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ThresholdVisitor;
-
-        impl serde::de::Visitor<'_> for ThresholdVisitor {
-            type Value = AutoCompactThreshold;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter
-                    .write_str("a percentage string like \"90%\" or an integer number of tokens")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(AutoCompactThreshold(value.to_owned()))
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(AutoCompactThreshold(value.to_string()))
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(AutoCompactThreshold(value.to_string()))
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                Ok(AutoCompactThreshold(value.to_string()))
-            }
-        }
-
-        deserializer.deserialize_any(ThresholdVisitor)
-    }
-}
-
-impl JsonSchema for AutoCompactThreshold {
-    fn schema_name() -> Cow<'static, str> {
-        "AutoCompactThreshold".into()
-    }
-
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        json_schema!({
-            "oneOf": [
-                {
-                    "type": "string",
-                    "pattern": "^\\d+(\\.\\d+)?%$"
-                },
-                {
-                    "type": "integer"
-                }
-            ]
-        })
-    }
-}
-
-#[with_fallible_options]
-#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
-pub struct AutoCompactSettingsContent {
-    /// Whether to automatically compact the agent's context when it grows too
-    /// large, summarizing earlier messages to free up room in the model's
-    /// context window.
-    ///
-    /// Default: true
-    pub enabled: Option<bool>,
-    /// The threshold at which auto-compaction runs. This is one of:
-    ///
-    /// - A percentage string ending in `%`, e.g. `"90%"`, measured against the
-    ///   model's context window. `"90%"` compacts once the context is 90% full.
-    /// - A positive integer: compaction runs once that many tokens have been
-    ///   used. For example, `100000` compacts after 100,000 tokens are used.
-    /// - A negative integer: compaction runs once that many tokens remain in
-    ///   the context window. For example, `-20000` compacts once there are
-    ///   fewer than 20,000 tokens of headroom left in the context window.
-    ///
-    /// `0` is not a valid threshold.
-    ///
-    /// Default: "90%"
-    pub threshold: Option<AutoCompactThreshold>,
-}
-
 #[derive(
     Clone,
     Copy,
@@ -252,9 +132,9 @@ impl PredictionEffort {
 pub struct PromptPredictionSettings {
     /// Permit next-prompt predictions after a successful reply. Off by default.
     pub enabled: Option<bool>,
-    /// Optional destination for Luma predictions, including explicitly enabled external fallback.
+    /// Explicit prediction model for sessions with external fallback enabled.
     pub model: Option<LanguageModelSelection>,
-    /// Reasoning requested for Luma and Codex samples, when supported.
+    /// Reasoning requested for predictions, when supported.
     pub effort: Option<PredictionEffort>,
     /// Disable individual agents by ID, for example {"luma.native.codex": false}.
     pub providers: Option<HashMap<String, bool>>,
@@ -334,14 +214,9 @@ pub struct AgentSettingsContent {
     ///
     /// Default: 850
     pub max_content_width: Option<crate::PixelSetting>,
-    /// The default model to use when creating new chats and for other features when a specific model is not specified.
+    /// Explicit default for IDE assistance. External sessions select their own models.
     pub default_model: Option<LanguageModelSelection>,
-    /// Model to use for subagents. Defaults to the parent thread's model and its
-    /// thinking, effort, and speed settings when not specified. If the configured
-    /// model is unavailable, the parent thread's model is used instead.
-    pub subagent_model: Option<LanguageModelSelection>,
-    /// Model for Enhance Prompt. Uses the current Luma model when omitted.
-    /// External agents require an explicit choice.
+    /// Model for Enhance Prompt. No request is made until a model is selected.
     pub prompt_enhancer_model: Option<LanguageModelSelection>,
 
     /// Predict one editable follow-up in the empty composer without sending it.
@@ -349,8 +224,7 @@ pub struct AgentSettingsContent {
     /// Allow new Claude SDK sessions to use the dedicated API identity's user
     /// configuration (including executable hooks). Ignored in project settings.
     pub claude_sdk_user_config: Option<bool>,
-    /// Include relevant local project hints and short same-provider follow-ups
-    /// when enhancing a draft. Defaults to true.
+    /// Include relevant local project hints when enhancing a draft. Defaults to true.
     pub prompt_enhancer_context: Option<bool>,
     /// Favorite models to show at the top of the model selector.
     #[serde(default)]
@@ -379,17 +253,14 @@ pub struct AgentSettingsContent {
     pub pull_request_include_project_rules: Option<bool>,
     /// Model to use for generating thread summaries. Defaults to default_model when not specified.
     pub thread_summary_model: Option<LanguageModelSelection>,
-    /// Model to use for context compaction (`/compact` and auto-compaction).
-    /// Falls back to the thread's currently selected model when not specified.
-    /// If the configured model is unavailable (provider not registered, model
-    /// not found), the thread's current model is used instead.
-    pub compaction_model: Option<LanguageModelSelection>,
-    /// The default profile to use in the Agent.
-    ///
-    /// Default: write
-    pub default_profile: Option<Arc<str>>,
-    /// The available agent profiles.
-    pub profiles: Option<IndexMap<Arc<str>, AgentProfileContent>>,
+    // Decode only the active legacy profile's restrictions. Omitting both
+    // keys from serialization keeps unrelated settings edits from rewriting them.
+    #[serde(rename = "default_profile", skip_serializing)]
+    #[schemars(skip)]
+    pub legacy_default_profile: Option<Arc<str>>,
+    #[serde(rename = "profiles", skip_serializing)]
+    #[schemars(skip)]
+    pub legacy_profile_denials: Option<HashMap<Arc<str>, LegacyProfileDenials>>,
     /// Whether to show an operating system notification when the agent is waiting for user input.
     ///
     /// Default: "always"
@@ -415,10 +286,6 @@ pub struct AgentSettingsContent {
     /// Default: []
     #[serde(default)]
     pub model_parameters: Vec<LanguageModelParameters>,
-    /// Settings for automatic agent context compaction, which summarizes
-    /// earlier messages to free up room in the model's context window once the
-    /// context grows too large.
-    pub auto_compact: Option<AutoCompactSettingsContent>,
     /// Whether to show thumb buttons for feedback in the agent panel.
     ///
     /// Default: true
@@ -431,21 +298,13 @@ pub struct AgentSettingsContent {
     ///
     /// Default: false
     pub expand_terminal_card: Option<bool>,
-    /// Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
+    /// Command to run for a regular Terminal Thread shell. External CLIs launch directly.
     /// The command is sent to the shell as if typed, so it is interpreted by your
     /// configured shell (including on Windows and remote/WSL projects).
     /// An empty string disables this behavior.
     ///
     /// Default: ""
     pub terminal_init_command: Option<String>,
-    /// Maximum size in bytes of a terminal tool command's output that is sent
-    /// to the agent, when the command didn't request specific head/tail lines.
-    /// Output beyond this limit is truncated; a value of `0` discards all
-    /// command output. Larger values give the agent more context from verbose
-    /// commands, but use more of the model's context window per tool call.
-    ///
-    /// Default: 16384
-    pub terminal_output_limit_bytes: Option<u64>,
     /// How thinking blocks should be displayed by default in the agent panel.
     ///
     /// Default: auto
@@ -477,27 +336,11 @@ pub struct AgentSettingsContent {
     ///
     /// Default: true
     pub show_merge_conflict_indicator: Option<bool>,
-    /// Whether to automatically generate a title for Zed Agent threads using the
-    /// summary model. When disabled, titles are only created when manually
-    /// requested (e.g. via the thread's "Regenerate Thread Title" action).
-    ///
-    /// Default: true
-    pub auto_generate_thread_titles: Option<bool>,
-    /// Per-tool permission rules for granular control over which tool actions
-    /// require confirmation.
-    ///
-    /// The global `default` applies when no tool-specific rules match.
-    /// For external agent servers (e.g. Claude Agent) that define their own
-    /// permission modes, "deny" and "confirm" still take precedence — the
-    /// external agent's permission system is only used when Zed would allow
-    /// the action. Per-tool regex patterns (`always_allow`, `always_deny`,
-    /// `always_confirm`) match against the tool's text input (command, path,
-    /// URL, etc.).
+    /// Local policy for shared IDE tools. Matching rules cannot grant
+    /// resource access or change the external runtime's permission mode.
     pub tool_permissions: Option<ToolPermissionsContent>,
 
-    /// Persistent sandbox permission grants for agent-run terminal commands.
-    /// These are populated when choosing "Allow always" from a sandbox
-    /// escalation prompt.
+    /// Warnings when reviewing an external runtime's sandbox request.
     pub sandbox_permissions: Option<SandboxPermissionsContent>,
 }
 
@@ -540,10 +383,6 @@ impl AgentSettingsContent {
             effort: None,
             speed: None,
         });
-    }
-
-    pub fn set_profile(&mut self, profile_id: Arc<str>) {
-        self.default_profile = Some(profile_id);
     }
 
     pub fn add_favorite_model(&mut self, model: LanguageModelSelection) {
@@ -629,125 +468,57 @@ impl AgentSettingsContent {
         }
     }
 
-    pub fn allow_sandbox_all_hosts(&mut self) {
-        self.sandbox_permissions
-            .get_or_insert_default()
-            .allow_all_hosts = Some(true);
-    }
-
-    /// The persisted sandbox network host patterns, as written (callers own
-    /// parsing/validation).
-    pub fn sandbox_network_hosts(&self) -> &[String] {
-        self.sandbox_permissions
+    pub fn disabled_ide_tools_from_legacy_profile(&self) -> impl Iterator<Item = &'static str> {
+        // An omitted selection historically meant "write". A named profile
+        // that no longer exists must not pick up restrictions from another one.
+        let id = self.legacy_default_profile.as_deref().unwrap_or("write");
+        let restrictions = self
+            .legacy_profile_denials
             .as_ref()
-            .and_then(|permissions| permissions.network_hosts.as_ref())
-            .map(|hosts| hosts.0.as_slice())
-            .unwrap_or_default()
-    }
-
-    /// Replace the persisted sandbox network host patterns. Callers compute
-    /// the new list (typically the old list plus newly granted hosts, pruned
-    /// of entries subsumed by wildcards) rather than appending blindly.
-    pub fn set_sandbox_network_hosts(&mut self, hosts: Vec<String>) {
-        self.sandbox_permissions
-            .get_or_insert_default()
-            .network_hosts = Some(ExtendingVec(hosts));
-    }
-
-    pub fn allow_sandbox_fs_write_all(&mut self) {
-        self.sandbox_permissions
-            .get_or_insert_default()
-            .allow_fs_write_all = Some(true);
-    }
-
-    pub fn allow_sandbox_unsandboxed(&mut self) {
-        self.sandbox_permissions
-            .get_or_insert_default()
-            .allow_unsandboxed = Some(true);
-    }
-
-    pub fn add_sandbox_write_path(&mut self, granted: GrantedWritePathContent) {
-        let write_paths = &mut self
-            .sandbox_permissions
-            .get_or_insert_default()
-            .write_paths
-            .get_or_insert_default()
-            .0;
-
-        // Mirror `util::paths::insert_subtree`, keeping the grant set minimal,
-        // but compare by each entry's canonical (resolved) grant path.
-        let canonical = granted.canonical_or_requested().to_path_buf();
-        if write_paths
+            .and_then(|profiles| profiles.get(id));
+        IDE_TOOL_PERMISSION_NAMES
             .iter()
-            .any(|existing| canonical.starts_with(existing.canonical_or_requested()))
-        {
-            return;
-        }
-        write_paths.retain(|existing| !existing.canonical_or_requested().starts_with(&canonical));
-        write_paths.push(granted);
+            .copied()
+            .filter(move |name| restrictions.is_some_and(|denials| denials.0.contains(*name)))
     }
 }
 
-#[with_fallible_options]
-#[derive(Debug, PartialEq, Clone, Serialize, Deserialize, JsonSchema, MergeFrom)]
-pub struct AgentProfileContent {
-    pub name: Arc<str>,
-    #[serde(default)]
-    #[schemars(schema_with = "agent_profile_tools_schema")]
-    pub tools: IndexMap<Arc<str>, bool>,
-    /// Whether all context servers are enabled by default.
-    pub enable_all_context_servers: Option<bool>,
-    #[serde(default)]
-    pub context_servers: IndexMap<Arc<str>, ContextServerPresetContent>,
-    /// The default language model selected when using this profile.
-    pub default_model: Option<LanguageModelSelection>,
-}
+pub const TERMINAL_PERMISSION: &str = "terminal";
+pub const IDE_TOOL_PERMISSION_NAMES: &[&str] = &[
+    TERMINAL_PERMISSION,
+    "ssh",
+    "browser",
+    "java_context",
+    "database",
+];
 
-#[with_fallible_options]
-#[derive(Debug, PartialEq, Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom)]
-pub struct ContextServerPresetContent {
-    pub tools: IndexMap<Arc<str>, bool>,
-}
+/// Only explicit prohibitions have meaning outside the retired profile.
+/// Discard grants, models and server configuration during deserialization.
+#[derive(Clone, Debug, Default, PartialEq, MergeFrom)]
+pub struct LegacyProfileDenials(BTreeSet<String>);
 
-fn agent_profile_tools_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    let tool_names = [
-        "apply_code_action",
-        "ask_user",
-        "browser",
-        "copy_path",
-        "create_directory",
-        "create_thread",
-        "database",
-        "delete_path",
-        "diagnostics",
-        "edit_file",
-        "fetch",
-        "find_path",
-        "find_references",
-        "java_context",
-        "get_code_actions",
-        "go_to_definition",
-        "grep",
-        "list_agents_and_models",
-        "list_directory",
-        "move_path",
-        "read_file",
-        "rename_symbol",
-        "search_web",
-        "skill",
-        "spawn_agent",
-        "terminal",
-        "write_file",
-    ];
-    let properties = tool_names
-        .into_iter()
-        .map(|name| (name.to_string(), serde_json::json!({ "type": "boolean" })))
-        .collect::<serde_json::Map<_, _>>();
-    json_schema!({
-        "type": "object",
-        "properties": properties,
-        "additionalProperties": false
-    })
+impl<'de> Deserialize<'de> for LegacyProfileDenials {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let profile = serde_json::Value::deserialize(deserializer)?;
+        let permissions = &profile["tool_permissions"];
+        let denies = |rules: &serde_json::Value| {
+            rules
+                .get("default")
+                .or_else(|| rules.get("default_mode"))
+                .and_then(serde_json::Value::as_str)
+                == Some("deny")
+        };
+        let mut disabled = BTreeSet::default();
+        for &tool in IDE_TOOL_PERMISSION_NAMES {
+            if profile["tools"][tool] == false
+                || denies(permissions)
+                || denies(&permissions["tools"][tool])
+            {
+                disabled.insert(tool.to_owned());
+            }
+        }
+        Ok(Self(disabled))
+    }
 }
 
 #[derive(
@@ -1008,135 +779,9 @@ pub enum CustomAgentServerSettings {
     },
 }
 
-/// A persisted sandbox writable-path grant. Deserializes from either a bare
-/// path string (`"/tmp/x"`, a legacy/hand-authored entry with no resolved
-/// target) or an object (`{ "requested": "/tmp/x", "resolved": "/tmp/real" }`).
-/// Serializes back as a bare string when `resolved` is `None` and as an object
-/// otherwise, so hand-authored bare strings round-trip and Zed-written grants
-/// are objects.
-#[derive(Clone, Debug, Default, PartialEq, MergeFrom)]
-pub struct GrantedWritePathContent {
-    /// The path exactly as the user/model requested it.
-    pub requested: PathBuf,
-    /// The canonical, symlink-resolved target established when the grant was
-    /// approved. Absent for a bare-string entry.
-    pub resolved: Option<PathBuf>,
-}
-
-impl GrantedWritePathContent {
-    /// The path used for lexical subtree/coverage/dedup logic: the resolved
-    /// canonical target when known, otherwise the requested path.
-    fn canonical_or_requested(&self) -> &Path {
-        self.resolved.as_deref().unwrap_or(&self.requested)
-    }
-}
-
-impl Serialize for GrantedWritePathContent {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match &self.resolved {
-            None => self.requested.serialize(serializer),
-            Some(resolved) => {
-                use serde::ser::SerializeStruct as _;
-                let mut state = serializer.serialize_struct("GrantedWritePathContent", 2)?;
-                state.serialize_field("requested", &self.requested)?;
-                state.serialize_field("resolved", resolved)?;
-                state.end()
-            }
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for GrantedWritePathContent {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Object {
-            requested: PathBuf,
-            #[serde(default)]
-            resolved: Option<PathBuf>,
-        }
-
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum StringOrObject {
-            String(PathBuf),
-            Object(Object),
-        }
-
-        Ok(match StringOrObject::deserialize(deserializer)? {
-            StringOrObject::String(requested) => Self {
-                requested,
-                resolved: None,
-            },
-            StringOrObject::Object(Object {
-                requested,
-                resolved,
-            }) => Self {
-                requested,
-                resolved,
-            },
-        })
-    }
-}
-
-impl JsonSchema for GrantedWritePathContent {
-    fn schema_name() -> Cow<'static, str> {
-        "GrantedWritePathContent".into()
-    }
-
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        json_schema!({
-            "oneOf": [
-                { "type": "string" },
-                {
-                    "type": "object",
-                        "properties": {
-                        "requested": { "type": "string" },
-                        "resolved": { "type": ["string", "null"] }
-                    },
-                    "required": ["requested"]
-                }
-            ]
-        })
-    }
-}
-
 #[with_fallible_options]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
 pub struct SandboxPermissionsContent {
-    /// Whether sandboxed terminal commands may always reach any host over the
-    /// network without prompting.
-    /// Default: false
-    pub allow_all_hosts: Option<bool>,
-
-    /// Hosts that sandboxed terminal commands may always reach over the
-    /// network without prompting. Each entry is an exact hostname
-    /// (`github.com`) or a leading-`*.` subdomain wildcard (`*.npmjs.org`).
-    /// Default: []
-    pub network_hosts: Option<ExtendingVec<String>>,
-
-    /// Whether sandboxed terminal commands may always write anywhere on the
-    /// filesystem without prompting.
-    /// Default: false
-    pub allow_fs_write_all: Option<bool>,
-
-    /// Whether to persistently run agent terminal commands outside the OS
-    /// sandbox. This is the model-facing "off switch": when true, the sandboxed
-    /// terminal tool is not exposed and the system prompt omits the sandbox
-    /// section, so the model uses the plain `terminal` tool. Distinct from the
-    /// model-requested `unsandboxed: true` escape approved "once" or "for this
-    /// thread".
-    /// Default: false
-    pub allow_unsandboxed: Option<bool>,
-
-    /// Directory subtrees that sandboxed terminal commands may always write
-    /// to without prompting. Each entry is either a bare path string or an
-    /// object `{requested, resolved}`; Zed writes objects (the canonical,
-    /// symlink-resolved target established at approval time), while
-    /// hand-authored entries may be bare path strings. Paths written by Zed
-    /// are absolute.
-    /// Default: []
-    pub write_paths: Option<ExtendingVec<GrantedWritePathContent>>,
-
     /// Whether to warn when a sandbox escalation prompt requests a domain or
     /// write path that contains potentially confusable Unicode characters
     /// (homoglyphs, invisible characters, or bidirectional overrides). When
@@ -1155,10 +800,8 @@ pub struct ToolPermissionsContent {
     #[serde(alias = "default_mode")]
     pub default: Option<ToolPermissionMode>,
 
-    /// Per-tool permission rules.
-    /// Keys are tool names (e.g. terminal, edit_file, fetch) including MCP
-    /// tools (e.g. mcp:server_name:tool_name). Any tool name is accepted;
-    /// even tools without meaningful text input can have a `default` set.
+    /// Rules for IDE resource operations and Java context. The terminal
+    /// rules also constrain commands on explicitly shared SSH servers.
     #[serde(default)]
     pub tools: HashMap<Arc<str>, ToolRulesContent>,
 }
@@ -1172,9 +815,7 @@ pub struct ToolRulesContent {
     pub default: Option<ToolPermissionMode>,
 
     /// Regexes for inputs to auto-approve.
-    /// For terminal: matches command. For file tools: matches path. For fetch: matches URL.
-    /// For `copy_path` and `move_path`, patterns are matched independently against each
-    /// path (source and destination).
+    /// Patterns match the command, resource identifier, action or project path.
     /// Patterns accumulate across settings layers (user, project, profile) and cannot be
     /// removed by a higher-priority layer—only new patterns can be added.
     /// Default: []
@@ -1182,8 +823,6 @@ pub struct ToolRulesContent {
 
     /// Regexes for inputs to auto-reject.
     /// **SECURITY**: These take precedence over ALL other rules, across ALL settings layers.
-    /// For `copy_path` and `move_path`, patterns are matched independently against each
-    /// path (source and destination).
     /// Patterns accumulate across settings layers (user, project, profile) and cannot be
     /// removed by a higher-priority layer—only new patterns can be added.
     /// Default: []
@@ -1191,8 +830,6 @@ pub struct ToolRulesContent {
 
     /// Regexes for inputs that must always prompt.
     /// Takes precedence over always_allow but not always_deny.
-    /// For `copy_path` and `move_path`, patterns are matched independently against each
-    /// path (source and destination).
     /// Patterns accumulate across settings layers (user, project, profile) and cannot be
     /// removed by a higher-priority layer—only new patterns can be added.
     /// Default: []
@@ -1221,8 +858,6 @@ pub enum ToolPermissionMode {
     /// Auto-reject with an error.
     Deny,
     /// Prompt for confirmation (default behavior).
-    /// The `edit_file` and `write_file` tools don't prompt for files inside
-    /// the project unless an `always_confirm` pattern matches.
     #[default]
     Confirm,
 }
@@ -1483,144 +1118,43 @@ mod tests {
     }
 
     #[test]
-    fn test_allow_sandbox_permissions_create_structure() {
-        let mut settings = AgentSettingsContent::default();
-        assert!(settings.sandbox_permissions.is_none());
-
-        settings.allow_sandbox_all_hosts();
-        assert_eq!(settings.sandbox_network_hosts(), &[] as &[String]);
-        settings
-            .set_sandbox_network_hosts(vec!["github.com".to_string(), "*.npmjs.org".to_string()]);
-        assert_eq!(
-            settings.sandbox_network_hosts(),
-            &["github.com".to_string(), "*.npmjs.org".to_string()]
-        );
-        settings.allow_sandbox_fs_write_all();
-        settings.allow_sandbox_unsandboxed();
-        settings.add_sandbox_write_path(GrantedWritePathContent {
-            requested: PathBuf::from("/tmp/build"),
-            resolved: None,
-        });
-
-        let sandbox_permissions = settings.sandbox_permissions.as_ref().unwrap();
-        assert_eq!(sandbox_permissions.allow_all_hosts, Some(true));
-        assert_eq!(
-            sandbox_permissions
-                .network_hosts
-                .as_ref()
-                .unwrap()
-                .0
-                .as_slice(),
-            &["github.com".to_string(), "*.npmjs.org".to_string()]
-        );
-        assert_eq!(sandbox_permissions.allow_fs_write_all, Some(true));
-        assert_eq!(sandbox_permissions.allow_unsandboxed, Some(true));
-        assert_eq!(
-            sandbox_permissions
-                .write_paths
-                .as_ref()
-                .unwrap()
-                .0
-                .as_slice(),
-            &[GrantedWritePathContent {
-                requested: PathBuf::from("/tmp/build"),
-                resolved: None,
-            }]
-        );
-    }
-
-    #[test]
-    fn test_add_sandbox_write_path_prunes_redundant_paths() {
-        let mut settings = AgentSettingsContent::default();
-
-        settings.add_sandbox_write_path(GrantedWritePathContent {
-            requested: PathBuf::from("/tmp/build/cache"),
-            resolved: None,
-        });
-        settings.add_sandbox_write_path(GrantedWritePathContent {
-            requested: PathBuf::from("/tmp/build"),
-            resolved: None,
-        });
-        settings.add_sandbox_write_path(GrantedWritePathContent {
-            requested: PathBuf::from("/tmp/build/output"),
-            resolved: None,
-        });
-
-        let write_paths = settings
-            .sandbox_permissions
-            .as_ref()
-            .unwrap()
-            .write_paths
-            .as_ref()
-            .unwrap()
-            .0
-            .as_slice();
-        assert_eq!(
-            write_paths,
-            &[GrantedWritePathContent {
-                requested: PathBuf::from("/tmp/build"),
-                resolved: None,
-            }]
-        );
-    }
-
-    #[test]
-    fn test_granted_write_path_content_deserializes_string_or_object() {
-        let from_string: GrantedWritePathContent =
-            serde_json::from_value(serde_json::json!("/tmp/x")).unwrap();
-        assert_eq!(
-            from_string,
-            GrantedWritePathContent {
-                requested: PathBuf::from("/tmp/x"),
-                resolved: None,
+    fn legacy_settings_are_read_only_and_do_not_import_permissions() {
+        let mut settings: AgentSettingsContent = serde_json::from_value(serde_json::json!({
+            "default_profile":"work",
+            "profiles":{
+                "write":{"tools":{"browser":false}},
+                "work":{
+                    "tools":{"terminal":true,"ssh":false,"unknown":false,"browser":"false"},
+                    "enable_all_context_servers":true,
+                    "tool_permissions":{"default_mode":"allow","tools":{"database":{"default":"deny"}}}
+                }
+            },
+            "sandbox_permissions":{
+                "allow_unsandboxed":true,"write_paths":["/tmp"],"warn_confusable_unicode":false
             }
-        );
-
-        let from_object: GrantedWritePathContent = serde_json::from_value(
-            serde_json::json!({ "requested": "/tmp/x", "resolved": "/tmp/real" }),
-        )
-        .unwrap();
+        })).expect("upgrade settings");
         assert_eq!(
-            from_object,
-            GrantedWritePathContent {
-                requested: PathBuf::from("/tmp/x"),
-                resolved: Some(PathBuf::from("/tmp/real")),
-            }
+            settings
+                .disabled_ide_tools_from_legacy_profile()
+                .collect::<Vec<_>>(),
+            ["ssh", "database"]
         );
-
-        // `resolved` is optional in the object form.
-        let object_without_resolved: GrantedWritePathContent =
-            serde_json::from_value(serde_json::json!({ "requested": "/tmp/x" })).unwrap();
+        let saved = serde_json::to_value(&settings).expect("serialize");
+        assert!(saved.get("profiles").is_none());
+        assert!(saved.get("default_profile").is_none());
+        assert!(saved.get("tool_permissions").is_none());
         assert_eq!(
-            object_without_resolved,
-            GrantedWritePathContent {
-                requested: PathBuf::from("/tmp/x"),
-                resolved: None,
-            }
+            saved["sandbox_permissions"],
+            serde_json::json!({"warn_confusable_unicode":false})
         );
-    }
-
-    #[test]
-    fn test_granted_write_path_content_serializes_string_or_object() {
-        // No resolved target serializes as a bare string, so hand-authored
-        // bare strings round-trip.
-        let bare = GrantedWritePathContent {
-            requested: PathBuf::from("/tmp/x"),
-            resolved: None,
-        };
+        settings.legacy_default_profile = Some("missing".into());
+        assert_eq!(settings.disabled_ide_tools_from_legacy_profile().count(), 0);
+        settings.legacy_default_profile = None;
         assert_eq!(
-            serde_json::to_value(&bare).unwrap(),
-            serde_json::json!("/tmp/x")
-        );
-
-        // A resolved target serializes as an object.
-        let resolved = GrantedWritePathContent {
-            requested: PathBuf::from("/tmp/x"),
-            resolved: Some(PathBuf::from("/tmp/real")),
-        };
-        assert_eq!(
-            serde_json::to_value(&resolved).unwrap(),
-            serde_json::json!({ "requested": "/tmp/x", "resolved": "/tmp/real" })
+            settings
+                .disabled_ide_tools_from_legacy_profile()
+                .collect::<Vec<_>>(),
+            ["browser"]
         );
     }
 }

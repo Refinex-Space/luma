@@ -11,7 +11,7 @@ Paid API credits, usage billing, and top-ups are API access, even when you pay t
 
 ## Supported API Providers {#providers}
 
-Zed supports these first-class API providers for model-backed Zed AI features:
+Zed supports these first-class API providers for IDE assistance:
 
 - [Anthropic](#anthropic)
   - [Custom Anthropic Models](#anthropic-custom-models)
@@ -32,12 +32,9 @@ Zed supports these first-class API providers for model-backed Zed AI features:
 
 ## What API Access Applies To {#support}
 
-Use API access for the Zed Agent, Git commit generation,
-thread summaries, and similar Zed-owned AI features.
+After configuring a provider, [select a model for the IDE feature](./agent-settings.md#feature-specific-models). A provider key alone doesn't select a model. Prompt enhancement, for example, requires an explicit **Prompt Enhancement Model**.
 
-External Agents and Terminal Threads usually configure model access in the
-agent or CLI itself. See [Agents](./agents.md) for the difference between
-agent paths and model access paths.
+[Chat runtimes, ACP connections and terminal CLIs](./agents.md) manage their own access. Check the account on the active connection before sending a request.
 
 ## API Keys and Environment Variables {#api-keys}
 
@@ -351,8 +348,7 @@ Zed does not sign in to OpenCode with OAuth or detect your OpenCode subscription
 1. Visit [OpenCode Console](https://opencode.ai/auth) and create an account.
 2. To use Zen or Go models, make sure you have enough credits or an active
    subscription. OpenCode Free models are not available when using OpenCode as a
-   provider in Zed's Agent. You can use them in Zed by running OpenCode as an
-   [external agent through ACP](https://zed.dev/acp/agent/opencode).
+   provider for IDE assistance. Check the catalog in [OpenCode Chat](./native-runtimes.md#opencode) or the [OpenCode ACP adapter](https://zed.dev/acp/agent/opencode) for models the runtime offers.
 3. Generate an API key from the API Keys section in the OpenCode Console.
 4. Open Agent Settings with {#action agent::OpenSettings} and go to the OpenCode section.
 5. Enter your OpenCode API key.
@@ -505,7 +501,7 @@ By default, OpenAI-compatible models inherit these capabilities:
 
 If a model only works with the Responses API, set `capabilities.chat_completions` to `false`. Zed will use the Responses endpoint for that model.
 
-For reasoning models (e.g. GPT-5), set `reasoning_effort` to the non-`none` effort level your endpoint supports. This enables thinking in the agent panel and tells Zed which effort to send when thinking is enabled. The provider settings UI can configure this when adding an OpenAI-compatible provider. Zed sends OpenAI-style `reasoning_effort` on chat-completions requests.
+For reasoning models (e.g. GPT-5), set `reasoning_effort` to the non-`none` effort level your endpoint supports. This configures the provider's requested effort for IDE requests that enable thinking. The provider settings UI can configure this when adding an OpenAI-compatible provider. Zed sends OpenAI-style `reasoning_effort` on chat-completions requests.
 
 If the model requires the Responses API for reasoning state, set `capabilities.chat_completions` to `false`:
 

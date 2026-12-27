@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::DEFAULT_THREAD_TITLE;
-use crate::thread_metadata_store::{ThreadMetadata, ThreadMetadataStore};
+use crate::thread_metadata_store::ThreadMetadataStore;
 use acp_thread::MentionUri;
 use agent_client_protocol::v2::schema as acp;
 use anyhow::Result;
@@ -253,13 +253,11 @@ impl PromptLocalCommand {
             Self::Test => ui::t("Inspect completed and running tasks before adding a summary."),
             Self::Debug => ui::t("Inspect the paused frame without sharing variables."),
             Self::Verify => ui::t("Test a local page in an isolated browser."),
-            Self::Plan => ui::t("Create a read-only checklist before editing."),
-            Self::Goal => {
-                ui::t("Keep an objective across turns and review the plan before starting.")
-            }
+            Self::Plan => ui::t("Maintain steps, dependencies and verification notes here."),
+            Self::Goal => ui::t("Keep a goal for this session without starting a task."),
             Self::Status => ui::t("Show the executor, model, context and available tools."),
             Self::Model => ui::t("Choose a model for this conversation."),
-            Self::Profile => ui::t("Choose a profile or mode for this conversation."),
+            Self::Profile => ui::t("Choose a mode offered by the connected agent."),
             Self::Context => ui::t("Attach files, selections or diagnostics."),
             Self::New => ui::t("Start a new conversation."),
             Self::Search => ui::t("Find a message in this conversation."),
@@ -1005,7 +1003,7 @@ impl PromptCompletionProvider {
                 let group = show_section_headers.then(|| command.group());
 
                 let icon_path = (command.category == Some(acp_thread::CommandCategory::Native)
-                    && command.name.as_ref() == agent::COMPACT_COMMAND_NAME)
+                    && command.name.as_ref() == "compact")
                     .then(|| IconName::Compact.path().into());
 
                 Completion {
@@ -1205,7 +1203,8 @@ impl PromptCompletionProvider {
             }
 
             Some(PromptContextType::Thread) => {
-                let sessions = collect_session_matches(cx);
+                let project = workspace.read(cx).project().clone();
+                let sessions = collect_session_matches(&project, cx);
                 if !sessions.is_empty() {
                     let search_task =
                         filter_sessions_by_query(query, cancellation_flag, sessions, cx);
@@ -1413,7 +1412,8 @@ impl PromptCompletionProvider {
             return Task::ready(recent);
         }
 
-        let sessions = collect_session_matches(cx);
+        let project = workspace.project().clone();
+        let sessions = collect_session_matches(&project, cx);
         const RECENT_COUNT: usize = 2;
         recent.extend(
             sessions
@@ -2257,16 +2257,31 @@ pub(crate) fn search_symbols(
     })
 }
 
-fn collect_session_matches(cx: &App) -> Vec<SessionMatch> {
-    let Some(store) = ThreadMetadataStore::try_global(cx) else {
+fn collect_session_matches(project: &Entity<project::Project>, cx: &mut App) -> Vec<SessionMatch> {
+    let (Ok(folder), Some(index), Some(history)) = (
+        crate::message_editor::context::trusted_folder(project, cx),
+        ThreadMetadataStore::try_global(cx),
+        ide_ai::ThreadStore::try_global(cx),
+    ) else {
         return Vec::new();
     };
-    let mut entries: Vec<&ThreadMetadata> = store
-        .read(cx)
+    let root = folder.read(cx).abs_path();
+    let history = history.read(cx);
+    if history.read_failed() {
+        return Vec::new();
+    }
+    let mut entries = history
         .entries()
-        .filter(|t| !t.archived && t.agent_id == *agent::ZED_AGENT_ID)
-        .collect();
-    entries.sort_by_key(|t| Reverse(t.updated_at));
+        .filter(
+            |source| matches!(source.folder_paths.paths(),[path] if path.as_path()==root.as_ref()),
+        )
+        .filter_map(|source| {
+            index
+                .read(cx)
+                .history_for_mention(&source.id, root.as_ref())
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|metadata| Reverse(metadata.updated_at));
     entries
         .into_iter()
         .map(|metadata| {

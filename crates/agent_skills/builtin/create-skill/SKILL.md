@@ -1,11 +1,11 @@
 ---
 name: create-skill
-description: Helps you create new agent skills for Zed. Use this to create a skill, ask about SKILLs.md, or package reusable agent instructions.
+description: Helps you create new agent skills for Luma. Use this to create a skill, ask about SKILL.md, or package reusable agent instructions.
 ---
 
-# Creating a Zed Agent Skill
+# Creating an Agent Skill
 
-Use this skill when the user wants to create, edit, or understand agent skills in Zed.
+Use this skill when the user wants to create, edit, or understand agent skills in Luma.
 
 ## What is a Skill?
 
@@ -45,7 +45,7 @@ what to do when this skill is activated.
 
 ### Optional Frontmatter Fields
 
-- **`disable-model-invocation`**: When set to `true`, the skill is hidden from the agent's automatic catalog. The user can still invoke it manually via the `/` slash command menu. Useful for skills that should only run when explicitly requested.
+- **`disable-model-invocation`**: Consult the selected agent’s documentation for how it handles this field and manual invocation.
 
 ## Naming Rules
 
@@ -83,14 +83,14 @@ A skill directory can contain additional files beyond `SKILL.md`:
     └── button.tsx
 ```
 
-Reference these in the skill body. The agent can read them using the file path shown in the `<directory>` tag of the skill envelope.
+Reference these in the skill body. Resolve paths relative to the skill directory within the current permissions.
 
 ## Step-by-Step: Creating a Skill
 
 1. Decide on scope (global vs project-local) based on the user's needs.
 2. Choose a descriptive, hyphenated name.
-3. Create the directory structure. The `create_directory` tool normally only creates directories inside the current project, but it has a special allow case for global skills under `~/.agents/skills`.
-4. Write the `SKILL.md` with frontmatter and instructions. The `write_file` and `edit_file` tools also have a special allow case for creating or modifying files under `~/.agents/skills`.
+3. Create the requested directory only within your granted scope.
+4. Write the `SKILL.md` with frontmatter and instructions. If you cannot write there, provide a draft for review.
 5. Optionally add supporting files (templates, examples, references).
 
-After creating the skill, it will be automatically discovered by Zed's agent on the next conversation (no restart needed for global skills if the `~/.agents/skills/` directory already exists).
+Check the entry in Luma’s Skills settings. Confirm discovery with the selected agent separately.

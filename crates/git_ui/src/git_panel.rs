@@ -5242,13 +5242,15 @@ impl GitPanel {
         }
 
         let registry = LanguageModelRegistry::read_global(cx);
-        let Some(model) = registry.commit_message_model(cx) else {
-            return;
-        };
-        if let Some(selected) = &AgentSettings::get_global(cx).commit_message_model
-            && (model.provider_id.0.as_ref() != selected.provider.0
-                || model.id.0.as_ref() != selected.model)
-        {
+        let Some(model) = registry.commit_message_model(cx).filter(|model| {
+            AgentSettings::get_global(cx)
+                .commit_message_model
+                .as_ref()
+                .is_none_or(|selected| {
+                    model.provider_id.0.as_ref() == selected.provider.0
+                        && model.id.0.as_ref() == selected.model
+                })
+        }) else {
             if let Some(workspace) = self.workspace.upgrade() {
                 workspace.update(cx, |workspace, cx| {
                     workspace.show_error(
@@ -5258,7 +5260,7 @@ impl GitPanel {
                 });
             }
             return;
-        }
+        };
         let provider = match registry.provider_for_model(&model) {
             Ok(provider) => provider,
             Err(error) => {

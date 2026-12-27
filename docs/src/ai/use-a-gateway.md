@@ -5,18 +5,18 @@ description: Configure OpenRouter, Vercel AI Gateway, Amazon Bedrock, and other 
 
 # Use a Gateway
 
-Use a gateway when you route model requests through a platform such as OpenRouter, Vercel AI Gateway, Amazon Bedrock, or another OpenAI-compatible service.
+Configure a gateway for [IDE assistance](./agent-settings.md#feature-specific-models) when you route requests through OpenRouter, Vercel AI Gateway, Amazon Bedrock or another compatible platform. The connected [chat runtime](./native-runtimes.md) has its own provider configuration.
 
-| Gateway                   | Zed AI features | [External Agents](./external-agents.md) | Terminal Threads | Notes                                        |
-| ------------------------- | --------------- | --------------------------------------- | ---------------- | -------------------------------------------- |
-| OpenRouter                | Yes             | Separate config                         | Separate config  | Uses OpenRouter API access                   |
-| Vercel AI Gateway         | Yes             | Separate config                         | Separate config  | Uses Vercel AI Gateway API access            |
-| Amazon Bedrock            | Yes             | Separate config                         | Separate config  | Uses AWS credentials or Bedrock bearer token |
-| OpenAI-compatible gateway | Yes             | Separate config                         | Separate config  | Configure base URL, model, and key           |
+| Gateway                   | IDE assistance | [External Agents](./external-agents.md) | Terminal Threads | Notes                                        |
+| ------------------------- | -------------- | --------------------------------------- | ---------------- | -------------------------------------------- |
+| OpenRouter                | Yes            | Separate config                         | Separate config  | Uses OpenRouter API access                   |
+| Vercel AI Gateway         | Yes            | Separate config                         | Separate config  | Uses Vercel AI Gateway API access            |
+| Amazon Bedrock            | Yes            | Separate config                         | Separate config  | Uses AWS credentials or Bedrock bearer token |
+| OpenAI-compatible gateway | Yes            | Separate config                         | Separate config  | Configure base URL, model, and key           |
 
 ## OpenRouter {#openrouter}
 
-Use OpenRouter when you want to route Zed AI features through OpenRouter.
+Use OpenRouter when you want to route IDE assistance through OpenRouter.
 
 1. Visit [OpenRouter](https://openrouter.ai) and create an account.
 2. Generate an API key from your [OpenRouter keys page](https://openrouter.ai/keys).
@@ -25,7 +25,7 @@ Use OpenRouter when you want to route Zed AI features through OpenRouter.
 
 Zed also reads `OPENROUTER_API_KEY` from the local Zed process environment.
 
-When using OpenRouter as your assistant provider, explicitly select a model in your settings:
+Choose an **IDE Assistance Model** or a feature-specific model. The following `settings.json` entry explicitly sets the shared IDE default.
 
 ```json [settings]
 {
@@ -103,7 +103,7 @@ Set `data_collection` to `"deny"` to exclude providers that collect user data, o
 
 ## Vercel AI Gateway {#vercel-ai-gateway}
 
-Use Vercel AI Gateway when you want to route Zed AI features through Vercel.
+Use Vercel AI Gateway when you want to route IDE assistance through Vercel.
 
 1. Create an API key from your Vercel AI Gateway keys page.
 2. Open **Settings → AI → LLM Providers** with {#action agent::OpenSettings} and find the Vercel AI Gateway row.
