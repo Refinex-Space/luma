@@ -136,11 +136,13 @@ impl RenderOnce for Tab {
         };
 
         let inset = DynamicSpacing::Base04.px(cx);
+        let inset_tab = cx.theme().is_luma();
         self.div
             .h(Tab::container_height(cx))
             .flex_none()
             .flex()
             .items_end()
+            .when(inset_tab, |tab| tab.items_center())
             .px_px()
             .when(self.position == TabPosition::First, |tab| tab.pl(inset))
             .when(self.position == TabPosition::Last, |tab| tab.pr(inset))
@@ -153,12 +155,23 @@ impl RenderOnce for Tab {
                     .px(inset)
                     .gap(DynamicSpacing::Base04.rems(cx))
                     .rounded_t_md()
+                    .when(inset_tab, |tab| {
+                        tab.h(Tab::container_height(cx) - inset * 2.).rounded_md()
+                    })
                     .border_1()
                     .when(self.selected, |tab| {
-                        tab.bg(self.background.unwrap_or(colors.tab_active_background))
-                            .border_color(colors.border_variant)
-                            .border_b_0()
-                            .text_color(colors.text)
+                        let background = self.background.unwrap_or(colors.tab_active_background);
+                        let tab = tab.bg(background).text_color(colors.text);
+                        if inset_tab {
+                            let border = if self.background.is_some() {
+                                colors.border
+                            } else {
+                                background.blend(colors.border_selected.opacity(0.34))
+                            };
+                            tab.border_color(border)
+                        } else {
+                            tab.border_color(colors.border_variant).border_b_0()
+                        }
                     })
                     .when(!self.selected, |tab| {
                         let background = self.background.unwrap_or(colors.tab_inactive_background);

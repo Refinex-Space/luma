@@ -16,6 +16,15 @@ pub fn calculate_contrast_ratio(fg: Hsla, bg: Hsla) -> f32 {
     (lighter + 0.05) / (darker + 0.05)
 }
 
+/// A light glyph on accent fills, with a dark fallback for bright theme overrides.
+pub fn icon_on_accent(fill: Hsla) -> Hsla {
+    if calculate_contrast_ratio(gpui::white(), fill) >= 3.0 {
+        gpui::white()
+    } else {
+        gpui::black()
+    }
+}
+
 /// Calculates the relative luminance of a color.
 ///
 /// The relative luminance is the relative brightness of any point in a colorspace,
@@ -43,6 +52,13 @@ mod tests {
     use gpui::hsla;
 
     use super::*;
+
+    #[test]
+    fn accent_icons_keep_contrast_with_custom_fills() {
+        for fill in [gpui::black(), gpui::white(), gpui::rgb(0x3871e1).into()] {
+            assert!(calculate_contrast_ratio(icon_on_accent(fill), fill) >= 3.);
+        }
+    }
 
     // Test the contrast ratio formula with some common color combinations to
     // prevent regressions in either the color conversions or the formula itself.

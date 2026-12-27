@@ -377,7 +377,7 @@ impl MarkdownStyle {
 
         if is_preview {
             style.with_preview_overrides(
-                colors,
+                theme,
                 theme_settings.markdown_preview_heading_font_weight(),
             )
         } else {
@@ -385,23 +385,24 @@ impl MarkdownStyle {
         }
     }
 
-    fn with_preview_overrides(
-        mut self,
-        colors: &theme::ThemeColors,
-        heading_font_weight: FontWeight,
-    ) -> Self {
+    fn with_preview_overrides(mut self, theme: &Theme, heading_font_weight: FontWeight) -> Self {
+        let colors = theme.colors();
         let body_font_size = rems(1.0);
         self.base_text_style.font_size = body_font_size.into();
         self.container_style.text.font_size = Some(body_font_size.into());
 
-        self.base_text_style.color = colors.text;
+        self.base_text_style.color = if theme.is_luma() {
+            colors.editor_foreground
+        } else {
+            colors.text
+        };
         self.base_text_style.line_height = relative(1.5);
         self.paragraph_spacing = px(16.);
         self.paragraph_line_height = relative(1.5);
         self.list_spacing = px(12.);
         self.table_cell_padding = point(px(12.), px(7.));
 
-        self.inline_code.color = Some(colors.text);
+        self.inline_code.color = Some(self.base_text_style.color);
         self.inline_code.font_size = Some(rems(0.875).into());
 
         self.link.background_color = None;

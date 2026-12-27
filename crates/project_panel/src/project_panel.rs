@@ -6489,16 +6489,19 @@ impl ProjectPanel {
             }
         }
 
+        let luma = cx.theme().is_luma();
         let filename_text_color = if settings.git_status_indicator
             && matches!(
                 details.filename_text_color,
                 Color::Created | Color::Modified
             ) {
-            if is_marked {
+            if is_marked || luma {
                 Color::Default
             } else {
                 Color::Muted
             }
+        } else if luma && details.filename_text_color == Color::Muted {
+            Color::Default
         } else {
             details.filename_text_color
         };
@@ -6544,6 +6547,8 @@ impl ProjectPanel {
             color
         } else if kind.is_dir() && details.is_expanded && !details.is_ignored {
             Color::Accent
+        } else if luma {
+            Color::Custom(cx.theme().colors().icon)
         } else {
             Color::Muted
         };
@@ -6560,14 +6565,17 @@ impl ProjectPanel {
         let depth = details.depth;
         let worktree_id = details.worktree_id;
 
-        let bg_color = if is_marked {
+        let panel_focused = (is_active || is_marked) && self.contains_focus(window, cx);
+        let bg_color = if is_marked && luma && !panel_focused {
+            cx.theme().colors().element_active
+        } else if is_marked {
             item_colors.marked
         } else {
             item_colors.default
         };
 
         let bg_hover_color = if is_marked {
-            item_colors.marked
+            bg_color
         } else {
             item_colors.hover
         };
@@ -6587,7 +6595,10 @@ impl ProjectPanel {
             None
         };
 
-        let show_focused_border = !self.mouse_down && is_active && self.contains_focus(window, cx);
+        let show_focused_border = !self.mouse_down
+            && is_active
+            && panel_focused
+            && (!luma || !is_marked || show_editor || window.last_input_was_keyboard());
 
         let border_color = if show_focused_border {
             match validation_color_and_message {

@@ -2,7 +2,11 @@ use crate::{
     Event, Workspace,
     dock::{DockPosition, PanelButtons},
 };
-use gpui::{App, Context, Focusable, Window, canvas, point, px};
+use gpui::{
+    App, Bounds, Context, Focusable, Hsla, Point, Window, canvas, fill, linear_color_stop,
+    linear_gradient, point, px, rgb, size,
+};
+use std::{cell::Cell, rc::Rc};
 use ui::prelude::*;
 use util::ResultExt as _;
 
@@ -18,6 +22,159 @@ type Targets = [Option<usize>; 3];
 
 const TWO_SIDE_DOCK_MIN_WIDTH: gpui::Pixels = px(1060.);
 pub(super) const TOOL_BAR_INSET: Pixels = px(3.);
+
+// Keep a project's hue stable across appearance changes without storing a color
+// assignment in the workspace database or depending on the order windows open.
+const PROJECT_TINTS: [(u32, u32); 9] = [
+    (0xf7d7cb, 0x664832),
+    (0xf5e6b8, 0x5e4724),
+    (0xe2f2c9, 0x45522f),
+    (0xcbe4f7, 0x335661),
+    (0xd4d2fc, 0x394773),
+    (0xecd3f5, 0x613861),
+    (0xe4d3f5, 0x503d70),
+    (0xcef0e9, 0x325959),
+    (0xceedd4, 0x365439),
+];
+
+pub(super) struct ProjectGradient {
+    base: Hsla,
+    peak: Hsla,
+    origin: Cell<Point<Pixels>>,
+    title_center: Cell<Option<Pixels>>,
+}
+
+impl ProjectGradient {
+    const REACH: Pixels = px(600.);
+    const HEIGHT: Pixels = px(300.);
+
+    fn new(theme: &theme::Theme, name: &str, active: bool) -> Option<Self> {
+        let colors = theme.colors();
+        let base = colors.background;
+        // Explicit title-bar colors and translucent workspaces own their own background.
+        if !theme.is_luma()
+            || name.is_empty()
+            || !base.is_opaque()
+            || colors.title_bar_background != base
+            || colors.title_bar_inactive_background != base
+        {
+            return None;
+        }
+        let hash = name.bytes().fold(0u32, |hash, byte| {
+            hash.wrapping_mul(131).wrapping_add(u32::from(byte))
+        });
+        let &(light, dark) = PROJECT_TINTS.get(hash as usize % PROJECT_TINTS.len())?;
+        let tint = rgb(if theme.appearance().is_light() {
+            light
+        } else {
+            dark
+        });
+        let strength = if active { 0.85 } else { 0.85 * 0.56 };
+        Some(Self {
+            base,
+            peak: base.blend(tint.alpha(strength).into()),
+            origin: Cell::default(),
+            title_center: Cell::default(),
+        })
+    }
+
+    fn center(&self) -> Pixels {
+        self.title_center
+            .get()
+            .map(|center| center - self.origin.get().x)
+            .filter(|offset| *offset > px(0.))
+            .unwrap_or(px(150.))
+    }
+
+    fn color_at(&self, position: Point<Pixels>) -> Hsla {
+        let offset = position - self.origin.get();
+        let center = self.center();
+        let horizontal = if offset.x < center {
+            offset.x / center
+        } else {
+            1. - (offset.x - center) / Self::REACH
+        };
+        let vertical = 1. - offset.y / Self::HEIGHT;
+        self.base.blend(
+            self.peak
+                .opacity(horizontal.clamp(0., 1.) * vertical.clamp(0., 1.)),
+        )
+    }
+
+    pub(super) fn render(self: Rc<Self>) -> impl IntoElement {
+        // All three ramps share the workspace origin. The GPU dithers the stops,
+        // and resizing the window never requires rasterizing a full-window image.
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                self.origin.set(bounds.origin);
+                let center = self.center();
+                let peak = bounds.origin + point(center, px(0.));
+                for (origin, width, start, end) in [
+                    (bounds.origin, center, self.base, self.peak),
+                    (peak, Self::REACH, self.peak, self.base),
+                ] {
+                    window.paint_quad(fill(
+                        Bounds::new(origin, size(width, Self::HEIGHT)),
+                        linear_gradient(
+                            90.,
+                            linear_color_stop(start, 0.),
+                            linear_color_stop(end, 1.),
+                        ),
+                    ));
+                }
+                window.paint_quad(fill(
+                    Bounds::new(bounds.origin, size(center + Self::REACH, Self::HEIGHT)),
+                    linear_gradient(
+                        180.,
+                        linear_color_stop(self.base.alpha(0.), 0.),
+                        linear_color_stop(self.base, 1.),
+                    ),
+                ));
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+    }
+}
+
+impl Workspace {
+    pub(super) fn create_project_gradient(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Rc<ProjectGradient>> {
+        self.titlebar_item.as_ref()?;
+        let root = self.visible_worktrees(cx).next()?;
+        ProjectGradient::new(
+            cx.theme(),
+            root.read(cx).root_name_str(),
+            window.is_window_active(),
+        )
+        .map(Rc::new)
+    }
+
+    /// The title bar shares the backdrop painted beneath the tool windows.
+    pub fn has_project_gradient(&self) -> bool {
+        self.project_gradient.is_some()
+    }
+
+    pub(super) fn frame_background(&self, cx: &App) -> Hsla {
+        if self.has_project_gradient() {
+            gpui::transparent_black()
+        } else {
+            cx.theme().colors().background
+        }
+    }
+
+    /// Anchor the tint to the measured title after window controls and status badges.
+    pub fn set_project_title_center(&self, center: Pixels) {
+        if let Some(gradient) = &self.project_gradient {
+            gradient.title_center.set(Some(center));
+        }
+    }
+}
 
 pub(super) fn tool_button_size() -> Rems {
     rems_from_px(34_f32)
@@ -298,7 +455,11 @@ pub(super) fn tool_bar(
 
 // GPUI clips child views to a rectangular content mask. Paint only the four
 // outside corners so cached editors and panels keep their own backgrounds.
-pub(super) fn frame(sidebars: bool, cx: &App) -> impl IntoElement {
+pub(super) fn frame(
+    sidebars: bool,
+    gradient: Option<Rc<ProjectGradient>>,
+    cx: &App,
+) -> impl IntoElement {
     let colors = cx.theme().colors();
     let background = colors.background;
     let border = colors.border.opacity(if sidebars { 0.32 } else { 0.75 });
@@ -328,8 +489,16 @@ pub(super) fn frame(sidebars: bool, cx: &App) -> impl IntoElement {
                     point(corner.x, corner.y + dy * 0.448),
                 );
                 corners.close();
+                if let Some(gradient) = &gradient {
+                    if let Some(path) = corners.build().log_err() {
+                        window.paint_path(path, gradient.color_at(corner));
+                    }
+                    corners = gpui::PathBuilder::fill();
+                }
             }
-            if let Some(path) = corners.build().log_err() {
+            if gradient.is_none()
+                && let Some(path) = corners.build().log_err()
+            {
                 window.paint_path(path, background);
             }
             window.paint_quad(
@@ -344,7 +513,143 @@ pub(super) fn frame(sidebars: bool, cx: &App) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::WorkbenchLayout::*;
+    use super::{ProjectGradient, WorkbenchLayout::*};
+    use gpui::{point, px};
+    use ui::utils::calculate_contrast_ratio;
+
+    fn luma_themes() -> anyhow::Result<theme::ThemeRegistry> {
+        let registry = theme::ThemeRegistry::new(Box::new(()));
+        theme_settings::load_user_theme(
+            &registry,
+            include_bytes!("../../../assets/themes/luma/luma.json"),
+        )?;
+        Ok(registry)
+    }
+
+    #[test]
+    fn project_tint_follows_the_title_and_fades_back_to_the_frame() -> anyhow::Result<()> {
+        let registry = luma_themes()?;
+        let fallback = registry.get(theme::DEFAULT_DARK_THEME)?;
+        assert!(ProjectGradient::new(&fallback, "inventory", true).is_none());
+        for name in ["Luma Light", "Luma Dark"] {
+            let theme = registry.get(name)?;
+            let gradient = |active| {
+                ProjectGradient::new(&theme, "inventory", active)
+                    .ok_or_else(|| anyhow::anyhow!("missing {name} gradient"))
+            };
+            let active = gradient(true)?;
+            let inactive = gradient(false)?;
+            let origin = point(px(250.), px(10.));
+            active.origin.set(origin);
+            active.title_center.set(Some(px(370.)));
+            let center = point(px(370.), origin.y);
+            assert_ne!(active.peak, active.base);
+            assert_eq!(active.color_at(origin), active.base);
+            assert_eq!(active.color_at(center), active.peak);
+            assert_eq!(
+                active.color_at(center + point(px(600.), px(0.))),
+                active.base
+            );
+            assert_eq!(
+                active.color_at(center + point(px(0.), px(300.))),
+                active.base
+            );
+            let halfway = active.base.blend(active.peak.opacity(0.5));
+            assert_eq!(active.color_at(center - point(px(60.), px(0.))), halfway);
+            assert_eq!(active.color_at(center + point(px(300.), px(0.))), halfway);
+            assert_eq!(active.color_at(center + point(px(0.), px(150.))), halfway);
+            assert!(
+                calculate_contrast_ratio(inactive.peak, active.base)
+                    < calculate_contrast_ratio(active.peak, active.base)
+            );
+            assert!(ProjectGradient::new(&theme, "", true).is_none());
+            let mut custom = theme.as_ref().clone();
+            custom.styles.colors.title_bar_background = gpui::red();
+            assert!(ProjectGradient::new(&custom, "inventory", true).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn luma_workbench_surfaces_and_text() -> anyhow::Result<()> {
+        let registry = luma_themes()?;
+        for (name, frame, surface) in [
+            ("Luma Light", "#e9eaee", "#ffffff"),
+            ("Luma Dark", "#26282c", "#191a1c"),
+        ] {
+            let theme = registry.get(name)?;
+            let colors = theme.colors();
+            for background in [
+                colors.background,
+                colors.title_bar_background,
+                colors.title_bar_inactive_background,
+                colors.status_bar_background,
+            ] {
+                assert_eq!(background, theme::try_parse_color(frame)?, "{name}");
+            }
+            for background in [
+                colors.panel_background,
+                colors.tab_bar_background,
+                colors.tab_inactive_background,
+                colors.toolbar_background,
+                colors.editor_background,
+                colors.editor_gutter_background,
+                colors.terminal_background,
+            ] {
+                assert_eq!(background, theme::try_parse_color(surface)?, "{name}");
+            }
+            assert_ne!(colors.tab_active_background, colors.tab_bar_background);
+            assert_ne!(colors.element_selected, colors.element_hover);
+            for (foreground, background) in [
+                (colors.text, colors.element_selected),
+                (colors.text_accent, colors.element_selected),
+                (colors.text_muted, colors.element_selected),
+                (colors.editor_line_number, colors.editor_background),
+                (colors.text_muted, colors.background),
+                (colors.text_muted, colors.elevated_surface_background),
+                (colors.text_accent, colors.panel_background),
+                (
+                    colors.editor_foreground,
+                    colors.editor_active_line_background,
+                ),
+                (colors.editor_foreground, theme.players().local().selection),
+                (theme.status().error, colors.panel_background),
+                (theme.status().warning, colors.panel_background),
+                (theme.status().success, colors.panel_background),
+            ] {
+                assert!(
+                    calculate_contrast_ratio(foreground, background) >= 4.5,
+                    "{name}: {foreground:?} on {background:?}"
+                );
+            }
+            for capture in [
+                "keyword", "function", "string", "number", "property", "comment",
+            ] {
+                let color = theme
+                    .syntax()
+                    .style_for_name(capture)
+                    .and_then(|style| style.color)
+                    .ok_or_else(|| anyhow::anyhow!("{name} missing {capture}"))?;
+                assert!(
+                    calculate_contrast_ratio(color, colors.editor_background) >= 4.5,
+                    "{name}: {capture}"
+                );
+                if capture == "property" {
+                    // The find bar takes focus, leaving the current match under a half-opacity selection.
+                    let current_match = colors
+                        .search_active_match_background
+                        .blend(theme.players().local().selection.opacity(0.5));
+                    for background in [colors.search_match_background, current_match] {
+                        assert!(
+                            calculate_contrast_ratio(color, background) >= 4.5,
+                            "{name}: {capture} on {background:?}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn layouts_follow_moved_panels_and_ignore_hidden_agents() {

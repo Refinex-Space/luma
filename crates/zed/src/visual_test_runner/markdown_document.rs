@@ -201,6 +201,25 @@ pub(super) fn preview(
         panel.read_with(cx, |panel, cx| panel.selected_entry_project_path(cx)) == Some(path),
         "Reveal Active File did not select docs/release.md"
     );
+    if !compact {
+        handle
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    search::find_panel::add_to_workspace(workspace, window, cx);
+                    workspace.open_panel::<search::find_panel::FindPanel>(window, cx);
+                    workspace.focus_panel::<ProjectPanel>(window, cx)
+                })
+            })?
+            .context("Expected project focus beside the document")?;
+        shot("02a-project-and-find", cx)?;
+        handle.update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.close_panel::<search::find_panel::FindPanel>(window, cx);
+                workspace.focus_center_pane(window, cx);
+            })
+        })?;
+        settle(cx);
+    }
     let center = width - 95.;
     cx.simulate_mouse_move(
         handle.into(),

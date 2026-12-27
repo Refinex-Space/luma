@@ -246,6 +246,11 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// Whether the workbench should use Luma's project tint and focus treatments.
+    pub fn is_luma(&self) -> bool {
+        matches!(self.name.as_ref(), "Luma Light" | "Luma Dark")
+    }
+
     /// Returns the [`SystemColors`] for the theme.
     #[inline(always)]
     pub fn system(&self) -> &SystemColors {

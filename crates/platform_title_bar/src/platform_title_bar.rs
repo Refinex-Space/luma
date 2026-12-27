@@ -111,6 +111,14 @@ impl PlatformTitleBar {
     }
 
     pub fn title_bar_color(&self, window: &mut Window, cx: &mut Context<Self>) -> Hsla {
+        if self
+            .multi_workspace
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .is_some_and(|multi| multi.read(cx).workspace().read(cx).has_project_gradient())
+        {
+            return gpui::transparent_black();
+        }
         if cfg!(any(target_os = "linux", target_os = "freebsd")) {
             if window.is_window_active() && !self.should_move {
                 cx.theme().colors().title_bar_background

@@ -1778,6 +1778,13 @@ impl Render for PanelButtons {
                 };
 
                 let is_active_button = Some(i) == active_index && is_open;
+                let luma_button = slot.is_some() && cx.theme().is_luma();
+                let focused = luma_button
+                    && is_active_button
+                    && entry
+                        .panel
+                        .panel_focus_handle(cx)
+                        .contains_focused(window, cx);
                 let (action, tooltip) = if is_active_button {
                     let action = dock.toggle_action();
 
@@ -1899,6 +1906,20 @@ impl Render for PanelButtons {
                         .anchor(menu_anchor)
                         .attach(menu_attach)
                         .trigger(move |is_active, window, cx| {
+                            let colors = cx.theme().colors();
+                            let (icon_color, selected_icon, selected_fill) = if focused {
+                                let fill = colors.icon_accent;
+                                let foreground = ui::utils::icon_on_accent(fill);
+                                (Color::Custom(colors.icon), Color::Custom(foreground), fill)
+                            } else if luma_button {
+                                (
+                                    Color::Custom(colors.icon),
+                                    Color::Custom(colors.icon),
+                                    colors.ghost_element_active,
+                                )
+                            } else {
+                                (Color::Muted, Color::Accent, colors.ghost_element_selected)
+                            };
                             let icon_size = if slot.is_some() {
                                 IconSize::Custom(rems_from_px(17_f32))
                             } else if rail {
@@ -1908,8 +1929,8 @@ impl Render for PanelButtons {
                             };
                             let button = IconButton::new((name, is_active_button as u64), icon)
                                 .icon_size(icon_size)
-                                .icon_color(Color::Muted)
-                                .selected_icon_color(Color::Accent)
+                                .icon_color(icon_color)
+                                .selected_icon_color(selected_icon)
                                 .tab_index(0isize)
                                 .aria_label(icon_tooltip)
                                 .toggle_state(is_active_button)
@@ -1972,8 +1993,7 @@ impl Render for PanelButtons {
                                     )
                                 })
                                 .when(is_active_button, |this| {
-                                    this.rounded(px(5.))
-                                        .bg(cx.theme().colors().ghost_element_selected)
+                                    this.rounded(px(5.)).bg(selected_fill)
                                 })
                                 .child(button)
                                 .when(is_active_button && rail && slot.is_none(), |this| {

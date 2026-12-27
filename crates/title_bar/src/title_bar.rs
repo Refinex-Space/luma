@@ -251,6 +251,7 @@ impl Render for TitleBar {
         let navigation_open =
             workspace.is_some_and(|workspace| workspace.agent_navigation_visible(window));
         let editor_open = workspace.is_some_and(Workspace::agent_editor_open);
+        let has_project_gradient = workspace.is_some_and(Workspace::has_project_gradient);
         let mut project_name = None;
         let mut repository = None;
         let mut linked_worktree_name = None;
@@ -350,9 +351,28 @@ impl Render for TitleBar {
                     .when(render_project_items, |title_bar| {
                         title_bar
                             .when(title_bar_settings.show_project_items, |title_bar| {
+                                let title = self.render_project_name(project_name, window, cx);
+                                let title = if has_project_gradient {
+                                    let workspace = self.workspace.clone();
+                                    div()
+                                        .min_w_0()
+                                        .child(title)
+                                        .on_children_prepainted(move |bounds, _, cx| {
+                                            if let Some(workspace) = workspace.upgrade()
+                                                && let Some(title) = bounds.first()
+                                            {
+                                                workspace
+                                                    .read(cx)
+                                                    .set_project_title_center(title.center().x);
+                                            }
+                                        })
+                                        .into_any_element()
+                                } else {
+                                    title.into_any_element()
+                                };
                                 title_bar
                                     .children(self.render_project_host(cx))
-                                    .child(self.render_project_name(project_name, window, cx))
+                                    .child(title)
                             })
                             .when_some(
                                 repository.filter(|_| is_git_enabled),
