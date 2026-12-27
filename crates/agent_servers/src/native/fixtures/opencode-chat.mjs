@@ -14,11 +14,15 @@ const endpoint = createServer(async (request, response) => {
   if (!stream || model !== "test") return response.writeHead(400).end();
   const target = code ? /^luma[a-f0-9]+_luma_code_v1$/ : /^luma[a-f0-9]+_luma_project_overview_v1$/;
   const definition = tools?.find(item => target.test(item.function.name))?.function;
-  const name = definition?.name;
+  let name = definition?.name;
   const latest = messages.findLast(message => ["user", "tool"].includes(message.role));
   const received = latest?.role === "tool" && JSON.stringify(latest).includes("indexedFiles");
   const answer = code ? code.reply(definition?.parameters, latest?.role === "tool" ? latest.content : undefined)
     : name && latest?.role === "user" ? { input: {} } : { text: received ? "count received" : name ? "withheld" : "missing" };
+  if (answer.resource) {
+    name = name.replace(/luma_code_v1$/, "luma_resources_v1");
+    if (!tools.some(tool => tool.function.name === name)) throw new Error("Missing resource tool");
+  }
   const tool = answer.input !== undefined;
   response.writeHead(200, { "Content-Type": "text/event-stream" });
   const id = "chatcmpl-" + randomUUID();

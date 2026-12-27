@@ -1073,8 +1073,22 @@ impl ThreadView {
     ) -> Self {
         let session_id = thread.read(cx).session_id().clone();
         let parent_session_id = thread.read(cx).parent_session_id().cloned();
-        cx.on_release(|this, cx| agent_servers::code::unshare(&this.thread, cx))
-            .detach();
+        if parent_session_id.is_none() {
+            agent_servers::resources::bind(
+                super::make_resource_target(
+                    &thread,
+                    workspace.clone(),
+                    agent_display_name.to_string(),
+                    cx,
+                ),
+                cx,
+            );
+        }
+        cx.on_release(|this, cx| {
+            agent_servers::resources::unbind(&this.thread, cx);
+            agent_servers::code::unshare(&this.thread, cx);
+        })
+        .detach();
 
         subscriptions.push(cx.subscribe(
             &thread,
@@ -5066,7 +5080,10 @@ impl ThreadView {
             .conversation
             .read(cx)
             .thread(&session_id)
-            .is_some_and(|owner| agent_servers::code::is_approval(owner, request_id, cx));
+            .is_some_and(|owner| {
+                agent_servers::code::is_approval(owner, request_id, cx)
+                    || agent_servers::resources::is_approval(owner, request_id, cx)
+            });
         let source = source.or_else(|| {
             if code_request {
                 let id = self.thread.read(cx).connection().agent_id();
@@ -7796,13 +7813,17 @@ impl ThreadView {
         let has_selection = has_editor_selection || has_terminal_selection;
 
         let ssh_menu = cx.try_global::<SshContextMenu>().and_then(|builder| {
-            let thread = self.as_native_thread(cx)?;
             let owner = workspace.upgrade()?;
             let conversation = browser_conversation(&owner, cx).ok()?;
             let connected = conversation.read(cx).as_connected()?;
-            let is_current = connected.active_view()?.entity_id() == cx.entity_id();
-            (is_current && !self.is_subagent() && agent::ssh_enabled(thread.read(cx), cx))
-                .then_some((builder.0, thread.entity_id()))
+            if self.is_subagent() || connected.active_view()?.entity_id() != cx.entity_id() {
+                return None;
+            }
+            let target =
+                super::make_resource_target(&self.thread, owner.downgrade(), String::new(), cx);
+            target
+                .is_current(cx)
+                .then_some((builder.0, target.thread_id()))
         });
 
         ContextMenu::build(window, cx, move |menu, _window, _cx| {

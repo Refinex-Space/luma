@@ -12,6 +12,9 @@ workspace = true
 path = "src/browser_ui.rs"
 doctest = false
 
+[features]
+e2e = ["agent_ui/test-support"]
+
 [dependencies]
 agent.workspace = true
 agent_ui.workspace = true
@@ -32,3 +35,9 @@ ui.workspace = true
 url.workspace = true
 util.workspace = true
 workspace.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+assets.workspace = true
+db = { workspace = true, features = ["test-support"] }
+gpui_apple = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", features = ["font-kit", "test-support"] }
+project = { workspace = true, features = ["test-support"] }

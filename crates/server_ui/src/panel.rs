@@ -113,7 +113,7 @@ impl ServerPanel {
                 }
             }
             Operation::Grant(intent) => intent.apply(self, None, window, cx),
-            Operation::Audit => Self::show_ops_audit(id, window, cx),
+            Operation::Audit => self.show_ops_audit(id, window, cx),
             Operation::Forward => {
                 if self.tunnels.contains_key(&id) {
                     self.tunnel(host, window, cx)
@@ -391,7 +391,6 @@ impl ServerPanel {
         };
         let title = host.title().to_owned();
         let target = host.target();
-        let active = self.grants.contains_key(&id);
         let row = h_flex()
             .w_full()
             .flex_none()
@@ -543,11 +542,13 @@ impl ServerPanel {
                         )
                         .disabled(intent.is_none())
                         .label_size(LabelSize::XSmall)
-                        .start_icon(
-                            Icon::new(IconName::Sparkle)
-                                .size(IconSize::XSmall)
-                                .color(if active { Color::Accent } else { Color::Muted }),
-                        )
+                        .start_icon(Icon::new(IconName::Sparkle).size(IconSize::XSmall).color(
+                            if intent.is_some_and(GrantIntent::granted) {
+                                Color::Accent
+                            } else {
+                                Color::Muted
+                            },
+                        ))
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 if let Some(intent) = intent {

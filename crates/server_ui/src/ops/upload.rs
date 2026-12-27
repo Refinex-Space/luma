@@ -281,6 +281,7 @@ pub(super) async fn prepare(
         paths.push(target.to_string_lossy().into_owned());
     }
     cx.update(|cx| access.policy(&paths, None, cx))?;
+    let control = Control::with_liveness(access.call.is_live());
     let plan = Tokio::spawn_result(cx, async move {
         let source = Endpoint::local();
         let root = source.stat(&staged).await?.context(CHANGED)?;
@@ -293,15 +294,7 @@ pub(super) async fn prepare(
             ..Options::default()
         };
         ensure!(destination.canonical(&folder).await? == folder, CHANGED);
-        Plan::scan(
-            &source,
-            vec![root],
-            &destination,
-            folder,
-            options,
-            &Control::default(),
-        )
-        .await
+        Plan::scan(&source, vec![root], &destination, folder, options, &control).await
     })
     .await
     .context("Cannot prepare upload. Check the destination directory and connection.")?;
@@ -391,7 +384,7 @@ impl Upload {
         let snapshot = self.snapshot.clone();
         Tokio::spawn_result(cx, async move { snapshot.verify().await })
             .await
-            .context(CHANGED)?;
+            .context("stale")?;
         cx.update(|cx| {
             let workspace = access.valid(cx)?;
             let project = workspace.read(cx).project().read(cx);
@@ -406,8 +399,13 @@ impl Upload {
         })
     }
 
-    pub fn start(self, destination: Endpoint, cx: &App) -> Task<Result<String>> {
-        let control = Arc::new(Control::default());
+    pub fn start(
+        self,
+        destination: Endpoint,
+        live: Arc<dyn Fn() -> bool + Send + Sync>,
+        cx: &App,
+    ) -> Task<Result<String>> {
+        let control = Arc::new(Control::with_liveness(live));
         struct Cancel(Arc<Control>);
         impl Drop for Cancel {
             fn drop(&mut self) {

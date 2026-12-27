@@ -658,6 +658,20 @@ impl LoginPrompts {
 }
 
 impl Session {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn subsystem_fixture() -> Result<Self> {
+        let directory = tempfile::tempdir()?;
+        Ok(Self {
+            authentication: None,
+            // No SSH master is running. The fixture can only use the connected SFTP pipe.
+            control: directory.path().join("no-ssh-master"),
+            _directory: directory,
+            args: Vec::new(),
+            env: Default::default(),
+            save: Rc::new(Cell::new(None)),
+        })
+    }
+
     pub async fn prepare(
         host: &Host,
         owner: WeakEntity<Workspace>,

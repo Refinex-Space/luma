@@ -437,6 +437,10 @@ fn policy(thread: &Entity<AcpThread>, cx: &App) -> Access {
     modes.into_iter().min().unwrap_or(Access::ReadOnly)
 }
 
+pub(crate) fn can_edit(thread: &Entity<AcpThread>, cx: &App) -> bool {
+    policy(thread, cx) >= Access::Edit
+}
+
 pub fn supports_tasks(thread: &Entity<AcpThread>, cx: &App) -> bool {
     policy(thread, cx) == Access::Execute
 }
@@ -542,6 +546,9 @@ pub(crate) async fn invoke(
     cx: &mut AsyncApp,
 ) -> Result<Value> {
     let request = permit.code_request().context("invalid_arguments")?.clone();
+    if request.action.contains('.') {
+        return crate::resources::invoke(thread, permit, request, cx).await;
+    }
     let (entry, generation) = cx.update(|cx| {
         anyhow::Ok((
             binding(thread, cx).context("not_shared")?,

@@ -298,3 +298,9 @@ pub fn active_thread_id(
 ) -> crate::thread_metadata_store::ThreadId {
     panel.read_with(cx, |panel, cx| panel.active_thread_id(cx).unwrap())
 }
+
+pub fn init_resource_draft(cx: &mut App) {
+    crate::thread_metadata_store::ThreadMetadataStore::init_global(cx);
+    agent::ThreadStore::init_global(cx);
+    language_model::LanguageModelRegistry::test(cx);
+}

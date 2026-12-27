@@ -224,9 +224,14 @@ async fn exercise_sdk(
         launch::Trust::new(&project, &dirs, cx)
     })?;
     let source = cwd.join("Order.java");
+    let mut resources = crate::resources::tests::Fixture::for_project(&project, cx)?;
     let mut selection = match scenario {
         Scenario::Overview => None,
         Scenario::Code => {
+            fs::write(
+                root.join("resource-contract.mjs"),
+                include_str!("../fixtures/resource-contract.mjs"),
+            )?;
             fs::write(
                 root.join("code-contract.json"),
                 include_str!("../fixtures/code-contract.json"),
@@ -389,7 +394,10 @@ async fn exercise_sdk(
                         }
                         Update::Ide(ticket, _, permit) => {
                             ide_prompts += 1;
-                            if let Some(selection) = &mut selection {
+                            if permit.code_request().is_some_and(|request|request.action.contains('.')){
+                                let answer=resources.answer(&permit,cx).await?;
+                                commands.send(Command::Answer{ticket,answer}).await?;
+                            }else if let Some(selection) = &mut selection {
                                 let answer = selection
                                     .answer(submission, &permit, &authority, &commands, cx)
                                     .await?;
@@ -445,18 +453,18 @@ async fn exercise_sdk(
                 }
             }
             if !open_code {
-                assert_eq!(native_prompts, replies.len()+if selection.is_some(){22}else{0});
+                assert_eq!(native_prompts, replies.len()+if selection.is_some(){22+crate::resources::tests::STEPS}else{0});
             }
             assert_eq!(
                 (ide_prompts, reads),
-                if selection.is_some() { (24, 0) } else { (2, 1) }
+                if selection.is_some() { resources.verify(); (24+crate::resources::tests::STEPS, 0) } else { (2, 1) }
             );
             if selection.is_some(){ eprintln!("{provider:?}: editor selection, decline and edit, 20 stale actions + 2 restricted tasks, plan mode, revoke and retry verified"); }
             facts.with(|snapshot| assert_eq!(snapshot.turns.len(), replies.len()));
             assert!(journal.snapshot().iter().all(|event| {
                 let payload = event.payload.to_string();
                 ![
-                    "indexedFiles",
+                    "indexedFiles","approved-database","approved-ssh","approved-browser","local-target-only",
                     "DraftOrder",
                     "DeniedOrder",
                     "ApprovedOrder",

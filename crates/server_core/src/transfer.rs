@@ -172,6 +172,7 @@ pub struct Batch {
 #[derive(Default)]
 pub struct Control {
     request: Arc<AtomicU8>,
+    live: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     interrupted: tokio::sync::Notify,
     pub discovered: AtomicUsize,
     pub index: AtomicUsize,
@@ -182,6 +183,13 @@ pub struct Control {
 }
 
 impl Control {
+    pub fn with_liveness(live: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        Self {
+            live: Some(live),
+            ..Self::default()
+        }
+    }
+
     pub fn pause(&self) {
         self.request.fetch_max(1, Ordering::Relaxed);
         self.interrupted.notify_one();
@@ -199,11 +207,11 @@ impl Control {
     }
 
     pub fn cancelled(&self) -> bool {
-        self.request.load(Ordering::Relaxed) == 2
+        self.request.load(Ordering::Relaxed) == 2 || self.live.as_ref().is_some_and(|live| !live())
     }
 
     pub fn stopped(&self) -> bool {
-        self.request.load(Ordering::Relaxed) != 0
+        self.request.load(Ordering::Relaxed) != 0 || self.live.as_ref().is_some_and(|live| !live())
     }
 
     fn check(&self) -> Result<()> {
@@ -214,8 +222,12 @@ impl Control {
     // SFTP OPEN runs in its own task to consume the handle even if the caller goes away.
     fn create_guard(&self) -> impl FnOnce() -> Result<()> + use<> {
         let request = self.request.clone();
+        let live = self.live.clone();
         move || {
-            ensure!(request.load(Ordering::Relaxed) == 0, INTERRUPTED);
+            ensure!(
+                request.load(Ordering::Relaxed) == 0 && live.is_none_or(|live| live()),
+                INTERRUPTED
+            );
             Ok(())
         }
     }

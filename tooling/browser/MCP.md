@@ -2,6 +2,14 @@
 
 Use Node.js 22.1+ and a trusted copy of `tooling/browser/mcp.cjs` matching your Luma build. Register **one** stdio server in the CLI you use. The first call to `luma_browser` takes the share ID copied by Luma and requires approval in Luma. Only share a disposable local development page. Stop sharing from the tab toolbar when finished.
 
+## 在 Luma 会话中使用浏览器
+
+支持 IDE 工具的会话可以直接使用 `luma_resources_v1`。在可信本地项目里选中会话，从浏览器工具栏选择共享，核对来源和接收方后确认。也可批准 `browser.open` 打开独立的回环预览。每个会话同一时间只绑定一个页面，切换来源、撤销或关闭标签页都会使原引用失效。
+
+先调用 `browser.list`，再用返回的 `reference` 调用 `browser.snapshot`、`browser.inspect` 或 `browser.annotations`。动作参数放入 `value` 的 JSON 对象字符串。用户可在页面上圈选并添加批注，检查诊断并复验修改。截图保留在共享标签页，选择“查看截图”后可手动添加到原会话草稿。外部 CLI 使用下文的独立 MCP 配对，无法继承 IDE 会话的授权。
+
+使用 Node.js 24、已安装的 TypeScript 编译器和指向 Electron 45.7.0 安装目录的 `LUMA_BROWSER_RUNTIME`，运行 `node script/check-browser-resource.mjs` 复测隔离的 TSX 示例。可用 `LUMA_TEST_TSC` 指定 TypeScript 的 `bin/tsc` 脚本。macOS 加 `--gpui` 可验证原生工作台和离屏 Metal 画面。示例、截图及诊断保存在工作树的 Git 目录下 `luma-agent-rebuild/10-resources/browser-tsx-*`，不使用个人浏览器配置。
+
 ## 注册与验证
 
 在本机选择所用 CLI，将以下绝对路径换成与 Luma 版本匹配的可信检出路径。脚本只使用 Node.js 内置模块，无需安装 npm 包。可先使用 `node --version` 检查版本。不要从待分析的不可信项目加载适配器。

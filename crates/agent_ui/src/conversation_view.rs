@@ -123,6 +123,7 @@ fn browser_conversation(
         ))
 }
 
+#[cfg(test)]
 fn native_browser_thread(workspace: &Entity<Workspace>, cx: &App) -> Result<Entity<agent::Thread>> {
     let conversation = browser_conversation(workspace, cx)?;
     let view = conversation.read(cx);
@@ -132,20 +133,78 @@ fn native_browser_thread(workspace: &Entity<Workspace>, cx: &App) -> Result<Enti
         .context(ui::t("Open a native Agent conversation to share this tab."))
 }
 
+fn make_resource_target(
+    thread: &Entity<AcpThread>,
+    workspace: WeakEntity<Workspace>,
+    recipient: String,
+    cx: &App,
+) -> crate::resources::Target {
+    #[cfg(any(test, feature = "test-support"))]
+    if thread
+        .read(cx)
+        .connection()
+        .clone()
+        .downcast::<acp_thread::StubAgentConnection>()
+        .is_some()
+    {
+        return crate::resources::Target::for_test_workspace(
+            thread.read(cx).project(),
+            thread.entity_id(),
+            workspace.entity_id(),
+            cx,
+        );
+    }
+    crate::resources::Target::new(
+        thread,
+        workspace.entity_id(),
+        recipient,
+        move |_| workspace.upgrade().is_some(),
+        |group, inputs, cx| {
+            use settings::Settings as _;
+            !matches!(
+                agent::decide_permission_from_settings(
+                    group.name(),
+                    inputs,
+                    agent_settings::AgentSettings::get_global(cx)
+                ),
+                agent::ToolPermissionDecision::Deny(_)
+            )
+        },
+        cx,
+    )
+}
+
+pub fn resource_target(
+    workspace: &Entity<Workspace>,
+    cx: &App,
+) -> Result<crate::resources::Target> {
+    let conversation = browser_conversation(workspace, cx)?;
+    let view = conversation.read(cx);
+    let target = view.browser_thread(workspace, cx)?;
+    let thread = &target.read(cx).thread;
+    let owner = make_resource_target(
+        thread,
+        workspace.downgrade(),
+        view.agent_key().label().to_string(),
+        cx,
+    );
+    anyhow::ensure!(
+        matches!(
+            view.agent_key(),
+            Agent::NativeRuntime(_) | Agent::Custom { .. }
+        ) && owner.is_current(cx),
+        ui::t("No compatible IDE connection. Preview and attach context instead.")
+    );
+    Ok(owner)
+}
+
 pub struct SshContextMenu(
     pub fn(ContextMenu, &Entity<Workspace>, gpui::EntityId, &App) -> ContextMenu,
 );
 impl gpui::Global for SshContextMenu {}
 
 pub fn ssh_thread_id(workspace: &Entity<Workspace>, cx: &App) -> Result<gpui::EntityId> {
-    let thread = native_browser_thread(workspace, cx).context(ui::t(
-        "Open a built-in Agent conversation in a trusted local workspace.",
-    ))?;
-    anyhow::ensure!(
-        agent::ssh_enabled(thread.read(cx), cx),
-        ui::t("Enable SSH in the current Agent profile and leave read-only mode.")
-    );
-    Ok(thread.entity_id())
+    Ok(resource_target(workspace, cx)?.thread_id())
 }
 
 pub fn append_ssh_server(
@@ -158,7 +217,7 @@ pub fn append_ssh_server(
     use editor::MultiBufferOffset;
 
     let thread = ssh_thread_id(workspace, cx)?;
-    let reference = format!("SSH · {target} · server_id={grant}");
+    let reference = format!("SSH · reference={grant}");
     append_browser_context(workspace, &reference, window, cx)?;
     anyhow::ensure!(
         ssh_thread_id(workspace, cx)? == thread,
@@ -195,9 +254,16 @@ pub fn append_ssh_server(
 }
 
 pub fn browser_thread_id(workspace: &Entity<Workspace>, cx: &App) -> Result<gpui::EntityId> {
-    Ok(native_browser_thread(workspace, cx)?.entity_id())
+    #[cfg(test)]
+    if let Ok(thread) = native_browser_thread(workspace, cx) {
+        return Ok(thread.entity_id());
+    }
+    let conversation = browser_conversation(workspace, cx)?;
+    let view = conversation.read(cx).browser_thread(workspace, cx)?;
+    Ok(view.read(cx).thread.entity_id())
 }
 
+#[cfg(test)]
 pub fn share_browser_tab(
     workspace: &Entity<Workspace>,
     handler: impl Fn(serde_json::Value, &mut App) -> Task<Result<serde_json::Value>> + 'static,
@@ -251,18 +317,9 @@ pub fn browser_image_target(workspace: &Entity<Workspace>, cx: &App) -> Result<g
     Ok(browser_image_editor(workspace, cx)?.entity_id())
 }
 
-/// Adds an explicit user capture without reading the clipboard or submitting a message.
-pub fn append_browser_image(
-    workspace: &Entity<Workspace>,
-    target: gpui::EntityId,
-    base64_png: &str,
-    window: &mut Window,
-    cx: &mut App,
-) -> Result<()> {
+pub fn browser_image(base64_png: &str) -> Result<gpui::Image> {
     use base64::Engine as _;
-    let changed = ui::t("Browser tab or conversation changed. Capture the page again.");
     let invalid = ui::t("Cannot capture this page.");
-    anyhow::ensure!(browser_image_target(workspace, cx)? == target, changed);
     anyhow::ensure!(base64_png.len() <= 6 * 1024 * 1024, invalid);
     let bytes = base64::prelude::BASE64_STANDARD
         .decode(base64_png)
@@ -275,10 +332,23 @@ pub fn append_browser_image(
         (1..=2048).contains(&width) && (1..=2048).contains(&height),
         invalid
     );
+    Ok(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes))
+}
+
+/// Adds an explicit user capture without reading the clipboard or submitting a message.
+pub fn append_browser_image(
+    workspace: &Entity<Workspace>,
+    target: gpui::EntityId,
+    base64_png: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<()> {
+    let changed = ui::t("Browser tab or conversation changed. Capture the page again.");
+    anyhow::ensure!(browser_image_target(workspace, cx)? == target, changed);
+    let image = browser_image(base64_png)?;
     focus_browser_draft(workspace, window, cx)?;
     let editor = browser_image_editor(workspace, cx)?;
     anyhow::ensure!(editor.entity_id() == target, changed);
-    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes);
     editor.update(cx, |editor, cx| {
         let end = editor.editor().read(cx).buffer().read(cx).len(cx).0;
         editor.set_cursor_offset(end, window, cx);
@@ -1140,9 +1210,21 @@ pub struct ConversationView {
     _subscriptions: Vec<Subscription>,
 }
 
+struct DraftConnection(std::rc::Weak<dyn AgentConnection>);
+impl PartialEq for DraftConnection {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+impl Eq for DraftConnection {}
+
 #[derive(PartialEq, Eq)]
 pub struct ExternalDatabaseDraft {
     workspace: gpui::EntityId,
+    project: gpui::EntityId,
+    roots: Vec<(gpui::EntityId, std::path::PathBuf)>,
+    connection: DraftConnection,
+    generation: u64,
     thread: gpui::EntityId,
     editor: gpui::EntityId,
     edit_count: usize,
@@ -5121,9 +5203,10 @@ impl ConversationView {
         workspace: &Entity<Workspace>,
         cx: &App,
     ) -> Option<ExternalDatabaseDraft> {
-        let Agent::Custom { id } = self.agent_key() else {
+        let agent = self.agent_key();
+        if !matches!(agent, Agent::Custom { .. } | Agent::NativeRuntime(_)) {
             return None;
-        };
+        }
         let project = self.project.read(cx);
         if self.workspace.entity_id() != workspace.entity_id()
             || workspace.read(cx).project() != &self.project
@@ -5157,10 +5240,17 @@ impl ConversationView {
         }
         Some(ExternalDatabaseDraft {
             workspace: workspace.entity_id(),
+            project: self.project.entity_id(),
+            roots: project
+                .visible_worktrees(cx)
+                .map(|tree| (tree.entity_id(), tree.read(cx).abs_path().to_path_buf()))
+                .collect(),
+            connection: DraftConnection(std::rc::Rc::downgrade(session.connection())),
+            generation: session.activity_generation(),
             thread: thread.thread.entity_id(),
             editor: draft.entity_id(),
             edit_count: draft.read(cx).buffer().read(cx).read(cx).edit_count(),
-            agent: id.clone(),
+            agent: agent.id(),
         })
     }
 
@@ -5176,6 +5266,10 @@ impl ConversationView {
         anyhow::ensure!(
             self.external_database_draft(workspace, cx).as_ref() == Some(&target),
             "External draft changed"
+        );
+        anyhow::ensure!(
+            crate::resources::safe(schema) && schema.len() <= 64 * 1024,
+            ui::t("Remove sensitive values before sharing database context.")
         );
         let editor = self
             .active_thread()
@@ -6872,6 +6966,57 @@ pub(crate) mod tests {
         });
         editor.update(cx, |editor, cx| editor.set_read_only(true, cx));
         assert!(capture(cx).is_none());
+    }
+
+    #[gpui::test]
+    async fn database_snapshot_targets_each_chat_but_never_follows_a_provider_change(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let workspace = conversation
+            .read_with(cx, |view, _| view.workspace.upgrade())
+            .expect("workspace");
+        let capture = |cx: &mut VisualTestContext| {
+            conversation
+                .read_with(cx, |view, cx| view.external_database_draft(&workspace, cx))
+                .expect("editable root draft")
+        };
+        let mut previous = capture(cx);
+        for provider in agent_servers::NativeProvider::ALL {
+            conversation.update_in(cx, |view, window, cx| {
+                view.connection_key = Agent::NativeRuntime(provider);
+                assert!(
+                    view.append_external_database_schema(
+                        &workspace,
+                        previous,
+                        "mistargeted",
+                        window,
+                        cx
+                    )
+                    .is_err()
+                );
+            });
+            let target = capture(cx);
+            conversation.update_in(cx, |view, window, cx| {
+                view.append_external_database_schema(&workspace, target, "schema\n", window, cx)
+                    .expect("reviewed snapshot");
+            });
+            previous = capture(cx);
+        }
+        assert_eq!(
+            message_editor(&conversation, cx).read_with(cx, |editor, cx| editor.text(cx)),
+            "schema\nschema\nschema\n"
+        );
+        active_thread(&conversation, cx).read_with(cx, |view, cx| {
+            assert!(view.thread.read(cx).entries().is_empty());
+            assert!(
+                agent_servers::resources::status(&view.thread, cx)
+                    .entries
+                    .is_empty()
+            );
+        });
     }
 
     #[gpui::test]

@@ -1977,7 +1977,10 @@ impl ThreadView {
                     ))
                 },
             )
-            .child(Self::section_heading(ui::t("IDE tools"), cx));
+            .child(Self::section_heading(ui::t("IDE tools"), cx))
+            .when(agent_servers::resources::needs_verification(&self.thread,cx),|area|{
+                area.child(div().px_1p5().child(Label::new(ui::t("Check the target before retrying. The operation may have completed.")).size(LabelSize::Small).color(Color::Warning)))
+            });
         use agent_servers::AcpIdeStatus;
         let (tools, status, revoked, last_read) = if let Some(tools) =
             tools.filter(|tools| tools.available)
@@ -2136,6 +2139,7 @@ impl ThreadView {
             )
             .when(code_available, |area| {
                 area.child(self.render_code_tools(cx))
+                    .child(self.render_resource_grants(cx))
             }),
         )
     }

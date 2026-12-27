@@ -246,6 +246,7 @@ impl Browser {
 
     fn reload(&mut self) {
         self.capture_revision += 1;
+        self.clear_shared_capture();
         self.send(json!({"op":"run","request":{"action":"reload"}}));
     }
 
@@ -595,6 +596,14 @@ impl Browser {
         }
         match key {
             "escape" if self.history.is_some() => self.close_history(window, cx),
+            "escape"
+                if self
+                    .shared_capture()
+                    .is_some_and(|capture| capture.reviewing()) =>
+            {
+                self.clear_shared_capture();
+                cx.notify();
+            }
             "up" | "down" if self.history.is_some() => {
                 if let Some(history) = &mut self.history {
                     history.step(&self.history_query.read(cx).text(cx), key == "up");
@@ -732,6 +741,9 @@ impl Render for Browser {
                             })
                             .color(Color::Warning),
                         )
+                        .when_some(self.shared_recipient(), |row, recipient| {
+                            row.child(Label::new(recipient).size(LabelSize::Small).truncate())
+                        })
                         .when(!self.activity.is_empty(), |row| {
                             row.child(
                                 Label::new(self.activity.clone())
@@ -740,6 +752,9 @@ impl Render for Browser {
                             )
                         })
                         .child(div().flex_1())
+                        .when_some(self.shared_capture(), |row, capture| {
+                            row.child(capture.button(cx))
+                        })
                         .when(!self.endpoint.is_empty(), |row| {
                             row.child(
                                 icon("copy-endpoint", IconName::Copy, t("Copy MCP endpoint"))
@@ -821,15 +836,20 @@ impl Render for Browser {
                         ),
                 )
             })
-            .child(
-                h_flex()
-                    .flex_1()
-                    .w_full()
-                    .min_h_0()
-                    .when(self.layout != Layout::Wide, |view| view.flex_col())
-                    .child(self.viewport(cx))
-                    .when(self.inspecting, |row| row.child(self.inspector(cx))),
-            )
+            .map(|view| {
+                if let Some(capture) = self.shared_capture().filter(|capture| capture.reviewing()) {
+                    return view.child(capture.preview(&self.focus, cx));
+                }
+                view.child(
+                    h_flex()
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .when(self.layout != Layout::Wide, |view| view.flex_col())
+                        .child(self.viewport(cx))
+                        .when(self.inspecting, |row| row.child(self.inspector(cx))),
+                )
+            })
             .when(!self.status.is_empty(), |view| {
                 view.child(
                     h_flex()

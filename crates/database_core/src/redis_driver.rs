@@ -632,16 +632,26 @@ async fn open_connection(
     Ok((route, connection))
 }
 
-pub(super) async fn execute(
+#[cfg(test)]
+async fn execute(source: &Source, secret: &str, op: &Operation, risk: Risk) -> Result<Page> {
+    execute_checked(source, secret, op, risk, None).await
+}
+
+pub(super) async fn execute_checked(
     source: &Source,
     secret: &str,
     op: &Operation,
     risk: Risk,
+    shared: Option<&crate::Session>,
 ) -> Result<Page> {
     let (checked, expression) = checked_operation(source, op)?;
     ensure!(checked == risk, "Redis operation changed");
     let cluster = matches!(&source.route, crate::Route::Cluster { .. });
     let (_route, mut connection) = open_connection(source, secret, op).await?;
+    ensure!(
+        shared.is_none_or(crate::Session::target_is_current),
+        "Database session closed"
+    );
     match op {
         Operation::Routines
         | Operation::RoutineSignature { .. }

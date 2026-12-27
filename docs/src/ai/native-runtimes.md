@@ -147,6 +147,16 @@ If the document changes during review, compare your current text with the propos
 
 Choose **Stop sharing** to withdraw the selection. A new, forked or reopened session needs a new selection. Stopping sharing leaves existing changes and previously delivered messages in place. Terminal pairing covers the project overview only.
 
+## Share a resource with one chat {#resources}
+
+Open **Session details → Tools → Shared resources**. The list shows the current chat's grants, their remaining time and recent operations. A new grant lasts up to 30 minutes. Use **Stop sharing** to revoke one resource. **Revoke access** ends the connection's IDE access, including the editor selection.
+
+- In [Database](../database.md#agent), select a source and choose metadata or data access. Review every proposed change.
+- In [Servers](../servers.md), share a connected account. Review the complete command or upload list in Luma.
+- In [Browser](../browser.md#sharing), share one local page or approve an isolated preview. Review captures before attaching them.
+
+The agent can list only what you have shared with that chat. Read-only and plan modes restrict changes. Codex also requires full access for remote commands, uploads, database changes and browser interactions that can change the page. The provider may require its own confirmation. If a connection drops during an operation, inspect the target before retrying.
+
 ## Work across agents {#handoff}
 
 - In the thread menu choose **Create handoff draft**, then select a project and agent. Check the recipient and folder in the draft header. Edit or remove text before connecting. Send only when you are ready. The draft includes up to about 16 KiB of the latest user message and visible assistant reply. It excludes tool output, reasoning, attachments, pending permissions and unsent input. Restored input that combines text with attachments is omitted. Add any missing instructions before you send.

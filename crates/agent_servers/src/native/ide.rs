@@ -118,15 +118,18 @@ async fn serve_mcp(
                     "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}});
                 let mut tools = vec![tool];
                 if code {
-                    let schema = crate::code::definition();
-                    tools.push(json!({"name":schema["name"],"description":schema["description"],"inputSchema":schema["inputSchema"],"outputSchema":schema["outputSchema"],
+                    for schema in [crate::code::definition(), crate::resources::definition()] {
+                        tools.push(json!({"name":schema["name"],"description":schema["description"],"inputSchema":schema["inputSchema"],"outputSchema":schema["outputSchema"],
                         "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}}));
+                    }
                 }
                 json!({"tools":tools})
             }
             "tools/call" if initialized => {
                 let request = json!({"tool":params["name"],"arguments":params["arguments"],"callId":id.to_string()});
-                let parsed = if code && params["name"] == crate::code::NAME {
+                let parsed = if code && params["name"] == crate::resources::NAME {
+                    crate::resources::parse(&params["arguments"]).map(Some)
+                } else if code && params["name"] == crate::code::NAME {
                     crate::code::Request::parse(&params["arguments"]).map(Some)
                 } else {
                     validate(&request).map(|_| None)
@@ -174,6 +177,9 @@ async fn serve_mcp(
                             "tasks_disabled" => "tasks_disabled",
                             "busy" => "busy",
                             "invalid_edit" => "invalid_edit",
+                            "timeout" => "timeout",
+                            "failed" => "failed",
+                            "verify_state" => "verify_state",
                             "revoked" => "revoked",
                             _ => "IDE read denied",
                         };
@@ -207,10 +213,11 @@ enum Identity {
 }
 
 #[derive(Clone)]
-pub(super) struct Authority {
+pub(crate) struct Authority {
     identity: Identity,
     instance: Uuid,
     epoch: Arc<AtomicU64>,
+    resource_generation: Arc<AtomicU64>,
     last_read: Arc<AtomicU64>,
 }
 
@@ -218,6 +225,7 @@ pub(super) struct Authority {
 pub(crate) struct Permit {
     code: Option<crate::code::Request>,
     sharing: Arc<std::sync::OnceLock<Arc<AtomicBool>>>,
+    delivery: Arc<std::sync::OnceLock<crate::resources::Live>>,
     authority: Authority,
     revision: u64,
     structured: bool,
@@ -225,12 +233,47 @@ pub(crate) struct Permit {
     pub deadline: Instant,
 }
 
+#[derive(Clone)]
+pub(crate) struct ResourceOwner {
+    authority: Authority,
+    generation: u64,
+}
+impl ResourceOwner {
+    pub(crate) fn live(&self) -> bool {
+        self.generation == self.authority.resource_generation.load(Ordering::Acquire)
+            && self.authority.revision().is_multiple_of(2)
+            && self.authority.is_current()
+    }
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self.authority.instance == other.authority.instance
+            && Arc::ptr_eq(
+                &self.authority.resource_generation,
+                &other.authority.resource_generation,
+            )
+    }
+}
+
+pub(crate) fn resource_owner(thread: &Entity<AcpThread>, cx: &App) -> Option<ResourceOwner> {
+    if let Some(tools) = SessionTools::for_thread(thread, cx) {
+        return (tools.available && !tools.revoked()).then(|| tools.authority.resource_owner());
+    }
+    acp::AcpIdeTools::for_thread(thread, cx)?.resource_owner()
+}
 impl Authority {
+    fn resource_owner(&self) -> ResourceOwner {
+        ResourceOwner {
+            generation: self.resource_generation.load(Ordering::Acquire),
+            authority: self.clone(),
+        }
+    }
+
     pub fn new(instance: Uuid) -> Self {
         Self {
             instance,
             identity: Identity::Codex(super::auth::identity_epoch()),
             epoch: Arc::default(),
+            resource_generation: Arc::default(),
             last_read: Arc::default(),
         }
     }
@@ -245,6 +288,11 @@ impl Authority {
 
     pub fn invalidate_pending(&self) {
         self.epoch.fetch_add(2, Ordering::AcqRel);
+        // ACP rotates its pending ticket every turn. Only a new pairing or
+        // disconnect retires a share. A native reconnect retires both.
+        if !matches!(self.identity, Identity::Acp) {
+            self.resource_generation.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     pub fn claude(instance: Uuid, key: Option<[u8; 32]>) -> Self {
@@ -292,6 +340,7 @@ impl Authority {
             revision,
             code: None,
             sharing: Default::default(),
+            delivery: Default::default(),
             structured: false,
             cancelled: Arc::default(),
             deadline: Instant::now() + TIMEOUT,
@@ -299,10 +348,17 @@ impl Authority {
     }
     pub fn revoke(&self) {
         self.epoch.fetch_or(1, Ordering::AcqRel);
+        self.resource_generation.fetch_add(1, Ordering::AcqRel);
     }
 }
 
 impl Permit {
+    pub(crate) fn bind_resources(&self, live: crate::resources::Live) -> Result<()> {
+        self.delivery
+            .set(live)
+            .map_err(|_| anyhow::anyhow!("duplicate_request"))
+    }
+
     pub(crate) fn bind_selection(&self, lease: Arc<AtomicBool>) -> Result<()> {
         self.sharing
             .set(lease)
@@ -342,6 +398,9 @@ impl Permit {
                             | "restricted"
                             | "timeout"
                             | "busy"
+                            | "failed"
+                            | "verify_state"
+                            | "invalid_arguments"
                     )
                 })
                 .unwrap_or("denied");
@@ -382,6 +441,7 @@ impl Permit {
 
     pub fn valid(&self, instance: Uuid) -> bool {
         !self.cancelled.load(Ordering::Acquire)
+            && self.delivery.get().is_none_or(|live| live())
             && self
                 .sharing
                 .get()
@@ -508,6 +568,11 @@ impl SessionTools {
                 Ordering::Acquire,
             )
             .map_err(|_| anyhow::anyhow!("IDE access changed"))?;
+        session
+            .authority
+            .resource_generation
+            .fetch_add(1, Ordering::AcqRel);
+        crate::resources::disconnect(&thread, cx);
         crate::code::unshare(&thread, cx);
         session
             .commands
@@ -541,6 +606,24 @@ mod tests {
         assert!(authority.issue().is_some());
         Ok(())
     }
+    #[test]
+    fn a_new_pair_or_native_reconnect_cannot_restore_an_old_resource_confirmation() {
+        let native = Authority::fixture(Uuid::new_v4());
+        let old = native.resource_owner();
+        assert!(old.live());
+        native.invalidate_pending();
+        assert!(!old.live() && !old.matches(&native.resource_owner()));
+        let acp = Authority {
+            identity: Identity::Acp,
+            ..Authority::new(Uuid::new_v4())
+        };
+        let old = acp.resource_owner();
+        acp.invalidate_pending();
+        assert!(old.live() && old.matches(&acp.resource_owner()));
+        acp.revoke();
+        assert!(!old.live());
+    }
+
     #[test]
     fn discovery_and_reopening_never_authorize_a_read() {
         let first = Authority::new(Uuid::new_v4());

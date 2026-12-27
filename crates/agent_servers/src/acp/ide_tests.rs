@@ -64,6 +64,10 @@ async fn exercise(code: bool, cx: &mut gpui::TestAppContext) -> Result<()> {
     );
     let model = root.join("model.mjs");
     fs::write(
+        root.join("resource-contract.mjs"),
+        include_str!("../native/fixtures/resource-contract.mjs"),
+    )?;
+    fs::write(
         root.join("code-contract.json"),
         include_str!("../native/fixtures/code-contract.json"),
     )?;
@@ -189,14 +193,37 @@ async fn exercise(code: bool, cx: &mut gpui::TestAppContext) -> Result<()> {
     } else {
         None
     };
+    let resources = if code {
+        let target = cx.read(|cx| {
+            crate::resources::Target::new(
+                &thread,
+                project.entity_id(),
+                "ACP".into(),
+                |_| true,
+                |_, _, _| true,
+                cx,
+            )
+        });
+        Some(cx.update(|cx| crate::resources::tests::Fixture::new(target, cx))?)
+    } else {
+        None
+    };
     for round in 1..=if code { 5 } else { 3 } {
         let mut result = thread.update(cx, |thread, cx| thread.send_raw("project overview", cx));
-        let mut prompts = 0;
+        let mut prompts = 0usize;
         loop {
             futures::select_biased! {
                 request=permissions.recv().fuse()=>{
                     let id=request?;
                     let access=tools(cx)?;
+                    if cx.read(|cx|crate::resources::is_approval(&thread,id,cx)){
+                        anyhow::ensure!(round==3 && (1..=9).contains(&prompts),"unexpected resource approval");
+                        let deny=prompts.is_multiple_of(3);
+                        thread.update(cx,|thread,cx|thread.select_permission_option(id,if deny{"deny"}else{"allow"}.into(),cx));
+                        if deny {resources.as_ref().context("fixture")?.revoke((prompts-1)/3);}
+                        prompts+=1;
+                        continue;
+                    }
                     if code {
                         assert!(cx.read(|cx|crate::code::is_approval(&thread,id,cx)));
                         let report=cx.read(|cx|crate::code::report(&thread,cx)).context("preview")?;
@@ -240,7 +267,17 @@ async fn exercise(code: bool, cx: &mut gpui::TestAppContext) -> Result<()> {
             tools(cx)?.status()
         );
         if let Some(buffer) = &buffer {
-            assert_eq!(prompts, usize::from(round < 5));
+            if round == 3 {
+                resources.as_ref().context("fixture")?.verify();
+            }
+            assert_eq!(
+                prompts,
+                if round == 3 {
+                    10
+                } else {
+                    usize::from(round < 5)
+                }
+            );
             assert_eq!(
                 text.trim(),
                 match round {

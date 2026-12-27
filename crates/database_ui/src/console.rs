@@ -55,6 +55,42 @@ pub(super) fn open(
     open_at(panel, source, initial, result, None, window, cx);
 }
 
+#[cfg(test)]
+pub(super) fn viewing_shared_result(workspace: &workspace::Workspace, cx: &App) -> bool {
+    workspace
+        .active_item_as::<Console>(cx)
+        .is_some_and(|console| {
+            let console = console.read(cx);
+            console.snapshot
+                && console.binding.is_none()
+                && console.sql.is_none()
+                && console.running.is_none()
+                && console.editor.read(cx).read_only(cx)
+                && console.page.as_deref().is_some_and(|page| !page.editable)
+        })
+}
+
+pub(super) fn open_shared_result(
+    panel: Entity<DatabasePanel>,
+    source: Source,
+    operation: Operation,
+    mut result: Page,
+    reference: uuid::Uuid,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    result.editable = false;
+    open_at(
+        panel,
+        source,
+        operation,
+        Some(result),
+        Some(navigation::DefinitionAt::SharedResult(reference)),
+        window,
+        cx,
+    );
+}
+
 pub(super) fn open_column(
     panel: Entity<DatabasePanel>,
     source: Source,
@@ -128,7 +164,20 @@ fn open_at(
         };
         let mut routine_kind = None;
         let mut query_name = None;
+        let snapshot = matches!(target, Some(navigation::DefinitionAt::SharedResult(_)));
         let (field, jump) = match target {
+            Some(navigation::DefinitionAt::SharedResult(reference)) => {
+                if result.is_none()
+                    || !panel.read(cx).shares.iter().any(|share| {
+                        share.reference() == reference
+                            && share.current()
+                            && share.session.source() == &source
+                    })
+                {
+                    return;
+                }
+                (None, None)
+            }
             Some(navigation::DefinitionAt::DraftName(name)) => {
                 query_name = Some(name);
                 (None, None)
@@ -165,7 +214,13 @@ fn open_at(
             }
             None => (None, None),
         };
-        let binding = panel.update(cx, |panel, _| panel.bind_query(&source)).ok();
+        // Following an approved result must not create a new SQL session or
+        // trigger catalog reads if the underlying database has since changed.
+        let binding = if snapshot {
+            None
+        } else {
+            panel.update(cx, |panel, _| panel.bind_query(&source)).ok()
+        };
         let text =
             if let (Engine::Redis, Operation::Browse { object, .. }) = (source.engine, &initial) {
                 let kind = panel
@@ -192,7 +247,7 @@ fn open_at(
                 initial_text(source.engine, &initial)
             };
         let buffer = cx.new(|cx| Buffer::local(text, cx));
-        if source.engine.is_sql() {
+        if !snapshot && source.engine.is_sql() {
             let languages = workspace.read(cx).project().read(cx).languages().clone();
             if languages.available_language_for_name("SQL").is_some() {
                 let language = languages.language_for_name("SQL");
@@ -209,7 +264,7 @@ fn open_at(
         }
         let editor = cx.new(|cx| {
             let mut editor = Editor::for_buffer(buffer, None, window, cx);
-            editor.set_read_only(matches!(initial, Operation::Routine(_)));
+            editor.set_read_only(snapshot || matches!(initial, Operation::Routine(_)));
             editor.set_show_edit_predictions(Some(false), window, cx);
             editor.set_minimap_visibility(MinimapVisibility::Disabled, window, cx);
             editor.set_show_git_diff_gutter(false, cx);
@@ -233,11 +288,10 @@ fn open_at(
                 }
                 _ => None,
             };
-            let sql = source
-                .engine
-                .is_sql()
+            let sql = (!snapshot && source.engine.is_sql())
                 .then(|| sql::SqlEditor::new(&editor, &panel, window, cx));
             let mut console = Console {
+                snapshot,
                 query_number: None,
                 query_name,
                 grid_only: object.is_some() && source.engine.is_sql(),
@@ -276,11 +330,13 @@ fn open_at(
                 exporting: None,
                 export_status: None,
             };
-            if !console.is_definition() {
+            if !snapshot && !console.is_definition() {
                 console.install_completions(cx);
                 console.install_selection_menu(cx);
             }
-            console.refresh_sql(window, cx);
+            if !snapshot {
+                console.refresh_sql(window, cx);
+            }
             if let Some(page) = result {
                 console.present(page, window, cx);
             } else {
@@ -300,7 +356,9 @@ fn open_at(
         if let Some(range) = jump {
             console.update(cx, |console, cx| console.reveal(range, window, cx));
         }
-        windows::register(&console, &initial, window, cx);
+        if !snapshot {
+            windows::register(&console, &initial, window, cx);
+        }
         workspace.update(cx, |workspace, cx| {
             workspace.add_item_to_active_pane(Box::new(console), None, true, window, cx);
         });
@@ -489,6 +547,7 @@ const COLUMNS_PER_VIEW: usize = 32;
 struct SplitHandle(gpui::EntityId);
 
 struct Console {
+    snapshot: bool,
     pub(super) query_number: Option<u64>,
     query_name: Option<String>,
     grid_only: bool,
@@ -563,6 +622,9 @@ impl Selection {
 
 impl Console {
     fn grid_only(&self) -> bool {
+        if self.snapshot {
+            return true;
+        }
         self.grid_only
             && self.object.is_some()
             && matches!(
@@ -1180,6 +1242,9 @@ impl Console {
         cell: impl IntoElement + 'static,
         cx: &Context<Self>,
     ) -> AnyElement {
+        if self.snapshot {
+            return cell.into_any_element();
+        }
         let view = cx.weak_entity();
         ui::right_click_menu(id)
             .trigger(move |_, _, _| cell)
@@ -2097,6 +2162,29 @@ impl Item for Console {
 impl Render for Console {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let show_results = self.page.is_some() || self.error.is_some() || self.running.is_some();
+        if self.snapshot {
+            return v_flex()
+                .size_full()
+                .overflow_hidden()
+                .bg(cx.theme().colors().editor_background)
+                .child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .child(Icon::new(IconName::Lock).size(IconSize::Small))
+                        .child(
+                            Label::new(ui::t("Saved result · Read-only"))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                )
+                .children(self.find_bar(cx))
+                .when_some(self.page.as_deref(), |view, page| {
+                    view.child(div().flex_1().w_full().min_h_0().child(self.grid(page, cx)))
+                })
+                .into_any_element();
+        }
         v_flex()
             .size_full()
             .overflow_hidden()
@@ -2279,6 +2367,7 @@ impl Render for Console {
                     })
                 }
             })
+            .into_any_element()
     }
 }
 

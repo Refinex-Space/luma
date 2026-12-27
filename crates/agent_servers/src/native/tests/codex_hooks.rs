@@ -12,12 +12,14 @@ async fn respond(listener: TcpListener, sample: bool, dynamic: bool, editor: boo
         serde_json::from_str(include_str!("../fixtures/code-contract.json"))?;
     let mut stale = String::new();
     let expected = if editor {
-        5 + contract.len()
+        5 + contract.len() + crate::resources::tests::STEPS
     } else if sample || dynamic {
         3
     } else {
         2
     };
+    let resource_start = 4 + contract.len();
+    let mut resource_reference = String::new();
     let mut reference = String::new();
     while index < expected {
         let (stream, _) = listener.accept().await?;
@@ -89,6 +91,13 @@ async fn respond(listener: TcpListener, sample: bool, dynamic: bool, editor: boo
                     .any(|tool| tool["name"] == crate::code::NAME)),
                 "code discovery"
             );
+            let resource_names = ["database.catalog", "ssh.browse", "browser.snapshot"];
+            ensure!(
+                payload["tools"].as_array().is_some_and(|tools| tools
+                    .iter()
+                    .any(|tool| tool["name"] == crate::resources::NAME)),
+                "resource discovery"
+            );
             if index > 1 {
                 let result = payload["input"]
                     .as_array()
@@ -103,7 +112,31 @@ async fn respond(listener: TcpListener, sample: bool, dynamic: bool, editor: boo
                     .as_str()
                     .or_else(|| result["output"][0]["text"].as_str())
                     .context("invalid editor result")?;
-                if index == 2 || index == 4 {
+                if index > resource_start && index < expected {
+                    let step = index - resource_start - 1;
+                    let action = resource_names
+                        .get(step / 4)
+                        .context("invalid resource step")?;
+                    let group = action.split_once('.').context("group")?.0;
+                    match step % 4 {
+                        0 => {
+                            let reply: Value = serde_json::from_str(text)?;
+                            resource_reference = reply["data"]["resources"][0]["reference"]
+                                .as_str()
+                                .context("missing resource")?
+                                .to_owned();
+                        }
+                        1 => {
+                            let reply: Value = serde_json::from_str(text)?;
+                            ensure!(
+                                reply["data"]["marker"] == format!("approved-{group}"),
+                                "resource read"
+                            );
+                        }
+                        2 => ensure!(text.contains("denied")),
+                        _ => ensure!(text.contains("not_shared")),
+                    }
+                } else if index == 2 || index == 4 {
                     let body: Value = serde_json::from_str(text)?;
                     ensure!(
                         body["locations"][0]["path"] == "main.rs"
@@ -139,7 +172,17 @@ async fn respond(listener: TcpListener, sample: bool, dynamic: bool, editor: boo
             }
             match index {
                 1 => Some(json!({"action":"selection"})),
-                4.. if index < expected - 1 => {
+                step if (resource_start..expected - 1).contains(&step) => {
+                    let index = step - resource_start;
+                    let action = resource_names.get(index / 4).context("invalid group")?;
+                    let group = action.split_once('.').context("group")?.0;
+                    Some(if index.is_multiple_of(4) {
+                        json!({"action":format!("{group}.list")})
+                    } else {
+                        json!({"action":action,"reference":resource_reference})
+                    })
+                }
+                4.. if index < resource_start => {
                     let mut check = contract
                         .get(index - 4)
                         .context("missing contract action")?
@@ -177,7 +220,7 @@ async fn respond(listener: TcpListener, sample: bool, dynamic: bool, editor: boo
                 match kind {
                     "response.output_text.delta" => continue,
                     "response.output_item.added" | "response.output_item.done" => {
-                        value["item"] = json!({"type":"function_call","id":format!("fc_code{index}"),"name":crate::code::NAME,"call_id":format!("call_code{index}"),"arguments":arguments.to_string()});
+                        value["item"] = json!({"type":"function_call","id":format!("fc_code{index}"),"name":if (resource_start..expected-1).contains(&index){crate::resources::NAME}else{crate::code::NAME},"call_id":format!("call_code{index}"),"arguments":arguments.to_string()});
                     }
                     _ => {}
                 }
@@ -578,7 +621,7 @@ async fn editor_exchange(cx: &mut gpui::TestAppContext) -> Result<()> {
     let model = smol::spawn(respond(listener, false, false, true));
     let version = codex::initialize(&mut wire, "test").await?;
     let result=wire.call("thread/start",json!({"cwd":cwd,"modelProvider":"fixture","sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user",
-        "historyMode":"paginated","dynamicTools":[ide::definition(),crate::code::definition()]})).await?;
+        "historyMode":"paginated","dynamicTools":[ide::definition(),crate::code::definition(),crate::resources::definition()]})).await?;
     let id = codex::string(&result["thread"], "id")?;
     let input = json!({"content":[{"type":"text","text":"exercise local editor only"}],"model":"gpt-5.4","permissionMode":"workspace-write"});
     let begin = wire
@@ -586,6 +629,7 @@ async fn editor_exchange(cx: &mut gpui::TestAppContext) -> Result<()> {
         .await?;
     let turn = codex::string(&begin["turn"], "id")?;
     let authority = ide::Authority::fixture(wire.instance_id());
+    let mut resources = crate::resources::tests::Fixture::for_project(&project, cx)?;
     let mut calls = HashSet::default();
     let contract: Vec<Value> =
         serde_json::from_str(include_str!("../fixtures/code-contract.json"))?;
@@ -597,11 +641,23 @@ async fn editor_exchange(cx: &mut gpui::TestAppContext) -> Result<()> {
                 ensure!(
                     params["threadId"] == id
                         && params["turnId"] == turn
-                        && params["tool"] == crate::code::NAME
+                        && (params["tool"] == crate::code::NAME
+                            || params["tool"] == crate::resources::NAME)
                         && params["namespace"].is_null(),
                     "wrong scope"
                 );
                 ensure!(calls.insert(codex::string(params, "callId")?), "duplicate");
+                if params["tool"] == crate::resources::NAME {
+                    let request = crate::resources::parse(&params["arguments"])?;
+                    let permit = authority
+                        .issue()
+                        .context("missing authority")?
+                        .with_code(Some(request));
+                    let value = resources.answer(&permit, cx).await?;
+                    wire.write(json!({"id":event["id"],"result":permit.code_result(value)}))
+                        .await?;
+                    continue;
+                }
                 let request = crate::code::Request::parse(&params["arguments"])?;
                 let permit = authority
                     .issue()
@@ -635,7 +691,7 @@ async fn editor_exchange(cx: &mut gpui::TestAppContext) -> Result<()> {
                         ensure!(plan.detail.contains("- draft\n+ fixed"));
                         cx.update(|cx| plan.execute(cx)).await?
                     }
-                    count if count == 4 + contract.len() => {
+                    count if count == 4 + contract.len() + crate::resources::tests::STEPS => {
                         authority.revoke();
                         ensure!(!permit.valid_for_code());
                         json!(false)
@@ -654,7 +710,11 @@ async fn editor_exchange(cx: &mut gpui::TestAppContext) -> Result<()> {
         }
     }
     model.await?;
-    ensure!(calls.len() == 4 + contract.len() && authority.issue().is_none());
+    ensure!(
+        calls.len() == 4 + contract.len() + crate::resources::tests::STEPS
+            && authority.issue().is_none()
+    );
+    resources.verify();
     assert_eq!(
         buffer.read_with(cx, |buffer, _| buffer.text()),
         "let fixed = 1;"

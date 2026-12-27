@@ -530,9 +530,10 @@ pub(crate) async fn test_targets(
                 .expect("load second database")
         })
         .await;
+    let target = crate::tests::test_target(panel, cx);
     for option in ["Metadata only", "Revoke"] {
         panel.update_in(cx, |panel, window, cx| {
-            panel.grant(other.clone(), window, cx)
+            panel.review_access(other.clone(), target.clone(), window, cx)
         });
         cx.simulate_prompt_answer(option);
         cx.run_until_parked();

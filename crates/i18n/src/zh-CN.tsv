@@ -7736,3 +7736,34 @@ Test failure	测试失败
 IDE edit	IDE 编辑
 External change	外部更改
 Latest published diagnostics	最近发布的诊断
+Shared resources	共享资源
+Review resource request	确认资源请求
+Nothing shared with this session.	此会话尚未共享资源。
+Resource request in progress	正在处理资源请求
+min left	分钟后到期
+Check the target before retrying. The operation may have completed.	操作可能已完成，请核对目标后再重试。
+Verify the outcome	请核对结果
+Check the target and operation before allowing this request.	请核对目标和操作内容，再决定是否允许本次请求。
+Browse, read, and review each command or upload	可浏览和读取，命令与上传须逐次确认
+Cannot share this tab. Check the conversation and revoke any previous browser share.	无法共享此标签页。请检查当前会话，并先撤销该会话原有的浏览器共享。
+Review screenshot	查看截图
+Only this conversation can use this share. Metadata or samples may be sent to the model provider. Changes require separate approval.	仅向此会话共享。元数据或样本可能会发送给模型服务商。每次变更均需单独确认。
+The database or conversation changed. Review access again.	数据库或会话已更改，请重新确认共享权限。
+Remove sensitive values before sharing database context.	请先移除敏感信息，再共享数据库上下文。
+Read only · Set an SSH user for commands and uploads.	只读 · 请指定 SSH 用户后再执行命令或上传文件。
+Allow requests to read text and diagnostics, enter data and click controls. Actions can change server data. Screenshots stay in this tab until you add them to a draft.	允许此会话申请读取页面文本和诊断、输入内容及点击控件。这些操作可能改变服务器数据。截图保留在此标签页，需你手动添加到草稿。
+List shared resources	列出共享资源
+Browse catalog	浏览目录
+Browse	浏览
+Run query	运行查询
+Open console	打开控制台
+Read result page	读取结果页
+Page snapshot	页面快照
+Open preview	打开预览
+Access restricted	权限受限
+Not shared	未共享
+Remote SSH file	SSH 远程文件
+Source for local review	来源仅供本机核对
+View result	查看结果
+The result is no longer available.	结果已过期，请重新获取。
+Saved result · Read-only	结果快照 · 只读

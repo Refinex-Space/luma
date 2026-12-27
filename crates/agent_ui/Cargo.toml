@@ -14,9 +14,11 @@ doctest = false
 
 [features]
 test-support = [
+    "agent_servers/test-support",
     "acp_thread/test-support",
     "gpui/test-support",
     "language/test-support",
+    "language_model/test-support",
     "workspace/test-support",
     "agent/test-support",
 ]

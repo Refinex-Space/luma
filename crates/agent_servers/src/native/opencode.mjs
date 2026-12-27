@@ -383,7 +383,7 @@ function outputPreview(output) {
 }
 
 function tool(id, name, status, input, content, metadata, cwd) {
-  const privateCode = /^luma[a-f0-9]{14}_luma_code_v1$/.test(name);
+  const privateCode = /^luma[a-f0-9]{14}_luma_(?:code|resources)_v1$/.test(name);
   const kind = /^(bash|shell|terminal|exec_command|codemode)$/.test(name) ? "execute"
     : /^(edit|write|apply_patch|multiedit)$/.test(name) ? "edit"
     : /^(task|agent|subagent)$/.test(name) ? "task"
@@ -1252,7 +1252,7 @@ function pendingIdeCalls(turn, state) {
     if (message.type === "idle") return [];
     if (message.type !== "assistant" || message.time?.completed || message.finish || message.error) continue;
     for (const item of message.content) {
-      const code = turn.ide.codeName && item.name === turn.ide.codeName;
+      const code = (turn.ide.codeName && item.name === turn.ide.codeName) || (turn.ide.resourceName && item.name === turn.ide.resourceName);
       if (item.type !== "tool" || (!code && item.name !== turn.ide.name) || item.state.status !== "running") continue;
       const key = turn.sessionID + ":" + message.id + ":" + item.id;
       const input = item.state.input;

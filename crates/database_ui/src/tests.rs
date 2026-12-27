@@ -1,12 +1,13 @@
 use super::*;
-use agent::{DatabaseAction, DatabaseInput};
-use gpui::TestAppContext;
+use agent_ui::resources::{Group, Target};
+use gpui::{Global, TestAppContext, VisualTestContext};
+use serde_json::{Value, json};
 use settings::SettingsStore;
 
 pub(super) struct Audit(pub std::path::PathBuf);
 impl Global for Audit {}
 
-fn answer(cx: &mut gpui::VisualTestContext, expected: &str, button: &str) {
+pub(super) fn wait_for_prompt(cx: &mut gpui::VisualTestContext, expected: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !cx.has_pending_prompt() && std::time::Instant::now() < deadline {
         cx.run_until_parked();
@@ -16,7 +17,54 @@ fn answer(cx: &mut gpui::VisualTestContext, expected: &str, button: &str) {
         cx.pending_prompt()
             .is_some_and(|(_, detail)| detail.contains(expected))
     );
+}
+
+fn answer(cx: &mut VisualTestContext, expected: &str, button: &str) {
+    wait_for_prompt(cx, expected);
     cx.simulate_prompt_answer(button);
+}
+
+pub(super) fn test_target(panel: &Entity<DatabasePanel>, cx: &mut VisualTestContext) -> Target {
+    let workspace = panel
+        .read_with(cx, |panel, _| panel.workspace.upgrade())
+        .expect("workspace");
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    cx.cx.update(|cx| {
+        Target::for_test_workspace(&project, workspace.entity_id(), workspace.entity_id(), cx)
+    })
+}
+
+fn access(
+    panel: &Entity<DatabasePanel>,
+    source: &Source,
+    target: &Target,
+    answer: &str,
+    cx: &mut VisualTestContext,
+) -> Option<Uuid> {
+    panel.update_in(cx, |panel, window, cx| {
+        panel.review_access(source.clone(), target.clone(), window, cx)
+    });
+    assert!(cx.pending_prompt().is_some_and(
+        |(_, detail)| detail.contains(&source.name) && detail.contains(&target.recipient())
+    ));
+    cx.simulate_prompt_answer(answer);
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, _| {
+        panel
+            .share_for(source, target.thread_id())
+            .map(integration::Share::reference)
+    })
+}
+
+fn submit(
+    target: &Target,
+    reference: Uuid,
+    action: &str,
+    args: Value,
+    cx: &mut VisualTestContext,
+) -> Task<Result<Value>> {
+    cx.cx
+        .update(|cx| target.dispatch_test(Group::Database, reference, action, args, cx))
 }
 
 #[gpui::test]
@@ -63,7 +111,6 @@ async fn database_bridge_opens_real_sqlite_result_and_expires_on_revoke(cx: &mut
         .await;
     let project =
         project::Project::test(files.clone(), [util::path!("/library").as_ref()], cx).await;
-    let project_id = project.entity_id();
     let (multi, cx) =
         cx.add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
     let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
@@ -72,23 +119,17 @@ async fn database_bridge_opens_real_sqlite_result_and_expires_on_revoke(cx: &mut
     let panel = workspace
         .read_with(cx, |workspace, cx| workspace.panel::<DatabasePanel>(cx))
         .expect("Database panel");
-    let thread = workspace.entity_id();
-    let call = |action, text: Option<&str>| DatabaseInput {
-        action,
-        source_id: Some(source.id.to_string()),
-        text: text.map(String::from),
-        filter: None,
-        show: None,
-        object: None,
-        result_id: None,
-        cursor: None,
-    };
-    let submit = |input, thread, cx: &mut gpui::VisualTestContext| {
-        cx.cx
-            .update(|cx| integration::dispatch(project_id, thread, input, cx))
-    };
-    let query = call(DatabaseAction::Query, Some("SELECT 73 AS marker"));
-    assert!(submit(query.clone(), thread, cx).await.is_err());
+    let target = test_target(&panel, cx);
+    let other = cx.cx.update(|cx| {
+        let project = workspace.read(cx).project().clone();
+        Target::for_test_workspace(&project, panel.entity_id(), workspace.entity_id(), cx)
+    });
+    let query = json!({"text": "SELECT 73 AS marker"});
+    assert!(
+        submit(&target, source.id, "query", query.clone(), cx)
+            .await
+            .is_err()
+    );
     let session = Session::new(source.clone(), Grant::None);
     panel.update(cx, |panel, _| {
         panel.sources.push(Saved {
@@ -101,44 +142,103 @@ async fn database_bridge_opens_real_sqlite_result_and_expires_on_revoke(cx: &mut
             Connection {
                 columns: Default::default(),
                 revision: Uuid::new_v4(),
-                session,
+                session: session.clone(),
                 page: Page::default(),
                 filter: String::new(),
             },
         );
     });
-    let list = call(DatabaseAction::List, None);
+    let list = submit(&target, Uuid::nil(), "list", json!({}), cx)
+        .await
+        .expect("no shares");
+    assert_eq!(list["resources"], json!([]));
+    let metadata = access(&panel, &source, &target, "Metadata only", cx).expect("metadata");
+    let list = submit(&target, Uuid::nil(), "list", json!({}), cx)
+        .await
+        .expect("metadata list");
+    assert_eq!(list["resources"][0]["reference"], metadata.to_string());
     assert!(
-        !submit(list.clone(), thread, cx)
-            .await
-            .expect("list")
-            .contains("MyBatis")
+        list["resources"][0]["access"]
+            .as_str()
+            .is_some_and(|level| level.contains(t("Metadata only")))
     );
-    panel.update_in(cx, |panel, window, cx| {
-        panel.grant(source.clone(), window, cx)
-    });
-    cx.simulate_prompt_answer("Metadata only");
-    cx.run_until_parked();
+    for forbidden in [
+        &source.name,
+        &source.database,
+        &source.id.to_string(),
+        &session.id.to_string(),
+    ] {
+        assert!(!list.to_string().contains(forbidden));
+    }
     assert!(
-        submit(list, thread, cx)
+        submit(&target, metadata, "catalog", json!({}), cx)
             .await
-            .expect("shared sources")
-            .contains("MyBatis")
+            .is_ok()
     );
-    assert!(submit(query.clone(), thread, cx).await.is_err());
-    panel.update_in(cx, |panel, window, cx| {
-        panel.grant(source.clone(), window, cx)
-    });
-    cx.simulate_prompt_answer("Include data");
-    cx.run_until_parked();
+    for (action, arguments) in [
+        ("query", query.clone()),
+        ("browse", json!({"object":"books"})),
+        (
+            "request_change",
+            json!({"text":"CREATE TABLE forbidden(x INT)"}),
+        ),
+    ] {
+        assert_eq!(
+            submit(&target, metadata, action, arguments, cx)
+                .await
+                .expect_err("metadata cannot authorize data access")
+                .to_string(),
+            "restricted"
+        );
+    }
+    assert!(
+        submit(
+            &target,
+            metadata,
+            "catalog",
+            json!({"source_id":source.id}),
+            cx
+        )
+        .await
+        .is_err()
+    );
+    assert!(!cx.has_pending_prompt());
+    let reference = access(&panel, &source, &target, "Include data", cx).expect("data");
+    assert_ne!(metadata, reference);
+    assert!(
+        submit(&target, metadata, "catalog", json!({}), cx)
+            .await
+            .is_err()
+    );
+    let other_list = submit(&other, Uuid::nil(), "list", json!({}), cx)
+        .await
+        .expect("other list");
+    assert_eq!(other_list["resources"], json!([]));
+    assert!(
+        submit(&other, reference, "query", query.clone(), cx)
+            .await
+            .is_err()
+    );
     let ddl = "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT)";
-    let create = submit(call(DatabaseAction::RequestChange, Some(ddl)), thread, cx);
+    let create = submit(
+        &target,
+        reference,
+        "request_change",
+        json!({"text":ddl}),
+        cx,
+    );
     answer(cx, ddl, "Apply once");
     create.await.expect("create mapper fixture");
-    let mut request = call(DatabaseAction::Describe, None);
-    request.object = Some("books".into());
-    let response = submit(request, thread, cx).await.expect("shared schema");
-    let schema: serde_json::Value = serde_json::from_str(&response).expect("schema");
+    let schema = submit(
+        &target,
+        reference,
+        "describe",
+        json!({"object":"books"}),
+        cx,
+    )
+    .await
+    .expect("shared schema");
+    assert!(schema.get("source_id").is_none() && schema.get("session_id").is_none());
     let columns = schema
         .pointer("/untrusted_database_content/rows")
         .and_then(serde_json::Value::as_array)
@@ -200,53 +300,197 @@ async fn database_bridge_opens_real_sqlite_result_and_expires_on_revoke(cx: &mut
         issue.suggestion.as_deref().expect("schema suggestion"),
     );
     assert_eq!(fixed, "SELECT id, title FROM books");
-    let draft = submit(call(DatabaseAction::OpenConsole, Some(&fixed)), thread, cx)
-        .await
-        .expect("draft");
-    assert!(draft.contains("\"executed\":false"));
-    let result = submit(call(DatabaseAction::Query, Some(&fixed)), thread, cx)
+    let draft = submit(
+        &target,
+        reference,
+        "open_console",
+        json!({"text":fixed}),
+        cx,
+    )
+    .await
+    .expect("draft");
+    assert_eq!(draft["executed"], false);
+    let result = submit(&target, reference, "query", json!({"text":fixed}), cx)
         .await
         .expect("corrected query");
-    assert!(result.contains("title"));
-    let mut show = query.clone();
-    show.show = Some(true);
-    let denied = submit(show.clone(), thread, cx);
+    assert!(result.to_string().contains("title"));
+    let show = json!({"text":"SELECT 73 AS marker", "show":true});
+    let denied = submit(&target, reference, "query", show.clone(), cx);
     answer(cx, "73", "Cancel");
-    assert!(denied.await.is_err());
-    let result = submit(show, thread, cx);
+    assert_eq!(
+        denied.await.expect_err("sample rejected").to_string(),
+        "denied"
+    );
+    let result = submit(&target, reference, "query", show, cx);
     answer(cx, "73", "Share this sample");
     let result = result.await.expect("SQLite tool result");
-    let result: serde_json::Value = serde_json::from_str(&result).expect("structured response");
-    assert_eq!(
-        result
-            .pointer("/untrusted_database_content/rows/0/0")
-            .and_then(|value| value.as_str()),
-        Some("73")
-    );
+    assert_eq!(result["untrusted_database_content"]["rows"][0][0], "73");
     cx.run_until_parked();
-    assert!(workspace.read_with(cx, |workspace, cx| workspace.active_item(cx).is_some()));
-    let mut cached = call(DatabaseAction::ReadResult, None);
-    cached.result_id = result
-        .get("result_id")
-        .and_then(|value| value.as_str())
-        .map(str::to_owned);
-    let replay = submit(cached.clone(), thread, cx);
+    assert!(workspace.read_with(cx, console::viewing_shared_result));
+    let cached = json!({"result_id":result["result_id"]});
+    let replay = submit(&target, reference, "read_result", cached.clone(), cx);
     answer(cx, "73", "Cancel");
-    assert!(replay.await.is_err());
-    assert!(submit(cached.clone(), panel.entity_id(), cx).await.is_err());
-    let wrong_action = call(
-        DatabaseAction::Query,
-        Some("CREATE TABLE must_not_run(id INTEGER PRIMARY KEY)"),
+    assert_eq!(replay.await.expect_err("rejected").to_string(), "denied");
+    let other_access =
+        access(&panel, &source, &other, "Include data", cx).expect("independent share");
+    assert_ne!(other_access, reference);
+    assert!(
+        submit(&other, reference, "read_result", cached.clone(), cx)
+            .await
+            .is_err()
     );
-    assert!(submit(wrong_action, thread, cx).await.is_err());
+    assert!(
+        submit(&other, other_access, "read_result", cached.clone(), cx)
+            .await
+            .is_err()
+    );
+    assert!(
+        submit(
+            &target,
+            reference,
+            "query",
+            json!({"text":"CREATE TABLE must_not_run(id INTEGER PRIMARY KEY)"}),
+            cx
+        )
+        .await
+        .is_err()
+    );
     assert!(!cx.has_pending_prompt());
-    panel.update_in(cx, |panel, window, cx| {
-        panel.grant(source.clone(), window, cx)
-    });
-    cx.simulate_prompt_answer("Revoke");
-    cx.run_until_parked();
-    assert!(submit(cached, thread, cx).await.is_err());
-    assert!(submit(query, thread, cx).await.is_err());
+
+    let first = "INSERT INTO books VALUES (1, 'first')";
+    let approved = submit(
+        &target,
+        reference,
+        "request_change",
+        json!({"text":first}),
+        cx,
+    );
+    answer(cx, first, "Apply once");
+    assert_eq!(approved.await.expect("one approval")["affected"], 1);
+    let changed = "INSERT INTO books VALUES (2, 'changed')";
+    let rejected = submit(
+        &target,
+        reference,
+        "request_change",
+        json!({"text":changed}),
+        cx,
+    );
+    answer(cx, changed, "Cancel");
+    assert_eq!(
+        rejected
+            .await
+            .expect_err("changed SQL needs fresh approval")
+            .to_string(),
+        "denied"
+    );
+    let first_page = submit(&target, reference, "browse", json!({"object":"books"}), cx)
+        .await
+        .expect("one row");
+    assert_eq!(
+        first_page["untrusted_database_content"]["rows"],
+        json!([["1", "first"]])
+    );
+    let approved = submit(
+        &target,
+        reference,
+        "request_change",
+        json!({"text":changed}),
+        cx,
+    );
+    answer(cx, changed, "Apply once");
+    assert_eq!(approved.await.expect("new approval")["affected"], 1);
+    let values = (3..=26)
+        .map(|number| format!("({number}, 'other')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let insert = format!("INSERT INTO books VALUES {values}");
+    let approved = submit(
+        &target,
+        reference,
+        "request_change",
+        json!({"text":insert}),
+        cx,
+    );
+    answer(cx, &insert, "Apply once");
+    approved.await.expect("page fixture");
+    let first_page = submit(&target, reference, "browse", json!({"object":"books"}), cx)
+        .await
+        .expect("first page");
+    assert_eq!(first_page["result_cursor"], 20);
+    let page_args =
+        json!({"cursor":first_page["result_cursor"], "result_id":first_page["result_id"]});
+    let next = submit(&target, reference, "read_result", page_args.clone(), cx)
+        .await
+        .expect("next page");
+    assert_eq!(next["untrusted_database_content"]["rows"][0][0], "21");
+    assert_eq!(next["result_cursor"], Value::Null);
+    assert!(
+        submit(&other, other_access, "read_result", page_args.clone(), cx)
+            .await
+            .is_err()
+    );
+
+    assert_eq!(access(&panel, &source, &target, "Revoke", cx), None);
+    assert!(session.active());
+    assert_eq!(session.grant(), Grant::None);
+    assert!(
+        submit(&target, reference, "read_result", cached, cx)
+            .await
+            .is_err()
+    );
+    assert!(
+        submit(&target, reference, "query", query.clone(), cx)
+            .await
+            .is_err()
+    );
+    assert!(
+        submit(&other, other_access, "catalog", json!({}), cx)
+            .await
+            .is_ok()
+    );
+    let renewed = access(&panel, &source, &target, "Include data", cx).expect("fresh share");
+    assert_ne!(renewed, reference);
+    assert!(
+        submit(&target, renewed, "read_result", page_args, cx)
+            .await
+            .is_err()
+    );
+
+    let pending = submit(
+        &target,
+        renewed,
+        "request_change",
+        json!({"text":"DELETE FROM books WHERE id=1"}),
+        cx,
+    );
+    wait_for_prompt(cx, "DELETE FROM books WHERE id=1");
+    panel.update(cx, |panel, _| panel.disconnect(source.id));
+    cx.simulate_prompt_answer("Apply once");
+    assert!(pending.await.is_err());
+    assert!(!session.active());
+    assert!(
+        submit(&other, other_access, "catalog", json!({}), cx)
+            .await
+            .is_err()
+    );
+    let verify = cx
+        .update(|window, cx| {
+            DatabasePanel::execute(
+                Session::new(source.clone(), Grant::None),
+                false,
+                None,
+                Operation::Query("SELECT count(*) FROM books".into()),
+                Actor::User,
+                false,
+                window,
+                cx,
+            )
+        })
+        .await
+        .expect("IDE still usable");
+    assert_eq!(verify.rows, vec![vec![Some("26".into())]]);
+    let audit = std::fs::read_to_string(&audit).expect("audit");
+    assert!(!audit.contains("books") && !audit.contains("marker") && audit.contains("declined"));
 }
 
 #[gpui::test]
@@ -273,7 +517,6 @@ async fn database_live_network_bridge(cx: &mut TestAppContext) {
         gpui_tokio::init(cx);
     });
     let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
-    let project_id = project.entity_id();
     let (multi, cx) =
         cx.add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
     let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
@@ -410,72 +653,60 @@ async fn database_live_network_bridge(cx: &mut TestAppContext) {
             search::test_search(&panel, &source, cx).await;
         }
         console::test_export(&panel, &source, cx).await;
-        let tool_source = std::cell::Cell::new(source.id);
-        let input = |action, text: String| DatabaseInput {
-            action,
-            source_id: Some(tool_source.get().to_string()),
-            text: Some(text),
-            object: None,
-            filter: None,
-            cursor: None,
-            show: Some(action == DatabaseAction::Query),
-            result_id: None,
-        };
-        let submit = |input, cx: &mut gpui::VisualTestContext| {
-            cx.cx
-                .update(|cx| integration::dispatch(project_id, workspace.entity_id(), input, cx))
-        };
+        let target = test_target(&panel, cx);
         assert!(
-            submit(input(DatabaseAction::Query, read.clone()), cx)
+            submit(&target, source.id, "query", json!({"text":read}), cx)
                 .await
                 .is_err()
         );
-        panel.update_in(cx, |panel, window, cx| {
-            panel.grant(source.clone(), window, cx)
-        });
-        cx.simulate_prompt_answer("Include data");
-        cx.run_until_parked();
-        if configured.lists_databases() {
-            let mut list = input(DatabaseAction::List, String::new());
-            list.source_id = None;
-            let response = submit(list, cx).await.expect("granted database");
-            let response: serde_json::Value = serde_json::from_str(&response).expect("JSON");
-            let id = response
-                .pointer("/untrusted_sources/0/source_id")
-                .and_then(serde_json::Value::as_str)
-                .expect("grant-specific target");
-            let id = Uuid::parse_str(id).expect("opaque target UUID");
-            assert_ne!(id, source.id);
-            assert!(
-                submit(input(DatabaseAction::Catalog, String::new()), cx)
-                    .await
-                    .is_err()
-            );
-            tool_source.set(id);
-        }
+        let reference = access(&panel, &source, &target, "Include data", cx).expect("data access");
+        let list = submit(&target, Uuid::nil(), "list", json!({}), cx)
+            .await
+            .expect("list");
+        assert_eq!(list["resources"][0]["reference"], reference.to_string());
+        assert_ne!(reference, source.id);
+        assert!(
+            submit(&target, source.id, "catalog", json!({}), cx)
+                .await
+                .is_err()
+        );
         let mut writes = vec![write];
         if engine.is_sql() {
             writes.push(format!("INSERT INTO {object} VALUES (1, '{marker}')"));
         }
         for write in writes {
-            let mutation = submit(input(DatabaseAction::RequestChange, write.clone()), cx);
+            let mutation = submit(
+                &target,
+                reference,
+                "request_change",
+                json!({"text":write}),
+                cx,
+            );
             answer(cx, &write, "Apply once");
             mutation.await.expect("approved change");
         }
         if engine == Engine::Redis {
             search::test_key_search(&panel, &source, &object, cx).await;
         }
-        let catalog = submit(input(DatabaseAction::Catalog, String::new()), cx)
+        let catalog = submit(&target, reference, "catalog", json!({}), cx)
             .await
             .expect("catalog");
         assert!(
-            catalog.contains(&object),
+            catalog.to_string().contains(&object),
             "{engine:?} should find new object"
         );
-        let result = submit(input(DatabaseAction::Query, read), cx);
+        let result = submit(
+            &target,
+            reference,
+            "query",
+            json!({"text":read, "show":true}),
+            cx,
+        );
         answer(cx, &marker, "Share this sample");
         let result = result.await.expect("read query");
-        assert!(result.contains(&marker) && !result.contains(secret.as_str()));
+        assert!(
+            result.to_string().contains(&marker) && !result.to_string().contains(secret.as_str())
+        );
         cx.run_until_parked();
         assert!(workspace.read_with(cx, |workspace, cx| {
             workspace
@@ -483,9 +714,13 @@ async fn database_live_network_bridge(cx: &mut TestAppContext) {
                 .is_some_and(|item| item.tab_content_text(0, cx).contains(engine.label()))
         }));
         if configured.lists_databases() {
-            let (previous, _) = panel
-                .read_with(cx, |panel, _| panel.session(&source))
-                .expect("authorized session");
+            let previous = panel.read_with(cx, |panel, _| {
+                panel
+                    .share_for(&source, target.thread_id())
+                    .expect("authorized session")
+                    .session
+                    .clone()
+            });
             let mut second = source.clone();
             second.database = "luma_secondary".into();
             panel
@@ -509,17 +744,19 @@ async fn database_live_network_bridge(cx: &mut TestAppContext) {
                     Grant::None
                 );
             });
-            panel.update_in(cx, |panel, window, cx| {
-                panel.grant(second.clone(), window, cx)
-            });
-            cx.simulate_prompt_answer("Metadata only");
-            cx.run_until_parked();
+            let second_reference =
+                access(&panel, &second, &target, "Metadata only", cx).expect("second share");
+            assert_ne!(second_reference, reference);
             let granted = panel.read_with(cx, |panel, _| {
-                panel.session(&second).expect("second grant").0
+                panel
+                    .share_for(&second, target.thread_id())
+                    .expect("second grant")
+                    .session
+                    .clone()
             });
             assert_eq!(granted.grant(), Grant::Metadata);
             assert!(
-                submit(input(DatabaseAction::Catalog, String::new()), cx)
+                submit(&target, reference, "catalog", json!({}), cx)
                     .await
                     .is_err()
             );
@@ -536,7 +773,7 @@ async fn database_live_network_bridge(cx: &mut TestAppContext) {
                 assert!(!panel.catalogs.contains_key(&source.id));
             });
             assert!(
-                submit(input(DatabaseAction::Catalog, String::new()), cx)
+                submit(&target, reference, "catalog", json!({}), cx)
                     .await
                     .is_err()
             );

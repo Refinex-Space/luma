@@ -84,12 +84,12 @@ function prepareProject(directory) {
     test(directory, true);
 }
 
-export function prepareIdeSession(directory) {
+export function prepareIdeSession(directory, springStage = resolve(directory, "../..")) {
     prepareProject(directory);
     const home = join(directory, "offline");
     const installed = join(homedir(), "Library/Application Support/Luma/languages/vtsls/node_modules/.bin/vtsls");
-    const spring = process.env.LUMA_TEST_SPRING_JAR ?? resolve(directory,
-        "../../workflow-spring/extension/language-server/spring-boot-language-server-2.5.0-SNAPSHOT-exec.jar");
+    const spring = process.env.LUMA_TEST_SPRING_JAR ?? resolve(springStage,
+        "workflow-spring/extension/language-server/spring-boot-language-server-2.5.0-SNAPSHOT-exec.jar");
     assert(existsSync(spring) && existsSync(join(dirname(spring), "lib")),
         "Set LUMA_TEST_SPRING_JAR to the Spring Boot Tools executable JAR next to its lib directory");
     return {

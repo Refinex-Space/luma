@@ -306,6 +306,20 @@ impl BrowserInput {
     }
 }
 
+/// Builds a browser request without consulting a thread, permission profile or shared tab.
+pub fn validated_request(action: &str, mut arguments: Value) -> Result<Value> {
+    let fields = arguments.as_object_mut().context("invalid_arguments")?;
+    ensure!(
+        !fields.contains_key("action") && !fields.values().any(Value::is_null),
+        "invalid_arguments"
+    );
+    fields.insert("action".into(), action.into());
+    serde_json::from_value::<BrowserInput>(arguments)
+        .map_err(anyhow::Error::from)
+        .and_then(|input| input.request())
+        .map_err(|_| anyhow::anyhow!("invalid_arguments"))
+}
+
 pub(crate) struct BrowserTool {
     project: Entity<Project>,
     thread: WeakEntity<Thread>,
@@ -526,6 +540,26 @@ impl AgentTool for BrowserTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_browser_action_cannot_be_overridden_or_extended() -> Result<()> {
+        assert_eq!(
+            validated_request("click", json!({"selector": "#review"}))?,
+            json!({"action": "click", "selector": "#review"})
+        );
+        for arguments in [
+            json!({"action": "click", "ref": "a"}),
+            json!({"ref": null}),
+            json!({"session": "another"}),
+            json!({"copyVisible": true}),
+            json!([]),
+        ] {
+            assert!(validated_request("snapshot", arguments).is_err());
+        }
+        assert!(validated_request("open", json!({"url":"https://example.com"})).is_err());
+        assert!(validated_request("evaluate", json!({})).is_err());
+        Ok(())
+    }
 
     #[test]
     fn browser_actions_accept_only_scoped_parameters() {

@@ -317,7 +317,11 @@ pub(super) async fn open(
         if fork { "thread/fork" } else { "thread/resume" }
     } else {
         if experimental {
-            params["dynamicTools"] = json!([super::ide::definition(), crate::code::definition()]);
+            params["dynamicTools"] = json!([
+                super::ide::definition(),
+                crate::code::definition(),
+                crate::resources::definition()
+            ]);
             params["historyMode"] = json!("paginated");
         }
         "thread/start"

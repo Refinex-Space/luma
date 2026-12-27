@@ -226,8 +226,8 @@ fn docker(arguments: &[&str]) -> bool {
     }
 }
 
-/// Only literal argument lists with known effects can run unattended. Any unrecognised
-/// option or shell syntax stays intact for the user to inspect and approve once.
+/// Only literal argument lists with known effects qualify as routine. The risk level
+/// selects the review warning, never whether a shared command needs approval.
 pub fn classify(command: &str) -> Review {
     let words: Vec<_> = command.split_ascii_whitespace().collect();
     let Some((name, args)) = words.split_first() else {

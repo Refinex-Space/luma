@@ -13,7 +13,7 @@ use std::{
     rc::{Rc, Weak},
     sync::{Arc, OnceLock, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use ui::t;
 
@@ -103,6 +103,29 @@ impl Session {
             failure: Arc::default(),
         });
         *self.current.borrow_mut() = Rc::downgrade(&engine);
+        // Dropping the last tab starts shutdown, but the application can exit
+        // before Chromium and its temporary profile are gone. Keep the quit
+        // observer alive through cleanup without retaining the engine itself.
+        let (stopped, lifetime) = async_channel::bounded::<()>(1);
+        let quit = cx.on_app_quit({
+            let stopped = stopped.clone();
+            let engine = Rc::downgrade(&engine);
+            move |_| {
+                let stopped = stopped.clone();
+                let engine = engine.clone();
+                async move {
+                    if let Some(engine) = engine.upgrade() {
+                        engine.sender.close();
+                    }
+                    stopped.closed().await;
+                }
+            }
+        });
+        cx.spawn(async move |_| {
+            stopped.closed().await;
+            drop(quit);
+        })
+        .detach();
         let failure = engine.failure.clone();
         thread::spawn(move || {
             let result = runtime(
@@ -111,7 +134,7 @@ impl Session {
                 paths::default_data_dir,
             )
             .and_then(|executable| {
-                launch(executable, commands, shutdown, &events)
+                launch(executable, commands, shutdown, &events, lifetime)
                     .context(t("Cannot launch Chromium. Check Luma logs and retry."))
             });
             if let Err(error) = result {
@@ -242,6 +265,7 @@ fn launch(
     commands: async_channel::Receiver<String>,
     shutdown: mpsc::Receiver<()>,
     events: &async_channel::Sender<Packet>,
+    lifetime: async_channel::Receiver<()>,
 ) -> Result<()> {
     let directory = tempfile::Builder::new().prefix("luma-browser-").tempdir()?;
     let root = directory.path();
@@ -294,33 +318,38 @@ fn launch(
         drop(finished);
     });
     thread::spawn(move || {
+        let _lifetime = lifetime;
         let _directory = directory;
-        loop {
+        let graceful = loop {
             if !matches!(reading.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                break;
+                break false;
             }
             match shutdown.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    thread::sleep(Duration::from_millis(500));
-                    break;
-                }
-                Ok(()) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break true,
+                Ok(()) => break false,
             }
 
             match child.try_status() {
                 Ok(Some(_)) => return,
                 Err(error) => {
                     log::warn!("Browser wait failed: {error}");
-                    break;
+                    break false;
                 }
                 Ok(None) => {}
             }
             if let Err(mpsc::RecvTimeoutError::Disconnected) =
                 waiting.recv_timeout(Duration::from_millis(300))
             {
-                thread::sleep(Duration::from_millis(500));
-                break;
+                break true;
+            }
+        };
+        if graceful {
+            // Reserve half of GPUI's quit deadline for reaping the process
+            // and removing the profile if the child ignores EOF.
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < deadline && matches!(child.try_status(), Ok(None)) {
+                thread::sleep(Duration::from_millis(5));
             }
         }
         if matches!(child.try_status(), Ok(Some(_))) {

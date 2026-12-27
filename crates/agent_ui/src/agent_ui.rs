@@ -74,12 +74,15 @@ use crate::agent_registry_ui::AgentRegistryPage;
 pub use crate::message_editor::MessageEditorEvent;
 pub use crate::thread_metadata_store::ThreadId;
 pub use agent_diff::{AgentDiffPane, AgentDiffToolbar};
-pub use conversation_view::open_markdown_in_workspace;
+pub use agent_servers::resources;
+#[cfg(test)]
+pub use conversation_view::share_browser_tab;
 pub use conversation_view::{ConversationView, ExternalDatabaseDraft, StateChange};
 pub use conversation_view::{
     SshContextMenu, append_browser_context, append_browser_image, append_ssh_server,
-    browser_image_target, browser_thread_id, share_browser_tab, ssh_thread_id,
+    browser_image_target, browser_thread_id, ssh_thread_id,
 };
+pub use conversation_view::{browser_image, open_markdown_in_workspace, resource_target};
 pub use external_source_prompt::ExternalSourcePrompt;
 pub(crate) use mode_selector::ModeSelector;
 pub(crate) use model_selector::ModelSelector;

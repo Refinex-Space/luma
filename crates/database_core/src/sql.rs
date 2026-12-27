@@ -618,6 +618,101 @@ macro_rules! run_sql {
     }};
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SqliteFile {
+    volume: u64,
+    index: u64,
+    created: Option<std::time::SystemTime>,
+}
+
+impl SqliteFile {
+    pub(super) fn capture(source: &Source) -> Option<Self> {
+        if source.engine != Engine::Sqlite || source.validate().is_err() {
+            return None;
+        }
+        Self::from_path(std::path::Path::new(&source.database))
+    }
+
+    fn from_path(path: &std::path::Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let file = std::fs::metadata(path).ok()?;
+            (file.is_file() && file.ino() != 0).then(|| Self {
+                volume: file.dev(),
+                index: file.ino(),
+                created: file.created().ok(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle as _;
+            use windows::Win32::{
+                Foundation::HANDLE,
+                Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+            };
+            let file = std::fs::File::open(path).ok()?;
+            let metadata = file.metadata().ok()?;
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // The file keeps this handle open for the duration of the synchronous lookup.
+            unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+            let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+            (metadata.is_file() && index != 0).then(|| Self {
+                volume: info.dwVolumeSerialNumber.into(),
+                index,
+                created: metadata.created().ok(),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn verify_sqlite_handle(
+    connection: &mut sqlx::SqliteConnection,
+    session: &crate::Session,
+) -> Result<()> {
+    use libsqlite3_sys::{
+        SQLITE_FCNTL_HAS_MOVED, SQLITE_OK, sqlite3_db_filename, sqlite3_file_control,
+    };
+    use std::{
+        ffi::{CStr, OsStr},
+        os::unix::ffi::OsStrExt as _,
+        path::Path,
+    };
+
+    // The Unix VFS resolves symlinks before opening a file. Compare its resolved
+    // path to the grant and ask the VFS whether the open file still occupies it.
+    let mut handle = connection.lock_handle().await?;
+    let database = handle.as_raw_handle().as_ptr();
+    // SQLx holds the handle exclusively here. SQLite owns this NUL-terminated
+    // pointer for as long as the main database remains attached.
+    let name = unsafe { sqlite3_db_filename(database, c"main".as_ptr()) };
+    ensure!(!name.is_null(), "Database session closed");
+    let path = Path::new(OsStr::from_bytes(
+        unsafe { CStr::from_ptr(name) }.to_bytes(),
+    ));
+    ensure!(
+        session.sqlite_file.is_some() && SqliteFile::from_path(path) == session.sqlite_file,
+        "Database session closed"
+    );
+    let mut moved = 1_i32;
+    // SQLITE_FCNTL_HAS_MOVED requires an output pointer to a writable C int.
+    let status = unsafe {
+        sqlite3_file_control(
+            database,
+            c"main".as_ptr(),
+            SQLITE_FCNTL_HAS_MOVED,
+            std::ptr::from_mut(&mut moved).cast(),
+        )
+    };
+    ensure!(status == SQLITE_OK && moved == 0, "Database session closed");
+    Ok(())
+}
+
 async fn open_sqlite(source: &Source, write: bool) -> Result<sqlx::SqliteConnection> {
     ensure!(
         tokio::fs::metadata(&source.database).await?.is_file(),
@@ -772,13 +867,14 @@ async fn mysql_routines(connection: &mut sqlx::MySqlConnection, op: &Operation) 
     collect(query.fetch(connection), op, vec![], mysql_metadata_cell).await
 }
 
+#[cfg(test)]
 pub(super) async fn execute(
     source: &Source,
     secret: &str,
     operation: &Operation,
     risk: Risk,
 ) -> Result<Page> {
-    execute_with_view(source, secret, operation, risk, None).await
+    execute_with_view(source, secret, operation, risk, None, None).await
 }
 
 pub(super) async fn execute_with_view(
@@ -787,6 +883,7 @@ pub(super) async fn execute_with_view(
     operation: &Operation,
     risk: Risk,
     view: Option<(&crate::Request, &crate::TableView)>,
+    shared: Option<&crate::Session>,
 ) -> Result<Page> {
     ensure!(
         source.risk(operation)? == risk,
@@ -794,9 +891,18 @@ pub(super) async fn execute_with_view(
     );
     let endpoint = crate::transport::open(source).await?;
     let source = &endpoint.source;
+    let verify = || {
+        ensure!(
+            shared.is_none_or(crate::Session::target_is_current),
+            "Database session closed"
+        );
+        anyhow::Ok(())
+    };
+    verify()?;
     match source.engine {
         Engine::Sqlite => {
             let mut connection = open_sqlite(source, risk.changes()).await?;
+            verify()?;
             if view.is_some() {
                 connection.execute("BEGIN").await?;
             }
@@ -804,12 +910,23 @@ pub(super) async fn execute_with_view(
             let owner = Arc::new(());
             let running = Arc::downgrade(&owner);
             let start = Instant::now();
+            let session = shared.cloned();
             connection
                 .lock_handle()
                 .await?
                 .set_progress_handler(1000, move || {
-                    running.strong_count() != 0 && start.elapsed() < Duration::from_secs(14)
+                    running.strong_count() != 0
+                        && start.elapsed() < Duration::from_secs(14)
+                        && session.as_ref().is_none_or(crate::Session::active)
                 });
+            #[cfg(unix)]
+            if let Some(session) = shared
+                && let Err(error) = verify_sqlite_handle(&mut connection, session).await
+            {
+                session.close();
+                return Err(error);
+            }
+            verify()?;
             run_sql!(
                 connection,
                 source,
@@ -831,6 +948,7 @@ pub(super) async fn execute_with_view(
             if !risk.changes() {
                 connection.execute("BEGIN READ ONLY").await?;
             }
+            verify()?;
             if matches!(
                 operation,
                 Operation::Routines | Operation::Routine(_) | Operation::RoutineUses(_)
@@ -865,6 +983,7 @@ pub(super) async fn execute_with_view(
                     .await?;
                 connection.execute("START TRANSACTION READ ONLY").await?;
             }
+            verify()?;
             if matches!(
                 operation,
                 Operation::Routines | Operation::Routine(_) | Operation::RoutineUses(_)
@@ -921,6 +1040,35 @@ mod tests {
     async fn query(source: &Source, sql: &str) -> Result<Page> {
         let op = Operation::Query(sql.to_string());
         execute(source, "", &op, source.risk(&op)?).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sqlite_rejects_a_different_file_behind_a_restored_link() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir()?;
+        let original = tempfile::NamedTempFile::new_in(directory.path())?;
+        let other = tempfile::NamedTempFile::new_in(directory.path())?;
+        let link = directory.path().join("shared.sqlite");
+        let replace = |path: &std::path::Path| {
+            let next = directory.path().join("next");
+            symlink(path, &next)?;
+            std::fs::rename(next, &link)
+        };
+        replace(original.path())?;
+        let mut source = local_source(&original);
+        source.database = link.to_string_lossy().into_owned();
+        let session = crate::Session::new(source.clone(), crate::Grant::Data);
+        replace(other.path())?;
+        let mut connection = open_sqlite(&source, true).await?;
+        replace(original.path())?;
+        assert!(session.target_is_current());
+        assert!(
+            verify_sqlite_handle(&mut connection, &session)
+                .await
+                .is_err()
+        );
+        Ok(())
     }
 
     #[tokio::test]

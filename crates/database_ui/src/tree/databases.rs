@@ -112,18 +112,6 @@ impl DatabasePanel {
         self.databases.get(&id).map(|tree| tree.generation)
     }
 
-    pub(crate) fn active_connection_mut(&mut self, id: Uuid) -> Option<&mut Connection> {
-        if let Some(tree) = self.databases.get_mut(&id)
-            && let Some(name) = &tree.current
-        {
-            return tree
-                .branches
-                .get_mut(name)
-                .map(|branch| &mut branch.connection);
-        }
-        self.connections.get_mut(&id)
-    }
-
     pub(crate) fn database_branch(&self, source: &Source) -> Option<&Branch> {
         self.databases
             .get(&source.id)?
@@ -165,30 +153,24 @@ impl DatabasePanel {
         if tree.current == name {
             return;
         }
-        // Keep the old branch visible, but never let its grant follow the toolbar target.
-        let revoked = tree
+        // A shared branch can change while it is no longer selected. Its old
+        // page remains visible, but cannot establish a fresh ORM match.
+        if let Some(previous) = tree
             .current
             .as_ref()
-            .and_then(|current| tree.branches.get_mut(current))
-            .filter(|branch| branch.connection.session.grant() != Grant::None)
-            .map(|branch| {
-                let old = &mut branch.connection.session;
-                let id = old.id;
-                let source = old.source().clone();
-                old.close();
-                *old = old.renew(Grant::None);
-                branch.pending = None;
-                branch.connection.columns.clear();
-                branch.connection.revision = Uuid::new_v4();
-                (id, source)
-            });
+            .and_then(|name| tree.branches.get_mut(name))
+            && (previous.connection.session.grant() != Grant::None
+                || self
+                    .shares
+                    .iter()
+                    .any(|share| share.session.source().id == id))
+        {
+            previous.page_origin = None;
+            previous.orm_generation = Uuid::new_v4();
+        }
         tree.current = name;
         tree.generation = Uuid::new_v4();
-        if let Some((key, source)) = revoked {
-            self.catalogs.remove(&key);
-            self.clear_children(&source);
-            self.results.retain(|entry| entry.session.active());
-        }
+        self.revoke_source(id);
     }
 
     pub(crate) fn collapse_database(&mut self, source: &Source) {
@@ -513,12 +495,6 @@ enum Row {
 }
 
 impl DatabasePanel {
-    pub(crate) fn cancel_branch_load(&mut self, source: &Source) {
-        if let Some(branch) = self.branch_mut(source) {
-            branch.pending = None;
-        }
-    }
-
     fn database_rows(&self, source: &Source) -> Vec<Row> {
         let mut rows = vec![Row::Database];
         let Some(branch) = self.database_branch(source) else {

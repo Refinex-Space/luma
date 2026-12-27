@@ -2,6 +2,7 @@ mod acp;
 pub mod code;
 mod custom;
 mod native;
+pub mod resources;
 pub mod session;
 pub use native::catalog::{
     ClaudeAccounting, ClaudeUsage, NativeCatalog, OpenCodeInfo, OpenCodeUsage, QuotaSnapshot,

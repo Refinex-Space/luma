@@ -202,7 +202,7 @@ pub struct ServerPanel {
     terminals: Vec<(Uuid, WeakEntity<shell::ShellTab>)>,
     terminal_starts: HashMap<Uuid, shell::TerminalStart>,
     pending: HashMap<Uuid, (String, Task<()>)>,
-    grants: HashMap<Uuid, ops::Grant>,
+    grants: HashMap<(Uuid, gpui::EntityId), ops::Grant>,
     status: Option<(String, Color)>,
     folded: std::collections::HashSet<String>,
     folded_results: std::collections::HashSet<String>,
@@ -259,7 +259,7 @@ pub fn add_to_workspace(
             local_bookmarks,
         }
     });
-    ops::register(workspace, &panel, window, cx);
+    ops::register(cx);
     workspace.add_panel(panel, window, cx);
     workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
         workspace.toggle_panel_focus::<ServerPanel>(window, cx);

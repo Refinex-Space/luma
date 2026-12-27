@@ -198,6 +198,7 @@ impl Bridge {
                 state.close();
                 cx.update(|cx| {
                     if let Some(thread) = state.thread.get().and_then(WeakEntity::upgrade) {
+                        crate::resources::disconnect(&thread, cx);
                         crate::code::unshare(&thread, cx);
                     }
                     state.clear_prompt(cx);
@@ -282,6 +283,15 @@ impl AcpIdeTools {
         (tools.state.upgrade()?.thread.get()? == &thread.downgrade()).then_some(tools)
     }
 
+    pub(crate) fn resource_owner(&self) -> Option<super::ResourceOwner> {
+        if !matches!(
+            self.status(),
+            AcpIdeStatus::Discovered | AcpIdeStatus::AwaitingApproval
+        ) {
+            return None;
+        }
+        Some(self.state.upgrade()?.authority.resource_owner())
+    }
     pub fn status(&self) -> AcpIdeStatus {
         let Some(state) = self.state.upgrade() else {
             return AcpIdeStatus::Disconnected;
@@ -337,7 +347,12 @@ impl AcpIdeTools {
                 Ordering::Acquire,
             )
             .map_err(|_| anyhow::anyhow!("IDE access changed"))?;
+        state
+            .authority
+            .resource_generation
+            .fetch_add(1, Ordering::AcqRel);
         if let Some(thread) = state.thread.get().and_then(WeakEntity::upgrade) {
+            crate::resources::disconnect(&thread, cx);
             crate::code::unshare(&thread, cx);
         }
         state.interrupt();
@@ -548,6 +563,30 @@ impl State {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn installed_stdio_command_keeps_spaces_and_unicode_in_one_path() -> Result<()> {
+        for executable in [
+            r"C:\Program Files\示例 Luma\zed.exe",
+            "/Applications/示例 Luma.app/Contents/MacOS/zed",
+        ] {
+            let entry = || Advertisement {
+                name: "fixture".to_owned(),
+                executable: executable.into(),
+                pairing: "test-only".into(),
+            };
+            for value in [
+                serde_json::to_value(entry().v1())?,
+                serde_json::to_value(entry().v2())?,
+            ] {
+                assert_eq!(value["command"], executable);
+                assert_eq!(value["args"], json!([RELAY]));
+                assert_eq!(value["env"][0]["name"], PAIR);
+                assert!(!value["args"].to_string().contains("test-only"));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn acp_mcp_requires_the_current_session_not_a_model_claim() {

@@ -112,6 +112,16 @@ enum CodePolicy {
 }
 
 impl CodePolicy {
+    fn allows_mutation(self, request: &crate::code::Request, resource: bool) -> bool {
+        // workspaceWrite disables network access. A remote command or a
+        // database change must not silently escape that boundary via the IDE.
+        if request.runs() || (resource && request.action != "database.open_console") {
+            self >= Self::Tasks
+        } else {
+            self >= Self::Editor
+        }
+    }
+
     fn from_sandbox(value: &Value) -> Self {
         match value["type"].as_str() {
             Some("dangerFullAccess") => Self::Tasks,
@@ -196,6 +206,7 @@ impl Driver {
                 json!({"cwd":cwd,"sessionId":original,"fork":fork,"executable":executable});
             params["ideTool"] = ide::definition();
             params["codeTool"] = crate::code::definition();
+            params["resourceTool"] = crate::resources::definition();
             if provider == NativeProvider::Claude {
                 params["promptSuggestions"] = prompt_suggestions.into();
                 params["trustedConfig"] = json!(if trusted_config { "user" } else { "isolated" });
@@ -1427,7 +1438,8 @@ impl Driver {
             if method == "item/tool/call" && is_codex
                 || method == "ide/read" && (self.claude || self.open_code)
             {
-                let code = params["tool"] == crate::code::NAME;
+                let resource = params["tool"] == crate::resources::NAME;
+                let code = resource || params["tool"] == crate::code::NAME;
                 let mut operation = None;
                 let call = (|| {
                     if !code {
@@ -1437,15 +1449,14 @@ impl Driver {
                         params["namespace"].is_null() && params["parentId"].is_null(),
                         "Invalid code scope"
                     );
-                    let request = crate::code::Request::parse(&params["arguments"])?;
+                    let request = if resource {
+                        crate::resources::parse(&params["arguments"])?
+                    } else {
+                        crate::code::Request::parse(&params["arguments"])?
+                    };
                     if request.writes() {
                         let allowed = if is_codex {
-                            self.code_policy
-                                >= if request.runs() {
-                                    CodePolicy::Tasks
-                                } else {
-                                    CodePolicy::Editor
-                                }
+                            self.code_policy.allows_mutation(&request, resource)
                         } else {
                             params["codeEdits"] == true && !request.runs()
                         };
@@ -1465,7 +1476,11 @@ impl Driver {
                             params["sessionId"] == self.session
                                 && (params["parentId"].is_null() || params["parentId"].is_string())
                                 && self.projection.as_mut().is_some_and(|projection| projection
-                                    .consume_ide_call(&call, params["parentId"].as_str(), code)),
+                                    .consume_ide_call(
+                                        &call,
+                                        params["parentId"].as_str(),
+                                        params["tool"].as_str().unwrap_or_default()
+                                    )),
                             "Unknown or stale IDE call"
                         );
                     }
@@ -2084,6 +2099,24 @@ mod code_policy_tests {
         let workspace = CodePolicy::from_sandbox(&json!({"type":"workspaceWrite"}));
         let full = CodePolicy::from_sandbox(&json!({"type":"dangerFullAccess"}));
         let read = CodePolicy::from_sandbox(&json!({"type":"readOnly"}));
+        for name in [
+            "ssh.execute",
+            "ssh.upload",
+            "database.request_change",
+            "browser.open",
+            "browser.click",
+        ] {
+            let request = crate::code::Request {
+                action: name.to_owned(),
+                reference: None,
+                value: None,
+            };
+            assert!(request.writes());
+            assert!(
+                !workspace.allows_mutation(&request, true) && !read.allows_mutation(&request, true)
+            );
+            assert!(full.allows_mutation(&request, true));
+        }
         assert!(workspace < CodePolicy::Tasks && read < CodePolicy::Editor);
         assert_eq!(workspace.min(full), CodePolicy::Editor);
         assert_eq!(full.min(read).min(full), CodePolicy::ReadOnly);

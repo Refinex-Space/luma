@@ -1248,14 +1248,16 @@ pub(super) async fn test_inline(
             panel.take_branch_task(&other).expect("parallel database")
         })
         .await;
+    let target = crate::tests::test_target(panel, cx);
     panel.update_in(cx, |panel, window, cx| {
-        panel.grant(other.clone(), window, cx);
+        panel.review_access(other.clone(), target.clone(), window, cx);
         panel.select_branch(source.id, Some(source.database.clone()));
         panel.select_branch(source.id, Some(other.database.clone()));
     });
     cx.simulate_prompt_answer("Include data");
     cx.run_until_parked();
     panel.read_with(cx, |state, _| {
+        assert!(state.share_for(&other, target.thread_id()).is_none());
         assert_eq!(
             state.session(&other).expect("branch").0.grant(),
             Grant::None

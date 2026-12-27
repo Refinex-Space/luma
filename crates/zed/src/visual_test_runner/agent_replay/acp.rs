@@ -380,6 +380,11 @@ pub(crate) fn fixture() -> Result<()> {
                         "handoff sent without confirmation"
                     );
                     message(LIMITED, "请先预览并附上要检查的代码。");
+                } else if ide && prompt == super::ide::RESOURCES {
+                    super::ide::resource_requests(
+                        relay.as_mut().context("missing resource bridge")?,
+                        &gates,
+                    )?;
                 } else if ide && (prompt == super::ide::PROMPT || prompt == super::ide::FRONTEND) {
                     super::ide::exercise(
                         relay.as_mut().context("missing IDE relay")?,

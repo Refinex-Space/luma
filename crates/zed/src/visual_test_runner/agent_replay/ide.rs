@@ -809,6 +809,241 @@ pub(super) fn run(
             500,
             cx,
         )?;
+        if path == SERVICE && recording.output.join("sample.sqlite").is_file() {
+            run_resources(thread, workspace, recording, cx)?;
+        }
     }
+    Ok(())
+}
+
+pub(super) const RESOURCES: &str = "查看已共享的数据库结构，核对仅元数据权限和停止共享后的状态。";
+const RESOURCE_CHECKS: &[Step] = &[
+    ("sources", "database.list", None),
+    ("catalog", "database.catalog", None),
+    (
+        "describe",
+        "database.describe",
+        Some(r#"{"object":"invoices"}"#),
+    ),
+    (
+        "denied",
+        "database.describe",
+        Some(r#"{"object":"invoices"}"#),
+    ),
+    (
+        "metadata",
+        "database.browse",
+        Some(r#"{"object":"invoices"}"#),
+    ),
+    ("expired", "database.catalog", None),
+];
+
+pub(super) fn resource_requests(relay: &mut Relay, gates: &Path) -> Result<()> {
+    let list = relay.request(299, "tools/list", json!({}))?;
+    ensure!(list["tools"].as_array().is_some_and(|tools| {
+        tools
+            .iter()
+            .filter(|tool| tool["name"] == "luma_resources_v1")
+            .count()
+            == 1
+    }));
+    let mut reference = Value::Null;
+    for (index, &(label, action, value)) in RESOURCE_CHECKS.iter().enumerate() {
+        let id = 300 + index as u64;
+        let mut args = json!({"action":action});
+        if index > 0 {
+            args["reference"] = reference.clone();
+        }
+        if let Some(value) = value {
+            args["value"] = json!(value);
+        }
+        let reply=relay.request(id,"tools/call",json!({"name":"luma_resources_v1","arguments":args,"_meta":{"ai.opencode/sessionID":PRIMARY}}))?;
+        let rejected = reply["isError"] == true;
+        let data = &reply["structuredContent"]["data"];
+        let reason = if rejected {
+            reply["content"][0]["text"].clone()
+        } else {
+            Value::Null
+        };
+        let valid = match label {
+            "sources" => {
+                reference = data["resources"][0]["reference"].clone();
+                reference.is_string() && !data.to_string().contains("sample.sqlite")
+            }
+            "catalog" => data.to_string().contains("invoices"),
+            "describe" => data.to_string().contains("cents"),
+            "denied" => {
+                rejected
+                    && reason
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("denied"))
+            }
+            "metadata" => rejected && data.is_null() && reason == "restricted",
+            "expired" => rejected && reason == "not_shared",
+            _ => false,
+        };
+        let entry = json!({"action":action,"label":label,"valid":valid,"rejected":rejected,"reason":reason});
+        fs::write(gates.join(format!("resource-{id}")), entry.to_string())?;
+        ensure!(valid, "invalid resource reply {label}");
+        acp::fence(gates, id)?;
+    }
+    acp::message(
+        PRIMARY,
+        "invoices 表中有 cents 列。只读到了结构，撤销后访问已被拒绝。",
+    );
+    Ok(())
+}
+
+fn run_resources(
+    thread: &Entity<AcpThread>,
+    workspace: &Entity<Workspace>,
+    recording: &mut Recording<'_>,
+    cx: &mut VisualTestAppContext,
+) -> Result<()> {
+    use agent_servers::resources;
+    let view = cx
+        .read(|cx| recording.panel.read(cx).active_thread_view(cx))
+        .context("closed view")?;
+    cx.update(|cx| code::unshare(thread, cx));
+    let mut report = fs::File::create_new(recording.output.join("resources.jsonl"))?;
+    let (_panel, reference) = cx.update_window(recording.handle.into(), |_, window, cx| {
+        let target = agent_ui::resource_target(workspace, cx)?;
+        ensure!(target.thread_id() == thread.entity_id(), "incorrect target");
+        database_ui::share_sqlite_fixture(
+            workspace,
+            &target,
+            &recording.output.join("sample.sqlite"),
+            window,
+            cx,
+        )
+    })??;
+    open_tools(recording, "resource-share", cx)?;
+    details(recording, cx)?;
+    cx.update_window(recording.handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.message_editor
+                .update(cx, |editor, cx| editor.set_text(RESOURCES, window, cx));
+            view.send(window, cx);
+        });
+    })?;
+    for (index, &(label, _, _)) in RESOURCE_CHECKS.iter().enumerate() {
+        let number = 300 + index as u64;
+        let advance = gate(number)?;
+        let result = advance.with_file_name(format!("resource-{number}"));
+        pump(cx, label, |cx| {
+            thread
+                .read(cx)
+                .pending_permission_requests()
+                .next()
+                .is_some()
+                || result.exists()
+                || thread.read(cx).status() == ThreadStatus::Idle
+        })?;
+        if matches!(label, "metadata" | "expired") {
+            ensure!(
+                cx.read(|cx| thread
+                    .read(cx)
+                    .pending_permission_requests()
+                    .next()
+                    .is_none()),
+                "forbidden operation offered for approval"
+            );
+        } else {
+            let id = cx
+                .read(|cx| {
+                    thread
+                        .read(cx)
+                        .pending_permission_requests()
+                        .next()
+                        .map(|request| request.id)
+                })
+                .with_context(|| format!("missing approval for {label}"))?;
+            ensure!(
+                cx.read(|cx| resources::is_approval(thread, id, cx)),
+                "unbound approval"
+            );
+            recording.frame(&format!("resource-{label}"), 400, cx)?;
+            let right = cx.read(|cx| view.read(cx).list_state.viewport_bounds().right());
+            let offset = if label == "denied" { 94. } else { 174. };
+            cx.simulate_click(
+                recording.handle.into(),
+                point(right - px(offset), px(675.)),
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+            ensure!(
+                cx.read(|cx| thread.read(cx).permission_request(id).is_none()),
+                "resource approval missed"
+            );
+        }
+        pump(cx, label, |cx| {
+            thread
+                .read(cx)
+                .token_usage()
+                .and_then(|usage| usage.used_tokens)
+                == Some(1000 + number)
+                || thread.read(cx).status() == ThreadStatus::Idle
+        })?;
+        let record = fs::read_to_string(&result)?;
+        writeln!(report, "{record}")?;
+        ensure!(
+            serde_json::from_str::<Value>(&record)?["valid"] == true,
+            "wrong resource result for {label}"
+        );
+        if label == "metadata" {
+            open_tools(recording, "resource-history", cx)?;
+            ensure!(cx.read(|cx| {
+                resources::status(thread, cx)
+                    .entries
+                    .iter()
+                    .any(|row| row.0 == reference)
+            }));
+            let link = cx
+                .read(|cx| {
+                    resources::status(thread, cx)
+                        .recent
+                        .into_iter()
+                        .find(|row| row.can_reveal())
+                })
+                .context("no active database result")?;
+            let active = |cx: &App| {
+                workspace
+                    .read(cx)
+                    .active_item(cx)
+                    .map(|item| item.item_id())
+            };
+            let previous = cx.read(active);
+            cx.simulate_click(
+                recording.handle.into(),
+                point(px(1220.), px(667.)),
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+            recording.frame("resource-grid", 400, cx)?;
+            ensure!(
+                cx.read(active)
+                    .is_some_and(|current| Some(current) != previous),
+                "database result did not open"
+            );
+            cx.simulate_click(
+                recording.handle.into(),
+                point(px(1220.), px(546.)),
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+            ensure!(
+                cx.read(|cx| resources::status(thread, cx).entries.is_empty()),
+                "Stop sharing click missed"
+            );
+            ensure!(!link.can_reveal(), "previous result remained actionable");
+            recording.frame("resource-stop", 350, cx)?;
+            details(recording, cx)?;
+        }
+        fs::write(advance, [])?;
+    }
+    pump(cx, "resource response", |cx| {
+        thread.read(cx).status() == ThreadStatus::Idle
+    })?;
+    recording.frame("resource-complete", 400, cx)?;
     Ok(())
 }

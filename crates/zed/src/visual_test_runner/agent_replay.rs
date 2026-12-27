@@ -517,6 +517,11 @@ impl Recording<'_> {
                 "following": list.is_following_tail(), "tools": tools
             });
             if self.output.ends_with("acp-420") || self.output.ends_with("ide-420") {
+                state["resources"] = json!(
+                    agent_servers::resources::status(&view.thread, cx)
+                        .entries
+                        .len()
+                );
                 state["agent"] = json!(thread.connection().agent_id().to_string());
                 if let Some(tools) = agent_servers::AcpIdeTools::for_thread(&view.thread, cx) {
                     state["ide"] = json!({"status":format!("{:?}",tools.status()),

@@ -1,6 +1,6 @@
 use super::*;
-use agent::{SshBridge, SshTask, ToolCallEventStream};
-use agent_ui::{AgentPanel, AgentThreadSource};
+use agent_ui::AgentPanel;
+use agent_ui::resources::{Group, Target};
 use futures::FutureExt as _;
 use gpui::{TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
@@ -8,6 +8,52 @@ use server_core::transfer::{Batch, Control, Options, Outcome, Plan};
 use std::time::{Duration, Instant};
 
 const HOME: &str = "/home/deploy";
+
+type SshTask = Task<Result<Value>>;
+
+pub(super) fn open_fixture_thread(
+    panel: &mut AgentPanel,
+    window: &mut Window,
+    cx: &mut Context<AgentPanel>,
+) {
+    panel.open_external_thread_with_server(
+        std::rc::Rc::new(agent_ui::test_support::StubAgentServer::default_response()),
+        window,
+        cx,
+    );
+}
+
+pub(super) fn open_fixture_panel(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Entity<AgentPanel> {
+    agent_ui::test_support::register_test_sidebar(false, cx);
+    let agent = workspace.update_in(cx, |workspace, window, cx| {
+        let agent = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+        workspace.add_panel(agent.clone(), window, cx);
+        workspace.focus_panel::<AgentPanel>(window, cx);
+        agent
+    });
+    agent.update_in(cx, open_fixture_thread);
+    cx.run_until_parked();
+    agent
+}
+
+pub(super) fn dispatch_fixture(target: &Target, mut request: Value, cx: &mut App) -> SshTask {
+    let fields = request.as_object_mut().expect("SSH object");
+    let action = fields.remove("action").expect("action");
+    let reference = fields
+        .remove("reference")
+        .map(|id| serde_json::from_value(id).expect("SSH reference"))
+        .unwrap_or_else(Uuid::nil);
+    target.dispatch_test(
+        Group::Ssh,
+        reference,
+        action.as_str().expect("SSH action"),
+        request,
+        cx,
+    )
+}
 
 #[gpui::test]
 #[ignore = "requires an isolated local Linux SSH server and LUMA_SSH_FIXTURE_DIR"]
@@ -79,9 +125,7 @@ async fn exercise_server(fixture: &Path, cx: &mut TestAppContext) -> Result<()> 
     agent_ui::test_support::init_test(cx);
     let files = fs::FakeFs::new(cx.executor());
     cx.update(|cx| {
-        agent::ThreadStore::init_global(cx);
-        agent_ui::thread_metadata_store::ThreadMetadataStore::init_global(cx);
-        language_model::LanguageModelRegistry::test(cx);
+        agent_ui::test_support::init_resource_draft(cx);
         <dyn fs::Fs>::set_global(files.clone(), cx);
     });
     let project_root = root.join("site");
@@ -98,37 +142,23 @@ async fn exercise_server(fixture: &Path, cx: &mut TestAppContext) -> Result<()> 
         .insert_tree_from_real_fs(&project_root, &project_root)
         .await;
     let project = project::Project::test(files, [project_root.as_path()], cx).await;
-    let project_id = project.entity_id();
     let (multi, cx) =
         cx.add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
     let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
-    let window = workspace.update_in(cx, |workspace, window, cx| {
+    workspace.update_in(cx, |workspace, window, cx| {
         workspace.set_random_database_id();
         add_to_workspace(workspace, window, cx);
-        window.to_async(cx)
     });
-    let agent = AgentPanel::load(workspace.downgrade(), window).await?;
-    workspace.update_in(cx, |workspace, window, cx| {
-        workspace.add_panel(agent.clone(), window, cx);
-        workspace.focus_panel::<AgentPanel>(window, cx);
-    });
-    agent.update_in(cx, |panel, window, cx| {
-        panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
-    });
-    cx.run_until_parked();
+    let agent = open_fixture_panel(&workspace, cx);
     let thread = cx.read(|cx| agent_ui::ssh_thread_id(&workspace, cx))?;
     let panel = workspace
         .read_with(cx, |workspace, cx| workspace.panel::<ServerPanel>(cx))
         .context("server panel")?;
     panel.update(cx, |panel, _| panel.temporary.push(host.clone()));
 
+    let target = cx.read(|cx| agent_ui::resource_target(&workspace, cx))?;
     let submit = |input: Value, cx: &mut VisualTestContext| {
-        let request = serde_json::from_value(input).expect("valid SSH request");
-        let (events, _) = ToolCallEventStream::test();
-        cx.cx.update(|cx| {
-            let bridge = cx.global::<SshBridge>().0;
-            bridge(project_id, thread, request, events, cx)
-        })
+        cx.cx.update(|cx| dispatch_fixture(&target, input, cx))
     };
     #[cfg(unix)]
     terminal_first(&host, &panel, &workspace, thread, &submit, cx).await?;
@@ -137,27 +167,28 @@ async fn exercise_server(fixture: &Path, cx: &mut TestAppContext) -> Result<()> 
     });
     let deploy = connected_endpoint(&panel, &host, cx)?;
     let list = json!({"action":"list"});
-    assert!(submit(list.clone(), cx).await.is_err());
+    assert_eq!(submit(list.clone(), cx).await?["resources"], json!([]));
     cx.update(|window, cx| choose_server(&workspace, thread, window, cx));
     cx.run_until_parked();
-    let servers = response(submit(list, cx)).await?;
-    let server = &servers["untrusted_servers"][0];
-    assert_eq!(server["target"], host.target());
-    assert_eq!(server["starting_directory"], HOME);
-    let id = server["server_id"].as_str().context("missing grant")?;
+    let servers = submit(list, cx).await?;
+    let server = &servers["resources"][0];
+    assert_eq!(server["alias"], "ssh-1");
+    assert!(!servers.to_string().contains(&host.target()));
+    assert!(!servers.to_string().contains(HOME));
+    let id = server["reference"].as_str().context("missing grant")?;
     let draft = agent.read_with(cx, |panel, cx| {
         panel.editor_text(panel.active_thread_id(cx)?, cx)
     });
-    assert!(draft.is_some_and(|text| text.contains(id) && text.contains(&host.target())));
+    assert!(draft.is_some_and(|text| text.contains(id) && !text.contains(&host.target())));
 
-    let execute = |command: &str| json!({"action":"execute","server_id":id,"command":command});
-    let read = |path: &str| json!({"action":"read","server_id":id,"path":path});
-    let browse = |path: &str| json!({"action":"browse","server_id":id,"path":path});
-    let identity = automatic(submit(execute("whoami"), cx), &workspace, cx)
+    let execute = |command: &str| json!({"action":"execute","reference":id,"command":command});
+    let read = |path: &str| json!({"action":"read","reference":id,"path":path});
+    let browse = |path: &str| json!({"action":"browse","reference":id,"path":path});
+    let identity = approved(submit(execute("whoami"), cx), &workspace, cx)
         .await
         .context("whoami")?;
     assert_eq!(identity["untrusted_stdout"], "deploy\n");
-    let log = response(submit(read("/home/deploy/logs/app.log"), cx)).await?;
+    let log = submit(read("/home/deploy/logs/app.log"), cx).await?;
     assert!(
         log["untrusted_text"]
             .as_str()
@@ -180,16 +211,11 @@ async fn exercise_server(fixture: &Path, cx: &mut TestAppContext) -> Result<()> 
                 .update(|cx| ops::answer_review(&workspace, approve, cx))
         );
         if approve {
-            assert_eq!(response(operation).await?["exit_code"], 0);
+            assert_eq!(operation.await?["exit_code"], 0);
         } else {
-            assert!(
-                operation
-                    .await
-                    .expect_err("refused command")
-                    .contains("denied")
-            );
+            assert!(operation.await.expect_err("refused command").to_string() == "denied");
         }
-        let home = response(submit(browse(HOME), cx)).await?;
+        let home = submit(browse(HOME), cx).await?;
         let entries = home["untrusted_entries"]
             .as_array()
             .context("home listing")?;
@@ -198,34 +224,32 @@ async fn exercise_server(fixture: &Path, cx: &mut TestAppContext) -> Result<()> 
 
     let staging = format!("{destination}/staging");
     let create = submit(execute(&format!("mkdir {staging}")), cx);
-    automatic(create, &workspace, cx).await.context("mkdir")?;
+    approved(create, &workspace, cx).await.context("mkdir")?;
     let upload = json!({
-        "action":"upload", "server_id":id, "local_path":"site/dist", "path":staging
+        "action":"upload", "reference":id, "local_path":"site/dist", "path":staging
     });
-    let transfer = response(submit(upload, cx)).await?;
+    let transfer = approved(submit(upload, cx), &workspace, cx).await?;
     assert_eq!(transfer["failed_or_unknown"], 0);
     assert_eq!(transfer["skipped_or_excluded"], 1);
     let dist = format!("{staging}/dist");
-    let contents = response(submit(browse(&dist), cx)).await?;
+    let contents = submit(browse(&dist), cx).await?;
     let entries = contents["untrusted_entries"]
         .as_array()
         .context("uploaded files")?;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["name"], "index.html");
     let remote_file = format!("{dist}/index.html");
-    let uploaded = response(submit(read(&remote_file), cx)).await?;
+    let uploaded = submit(read(&remote_file), cx).await?;
     assert_eq!(uploaded["untrusted_text"], payload);
     let stat = submit(execute(&format!("stat -c %s {remote_file}")), cx);
-    let metadata = automatic(stat, &workspace, cx).await.context("stat")?;
+    let metadata = approved(stat, &workspace, cx).await.context("stat")?;
     assert_eq!(metadata["untrusted_stdout"], format!("{}\n", payload.len()));
     for (command, expected) in [
         ("head", payload.lines().take(10).collect::<Vec<_>>()),
         ("tail -n 10", payload.lines().skip(2).collect::<Vec<_>>()),
     ] {
         let operation = submit(execute(&format!("{command} {remote_file}")), cx);
-        let result = automatic(operation, &workspace, cx)
-            .await
-            .context(command)?;
+        let result = approved(operation, &workspace, cx).await.context(command)?;
         let output = result["untrusted_stdout"].as_str().context("text output")?;
         assert_eq!(output.lines().collect::<Vec<_>>(), expected);
     }
@@ -243,7 +267,7 @@ async fn exercise_server(fixture: &Path, cx: &mut TestAppContext) -> Result<()> 
         panel.connect(archive.clone(), false, window, cx);
     });
     let source = connected_endpoint(&panel, &archive, cx)?;
-    let shared = response(submit(json!({"action":"list"}), cx)).await?;
+    let shared = submit(json!({"action":"list"}), cx).await?;
     assert_eq!(shared, servers);
     Tokio::spawn_result(cx, copy_from_archive(source, deploy, staging.into())).await?;
     panel.update(cx, |panel, cx| panel.disconnect(archive.id, cx));
@@ -252,15 +276,16 @@ async fn exercise_server(fixture: &Path, cx: &mut TestAppContext) -> Result<()> 
     cx.run_until_parked();
     assert!(cx.read(|cx| ops::review_text(&workspace, cx)).is_some());
     panel.update(cx, |panel, cx| panel.revoke_agent(host.id, cx));
+    cx.executor().advance_clock(Duration::from_millis(100));
     let interrupted = pending.await.expect_err("revoked during approval");
-    assert!(interrupted.contains("interrupted"));
+    assert!(interrupted.to_string() == "revoked");
     cx.executor().advance_clock(Duration::from_millis(250));
     cx.run_until_parked();
     assert!(cx.read(|cx| ops::review_text(&workspace, cx)).is_none());
     let revoked = submit(execute("whoami"), cx)
         .await
         .expect_err("revoked grant");
-    assert!(revoked.contains("expired"));
+    assert!(revoked.to_string() == "not_shared");
     panel.update(cx, |panel, cx| panel.disconnect(host.id, cx));
     Ok(())
 }
@@ -302,7 +327,7 @@ async fn terminal_first(
     })?;
     ensure!(panel.read_with(cx, |panel, _| panel.links.is_empty()));
     let list = json!({"action":"list"});
-    ensure!(submit(list.clone(), cx).await.is_err());
+    ensure!(submit(list.clone(), cx).await?["resources"] == json!([]));
     cx.update(|window, cx| choose_server(workspace, thread, window, cx));
     cx.run_until_parked();
     let endpoint = connected_endpoint(panel, host, cx)?;
@@ -319,17 +344,18 @@ async fn terminal_first(
         ensure!(link.generation == generation && link.session.control == control);
         anyhow::Ok(())
     })?;
-    let servers = response(submit(list, cx)).await?;
-    let server = &servers["untrusted_servers"][0];
-    assert_eq!(server["target"], host.target());
-    let id = server["server_id"]
+    let servers = submit(list, cx).await?;
+    let server = &servers["resources"][0];
+    assert_eq!(server["alias"], "ssh-1");
+    assert!(!servers.to_string().contains(&host.target()));
+    let id = server["reference"]
         .as_str()
         .context("missing terminal grant")?;
-    let command = json!({"action":"execute","server_id":id,"command":"whoami"});
-    let identity = automatic(submit(command.clone(), cx), workspace, cx).await?;
+    let command = json!({"action":"execute","reference":id,"command":"whoami"});
+    let identity = approved(submit(command.clone(), cx), workspace, cx).await?;
     assert_eq!(identity["untrusted_stdout"], "deploy\n");
-    let read = json!({"action":"read","server_id":id,"path":"/home/deploy/logs/app.log"});
-    let log = response(submit(read, cx)).await?;
+    let read = json!({"action":"read","reference":id,"path":"/home/deploy/logs/app.log"});
+    let log = submit(read, cx).await?;
     assert!(
         log["untrusted_text"]
             .as_str()
@@ -352,12 +378,12 @@ async fn terminal_first(
     cx.run_until_parked();
     ensure!(!endpoint.active());
     ensure!(panel.read_with(cx, |panel, _| {
-        !panel.links.contains_key(&host.id) && !panel.grants.contains_key(&host.id)
+        !panel.links.contains_key(&host.id) && !panel.grants.contains_key(&(host.id, thread))
     }));
     let revoked = submit(command.clone(), cx)
         .await
         .expect_err("disconnected terminal");
-    ensure!(revoked.contains("expired"));
+    ensure!(revoked.to_string() == "not_shared");
 
     tab.update_in(cx, |tab, window, cx| {
         tab.new_tab(false, window, cx);
@@ -406,7 +432,8 @@ async fn terminal_first(
         submit(command, cx)
             .await
             .expect_err("old grant")
-            .contains("expired")
+            .to_string()
+            == "not_shared"
     );
 
     tab.update_in(cx, |tab, window, cx| tab.new_tab(true, window, cx));
@@ -555,22 +582,32 @@ async fn copy_from_archive(source: Endpoint, deploy: Endpoint, folder: PathBuf) 
     Ok(())
 }
 
-async fn automatic(
+async fn approved(
     task: SshTask,
     workspace: &Entity<Workspace>,
     cx: &mut VisualTestContext,
 ) -> Result<Value> {
-    cx.run_until_parked();
-    ensure!(
-        cx.read(|cx| ops::review_text(workspace, cx)).is_none(),
-        "unexpected approval"
-    );
-    let result = response(task).await?;
-    assert_eq!(result["exit_code"], 0);
+    wait_for_review(workspace, cx)?;
+    ensure!(cx.cx.update(|cx| ops::answer_review(workspace, true, cx)));
+    let result = task.await?;
+    ensure!(cx.read(|cx| ops::review_text(workspace, cx)).is_none());
+    if let Some(code) = result.get("exit_code") {
+        assert_eq!(code, 0);
+    }
     Ok(result)
 }
 
-async fn response(task: SshTask) -> Result<Value> {
-    let output = task.await.map_err(anyhow::Error::msg)?;
-    Ok(serde_json::from_str(&output)?)
+pub(super) fn wait_for_review(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if let Some(body) = cx.read(|cx| ops::review_text(workspace, cx)) {
+            return Ok(body);
+        }
+        ensure!(Instant::now() < deadline, "SSH review did not open");
+        std::thread::yield_now();
+    }
 }

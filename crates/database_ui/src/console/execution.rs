@@ -566,16 +566,53 @@ pub(super) mod tests {
             production: false,
         };
         cx.executor().allow_parking();
+        let files = fs::FakeFs::new(cx.executor());
+        if grant == Grant::None {
+            cx.update(|cx| {
+                let store = settings::SettingsStore::test(cx);
+                cx.set_global(store);
+                cx.set_global(db::AppDatabase::test_new());
+                theme_settings::init(theme::LoadThemes::JustBase, cx);
+                editor::init(cx);
+            });
+        } else {
+            agent_ui::test_support::init_test(cx);
+            cx.update(|cx| {
+                <dyn fs::Fs>::set_global(files.clone(), cx);
+                agent_ui::test_support::init_resource_draft(cx);
+            });
+        }
         cx.update(|cx| {
-            let store = settings::SettingsStore::test(cx);
-            cx.set_global(store);
-            cx.set_global(db::AppDatabase::test_new());
             cx.set_global(crate::tests::Audit(directory.path().join("audit.log")));
-            theme_settings::init(theme::LoadThemes::JustBase, cx);
-            editor::init(cx);
             gpui_tokio::init(cx);
         });
-        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let project = if grant == Grant::None {
+            project::Project::test(files, [], cx).await
+        } else {
+            use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+            let root = std::path::Path::new(util::path!("/sample"));
+            files
+                .insert_tree(root, serde_json::json!({"notes.txt":"sample"}))
+                .await;
+            cx.update(|cx| trusted_worktrees::init(Default::default(), cx));
+            let project = project::Project::test_with_worktree_trust(files, [root], cx).await;
+            cx.update(|cx| {
+                let project = project.read(cx);
+                let id = project
+                    .visible_worktrees(cx)
+                    .next()
+                    .expect("worktree")
+                    .read(cx)
+                    .id();
+                let store = project.worktree_store();
+                TrustedWorktrees::try_get_global(cx)
+                    .expect("trust")
+                    .update(cx, |trust, cx| {
+                        trust.trust(&store, [PathTrust::Worktree(id)].into_iter().collect(), cx)
+                    });
+            });
+            project
+        };
         let (multi, cx) = cx
             .add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
         let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
@@ -595,7 +632,7 @@ pub(super) mod tests {
                 crate::Connection {
                     columns: Default::default(),
                     revision: Uuid::new_v4(),
-                    session: Session::new(source.clone(), grant),
+                    session: Session::new(source.clone(), Grant::None),
                     page: Page::default(),
                     filter: String::new(),
                 },
@@ -613,6 +650,42 @@ pub(super) mod tests {
         let console = workspace
             .read_with(cx, |workspace, cx| workspace.active_item_as::<Console>(cx))
             .expect("SQL workbench");
+        if grant != Grant::None {
+            use agent_ui::{AgentPanel, test_support};
+            test_support::register_test_sidebar(false, cx);
+            let agent = workspace.update_in(cx, |workspace, window, cx| {
+                let agent = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+                workspace.add_panel(agent.clone(), window, cx);
+                agent
+            });
+            agent.update_in(cx, |agent, window, cx| {
+                agent.open_external_thread_with_server(
+                    std::rc::Rc::new(test_support::StubAgentServer::default_response()),
+                    window,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            let target = cx
+                .read(|cx| agent_ui::resource_target(&workspace, cx))
+                .expect("test conversation");
+            let source = console.read_with(cx, |view, _| view.source.clone());
+            let choice = if grant == Grant::Data {
+                "Include data"
+            } else {
+                "Metadata only"
+            };
+            panel.update_in(cx, |state, window, cx| {
+                state.grant(source.clone(), window, cx)
+            });
+            cx.simulate_prompt_answer(choice);
+            cx.run_until_parked();
+            assert!(panel.read_with(cx, |state, _| {
+                state
+                    .share_for(&source, target.thread_id())
+                    .is_some_and(|share| share.session.grant() == grant)
+            }));
+        }
         (console, cx)
     }
 
@@ -676,6 +749,55 @@ pub(super) mod tests {
                 Some(&vec![vec![Some("0".into())]])
             );
         });
+    }
+
+    #[gpui::test]
+    async fn changing_resource_access_preserves_a_live_ide_transaction(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let (console, cx) = sqlite_console(cx, &directory, Grant::Data).await;
+        let (panel, source) =
+            console.read_with(cx, |view, _| (view.panel.clone(), view.source.clone()));
+        let session = panel.read_with(cx, |state, _| {
+            state.session(&source).expect("IDE session").0
+        });
+        console.update_in(cx, |view, window, cx| {
+            view.run_script("CREATE TABLE pending(id INTEGER)".into(), window, cx)
+        });
+        wait(&console, cx, Some(("CREATE TABLE pending", "Apply once")));
+        wait(&console, cx, None);
+        console.update_in(cx, |view, window, cx| view.start_transaction(window, cx));
+        wait(&console, cx, None);
+        console.update_in(cx, |view, window, cx| {
+            view.run_script("INSERT INTO pending VALUES (73)".into(), window, cx)
+        });
+        wait(&console, cx, Some(("VALUES (73)", "Apply once")));
+        wait(&console, cx, None);
+        for choice in ["Metadata only", "Revoke"] {
+            panel.update_in(cx, |state, window, cx| {
+                state.grant(source.clone(), window, cx)
+            });
+            cx.simulate_prompt_answer(choice);
+            cx.run_until_parked();
+            assert!(session.active());
+            assert_eq!(session.grant(), Grant::None);
+            assert!(console.read_with(cx, |view, _| view.execution.manual()));
+        }
+        console.update_in(cx, |view, window, cx| {
+            view.run_script("SELECT id FROM pending".into(), window, cx)
+        });
+        wait(&console, cx, None);
+        console.read_with(cx, |view, _| {
+            assert!(view.error.is_none());
+            assert_eq!(
+                view.page.as_ref().map(|page| &page.rows),
+                Some(&vec![vec![Some("73".into())]])
+            );
+        });
+        console.update_in(cx, |view, window, cx| {
+            view.end_transaction(false, window, cx)
+        });
+        wait(&console, cx, None);
+        assert!(!console.read_with(cx, |view, _| view.execution.manual()));
     }
 
     #[gpui::test]
@@ -786,6 +908,186 @@ pub(super) mod tests {
             ui::t("Select up to 2048 characters to add to Agent")
         );
         cx.simulate_prompt_answer(ui::t("OK"));
+    }
+
+    #[gpui::test]
+    async fn database_draft_requires_unchanged_recipient_and_explicit_sample_review(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::tests::wait_for_prompt;
+        let directory = tempfile::tempdir().expect("temporary database");
+        let (console, cx) = sqlite_console(cx, &directory, Grant::Data).await;
+        let (panel, source) =
+            console.read_with(cx, |view, _| (view.panel.clone(), view.source.clone()));
+        let draft = panel.read_with(cx, |state, cx| {
+            let workspace = state.workspace.upgrade().expect("workspace");
+            let agent = workspace
+                .read(cx)
+                .panel::<agent_ui::AgentPanel>(cx)
+                .expect("agent");
+            let thread = agent.read(cx).active_thread_view(cx).expect("conversation");
+            thread.read(cx).message_editor.clone()
+        });
+        let id = Uuid::new_v4();
+        let attach = |cx: &mut VisualTestContext| {
+            console.update_in(cx, |view, window, cx| {
+                let mut grid = Page::new(&["title", "password_hash"]);
+                grid.result_id = Some(id);
+                grid.push(vec![Some("reviewed".into()), Some("omit-me".into())]);
+                view.load(grid, cx);
+                view.attach_results(window, cx);
+            });
+            assert!(
+                cx.pending_prompt()
+                    .is_some_and(|(_, detail)| detail.contains("reviewed")
+                        && !detail.contains("omit-me")
+                        && !detail.contains(&id.to_string()))
+            );
+        };
+        attach(cx);
+        draft.update_in(cx, |editor, window, cx| {
+            editor.set_text("Keep this draft", window, cx)
+        });
+        cx.simulate_prompt_answer("Add to draft");
+        cx.run_until_parked();
+        assert_eq!(
+            draft.read_with(cx, |draft, cx| draft.text(cx)),
+            "Keep this draft"
+        );
+        cx.simulate_prompt_answer("OK");
+        attach(cx);
+        cx.simulate_prompt_answer("Add to draft");
+        cx.run_until_parked();
+        let text = draft.read_with(cx, |draft, cx| draft.text(cx));
+        assert!(text.contains("reviewed") && text.contains("[redacted]"));
+        assert!(
+            !text.contains("omit-me")
+                && !text.contains(&id.to_string())
+                && !text.contains(&source.id.to_string())
+                && !text.contains(&source.database)
+        );
+        attach(cx);
+        panel.update(cx, |panel, _| panel.revoke_source(source.id));
+        cx.simulate_prompt_answer("Add to draft");
+        cx.run_until_parked();
+        assert_eq!(draft.read_with(cx, |draft, cx| draft.text(cx)), text);
+        cx.simulate_prompt_answer("OK");
+
+        let create = "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT DEFAULT 'local_only')";
+        let task = cx.update(|window, cx| {
+            DatabasePanel::run(
+                panel.clone(),
+                source.clone(),
+                Operation::Query(create.into()),
+                window,
+                cx,
+            )
+        });
+        wait_for_prompt(cx, create);
+        cx.simulate_prompt_answer("Apply once");
+        task.await.expect("local schema");
+        cx.update(|window, cx| {
+            crate::external::preview(panel.clone(), source, "books".into(), window, cx)
+        });
+        wait_for_prompt(cx, "untrusted_schema");
+        assert!(
+            cx.pending_prompt()
+                .is_some_and(|(_, detail)| !detail.contains("local_only"))
+        );
+        cx.simulate_prompt_answer("Add schema to draft");
+        cx.run_until_parked();
+        let final_text = draft.read_with(cx, |draft, cx| draft.text(cx));
+        assert!(final_text.starts_with(&text) && final_text.contains("untrusted_schema"));
+        assert!(!final_text.contains("local_only"));
+        assert!(panel.read_with(cx, |state, _| state.shares.is_empty()));
+    }
+
+    #[gpui::test]
+    async fn legacy_database_policy_can_revoke_an_approval_in_progress(cx: &mut TestAppContext) {
+        use agent_ui::resources::Group;
+        use std::{cell::Cell, rc::Rc};
+
+        let directory = tempfile::tempdir().expect("temporary database");
+        let (console, cx) = sqlite_console(cx, &directory, Grant::None).await;
+        let (panel, source) =
+            console.read_with(cx, |view, _| (view.panel.clone(), view.source.clone()));
+        let blocked = Rc::new(Cell::new(false));
+        let target = crate::tests::test_target(&panel, cx).with_test_policy({
+            let blocked = blocked.clone();
+            let rule = format!("RequestChange {}", source.id);
+            move |_, inputs, _| !(blocked.get() && inputs.contains(&rule))
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            panel.review_access(source.clone(), target.clone(), window, cx)
+        });
+        cx.simulate_prompt_answer("Include data");
+        cx.run_until_parked();
+        let reference = panel.read_with(cx, |panel, _| {
+            panel
+                .share_for(&source, target.thread_id())
+                .expect("shared database")
+                .reference()
+        });
+        let statement = "CREATE TABLE forbidden(id INTEGER)";
+        let pending = cx.cx.update(|cx| {
+            target.dispatch_test(
+                Group::Database,
+                reference,
+                "request_change",
+                serde_json::json!({"text":statement}),
+                cx,
+            )
+        });
+        crate::tests::wait_for_prompt(cx, statement);
+        blocked.set(true);
+        cx.simulate_prompt_answer("Apply once");
+        assert_eq!(
+            pending.await.expect_err("policy changed").to_string(),
+            "restricted"
+        );
+        let catalog = cx
+            .cx
+            .update(|cx| {
+                target.dispatch_test(
+                    Group::Database,
+                    reference,
+                    "catalog",
+                    serde_json::json!({}),
+                    cx,
+                )
+            })
+            .await
+            .expect("still allowed to read metadata");
+        assert!(!catalog.to_string().contains("forbidden"));
+    }
+
+    #[gpui::test]
+    async fn serialized_selection_cannot_hide_sensitive_json(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let (console, cx) = sqlite_console(cx, &directory, Grant::Data).await;
+        let (panel, source) =
+            console.read_with(cx, |view, _| (view.panel.clone(), view.source.clone()));
+        let selected = r#"SELECT '{"password":"synthetic-marker"}'"#;
+        let mut grid = Page::new(&["label"]);
+        grid.push(vec![Some(selected.into())]);
+        for page in [None, Some(&grid)] {
+            cx.update(|window, cx| {
+                DatabasePanel::attach(
+                    panel.clone(),
+                    &source,
+                    &Operation::Query(selected.into()),
+                    page,
+                    window,
+                    cx,
+                );
+            });
+            assert!(cx.pending_prompt().is_some_and(|(label, detail)| {
+                label == ui::t("Remove sensitive values before sharing database context.")
+                    && !detail.contains("synthetic-marker")
+            }));
+            cx.simulate_prompt_answer("OK");
+            cx.run_until_parked();
+        }
     }
 
     #[gpui::test]

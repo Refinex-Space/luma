@@ -5,7 +5,7 @@ pub(crate) struct ConnectionRequest {
     host: Host,
     revision: String,
     terminal: Option<(WeakEntity<ShellTab>, Uuid)>,
-    thread: EntityId,
+    target: Target,
     invalidated: async_channel::Receiver<()>,
     _subscriptions: Vec<gpui::Subscription>,
 }
@@ -17,7 +17,8 @@ impl ConnectionRequest {
 
     pub(crate) fn current(&self, panel: &ServerPanel, cx: &App) -> bool {
         !self.invalidated.is_closed()
-            && panel.current_thread(cx) == Some(self.thread)
+            && self.target.is_current(cx)
+            && panel.current_thread(cx) == Some(self.target.thread_id())
             && panel
                 .host(self.host.id, cx)
                 .is_some_and(|host| host.session_id() == self.revision)
@@ -209,6 +210,20 @@ impl ServerPanel {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
+        let Ok(target) = self.selected_target(cx) else {
+            self.failed(
+                t("Open an editable Agent conversation in this trusted local workspace."),
+                cx,
+            );
+            return;
+        };
+        if !target.is_current(cx) || target.thread_id() != thread {
+            self.failed(
+                "The SSH connection or conversation changed. Reopen the menu.",
+                cx,
+            );
+            return;
+        }
         let (invalidate, invalidated) = async_channel::bounded(1);
         let mut subscriptions = Vec::new();
         if let Some(agent) = workspace.read(cx).panel::<agent_ui::AgentPanel>(cx) {
@@ -234,7 +249,7 @@ impl ServerPanel {
             host,
             revision: server.session.clone(),
             terminal,
-            thread,
+            target,
             invalidated,
             _subscriptions: subscriptions,
         };

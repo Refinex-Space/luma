@@ -625,18 +625,22 @@ pub struct Session {
     configured: Option<Arc<Source>>,
     grant: Grant,
     active: Arc<AtomicBool>,
-    parent_active: Option<Arc<AtomicBool>>,
+    parent: Option<Arc<Session>>,
+    sqlite_file: Option<sql::SqliteFile>,
+    call_live: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Session {
     pub fn new(source: Source, grant: Grant) -> Self {
         Self {
             id: Uuid::new_v4(),
+            sqlite_file: sql::SqliteFile::capture(&source),
             source,
             configured: None,
             grant,
             active: Arc::new(AtomicBool::new(true)),
-            parent_active: None,
+            parent: None,
+            call_live: None,
         }
     }
 
@@ -645,10 +649,54 @@ impl Session {
     }
     pub fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
-            && self
-                .parent_active
-                .as_ref()
-                .is_none_or(|parent| parent.load(Ordering::Acquire))
+            && self.parent.as_ref().is_none_or(|parent| parent.active())
+            && self.call_live.as_ref().is_none_or(|live| live())
+    }
+
+    pub fn target_is_current(&self) -> bool {
+        if !self.active() {
+            return false;
+        }
+        if self.source.engine == Engine::Sqlite
+            && (self.sqlite_file.is_none()
+                || self.sqlite_file != sql::SqliteFile::capture(&self.source))
+        {
+            // Restoring the old file must not restore a grant once replacement was observed.
+            if self.grant != Grant::None {
+                self.close();
+            }
+            return false;
+        }
+        true
+    }
+
+    pub fn share(&self, grant: Grant) -> Result<Self> {
+        ensure!(
+            self.grant == Grant::None
+                && grant != Grant::None
+                && !self.source.production
+                && !self.source.lists_databases()
+                && self.target_is_current(),
+            "Database access not granted"
+        );
+        Ok(Self {
+            parent: Some(Arc::new(self.clone())),
+            ..self.renew(grant)
+        })
+    }
+
+    pub fn for_call(&self, live: Arc<dyn Fn() -> bool + Send + Sync>) -> Result<Self> {
+        ensure!(
+            self.grant != Grant::None
+                && self.call_live.is_none()
+                && self.target_is_current()
+                && live(),
+            "Database access not granted"
+        );
+        Ok(Self {
+            call_live: Some(live),
+            ..self.clone()
+        })
     }
     pub fn source(&self) -> &Source {
         &self.source
@@ -673,15 +721,16 @@ impl Session {
 
     pub fn database_probe(&self, database: String) -> Result<Self> {
         let mut probe = self.select_database(database)?;
-        probe.parent_active = Some(self.active.clone());
+        probe.parent = Some(Arc::new(self.clone()));
         Ok(probe)
     }
 
     pub fn renew(&self, grant: Grant) -> Self {
         Self {
-            configured: self.configured.clone(),
-            parent_active: self.parent_active.clone(),
-            ..Self::new(self.source.clone(), grant)
+            id: Uuid::new_v4(),
+            active: Arc::new(AtomicBool::new(true)),
+            grant,
+            ..self.clone()
         }
     }
     pub fn grant(&self) -> Grant {
@@ -692,7 +741,8 @@ impl Session {
         ensure!(self.active(), "Database session closed");
         if actor != Actor::User {
             ensure!(
-                !self.source.production
+                self.target_is_current()
+                    && !self.source.production
                     && (self.grant == Grant::Data
                         || self.grant == Grant::Metadata && risk == Risk::Metadata),
                 "Database access not granted"
@@ -907,6 +957,11 @@ impl Request {
     }
 
     async fn dispatch(self, secret: Zeroizing<String>, view: Option<TableView>) -> Result<Page> {
+        // A saturated pool must not turn a revoked approval into a transient busy error.
+        if !self.session.active() {
+            self.record("revoked").await?;
+            bail!("Database session closed");
+        }
         let _permit = CAPACITY
             .try_acquire()
             .map_err(|_| anyhow::anyhow!("Too many active database requests"))?;
@@ -921,6 +976,7 @@ impl Request {
             return Err(error);
         }
         let source = &self.session.source;
+        let shared = (self.actor != Actor::User).then_some(&self.session);
         let work = async {
             if let Some(view) = &view {
                 return sql::execute_with_view(
@@ -929,6 +985,7 @@ impl Request {
                     &self.operation,
                     self.risk,
                     Some((&self, view)),
+                    shared,
                 )
                 .await;
             }
@@ -951,12 +1008,30 @@ impl Request {
             }
             match source.engine {
                 Engine::Redis => {
-                    redis_driver::execute(source, &secret, &self.operation, self.risk).await
+                    redis_driver::execute_checked(
+                        source,
+                        &secret,
+                        &self.operation,
+                        self.risk,
+                        shared,
+                    )
+                    .await
                 }
                 Engine::Elasticsearch => {
-                    elastic::execute(source, &secret, &self.operation, self.risk).await
+                    elastic::execute_checked(source, &secret, &self.operation, self.risk, shared)
+                        .await
                 }
-                _ => sql::execute(source, &secret, &self.operation, self.risk).await,
+                _ => {
+                    sql::execute_with_view(
+                        source,
+                        &secret,
+                        &self.operation,
+                        self.risk,
+                        None,
+                        shared,
+                    )
+                    .await
+                }
             }
         };
         let result = tokio::time::timeout(Duration::from_secs(15), work).await;

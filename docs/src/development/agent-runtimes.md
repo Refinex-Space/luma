@@ -124,6 +124,14 @@ Follow the request through `code/binding.rs` for ownership and approval, `code/s
 
 Run `node script/check-ide-session.mjs` to check the local Maven, TypeScript and Git fixture. For a full workbench replay, build `zed-visual-test-runner` with `--features visual-tests`, set `LUMA_TEST_SPRING_JAR` to the Spring Boot language server and run `node script/agent-replay.mjs --phase=09 ide-420`. The replay needs JDK 25, JDT LS, Maven with the example dependencies cached locally, vtsls and tsc. Its controlled ACP peer is registered as a task-capable test session. Production ACP mode names cannot grant host process execution.
 
+## Resource calls in Chat {#resource-service}
+
+The four Chat routes advertise `luma_resources_v1` independently of `luma_code_v1`. The paired terminal advertises the overview only. Start with `database.list`, `ssh.list` or `browser.list`. Use the returned `reference` for a single resource. The optional `value` is a JSON object encoded as a string. The host rejects extra routing fields. A tool call carries no connection secrets.
+
+Follow `agent_servers/src/resources.rs` to the form of the request, workspace, root conversation, connection generation, action policy and resource-specific handler. Database grants own child sessions. SSH grants pin a connected endpoint. Browser grants pin one tab and origin. The registry stores weak handles and checks for revocation when a reply leaves the host. Database changes and SSH commands and uploads use their existing native review dialogs. Treat `verify_state` as an instruction to inspect the target before retrying.
+
+On macOS, `node script/agent-replay.mjs --phase=10 ide-420` extends the editor replay with an isolated SQLite file and an ACP peer. Use `node script/check-browser-resource.mjs --gpui` for a separate local browser and TSX replay with a matching installed runtime. These tests use synthetic data.
+
 ## Verify changes {#verify}
 
 Run from the repository root with Node.js 22 or newer on the path. The Rust protocol fixtures use a local Node process. The default JavaScript tests inject SDK doubles.

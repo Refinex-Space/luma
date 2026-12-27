@@ -220,15 +220,16 @@ expand the table to load its columns. After a database switch or session
 change, the view waits for metadata from the new selection. Inferred names
 stay unverified when the cache cannot confirm them.
 
-## Work with the native Agent {#agent}
+## Share a database with one chat {#agent}
 
-The sparkle button on a connected source controls access for native Agent threads in this workspace. **Metadata only** allows structure discovery. **Include data** also allows bounded reads and proposals for changes. Redis key names require data access. Each change still requires approval. Use **Revoke** or disconnect to stop further access.
+1. Open a connected Codex, Claude Code, OpenCode or compatible ACP conversation in a trusted local project. Keep the conversation open and select a connected database.
+2. Choose the sparkle button. Check the database and recipient. **Metadata only** permits structure discovery. **Include data** also permits bounded reads and change proposals. Redis key names require data access. Production sources remain unavailable.
+3. Review each request. For SQL, a metadata grant exposes object names, column names and normalized types. When the original fields cannot be verified, including ad hoc queries and document reads, review the sample before sharing it. This also applies to cached pages. The console can open a draft without running it.
+4. Review the destination and full statement in Luma before approving any change. A different statement requires a new approval. If a change was interrupted, check the database before trying again.
 
-A metadata grant shares SQL object and column names with normalized type information. DDL literals and trigger bodies stay out of automatic summaries. Where the original fields cannot be verified, including ad hoc SQL queries and document reads, review the actual sample before sharing it with the provider. This also applies to cached pages.
+Use **Revoke** or **Session details → Tools → Stop sharing** to remove this conversation's access. The database console and other conversations keep their own state. Reconnecting requires a new grant. Revocation cannot recall data already sent.
 
-Open an editable native Agent thread. Select one SQL fragment of up to 2,048 characters, right-click inside the selection and choose **Add selection to Agent**. Review the preview before adding it to the draft. The selection is separate from the result grid’s sharing action. Only explicitly shared data sources are eligible. Tool output and sent drafts can reach your model provider and remain in session history. Sensitive field detection cannot identify all personal information or renamed columns. Only share data you are allowed to disclose. Revocation cannot recall content already sent.
-
-For an external ACP conversation, right-click an eligible table and choose **Agent → Preview schema for external Agent**. Review the exact snapshot before adding it to an editable draft. The draft may be saved locally. You control when it is sent. External agents, terminals and MCP servers receive no Database grants. Their own filesystem and network access must be controlled separately.
+To add a reviewed snapshot, right-click a table and choose **Agent → Preview schema for external Agent**. A snapshot grants no tool access. For an authorized source, select a SQL fragment of up to 2,048 characters and choose **Add selection to Agent**, or use the result grid's separate sharing action. Review the text before adding it to your draft. If the target or draft changes, preview again. You control when to send it. Sensitive field detection cannot identify all personal information or renamed columns.
 
 ## Panel settings {#settings}
 

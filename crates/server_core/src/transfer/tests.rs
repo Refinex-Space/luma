@@ -90,6 +90,24 @@ impl Fixture {
 }
 
 #[test]
+fn revoking_a_transfer_invalidates_already_queued_file_creations() {
+    use std::sync::atomic::AtomicBool;
+
+    let live = Arc::new(AtomicBool::new(true));
+    let control = Control::with_liveness(Arc::new({
+        let live = live.clone();
+        move || live.load(Ordering::Acquire)
+    }));
+    let queued = control.create_guard();
+    assert!(control.check().is_ok());
+    live.store(false, Ordering::Release);
+    assert!(queued().is_err());
+    assert!(control.check().is_err());
+    assert!(control.cancelled());
+    assert!(Control::default().create_guard()().is_ok());
+}
+
+#[test]
 fn mapping_rejects_device_names_and_normalization_collisions() {
     for name in [
         "../a",

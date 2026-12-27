@@ -10,14 +10,15 @@ const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 const args = process.argv.slice(2);
 const workspace = args[0] === "--phase=03";
 const blocks = args[0] === "--phase=04";
-const ide = args[0] === "--phase=09";
+const resources = args[0] === "--phase=10";
+const ide = resources || args[0] === "--phase=09";
 const acp = ide || args[0] === "--phase=08";
 const openCode = acp || args[0] === "--phase=07";
 const claude = openCode || args[0] === "--phase=06";
 const motion = claude || args[0] === "--phase=05";
 const current = motion || blocks || workspace || args[0] === "--phase=02";
 if (current) args.shift();
-const phase = ide ? "09-ide" : acp ? "08-acp" : openCode ? "07-opencode" : claude ? "06-claude" : motion ? "05-motion" : blocks ? "04-blocks"
+const phase = resources ? "10-resources" : ide ? "09-ide" : acp ? "08-acp" : openCode ? "07-opencode" : claude ? "06-claude" : motion ? "05-motion" : blocks ? "04-blocks"
     : workspace ? "03-workspace" : current ? "02-codex" : "01-baseline";
 const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), phase);
 const scenarios = ["narrow-dark", "narrow-light", "wide-dark", "wide-light", "narrow-targets",
@@ -143,7 +144,18 @@ function measure(directory, scenario, log) {
         assert.equal(calls.at(-1).reason, "revoked");
         assert.equal(at("ide-revoked").state.ide.status, "Revoked");
         assert.equal(at("revoked").state.ide.status, "Revoked");
-        assert.equal(at("complete").state.entries, 4);
+        assert.equal(at("complete").state.entries, resources ? 6 : 4);
+        if (resources) {
+            const records = read("resources.jsonl");
+            assert.deepEqual(records.map(row => row.label), ["sources", "catalog", "describe", "denied", "metadata", "expired"]);
+            assert.deepEqual(records.map(row => row.rejected), [false, false, false, true, true, true]);
+            assert.equal(records.at(-1).reason, "not_shared");
+            assert.equal(at("resource-share").state.resources, 1);
+            assert.equal(at("resource-grid").state.resources, 1);
+            assert.equal(at("resource-stop").state.resources, 0);
+            assert.equal(records.find(row => row.label === "metadata").reason, "restricted");
+            summary.resourceCalls = records.length;
+        }
         const before = calls.find(row => row.label === "tsx-error").data.diagnostics;
         const after = calls.find(row => row.label === "tsx-clean").data;
         assert.deepEqual(after.removed, before.map(row => row.id));
@@ -353,7 +365,12 @@ for (const scenario of requested.length ? requested : scenarios) {
         save("stop-trace.json", events);
         captured = events;
     }
-    const session = scenario === "ide-420" ? prepareIdeSession(output) : {};
+    const session = scenario === "ide-420" ? prepareIdeSession(output, resources ? resolve(root, "../09-ide") : undefined) : {};
+    if (resources && scenario === "ide-420") {
+        const sample = new DatabaseSync(join(output, "sample.sqlite"));
+        sample.exec("CREATE TABLE invoices (id INTEGER PRIMARY KEY, cents INTEGER); INSERT INTO invoices VALUES (1, 1200)");
+        sample.close();
+    }
     const temporary = mkdtempSync(scenario === "ide-420" ? join(output, "tmp-") : "/private/tmp/luma-replay-");
     if (captured) writeFileSync(join(temporary, "stop-trace.json"), JSON.stringify(captured));
     const log = openSync(join(output, "runner.log"), "wx");

@@ -823,7 +823,7 @@ impl Render for ShellTab {
                             {
                                 share_selection(
                                     panel.read(cx).workspace.clone(),
-                                    this.instance.target(),
+                                    crate::ops::SelectionSource::Terminal(this.instance.target()),
                                     text,
                                     window,
                                     cx,

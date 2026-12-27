@@ -4,6 +4,8 @@ mod console;
 mod elastic_view;
 mod external;
 mod integration;
+#[cfg(feature = "test-support")]
+pub use integration::share_sqlite_fixture;
 pub mod java_orm;
 mod orm_catalog;
 mod redis_key;
@@ -22,8 +24,7 @@ use db::kvp::KeyValueStore;
 use editor::{Editor, EditorEvent};
 use futures::{FutureExt as _, future::Shared};
 use gpui::{
-    Action, AnyWindowHandle, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global,
-    PromptLevel, Task, WeakEntity, actions,
+    Action, Entity, EventEmitter, FocusHandle, Focusable, PromptLevel, Task, WeakEntity, actions,
 };
 use gpui_tokio::Tokio;
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,7 @@ pub(crate) fn connection_target(source: &Source) -> String {
 }
 
 enum Review {
+    Resource(integration::Approval),
     Import {
         object: String,
         expected: Page,
@@ -144,10 +146,6 @@ fn read_secret(session: &Session, credential: bool, cx: &App) -> Task<Result<Zer
         ))
     })
 }
-
-#[derive(Default)]
-struct Windows(HashMap<EntityId, (AnyWindowHandle, WeakEntity<DatabasePanel>)>);
-impl Global for Windows {}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Saved {
@@ -193,6 +191,7 @@ pub struct DatabasePanel {
     cursors: HashMap<Uuid, u64>,
     routines: HashMap<(Uuid, String), tree::Routines>,
     catalogs: HashMap<Uuid, (Uuid, CatalogLookup)>,
+    shares: Vec<integration::Share>,
     results: std::collections::VecDeque<integration::CachedPage>,
     selected: Option<Uuid>,
     search: Option<Entity<search::Search>>,
@@ -213,7 +212,6 @@ pub fn add_to_workspace(
     if !workspace.project().read(cx).is_local() {
         return;
     }
-    let project = workspace.project().entity_id();
     let storage_key = format!(
         "luma.database.v1.{}",
         workspace.database_id().map(i64::from).unwrap_or_default()
@@ -222,30 +220,16 @@ pub fn add_to_workspace(
     // The workspace owns closed query tabs. A panel-owned console would retain
     // the panel through Console::panel and keep its sessions alive after close.
     let queries = cx.new(|_| console::QueryWindows::default());
-    let panel = cx.new(|cx| DatabasePanel {
-        queries: queries.downgrade(),
-        workspace: workspace.weak_handle(),
-        focus: cx.focus_handle(),
-        storage_key: storage_key.clone(),
-        sources: Vec::new(),
-        connections: HashMap::new(),
-        query_targets: HashMap::new(),
-        databases: HashMap::new(),
-        expanded: HashMap::new(),
-        back: HashMap::new(),
-        cursors: HashMap::new(),
-        routines: HashMap::new(),
-        catalogs: HashMap::new(),
-        results: Default::default(),
-        selected: None,
-        search: None,
-        source_filter: None,
-        form: None,
-        status: None,
-        loading: true,
-        saving: false,
-        refresh: None,
-        fs,
+    let panel = cx.new(|cx| {
+        let mut panel = DatabasePanel::new(
+            workspace.weak_handle(),
+            queries.downgrade(),
+            storage_key.clone(),
+            fs,
+            cx,
+        );
+        panel.loading = true;
+        panel
     });
     let owner = cx.entity();
     panel.update(cx, |_, cx| {
@@ -267,10 +251,6 @@ pub fn add_to_workspace(
             .detach();
     });
     cx.on_release(move |_, _| drop(queries)).detach();
-    cx.set_global(agent::DatabaseBridge(integration::dispatch));
-    let windows = &mut cx.default_global::<Windows>().0;
-    windows.retain(|_, (_, panel)| panel.upgrade().is_some());
-    windows.insert(project, (window.window_handle(), panel.downgrade()));
     let store = KeyValueStore::global(cx);
     let load = cx.background_spawn(async move {
         let json = store.read_kvp(&storage_key)?.unwrap_or_else(|| "[]".into());
@@ -312,6 +292,41 @@ pub fn add_to_workspace(
 }
 
 impl DatabasePanel {
+    fn new(
+        workspace: WeakEntity<Workspace>,
+        queries: WeakEntity<console::QueryWindows>,
+        storage_key: String,
+        fs: std::sync::Arc<dyn fs::Fs>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            queries,
+            workspace,
+            focus: cx.focus_handle(),
+            storage_key,
+            sources: Vec::new(),
+            connections: HashMap::new(),
+            query_targets: HashMap::new(),
+            databases: HashMap::new(),
+            expanded: HashMap::new(),
+            back: HashMap::new(),
+            cursors: HashMap::new(),
+            routines: HashMap::new(),
+            catalogs: HashMap::new(),
+            shares: Vec::new(),
+            results: Default::default(),
+            selected: None,
+            search: None,
+            source_filter: None,
+            form: None,
+            status: None,
+            loading: false,
+            saving: false,
+            refresh: None,
+            fs,
+        }
+    }
+
     fn error(&mut self, message: &str) {
         self.status = Some((message.to_owned(), Color::Error));
     }
@@ -875,13 +890,26 @@ impl DatabasePanel {
         let audit = cx.global::<tests::Audit>().0.clone();
         #[cfg(not(test))]
         let audit = paths::database_dir().join("database-audit.log");
+        #[cfg(feature = "test-support")]
+        let audit = match &review {
+            Some(Review::Resource(approval)) if approval.audit.is_some() => {
+                approval.audit.clone().unwrap_or(audit)
+            }
+            _ => audit,
+        };
         let prepared = Tokio::spawn_result(
             cx,
             Request::prepare(session.clone(), actor, operation, audit),
         );
         window.spawn(cx, async move |cx| {
             let request = prepared.await?;
+            let mut resource = None;
             let request = match review {
+                Some(Review::Resource(approval)) => {
+                    cx.update(|_, cx| approval.validate(&session, cx))??;
+                    resource = Some(approval);
+                    request
+                }
                 Some(Review::Import {
                     object,
                     expected,
@@ -941,6 +969,11 @@ impl DatabasePanel {
                     source.engine.label(),
                     t("This change may be irreversible.")
                 );
+                let message = if let Some(approval) = &resource {
+                    format!("{}\n{message}", approval.recipient)
+                } else {
+                    message
+                };
                 let response = cx.update(|window, cx| {
                     window.prompt(
                         PromptLevel::Critical,
@@ -954,6 +987,9 @@ impl DatabasePanel {
             } else {
                 false
             };
+            if let Some(approval) = &resource {
+                cx.update(|_, cx| approval.validate(&session, cx))??;
+            }
             let secret = if let Some(password) = password {
                 password
             } else if credential && (!write || approved) {
@@ -963,14 +999,29 @@ impl DatabasePanel {
             };
             ensure!(session.active(), "Database session closed");
             let task = cx.update(|_, cx| {
-                Tokio::spawn_result(cx, async move {
+                if let Some(approval) = &resource {
+                    approval.validate(&session, cx)?;
+                    if approved {
+                        approval.call.mark_dispatched();
+                    }
+                }
+                anyhow::Ok(Tokio::spawn_result(cx, async move {
                     match console {
                         Some(console) => request.execute_console(secret, approved, console).await,
                         None => request.execute(secret, approved).await,
                     }
-                })
-            })?;
-            let page = task.await?;
+                }))
+            })??;
+            let result = task.await;
+            if let Some(approval) = &resource {
+                ensure!(!write || approved, "denied");
+                let current = cx.update(|_, cx| approval.validate(&session, cx));
+                if approved && (result.is_err() || !matches!(current, Ok(Ok(())))) {
+                    return Err(anyhow!("verify_state"));
+                }
+                current??;
+            }
+            let page = result?;
             ensure!(session.active(), "Database session closed");
             Ok(page)
         })
@@ -1115,7 +1166,7 @@ impl DatabasePanel {
                         }
                         if previous.is_some_and(|old| old != session.id) {
                             this.connections.remove(&id);
-                            this.results.retain(|entry| entry.session.active());
+                            this.revoke_source(id);
                         }
                         let revision = Uuid::new_v4();
                         this.catalogs.remove(&id);
@@ -1183,7 +1234,7 @@ impl DatabasePanel {
         self.connections.remove(&id);
         self.routines.retain(|(source, _), _| *source != id);
         self.catalogs.remove(&id);
-        self.results.retain(|entry| entry.session.active());
+        self.revoke_source(id);
         if self.selected == Some(id) {
             self.refresh = None;
             self.status = None;
@@ -1437,7 +1488,7 @@ impl DatabasePanel {
                 })
             };
             if selected {
-                if let Some(connection) = connected {
+                if connected.is_some() {
                     let target = source.clone();
                     let tooltip = if source.database.is_empty() || !source.engine.is_sql() {
                         query_label.to_owned()
@@ -1455,7 +1506,7 @@ impl DatabasePanel {
                     );
                     if !source.production && !source.lists_databases() {
                         let target = source;
-                        let (color, access) = match connection.session.grant() {
+                        let (color, access) = match self.shared_access(&target, cx) {
                             Grant::None => (Color::Muted, t("Database access for Agent")),
                             Grant::Metadata => (Color::Accent, t("Agent access · Metadata only")),
                             Grant::Data => (Color::Warning, t("Agent access · Includes data")),
@@ -1574,6 +1625,7 @@ impl DatabasePanel {
 
 impl Render for DatabasePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prune_revoked_access();
         if self.sources.len() < 2 {
             self.source_filter = None;
         }

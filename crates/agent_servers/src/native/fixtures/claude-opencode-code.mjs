@@ -2,9 +2,12 @@
 // opaque reference returned over the provider's own tool-result channel.
 import { readFileSync } from "node:fs";
 const contract = JSON.parse(readFileSync(new URL("./code-contract.json", import.meta.url)));
-let step = 0, reference, stale, check = 0;
+import { resourceStep } from "./resource-contract.mjs";
+let step = 0, reference, stale, check = 0, probingResources = false;
 function nextProbe() {
-  return check === contract.length ? { text: "edit received" } : { input: { ...contract[check++], reference: stale } };
+  if (check < contract.length) return { input: { ...contract[check++], reference: stale } };
+  probingResources = true;
+  return resourceStep();
 }
 
 function codeResult(content) {
@@ -18,6 +21,12 @@ export function reply(schema, output) {
   if (!schema?.required?.includes("action") ||
       !["action", "reference", "value"].every(key => schema.properties?.[key]?.type === "string")) {
     return { text: "code tool not discovered" };
+  }
+  if (probingResources) {
+    const response = resourceStep(output);
+    if (response.input) return response;
+    probingResources = false;
+    return response.text === "resources verified" ? { text: "edit received" } : response;
   }
   if (output === undefined) {
     step++;

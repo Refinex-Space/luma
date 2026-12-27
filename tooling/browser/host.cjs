@@ -4,7 +4,7 @@ const { app, BrowserWindow, session, dialog, clipboard, ClipboardItem } = requir
 const { createInterface } = require('node:readline');
 const path = require('node:path');
 const createInspector = require('./inspect.cjs');
-const { share } = require('./mcp.cjs');
+const { share, validate } = require('./mcp.cjs');
 
 if (process.versions.electron !== '45.7.0') throw new Error('Expected Electron 45.7.0');
 app.enableSandbox();
@@ -14,9 +14,6 @@ app.setName('Luma Browser');
 app.dock?.hide();
 
 const tabs = new Map();
-const allowed = new Set(['navigate', 'reload', 'snapshot', 'inspect', 'click', 'hover', 'type',
-  'select', 'scroll', 'key', 'drag', 'screenshot', 'diagnostics', 'performance', 'emulate',
-  'annotations', 'resolve']);
 
 function send(message, bytes) {
   process.stdout.write(JSON.stringify(message) + '\n');
@@ -78,8 +75,7 @@ function createTab(id, scale) {
     emit('revoked', { generation: previous.generation });
   }
   async function run(request, owner) {
-    if (owner && (owner !== grant || current()?.origin !== owner.origin ||
-        !allowed.has(request.action))) throw new Error('Tab access denied');
+    if (owner && (owner !== grant || current()?.origin !== owner.origin)) throw new Error('Tab access denied');
     switch (request.action) {
       case 'navigate': {
         const url = web(request.url);
@@ -102,6 +98,7 @@ function createTab(id, scale) {
   }
   async function agent(request, owner) {
     if (!owner || owner !== grant || busy) throw new Error('Tab unavailable');
+    validate(request);
     busy = true;
     emit('activity', { action: request.action });
     try {

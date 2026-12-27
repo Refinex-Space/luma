@@ -84,6 +84,7 @@ pub fn shareable_path(path: &RelPath) -> bool {
 mod binding;
 mod verification;
 
+pub(crate) use binding::can_edit;
 pub(crate) use binding::invoke;
 #[cfg(feature = "test-support")]
 pub use binding::register_test_task_owner;
@@ -185,6 +186,9 @@ impl Request {
     }
 
     pub(crate) fn writes(&self) -> bool {
+        if self.action.contains('.') {
+            return crate::resources::mutating(&self.action);
+        }
         matches!(
             self.action.as_str(),
             "replace" | "patch" | "rename" | "format" | "apply_action" | "undo" | "build" | "test"

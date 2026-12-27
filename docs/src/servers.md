@@ -49,18 +49,18 @@ Use group settings for a shared jump route and server settings for individual ov
 
 Configure local, remote or dynamic forwarding under **Port forwarding**. Choose **Start tunnel** on the server menu and check the listening port and destination. Luma requests a loopback listener. Use **Stop tunnel** when finished. Remote forwarding also depends on the server's SSH policy.
 
-## Work with Luma Agent
+## Share a server with one chat
 
-In a trusted local workspace, start a built-in Agent conversation with the SSH tool enabled. To ask about a few lines, select them in the remote editor or terminal and choose **Add selection to Agent**. Review the text before adding it to the draft. Sharing text alone grants no server access.
+In a trusted local workspace, open a connected Codex, Claude Code, OpenCode or compatible ACP conversation. To ask about a few lines, select them in the remote editor or terminal and choose **Add selection to Agent**. Review the text before adding it to the draft. Sharing text alone grants no server access.
 
 Open **Add context → SSH Servers** in the conversation. Choose **Connect and add** beside a saved server, or select an existing connection. Luma connects in the background and adds the server to your draft. You can leave the Servers panel closed. From the file browser, choose **Add server to Agent** to start in the current directory.
 
 Agent only sees servers you add to this conversation. Adding a server requires SFTP. Running commands also requires a shell. Access covers the connected account on that server, including paths outside the starting directory. Only add a server if you are comfortable sharing relevant output with your model provider.
 
-For example, ask Agent to check disk usage, diagnose a failing container or upload the project's build directory and prepare a deployment. Recognized routine checks can run immediately. Deletions, privilege changes, installation, service changes, risky uploads and commands that cannot be classified as routine require a separate review. Check the target, directory and entire operation before choosing **Allow once**. Full access keeps this review in place. Explicit denials still apply.
+You can request a directory listing or the redacted end of a log. Review the host, user, directory and exact operation for every command and upload. Check the file list, replacement policy and excluded files before choosing **Allow once**. Full access keeps this review in place. Explicit denials still apply. An SSH alias with no explicit user supports reads only.
 
 Commands run without interactive input. Handle interactive prompts in your terminal. Agent uploads accept project files or folders up to 1 GiB and 8,192 entries, with restrictions on private files and links. Use the file browser for larger transfers. Redaction is best effort. Never paste a password or key into a conversation.
 
-Choose **Revoke Agent access** to stop sharing while keeping your connection. Disconnecting or changing the active conversation also invalidates the grant. An operation that has already reached the server may still have effects. Check the remote state before retrying. **Agent activity** shows up to 250 recent events per server on this device and excludes commands and output.
+Choose **Revoke Agent access** to stop sharing while keeping your connection. A different conversation cannot use the grant. Disconnecting or changing the connection invalidates it. An operation that has already reached the server may still have effects. Check the remote state before retrying. **Agent activity** shows up to 250 recent events per server on this device and excludes commands and output.
 
 For project-wide language services, use [Remote Development](./remote-development.md). Opening a remote project creates a separate connection and may install a remote component.

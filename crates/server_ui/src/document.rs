@@ -745,7 +745,16 @@ impl Document {
             .text_for_range(range)
             .collect::<String>();
         if !text.is_empty() {
-            crate::share_selection(self.workspace.clone(), self.target(), text, window, cx);
+            crate::share_selection(
+                self.workspace.clone(),
+                crate::ops::SelectionSource::File {
+                    server: machine(&self.endpoint),
+                    path: display(&self.entry.path),
+                },
+                text,
+                window,
+                cx,
+            );
         }
     }
 

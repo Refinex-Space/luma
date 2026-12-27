@@ -16,6 +16,7 @@ pub(super) struct Search {
 }
 
 pub(super) enum DefinitionAt {
+    SharedResult(Uuid),
     DraftName(String),
     RoutineKind(String),
     SearchHit {

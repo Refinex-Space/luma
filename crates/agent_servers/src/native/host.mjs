@@ -33,7 +33,7 @@ function lumaRequest(method, request, signal) {
       signal?.removeEventListener("abort", withdraw);
       if (!result || turn !== lumaTurn || turn.stopping || signal?.aborted || lumaClosing) return resolve(cancel);
       if (method === "ide/read") {
-        if (request.tool !== "luma_code_v1") return resolve(result.success === true ? result : cancel);
+        if (!["luma_code_v1", "luma_resources_v1"].includes(request.tool)) return resolve(result.success === true ? result : cancel);
         if (result.success === true) {
           const { version, action, reference, data, locations } = result.structuredContent ?? {};
           if (version !== 1 || action !== request.arguments?.action || typeof reference !== "string" || !reference ||
@@ -125,7 +125,7 @@ async function lumaDispatch({ id, method, params, result }) {
       clientVersion: process.env.LUMA_OPENCODE_CLIENT_VERSION,
       connectIde: typeof connectOpenCodeIde === "function" && params.ideTool
         ? context => connectOpenCodeIde(context, {
-          definition: params.ideTool, codeTool: params.codeTool,
+          definition: params.ideTool, codeTool: params.codeTool, resourceTool: params.resourceTool,
           request: (request, signal) => lumaRequest("ide/read", request, signal),
         }) : undefined,
       approve: (request, signal) => lumaRequest("approve", request, signal),

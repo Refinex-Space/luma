@@ -366,3 +366,126 @@ impl ThreadView {
         cx.notify();
     }
 }
+
+impl ThreadView {
+    pub(super) fn render_resource_grants(&self, cx: &Context<Self>) -> Div {
+        let state = agent_servers::resources::status(&self.thread, cx);
+        let mut column = v_flex()
+            .w_full()
+            .min_w_0()
+            .px_1p5()
+            .gap_1()
+            .child(Self::section_heading(ui::t("Shared resources"), cx));
+        if state.entries.is_empty() {
+            column = column.child(
+                Label::new(ui::t("Nothing shared with this session."))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            );
+        }
+        for (reference, group, label, access, minutes) in state.entries {
+            let full = format!("{} · {}", group.title(), label);
+            let scope = format!("{access} · {minutes} {}", ui::t("min left"));
+            column =
+                column.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .justify_between()
+                                .gap_1()
+                                .child(div().flex_1().min_w_0().child(
+                                    Label::new(full.clone()).truncate().size(LabelSize::Small),
+                                ))
+                                .child(
+                                    Button::new(
+                                        SharedString::from(format!("revoke-resource-{reference}")),
+                                        ui::t("Stop sharing"),
+                                    )
+                                    .label_size(LabelSize::Small)
+                                    .tab_index(0isize)
+                                    .tooltip(Tooltip::text(full))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            agent_servers::resources::revoke(
+                                                &this.thread,
+                                                reference,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(Label::new(scope).size(LabelSize::Small).color(Color::Muted)),
+                );
+        }
+        column = column.child(
+            h_flex().gap_1().flex_wrap().children(
+                [
+                    ("database::ToggleFocus", ui::t("Database")),
+                    ("servers::ToggleFocus", "SSH"),
+                    ("browser::OpenBrowser", ui::t("New browser tab")),
+                ]
+                .into_iter()
+                .map(|(action, title)| {
+                    Button::new(action, title)
+                        .disabled(cx.build_action(action, None).is_err())
+                        .label_size(LabelSize::Small)
+                        .style(ButtonStyle::Filled)
+                        .tab_index(0isize)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_integration(action, window, cx)
+                        }))
+                }),
+            ),
+        );
+        if state.running {
+            column = column.child(
+                Label::new(ui::t("Resource request in progress"))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            );
+        }
+        column.children(state.recent.into_iter().map(|activity| {
+            let text = activity.text.clone();
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Label::new(text.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate(),
+                    ),
+                )
+                .when(activity.can_reveal(), |row| {
+                    row.child(
+                        Button::new(
+                            SharedString::from(format!("show-resource-{}", activity.id)),
+                            ui::t("View result"),
+                        )
+                        .tab_index(0isize)
+                        .label_size(LabelSize::Small)
+                        .tooltip(Tooltip::text(text))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if activity.reveal(&this.thread, window, cx).is_err() {
+                                    this.handle_thread_error(
+                                        anyhow!(ui::t("The result is no longer available.")),
+                                        cx,
+                                    );
+                                }
+                            },
+                        )),
+                    )
+                })
+        }))
+    }
+}

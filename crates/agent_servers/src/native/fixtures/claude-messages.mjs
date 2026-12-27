@@ -13,10 +13,16 @@ const endpoint = createServer(async (request, response) => {
     ? messages.flatMap(message => message.content).find(part => part.type === "tool_result" && part.tool_use_id === pending)
     : Array.isArray(output) && output.find(part => part.type === "tool_result");
   const observed = JSON.stringify(result ?? null).includes("indexedFiles");
-  const name = code ? "mcp__luma__luma_code_v1" : "mcp__luma__luma_project_overview_v1";
+  let name = code ? "mcp__luma__luma_code_v1" : "mcp__luma__luma_project_overview_v1";
   const answer = code && pending && !result ? { text: "waiting for matching tool result" }
     : code ? code.reply(tools?.find(tool => tool.name === name)?.input_schema, result?.content)
     : ++calls % 2 === 1 ? { input: {} } : { text: observed ? "count received" : result ? "withheld" : "missing" };
+  if (answer.resource) {
+    name = "mcp__luma__luma_resources_v1";
+    if (!tools.some(tool => tool.name === name && tool.input_schema.properties.action.enum.includes(answer.input.action))) {
+      throw new Error("Missing resource action");
+    }
+  }
   const tool = answer.input !== undefined;
   const id = "toolu_" + randomUUID();
   if (code && (tool || result)) pending = tool ? id : undefined;

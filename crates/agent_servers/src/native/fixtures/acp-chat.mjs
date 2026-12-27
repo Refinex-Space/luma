@@ -5,7 +5,8 @@ import { randomUUID } from "node:crypto";
 const codeTool = process.argv[2] === "code";
 import { readFileSync } from "node:fs";
 const contract = codeTool && JSON.parse(readFileSync(new URL("./code-contract.json", import.meta.url)));
-let editStep = 0, reference, stale, check = 0;
+const resources = codeTool && await import("./resource-contract.mjs");
+let editStep = 0, reference, stale, check = 0, probingResources = false;
 const endpoint = createServer(async (request, response) => {
   if (request.url !== "/v1/chat/completions" || request.method !== "POST") return response.writeHead(404).end();
   const chunks = [];
@@ -16,8 +17,8 @@ const endpoint = createServer(async (request, response) => {
   // 2.6.7 advertises just the namespace, 2.4.4 also lists its methods.
   const namespace = catalog.match(/(?:tools\.|- )(luma[a-f0-9]{12})\b/)?.[1];
   const latest = messages.findLast(message => ["user", "tool"].includes(message.role));
-  const method = codeTool ? "luma_code_v1" : "luma_project_overview_v1";
-  const direct = tools?.find(tool => tool.function.name === namespace + "_" + method);
+  let method = codeTool ? "luma_code_v1" : "luma_project_overview_v1";
+  let direct = tools?.find(tool => tool.function.name === namespace + "_" + method);
   const viaCatalog = namespace && tools?.some(tool => tool.function.name === "execute");
   let probe;
   const call = latest?.role === "user" && (viaCatalog || direct);
@@ -25,7 +26,7 @@ const endpoint = createServer(async (request, response) => {
   if (latest?.role === "tool") {
     const text = String(latest.content);
     if (!codeTool && /"indexedFiles"\s*:\s*3\b/.test(text)) answer = "count received";
-    if (codeTool && /"reference"/.test(text)) {
+    if (codeTool && !probingResources && /"reference"/.test(text)) {
       const data = JSON.parse(text);
       if (typeof data.reference === "string" && /^[0-9a-f-]{36}$/.test(data.reference)) {
         if (data.data?.applied) stale = reference;
@@ -39,9 +40,19 @@ const endpoint = createServer(async (request, response) => {
   }
   if (codeTool && latest?.role === "tool" && stale && editStep === 3) {
     const expected = ["test", "build"].includes(contract[check - 1]?.action) ? "tasks_disabled" : "stale";
-    if (check > 0 && !String(latest.content).includes(expected)) answer = "unexpected response at probe " + check;
+    if (!probingResources && check > 0 && !String(latest.content).includes(expected)) answer = "unexpected response at probe " + check;
     else if (check < contract.length) probe = { ...contract[check++], reference: stale };
-    else answer = "edit received, 20 stale actions and 2 restricted tasks rejected";
+    else {
+      const response = resources.resourceStep(probingResources ? latest.content : undefined);
+      probingResources = Boolean(response.input);
+      if (response.input) {
+        probe = response.input;
+        method = "luma_resources_v1";
+        direct = tools?.find(tool => tool.function.name === namespace + "_" + method);
+      } else {
+        answer = response.text === "resources verified" ? "edit received, 20 stale actions and 2 restricted tasks rejected" : response.text;
+      }
+    }
   }
   response.writeHead(200, { "Content-Type": "text/event-stream" });
   const id = "chatcmpl-" + randomUUID();

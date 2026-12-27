@@ -16,7 +16,6 @@ doctest = false
 test-support = ["project/test-support"]
 
 [dependencies]
-agent.workspace = true
 agent_ui.workspace = true
 anyhow.workspace = true
 credentials_provider.workspace = true
@@ -49,6 +48,7 @@ zed_credentials_provider.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+agent_ui = { workspace = true, features = ["test-support"] }
 credentials_provider = { workspace = true, features = ["test-support"] }
 db = { workspace = true, features = ["test-support"] }
 editor = { workspace = true, features = ["test-support"] }

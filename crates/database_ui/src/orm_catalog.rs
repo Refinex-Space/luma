@@ -135,6 +135,7 @@ mod tests {
             cursors: Default::default(),
             routines: Default::default(),
             catalogs: Default::default(),
+            shares: Vec::new(),
             results: Default::default(),
             selected: None,
             search: None,
