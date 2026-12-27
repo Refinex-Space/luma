@@ -2073,6 +2073,19 @@ impl Pane {
             }
 
             for item_to_close in items_to_close {
+                if let Some(decision) = cx.update(|window, cx| {
+                    item_to_close
+                        .is_dirty(cx)
+                        .then(|| item_to_close.confirm_close(window, cx))
+                        .flatten()
+                })? {
+                    if decision.await {
+                        pane.update_in(cx, |pane, window, cx| {
+                            pane.remove_item(item_to_close.item_id(), false, true, window, cx);
+                        })?;
+                    }
+                    continue;
+                }
                 let mut should_close = true;
                 let mut should_save = true;
                 if save_intent == SaveIntent::Close {

@@ -1208,3 +1208,24 @@ ShowSpringConfiguration	查看 Spring 配置与 Profile 差异
 ShareJavaContextViaMcp	通过 MCP 共享 Java 上下文
 StopSharingJavaContext	停止共享 Java 上下文
 ShowJavaContext	显示 Java 上下文
+CopyWithHeaders	复制选区及表头
+FilterRows	筛选与排序
+EditCell	编辑单元格
+InspectCell	查看单元格内容
+AddRow	添加行
+DuplicateRow	复制为新行
+DeleteRow	标记删除行
+UndoGridChange	撤销表格改动
+ReviewGridChanges	审阅表格改动
+RefreshRows	刷新数据
+StageCell	暂存单元格
+CancelEdit	取消编辑
+ToggleQueryOutput	显示或折叠查询结果
+MaximizeQueryOutput	最大化或还原查询结果
+SearchObjects	搜索数据库对象
+SearchContents	跨表搜索数据
+TestConnection	测试连接
+SaveConnection	保存连接
+FindInTree	在树中定位
+RevealSearchResult	在树中定位搜索结果
+OpenSearchResultInNewTab	在新标签页中打开搜索结果

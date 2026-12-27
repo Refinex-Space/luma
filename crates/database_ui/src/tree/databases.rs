@@ -8,7 +8,7 @@ pub(crate) struct Databases {
     requested: Option<String>,
     generation: Uuid,
     revealed: Option<String>,
-    scroll: gpui::UniformListScrollHandle,
+    pub(super) scroll: gpui::UniformListScrollHandle,
 }
 
 struct LoadFailure {
@@ -31,6 +31,10 @@ pub(crate) struct Branch {
 }
 
 impl Branch {
+    pub(crate) fn loaded(&self) -> bool {
+        self.loaded
+    }
+
     pub(crate) fn loading(&self) -> bool {
         self.pending.is_some()
     }
@@ -361,7 +365,7 @@ impl DatabasePanel {
         }
     }
 
-    fn load_database(
+    pub(super) fn load_database(
         &mut self,
         source: &Source,
         filter: String,
@@ -519,7 +523,10 @@ impl DatabasePanel {
             if branch.connection.page.truncated {
                 rows.push(Row::Truncated);
             }
-            if branch.connection.page.next.is_some() || !branch.back.is_empty() {
+            if branch.connection.page.next.is_some()
+                || !branch.back.is_empty()
+                || !branch.connection.filter.is_empty()
+            {
                 rows.push(Row::Pager);
             }
         }
@@ -538,9 +545,8 @@ impl DatabasePanel {
         rows
     }
 
-    pub(crate) fn database_list(&self, root: &Connection, cx: &Context<Self>) -> impl IntoElement {
+    fn visible_database_rows(&self, root: &Connection) -> (Vec<Source>, Vec<(usize, Row)>) {
         let id = root.session.source().id;
-        let revision = root.revision;
         let mut targets = Vec::new();
         let mut rows = Vec::new();
         let names = root
@@ -572,6 +578,41 @@ impl DatabasePanel {
             );
             targets.push(target);
         }
+        (targets, rows)
+    }
+
+    pub(super) fn database_nodes(&self, root: &Connection) -> Vec<(usize, navigation::Node)> {
+        let (targets, rows) = self.visible_database_rows(root);
+        rows.into_iter()
+            .enumerate()
+            .filter_map(|(index, (target, row))| {
+                let source = targets.get(target)?;
+                let node = match row {
+                    Row::Database => {
+                        navigation::Node::new(source, "DATABASE", &source.database, None)
+                    }
+                    Row::Object(row) => {
+                        self.row_node(&self.database_branch(source)?.connection, row)?
+                    }
+                    Row::Routine(routine) => self.routine_node(source, routine)?,
+                    _ => return None,
+                };
+                Some((index, node))
+            })
+            .collect()
+    }
+
+    pub(super) fn unfold_tables(&mut self, source: &Source) {
+        if let Some(branch) = self.branch_mut(source) {
+            branch.tables_folded = false;
+        }
+    }
+
+    pub(crate) fn database_list(&self, root: &Connection, cx: &Context<Self>) -> impl IntoElement {
+        let id = root.session.source().id;
+        let revision = root.revision;
+        let (targets, rows) = self.visible_database_rows(root);
+        let tree_state = self.databases.get(&id);
         let count = rows.len();
         let mut tree = v_flex().w_full().flex_1().min_h(rems(3.5)).pl(px(14.));
         if count == 0 {
@@ -636,7 +677,13 @@ impl DatabasePanel {
                 else {
                     return None;
                 };
-                routine_row(cx.entity(), source, index, page.rows.get(item)?)
+                routine_row(
+                    &self.navigation,
+                    cx.entity(),
+                    source,
+                    index,
+                    page.rows.get(item)?,
+                )
             }
             Row::Empty | Row::Truncated => {
                 let truncated = matches!(row, Row::Truncated);
@@ -714,6 +761,9 @@ impl DatabasePanel {
             })
         };
         let name = source.database.clone();
+        let node = navigation::Node::new(source, "DATABASE", &name, None);
+        let selected = self.navigation.selected(&node);
+        let label = self.navigation.label(&name);
         let row = ListItem::new(("database", index))
             .height(rems(1.75))
             .indent_level(1)
@@ -723,20 +773,22 @@ impl DatabasePanel {
             .toggle(expanded)
             .always_show_disclosure_icon(true)
             .on_toggle(toggle())
-            .on_click(toggle())
+            .on_click(
+                cx.listener(move |panel, event: &gpui::ClickEvent, window, cx| {
+                    panel.choose_node(node.clone(), window, cx);
+                    if event.click_count() == 2 {
+                        panel.toggle_database(node.source.clone(), window, cx);
+                    }
+                }),
+            )
             .start_slot(
                 Icon::new(IconName::Database)
                     .size(IconSize::Small)
                     .color(if current { Color::Accent } else { Color::Muted }),
             )
-            .child(
-                Label::new(name.clone())
-                    .single_line()
-                    .truncate()
-                    .when(current, |label| {
-                        label.color(Color::Accent).weight(gpui::FontWeight::MEDIUM)
-                    }),
-            )
+            .child(label.single_line().truncate().when(current, |label| {
+                label.color(Color::Accent).weight(gpui::FontWeight::MEDIUM)
+            }))
             .when_some(branch, |row, branch| {
                 if branch.pending.is_some() {
                     row.end_slot(ui::SpinnerLabel::new())
@@ -748,7 +800,10 @@ impl DatabasePanel {
         let target = source.clone();
         let loaded = branch.is_some_and(|branch| branch.loaded);
         right_click_menu(("database-menu", index))
-            .trigger(move |active, _, _| row.toggle_state(active).tooltip(Tooltip::text(name)))
+            .trigger(move |active, _, _| {
+                row.toggle_state(active || selected)
+                    .tooltip(Tooltip::text(name))
+            })
             .menu(move |window, cx| {
                 ContextMenu::build(window, cx, |menu, _, _| {
                     let toggle = {
@@ -782,6 +837,7 @@ impl DatabasePanel {
                                     .icon(IconName::RotateCw)
                                     .handler(move |window, cx| {
                                         panel.update(cx, |panel, cx| {
+                                            panel.preserve_expanded(&target);
                                             panel.refresh_database(&target, window, cx)
                                         });
                                     }),

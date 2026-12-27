@@ -25,7 +25,7 @@ pub(super) fn classify(engine: Engine, sql: &str) -> Result<Risk> {
     // Executable comments and dialect-dependent quoting can change the statement the server sees.
     ensure!(
         sql.len() <= 32 * 1024
-            && !sql.contains([';', '\0', '\\'])
+            && !sql.contains(['\0', '\\'])
             && !sql.contains("--")
             && !sql.contains("/*")
             && !sql.contains("*/")
@@ -36,6 +36,23 @@ pub(super) fn classify(engine: Engine, sql: &str) -> Result<Risk> {
         .tokenize()
         .map_err(|_| anyhow!("Invalid SQL tokens"))?;
     ensure!(tokens.len() <= 1024, "SQL statement too complex");
+    if sql.contains(';') {
+        // Permit delimiters only inside standard string literals. Other quoting
+        // modes and server-dependent escapes remain outside this allowlist.
+        let quoted = tokens
+            .iter()
+            .filter_map(|token| match token {
+                sqlparser::tokenizer::Token::SingleQuotedString(value) => {
+                    Some(value.matches(';').count())
+                }
+                _ => None,
+            })
+            .sum::<usize>();
+        ensure!(
+            quoted == sql.matches(';').count(),
+            "Run one statement at a time"
+        );
+    }
     let statements = Parser::new(dialect)
         .with_recursion_limit(32)
         .with_tokens(tokens)
@@ -308,6 +325,8 @@ mod tests {
         ] {
             for (statement, risk) in [
                 ("SELECT 1;", Risk::Read),
+                ("SELECT '中文; second part';", Risk::Read),
+                ("SELECT 'it''s;still one'", Risk::Read),
                 ("SELECT count(*) FROM books WHERE id IN (1,2)", Risk::Read),
                 ("WITH c AS (SELECT 1 AS x) SELECT * FROM c", Risk::Read),
                 ("EXPLAIN SELECT * FROM books WHERE id = 7", Risk::Read),
@@ -349,6 +368,9 @@ mod tests {
         ] {
             for statement in [
                 "SELECT 1; DELETE FROM books WHERE id = 1",
+                "SELECT 'first;'; DELETE FROM books WHERE id = 1",
+                "SELECT 1;;",
+                "SELECT 'first;'; -- trailing",
                 "SELECT 1 /* comment */",
                 "SELECT 1 /*! INTO OUTFILE '/tmp/file' */",
                 "SELECT * INTO copy FROM books",

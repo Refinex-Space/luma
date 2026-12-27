@@ -383,9 +383,9 @@ async fn database_bridge_opens_real_sqlite_result_and_expires_on_revoke(cx: &mut
             .to_string(),
         "denied"
     );
-    let first_page = submit(&target, reference, "browse", json!({"object":"books"}), cx)
-        .await
-        .expect("one row");
+    let sample = submit(&target, reference, "browse", json!({"object":"books"}), cx);
+    answer(cx, "first", "Share this sample");
+    let first_page = sample.await.expect("one row");
     assert_eq!(
         first_page["untrusted_database_content"]["rows"],
         json!([["1", "first"]])
@@ -413,15 +413,15 @@ async fn database_bridge_opens_real_sqlite_result_and_expires_on_revoke(cx: &mut
     );
     answer(cx, &insert, "Apply once");
     approved.await.expect("page fixture");
-    let first_page = submit(&target, reference, "browse", json!({"object":"books"}), cx)
-        .await
-        .expect("first page");
+    let sample = submit(&target, reference, "browse", json!({"object":"books"}), cx);
+    answer(cx, "first", "Share this sample");
+    let first_page = sample.await.expect("first page");
     assert_eq!(first_page["result_cursor"], 20);
     let page_args =
         json!({"cursor":first_page["result_cursor"], "result_id":first_page["result_id"]});
-    let next = submit(&target, reference, "read_result", page_args.clone(), cx)
-        .await
-        .expect("next page");
+    let sample = submit(&target, reference, "read_result", page_args.clone(), cx);
+    answer(cx, "21", "Share this sample");
+    let next = sample.await.expect("next page");
     assert_eq!(next["untrusted_database_content"]["rows"][0][0], "21");
     assert_eq!(next["result_cursor"], Value::Null);
     assert!(

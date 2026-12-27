@@ -159,7 +159,9 @@ fn checked_operation(source: &Source, op: &Operation) -> Result<(Risk, Option<Re
         | Operation::CallRoutine(_)
         | Operation::Routine(_)
         | Operation::RoutineUses(_)
-        | Operation::Edit { .. } => {
+        | Operation::Edit { .. }
+        | Operation::EditBatch(_)
+        | Operation::SearchObjects { .. } => {
             bail!("Unsupported row edit")
         }
         Operation::Test => Risk::Metadata,
@@ -659,7 +661,9 @@ pub(super) async fn execute_checked(
         | Operation::CallRoutine(_)
         | Operation::Routine(_)
         | Operation::RoutineUses(_)
-        | Operation::Edit { .. } => {
+        | Operation::Edit { .. }
+        | Operation::EditBatch(_)
+        | Operation::SearchObjects { .. } => {
             bail!("Unsupported row edit")
         }
         Operation::Test => run_command(&mut connection, &["PING".into()]).await,

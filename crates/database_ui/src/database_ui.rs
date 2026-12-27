@@ -81,6 +81,20 @@ actions!(
         ToggleFocus,
         /// Adds a data source to the current workspace.
         NewDataSource,
+        /// Searches object names and columns in a connected data source.
+        SearchObjects,
+        /// Reveals the selected database object in the tree.
+        RevealSearchResult,
+        /// Opens the selected database search result in a new tab.
+        OpenSearchResultInNewTab,
+        /// Searches selected SQL table columns for a value.
+        SearchContents,
+        /// Finds a loaded database object without contacting the server.
+        FindInTree,
+        /// Tests the current connection settings.
+        TestConnection,
+        /// Saves the current connection settings.
+        SaveConnection,
     ]
 );
 
@@ -117,6 +131,13 @@ enum Review {
         table: String,
         expected: Page,
     },
+}
+
+fn composing(editor: &Entity<Editor>, cx: &App) -> bool {
+    editor
+        .read(cx)
+        .text_highlights(editor::HighlightKey::InputComposition, cx)
+        .is_some_and(|(_, ranges)| !ranges.is_empty())
 }
 
 fn credentials(_cx: &App) -> std::sync::Arc<dyn credentials_provider::CredentialsProvider> {
@@ -194,6 +215,7 @@ pub struct DatabasePanel {
     shares: Vec<integration::Share>,
     results: std::collections::VecDeque<integration::CachedPage>,
     selected: Option<Uuid>,
+    navigation: tree::Navigation,
     search: Option<Entity<search::Search>>,
     source_filter: Option<Entity<Editor>>,
     form: Option<Form>,
@@ -246,7 +268,8 @@ pub fn add_to_workspace(
         })
         .detach();
     });
-    queries.update(cx, |_, cx| {
+    queries.update(cx, |registry, cx| {
+        registry.restore_split(&storage_key, cx);
         cx.observe(&panel, |registry, panel, cx| registry.prune(&panel, cx))
             .detach();
     });
@@ -289,6 +312,18 @@ pub fn add_to_workspace(
             panel.update(cx, |panel, cx| panel.edit(None, false, window, cx));
         }
     });
+    workspace.register_action(|workspace, _: &SearchObjects, window, cx| {
+        let focus = window.focused(cx);
+        if let Some(panel) = workspace.focus_panel::<DatabasePanel>(window, cx) {
+            panel.update(cx, |panel, cx| panel.show_search(false, focus, window, cx));
+        }
+    });
+    workspace.register_action(|workspace, _: &SearchContents, window, cx| {
+        let focus = window.focused(cx);
+        if let Some(panel) = workspace.focus_panel::<DatabasePanel>(window, cx) {
+            panel.update(cx, |panel, cx| panel.show_search(true, focus, window, cx));
+        }
+    });
 }
 
 impl DatabasePanel {
@@ -316,6 +351,7 @@ impl DatabasePanel {
             shares: Vec::new(),
             results: Default::default(),
             selected: None,
+            navigation: tree::Navigation::default(),
             search: None,
             source_filter: None,
             form: None,
@@ -714,19 +750,7 @@ impl DatabasePanel {
                     if page.truncated || page.next.is_some() {
                         return Err("Incomplete column metadata".into());
                     }
-                    Ok(page
-                        .rows
-                        .into_iter()
-                        .filter_map(|row| {
-                            let mut cells = row.into_iter();
-                            if cells.next()?? != "column" {
-                                return None;
-                            }
-                            let name = cells.next()??;
-                            let definition = cells.next().flatten().unwrap_or_default();
-                            Some((name, definition.chars().take(128).collect()))
-                        })
-                        .collect::<Vec<_>>())
+                    Ok(console::column_definitions(page))
                 })
                 .shared();
             if connection.columns.len() >= 32 {
@@ -929,6 +953,13 @@ impl DatabasePanel {
                     Operation::TableDesign(plan) => plan.preview().to_owned(),
                     Operation::Query(text) => text.clone(),
                     Operation::CallRoutine(call) => call.preview()?,
+                    Operation::EditBatch(batch) => format!(
+                        "{} · {} · {}\n{}",
+                        t("Grid changes"),
+                        batch.object(),
+                        batch.len(),
+                        batch.id()
+                    ),
                     Operation::Edit {
                         object,
                         original,
@@ -953,6 +984,8 @@ impl DatabasePanel {
                 };
                 let origin = if matches!(request.operation(), Operation::TableDesign(_)) {
                     t("Modify table")
+                } else if matches!(request.operation(), Operation::EditBatch(_)) {
+                    t("Grid changes")
                 } else if actor == Actor::User {
                     t("Query Console")
                 } else {
@@ -1049,6 +1082,9 @@ impl DatabasePanel {
     }
 
     fn refresh_source(&mut self, source: &Source, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(current) = self.active_connection(source.id) {
+            self.preserve_expanded(&current.session.source().clone());
+        }
         if let Some(current) = self.active_connection(source.id)
             && current.session.configured_source() == source
             && let Some(branch) = self.database_branch(current.session.source())
@@ -1133,6 +1169,9 @@ impl DatabasePanel {
             cx,
         );
         self.status = Some((t("Loading objects…").into(), Color::Muted));
+        if self.selected != Some(id) {
+            self.navigation.reset();
+        }
         self.selected = Some(id);
         self.refresh = Some(cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
@@ -1236,6 +1275,8 @@ impl DatabasePanel {
         self.catalogs.remove(&id);
         self.revoke_source(id);
         if self.selected == Some(id) {
+            self.navigation.reset();
+            self.search = None;
             self.refresh = None;
             self.status = None;
             self.selected = None;
@@ -1244,12 +1285,47 @@ impl DatabasePanel {
 }
 
 impl DatabasePanel {
-    fn feedback(&self) -> impl IntoElement {
-        div().when_some(
+    fn feedback(&self, cx: &Context<Self>) -> impl IntoElement {
+        h_flex().id("database-feedback").when_some(
             self.status.clone().filter(|_| self.form.is_none()),
             |row, (message, color)| {
-                row.p_2()
-                    .child(Label::new(message).color(color).size(LabelSize::Small))
+                row.px_2()
+                    .py_1()
+                    .gap_1()
+                    .child(
+                        Label::new(message.clone())
+                            .color(color)
+                            .size(LabelSize::Small)
+                            .truncate()
+                            .flex_1(),
+                    )
+                    .tooltip(Tooltip::text(message.clone()))
+                    .when_else(
+                        self.refresh.is_some(),
+                        |row| {
+                            row.child(
+                                Button::new("stop-loading", t("Stop"))
+                                    .label_size(LabelSize::Small)
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        panel.refresh = None;
+                                        panel.status = None;
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                        |row| {
+                            row.child(
+                                IconButton::new("copy-status", IconName::Copy)
+                                    .aria_label(t("Copy status"))
+                                    .tooltip(Tooltip::text(t("Copy status")))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            message.clone(),
+                                        ))
+                                    }),
+                            )
+                        },
+                    )
             },
         )
     }
@@ -1311,7 +1387,13 @@ impl DatabasePanel {
                 .gap_1()
                 .cursor_pointer()
                 .hover(|row| row.bg(cx.theme().colors().element_hover))
-                .when(selected, |row| row.bg(cx.theme().colors().element_selected))
+                .when(selected || self.navigation.selected_source(id), |row| {
+                    row.bg(cx.theme().colors().element_selected)
+                })
+                .when(
+                    selected && connected.is_none() && self.refresh.is_some(),
+                    |row| row.child(ui::SpinnerLabel::new()),
+                )
                 .child(
                     Icon::new(if selected {
                         IconName::ChevronDown
@@ -1334,12 +1416,28 @@ impl DatabasePanel {
                         .truncate()
                         .flex_1(),
                 )
-                .child(
-                    Label::new(source.engine.label())
-                        .color(Color::Muted)
-                        .size(LabelSize::XSmall),
-                )
+                .when(!selected, |row| {
+                    row.child(
+                        Label::new(source.engine.label())
+                            .color(Color::Muted)
+                            .size(LabelSize::XSmall),
+                    )
+                })
+                .when(source.read_only, |row| {
+                    row.child(
+                        div()
+                            .id(("source-read-only", index))
+                            .child(
+                                Icon::new(IconName::Lock)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .tooltip(Tooltip::text(t("Read-only"))),
+                    )
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.navigation.reset();
                     this.refresh = None;
                     this.status = None;
                     if selected {
@@ -1557,7 +1655,9 @@ impl DatabasePanel {
             }
             if let Some(connection) = self.connections.get(&id) {
                 let source = connection.session.source();
-                if let Some(search) = &self.search {
+                if let Some(quick) = self.quick_bar(cx) {
+                    list = list.child(quick);
+                } else if let Some(search) = &self.search {
                     list = list.child(search.clone());
                     if search.read(cx).filtering() {
                         continue;
@@ -1606,6 +1706,11 @@ impl DatabasePanel {
         v_flex()
             .flex_1()
             .min_h_0()
+            .when(
+                self.selected
+                    .is_none_or(|id| !self.connections.contains_key(&id)),
+                |body| body.children(self.quick_bar(cx)),
+            )
             .when_some(self.source_filter.as_ref(), |body, filter| {
                 body.child(h_flex().px_2().pb_1().child(connection::input(filter, cx)))
             })
@@ -1619,7 +1724,7 @@ impl DatabasePanel {
                 )
             })
             .child(list)
-            .child(self.feedback())
+            .child(self.feedback(cx))
     }
 }
 
@@ -1630,19 +1735,67 @@ impl Render for DatabasePanel {
             self.source_filter = None;
         }
         self.sync_search(window, cx);
+        self.finish_reveal(window, cx);
+        self.restore_expanded(window, cx);
         let panel = cx.entity();
         let mut header = h_flex()
             .w_full()
             .px_2()
             .h_9()
             .flex_none()
-            .gap_1()
+            .gap_0p5()
             .child(
                 Label::new(t("Database"))
                     .size(LabelSize::Small)
                     .weight(gpui::FontWeight::SEMIBOLD),
             )
             .child(div().flex_1())
+            .when(self.search.is_some(), |header| {
+                header
+                    .child(
+                        IconButton::new("find-tree", IconName::Crosshair)
+                            .aria_label(t("Find loaded objects"))
+                            .tooltip(Tooltip::for_action_title(
+                                t("Find loaded objects"),
+                                &FindInTree,
+                            ))
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.start_quick(String::new(), window, cx)
+                            })),
+                    )
+                    .child(
+                        IconButton::new("search-objects", IconName::MagnifyingGlass)
+                            .aria_label(t("Search database objects"))
+                            .tooltip(Tooltip::for_action_title(
+                                t("Search database objects"),
+                                &SearchObjects,
+                            ))
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.show_search(false, None, window, cx)
+                            })),
+                    )
+                    .when(
+                        self.selected
+                            .and_then(|id| self.active_connection(id))
+                            .is_some_and(|connection| {
+                                let source = connection.session.source();
+                                source.engine.is_sql() && !source.lists_databases()
+                            }),
+                        |header| {
+                            header.child(
+                                IconButton::new("search-contents", IconName::ListTree)
+                                    .aria_label(t("Find in table contents"))
+                                    .tooltip(Tooltip::for_action_title(
+                                        t("Find in table contents"),
+                                        &SearchContents,
+                                    ))
+                                    .on_click(cx.listener(|panel, _, window, cx| {
+                                        panel.show_search(true, None, window, cx)
+                                    })),
+                            )
+                        },
+                    )
+            })
             .when(self.sources.len() > 1, |header| {
                 header.child(
                     IconButton::new("filter-sources", IconName::Filter)
@@ -1700,7 +1853,7 @@ impl Render for DatabasePanel {
             );
         }
         let body = if self.loading {
-            self.feedback().into_any_element()
+            self.feedback(cx).into_any_element()
         } else if self.sources.is_empty() {
             v_flex()
                 .flex_1()
@@ -1708,7 +1861,7 @@ impl Render for DatabasePanel {
                 .id("database-start")
                 .overflow_y_scroll()
                 .child(connection::empty(cx.entity(), cx))
-                .child(self.feedback())
+                .child(self.feedback(cx))
                 .into_any_element()
         } else {
             self.explorer(cx).into_any_element()
@@ -1718,6 +1871,10 @@ impl Render for DatabasePanel {
             .overflow_hidden()
             .key_context("DatabasePanel")
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::tree_key))
+            .on_action(cx.listener(|panel, _: &FindInTree, window, cx| {
+                panel.start_quick(String::new(), window, cx)
+            }))
             .child(header)
             .child(body)
     }

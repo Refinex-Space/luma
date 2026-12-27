@@ -102,12 +102,12 @@ impl Plan {
                     .await
                     .map_err(|_| Changed)?;
                 self.check(source.engine, page)?;
-                ensure!(session.active(), Changed);
+                ensure!(session.target_is_current(), Changed);
                 let count = sqlx::query(statement)
                     .execute(&mut *$transaction)
                     .await?
                     .rows_affected();
-                if count != self.count || !session.active() {
+                if count != self.count || !session.target_is_current() {
                     $transaction.rollback().await?;
                     bail!(Changed);
                 }
@@ -117,6 +117,7 @@ impl Plan {
         match source.engine {
             Engine::Sqlite => {
                 let mut connection = super::open_sqlite(source, true).await?;
+                super::check_sqlite_target(&mut connection, session).await?;
                 let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
                 apply!(transaction, sqlite_description);
             }

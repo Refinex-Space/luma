@@ -300,8 +300,15 @@ pub(super) fn empty(panel: Entity<DatabasePanel>, cx: &mut App) -> impl IntoElem
     )
 }
 
+#[derive(Default)]
+struct Protection {
+    production: bool,
+    read_only: bool,
+}
+
 pub(super) struct Form {
     draft: Source,
+    inherited: Protection,
     tab: Tab,
     via_ssh: bool,
     cluster: bool,
@@ -322,6 +329,13 @@ pub(super) struct Form {
     group: Entity<Editor>,
     _subscriptions: Vec<Subscription>,
     testing: Option<Task<()>>,
+    probe: Option<Session>,
+}
+
+impl Drop for Form {
+    fn drop(&mut self) {
+        self.stop_test();
+    }
 }
 
 fn field(text: &str, masked: bool, window: &mut Window, cx: &mut App) -> Entity<Editor> {
@@ -358,6 +372,7 @@ fn file_input(path: &Entity<Editor>, prompt: &'static str, cx: &App) -> impl Int
         .child(input(&path, cx))
         .child(
             IconButton::new("file", IconName::FolderOpen)
+                .aria_label(prompt)
                 .tooltip(Tooltip::text(prompt))
                 .on_click(move |_, window, cx| {
                     let select = choose_path(prompt, cx);
@@ -399,6 +414,13 @@ fn row(label: &'static str, widget: impl IntoElement) -> impl IntoElement {
         .child(widget)
 }
 impl Form {
+    fn stop_test(&mut self) {
+        if let Some(session) = self.probe.take() {
+            session.close();
+        }
+        self.testing = None;
+    }
+
     fn show_user(&self) -> bool {
         self.draft.engine != Engine::Redis || self.redis_auth == RedisAuth::Acl
     }
@@ -479,6 +501,11 @@ impl Form {
 
     fn saved(&self, sources: &[Saved], cx: &App) -> Result<(Saved, Option<Zeroizing<String>>)> {
         let source = self.source(cx)?;
+        ensure!(
+            (!self.inherited.read_only || source.read_only)
+                && (!self.inherited.production || source.production),
+            "Review account permissions on the General tab"
+        );
         let group = self.group.read(cx).text(cx).trim().to_string();
         ensure!(group.len() <= 80 && !group.contains("://"), "Invalid group");
         source.validate()?;
@@ -618,6 +645,12 @@ impl DatabasePanel {
         } else {
             RedisAuth::Password
         };
+        // A duplicate gets an independent credential key but must still inherit the
+        // original safeguards until this exact draft is reviewed.
+        let inherited = Protection {
+            production: draft.production,
+            read_only: draft.read_only,
+        };
         if duplicate {
             draft.id = Uuid::new_v4();
             draft.name.push_str(" (2)");
@@ -688,7 +721,7 @@ impl DatabasePanel {
         .into_iter()
         .map(|editor| {
             cx.subscribe(editor, |this, _, event, cx| {
-                if matches!(event, EditorEvent::Edited { .. }) {
+                if matches!(event, EditorEvent::BufferEdited) {
                     this.invalidate(cx);
                 }
             })
@@ -722,6 +755,7 @@ impl DatabasePanel {
             focus.focus(window, cx);
         }
         self.form = Some(Form {
+            inherited,
             tab: Tab::General,
             via_ssh: matches!(draft.route, Route::Ssh { .. }),
             cluster: matches!(draft.route, Route::Cluster { .. }),
@@ -743,6 +777,7 @@ impl DatabasePanel {
             group,
             _subscriptions: subscriptions,
             testing: None,
+            probe: None,
         });
         cx.notify();
     }
@@ -750,10 +785,18 @@ impl DatabasePanel {
     fn invalidate(&mut self, cx: &mut Context<Self>) {
         if let Some(form) = &mut self.form {
             form.dirty = true;
-            form.testing = None;
+            form.stop_test();
         }
         self.status = None;
         cx.notify();
+    }
+
+    fn cancel_test(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.form {
+            form.stop_test();
+            self.status = Some((t("Connection test canceled").into(), Color::Muted));
+            cx.notify();
+        }
     }
 
     pub(super) fn form_key(
@@ -762,21 +805,50 @@ impl DatabasePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(form) = &self.form else {
-            return;
-        };
-        if self.saving {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.number_of_modifiers() == u8::from(modifiers.shift) {
+            let key = match event.keystroke.key.as_str() {
+                "tab" if modifiers.shift => "backtab",
+                key if !modifiers.shift => key,
+                _ => return,
+            };
+            self.form_command(key, window, cx);
+        }
+    }
+
+    fn form_command(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &self.form else { return };
+        if self.saving
+            || [
+                &form.name,
+                &form.host,
+                &form.port,
+                &form.user,
+                &form.password,
+                &form.database,
+                &form.group,
+                &form.bastion,
+                &form.ssh_port,
+                &form.ssh_user,
+                &form.ca_cert,
+                &form.peers,
+            ]
+            .iter()
+            .any(|field| field.focus_handle(cx).is_focused(window) && composing(field, cx))
+        {
             return;
         }
-        let modifiers = event.keystroke.modifiers;
-        match event.keystroke.key.as_str() {
-            "escape" if !modifiers.modified() => {
+        match key {
+            "escape" if form.testing.is_some() => {
+                self.cancel_test(cx);
+            }
+            "escape" => {
                 self.form = None;
                 self.status = None;
                 self.focus.focus(window, cx);
                 cx.notify();
             }
-            "tab" if modifiers.number_of_modifiers() == u8::from(modifiers.shift) => {
+            "tab" | "backtab" => {
                 let mut fields = vec![&form.name];
                 match form.tab {
                     Tab::General if form.draft.engine == Engine::Sqlite => {
@@ -817,7 +889,7 @@ impl DatabasePanel {
                 else {
                     return;
                 };
-                let next = if modifiers.shift {
+                let next = if key == "backtab" {
                     index + fields.len() - 1
                 } else {
                     index + 1
@@ -833,7 +905,7 @@ impl DatabasePanel {
 
     fn use_account_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &self.form else { return };
-        let id = form.draft.id;
+        let draft = form.name.entity_id();
         let confirm = window.prompt(
             PromptLevel::Warning,
             t("Remove legacy protection?"),
@@ -846,8 +918,9 @@ impl DatabasePanel {
                 panel
                     .update(cx, |panel, cx| {
                         if let Some(form) = &mut panel.form
-                            && form.draft.id == id
+                            && form.name.entity_id() == draft
                         {
+                            form.inherited = Protection::default();
                             form.draft.read_only = false;
                             form.draft.production = false;
                             panel.invalidate(cx);
@@ -866,6 +939,9 @@ impl DatabasePanel {
         let Some(form) = &self.form else {
             return;
         };
+        if form.testing.is_some() {
+            return;
+        }
         let (saved, password) = match form.saved(&self.sources, cx) {
             Ok(saved) => saved,
             Err(error) => {
@@ -875,11 +951,9 @@ impl DatabasePanel {
             }
         };
         if test {
-            if form.testing.is_some() {
-                return;
-            }
+            let probe = Session::new(saved.source, Grant::None);
             let task = Self::execute(
-                Session::new(saved.source, Grant::None),
+                probe.clone(),
                 saved.credential,
                 password,
                 Operation::Test,
@@ -890,18 +964,25 @@ impl DatabasePanel {
             );
             self.status = Some((t("Testing connection…").into(), Color::Muted));
             if let Some(form) = &mut self.form {
+                form.probe = Some(probe.clone());
                 form.testing = Some(cx.spawn(async move |this, cx| {
                     let result = task.await;
                     this.update(cx, |this, cx| {
+                        let Some(form) = &mut this.form else { return };
+                        if !form
+                            .probe
+                            .as_ref()
+                            .is_some_and(|session| session.id == probe.id)
+                        {
+                            return;
+                        }
+                        form.stop_test();
                         match result {
                             Ok(_) => {
                                 this.status =
                                     Some((t("Connection successful").into(), Color::Success))
                             }
                             Err(error) => this.error(t(&error.to_string())),
-                        }
-                        if let Some(form) = &mut this.form {
-                            form.testing = None;
                         }
                         cx.notify();
                     })
@@ -942,7 +1023,7 @@ impl DatabasePanel {
             sources.sort_by(|a, b| (&a.group, &a.source.name).cmp(&(&b.group, &b.source.name)));
         }
         if let Some(form) = self.form.as_mut() {
-            form.testing = None;
+            form.stop_test();
         }
         self.disconnect(id);
         self.saving = true;
@@ -1029,7 +1110,7 @@ impl DatabasePanel {
 
     fn connection_fields(&self, form: &Form, cx: &mut Context<Self>) -> impl IntoElement {
         let engine = form.draft.engine;
-        let mut fields = v_flex().w_full().flex_none().gap_3();
+        let mut fields = v_flex().w_full().flex_none().gap_2();
         match form.tab {
             Tab::General => {
                 if engine == Engine::Sqlite {
@@ -1132,7 +1213,7 @@ impl DatabasePanel {
                         ));
                     }
                 }
-                if form.draft.read_only || form.draft.production {
+                if form.inherited.production || form.inherited.read_only {
                     fields = fields.child(row(
                         t("Legacy protection"),
                         Button::new("account-access", t("Use account permissions…")).on_click(
@@ -1144,6 +1225,8 @@ impl DatabasePanel {
                 }
             }
             Tab::Options => {
+                let protected = form.inherited.read_only;
+                let production = form.inherited.production;
                 if engine == Engine::Redis {
                     fields = if form.cluster {
                         fields.child(row(
@@ -1156,6 +1239,58 @@ impl DatabasePanel {
                 }
                 fields = fields
                     .child(labeled(t("Group"), &form.group, cx))
+                    .child(row(
+                        t("Access"),
+                        h_flex()
+                            .gap_3()
+                            .flex_wrap()
+                            .child(
+                                ui::Checkbox::new("read-only", form.draft.read_only.into())
+                                    .label(t("Read-only"))
+                                    .disabled(protected)
+                                    .tooltip(Tooltip::text(if protected {
+                                        t("Review account permissions on the General tab")
+                                    } else {
+                                        t("Block changes through this connection")
+                                    }))
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        if let Some(form) = &mut panel.form
+                                            && !form.inherited.read_only
+                                        {
+                                            form.draft.read_only = !form.draft.read_only;
+                                            panel.invalidate(cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                ui::Checkbox::new("production", form.draft.production.into())
+                                    .label(t("Production"))
+                                    .disabled(production)
+                                    .tooltip(Tooltip::text(if production {
+                                        t("Review account permissions on the General tab")
+                                    } else {
+                                        t("Block changes and Agent access")
+                                    }))
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        if let Some(form) = &mut panel.form
+                                            && !form.inherited.production
+                                        {
+                                            form.draft.production = !form.draft.production;
+                                            panel.invalidate(cx);
+                                        }
+                                    })),
+                            ),
+                    ))
+                    .child(row(
+                        t("Agent"),
+                        Label::new(if form.draft.production {
+                            t("Disabled in production")
+                        } else {
+                            t("Requires a separate session grant")
+                        })
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                    ))
                     .child(row(
                         t("Driver"),
                         h_flex()
@@ -1268,10 +1403,12 @@ impl DatabasePanel {
         let size = window.viewport_size();
         let width = (size.width - px(52.)).clamp(px(360.), px(850.));
         let engine = form.draft.engine;
-        let max_height = if engine == Engine::Sqlite {
-            px(360.)
-        } else {
-            px(508.)
+        let max_height = match (engine, form.tab) {
+            (Engine::Sqlite, Tab::General) if !form.draft.production && !form.draft.read_only => {
+                px(292.)
+            }
+            (Engine::Sqlite, _) => px(364.),
+            _ => px(508.),
         };
         let height = (size.height - px(176.)).clamp(px(270.), max_height);
         let panel = cx.entity();
@@ -1291,7 +1428,8 @@ impl DatabasePanel {
                     .child(
                         PopoverMenu::new("add-to-list")
                             .trigger_with_tooltip(
-                                IconButton::new("new", IconName::Plus),
+                                IconButton::new("new", IconName::Plus)
+                                    .aria_label(t("New data source")),
                                 Tooltip::text(t("New data source")),
                             )
                             .menu(move |window, cx| {
@@ -1411,7 +1549,7 @@ impl DatabasePanel {
             .h_full()
             .px_4()
             .pt_3()
-            .gap_3()
+            .gap_2()
             .child(
                 h_flex()
                     .w_full()
@@ -1439,8 +1577,23 @@ impl DatabasePanel {
                             .child(Label::new(engine.label()).weight(gpui::FontWeight::SEMIBOLD))
                     })
                     .child(div().flex_1())
+                    .when(form.draft.production, |row| {
+                        row.child(
+                            Label::new(t("Production"))
+                                .color(Color::Warning)
+                                .size(LabelSize::Small),
+                        )
+                    })
+                    .when(form.draft.read_only, |row| {
+                        row.child(
+                            Label::new(t("Read-only"))
+                                .color(Color::Muted)
+                                .size(LabelSize::Small),
+                        )
+                    })
                     .child(
                         IconButton::new("close", IconName::Close)
+                            .aria_label(t("Cancel"))
                             .disabled(self.saving)
                             .tooltip(Tooltip::text(t("Cancel")))
                             .on_click(cx.listener(|panel, _, _, cx| {
@@ -1503,9 +1656,36 @@ impl DatabasePanel {
         }
         if let Some((message, color)) = &self.status {
             right = right.child(
-                Label::new(message.clone())
-                    .size(LabelSize::Small)
-                    .color(*color),
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .when(form.testing.is_some(), |row| {
+                        row.child(ui::SpinnerLabel::new())
+                    })
+                    .child(
+                        Label::new(message.clone())
+                            .size(LabelSize::Small)
+                            .color(*color)
+                            .single_line()
+                            .truncate()
+                            .flex_1(),
+                    )
+                    .child(
+                        IconButton::new("copy-connection-status", IconName::Copy)
+                            .icon_size(IconSize::Small)
+                            .aria_label(t("Copy status"))
+                            .tooltip(Tooltip::text(t("Copy status")))
+                            .on_click({
+                                let message = message.clone();
+                                move |_, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        message.clone(),
+                                    ))
+                                }
+                            }),
+                    )
+                    .id("connection-status")
+                    .tooltip(Tooltip::text(message.clone())),
             );
         }
         right = right.child(
@@ -1516,15 +1696,28 @@ impl DatabasePanel {
                 .border_color(cx.theme().colors().border)
                 .py_3()
                 .gap_2()
-                .child(
-                    Button::new("test", t("Test connection"))
-                        .color(Color::Accent)
-                        .start_icon(Icon::new(IconName::BoltOutlined).size(IconSize::Small))
-                        .disabled(blocked || form.testing.is_some() || self.saving)
-                        .on_click(
-                            cx.listener(|panel, _, window, cx| panel.submit(true, window, cx)),
-                        ),
-                )
+                .when(form.testing.is_some(), |row| {
+                    row.child(
+                        Button::new("stop-test", t("Stop test"))
+                            .start_icon(Icon::new(IconName::Stop).size(IconSize::Small))
+                            .on_click(cx.listener(|panel, _, _, cx| panel.cancel_test(cx))),
+                    )
+                })
+                .when(form.testing.is_none(), |row| {
+                    row.child(
+                        Button::new("test", t("Test connection"))
+                            .color(Color::Accent)
+                            .tooltip(Tooltip::for_action_title(
+                                t("Test connection"),
+                                &TestConnection,
+                            ))
+                            .start_icon(Icon::new(IconName::BoltOutlined).size(IconSize::Small))
+                            .disabled(blocked || form.testing.is_some() || self.saving)
+                            .on_click(
+                                cx.listener(|panel, _, window, cx| panel.submit(true, window, cx)),
+                            ),
+                    )
+                })
                 .child(div().flex_1())
                 .child(
                     Button::new("cancel", t("Cancel"))
@@ -1539,6 +1732,7 @@ impl DatabasePanel {
                 .child(
                     Button::new("save", t("Save"))
                         .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                        .tooltip(Tooltip::for_action_title(t("Save"), &SaveConnection))
                         .disabled(blocked || self.saving || form.testing.is_some())
                         .on_click(
                             cx.listener(|panel, _, window, cx| panel.submit(false, window, cx)),
@@ -1547,6 +1741,36 @@ impl DatabasePanel {
         );
         h_flex()
             .key_context("DatabaseConnection")
+            .capture_action(
+                cx.listener(|panel, _: &editor::actions::Cancel, window, cx| {
+                    panel.form_command("escape", window, cx)
+                }),
+            )
+            .capture_action(cx.listener(|panel, _: &editor::actions::Tab, window, cx| {
+                panel.form_command("tab", window, cx)
+            }))
+            .capture_action(
+                cx.listener(|panel, _: &editor::actions::Backtab, window, cx| {
+                    panel.form_command("backtab", window, cx)
+                }),
+            )
+            .capture_action(cx.listener(|panel, _: &menu::Cancel, window, cx| {
+                panel.form_command("escape", window, cx)
+            }))
+            .capture_action(cx.listener(|panel, _: &menu::SelectNext, window, cx| {
+                panel.form_command("tab", window, cx)
+            }))
+            .capture_action(cx.listener(|panel, _: &menu::SelectPrevious, window, cx| {
+                panel.form_command("backtab", window, cx)
+            }))
+            .on_action(
+                cx.listener(|panel, _: &TestConnection, window, cx| panel.submit(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|panel, _: &SaveConnection, window, cx| {
+                    panel.submit(false, window, cx)
+                }),
+            )
             .w(width)
             .h(height)
             .elevation_2(cx)
@@ -1560,7 +1784,7 @@ impl DatabasePanel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use gpui::TestAppContext;
     use settings::SettingsStore;
@@ -1582,7 +1806,7 @@ mod tests {
         }
     }
 
-    async fn setup(
+    pub(crate) async fn setup(
         cx: &mut TestAppContext,
     ) -> (
         Entity<Workspace>,
@@ -1757,6 +1981,116 @@ mod tests {
             assert!(!draft.production && !draft.read_only);
             assert!(panel.sources.first().expect("saved").source.production);
         });
+    }
+
+    #[gpui::test]
+    async fn search_duplicate_preserves_protection_until_confirmed(cx: &mut TestAppContext) {
+        let (_workspace, panel, cx) = setup(cx).await;
+        panel.update_in(cx, |panel, window, cx| {
+            panel.create(Engine::Mysql, window, cx);
+            let mut source = panel.form.as_ref().expect("initial").draft.clone();
+            source.name = "protected".into();
+            source.user = "reader".into();
+            source.production = true;
+            source.read_only = true;
+            let saved = Saved {
+                source,
+                credential: true,
+                group: String::new(),
+            };
+            panel.sources.push(saved.clone());
+            panel.show_form(Some(saved.clone()), true, window, cx);
+            let copy = panel.form.as_mut().expect("duplicate");
+            assert_ne!(copy.draft.id, saved.source.id);
+            let (duplicate, secret) = copy.saved(&panel.sources, cx).expect("protected copy");
+            assert!(duplicate.source.production && duplicate.source.read_only);
+            assert!(!duplicate.credential && secret.is_none());
+            for (production, read_only) in [(false, true), (true, false), (false, false)] {
+                copy.draft.production = production;
+                copy.draft.read_only = read_only;
+                assert!(
+                    copy.saved(&panel.sources, cx).is_err(),
+                    "a copy must retain protection until reviewed"
+                );
+            }
+            copy.draft.production = true;
+            copy.draft.read_only = true;
+            panel.use_account_permissions(window, cx);
+        });
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        panel.update_in(cx, |panel, window, cx| {
+            let form = panel.form.as_ref().expect("copy");
+            assert!(form.draft.production && form.draft.read_only);
+            panel.use_account_permissions(window, cx);
+        });
+        cx.simulate_prompt_answer("Use account permissions");
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            let form = panel.form.as_ref().expect("copy");
+            let (saved, _) = form.saved(&panel.sources, cx).expect("reviewed copy");
+            assert!(!saved.source.production && !saved.source.read_only);
+            let original = panel.sources.first().expect("original");
+            assert!(original.source.production && original.source.read_only);
+        });
+    }
+
+    #[gpui::test]
+    async fn search_connection_dialog_escape_cancels_test_before_dismissal(
+        cx: &mut TestAppContext,
+    ) {
+        let (_workspace, panel, cx) = setup(cx).await;
+        cx.cx.update(|cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("escape", editor::actions::Cancel, Some("Editor")),
+                gpui::KeyBinding::new("tab", editor::actions::Tab, Some("Editor")),
+                gpui::KeyBinding::new("shift-tab", editor::actions::Backtab, Some("Editor")),
+            ])
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            panel.create(Engine::Sqlite, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        panel.update_in(cx, |panel, window, cx| {
+            assert!(
+                panel
+                    .form
+                    .as_ref()
+                    .expect("draft")
+                    .database
+                    .focus_handle(cx)
+                    .is_focused(window)
+            )
+        });
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        panel.update_in(cx, |panel, window, cx| {
+            panel
+                .form
+                .as_ref()
+                .expect("dialog")
+                .name
+                .update(cx, |editor, cx| {
+                    editor.set_text("unsaved", window, cx);
+                });
+        });
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| {
+            panel.form.as_mut().expect("dialog").testing =
+                Some(cx.spawn(async |_, _| futures::future::pending().await));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            let form = panel.form.as_ref().expect("keep the dialog open");
+            assert!(form.testing.is_none());
+            assert_eq!(form.name.read(cx).text(cx), "unsaved");
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(panel.read_with(cx, |panel, _| panel.form.is_none()));
     }
 
     #[gpui::test]

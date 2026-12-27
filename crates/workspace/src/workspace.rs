@@ -4191,6 +4191,19 @@ impl Workspace {
         let project = self.project.clone();
         cx.spawn_in(window, async move |workspace, cx| {
             let dirty_items = if save_intent == SaveIntent::Close && !dirty_items.is_empty() {
+                let mut files = Vec::new();
+                for (pane, item) in dirty_items {
+                    if let Some(decision) =
+                        cx.update(|window, cx| item.confirm_close(window, cx))?
+                    {
+                        if !decision.await {
+                            return Ok(false);
+                        }
+                    } else {
+                        files.push((pane, item));
+                    }
+                }
+                let dirty_items = files;
                 let mut serialize_tasks = Vec::new();
                 let mut remaining_dirty_items = Vec::new();
                 if allow_hot_exit_serialization {

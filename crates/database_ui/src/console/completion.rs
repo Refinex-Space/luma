@@ -13,12 +13,48 @@ use uuid::Uuid;
 
 pub(super) type Columns = BTreeMap<String, Vec<(String, String)>>;
 
+pub(crate) fn column_definitions(page: Page) -> Vec<(String, String)> {
+    // Metadata rows can arrive in a different order on each driver. Match the
+    // exact identifier and keep comments out of inserted SQL.
+    let mut fields = Vec::new();
+    let mut comments = BTreeMap::new();
+    for row in page.rows {
+        let mut cells = row.into_iter();
+        let (Some(Some(kind)), Some(Some(name))) = (cells.next(), cells.next()) else {
+            continue;
+        };
+        let text = cells.next().flatten().unwrap_or_default();
+        let label: String = text
+            .chars()
+            .filter(|ch| {
+                !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+            })
+            .take(128)
+            .collect();
+        match kind.as_str() {
+            "column" => fields.push((name, label)),
+            "column comment" if !label.is_empty() => {
+                comments.insert(name, label);
+            }
+            _ => {}
+        }
+    }
+    for (name, definition) in &mut fields {
+        if let Some(comment) = comments.remove(name) {
+            definition.push_str(" · ");
+            definition.push_str(&comment);
+        }
+    }
+    fields
+}
+
 #[derive(Clone)]
 pub(super) struct SqlProvider {
     panel: Entity<DatabasePanel>,
     source: Source,
     session_id: Option<Uuid>,
     object: Option<String>,
+    owner: std::rc::Weak<()>,
 }
 
 pub(super) struct Catalog {
@@ -34,6 +70,11 @@ impl SqlProvider {
             source: console.source.clone(),
             session_id: console.binding.as_deref().copied(),
             object: console.object.clone(),
+            owner: console
+                .sql
+                .as_ref()
+                .map(|sql| Rc::downgrade(&sql.completion_owner))
+                .unwrap_or_default(),
         }
     }
 
@@ -134,7 +175,10 @@ impl SqlProvider {
     }
     pub(super) fn revision(&self, cx: &App) -> Option<(Uuid, Uuid)> {
         let connection = self.panel.read(cx).connection_for(&self.source)?;
-        if self.session_id != Some(connection.session.id) || self.source.lists_databases() {
+        if self.owner.strong_count() == 0
+            || self.session_id != Some(connection.session.id)
+            || self.source.lists_databases()
+        {
             return None;
         }
         (connection.session.active() && connection.session.source() == &self.source)
@@ -225,7 +269,8 @@ impl CompletionProvider for SqlProvider {
                 })
                 .await;
             editor.update(cx, |editor, cx| {
-                if provider.revision(cx) != revision
+                if provider.owner.strong_count() == 0
+                    || provider.revision(cx) != revision
                     || buffer.read(cx).len() != sql.len()
                     || buffer.read(cx).text() != sql
                     || editor
@@ -541,9 +586,13 @@ fn candidates(
 }
 
 impl Console {
-    pub(super) fn install_completions(&self, cx: &mut Context<Self>) {
+    pub(super) fn install_completions(&mut self, cx: &mut Context<Self>) {
         if !self.source.engine.is_sql() {
             return;
+        }
+        if let Some(sql) = &mut self.sql {
+            // A different console may keep the previous session alive after a target switch.
+            sql.completion_owner = Rc::new(());
         }
         let provider = Rc::new(SqlProvider::new(self));
         self.editor.update(cx, |editor, _| {
@@ -556,6 +605,31 @@ impl Console {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comments_are_only_labels_and_keep_case_sensitive_column_identity() {
+        let mut page = Page::new(&["kind", "name", "definition"]);
+        for (kind, name, text) in [
+            ("column comment", "A", "总计\n\u{202e}units"),
+            ("column", "a", "TEXT"),
+            ("index", "a", "index definition"),
+            ("column", "A", "INTEGER"),
+        ] {
+            page.push(vec![
+                Some(kind.into()),
+                Some(name.into()),
+                Some(text.into()),
+            ]);
+        }
+        let fields = column_definitions(page);
+        assert_eq!(
+            fields,
+            vec![
+                ("a".into(), "TEXT".into()),
+                ("A".into(), "INTEGER · 总计units".into())
+            ]
+        );
+    }
 
     fn complete(sql: &str, offset: usize) -> anyhow::Result<Vec<Choice>> {
         let engine = Engine::Sqlite;

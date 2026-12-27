@@ -179,6 +179,7 @@ impl Stream {
         match endpoint.source.engine {
             Engine::Sqlite => {
                 let mut connection = open_sqlite(&endpoint.source, false).await?;
+                super::check_sqlite_target(&mut connection, &self.session).await?;
                 let alive = Arc::downgrade(&self.cancel);
                 let session = self.session.clone();
                 connection
@@ -354,7 +355,7 @@ impl Request {
         };
         drop(permit);
         match result {
-            Ok(count) if self.session.active() && !cancel.load(Ordering::Acquire) => {
+            Ok(count) if self.session.target_is_current() && !cancel.load(Ordering::Acquire) => {
                 self.record("export-read-complete").await?;
                 Ok(ExportReceipt {
                     request: self,

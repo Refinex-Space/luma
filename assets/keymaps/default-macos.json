@@ -704,6 +704,118 @@
     },
   },
   {
+    "context": "DatabaseConnection > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "tab": "menu::SelectNext",
+      "shift-tab": "menu::SelectPrevious"
+    }
+  },
+  {
+    "context": "DatabaseObjectSearch > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext"
+    }
+  },
+  {
+    "context": "DatabaseTreeFilter > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext"
+    }
+  },
+  {
+    "context": "DatabaseContentSearch > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext"
+    }
+  },
+  {
+    "context": "DatabasePageFind > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::SelectNext",
+      "shift-enter": "menu::SelectPrevious"
+    }
+  },
+  {
+    "context": "DatabaseClauses > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+      "tab": "menu::SelectNext",
+      "shift-tab": "menu::SelectPrevious"
+    }
+  },
+  {
+    "context": "DatabaseValue > Editor",
+    "bindings": {
+      "escape": "menu::Cancel"
+    }
+  },
+  {
+    "context": "DatabaseObjectSearch",
+    "bindings": {
+      "alt-enter": "database::RevealSearchResult",
+      "cmd-enter": "database::OpenSearchResultInNewTab"
+    }
+  },
+  {
+    "context": "DatabaseConnection",
+    "bindings": {
+      "cmd-enter": "database::TestConnection",
+      "cmd-s": "database::SaveConnection"
+    }
+  },
+  {
+    "context": "DatabasePanel && !Editor",
+    "bindings": {
+      "cmd-f": "database::FindInTree"
+    }
+  },
+  {
+    "context": "DatabaseConsole",
+    "bindings": {
+      "cmd-k j": "database::ToggleQueryOutput",
+      "cmd-k shift-j": "database::MaximizeQueryOutput",
+      "cmd-.": "database::StopQuery"
+    }
+  },
+  {
+    "context": "DatabaseGrid && !Editor",
+    "bindings": {
+      "cmd-c": "editor::Copy",
+      "cmd-v": "editor::Paste",
+      "cmd-a": "editor::SelectAll",
+      "cmd-f": "database::FindInPage",
+      "cmd-shift-c": "database::CopyWithHeaders",
+      "cmd-alt-f": "database::FilterRows",
+      "f2": "database::EditCell",
+      "space": "database::InspectCell",
+      "cmd-n": "database::AddRow",
+      "cmd-d": "database::DuplicateRow",
+      "cmd-backspace": "database::DeleteRow",
+      "cmd-z": "database::UndoGridChange",
+      "cmd-enter": "database::ReviewGridChanges",
+      "cmd-r": "database::RefreshRows"
+    }
+  },
+  {
+    "context": "DatabaseGridEdit > Editor",
+    "bindings": {
+      "enter": "database::StageCell",
+      "escape": "database::CancelEdit"
+    }
+  },
+  {
     "context": "DatabaseConsole > Editor",
     "bindings": {
       "cmd-shift-enter": "database::RunScript",
@@ -719,6 +831,8 @@
     "use_key_equivalents": true,
     "bindings": {
       "cmd-k d": "database::ToggleFocus",
+      "cmd-k o": "database::SearchObjects",
+      "cmd-k g": "database::SearchContents",
       "cmd-o": "workspace::Open",
       "alt-/": "which_key::ShowPendingBindings",
       // Move focus between the major regions of the window (editor, open

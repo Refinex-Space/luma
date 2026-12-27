@@ -21,8 +21,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
-    collect_page, headers, mysql_cell, open_mysql, open_postgres, open_sqlite, postgres_cell,
-    quote, sqlite_cell,
+    check_sqlite_target, collect_page, headers, mysql_cell, open_mysql, open_postgres, open_sqlite,
+    postgres_cell, quote, sqlite_cell,
 };
 use crate::{
     Actor, CAPACITY, Engine, MAX_CELL, Operation, Page, Request, Risk, Session, Source, audit,
@@ -132,7 +132,7 @@ pub fn sql_statement_ranges(engine: Engine, sql: &str) -> Result<Vec<Range<usize
         _ => bail!("SQL dialect unavailable"),
     };
     ensure!(
-        sql.len() <= MAX_CELL && !sql.contains("/*!"),
+        sql.len() <= MAX_CELL && !sql.contains("/*!") && !sql.to_ascii_uppercase().contains("/*M!"),
         "Invalid or oversized SQL script"
     );
     let tokens = Tokenizer::new(dialect, sql)
@@ -145,6 +145,23 @@ pub fn sql_statement_ranges(engine: Engine, sql: &str) -> Result<Vec<Range<usize
                 .any(|entry| matches!(entry.token, Token::CopyData { .. })),
         "Invalid or oversized SQL script"
     );
+    if matches!(engine, Engine::Mysql | Engine::Mariadb) {
+        // DELIMITER is a client command. Sending any prefix before recognizing
+        // it can commit writes from a routine body as individual statements.
+        let mut start = true;
+        for entry in &tokens {
+            if matches!(entry.token, Token::Whitespace(_)) {
+                continue;
+            }
+            ensure!(
+                !(start
+                    && matches!(&entry.token, Token::Word(word) if word.quote_style.is_none()
+                    && word.value.eq_ignore_ascii_case("delimiter"))),
+                "Select one statement to run"
+            );
+            start = entry.token == Token::SemiColon;
+        }
+    }
     let mut delimiters = tokens
         .iter()
         .filter(|entry| entry.token == Token::SemiColon)
@@ -286,7 +303,9 @@ pub(super) async fn transactional_mysql(
 }
 
 impl Driver {
-    async fn open(source: &Source, secret: &str, write: bool, manual: bool) -> Result<Self> {
+    async fn open(session: &Session, secret: &str, write: bool, manual: bool) -> Result<Self> {
+        ensure!(session.target_is_current(), "Database session closed");
+        let source = session.source();
         let route = crate::transport::open(source).await?;
         let connection = match source.engine {
             Engine::Sqlite => Connection::Sqlite(open_sqlite(source, write).await?),
@@ -310,6 +329,7 @@ impl Driver {
             connection,
             _endpoint: route,
         };
+        link.check_target(session).await?;
         if manual || !write {
             let statement = if source.engine == Engine::Sqlite {
                 "BEGIN"
@@ -321,6 +341,14 @@ impl Driver {
             link.control(statement).await?;
         }
         Ok(link)
+    }
+
+    async fn check_target(&mut self, session: &Session) -> Result<()> {
+        ensure!(session.active(), "Database session closed");
+        if let Connection::Sqlite(connection) = &mut self.connection {
+            check_sqlite_target(connection, session).await?;
+        }
+        Ok(())
     }
 
     async fn control(&mut self, statement: &'static str) -> Result<()> {
@@ -339,7 +367,7 @@ impl Driver {
         Ok(())
     }
 
-    async fn target(&mut self) -> Result<Target> {
+    async fn target(&mut self, console: &SqlConsole) -> Result<Target> {
         Ok(match &mut self.connection {
             Connection::Sqlite(connection) => {
                 let cancel = Arc::new(AtomicBool::new(false));
@@ -357,10 +385,11 @@ impl Driver {
                 Target::Sqlite(cancel)
             }
             Connection::Postgres(connection) => {
-                let (pid, name) =
-                    sqlx::query_as("SELECT pg_backend_pid(), current_setting('application_name')")
+                let (pid, name, schema) =
+                    sqlx::query_as("SELECT pg_backend_pid(), current_setting('application_name'), current_schema()::text")
                         .fetch_one(connection)
                         .await?;
+                console.0.schema.send_replace(schema);
                 Target::Postgres(pid, name)
             }
             Connection::Mysql(connection) => {
@@ -423,7 +452,10 @@ impl Driver {
             }};
         }
         match &mut self.connection {
-            Connection::Sqlite(connection) => run!(connection, sqlite_cell),
+            Connection::Sqlite(connection) => {
+                check_sqlite_target(connection, &request.session).await?;
+                run!(connection, sqlite_cell)
+            }
             Connection::Postgres(connection) => run!(connection, postgres_cell),
             Connection::Mysql(connection) => {
                 if manual && request.risk.changes() {
@@ -471,6 +503,8 @@ struct Control {
     transaction: Mutex<Option<OpenTransaction>>,
     state: AtomicU8,
     cancel: watch::Sender<bool>,
+    schema: watch::Sender<Option<String>>,
+    pending: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -482,6 +516,8 @@ impl Default for SqlConsole {
             transaction: Mutex::new(None),
             state: AtomicU8::new(AUTO),
             cancel: watch::channel(false).0,
+            schema: watch::channel(None).0,
+            pending: AtomicBool::new(false),
         }))
     }
 }
@@ -492,6 +528,15 @@ impl SqlConsole {
     }
     pub fn interrupted(&self) -> bool {
         self.0.state.load(Ordering::Acquire) >= INTERRUPTED
+    }
+    pub fn rolled_back_on_expiry(&self) -> bool {
+        self.0.state.load(Ordering::Acquire) == EXPIRED_ROLLED_BACK
+    }
+    pub fn pending_changes(&self) -> bool {
+        self.manual() && !self.interrupted() && self.0.pending.load(Ordering::Acquire)
+    }
+    pub fn last_schema(&self) -> Option<String> {
+        self.0.schema.borrow().clone()
     }
     pub fn reset_cancel(&self) {
         self.0.cancel.send_replace(false);
@@ -511,7 +556,7 @@ impl SqlConsole {
     ) -> Result<()> {
         session.source.validate()?;
         ensure!(
-            session.source.engine.is_sql() && session.active(),
+            session.source.engine.is_sql() && session.target_is_current(),
             "Database session closed"
         );
         let mut slot = self
@@ -537,7 +582,7 @@ impl SqlConsole {
         let driver = tokio::time::timeout(
             Duration::from_secs(10),
             Driver::open(
-                &session.source,
+                &session,
                 &secret,
                 !session.source.read_only && !session.source.production,
                 true,
@@ -546,7 +591,7 @@ impl SqlConsole {
         .await
         .map_err(|_| anyhow!("Transaction connection timed out"))?
         .map_err(|_| anyhow!("Cannot start database transaction"))?;
-        ensure!(session.active(), "Database session closed");
+        ensure!(session.target_is_current(), "Database session closed");
         let transaction = OpenTransaction {
             session,
             id,
@@ -557,6 +602,7 @@ impl SqlConsole {
         };
         transaction.record("transaction-open").await?;
         *slot = Some(transaction);
+        self.0.pending.store(false, Ordering::Release);
         self.0.state.store(MANUAL, Ordering::Release);
         // The final console handle can vanish with a pending transaction. Keep
         // the driver alive until this task has attempted rollback and audited it.
@@ -571,7 +617,7 @@ impl SqlConsole {
                     return;
                 };
                 if Arc::strong_count(&control) == 1
-                    || !open.session.active()
+                    || !open.session.target_is_current()
                     || open.last_used.elapsed() >= Duration::from_secs(180)
                 {
                     control.state.store(INTERRUPTED, Ordering::Release);
@@ -622,9 +668,13 @@ impl SqlConsole {
             "rollback-requested"
         })
         .await?;
-        ensure!(!commit || open.session.active(), CLOSED);
+        if commit && open.driver.check_target(&open.session).await.is_err() {
+            self.0.state.store(INTERRUPTED, Ordering::Release);
+            open.record("commit-target-changed").await?;
+            bail!(CLOSED);
+        }
         let mut open = slot.take().ok_or_else(|| anyhow!(CLOSED))?;
-        self.0.state.store(AUTO, Ordering::Release);
+        let control = self.0.clone();
         tokio::spawn(async move {
             let confirmed = matches!(
                 tokio::time::timeout(
@@ -642,7 +692,9 @@ impl SqlConsole {
             } else {
                 "rolled-back"
             };
-            open.record(status).await?;
+            let recorded = open.record(status).await;
+            control.state.store(AUTO, Ordering::Release);
+            recorded.map_err(|_| anyhow!(UNKNOWN))?;
             ensure!(confirmed, UNKNOWN);
             Ok(())
         })
@@ -685,7 +737,7 @@ impl Request {
     }
 
     async fn dispatch_console(
-        self,
+        mut self,
         secret: Zeroizing<String>,
         console: SqlConsole,
     ) -> Result<Page> {
@@ -707,6 +759,7 @@ impl Request {
                 self.record("transaction-unavailable").await?;
                 bail!(CLOSED);
             }
+            self.transaction = slot.as_ref().map(|open| open.id);
             if self.risk == Risk::Schema {
                 self.record("transaction-ddl-denied").await?;
                 bail!("End the transaction before running a schema change");
@@ -732,10 +785,10 @@ impl Request {
                 &mut open.driver
             } else {
                 transient =
-                    Driver::open(&self.session.source, &secret, self.risk.changes(), false).await?;
+                    Driver::open(&self.session, &secret, self.risk.changes(), false).await?;
                 &mut transient
             };
-            let target = link.target().await?;
+            let target = link.target(&console).await?;
             self.session.check(self.actor, self.risk)?;
             let mut cancel = console.0.cancel.subscribe();
             let query = link.query(&self, &target, manual, &console);
@@ -761,6 +814,8 @@ impl Request {
             open.last_used = Instant::now();
             if !matches!(&result, Ok(Ok(_))) {
                 console.0.state.store(INTERRUPTED, Ordering::Release);
+            } else if self.risk.changes() {
+                console.0.pending.store(true, Ordering::Release);
             }
         }
         if console.cancelled() && !matches!(&result, Ok(Ok(_))) {
@@ -784,6 +839,107 @@ impl Request {
 pub(super) mod tests {
     use super::*;
     use crate::Grant;
+
+    // Two of the three global transaction permits are needed by the interleaving
+    // test. Keep the multi-driver exercise from exhausting the remaining permit.
+    static TRANSACTION_TESTS: Mutex<()> = Mutex::const_new(());
+
+    #[test]
+    fn rejects_client_delimiters_before_dispatching_the_script() {
+        for engine in [Engine::Mysql, Engine::Mariadb] {
+            assert!(sql_statement_ranges(engine, "SELECT 1;\nDELIMITER //\nSELECT 2//").is_err());
+            assert!(sql_statement_ranges(engine, "SELECT 'DELIMITER //'; SELECT 2").is_ok());
+            assert!(sql_statement_ranges(engine, "SELECT 1 /*M! ; SELECT 2 */").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn transaction_dispatch_and_result_identify_the_owning_console() -> Result<()> {
+        let _lock = TRANSACTION_TESTS.lock().await;
+        let folder = tempfile::tempdir()?;
+        let file = tempfile::NamedTempFile::new_in(folder.path())?;
+        let source = Source {
+            id: Uuid::new_v4(),
+            name: "transaction fixture".into(),
+            engine: Engine::Sqlite,
+            route: Default::default(),
+            host: String::new(),
+            port: 0,
+            user: String::new(),
+            database: file.path().to_string_lossy().into_owned(),
+            tls: false.into(),
+            ca_cert: String::new(),
+            read_only: false,
+            production: false,
+        };
+        let path = folder.path().join("consoles.log");
+        let session = Session::new(source, Grant::None);
+        let first = SqlConsole::default();
+        let second = SqlConsole::default();
+        let secret = Zeroizing::new(String::new());
+        first
+            .begin(session.clone(), secret.clone(), path.clone())
+            .await?;
+        second
+            .begin(session.clone(), secret.clone(), path.clone())
+            .await?;
+        for console in [&first, &second] {
+            let request = Request::prepare(
+                session.clone(),
+                Actor::User,
+                Operation::Query("SELECT 1234".into()),
+                path.clone(),
+            )
+            .await?;
+            let transaction = console
+                .0
+                .transaction
+                .lock()
+                .await
+                .as_ref()
+                .expect("open transaction")
+                .id;
+            let id = request.id;
+            request
+                .execute_console(secret.clone(), false, console.clone())
+                .await?;
+            let log = tokio::fs::read_to_string(&path).await?;
+            for status in ["dispatch", "succeeded"] {
+                assert!(log.lines().any(|line| line.contains(&id.to_string())
+                    && line.contains(&format!("{status}\ttransaction={transaction}"))));
+            }
+            assert!(!log.contains("SELECT"));
+        }
+        first.finish(true).await?;
+        second.finish(false).await?;
+        first
+            .begin(session.clone(), secret.clone(), path.clone())
+            .await?;
+        let pending = Request::prepare(
+            session.clone(),
+            Actor::User,
+            Operation::Query("CREATE TABLE stale_marker(id INTEGER)".into()),
+            path.clone(),
+        )
+        .await?;
+        std::fs::rename(file.path(), folder.path().join("original.sqlite"))?;
+        std::fs::File::create_new(file.path())?;
+        assert!(
+            pending
+                .execute_console(secret.clone(), true, second.clone())
+                .await
+                .is_err()
+        );
+        assert!(first.finish(true).await.is_err());
+        first.finish(false).await?;
+        assert!(second.begin(session, secret, path).await.is_err());
+        assert_eq!(std::fs::metadata(file.path())?.len(), 0);
+        assert_eq!(
+            std::fs::metadata(folder.path().join("original.sqlite"))?.len(),
+            0
+        );
+        Ok(())
+    }
 
     #[test]
     fn script_boundaries_preserve_utf8_and_quoted_semicolons() -> Result<()> {
@@ -866,8 +1022,7 @@ pub(super) mod tests {
     }
 
     pub(crate) async fn exercise(source: &Source, secret: &str) -> Result<()> {
-        static RUN: Mutex<()> = Mutex::const_new(());
-        let _lock = RUN.lock().await;
+        let _lock = TRANSACTION_TESTS.lock().await;
         let folder = tempfile::tempdir()?;
         let audit = folder.path().join("audit.log");
         let session = Session::new(source.clone(), Grant::Data);
@@ -907,6 +1062,7 @@ pub(super) mod tests {
         assert!(run(insert.clone(), false).await.is_err());
         assert!(run(format!("DROP TABLE {table}"), true).await.is_err());
         assert_eq!(run(insert.clone(), true).await?.affected, 1);
+        assert!(controller.pending_changes());
         assert_eq!(
             run(read.clone(), false).await?.rows,
             vec![vec![Some("1".into())]]
@@ -931,6 +1087,7 @@ pub(super) mod tests {
                 .is_err()
         );
         controller.finish(false).await?;
+        assert!(!controller.pending_changes());
         assert_eq!(
             run(read.clone(), false).await?.rows,
             vec![vec![Some("0".into())]]

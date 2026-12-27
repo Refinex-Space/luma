@@ -1,6 +1,6 @@
 use super::{export::Rejected, quote};
 use crate::{Engine, MAX_CELL, MAX_ROWS, Operation, Page, Request, Session};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use sha2::{Digest as _, Sha256};
 use sqlx::Executor as _;
 use std::collections::HashMap;
@@ -107,6 +107,7 @@ pub struct Origin {
     pub(super) object: String,
     pub(super) view: TableView,
     schema: [u8; 32],
+    metadata: Vec<(String, bool, bool)>,
 }
 
 impl std::fmt::Debug for Origin {
@@ -116,6 +117,13 @@ impl std::fmt::Debug for Origin {
 }
 
 impl Origin {
+    /// The type and key roles follow the SELECT ordinal, including duplicate labels.
+    pub fn column_metadata(&self, column: usize) -> Option<(&str, bool, bool)> {
+        self.metadata
+            .get(column)
+            .map(|(kind, primary, foreign)| (kind.as_str(), *primary, *foreign))
+    }
+
     pub(super) fn check(session: &Session, operation: &Operation, page: &Page) -> Result<()> {
         match (&page.table_origin, &page.table_view) {
             (None, None)
@@ -137,9 +145,36 @@ impl Origin {
         }
     }
 
+    pub(super) fn same_relation(&self, other: &Self) -> bool {
+        self.session == other.session
+            && self.active.ptr_eq(&other.active)
+            && self.object == other.object
+            && self.view == other.view
+            && self.schema == other.schema
+    }
+
     pub(super) fn check_schema(&self, plan: &Plan) -> Result<()> {
         ensure!(self.schema == plan.schema, CHANGED);
         Ok(())
+    }
+}
+
+impl Request {
+    /// Count a previously browsed table with the same filters, never arbitrary query text.
+    pub async fn count_table(
+        mut self,
+        secret: zeroize::Zeroizing<String>,
+        page: &Page,
+    ) -> Result<u64> {
+        Origin::check(&self.session, &self.operation, page)?;
+        let origin = page.table_origin.as_ref().context("Missing table origin")?;
+        self.count_origin = Some(Box::new(origin.clone()));
+        let count = self.browse_table(secret, origin.view.clone()).await?;
+        count
+            .rows
+            .first()
+            .and_then(|row| row.first()?.as_ref()?.parse::<u64>().ok())
+            .context("Could not count rows")
     }
 }
 
@@ -266,13 +301,15 @@ impl TableFilter {
 }
 
 // name, native type, primary-key order, and attributes identifying this column and relation.
-type Column = (String, String, i64, String);
+type Column = (String, String, i64, String, bool);
 
 pub(super) struct Plan {
     pub(super) sql: String,
     pub(super) bindings: Vec<String>,
     pub(super) columns: Vec<String>,
+    pub(super) count_sql: String,
     schema: [u8; 32],
+    metadata: Vec<(String, bool, bool)>,
 }
 
 impl Plan {
@@ -291,7 +328,9 @@ impl Plan {
         let mut signature = Sha256::new();
         let mut columns = Vec::new();
         let mut keys = Vec::new();
-        for (name, kind, key, identity) in &fields {
+        let mut metadata = Vec::with_capacity(fields.len());
+        for (name, kind, key, identity, foreign) in &fields {
+            metadata.push((kind.chars().take(64).collect(), *key > 0, *foreign));
             for part in [name, kind, identity] {
                 signature.update(part.len().to_be_bytes());
                 signature.update(part.as_bytes());
@@ -316,9 +355,11 @@ impl Plan {
                 bindings.push(filter.binding(engine, kind)?);
             }
         }
+        let mut count_sql = format!("SELECT COUNT(*) FROM {}", quote(engine, object)?);
         if !conditions.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&conditions.join(" AND "));
+            let predicates = format!(" WHERE {}", conditions.join(" AND "));
+            sql.push_str(&predicates);
+            count_sql.push_str(&predicates);
         }
         let mut order = Vec::new();
         for sort in &options.sort {
@@ -339,7 +380,9 @@ impl Plan {
             sql,
             bindings,
             columns,
+            count_sql,
             schema: signature.finalize().into(),
+            metadata,
         })
     }
 
@@ -359,6 +402,7 @@ impl Plan {
             object: object.to_owned(),
             view: view.clone(),
             schema: self.schema,
+            metadata: self.metadata.clone(),
         });
         Ok(())
     }
@@ -370,7 +414,8 @@ impl Plan {
         options: &TableView,
     ) -> Result<Self> {
         let fields = sqlx::query_as(
-            "SELECT x.name, x.type, x.pk, CAST(s.schema_version AS TEXT)
+            "SELECT x.name, x.type, x.pk, CAST(s.schema_version AS TEXT),
+                EXISTS(SELECT 1 FROM pragma_foreign_key_list(?1,'main') f WHERE f.[from]=x.name COLLATE NOCASE)
              FROM pragma_table_xinfo(?1,'main') x CROSS JOIN pragma_schema_version s
              WHERE x.hidden<>1 AND EXISTS (SELECT 1 FROM main.sqlite_schema
              WHERE name=?1 AND type IN ('table','view')) ORDER BY x.cid LIMIT 513",
@@ -394,7 +439,9 @@ impl Plan {
             "SELECT a.attname::text,
                 CASE WHEN typ.typnamespace='pg_catalog'::regnamespace THEN typ.typname::text ELSE '' END,
                 COALESCE(array_position(c.conkey, a.attnum),0)::bigint,
-                concat_ws(':', t.oid, a.attnum, a.atttypid, a.atttypmod, a.attcollation)
+                concat_ws(':', t.oid, a.attnum, a.atttypid, a.atttypmod, a.attcollation),
+                EXISTS(SELECT 1 FROM pg_catalog.pg_constraint fk WHERE fk.conrelid=t.oid
+                    AND fk.contype='f' AND a.attnum=ANY(fk.conkey))
              FROM pg_catalog.pg_class t JOIN pg_catalog.pg_namespace n ON t.relnamespace=n.oid
              JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid
              JOIN pg_catalog.pg_type typ ON typ.oid=a.atttypid
@@ -425,13 +472,17 @@ impl Plan {
         connection
             .execute(Self::probe(engine, object)?.as_str())
             .await?;
-        let fields: Vec<(String,String,i64,String,Option<String>, Option<String>)> = sqlx::query_as(
+        let fields: Vec<(String,String,i64,String,Option<String>, Option<String>, bool)> = sqlx::query_as(
             "SELECT CONVERT(c.COLUMN_NAME USING utf8mb4) COLLATE utf8mb4_general_ci,
                 CONVERT(LOWER(c.DATA_TYPE) USING utf8mb4) COLLATE utf8mb4_general_ci,
                 CAST(COALESCE(k.SEQ_IN_INDEX,0) AS SIGNED),
                 CONVERT(CONCAT_WS(':',t.TABLE_TYPE,t.CREATE_TIME,c.COLUMN_TYPE,c.COLLATION_NAME) USING utf8mb4) COLLATE utf8mb4_general_ci,
                 CONVERT(c.CHARACTER_SET_NAME USING utf8mb4) COLLATE utf8mb4_general_ci,
-                CONVERT(c.COLLATION_NAME USING utf8mb4) COLLATE utf8mb4_general_ci
+                CONVERT(c.COLLATION_NAME USING utf8mb4) COLLATE utf8mb4_general_ci,
+                EXISTS(SELECT 1 FROM information_schema.KEY_COLUMN_USAGE f
+                    WHERE f.TABLE_SCHEMA=c.TABLE_SCHEMA AND f.TABLE_NAME=c.TABLE_NAME
+                    AND BINARY f.TABLE_SCHEMA=BINARY c.TABLE_SCHEMA AND BINARY f.TABLE_NAME=BINARY c.TABLE_NAME
+                    AND BINARY f.COLUMN_NAME=BINARY c.COLUMN_NAME AND f.REFERENCED_TABLE_NAME IS NOT NULL)
              FROM information_schema.COLUMNS c
              JOIN information_schema.TABLES t ON t.TABLE_SCHEMA=c.TABLE_SCHEMA AND t.TABLE_NAME=c.TABLE_NAME
                 AND BINARY t.TABLE_SCHEMA=BINARY c.TABLE_SCHEMA AND BINARY t.TABLE_NAME=BINARY c.TABLE_NAME
@@ -446,11 +497,11 @@ impl Plan {
         let mut encodings = HashMap::new();
         let fields = fields
             .into_iter()
-            .map(|(name, kind, key, identity, charset, collation)| {
+            .map(|(name, kind, key, identity, charset, collation, foreign)| {
                 if let (Some(charset), Some(collation)) = (charset, collation) {
                     encodings.insert(name.clone(), (charset, collation));
                 }
-                (name, kind, key, identity)
+                (name, kind, key, identity, foreign)
             })
             .collect();
         let mut plan = Self::compile(engine, object, options, fields)?;

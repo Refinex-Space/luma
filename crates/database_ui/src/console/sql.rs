@@ -5,7 +5,7 @@ use database_core::{
     format_sql_script, sql_symbols,
 };
 use editor::{EditorEvent, HighlightKey};
-use gpui::{HighlightStyle, Subscription};
+use gpui::{EntityInputHandler as _, HighlightStyle, Subscription};
 use std::{collections::BTreeMap, time::Duration};
 
 pub(super) struct SqlEditor {
@@ -14,6 +14,14 @@ pub(super) struct SqlEditor {
     formatting: Option<Task<()>>,
     diagnostic: Option<SqlDiagnostic>,
     revision: Option<(uuid::Uuid, uuid::Uuid)>,
+    statements: Vec<Range<usize>>,
+    pub(super) completion_owner: std::rc::Rc<()>,
+}
+
+pub(super) fn composing(editor: &Entity<Editor>, window: &mut Window, cx: &mut App) -> bool {
+    editor.update(cx, |editor, cx| {
+        editor.marked_text_range(window, cx).is_some()
+    })
 }
 
 impl SqlEditor {
@@ -26,6 +34,8 @@ impl SqlEditor {
         let edits = cx.subscribe_in(editor, window, |console, _, event, window, cx| {
             if matches!(event, EditorEvent::BufferEdited | EditorEvent::Reparsed(_)) {
                 console.refresh_sql(window, cx);
+            } else if matches!(event, EditorEvent::SelectionsChanged { .. }) {
+                console.highlight_statement(cx);
             }
         });
         let theme = cx.observe_global_in::<theme::GlobalTheme>(window, |console, window, cx| {
@@ -47,8 +57,98 @@ impl SqlEditor {
             formatting: None,
             diagnostic: None,
             revision: None,
+            statements: Vec::new(),
+            completion_owner: Default::default(),
         }
     }
+}
+
+pub(super) fn statements(engine: Engine, text: &str) -> anyhow::Result<Vec<Range<usize>>> {
+    use sqlparser::{
+        dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect},
+        tokenizer::{Token, Tokenizer},
+    };
+    let mut ranges = database_core::sql_statement_ranges(engine, text)?;
+    if !text.contains("--") && !text.contains("/*") && !text.contains('#') {
+        return Ok(ranges);
+    }
+    let dialect: &dyn Dialect = match engine {
+        Engine::Sqlite => &SQLiteDialect {},
+        Engine::Mysql | Engine::Mariadb => &MySqlDialect {},
+        Engine::Postgres => &PostgreSqlDialect {},
+        _ => anyhow::bail!("SQL dialect unavailable"),
+    };
+    // Only trim comments outside the statement. Keep interior comments and hints
+    // intact for the core safety policy. Formatting must still see every comment.
+    for range in &mut ranges {
+        let error = || anyhow::anyhow!("Invalid SQL tokens");
+        let sql = text.get(range.clone()).ok_or_else(error)?;
+        if sql.contains("/*+") {
+            continue;
+        }
+        let tokens = Tokenizer::new(dialect, sql)
+            .tokenize_with_location()
+            .map_err(|_| error())?;
+        let mut code = tokens
+            .iter()
+            .filter(|token| !matches!(token.token, Token::Whitespace(_)));
+        let Some(first) = code.next() else {
+            range.end = range.start;
+            continue;
+        };
+        let last = code.next_back().unwrap_or(first);
+        let start = navigation::byte_at(sql, first.span.start).ok_or_else(error)?;
+        let end = navigation::byte_at(sql, last.span.end).ok_or_else(error)?;
+        *range = range.start + start..range.start + end;
+    }
+    ranges.retain(|range| !range.is_empty());
+    anyhow::ensure!(!ranges.is_empty(), "Enter a query");
+    Ok(ranges)
+}
+
+fn statement_at(text: &str, ranges: &[Range<usize>], offset: usize) -> Option<Range<usize>> {
+    if !text.is_char_boundary(offset) {
+        return None;
+    }
+    if let Some(range) = ranges
+        .iter()
+        .find(|range| range.start <= offset && offset <= range.end)
+    {
+        text.get(range.clone())?;
+        return Some(range.clone());
+    }
+    // An empty line or the gap after a delimiter is deliberately ambiguous.
+    // The position immediately after the final semicolon still belongs to it.
+    let last = ranges.last()?;
+    if offset > last.end {
+        let tail = text.get(last.end..)?;
+        if tail
+            .strip_prefix(';')
+            .unwrap_or(tail)
+            .chars()
+            .all(|ch| matches!(ch, ' ' | '\t'))
+        {
+            text.get(last.clone())?;
+            return Some(last.clone());
+        }
+    }
+    let first = ranges.first()?;
+    text.get(first.clone())?;
+    (offset < first.start
+        && text
+            .get(..first.start)?
+            .chars()
+            .all(|ch| matches!(ch, ' ' | '\t')))
+    .then(|| first.clone())
+}
+
+pub(super) fn statement_range(
+    engine: Engine,
+    text: &str,
+    offset: usize,
+) -> Result<Range<usize>, &'static str> {
+    let ranges = statements(engine, text).map_err(|_| ui::t("Invalid SQL syntax"))?;
+    statement_at(text, &ranges, offset).ok_or_else(|| ui::t("Select one statement to run"))
 }
 
 struct Input {
@@ -141,6 +241,34 @@ fn decorate(editor: &mut Editor, text: &str, result: &SqlAnalysis, cx: &mut Cont
 }
 
 impl Console {
+    fn highlight_statement(&self, cx: &mut Context<Self>) {
+        let Some(sql) = self.sql.as_ref() else { return };
+        self.editor.update(cx, |editor, cx| {
+            let key = HighlightKey::ConsoleAnsiHighlight(0);
+            editor.clear_background_highlights(key, cx);
+            if sql.statements.is_empty() || editor.selections.count() != 1 {
+                return;
+            }
+            let display = editor.display_snapshot(cx);
+            let snapshot = display.buffer_snapshot();
+            let selection = editor.selections.newest::<MultiBufferOffset>(&display);
+            if selection.is_empty()
+                && snapshot.len().0 <= MAX_CELL
+                && let Some(range) =
+                    statement_at(&snapshot.text(), &sql.statements, selection.head().0)
+            {
+                let anchors = snapshot.anchor_after(MultiBufferOffset(range.start))
+                    ..snapshot.anchor_before(MultiBufferOffset(range.end));
+                editor.highlight_background(
+                    key,
+                    &[anchors],
+                    |_, theme| theme.colors().text_accent.opacity(0.07),
+                    cx,
+                );
+            }
+        });
+    }
+
     pub(super) fn refresh_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let provider = SqlProvider::new(self);
         let revision = provider.revision(cx);
@@ -155,6 +283,10 @@ impl Console {
         sql.revision = revision;
         sql.analysis = None;
         sql.diagnostic = None;
+        sql.statements.clear();
+        self.editor.update(cx, |editor, cx| {
+            editor.clear_background_highlights(HighlightKey::ConsoleAnsiHighlight(0), cx);
+        });
         self.navigation.symbols = SqlSymbols::default();
         self.navigation.clear_references();
         let engine = self.source.engine;
@@ -180,11 +312,16 @@ impl Console {
         let delay = cx.background_executor().timer(Duration::from_millis(140));
         sql.analysis = Some(cx.spawn_in(window, async move |this, cx| {
             delay.await;
-            let (input, result, mut symbols) = cx
+            let (input, result, mut symbols, ranges) = cx
                 .background_spawn(async move {
                     let result = analyze_sql(engine, &input.text);
                     let symbols = sql_symbols(engine, &input.text);
-                    (input, result, symbols)
+                    let ranges = if definition {
+                        Vec::new()
+                    } else {
+                        statements(engine, &input.text).unwrap_or_default()
+                    };
+                    (input, result, symbols, ranges)
                 })
                 .await;
             let ready = this
@@ -208,7 +345,9 @@ impl Console {
                         .collect();
                     if let Some(sql) = &mut this.sql {
                         sql.diagnostic = diagnostic;
+                        sql.statements = ranges;
                     }
+                    this.highlight_statement(cx);
                     this.navigation.symbols = symbols.clone();
                     this.issues(issues, true, cx);
                     !definition && revision.is_some() && !symbols.tables.is_empty()
@@ -308,7 +447,7 @@ impl Console {
     }
 
     pub(super) fn sql_tools(&self, cx: &Context<Self>) -> impl IntoElement {
-        let busy = self.running.is_some() || self.edit.is_some();
+        let busy = self.running.is_some() || self.has_drafts();
         h_flex().gap_1().child(
             tool("format-sql", IconName::TextWrap, ui::t("Format SQL"))
                 .disabled(
@@ -324,6 +463,30 @@ impl Console {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_preview_does_not_infer_execution_across_comments_or_blank_lines() {
+        let sql =
+            "-- title;\nSELECT '名字';\n\n/* marker ; */ DELETE FROM books WHERE id=2;\n-- end;";
+        let ranges = statements(Engine::Sqlite, sql).expect("script");
+        assert_eq!(ranges.len(), 2);
+        assert!(statement_range(Engine::Sqlite, sql, 0).is_err());
+        assert!(statement_range(Engine::Sqlite, sql, sql.len()).is_err());
+        assert!(
+            statement_range(Engine::Sqlite, sql, sql.find("marker").expect("comment")).is_err()
+        );
+        assert!(statement_range(Engine::Sqlite, sql, sql.find("\n\n").expect("gap") + 1).is_err());
+        let range =
+            statement_range(Engine::Sqlite, sql, sql.find("名").expect("utf8")).expect("select");
+        assert_eq!(sql.get(range), Some("SELECT '名字'"));
+        let postgres = "SELECT $body$one; two$body$; SELECT 9";
+        assert_eq!(
+            statements(Engine::Postgres, postgres)
+                .expect("dollar string")
+                .len(),
+            2
+        );
+    }
 
     #[test]
     fn highlights_an_unfinished_input_without_splitting_utf8() {

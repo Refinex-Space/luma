@@ -170,11 +170,13 @@ impl Plan {
         let affected = match source.engine {
             Engine::Sqlite => {
                 let mut connection = super::super::open_sqlite(source, true).await?;
+                super::super::check_sqlite_target(&mut connection, session).await?;
                 if self.rebuild.is_some() {
                     connection.execute("PRAGMA foreign_keys=OFF").await?;
                 }
                 let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
                 verify!(&mut *transaction, sqlite_description);
+                super::super::check_sqlite_target(&mut transaction, session).await?;
                 let count = if let Some(rebuild) = &self.rebuild {
                     rebuild.execute(&mut transaction, session).await?;
                     0
@@ -184,7 +186,7 @@ impl Plan {
                         .await?
                         .rows_affected()
                 };
-                ensure!(session.active(), Changed);
+                super::super::check_sqlite_target(&mut transaction, session).await?;
                 transaction.commit().await?;
                 count
             }

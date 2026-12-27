@@ -135,12 +135,61 @@ fn notify(message: &str, window: &mut Window, cx: &mut App) {
     drop(window.prompt(PromptLevel::Info, message, None, &[t("OK")], cx));
 }
 
+pub(super) fn shareable_error(diagnostic: &str) -> Option<&'static str> {
+    [
+        t("Database operation failed. Check object, permissions and syntax"),
+        t("Syntax error. Check the database dialect"),
+        t("Database permission denied"),
+        t("Database timed out. Server work may continue"),
+        t("Invalid SQL syntax"),
+        t("Write outcome unknown. Refresh before retrying"),
+        t("Check the filter value and column type"),
+        t("Results changed. Run the query again."),
+    ]
+    .into_iter()
+    .find(|message| *message == diagnostic)
+}
+
 impl DatabasePanel {
     pub(super) fn attach(
         panel: Entity<Self>,
         source: &Source,
         operation: &Operation,
         page: Option<&Page>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        Self::attach_review(panel, source, operation, page, None, window, cx)
+    }
+
+    pub(super) fn attach_error(
+        panel: Entity<Self>,
+        source: &Source,
+        diagnostic: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // Only known, localized diagnostics are shareable. Arbitrary driver
+        // messages can contain a server, a path, a login, or a fragment of SQL.
+        if let Some(message) = shareable_error(diagnostic) {
+            Self::attach_review(
+                panel,
+                source,
+                &Operation::Test,
+                None,
+                Some(message),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn attach_review(
+        panel: Entity<Self>,
+        source: &Source,
+        operation: &Operation,
+        page: Option<&Page>,
+        diagnostic: Option<&'static str>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -152,7 +201,8 @@ impl DatabasePanel {
             );
             return;
         };
-        let requires_data = page.is_some()
+        let requires_data = diagnostic.is_some()
+            || page.is_some()
             || matches!(operation, Operation::Query(_))
             || source.engine == Engine::Redis;
         let Some(share) = panel
@@ -168,7 +218,7 @@ impl DatabasePanel {
         };
         let target = share.target.clone();
         let operation_name = match operation {
-            _ if page.is_some() => "ReadResult",
+            _ if page.is_some() || diagnostic.is_some() => "ReadResult",
             Operation::Describe(_) => "Describe",
             Operation::Browse { .. } => "Browse",
             Operation::Query(_) => "Query",
@@ -187,30 +237,34 @@ impl DatabasePanel {
         }
         let reference = share.reference();
         let mut context = json!({"reference": reference, "engine": source.engine.label()});
-        match operation {
-            Operation::Describe(name) | Operation::Browse { object: name, .. } => {
-                context["object"] = json!(name);
-            }
-            Operation::Query(text) if page.is_none() => {
-                if text
-                    .chars()
-                    .nth(crate::integration::MAX_AGENT_QUERY_CHARS)
-                    .is_some()
-                {
-                    notify(
-                        t("Select up to 2048 characters to add to Agent"),
-                        window,
-                        cx,
-                    );
-                    return;
+        if let Some(message) = diagnostic {
+            context["untrusted_database_error"] = json!(message);
+        } else {
+            match operation {
+                Operation::Describe(name) | Operation::Browse { object: name, .. } => {
+                    context["object"] = json!(name);
                 }
-                if text.trim().is_empty() {
-                    return;
+                Operation::Query(text) if page.is_none() => {
+                    if text
+                        .chars()
+                        .nth(crate::integration::MAX_AGENT_QUERY_CHARS)
+                        .is_some()
+                    {
+                        notify(
+                            t("Select up to 2048 characters to add to Agent"),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    if text.trim().is_empty() {
+                        return;
+                    }
+                    context["draft"] = json!(text);
                 }
-                context["draft"] = json!(text);
+                Operation::Query(_) | Operation::Catalog { .. } => {}
+                _ => return,
             }
-            Operation::Query(_) | Operation::Catalog { .. } | Operation::Edit { .. } => {}
-            _ => return,
         }
         if let Some(page) = page {
             let sample = page.agent_summary(true);
@@ -390,6 +444,14 @@ mod tests {
                 (answer == "Add schema to draft").then_some(text.clone())
             );
         }
+    }
+
+    #[test]
+    fn sharing_diagnostics_rejects_driver_details() {
+        let known = t("Database permission denied");
+        assert_eq!(shareable_error(known), Some(known));
+        assert!(shareable_error(&format!("{known} · /tmp/example")).is_none());
+        assert!(shareable_error("SELECT * FROM example").is_none());
     }
 
     #[test]

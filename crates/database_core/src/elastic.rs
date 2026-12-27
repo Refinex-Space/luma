@@ -298,7 +298,9 @@ fn request(source: &Source, op: &Operation) -> Result<Request> {
         | Operation::CallRoutine(_)
         | Operation::Routine(_)
         | Operation::RoutineUses(_)
-        | Operation::Edit { .. } => {
+        | Operation::Edit { .. }
+        | Operation::EditBatch(_)
+        | Operation::SearchObjects { .. } => {
             bail!("Unsupported row edit")
         }
         Operation::Test => Ok(Request::get("/", Risk::Metadata)),

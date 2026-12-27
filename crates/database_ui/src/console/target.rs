@@ -7,6 +7,8 @@ use ui::{ListItem, PopoverMenu, ScrollableHandle as _, t};
 struct Databases {
     console: WeakEntity<Console>,
     session: Session,
+    origin: uuid::Uuid,
+    generation: u64,
     credential: bool,
     current: String,
     selected: usize,
@@ -34,8 +36,16 @@ impl Focusable for Databases {
 impl EventEmitter<DismissEvent> for Databases {}
 
 impl Databases {
+    fn current_target(&self, cx: &App) -> bool {
+        self.session.active()
+            && self.console.upgrade().is_some_and(|view| {
+                let view = view.read(cx);
+                view.binding.as_deref() == Some(&self.origin) && view.can_switch(cx)
+            })
+    }
+
     fn load(&mut self, cursor: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.session.active() {
+        if !self.current_target(cx) {
             cx.emit(DismissEvent);
             return;
         }
@@ -46,6 +56,8 @@ impl Databases {
             self.selected = 0;
             self.scroll.set_offset(point(px(0.), px(0.)));
         }
+        self.generation += 1;
+        let generation = self.generation;
         let request = DatabasePanel::execute(
             self.session.clone(),
             self.credential,
@@ -62,8 +74,11 @@ impl Databases {
         self.pending = Some(cx.spawn(async move |this, cx| {
             let result = request.await;
             this.update(cx, |this, cx| {
+                if generation != this.generation {
+                    return;
+                }
                 this.pending = None;
-                if !this.session.active() {
+                if !this.current_target(cx) {
                     cx.emit(DismissEvent);
                     return;
                 }
@@ -96,7 +111,7 @@ impl Databases {
     }
 
     fn choose(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.session.active() || !self.rows.contains(&name) {
+        if !self.current_target(cx) || !self.rows.contains(&name) {
             return;
         }
         cx.emit(DismissEvent);
@@ -151,8 +166,13 @@ impl Render for Databases {
             .elevation_3(cx)
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() || sql::composing(&this.search, window, cx)
+                {
+                    return;
+                }
                 match event.keystroke.key.as_str() {
                     "escape" => cx.emit(DismissEvent),
+                    _ if !this.search.focus_handle(cx).contains_focused(window, cx) => return,
                     "up" | "down" if !this.rows.is_empty() => {
                         this.selected = if event.keystroke.key == "up" {
                             this.selected.saturating_sub(1)
@@ -196,7 +216,7 @@ impl Console {
     fn can_switch(&self, cx: &App) -> bool {
         !self.is_definition()
             && self.running.is_none()
-            && self.edit.is_none()
+            && !self.has_drafts()
             && !self.execution.manual()
             && self.exporting.is_none()
             && self.target_active(cx)
@@ -206,9 +226,9 @@ impl Console {
         let console = cx.weak_entity();
         let current = self.source.database.clone();
         let label = if current.is_empty() {
-            t("Select database").to_owned()
+            format!("{} / {}", self.source.name, t("Select database"))
         } else {
-            current.clone()
+            format!("{} / {}", self.source.name, current)
         };
         let panel = self.panel.clone();
         let source = self.source.clone();
@@ -240,6 +260,7 @@ impl Console {
                             window,
                             |this: &mut Databases, _, event, window, cx| {
                                 if matches!(event, editor::EditorEvent::BufferEdited) {
+                                    this.generation += 1;
                                     this.rows.clear();
                                     this.next = None;
                                     this.error = None;
@@ -261,6 +282,8 @@ impl Console {
                         let mut picker = Databases {
                             console: console.clone(),
                             session,
+                            origin: active.id,
+                            generation: 0,
                             credential,
                             current: current.clone(),
                             selected: 0,
@@ -277,6 +300,83 @@ impl Console {
                     }))
                 }),
         )
+    }
+
+    fn use_binding(
+        &mut self,
+        source: Source,
+        binding: Arc<uuid::Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.park_result();
+        self.binding = Some(binding);
+        self.source = source;
+        self.object = None;
+        self.field = None;
+        self.operation = Operation::Query(String::new());
+        self.execution.change_binding();
+        self.navigation = Default::default();
+        self.finder = None;
+        self.page = None;
+        self.grid_columns = None;
+        self.previous.clear();
+        self.browse_location = None;
+        self.selection = None;
+        self.detail = None;
+        self.clear_browse_state();
+        self.elapsed = None;
+        self.export_status = None;
+        self.error = None;
+        self.install_completions(cx);
+        self.refresh_sql(window, cx);
+        self.editor.focus_handle(cx).focus(window, cx);
+        self.output_mode = OutputMode::Split;
+        self.interaction = cx.new(|cx| TableInteractionState::new(cx));
+        cx.notify();
+    }
+
+    pub(super) fn can_rebind(&self, cx: &App) -> bool {
+        if self.query_number.is_none()
+            || self.target_active(cx)
+            || self.running.is_some()
+            || self.has_drafts()
+            || self.execution.manual()
+            || self.exporting.is_some()
+        {
+            return false;
+        }
+        let panel = self.panel.read(cx);
+        let Some(connection) = panel.connections.get(&self.source.id) else {
+            return false;
+        };
+        let current = &connection.session;
+        if !current.active() {
+            return false;
+        }
+        if current.source() == &self.source {
+            return true;
+        }
+        if !matches!(self.source.engine, Engine::Mysql | Engine::Mariadb) {
+            return false;
+        }
+        let mut source = current.source().clone();
+        source.database.clone_from(&self.source.database);
+        source == self.source
+    }
+
+    pub(super) fn rebind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_rebind(cx) {
+            return;
+        }
+        let source = self.source.clone();
+        match self.panel.update(cx, |panel, _| panel.bind_query(&source)) {
+            Ok(binding) => self.use_binding(source, binding, window, cx),
+            Err(error) => {
+                self.error = Some(t(&error.to_string()).to_owned().into());
+                cx.notify();
+            }
+        }
     }
 
     pub(super) fn switch_target(
@@ -331,29 +431,7 @@ impl Console {
                     })
                 });
                 match change {
-                    Ok(binding) => {
-                        this.binding = Some(binding);
-                        this.source = source;
-                        this.object = None;
-                        this.field = None;
-                        this.operation = Operation::Query(String::new());
-                        this.execution = Default::default();
-                        this.navigation = Default::default();
-                        this.finder = None;
-                        this.page = None;
-                        this.grid_columns = None;
-                        this.previous.clear();
-                        this.browse_location = None;
-                        this.selection = None;
-                        this.detail = None;
-                        this.column_start = 0;
-                        this.elapsed = None;
-                        this.export_status = None;
-                        this.error = None;
-                        this.install_completions(cx);
-                        this.refresh_sql(window, cx);
-                        this.editor.focus_handle(cx).focus(window, cx);
-                    }
+                    Ok(binding) => this.use_binding(source, binding, window, cx),
                     Err(error) => this.error = Some(t(&error.to_string()).to_owned().into()),
                 }
                 cx.notify();
@@ -394,6 +472,8 @@ fn database_picker_dismisses_only_on_outside_click_or_escape(cx: &mut gpui::Test
         Databases {
             console: WeakEntity::new_invalid(),
             session: Session::new(source, database_core::Grant::None),
+            origin: uuid::Uuid::new_v4(),
+            generation: 0,
             credential: false,
             current: String::new(),
             selected: 0,
@@ -511,6 +591,17 @@ pub(crate) async fn test_targets(
         assert_eq!(session.grant(), database_core::Grant::None);
         assert!(session.configured_source().lists_databases());
     });
+    second.update(cx, |view, cx| {
+        view.select_result(0, cx);
+        assert!(view.stale_result(cx));
+        assert!(!view.has_query_pages() && !view.may_attach(cx));
+        assert_eq!(
+            view.page
+                .as_deref()
+                .and_then(|page| page.rows.first()?.first()?.as_deref()),
+            Some("17")
+        );
+    });
     verify(&second, "29", "secondary_field", cx).await;
     verify(&first, "17", "primary_field", cx).await;
     second.update_in(cx, |view, window, cx| {
@@ -550,4 +641,60 @@ pub(crate) async fn test_targets(
     finish(&first, cx).await;
     assert!(!first.read_with(cx, |view, _| view.execution.manual()));
     assert!(panel.read_with(cx, |panel, _| panel.session(source).is_ok()));
+}
+
+#[cfg(test)]
+#[gpui::test]
+async fn reconnect_retains_the_sql_draft_and_seals_old_pages(cx: &mut gpui::TestAppContext) {
+    use super::execution::tests::{sqlite_console, wait};
+    use database_core::Grant;
+
+    let directory = tempfile::tempdir().expect("isolated database");
+    let (console, cx) = sqlite_console(cx, &directory, Grant::None).await;
+    console.update_in(cx, |view, window, cx| view.run(false, false, window, cx));
+    wait(&console, cx, None);
+    let (panel, source, binding) = console.read_with(cx, |view, _| {
+        (
+            view.panel.clone(),
+            view.source.clone(),
+            view.binding.clone(),
+        )
+    });
+    let mut connection = panel.update(cx, |panel, cx| {
+        let connection = panel
+            .connections
+            .remove(&source.id)
+            .expect("test connection");
+        connection.session.close();
+        cx.notify();
+        connection
+    });
+    cx.run_until_parked();
+    console.read_with(cx, |view, cx| {
+        assert!(view.stale_result(cx));
+        assert!(!view.may_attach(cx));
+        assert!(!view.can_rebind(cx));
+        assert_eq!(view.editor.read(cx).text(cx), "SELECT 1");
+    });
+    connection.session = Session::new(source.clone(), Grant::None);
+    panel.update(cx, |panel, cx| {
+        panel.connections.insert(source.id, connection);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    console.update_in(cx, |view, window, cx| {
+        assert!(view.can_rebind(cx));
+        assert!(!view.target_active(cx));
+        view.rebind(window, cx);
+        assert_ne!(binding, view.binding);
+        assert!(view.target_active(cx));
+        assert_eq!(view.editor.read(cx).text(cx), "SELECT 1");
+        assert!(view.running.is_none() && view.page.is_none());
+        view.select_result(0, cx);
+        assert!(view.stale_result(cx) && !view.has_query_pages() && !view.may_attach(cx));
+        assert!(view.page.is_some());
+        view.turn_query_page(true, window, cx);
+        assert!(view.running.is_none());
+    });
+    assert!(!cx.has_pending_prompt());
 }

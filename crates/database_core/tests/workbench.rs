@@ -643,7 +643,7 @@ async fn sqlite_large_catalog_and_result_budget() -> Result<()> {
     )
     .await?;
     seed.execute("BEGIN").await?;
-    for index in 0..1000 {
+    for index in 0..10_000 {
         seed.execute(format!("CREATE VIEW view_{index:04} AS SELECT * FROM books").as_str())
             .await?;
     }
@@ -712,7 +712,7 @@ async fn sqlite_large_catalog_and_result_budget() -> Result<()> {
     }
     samples.sort();
     println!(
-        "SQLite, 1001 objects, 100000 rows, 200/page, 10 reads. Catalog {catalog_time:?}, median {:?}, max {:?}, largest first Agent sample {max_context} bytes",
+        "SQLite, 10001 objects, 100000 rows, 200/page, 10 reads. Catalog {catalog_time:?}, median {:?}, max {:?}, largest first Agent sample {max_context} bytes",
         samples
             .get(4)
             .zip(samples.get(5))

@@ -34,6 +34,7 @@ menu.workspace = true
 multi_buffer.workspace = true
 paths.workspace = true
 project.workspace = true
+regex.workspace = true
 sqlparser.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

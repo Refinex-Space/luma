@@ -6,6 +6,8 @@ use ui::{ListItem, t};
 #[derive(Default)]
 pub(crate) struct QueryWindows {
     last: u64,
+    pub(super) split: Option<(f32, f32)>,
+    save_split: Option<Task<()>>,
     entries: Vec<Entry>,
     folded: HashSet<uuid::Uuid>,
 }
@@ -51,12 +53,16 @@ pub(super) fn register(view: &Entity<Console>, initial: &Operation, _: &mut Wind
         let mut old = source;
         let mut old_name = view.read(cx).query_name.clone();
         let mut transaction = false;
+        let mut active = true;
         let changes = cx.observe(view, move |this, view, cx| {
             let view = view.read(cx);
+            let connected = view.target_active(cx);
             if old != view.source
                 || transaction != view.execution.manual()
+                || active != connected
                 || old_name != view.query_name
             {
+                active = connected;
                 old_name.clone_from(&view.query_name);
                 old = view.source.clone();
                 transaction = view.execution.manual();
@@ -73,10 +79,41 @@ pub(super) fn register(view: &Entity<Console>, initial: &Operation, _: &mut Wind
 }
 
 impl QueryWindows {
+    pub(crate) fn restore_split(&mut self, key: &str, cx: &mut Context<Self>) {
+        let store = db::kvp::KeyValueStore::global(cx);
+        let key = format!("{key}.split");
+        let read = cx.background_spawn(async move {
+            let Some(json) = store.read_kvp(&key)? else {
+                return anyhow::Ok(None);
+            };
+            let (editor, detail): (f32, f32) = serde_json::from_str(&json)?;
+            Ok(Some((editor.clamp(0.12, 0.75), detail.clamp(0.2, 0.8))))
+        });
+        cx.spawn(async move |registry, cx| {
+            let Some(split) = read.await.log_err().flatten() else {
+                return;
+            };
+            registry
+                .update(cx, |registry, _| {
+                    registry.split.get_or_insert(split);
+                })
+                .log_err();
+        })
+        .detach();
+    }
+
     pub(crate) fn prune(&mut self, panel: &Entity<DatabasePanel>, cx: &mut Context<Self>) {
         let previous = self.entries.len();
-        self.entries
-            .retain(|entry| entry.view.read(cx).target_active(cx));
+        // Closing a tab parks its SQL here. Disconnecting a source must not
+        // silently delete a parked draft or rebind it to the next connection.
+        self.entries.retain(|entry| {
+            let id = entry.view.read(cx).source.id;
+            panel
+                .read(cx)
+                .sources
+                .iter()
+                .any(|saved| saved.source.id == id)
+        });
         self.folded
             .retain(|id| panel.read(cx).connections.contains_key(id));
         if self.entries.len() != previous {
@@ -97,9 +134,6 @@ impl QueryWindows {
         else {
             return;
         };
-        if !view.read(cx).target_active(cx) {
-            return;
-        }
         let Some(workspace) = view.read(cx).panel.read(cx).workspace.upgrade() else {
             return;
         };
@@ -148,6 +182,7 @@ impl QueryWindows {
         let view = entry.view.read(cx);
         let Some(name) = title(view, cx) else { return };
         let source = view.source.clone();
+        let revision = view.editor.read(cx).buffer().read(cx).read(cx).edit_count();
         let warning = t(
             "The SQL draft and results will be discarded. Any open transaction will be rolled back. This cannot be undone.",
         );
@@ -165,7 +200,9 @@ impl QueryWindows {
                     return;
                 }
                 let rollback = cx
-                    .update(|window, cx| Self::discard(window_id, &source, &registry, window, cx))
+                    .update(|window, cx| {
+                        Self::discard(window_id, &source, revision, &registry, window, cx)
+                    })
                     .log_err()
                     .flatten();
                 if let Some(rollback) = rollback
@@ -192,6 +229,7 @@ impl QueryWindows {
     fn discard(
         window_id: EntityId,
         source: &Source,
+        revision: usize,
         registry: &WeakEntity<Self>,
         window: &mut Window,
         cx: &mut App,
@@ -204,7 +242,25 @@ impl QueryWindows {
             .find(|entry| entry.view.entity_id() == window_id)?
             .view
             .clone();
-        if &view.read(cx).source != source || !view.read(cx).target_active(cx) {
+        if &view.read(cx).source != source
+            || view
+                .read(cx)
+                .editor
+                .read(cx)
+                .buffer()
+                .read(cx)
+                .read(cx)
+                .edit_count()
+                != revision
+            || view.read(cx).has_drafts()
+        {
+            drop(window.prompt(
+                gpui::PromptLevel::Warning,
+                t("This draft has changed. Review it before deleting."),
+                None,
+                &[t("OK")],
+                cx,
+            ));
             return None;
         }
         if view.read(cx).running.is_some() || view.read(cx).exporting.is_some() {
@@ -252,6 +308,33 @@ impl QueryWindows {
         rollback.map(|controller| {
             gpui_tokio::Tokio::spawn_result(cx, async move { controller.finish(false).await })
         })
+    }
+}
+
+impl Console {
+    pub(super) fn remember_split(&self, cx: &mut Context<Self>) {
+        let panel = self.panel.read(cx);
+        let Some(registry) = panel.queries.upgrade() else {
+            return;
+        };
+        let key = format!("{}.split", panel.storage_key);
+        let split = (self.editor_ratio, self.detail_width);
+        registry.update(cx, |registry, cx| {
+            registry.split = Some(split);
+            let store = db::kvp::KeyValueStore::global(cx);
+            let delay = cx
+                .background_executor()
+                .timer(std::time::Duration::from_millis(250));
+            registry.save_split = Some(cx.spawn(async move |_, cx| {
+                delay.await;
+                cx.background_spawn(async move {
+                    let serialized = serde_json::to_string(&split)?;
+                    store.write_kvp(key, serialized).await
+                })
+                .await
+                .log_err();
+            }));
+        });
     }
 }
 
@@ -332,7 +415,9 @@ impl DatabasePanel {
                 let id = entry.view.entity_id();
                 let number = view.query_number?;
                 let opened = workspace.pane_for_item_id(id).is_some();
-                let state = if view.execution.manual() {
+                let state = if !view.target_active_in(self) {
+                    t("Disconnected")
+                } else if view.execution.manual() {
                     t("Transaction")
                 } else if opened {
                     t("Tab open")
@@ -467,6 +552,9 @@ mod tests {
                 state.workspace.upgrade().expect("workspace"),
                 state.queries.clone(),
             )
+        });
+        panel.update(cx, |panel, cx| {
+            assert!(panel.query_windows(&source, cx).is_some());
         });
         let id = first.entity_id();
         editor.update_in(cx, |editor, window, cx| {
@@ -618,7 +706,7 @@ impl DatabasePanel {
         capture(cx, handle, output, "query-reopened")?;
         click(cx, handle, 141., 153., MouseButton::Right)?;
         capture(cx, handle, output, "query-menu")?;
-        click(cx, handle, 216., 226., MouseButton::Left)?;
+        click(cx, handle, 216., 254., MouseButton::Left)?;
         super::drafts::visual_rename(workspace, cx, handle, output)?;
         ensure!(
             workspace.read_with(&*cx, |workspace, cx| workspace

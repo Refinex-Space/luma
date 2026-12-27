@@ -644,6 +644,118 @@
     },
   },
   {
+    "context": "DatabaseConnection > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "tab": "menu::SelectNext",
+      "shift-tab": "menu::SelectPrevious"
+    }
+  },
+  {
+    "context": "DatabaseObjectSearch > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext"
+    }
+  },
+  {
+    "context": "DatabaseTreeFilter > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext"
+    }
+  },
+  {
+    "context": "DatabaseContentSearch > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext"
+    }
+  },
+  {
+    "context": "DatabasePageFind > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::SelectNext",
+      "shift-enter": "menu::SelectPrevious"
+    }
+  },
+  {
+    "context": "DatabaseClauses > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+      "tab": "menu::SelectNext",
+      "shift-tab": "menu::SelectPrevious"
+    }
+  },
+  {
+    "context": "DatabaseValue > Editor",
+    "bindings": {
+      "escape": "menu::Cancel"
+    }
+  },
+  {
+    "context": "DatabaseObjectSearch",
+    "bindings": {
+      "alt-enter": "database::RevealSearchResult",
+      "ctrl-enter": "database::OpenSearchResultInNewTab"
+    }
+  },
+  {
+    "context": "DatabaseConnection",
+    "bindings": {
+      "ctrl-enter": "database::TestConnection",
+      "ctrl-s": "database::SaveConnection"
+    }
+  },
+  {
+    "context": "DatabasePanel && !Editor",
+    "bindings": {
+      "ctrl-f": "database::FindInTree"
+    }
+  },
+  {
+    "context": "DatabaseConsole",
+    "bindings": {
+      "ctrl-k j": "database::ToggleQueryOutput",
+      "ctrl-k shift-j": "database::MaximizeQueryOutput",
+      "ctrl-.": "database::StopQuery"
+    }
+  },
+  {
+    "context": "DatabaseGrid && !Editor",
+    "bindings": {
+      "ctrl-c": "editor::Copy",
+      "ctrl-v": "editor::Paste",
+      "ctrl-a": "editor::SelectAll",
+      "ctrl-f": "database::FindInPage",
+      "ctrl-shift-c": "database::CopyWithHeaders",
+      "ctrl-alt-f": "database::FilterRows",
+      "f2": "database::EditCell",
+      "space": "database::InspectCell",
+      "ctrl-n": "database::AddRow",
+      "ctrl-d": "database::DuplicateRow",
+      "ctrl-backspace": "database::DeleteRow",
+      "ctrl-z": "database::UndoGridChange",
+      "ctrl-enter": "database::ReviewGridChanges",
+      "ctrl-r": "database::RefreshRows"
+    }
+  },
+  {
+    "context": "DatabaseGridEdit > Editor",
+    "bindings": {
+      "enter": "database::StageCell",
+      "escape": "database::CancelEdit"
+    }
+  },
+  {
     "context": "DatabaseConsole > Editor",
     "bindings": {
       "ctrl-shift-enter": "database::RunScript",
@@ -658,6 +770,8 @@
     "context": "Workspace",
     "bindings": {
       "ctrl-k d": "database::ToggleFocus",
+      "ctrl-k o": "database::SearchObjects",
+      "ctrl-k g": "database::SearchContents",
       "alt-/": "which_key::ShowPendingBindings",
       // Move focus between the major regions of the window (editor, open
       // panels, status bar). Accessibility navigation; mirrors VS Code's

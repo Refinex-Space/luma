@@ -138,6 +138,7 @@ mod tests {
             shares: Vec::new(),
             results: Default::default(),
             selected: None,
+            navigation: Default::default(),
             search: None,
             source_filter: None,
             form: None,

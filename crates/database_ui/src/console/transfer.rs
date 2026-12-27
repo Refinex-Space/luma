@@ -100,7 +100,7 @@ fn result_rows(page: &Page, row: Option<usize>) -> TransferResult<Vec<Vec<Cell<'
     Ok(rows)
 }
 
-fn csv_text(text: &str) -> String {
+pub(super) fn csv_text(text: &str) -> String {
     let trimmed = text.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
     if trimmed.starts_with(['=', '-', '+', '@', '＝', '－', '＋', '＠'])
         || text.starts_with(['\r', '\n', '\t'])
@@ -329,6 +329,8 @@ pub(super) fn insert_target(
 #[derive(Clone, Copy)]
 enum Command {
     Copy(Selection),
+    SelectionCsv,
+    SelectionJson,
     ColumnName(usize),
     Inspect,
     Edit,
@@ -354,7 +356,12 @@ fn entry(
         Command::Inspect => IconName::Eye,
         Command::Edit => IconName::Pencil,
         Command::Insert(_) | Command::AllInsert => IconName::Code,
-        Command::Json | Command::Csv | Command::AllCsv | Command::AllJson => IconName::File,
+        Command::SelectionCsv
+        | Command::SelectionJson
+        | Command::Json
+        | Command::Csv
+        | Command::AllCsv
+        | Command::AllJson => IconName::File,
     };
     ui::ContextMenuEntry::new(label)
         .icon(icon)
@@ -381,6 +388,8 @@ fn entry(
                         }
                         Command::Inspect => view.inspect(window, cx),
                         Command::Edit => view.edit_cell(window, cx),
+                        Command::SelectionCsv => view.export_selection(Format::Csv, cx),
+                        Command::SelectionJson => view.export_selection(Format::Json, cx),
                         Command::Csv => view.export_page(Format::Csv, cx),
                         Command::Json => view.export_page(Format::Json, cx),
                         Command::AllJson => view.export_all(Format::Json, window, cx),
@@ -412,7 +421,8 @@ fn entry(
 impl Console {
     pub(super) fn current_page(&self, page: &Arc<Page>, cx: &App) -> bool {
         self.running.is_none()
-            && self.edit.is_none()
+            && !self.has_drafts()
+            && !self.stale_result(cx)
             && self.target_active(cx)
             && self
                 .page
@@ -427,11 +437,20 @@ impl Console {
         cx: &mut Context<Self>,
     ) -> Entity<ContextMenu> {
         let console = cx.weak_entity();
-        ContextMenu::build(window, cx, |mut menu, _, _| {
+        ContextMenu::build(window, cx, |mut menu, _, cx| {
             let Some(page) = self.page.as_ref() else {
                 return menu;
             };
             let action = |label, command| entry(&console, page, label, command, Some(selection));
+            if self.has_drafts() || self.stale_result(cx) {
+                let view = console.clone();
+                return menu.entry(t("Copy selection"), None, move |_, cx| {
+                    view.update(cx, |view, cx| view.copy(cx)).log_err();
+                });
+            }
+            if let Selection::Rect { .. } = selection {
+                menu = menu.item(action(t("Copy selection"), Command::Copy(selection)));
+            }
             if let Selection::Cell(..) = selection {
                 menu = menu.item(action(t("Copy Value"), Command::Copy(selection)));
             }
@@ -458,6 +477,9 @@ impl Console {
                 }
             }
             menu = self.browse_menu(menu, selection, page, &console);
+            if let Selection::Cell(_, column) | Selection::Column(column) = selection {
+                menu = self.layout_menu(menu, column, &console);
+            }
             let page = page.clone();
             let sql = self.sql_result();
             let full = self.can_export_all();
@@ -520,15 +542,38 @@ impl Console {
         let page = self.page.clone();
         let sql = self.sql_result();
         let full = self.can_export_all();
+        let selected = self.selection;
         PopoverMenu::new("export-results")
             .trigger_with_tooltip(
-                tool("export-page", IconName::Download, t("Export results"))
-                    .disabled(self.exporting.is_some() || !self.target_active(cx)),
+                tool("export-page", IconName::Download, t("Export results")).disabled(
+                    self.exporting.is_some()
+                        || !self.target_active(cx)
+                        || self.has_drafts()
+                        || self.stale_result(cx),
+                ),
                 Tooltip::text(t("Export results")),
             )
             .menu(move |window, cx| {
                 let page = page.as_ref()?;
                 Some(ContextMenu::build(window, cx, |menu, _, _| {
+                    let menu = menu.when_some(selected, |menu, selection| {
+                        menu.header(t("Selection · new file only"))
+                            .item(entry(
+                                &console,
+                                page,
+                                t("CSV"),
+                                Command::SelectionCsv,
+                                Some(selection),
+                            ))
+                            .item(entry(
+                                &console,
+                                page,
+                                t("JSON array"),
+                                Command::SelectionJson,
+                                Some(selection),
+                            ))
+                            .separator()
+                    });
                     Self::formats(menu, &console, page, sql, full)
                 }))
             })

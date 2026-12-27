@@ -501,10 +501,8 @@ fn deliver(
         || source.engine.is_sql() && matches!(operation, Operation::Describe(_));
     let data = session.grant() == Grant::Data;
     let summary = page.agent_page(structure || data, offset);
-    // Expressions, aliases, views and document payloads lack a reliable field lineage.
-    let verified_table =
-        matches!(operation, Operation::Browse { .. }) && source.engine.is_sql() && page.editable;
-    let prompt = (data && !structure && !verified_table && !page.rows.is_empty()).then(|| {
+    // A table's editability says nothing about permission to transmit its contents.
+    let prompt = (data && !structure && !page.rows.is_empty()).then(|| {
         let preview = format!(
             "{} · {} → {}\n{summary}",
             connection_target(source),

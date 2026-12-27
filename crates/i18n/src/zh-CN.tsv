@@ -7815,3 +7815,157 @@ Read-only history is unavailable in this project.	此项目无法读取旧版会
 Sign in here for IDE assistance. To chat with Codex, choose Codex in New Thread.	在此登录以使用 IDE 辅助功能。要与 Codex 对话，请在新建会话时选择 Codex。
 ChatGPT models for IDE assistance	用于 IDE 辅助功能的 ChatGPT 模型
 Sensitive content hidden	已隐藏敏感内容
+8 columns · 25 rows each · 2 MiB · 15 s	8 列 · 每列 25 行 · 2 MiB · 15 秒
+A column type cannot be compared exactly in the grid.	有字段类型无法在网格中精确比较。
+Add row	新增行
+All schemas	全部架构
+All types	全部类型
+Any time	不限时间
+Auto-commit	自动提交
+Block changes and Agent access	禁止写入和智能体访问
+Block changes through this connection	禁止通过此连接写入
+CSV with headers	带表头的 CSV
+Cannot read query history	无法读取查询历史
+Cannot verify trigger permissions for grid editing.	无法验证表的触发器权限，暂不可编辑。
+Change rejected. All changes rolled back. Correct the draft or compare live values.	该行修改失败，整批已回滚。请修正草稿或比对最新数据。
+Changes committed. Refresh the page before editing again.	更改已提交，请刷新页面后再编辑。
+Check the clipboard delimiter and column count.	请检查剪贴板中的分隔符和列数。
+Check the quoted database object name	检查数据库对象名称及引号
+Choose columns	选择列
+Choose table	选择表
+Clipboard row	剪贴板行
+Close or unpin results before running this script	请先关闭结果或取消固定，再执行脚本
+Close result	关闭结果
+Commit or roll back the transaction before closing.	请先提交或回滚事务，再关闭标签。
+Committed	已提交
+Connection test canceled	连接测试已取消
+Copy error message	复制错误信息
+Copy original SQL	复制原始 SQL
+Copy selection as	复制选区为
+Copy status	复制状态
+Correct filter	修正筛选条件
+Could not copy selection	无法复制选区
+Could not count matching rows	无法统计匹配的行数
+Count matching rows on server	在服务器上统计匹配的行数
+Database, object or column	库、对象或列名
+Disabled in production	生产环境已禁用
+Discard all grid changes?	放弃网格中的全部更改？
+Discard unsent grid changes?	放弃尚未发送的表格改动？
+Duplicate row	复制为新行
+Enter all required values before review.	请先填写所有必填字段。
+Executed successfully · no result set	执行成功 · 无结果集
+Execution messages · stop on first error	执行消息 · 出错即停
+Filter history	筛选历史
+Filter query history	筛选查询历史
+Find in table contents	跨表查找内容
+Find loaded objects	查找已加载对象
+Find text is too long	查找文本过长
+Fit column to data	按内容调整列宽
+Generated, hidden or read-only columns prevent safe grid edits.	表中含有生成列、隐藏列或只读列，无法安全编辑。
+Go to SQL	定位到 SQL
+Grid changes	网格更改
+Grid changes exceed the size limit.	网格更改超过大小限制。
+Grid editing requires a base table without triggers or cascading writes.	网格编辑需要没有触发器和级联写入的基础表。
+Grid editing supports up to 64 columns for original value checks.	为核对原值，网格编辑最多支持 64 列。
+Hide column	隐藏此列
+History is disabled for production sources	生产数据源不记录查询历史
+Invalid edit	无效的编辑
+Invalid or overly complex regular expression	正则表达式无效或过于复杂
+Invalid value for this column or key.	输入值不符合列或键的约束。
+JSON with column names	带列名的 JSON
+Just now	刚刚
+Keep in draft	暂存
+Keep this draft and start a new session without running SQL	保留草稿并开启新会话，不执行 SQL
+Last 24 hours	最近 24 小时
+Last hour	最近 1 小时
+Loaded tables · May scan entire tables	已加载的表 · 可能扫描全表
+Local changes	本地更改
+Mark for deletion	标记删除
+Maximize or restore results	最大化或还原查询结果
+Next data source	下一个数据源
+No matching queries	没有匹配的查询
+Object is outside the loaded tree	对象不在已加载的目录中
+Object or column name	对象或列名
+Open matching rows	打开匹配行
+Open qualified SQL draft	打开带限定名的 SQL 草稿
+Original key not found on the reloaded page.	重新加载的页面中未找到原主键。
+Original → live · draft	原值 → 最新值 · 草稿
+Partial result	部分结果
+Paste mapping	粘贴映射
+Paste runs past this page. Add new rows explicitly.	粘贴范围超出本页，请先手动添加新行。
+Pending commit	等待提交
+Pin column	固定此列
+Pin result	固定结果
+Preview paste	预览粘贴
+Previous data source	上一个数据源
+Query completed before cancellation	取消生效前查询已完成
+Recent objects	最近使用的对象
+Reconnect console	重新连接控制台
+Redo grid change	重做网格更改
+Reload and compare	重新加载并比对
+Reloaded page	重新加载的页面
+Rename result…	重命名结果…
+Requires a separate session grant	需另行授权当前会话
+Restore column layout	恢复全部列及原顺序
+Restore in a new console without running	在新控制台中恢复，不执行查询
+Restore row	取消删除标记
+Restore this row before editing.	请先取消该行的删除标记。
+Result limit reached · Partial results	已达结果上限 · 部分结果
+Reveal in database tree	在数据库树中定位
+Revert row	还原该行
+Review account permissions on the General tab	请在常规选项卡中核对账户权限
+Review changes…	审阅更改…
+Review is too large. Stage fewer rows.	审阅内容过大，请减少暂存行数。
+Rolled back	已回滚
+Routines	函数与过程
+SQL draft	SQL 草稿
+Script stopped	脚本已中止
+Search complete	搜索完成
+Search database objects	搜索数据库对象
+Select a connected SQL database first	请先选择已连接的 SQL 数据库
+Select up to 8 columns	最多选择 8 列
+Selection · new file only	选区 · 仅新建文件
+Stop counting	停止计数
+Stop test	停止测试
+Stopped · Partial results	已停止 · 部分结果
+Submitting grid changes…	正在提交网格更改…
+Submit…	提交…
+TSV	TSV
+TSV with headers	带表头的 TSV
+Table definition changed. All changes rolled back.	表结构已变更，整批已回滚。
+The submission is still running. Wait for its outcome before making another change.	正在提交，请等待结果后再修改。
+This draft has changed. Review it before deleting.	草稿已更改，请检查后再删除。
+This page contains values that cannot be verified exactly.	本页含有无法精确核对的原值。
+This removes the local drafts and their undo history.	将移除本地草稿和撤销记录。
+This schema is outside the current tree	此架构不在当前树中
+This table has no verifiable primary key.	该表没有可验证的主键。
+Time limit reached · Partial results	已超时 · 部分结果
+Toggle multiline editor	切换多行编辑器
+Toggle query output	折叠或显示查询结果
+Transaction started	事务已开启
+Undo grid change	撤销网格更改
+Unpin column	取消固定列
+Unpin result	取消固定结果
+Use live originals	按最新原值更新草稿
+Value contains…	值包含…
+Verified · clear draft	已核对，清除草稿
+Wait for the database operation to finish before closing.	数据库操作仍在进行，请等待完成后再关闭。
+Write outcome unknown. Close without checking?	写入结果未知。未核对就关闭？
+Write outcome unknown. Reload and verify before editing.	写入结果未知，请重新加载并核对后再编辑。
+d ago	天前
+h ago	小时前
+min ago	分钟前
+Add sanitized error to Agent	将脱敏错误添加到智能体
+Another edited row already uses this key.	另一条待修改的记录已使用该主键。
+Apply filter and sort	应用筛选与排序
+Check column names and values. Use AND for up to four conditions and up to three sort columns.	请检查列名和值。用 AND 连接最多 4 个条件，可按最多 3 列排序。
+Copy original value	复制原始值
+Duplicate primary key in grid changes.	网格更改中有重复的主键。
+Empty string	空字符串
+No grid changes were sent. Check the connection and try again.	未发送网格更改，请检查连接后重试。
+Open table in new tab	在新标签页中打开表
+Preview table data	预览表数据
+Server filter · Enter to apply, Tab to complete a column, Esc to reset	服务端筛选 · Enter 应用，Tab 补全列名，Esc 还原
+Server sort · column ASC, column DESC	服务端排序 · 列名 ASC，列名 DESC
+Toggle formatted JSON	切换 JSON 格式化视图
+Use DEFAULT instead of zero for an auto-increment column.	自增列请用 DEFAULT 代替 0。
