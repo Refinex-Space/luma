@@ -389,9 +389,11 @@ async fn serve_scoped(
         executor,
         stream,
         || {},
-        async |metadata: &Value| {
+        false,
+        async |metadata: &Value, _| {
             ensure!(scope.accepts(metadata), "Terminal session changed");
-            read().await
+            let files = read().await?;
+            Ok(json!({"version":1,"indexedFiles":files}))
         },
     )
     .await

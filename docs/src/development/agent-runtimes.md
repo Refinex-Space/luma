@@ -114,6 +114,16 @@ To add a driver, define a distinct provider ID, restrict the launch environment,
 
 The separation between a driver instance and a thread follows the pattern in [T3 Code's adapter registry](https://github.com/pingdotgg/t3code/blob/169a96ec61a9/apps/server/src/orchestration-v2/ProviderAdapterRegistry.ts). Its [event sink](https://github.com/pingdotgg/t3code/blob/169a96ec61a9/apps/server/src/orchestration-v2/EventSink.ts) persists a transactional event log for multi-client recovery. Luma uses the existing local sidebar index and native replay, avoiding a second authoritative transcript.
 
+## Trace an editor request {#editor-service}
+
+Start with `agent_servers/src/code.rs`. The versioned tool `luma_code_v1` has one action schema. Codex receives it through dynamic tools. Claude Code uses an SDK MCP server, OpenCode uses its session's isolated MCP connection and compatible ACP agents use the desktop stdio relay. The terminal relay advertises only the project overview.
+
+The initial `selection` request takes no reference. Later requests must carry the opaque reference from the last successful response. An edit or undo rotates it. Results contain a version, action, reference, data and locations. A location identifies a relative path in the shared working tree and a one-based line and UTF-8 byte column. The host retains the full buffer clock. The revision label alone grants no access.
+
+Follow the request through `code/binding.rs` for ownership and approval, `code/semantic.rs` for language services and `code/verification.rs` for Git, paused locations and fixed tasks. The host allows at most 8 KiB of selected text, 32 KiB of serialized results and 16 edited buffers. It preflights all targets before applying edits. A stopped or timed-out request can leave effects that began before cancellation. Inspect the editor and task state before retrying.
+
+Run `node script/check-ide-session.mjs` to check the local Maven, TypeScript and Git fixture. For a full workbench replay, build `zed-visual-test-runner` with `--features visual-tests`, set `LUMA_TEST_SPRING_JAR` to the Spring Boot language server and run `node script/agent-replay.mjs --phase=09 ide-420`. The replay needs JDK 25, JDT LS, Maven with the example dependencies cached locally, vtsls and tsc. Its controlled ACP peer is registered as a task-capable test session. Production ACP mode names cannot grant host process execution.
+
 ## Verify changes {#verify}
 
 Run from the repository root with Node.js 22 or newer on the path. The Rust protocol fixtures use a local Node process. The default JavaScript tests inject SDK doubles.

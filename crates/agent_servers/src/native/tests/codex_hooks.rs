@@ -6,9 +6,19 @@ use std::fs;
 
 const SAMPLE_MARKER: &str = "luma-sample-fixture";
 
-async fn respond(listener: TcpListener, sample: bool, dynamic: bool) -> Result<()> {
+async fn respond(listener: TcpListener, sample: bool, dynamic: bool, editor: bool) -> Result<()> {
     let mut index = 0;
-    let expected = if sample || dynamic { 3 } else { 2 };
+    let contract: Vec<Value> =
+        serde_json::from_str(include_str!("../fixtures/code-contract.json"))?;
+    let mut stale = String::new();
+    let expected = if editor {
+        5 + contract.len()
+    } else if sample || dynamic {
+        3
+    } else {
+        2
+    };
+    let mut reference = String::new();
     while index < expected {
         let (stream, _) = listener.accept().await?;
         let mut stream = BufReader::new(stream);
@@ -71,6 +81,80 @@ async fn respond(listener: TcpListener, sample: bool, dynamic: bool) -> Result<(
                 );
             }
         }
+        let code_arguments = if editor {
+            let payload: Value = serde_json::from_slice(&request)?;
+            ensure!(
+                payload["tools"].as_array().is_some_and(|tools| tools
+                    .iter()
+                    .any(|tool| tool["name"] == crate::code::NAME)),
+                "code discovery"
+            );
+            if index > 1 {
+                let result = payload["input"]
+                    .as_array()
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .rev()
+                            .find(|item| item["type"] == "function_call_output")
+                    })
+                    .context("missing editor result")?;
+                let text = result["output"]
+                    .as_str()
+                    .or_else(|| result["output"][0]["text"].as_str())
+                    .context("invalid editor result")?;
+                if index == 2 || index == 4 {
+                    let body: Value = serde_json::from_str(text)?;
+                    ensure!(
+                        body["locations"][0]["path"] == "main.rs"
+                            && body["locations"][0]["byteColumn"] == 5,
+                        "missing location"
+                    );
+                    if index == 2 {
+                        ensure!(
+                            body["data"]["text"] == "draft" && body["data"]["unsaved"] == true,
+                            "missing unsaved text"
+                        );
+                    } else {
+                        ensure!(
+                            body["data"]["applied"] == true && body["data"]["saved"] == false,
+                            "missing edit"
+                        );
+                    }
+                    stale = reference.clone();
+                    reference = body["reference"]
+                        .as_str()
+                        .context("missing reference")?
+                        .to_owned();
+                } else {
+                    ensure!(
+                        text.contains(if index > 4 && index < expected {
+                            "stale"
+                        } else {
+                            "denied"
+                        }),
+                        "missing refusal at {index}"
+                    );
+                }
+            }
+            match index {
+                1 => Some(json!({"action":"selection"})),
+                4.. if index < expected - 1 => {
+                    let mut check = contract
+                        .get(index - 4)
+                        .context("missing contract action")?
+                        .clone();
+                    check["reference"] = json!(stale);
+                    Some(check)
+                }
+                2.. if index < expected => Some(
+                    json!({"action":"replace","reference":reference,"value":if index==3{"fixed"}else{"forbidden"}}),
+                ),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let message = json!({"id":format!("msg_{index}"),"type":"message","role":"assistant","phase":"final_answer","content":[]});
         let mut body = String::new();
         for (kind, mut value) in [
@@ -89,6 +173,15 @@ async fn respond(listener: TcpListener, sample: bool, dynamic: bool) -> Result<(
                 json!({"response":{"id":format!("resp_{index}"),"usage":{"input_tokens":16,"output_tokens":4,"total_tokens":20}}}),
             ),
         ] {
+            if let Some(arguments) = &code_arguments {
+                match kind {
+                    "response.output_text.delta" => continue,
+                    "response.output_item.added" | "response.output_item.done" => {
+                        value["item"] = json!({"type":"function_call","id":format!("fc_code{index}"),"name":crate::code::NAME,"call_id":format!("call_code{index}"),"arguments":arguments.to_string()});
+                    }
+                    _ => {}
+                }
+            }
             if dynamic && index == 1 {
                 match kind {
                     "response.output_text.delta" => continue,
@@ -147,44 +240,7 @@ async fn run(sample: bool, dynamic: bool) -> Result<()> {
     fs::create_dir(&home)?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
-    let model = smol::spawn(respond(listener, sample, dynamic));
-    let binary = which::which("codex")?.canonicalize()?;
-    let sandbox = format!(
-        r#"(version 1)
-(allow default)
-(deny network-outbound)
-(deny network-inbound)
-(allow network-outbound (remote ip "localhost:{port}"))
-(deny file-read* file-write* (subpath "/Users"))
-(allow file-read* (literal {}))
-(deny file-write*)
-(allow file-write* (subpath {}) (literal "/dev/null"))"#,
-        json!(binary),
-        json!(root)
-    );
-    fs::write(
-        home.join("config.toml"),
-        format!(
-            r#"model_provider = "fixture"
-model = "gpt-5.4"
-check_for_update_on_startup = false
-cli_auth_credentials_store = "file"
-chatgpt_base_url = "http://127.0.0.1:{port}/backend-api"
-openai_base_url = "http://127.0.0.1:{port}/v1"
-[analytics]
-enabled = false
-[features]
-enable_request_compression = false
-[model_providers.fixture]
-name = "fixture"
-base_url = "http://127.0.0.1:{port}/v1"
-wire_api = "responses"
-requires_openai_auth = false
-request_max_retries = 0
-stream_max_retries = 0
-"#
-        ),
-    )?;
+    let model = smol::spawn(respond(listener, sample, dynamic, false));
     let hooks = home.join("hooks.json");
     fs::write(
         &hooks,
@@ -192,28 +248,7 @@ stream_max_retries = 0
             &json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/usr/bin/true","timeout":3}]}]}}),
         )?,
     )?;
-    let mut command = Process::new("/usr/bin/sandbox-exec");
-    command
-        .env_clear()
-        .args(["-p", &sandbox])
-        .arg(binary)
-        .args(["app-server", "--listen", "stdio://"])
-        .env("HOME", &root)
-        .env("CODEX_HOME", &home)
-        .env("TMPDIR", &root)
-        .env("SHELL", "/bin/sh")
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .current_dir(&cwd);
-    mask_child_signal(&mut command);
-    let mut wire = wire::Wire::spawn(launch::Launch {
-        command,
-        cwd: cwd.clone(),
-        executor: executor(),
-        module: None,
-        executable: None,
-    })?;
+    let mut wire = fixture_wire(&root, &home, &cwd, port)?;
     let version = codex::initialize(&mut wire, "test").await?;
     if sample {
         ensure!(
@@ -417,5 +452,217 @@ stream_max_retries = 0
     if !visible.is_empty() {
         println!("LUMA_STOP_TRACE {}", Value::Array(visible));
     }
+    Ok(())
+}
+
+fn fixture_wire(root: &Path, home: &Path, cwd: &Path, port: u16) -> Result<wire::Wire> {
+    let binary = which::which("codex")?.canonicalize()?;
+    let sandbox = format!(
+        r#"(version 1)
+(allow default)
+(deny network-outbound)
+(deny network-inbound)
+(allow network-outbound (remote ip "localhost:{port}"))
+(deny file-read* file-write* (subpath "/Users"))
+(allow file-read* (literal {}))
+(deny file-write*)
+(allow file-write* (subpath {}) (literal "/dev/null"))"#,
+        json!(binary),
+        json!(root)
+    );
+    fs::write(
+        home.join("config.toml"),
+        format!(
+            r#"model_provider = "fixture"
+model = "gpt-5.4"
+check_for_update_on_startup = false
+cli_auth_credentials_store = "file"
+chatgpt_base_url = "http://127.0.0.1:{port}/backend-api"
+openai_base_url = "http://127.0.0.1:{port}/v1"
+[analytics]
+enabled = false
+[features]
+enable_request_compression = false
+[model_providers.fixture]
+name = "fixture"
+base_url = "http://127.0.0.1:{port}/v1"
+wire_api = "responses"
+requires_openai_auth = false
+request_max_retries = 0
+stream_max_retries = 0
+"#
+        ),
+    )?;
+    let mut command = Process::new("/usr/bin/sandbox-exec");
+    command
+        .env_clear()
+        .args(["-p", &sandbox])
+        .arg(binary)
+        .args(["app-server", "--listen", "stdio://"])
+        .env("HOME", root)
+        .env("CODEX_HOME", home)
+        .env("TMPDIR", root)
+        .env("SHELL", "/bin/sh")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .current_dir(cwd);
+    mask_child_signal(&mut command);
+    wire::Wire::spawn(launch::Launch {
+        command,
+        cwd: cwd.to_path_buf(),
+        executor: executor(),
+        module: None,
+        executable: None,
+    })
+}
+
+#[gpui::test]
+async fn real_app_server_code_selection_decline_edit_and_revoke(cx: &mut gpui::TestAppContext) {
+    cx.executor().allow_parking();
+    smol::future::or(editor_exchange(cx), async {
+        executor().timer(Duration::from_secs(45)).await;
+        anyhow::bail!("Codex IDE timeout")
+    })
+    .await
+    .expect("installed App Server code exchange");
+}
+
+async fn editor_exchange(cx: &mut gpui::TestAppContext) -> Result<()> {
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let cwd = root.join("order 示例");
+    let home = root.join("codex");
+    fs::create_dir(&cwd)?;
+    fs::create_dir(&home)?;
+    let file = cwd.join("main.rs");
+    fs::write(&file, "let disk = 1;")?;
+    let files = crate::e2e_tests::init_test(cx).await;
+    files
+        .insert_tree(&cwd, json!({"main.rs":"let disk = 1;"}))
+        .await;
+    let project = Project::test(files, [cwd.as_path()], cx).await;
+    cx.run_until_parked();
+    let path = cx.update(|cx| -> Result<_> {
+        let store = project.read(cx).worktree_store();
+        let tree = project
+            .read(cx)
+            .visible_worktrees(cx)
+            .next()
+            .context("worktree")?
+            .read(cx)
+            .id();
+        trusted_worktrees::init(Default::default(), cx);
+        trusted_worktrees::track_worktree_trust(store.clone(), None, None, None, cx);
+        TrustedWorktrees::try_get_global(cx)
+            .context("trust")?
+            .update(cx, |trusted, cx| {
+                trusted.trust(&store, HashSet::from_iter([PathTrust::Worktree(tree)]), cx)
+            });
+        project
+            .read(cx)
+            .find_project_path(&file, cx)
+            .context("workspace source")
+    })?;
+    let buffer = project
+        .update(cx, |project, cx| project.open_buffer(path, cx))
+        .await?;
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(4..8, "draft")], None, cx);
+    });
+    let session = cx.update(|cx| crate::code::Session::new(&project, &buffer, 4..9, true, cx))?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    let mut wire = fixture_wire(&root, &home, &cwd, port)?;
+    let model = smol::spawn(respond(listener, false, false, true));
+    let version = codex::initialize(&mut wire, "test").await?;
+    let result=wire.call("thread/start",json!({"cwd":cwd,"modelProvider":"fixture","sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user",
+        "historyMode":"paginated","dynamicTools":[ide::definition(),crate::code::definition()]})).await?;
+    let id = codex::string(&result["thread"], "id")?;
+    let input = json!({"content":[{"type":"text","text":"exercise local editor only"}],"model":"gpt-5.4","permissionMode":"workspace-write"});
+    let begin = wire
+        .call("turn/start", codex::turn_params(&id, input, None)?)
+        .await?;
+    let turn = codex::string(&begin["turn"], "id")?;
+    let authority = ide::Authority::fixture(wire.instance_id());
+    let mut calls = HashSet::default();
+    let contract: Vec<Value> =
+        serde_json::from_str(include_str!("../fixtures/code-contract.json"))?;
+    loop {
+        let event = wire.next().await?;
+        let params = &event["params"];
+        match event["method"].as_str() {
+            Some("item/tool/call") => {
+                ensure!(
+                    params["threadId"] == id
+                        && params["turnId"] == turn
+                        && params["tool"] == crate::code::NAME
+                        && params["namespace"].is_null(),
+                    "wrong scope"
+                );
+                ensure!(calls.insert(codex::string(params, "callId")?), "duplicate");
+                let request = crate::code::Request::parse(&params["arguments"])?;
+                let permit = authority
+                    .issue()
+                    .context("access unavailable")?
+                    .with_code(Some(request.clone()));
+                if (4..=3 + contract.len()).contains(&calls.len()) {
+                    ensure!(
+                        contract
+                            .get(calls.len() - 4)
+                            .is_some_and(|case| case["action"] == request.action)
+                    );
+                    let plan = cx.update(|cx| session.prepare(request, cx)).await;
+                    ensure!(matches!(plan,Err(error) if error.to_string()=="stale"));
+                    wire.write(
+                        json!({"id":event["id"],"result":permit.code_result(json!("stale"))}),
+                    )
+                    .await?;
+                    continue;
+                }
+                let plan = cx.update(|cx| session.prepare(request, cx)).await?;
+                let value = match calls.len() {
+                    1 => {
+                        ensure!(plan.detail.contains("draft"));
+                        cx.update(|cx| plan.execute(cx)).await?
+                    }
+                    2 => {
+                        ensure!(plan.detail.contains("- draft\n+ forbidden"));
+                        json!(false)
+                    }
+                    3 => {
+                        ensure!(plan.detail.contains("- draft\n+ fixed"));
+                        cx.update(|cx| plan.execute(cx)).await?
+                    }
+                    count if count == 4 + contract.len() => {
+                        authority.revoke();
+                        ensure!(!permit.valid_for_code());
+                        json!(false)
+                    }
+                    _ => anyhow::bail!("extra call"),
+                };
+                wire.write(json!({"id":event["id"],"result":permit.code_result(value)}))
+                    .await?;
+            }
+            Some("turn/completed") if params["turn"]["id"] == turn => {
+                ensure!(params["turn"]["status"] == "completed", "unfinished turn");
+                break;
+            }
+            Some("error") => anyhow::bail!("App Server error"),
+            _ => {}
+        }
+    }
+    model.await?;
+    ensure!(calls.len() == 4 + contract.len() && authority.issue().is_none());
+    assert_eq!(
+        buffer.read_with(cx, |buffer, _| buffer.text()),
+        "let fixed = 1;"
+    );
+    assert_eq!(fs::read_to_string(file)?, "let disk = 1;");
+    eprintln!(
+        "Codex {version}: discovered, draft and location delivered, decline, edit, 22 stale actions rejected, revoked response withheld. Disk unchanged."
+    );
+    wire.shutdown().await;
     Ok(())
 }

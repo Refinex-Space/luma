@@ -7697,3 +7697,42 @@ Session options	会话选项
 This session only	仅限本次会话
 IDE pairing is unavailable on this system.	当前系统不支持 IDE 配对。
 The CLI location changed. Open the agent terminal again.	命令行程序路径已更改。请重新打开智能体终端。
+Run project task	运行项目任务
+Review editor changes	审阅编辑器修改
+Share editor results	共享编辑器结果
+This runs project code against saved files. Unsaved changes are not included.	将运行项目代码，仅检查磁盘文件，不含未保存的修改。
+Workspace unavailable	工作区不可用
+Select code in an open editor first.	请先在编辑器中选择代码。
+Choose one selection to share.	请只选择一段代码。
+Selection unavailable	选区不可用
+Select between 1 byte and 8 KiB of code.	请选择一段不超过 8 KiB 的代码。
+Editor tools	编辑器工具
+Share one selection with this session. Review each request before it runs.	仅向此会话共享当前选区。每次请求都需确认。
+Share read-only	只读共享
+Review edits	允许提出修改
+Allow requests for text edits. Each change needs a separate approval.	允许请求修改文本，逐次预览并确认。
+Allow requests to read this selection and related symbols.	允许请求读取选区和相关符号。
+Review each change	逐次确认修改
+Block task requests	禁止请求任务
+Allow task requests	允许请求任务
+Builds and tests run project code. Each request needs separate approval.	构建和测试会执行项目代码，每次请求均需单独批准。
+Stop sharing	停止共享
+The document changed. Compare the preview and share the new selection.	文档已更改，未覆盖输入。请对比预览并重新共享。
+Recent IDE requests	最近的 IDE 请求
+Add result to draft	将结果加入草稿
+Open Git diff	打开 Git 差异
+Project overview shares only the indexed file count. Each read requires approval.	项目概览只共享已索引文件数，每次读取均需批准。
+Undo IDE edit	撤销 IDE 修改
+Undo this editor change?	撤销这次编辑器修改？
+Awaiting index	等待索引
+Editor change applied	编辑器修改已应用
+Editor change undone	编辑器修改已撤销
+Selection changed. Share it again.	选区已更改，请重新共享。
+Not available in this mode	当前模式不可用
+Task execution requires a verified unrestricted runtime.	只有运行时明确允许执行项目代码时才可请求任务。
+Review staged changes	审阅暂存变更
+Review unstaged changes	审阅未暂存变更
+Test failure	测试失败
+IDE edit	IDE 编辑
+External change	外部更改
+Latest published diagnostics	最近发布的诊断

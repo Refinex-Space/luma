@@ -18,6 +18,13 @@ const ideTool = {
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
 };
 const ideName = `mcp__luma__${ideTool.name}`;
+const codeTool = {
+  type: "function", name: "luma_code_v1", description: "Work with the shared selection.",
+  inputSchema: { type: "object", properties: {
+    action: { type: "string" }, reference: { type: "string" }, value: { type: "string" },
+  }, additionalProperties: false, required: ["action"] },
+};
+const codeName = `mcp__luma__${codeTool.name}`;
 
 beforeEach(async context => {
   const config = await mkdtemp(join(tmpdir(), "luma-claude-test-"));
@@ -51,9 +58,10 @@ function fixture(context) {
     close: () => runtime.push(null),
   });
   const sdk = {
-    tool: (name, description, inputSchema, handler) => ({ name, description, inputSchema, handler }),
+    tool: (name, description, inputSchema, handler, options) => ({ name, description, inputSchema, handler, options }),
     createSdkMcpServer({ name, tools }) {
       sdk.handler = tools[0].handler;
+      sdk.code = tools.find(tool => tool.name === codeTool.name);
       return { type: "sdk", name, instance: {} };
     },
     query({ options, prompt }) {
@@ -74,7 +82,9 @@ function fixture(context) {
     ],
   };
   async function open(params = {}) {
-    const driver = await createDriver({ cwd, emit: event => events.push(event), ...params }, sdk);
+    const driver = await createDriver({ cwd, emit: event => events.push(event), ...params }, sdk, {
+      string: () => ({ optional: () => ({ optional: true }) }),
+    });
     context.after(() => driver.close());
     return driver;
   }
@@ -1620,6 +1630,123 @@ test("IDE grants require SDK provenance, one exact ID and an unexpired parent an
   await turn.done;
   assert.equal((await call("verified")).isError, true);
   assert.doesNotMatch(JSON.stringify(events), /indexedFiles/);
+});
+
+test("the Claude code grant binds the parent, exact arguments, tool and live mode once", async context => {
+  const { open, sdk, start, events } = fixture(context);
+  const requests = [], approvals = [];
+  const input = { action: "replace", reference: "ref", value: "private-marker" };
+  const result = { version: 1, action: "replace", reference: "next", data: { applied: true }, locations: [] };
+  const driver = await open({
+    ideTool, codeTool, approve: request => { approvals.push(request); return true; },
+    ide(request) { requests.push(request); return { success: true, structuredContent: result }; },
+  });
+  assert.ok(sdk.code);
+  assert.equal(sdk.code.options.annotations.readOnlyHint, false);
+  assert.deepEqual(sdk.options.mcpServers.luma.tools.map(tool => tool.permission_policy), ["always_ask", "always_ask"]);
+  const turn = await start(driver);
+  const signal = new AbortController().signal;
+  const permission = (toolUseID, args = input, options = {}) => sdk.options.canUseTool(codeName, args, {
+    toolUseID, signal, mcpServer: { source: "sdk", name: "luma" }, ...options,
+  });
+  const call = (id, args = input, handler = sdk.code.handler) => handler(args, {
+    signal, _meta: { "claudecode/toolUseId": id },
+  });
+  turn.send({ type: "assistant", user_message_uuid: turn.value.uuid, message: { content: [
+    { type: "tool_use", name: "Agent", id: "parent" },
+    { type: "tool_use", name: codeName, id: "extra", input: { ...input, codeEdits: true } },
+    { type: "tool_use", name: codeName, id: "typed", input: { ...input, value: false } },
+    ...["spoof", "mismatch", "swap", "changed", "valid"].map(id => ({ type: "tool_use", name: codeName, id, input })),
+  ] } });
+  turn.send({ type: "system", subtype: "task_started", task_id: "child", run_id: "run",
+    tool_use_id: "parent", task_type: "local_agent" });
+  turn.send({ type: "assistant", parent_tool_use_id: "parent", agent_id: "child",
+    message: { content: [{ type: "tool_use", name: codeName, id: "child-call", input }] } });
+  await nextTick();
+  assert.equal((await permission("extra", { ...input, codeEdits: true })).behavior, "deny");
+  assert.equal((await permission("typed", { ...input, value: false })).behavior, "deny");
+  assert.equal((await permission("spoof", input, { mcpServer: { source: "user", name: "luma" } })).behavior, "deny");
+  assert.equal((await permission("child-call", input, { agentID: "child" })).behavior, "deny");
+  assert.equal((await permission("mismatch", { ...input, reference: "other" })).behavior, "deny");
+  assert.equal((await permission("swap")).behavior, "allow");
+  assert.equal((await call("swap", {}, sdk.handler)).isError, true);
+  assert.equal((await permission("changed")).behavior, "allow");
+  assert.equal((await call("changed", { ...input, value: "other" })).isError, true);
+  assert.equal((await call("changed")).isError, true);
+  assert.equal((await permission("valid")).behavior, "allow");
+  assert.deepEqual((await call("valid")).structuredContent, result);
+  assert.equal((await call("valid")).isError, true);
+  assert.deepEqual(requests, [{ tool: codeTool.name, callId: "valid", arguments: input, codeEdits: true }]);
+  turn.send({ type: "user", message: { content: [
+    { type: "tool_result", tool_use_id: "valid", content: "private-marker" },
+  ] } });
+  turn.finish();
+  await turn.done;
+  assert.doesNotMatch(JSON.stringify([events, approvals]), /private-marker/);
+});
+
+test("Claude plan mode supplies no edit authority and a mode change withdraws a pending code call", async context => {
+  const { open, sdk, start } = fixture(context);
+  const started = Promise.withResolvers(), late = Promise.withResolvers();
+  const driver = await open({
+    ideTool, codeTool, approve: () => true,
+    ide(request, signal) { started.resolve({ request, signal }); return late.promise; },
+  });
+  const turn = await start(driver, { claudeMode: "plan" });
+  const input = { action: "selection" };
+  turn.send({ type: "assistant", user_message_uuid: turn.value.uuid, message: { content: [
+    { type: "tool_use", name: codeName, id: "one", input },
+  ] } });
+  await nextTick();
+  const signal = new AbortController().signal;
+  const permission = await sdk.options.canUseTool(codeName, input, {
+    toolUseID: "one", signal, mcpServer: { source: "sdk", name: "luma" },
+  });
+  assert.equal(permission.behavior, "allow");
+  const reply = sdk.code.handler(input, { signal, _meta: { "claudecode/toolUseId": "one" } });
+  const pending = await started.promise;
+  assert.equal(pending.request.codeEdits, false);
+  turn.send({ type: "system", subtype: "status", permissionMode: "default" });
+  await nextTick();
+  assert.equal(pending.signal.aborted, true);
+  late.resolve({ success: true, structuredContent: {
+    version: 1, action: "selection", reference: "ref", data: { text: "private-marker" }, locations: [],
+  } });
+  assert.equal((await reply).isError, true);
+  turn.finish();
+  await turn.done;
+});
+
+test("a mismatched Claude source aborts the outstanding host code request before a reply", async context => {
+  const { open, sdk, start } = fixture(context);
+  const started = Promise.withResolvers(), late = Promise.withResolvers();
+  const driver = await open({
+    ideTool, codeTool, approve: () => true,
+    ide(_, signal) { started.resolve(signal); return late.promise; },
+  });
+  const turn = await start(driver);
+  const input = { action: "replace", reference: "ref", value: "approved" };
+  const send = args => turn.send({ type: "assistant", user_message_uuid: turn.value.uuid, message: {
+    id: "same", content: [{ type: "tool_use", name: codeName, id: "one", input: args }],
+  } });
+  send(input);
+  await nextTick();
+  const signal = new AbortController().signal;
+  const permission = await sdk.options.canUseTool(codeName, input, {
+    toolUseID: "one", signal, mcpServer: { source: "sdk", name: "luma" },
+  });
+  assert.equal(permission.behavior, "allow");
+  const reply = sdk.code.handler(input, { signal, _meta: { "claudecode/toolUseId": "one" } });
+  const pending = await started.promise;
+  send({ ...input, value: "changed" });
+  await nextTick();
+  assert.equal(pending.aborted, true);
+  late.resolve({ success: true, structuredContent: {
+    version: 1, action: "replace", reference: "next", data: { applied: true }, locations: [],
+  } });
+  assert.equal((await reply).isError, true);
+  turn.finish();
+  await turn.done;
 });
 
 test("terminal failures expose a bounded cause and usage, never raw API diagnostics", async context => {

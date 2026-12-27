@@ -18,14 +18,14 @@ use std::{
 use util::ResultExt as _;
 use workspace::Workspace;
 
-const PRIMARY: &str = "Atlas";
+pub(super) const PRIMARY: &str = "Atlas";
 const LIMITED: &str = "Codex";
 const OVERVIEW: &str = "核对已索引文件数，撤权后再试。";
 const TOOL: &str = "luma_project_overview_v1";
 const DENIED: &str = "项目访问权限已撤销，第二次请求被拒绝。";
 pub(crate) const SERVERS: [&str; 3] = [PRIMARY, LIMITED, agent_servers::CODEX_ID];
 
-fn options(model: &str) -> Value {
+fn options(model: &str, ide: bool) -> Value {
     let mut options = vec![
         json!({"id":"model","name":"模型","category":"model","type":"select","currentValue":model,
         "options":[{"value":"base","name":"Atlas Base"},{"value":"pro","name":"Atlas Pro"}]}),
@@ -33,6 +33,10 @@ fn options(model: &str) -> Value {
     if model == "base" {
         options.push(json!({"id":"speed","name":"速度","category":"speed","type":"select","currentValue":"normal",
             "options":[{"value":"normal","name":"标准"},{"value":"fast","name":"快速"}]}));
+    }
+    if ide {
+        options.push(json!({"id":"mode","name":"模式","category":"mode","type":"select",
+            "currentValue":"full-access","options":[{"value":"full-access","name":"允许项目任务"}]}));
     }
     Value::Array(options)
 }
@@ -45,7 +49,7 @@ fn update(session: &str, update: Value) {
     );
 }
 
-fn message(session: &str, text: &str) {
+pub(super) fn message(session: &str, text: &str) {
     update(
         session,
         json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
@@ -56,7 +60,7 @@ fn content(text: &str) -> Value {
     json!([{"type":"content","content":{"type":"text","text":text}}])
 }
 
-fn fence(gates: &Path, number: u64) -> Result<()> {
+pub(super) fn fence(gates: &Path, number: u64) -> Result<()> {
     update(
         PRIMARY,
         json!({"sessionUpdate":"usage_update","used":1000+number,"size":64000}),
@@ -167,7 +171,7 @@ fn finish_order(gates: &Path) -> Result<()> {
     Ok(())
 }
 
-struct Relay {
+pub(super) struct Relay {
     child: Child,
     output: BufReader<ChildStdout>,
 }
@@ -222,7 +226,7 @@ impl Relay {
         Ok(())
     }
 
-    fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
+    pub(super) fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
         self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
         let mut line = String::new();
         ensure!(
@@ -268,13 +272,14 @@ impl Relay {
     }
 }
 
-// This subprocess only reports simulated Java changes and Maven output. All
-// session, permission and configuration messages go over the real ACP transport.
+// The timeline case emits synthetic tool events. The IDE case instead requests
+// changes through the host and waits for actual editor and task results.
 pub(crate) fn fixture() -> Result<()> {
     let mut args = std::env::args().skip(2);
     let agent = args.next().context("missing agent")?;
     ensure!(matches!(agent.as_str(), PRIMARY | LIMITED));
     let gates = PathBuf::from(args.next().context("missing replay directory")?);
+    let ide = args.next().as_deref() == Some("--ide-workbench");
     let mut order = None;
     let mut probed = None;
     let mut model = "base";
@@ -308,15 +313,18 @@ pub(crate) fn fixture() -> Result<()> {
             Some("session/options") => {
                 ensure!(agent == PRIMARY && root.is_none() && params.get("mcpServers").is_none());
                 probed = Some(params["cwd"].clone());
-                json!({"configOptions":options(model)})
+                json!({"configOptions":options(model, ide)})
             }
             Some("session/new") => {
                 ensure!(root.is_none());
                 let directory = PathBuf::from(params["cwd"].as_str().context("missing ACP cwd")?);
-                ensure!(
-                    directory.ends_with("orders")
-                        && FILES.iter().all(|file| directory.join(file).is_file())
-                );
+                ensure!(directory.ends_with("orders"));
+                if ide {
+                    ensure!(directory.join(super::ide::SERVICE).is_file());
+                    ensure!(directory.join(super::ide::CHECKOUT).is_file());
+                } else {
+                    ensure!(FILES.iter().all(|file| directory.join(file).is_file()));
+                }
                 root = Some(directory);
                 if agent == PRIMARY {
                     ensure!(
@@ -332,7 +340,7 @@ pub(crate) fn fixture() -> Result<()> {
                         })
                         .context("missing IDE relay in session/new")?;
                     relay = Some(Relay::discover(server)?);
-                    json!({"sessionId":agent,"configOptions":options(model)})
+                    json!({"sessionId":agent,"configOptions":options(model, ide)})
                 } else {
                     json!({"sessionId":agent})
                 }
@@ -361,7 +369,7 @@ pub(crate) fn fixture() -> Result<()> {
                         && params["value"] == "pro"
                 );
                 model = "pro";
-                json!({"configOptions":options(model)})
+                json!({"configOptions":options(model, ide)})
             }
             Some("session/prompt") => {
                 ensure!(params["sessionId"] == agent);
@@ -372,6 +380,12 @@ pub(crate) fn fixture() -> Result<()> {
                         "handoff sent without confirmation"
                     );
                     message(LIMITED, "请先预览并附上要检查的代码。");
+                } else if ide && (prompt == super::ide::PROMPT || prompt == super::ide::FRONTEND) {
+                    super::ide::exercise(
+                        relay.as_mut().context("missing IDE relay")?,
+                        &gates,
+                        prompt == super::ide::FRONTEND,
+                    )?;
                 } else if prompt == OVERVIEW {
                     relay
                         .as_mut()

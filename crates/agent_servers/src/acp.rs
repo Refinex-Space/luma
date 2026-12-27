@@ -19,6 +19,7 @@ pub use terminal_updates::{DecodedTerminalNotification, DecodedTerminalUpdate};
 pub use v1::test_support;
 pub use v1::{AcpConnection, AcpSessionList, GEMINI_TERMINAL_AUTH_METHOD_ID};
 pub use v2::AcpV2Connection;
+pub(crate) use v2::config_option_supports_value;
 
 use acp_thread::{
     AcpThread, AuthRequired, ElicitationStore, LoadError, elicitation::ElicitationRequest,

@@ -2,6 +2,8 @@
 //! fence so a slow GPU cannot race ahead of the requested protocol snapshot.
 #[path = "agent_replay/acp.rs"]
 pub(super) mod acp;
+#[path = "agent_replay/ide.rs"]
+pub(super) mod ide;
 #[path = "agent_replay/opencode.rs"]
 mod opencode;
 #[path = "agent_replay/sdk.rs"]
@@ -514,7 +516,7 @@ impl Recording<'_> {
                 "item": top.item_ix, "offset": f32::from(top.offset_in_item),
                 "following": list.is_following_tail(), "tools": tools
             });
-            if self.output.ends_with("acp-420") {
+            if self.output.ends_with("acp-420") || self.output.ends_with("ide-420") {
                 state["agent"] = json!(thread.connection().agent_id().to_string());
                 if let Some(tools) = agent_servers::AcpIdeTools::for_thread(&view.thread, cx) {
                     state["ide"] = json!({"status":format!("{:?}",tools.status()),
@@ -644,6 +646,9 @@ pub(super) fn run(
         .read(|cx| panel.read(cx).active_thread_view(cx))
         .context("missing session draft")?;
     let thread = cx.read(|cx| view.read(cx).thread.clone());
+    if case == "ide-420" {
+        return ide::run(&thread, &workspace, &mut recording, cx);
+    }
     if case.starts_with("meter-") {
         return measure_motion(case.ends_with("reduced"), &thread, &mut recording, cx);
     }
@@ -1486,13 +1491,13 @@ pub(super) fn run(
             agent_servers::SessionTools::for_thread(&thread, cx)
                 .is_some_and(|tools| tools.revoked())
         };
-        click(1380., 565., cx);
+        click(1380., 545., cx);
         recording.frame("ask-again", 125, cx)?;
         let allowed = !cx.read(revoked);
-        click(1380., 565., cx);
+        click(1380., 545., cx);
         recording.frame("revoke-control", 125, cx)?;
         let withdrawn = cx.read(revoked);
-        click(1130., 564., cx);
+        click(1130., 545., cx);
         recording.frame("check-connection", 150, cx)?;
         click(1328., 58., cx);
         recording.frame("checks", 150, cx)?;

@@ -1,5 +1,5 @@
-//! The transport advertises a schema, never a grant. The host reads only an
-//! in-memory count from the exact project entity that opened this instance.
+//! Advertising a schema grants no access. The project overview and the
+//! explicitly shared document have separate authorization lifetimes.
 pub(crate) mod acp;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod terminal;
@@ -23,7 +23,7 @@ use uuid::Uuid;
 const OVERVIEW: &str = "luma_project_overview_v1";
 pub(super) const TIMEOUT: Duration = Duration::from_secs(90);
 
-pub(super) fn allowed(project: &Entity<Project>, cx: &App) -> bool {
+pub(crate) fn allowed(project: &Entity<Project>, cx: &App) -> bool {
     let project = project.read(cx);
     let mut trees = project.visible_worktrees(cx);
     let Some(first) = trees.next() else {
@@ -68,7 +68,8 @@ async fn serve_mcp(
     executor: &gpui::BackgroundExecutor,
     stream: impl futures::AsyncRead + futures::AsyncWrite + Unpin,
     mut discovered: impl FnMut(),
-    mut read: impl AsyncFnMut(&Value) -> Result<usize>,
+    code: bool,
+    mut read: impl AsyncFnMut(&Value, Option<crate::code::Request>) -> Result<Value>,
 ) -> Result<()> {
     use futures::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, io::BufReader};
     let (reader, mut writer) = stream.split();
@@ -115,40 +116,69 @@ async fn serve_mcp(
                 let schema = definition();
                 let tool = json!({"name":schema["name"],"description":schema["description"],"inputSchema":schema["inputSchema"],"outputSchema":schema["outputSchema"],
                     "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}});
-                json!({"tools":[tool]})
+                let mut tools = vec![tool];
+                if code {
+                    let schema = crate::code::definition();
+                    tools.push(json!({"name":schema["name"],"description":schema["description"],"inputSchema":schema["inputSchema"],"outputSchema":schema["outputSchema"],
+                        "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}}));
+                }
+                json!({"tools":tools})
             }
             "tools/call" if initialized => {
                 let request = json!({"tool":params["name"],"arguments":params["arguments"],"callId":id.to_string()});
-                let answer =
-                    if seen.len() < 256 && seen.insert(id.clone()) && validate(&request).is_ok() {
-                        // Stop on disconnect, cancellation or pipelining. A late
-                        // answer cannot be reused on the next invocation.
-                        smol::future::or(
-                            async {
-                                let mut probe = [0];
-                                reader.read_exact(&mut probe).await?;
-                                anyhow::bail!("MCP request withdrawn")
-                            },
-                            async {
-                                smol::future::or(
-                                    async { Ok(read(&params["_meta"]).await.ok()) },
-                                    async {
-                                        executor.timer(TIMEOUT).await;
-                                        anyhow::bail!("MCP read timed out")
-                                    },
-                                )
-                                .await
-                            },
-                        )
-                        .await?
-                    } else {
-                        None
-                    };
-                if let Some(files) = answer {
-                    let value = json!({"version":1,"indexedFiles":files});
-                    json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value})
+                let parsed = if code && params["name"] == crate::code::NAME {
+                    crate::code::Request::parse(&params["arguments"]).map(Some)
                 } else {
-                    json!({"isError":true,"content":[{"type":"text","text":"IDE read denied"}]})
+                    validate(&request).map(|_| None)
+                };
+                let answer = if seen.len() < 256
+                    && seen.insert(id.clone())
+                    && let Ok(parsed) = parsed
+                {
+                    // Stop on disconnect, cancellation or pipelining. A late
+                    // answer cannot be reused on the next invocation.
+                    smol::future::or(
+                        async {
+                            let mut probe = [0];
+                            reader.read_exact(&mut probe).await?;
+                            anyhow::bail!("MCP request withdrawn")
+                        },
+                        async {
+                            smol::future::or(
+                                async { Ok(read(&params["_meta"], parsed).await) },
+                                async {
+                                    executor.timer(TIMEOUT).await;
+                                    anyhow::bail!("MCP read timed out")
+                                },
+                            )
+                            .await
+                        },
+                    )
+                    .await?
+                } else {
+                    Err(anyhow::anyhow!("invalid_arguments"))
+                };
+                match answer {
+                    Ok(value) => {
+                        json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value})
+                    }
+                    Err(error) => {
+                        let message = match error.to_string().as_str() {
+                            "invalid_arguments" => "invalid_arguments",
+                            "not_shared" => "not_shared",
+                            "stale" => "stale",
+                            "read_only" => "read_only",
+                            "not_ready" => "not_ready",
+                            "unsupported" => "unsupported",
+                            "restricted" => "restricted",
+                            "tasks_disabled" => "tasks_disabled",
+                            "busy" => "busy",
+                            "invalid_edit" => "invalid_edit",
+                            "revoked" => "revoked",
+                            _ => "IDE read denied",
+                        };
+                        json!({"isError":true,"content":[{"type":"text","text":message}]})
+                    }
                 }
             }
             "ping" => json!({}),
@@ -185,7 +215,9 @@ pub(super) struct Authority {
 }
 
 #[derive(Clone)]
-pub(super) struct Permit {
+pub(crate) struct Permit {
+    code: Option<crate::code::Request>,
+    sharing: Arc<std::sync::OnceLock<Arc<AtomicBool>>>,
     authority: Authority,
     revision: u64,
     structured: bool,
@@ -258,6 +290,8 @@ impl Authority {
         (self.is_current() && revision.is_multiple_of(2)).then(|| Permit {
             authority: self.clone(),
             revision,
+            code: None,
+            sharing: Default::default(),
             structured: false,
             cancelled: Arc::default(),
             deadline: Instant::now() + TIMEOUT,
@@ -269,6 +303,61 @@ impl Authority {
 }
 
 impl Permit {
+    pub(crate) fn bind_selection(&self, lease: Arc<AtomicBool>) -> Result<()> {
+        self.sharing
+            .set(lease)
+            .map_err(|_| anyhow::anyhow!("duplicate_request"))
+    }
+    pub fn code_request(&self) -> Option<&crate::code::Request> {
+        self.code.as_ref()
+    }
+    pub fn with_code(mut self, request: Option<crate::code::Request>) -> Self {
+        self.code = request;
+        self
+    }
+    pub fn valid_for_code(&self) -> bool {
+        self.valid(self.authority.instance) && self.code.is_some()
+    }
+    pub fn code_result(&self, answer: Value) -> Value {
+        let valid = self.valid_for_code()
+            && answer["version"] == 1
+            && self
+                .code_request()
+                .is_some_and(|req| answer["action"] == req.action);
+        if !valid {
+            let reason = answer
+                .as_str()
+                .filter(|reason| {
+                    matches!(
+                        *reason,
+                        "stale"
+                            | "not_ready"
+                            | "unsupported"
+                            | "revoked"
+                            | "read_only"
+                            | "denied"
+                            | "not_shared"
+                            | "tasks_disabled"
+                            | "invalid_edit"
+                            | "restricted"
+                            | "timeout"
+                            | "busy"
+                    )
+                })
+                .unwrap_or("denied");
+            return if self.structured {
+                json!({"success":false,"errorMessage":reason})
+            } else {
+                response(Err(reason))
+            };
+        }
+        if self.structured {
+            json!({"success":true,"structuredContent":answer})
+        } else {
+            json!({"success":true,"contentItems":[{"type":"inputText","text":answer.to_string()}]})
+        }
+    }
+
     pub fn structured(mut self, enabled: bool) -> Self {
         self.structured = enabled;
         self
@@ -293,6 +382,10 @@ impl Permit {
 
     pub fn valid(&self, instance: Uuid) -> bool {
         !self.cancelled.load(Ordering::Acquire)
+            && self
+                .sharing
+                .get()
+                .is_none_or(|revoked| !revoked.load(Ordering::Acquire))
             && self.authority.is_current()
             && self.authority.instance == instance
             && self.authority.revision() == self.revision
@@ -415,6 +508,7 @@ impl SessionTools {
                 Ordering::Acquire,
             )
             .map_err(|_| anyhow::anyhow!("IDE access changed"))?;
+        crate::code::unshare(&thread, cx);
         session
             .commands
             .try_send(Command::AccessChanged)
@@ -426,6 +520,27 @@ impl SessionTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn withdrawing_a_selection_invalidates_queued_replies_without_closing_the_connection()
+    -> Result<()> {
+        let authority = Authority::new(Uuid::new_v4());
+        let request = crate::code::Request::parse(&json!({"action":"selection"}))?;
+        let permit = authority.issue().expect("active").with_code(Some(request));
+        let queued = permit.clone();
+        let revoked = Arc::new(AtomicBool::new(false));
+        permit.bind_selection(revoked.clone())?;
+        assert!(queued.valid_for_code());
+        revoked.store(true, Ordering::Release);
+        assert!(!queued.valid_for_code());
+        assert!(
+            queued
+                .bind_selection(Arc::new(AtomicBool::new(false)))
+                .is_err()
+        );
+        assert!(!queued.valid_for_code());
+        assert!(authority.issue().is_some());
+        Ok(())
+    }
     #[test]
     fn discovery_and_reopening_never_authorize_a_read() {
         let first = Authority::new(Uuid::new_v4());

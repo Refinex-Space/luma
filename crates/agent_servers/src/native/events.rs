@@ -33,7 +33,7 @@ pub(super) struct Projection {
     phases: HashMap<String, MessageKind>,
     hidden_progress: HashSet<String>,
     background: HashMap<(String, String), String>,
-    ide_calls: HashMap<String, Option<String>>,
+    ide_calls: HashMap<String, (Option<String>, bool)>,
     ide_tool: Option<String>,
 }
 
@@ -722,7 +722,9 @@ impl Projection {
                 (format!("{server} · {tool}"), ToolKind::Mcp { server, tool })
             }
             "dynamicToolCall" => {
-                if let Some(blocks) = item["contentItems"].as_array() {
+                if item["tool"] != crate::code::NAME
+                    && let Some(blocks) = item["contentItems"].as_array()
+                {
                     self.blocks(&id, blocks, false);
                     media = tool_blocks(&mut self.media, blocks);
                     command_output = Some(String::new());
@@ -856,6 +858,7 @@ impl Projection {
             .map(|key| key.chars().take(64).collect())
             .collect();
         let input = match &category {
+            ToolKind::Dynamic { tool, .. } if tool == crate::code::NAME => None,
             ToolKind::Mcp { .. } | ToolKind::Dynamic { .. } => item.get("arguments"),
             ToolKind::Other(_) => item
                 .get("arguments")

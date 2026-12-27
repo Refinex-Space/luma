@@ -70,7 +70,7 @@ impl Trust {
         })
     }
 
-    pub(super) fn project_root(&self, cx: &mut App) -> Result<Entity<project::Worktree>> {
+    pub(crate) fn project_root(&self, cx: &mut App) -> Result<Entity<project::Worktree>> {
         self.check(cx)?;
         let project = self.project.upgrade().context("Project was closed")?;
         project
@@ -83,7 +83,9 @@ impl Trust {
     pub fn check(&self, cx: &mut App) -> Result<()> {
         let project = self.project.upgrade().context("Project was closed")?;
         ensure!(
-            !self.revoked.is_closed() && verify(&project, &self.root, cx)? == self.tree,
+            !self.revoked.is_closed()
+                && super::ide::allowed(&project, cx)
+                && verify(&project, &self.root, cx)? == self.tree,
             "Project access was revoked"
         );
         Ok(())

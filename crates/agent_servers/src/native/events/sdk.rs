@@ -62,12 +62,17 @@ impl Projection {
         });
     }
 
-    pub(in crate::native) fn consume_ide_call(&mut self, call: &str, parent: Option<&str>) -> bool {
+    pub(in crate::native) fn consume_ide_call(
+        &mut self,
+        call: &str,
+        parent: Option<&str>,
+        code: bool,
+    ) -> bool {
         // A tool name in model output is not authority. Match the host's
         // authenticated MCP invocation with the live, still-running use.
         self.ide_calls
             .remove(call)
-            .is_some_and(|expected| expected.as_deref() == parent)
+            .is_some_and(|(expected, is_code)| expected.as_deref() == parent && is_code == code)
     }
 
     pub(in crate::native) fn finish_sdk_text(&mut self, completed: bool) {
@@ -194,16 +199,26 @@ impl Projection {
                 };
                 let done = status_value != ToolState::Running;
                 let parent = frame["parentId"].as_str();
+                let code_tool = self
+                    .ide_tool
+                    .as_deref()
+                    .and_then(|name| name.strip_suffix("luma_project_overview_v1"))
+                    .is_some_and(|prefix| title.strip_prefix(prefix) == Some(crate::code::NAME));
                 if done {
                     self.ide_calls.remove(id);
                 } else if !replay
-                    && self.ide_tool.as_deref() == Some(title.as_str())
+                    && (self.ide_tool.as_deref() == Some(title.as_str()) || code_tool)
                     && self.ide_calls.len() < 256
                 {
-                    self.ide_calls.insert(id.clone(), parent.map(str::to_owned));
+                    self.ide_calls
+                        .insert(id.clone(), (parent.map(str::to_owned), code_tool));
                 }
                 let task = kind == "task" || id.starts_with("task:");
                 let category = match kind.as_str() {
+                    _ if code_tool => ToolKind::Mcp {
+                        server: "Luma IDE".into(),
+                        tool: crate::code::NAME.into(),
+                    },
                     _ if self.ide_tool.as_deref() == Some(title.as_str()) => ToolKind::Mcp {
                         server: title
                             .strip_suffix("_luma_project_overview_v1")

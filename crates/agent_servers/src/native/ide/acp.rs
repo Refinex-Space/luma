@@ -197,6 +197,9 @@ impl Bridge {
                 }
                 state.close();
                 cx.update(|cx| {
+                    if let Some(thread) = state.thread.get().and_then(WeakEntity::upgrade) {
+                        crate::code::unshare(&thread, cx);
+                    }
                     state.clear_prompt(cx);
                     state.notify(cx);
                 });
@@ -334,6 +337,9 @@ impl AcpIdeTools {
                 Ordering::Acquire,
             )
             .map_err(|_| anyhow::anyhow!("IDE access changed"))?;
+        if let Some(thread) = state.thread.get().and_then(WeakEntity::upgrade) {
+            crate::code::unshare(&thread, cx);
+        }
         state.interrupt();
         state.clear_prompt(cx);
         state.notify(cx);
@@ -506,7 +512,33 @@ impl State {
                 self.status.set(AcpIdeStatus::Discovered);
                 discovery_cx.update(|cx| self.notify(cx));
             },
-            async |metadata: &Value| self.read(metadata, cx).await,
+            true,
+            async |metadata: &Value, request: Option<crate::code::Request>| {
+                let Some(request) = request else {
+                    return self
+                        .read(metadata, cx)
+                        .await
+                        .map(|count| serde_json::json!({"version":1,"indexedFiles":count}));
+                };
+                let permit = self
+                    .authority
+                    .issue()
+                    .context("revoked")?
+                    .with_code(Some(request));
+                let thread = cx.update(|cx| {
+                    let thread = self.check(cx)?;
+                    ensure!(
+                        self.prompted.get()
+                            && source_matches(metadata, thread.read(cx).session_id().0.as_ref()),
+                        "restricted"
+                    );
+                    anyhow::Ok(thread)
+                })?;
+                let response = crate::code::invoke(&thread, &permit, cx).await?;
+                cx.update(|cx| self.check(cx))?;
+                ensure!(permit.valid_for_code() && self.prompted.get(), "revoked");
+                Ok(response)
+            },
         )
         .await
     }

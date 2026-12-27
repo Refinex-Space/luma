@@ -2,6 +2,7 @@
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
+const code = process.env.LUMA_TEST_CODE === "1" && await import("./claude-opencode-code.mjs");
 
 const endpoint = createServer(async (request, response) => {
   if (request.url !== "/v1/chat/completions" || request.method !== "POST") {
@@ -11,10 +12,14 @@ const endpoint = createServer(async (request, response) => {
   for await (const chunk of request) chunks.push(chunk);
   const { model, messages, tools, stream } = JSON.parse(Buffer.concat(chunks));
   if (!stream || model !== "test") return response.writeHead(400).end();
-  const name = tools?.find(item => /^luma[a-f0-9]+_luma_project_overview_v1$/.test(item.function.name))?.function.name;
+  const target = code ? /^luma[a-f0-9]+_luma_code_v1$/ : /^luma[a-f0-9]+_luma_project_overview_v1$/;
+  const definition = tools?.find(item => target.test(item.function.name))?.function;
+  const name = definition?.name;
   const latest = messages.findLast(message => ["user", "tool"].includes(message.role));
-  const tool = name && latest?.role === "user";
   const received = latest?.role === "tool" && JSON.stringify(latest).includes("indexedFiles");
+  const answer = code ? code.reply(definition?.parameters, latest?.role === "tool" ? latest.content : undefined)
+    : name && latest?.role === "user" ? { input: {} } : { text: received ? "count received" : name ? "withheld" : "missing" };
+  const tool = answer.input !== undefined;
   response.writeHead(200, { "Content-Type": "text/event-stream" });
   const id = "chatcmpl-" + randomUUID();
   const send = (delta, finish = null) => {
@@ -26,9 +31,9 @@ const endpoint = createServer(async (request, response) => {
   send({ role: "assistant" });
   if (tool) {
     send({ tool_calls: [{ index: 0, id: "call_" + randomUUID(), type: "function",
-      function: { name, arguments: "{}" } }] });
+      function: { name, arguments: JSON.stringify(answer.input) } }] });
   } else {
-    send({ content: received ? "count received" : name ? "withheld" : "missing" });
+    send({ content: answer.text });
   }
   send({}, tool ? "tool_calls" : "stop");
   response.end("data: [DONE]\n\n");

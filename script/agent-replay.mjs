@@ -4,18 +4,20 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { prepareIdeSession, verifyIdeSession } from "./check-ide-session.mjs";
 
 const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 const args = process.argv.slice(2);
 const workspace = args[0] === "--phase=03";
 const blocks = args[0] === "--phase=04";
-const acp = args[0] === "--phase=08";
+const ide = args[0] === "--phase=09";
+const acp = ide || args[0] === "--phase=08";
 const openCode = acp || args[0] === "--phase=07";
 const claude = openCode || args[0] === "--phase=06";
 const motion = claude || args[0] === "--phase=05";
 const current = motion || blocks || workspace || args[0] === "--phase=02";
 if (current) args.shift();
-const phase = acp ? "08-acp" : openCode ? "07-opencode" : claude ? "06-claude" : motion ? "05-motion" : blocks ? "04-blocks"
+const phase = ide ? "09-ide" : acp ? "08-acp" : openCode ? "07-opencode" : claude ? "06-claude" : motion ? "05-motion" : blocks ? "04-blocks"
     : workspace ? "03-workspace" : current ? "02-codex" : "01-baseline";
 const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), phase);
 const scenarios = ["narrow-dark", "narrow-light", "wide-dark", "wide-light", "narrow-targets",
@@ -30,6 +32,7 @@ if (motion) scenarios.push("meter-normal", "meter-reduced", "motion-normal", "mo
 if (claude) scenarios.push("claude-420");
 if (openCode) scenarios.push("opencode-420", "opencode-320-zoom", "opencode-640-en", "opencode-960-light");
 if (acp) scenarios.push("acp-420");
+if (ide) scenarios.push("ide-420");
 const available = claude ? [...scenarios, ...layouts, "claude-320-zoom", "claude-640-en", "claude-960-light"] : scenarios;
 const requested = args;
 assert.equal(new Set(requested).size, requested.length, "Duplicate case");
@@ -127,6 +130,30 @@ function measure(directory, scenario, log) {
         assert(frame, "Missing " + name);
         return frame;
     };
+    if (scenario === "ide-420") {
+        verifyIdeSession(directory);
+        for (const name of ["unsaved", "tools", "share-edits", "shared", "selection", "definition",
+            "definition-source", "references", "callers", "diagnostics", "modules", "unindexed",
+            "failure", "failure-source", "decline", "preview", "applied", "saved", "test", "test-result",
+            "spring", "recheck", "git", "diff", "unstaged", "conflict", "concurrent", "preserved",
+            "component", "tsx-definition", "tsx-references", "tsx-error", "tsx-error-source",
+            "tsx-preview", "tsx-applied", "tsx-saved", "tsx-clean", "ide-revoked", "revoked"]) at(name);
+        const calls = read("calls.jsonl");
+        assert.deepEqual(calls.filter(row => row.rejected).map(row => row.label), ["decline", "conflict", "revoked"]);
+        assert.equal(calls.at(-1).reason, "revoked");
+        assert.equal(at("ide-revoked").state.ide.status, "Revoked");
+        assert.equal(at("revoked").state.ide.status, "Revoked");
+        assert.equal(at("complete").state.entries, 4);
+        const before = calls.find(row => row.label === "tsx-error").data.diagnostics;
+        const after = calls.find(row => row.label === "tsx-clean").data;
+        assert.deepEqual(after.removed, before.map(row => row.id));
+        assert.deepEqual(after.added, []);
+        summary.calls = calls.length;
+        summary.width = at("preview").state.width;
+        assert(Math.abs(summary.width - 420) < 2);
+        summary.source = "ACP v1 protocol fixture, MCP stdio, GPUI, JDT LS, Spring Tools, vtsls, Maven, tsc, Git";
+        return summary;
+    }
     if (scenario.startsWith("meter-")) {
         const ticks = read("ticks.jsonl");
         const draws = read("draws.jsonl");
@@ -326,7 +353,8 @@ for (const scenario of requested.length ? requested : scenarios) {
         save("stop-trace.json", events);
         captured = events;
     }
-    const temporary = mkdtempSync("/private/tmp/luma-replay-");
+    const session = scenario === "ide-420" ? prepareIdeSession(output) : {};
+    const temporary = mkdtempSync(scenario === "ide-420" ? join(output, "tmp-") : "/private/tmp/luma-replay-");
     if (captured) writeFileSync(join(temporary, "stop-trace.json"), JSON.stringify(captured));
     const log = openSync(join(output, "runner.log"), "wx");
     const start = performance.now();
@@ -336,9 +364,10 @@ for (const scenario of requested.length ? requested : scenarios) {
         cwd: temporary, timeout: 300000, stdio: ["ignore", log, log],
         env: { HOME: output, TMPDIR: temporary, USER: "test", LOGNAME: "test",
             LANG: "en_US.UTF-8", PATH: "/usr/bin:/bin", SEED: "1", ZED_STATELESS: "1",
+            ...session,
             LUMA_NATIVE_VISUAL: output, LUMA_NATIVE_REPLAY: scenario,
             ...(motion ? { LUMA_CAPTURE_FRAME_TIMES: "1" } : {}),
-            ...(scenario.endsWith("luma") || /^(group|claude|opencode|acp)-/.test(scenario) ? { LUMA_NATIVE_DARK: "1" } : {}),
+            ...(scenario.endsWith("luma") || /^(group|claude|opencode|acp|ide)-/.test(scenario) ? { LUMA_NATIVE_DARK: "1" } : {}),
             ...(scenario.endsWith("login") ? { LUMA_NATIVE_SIGNED_OUT: "1" } : {}),
             ...(scenario.endsWith("light") ? { LUMA_NATIVE_LIGHT: "1" } : {}) },
     });

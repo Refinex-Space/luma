@@ -342,6 +342,9 @@ fn main() {
             for name in ["HOME", "CODEX_HOME", "PATH"] {
                 std::env::set_var(name, &isolated);
             }
+            if std::env::var("LUMA_NATIVE_REPLAY").as_deref() == Ok("ide-420") {
+                std::env::set_var("PATH", "/usr/bin:/bin");
+            }
         }
         ui::i18n::init(
             if std::env::var("LUMA_NATIVE_REPLAY").is_ok_and(|case| case.ends_with("-en")) {
@@ -5488,7 +5491,7 @@ fn run_native_runtime_preview(
     }
     let replay = std::env::var("LUMA_NATIVE_REPLAY").ok();
     let native_provider = match replay.as_deref().and_then(|case| case.split_once('-')) {
-        Some(("acp", "420")) => None,
+        Some(("acp" | "ide", "420")) => None,
         Some(("claude", _)) => {
             NativeProvider::use_claude_fixture(
                 std::env::current_exe()?,
@@ -5520,7 +5523,11 @@ fn run_native_runtime_preview(
     } else {
         None
     };
-    let root = if replay.as_deref() == Some("wide-native") {
+    let ide = replay.as_deref() == Some("ide-420");
+    let root = if ide {
+        agent_replay::ide::configure(output, &app_state, cx)?;
+        output.join("orders")
+    } else if replay.as_deref() == Some("wide-native") {
         project_path.join("orders-native")
     } else if logged_out {
         project_path.join("signed-out")
@@ -5535,11 +5542,11 @@ fn run_native_runtime_preview(
     };
     std::fs::create_dir_all(output)?;
     std::fs::create_dir_all(&root)?;
-    if native_provider != Some(NativeProvider::Codex) {
+    if !ide && native_provider != Some(NativeProvider::Codex) {
         std::fs::File::create_new(root.join("Order.java"))?;
         std::fs::File::create_new(root.join("pom.xml"))?;
     }
-    if replay.is_some() {
+    if replay.is_some() && !ide {
         for file in ["OrderService.java", "OrderServiceTest.java"] {
             let mut marker = std::fs::File::create_new(root.join(file))?;
             if replay.as_deref() == Some("group-2")
@@ -5593,7 +5600,9 @@ fn run_native_runtime_preview(
         Ok(())
     })?;
     // Leave real space between the centered message column and the scroll track.
-    let width = if replay
+    let width = if ide {
+        1300.
+    } else if replay
         .as_deref()
         .is_some_and(|case| case.starts_with("wide-"))
     {
@@ -5676,7 +5685,10 @@ fn run_native_runtime_preview(
                 let servers = content.agent_servers.get_or_insert_default();
                 if let Some((path, gates)) = acp_executable {
                     for id in agent_replay::acp::SERVERS {
-                        let args = vec!["--acp-fixture".into(), id.into(), gates.clone()];
+                        let mut args = vec!["--acp-fixture".into(), id.into(), gates.clone()];
+                        if ide {
+                            args.push("--ide-workbench".into());
+                        }
                         servers.insert(id.into(), server(path.clone(), args));
                     }
                 } else {

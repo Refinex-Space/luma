@@ -1073,6 +1073,8 @@ impl ThreadView {
     ) -> Self {
         let session_id = thread.read(cx).session_id().clone();
         let parent_session_id = thread.read(cx).parent_session_id().cloned();
+        cx.on_release(|this, cx| agent_servers::code::unshare(&this.thread, cx))
+            .detach();
 
         subscriptions.push(cx.subscribe(
             &thread,
@@ -5060,7 +5062,16 @@ impl ThreadView {
                     agent_servers::NativeProvider::from_id(&owner.read(cx).connection().agent_id())
                         .is_some()
                 });
+        let code_request = self
+            .conversation
+            .read(cx)
+            .thread(&session_id)
+            .is_some_and(|owner| agent_servers::code::is_approval(owner, request_id, cx));
         let source = source.or_else(|| {
+            if code_request {
+                let id = self.thread.read(cx).connection().agent_id();
+                return Some(format!("Luma IDE → {id}"));
+            }
             if runtime {
                 return Some(self.agent_display_name.to_string());
             }
@@ -5199,7 +5210,7 @@ impl ThreadView {
                     .pl_2()
                     .my_1();
                 // Markdown could hide part of a shell command or change its punctuation.
-                if runtime {
+                if runtime || code_request {
                     detail
                         .debug_selector(|| "native-permission-literal".into())
                         .font_buffer(cx)

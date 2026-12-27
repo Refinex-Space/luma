@@ -134,6 +134,19 @@ In a trusted local folder, open **Session details → Tools**. An agent that dis
 
 On supported macOS and Linux installations, **New terminal with IDE pairing** starts a separate Codex, Claude Code or OpenCode process. Check the project and pairing label before approving a read. Codex pairs with the first verified root thread, OpenCode with the new session, and Claude with the paired CLI process. Revoke the pairing before switching accounts. A regular shell and a new unpaired terminal have no access through this channel.
 
+## Review an editor change in Chat {#editor-tools}
+
+1. Select up to 8 KiB in one open file in a trusted local project with a single working folder. Wait for the current turn to finish.
+2. Open **Session details → Tools → Editor tools**. Choose **Share read-only** for questions or **Review edits** to allow proposed changes. Check the file and position. The selection can include unsaved text.
+3. Ask the agent to use `luma_code_v1` to find a definition, inspect diagnostics or propose an edit. Check the recipient and preview before choosing **Allow once** or **Deny**. A provider may also require its own permission.
+4. Open **Editor tools** to jump to a result, add the latest result to your draft or open the Git diff. Review each file and save the changes you want to keep. **Undo IDE edit** is available while Luma can still identify the exact editor transactions.
+
+If the document changes during review, compare your current text with the proposal and share the new selection. An unavailable index means the IDE cannot answer yet. Diagnostics reflect the latest published results and may lag your edits.
+
+**Allow task requests** is separate. It requires a runtime with verified unrestricted execution. In Codex Chat, review the implications of **Full access** before enabling it. Maven and TypeScript tasks run local project code against saved files. Review the program, arguments and working directory each time. On other connections, run the test yourself from the workspace and attach only the result you want to share.
+
+Choose **Stop sharing** to withdraw the selection. A new, forked or reopened session needs a new selection. Stopping sharing leaves existing changes and previously delivered messages in place. Terminal pairing covers the project overview only.
+
 ## Work across agents {#handoff}
 
 - In the thread menu choose **Create handoff draft**, then select a project and agent. Check the recipient and folder in the draft header. Edit or remove text before connecting. Send only when you are ready. The draft includes up to about 16 KiB of the latest user message and visible assistant reply. It excludes tool output, reasoning, attachments, pending permissions and unsent input. Restored input that combines text with attachments is omitted. Add any missing instructions before you send.

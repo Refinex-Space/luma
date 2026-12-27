@@ -110,7 +110,7 @@ fn validate_prompt_content(
     Ok(())
 }
 
-pub(super) fn config_option_supports_value(
+pub(crate) fn config_option_supports_value(
     option: &acp::SessionConfigOption,
     value: &acp::SessionConfigOptionValue,
 ) -> bool {

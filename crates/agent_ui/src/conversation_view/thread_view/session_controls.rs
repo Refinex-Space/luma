@@ -1,4 +1,5 @@
 use super::*;
+mod code_tools;
 mod operations;
 mod overview;
 mod permissions;
@@ -2062,7 +2063,7 @@ impl ThreadView {
             return Some(area);
         };
         area = area.child(Self::session_row(ui::t("IDE project overview"), status.to_string()))
-            .child(div().px_1p5().child(Label::new(ui::t("Only the indexed file count can be shared. Each read needs approval, even with Full Access.")).size(LabelSize::Small).color(Color::Muted)))
+            .child(div().px_1p5().child(Label::new(ui::t("Project overview shares only the indexed file count. Each read requires approval.")).size(LabelSize::Small).color(Color::Muted)))
             .when_some(last_read, |area, seconds| {
                 area.child(Self::session_row(ui::t("Last approved read"), usage::local_time(seconds)))
             });
@@ -2070,6 +2071,14 @@ impl ThreadView {
             ui::t("Ask again")
         } else {
             ui::t("Revoke access")
+        };
+        let code_available = match &tools {
+            ProjectAccess::Native(_) => !revoked,
+            ProjectAccess::Acp(access) => matches!(
+                access.status(),
+                agent_servers::AcpIdeStatus::Discovered
+                    | agent_servers::AcpIdeStatus::AwaitingApproval
+            ),
         };
         let check = tools.clone();
         Some(
@@ -2124,7 +2133,10 @@ impl ThreadView {
                         .to_owned(),
                     ))
                 },
-            ),
+            )
+            .when(code_available, |area| {
+                area.child(self.render_code_tools(cx))
+            }),
         )
     }
 }

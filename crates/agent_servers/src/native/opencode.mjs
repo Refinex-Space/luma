@@ -383,6 +383,7 @@ function outputPreview(output) {
 }
 
 function tool(id, name, status, input, content, metadata, cwd) {
+  const privateCode = /^luma[a-f0-9]{14}_luma_code_v1$/.test(name);
   const kind = /^(bash|shell|terminal|exec_command|codemode)$/.test(name) ? "execute"
     : /^(edit|write|apply_patch|multiedit)$/.test(name) ? "edit"
     : /^(task|agent|subagent)$/.test(name) ? "task"
@@ -394,8 +395,8 @@ function tool(id, name, status, input, content, metadata, cwd) {
       patch: typeof file.patch === "string" && Buffer.byteLength(file.patch) <= 128 * 1024 ? file.patch : undefined,
       operation: file.status === "added" ? "add" : file.status === "deleted" ? "delete" : "update",
     })) : [];
-  const path = changes[0]?.path ?? input?.filePath ?? input?.path;
-  const output = name === "question" || name === "env-secret" ? undefined :
+  const path = privateCode ? undefined : changes[0]?.path ?? input?.filePath ?? input?.path;
+  const output = privateCode || name === "question" || name === "env-secret" ? undefined :
     content?.filter(item => item.type === "text").map(item => item.text).join("\n");
   const images = output === undefined ? [] : content.filter(item => item.mime?.startsWith("image/")).map(historyImage);
   return {
@@ -1064,7 +1065,7 @@ async function consume(turn, event, client, replaying = false) {
   if (root && type === "session.inbox.cancelled" && data.inboxID === turn.inboxID) return "interrupted";
   if (!turn.started) return;
   if (!replaying && !turn.suspended) {
-    if (root && durable && (type === "session.step.ended" || type === "session.step.failed")) {
+    if (root && durable && (type === "session.step.started" || type === "session.step.ended" || type === "session.step.failed")) {
       turn.ide?.observe(event);
     }
     if (root && turn.delivered && !turn.stopping && durable && type.startsWith("session.tool.") && projected &&
@@ -1251,13 +1252,15 @@ function pendingIdeCalls(turn, state) {
     if (message.type === "idle") return [];
     if (message.type !== "assistant" || message.time?.completed || message.finish || message.error) continue;
     for (const item of message.content) {
-      if (item.type !== "tool" || item.name !== turn.ide.name || item.state.status !== "running") continue;
+      const code = turn.ide.codeName && item.name === turn.ide.codeName;
+      if (item.type !== "tool" || (!code && item.name !== turn.ide.name) || item.state.status !== "running") continue;
       const key = turn.sessionID + ":" + message.id + ":" + item.id;
       const input = item.state.input;
+      const call = activeCall(turn, turn.sessionID, { id: item.id, messageID: message.id });
       if (turn.observedCalls.has(key) || item.executed === true || !input || typeof input !== "object" ||
-          Array.isArray(input) || Object.keys(input).length || !activeCall(turn, turn.sessionID,
-            { id: item.id, messageID: message.id })) return [];
-      candidates.push({ name: item.name, id: item.id, assistantMessageID: message.id, input: {} });
+          Array.isArray(input) || call?.name !== item.name || (code ? item.executed !== false : Object.keys(input).length)) return [];
+      candidates.push({ name: item.name, id: item.id, assistantMessageID: message.id, input,
+        ...(code ? { agent: message.agent } : {}) });
     }
   }
   if (candidates.length !== 1) return [];
@@ -1312,7 +1315,7 @@ async function reconcile(turn, client, signal, gap) {
   turn.suspended = false;
   delivery(turn, turn.delivered ? "delivered" : "queued");
   if (!turn.stopping) {
-    turn.ide?.begin({ id: turn.id, signal: turn.signal, calls: pendingIdeCalls(turn, rootSnapshot) });
+    turn.ide?.begin({ id: turn.id, signal: turn.signal, agent: turn.agent, calls: pendingIdeCalls(turn, rootSnapshot) });
     if (turn.started) for (const [type, data] of pending) respond(turn, client, type, data);
   }
 }
@@ -1329,7 +1332,7 @@ async function submit(turn, client, input, signal) {
   requireOpenCode(matchesModel(actual.model, turn) && actual.agent === turn.agent);
   await verifyIdentity(turn, client, signal);
   if (turn.stopping) return "interrupted";
-  turn.ide?.begin({ id, signal: turn.signal });
+  turn.ide?.begin({ id, signal: turn.signal, agent: turn.agent });
   const operation = input.method === "command" ? { sessionID, ...input.body } : { sessionID, id, ...input.body };
   turn.inboxID = operation.id;
   turn.submitted = true;

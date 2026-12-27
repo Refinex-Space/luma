@@ -62,46 +62,7 @@ fn ai_allowed(tree: &Worktree, path: &RelPath, cx: &App) -> bool {
         .disable_ai
 }
 
-pub(crate) fn shareable_path(path: &RelPath) -> bool {
-    let path = path.as_unix_str().to_ascii_lowercase();
-    !path.is_empty()
-        && !is_sensitive(&path)
-        && !path.split('/').any(|part| {
-            matches!(
-                part,
-                "" | "."
-                    | ".."
-                    | ".git"
-                    | ".ssh"
-                    | ".aws"
-                    | ".npmrc"
-                    | ".netrc"
-                    | ".pypirc"
-                    | ".docker"
-                    | ".kube"
-                    | ".gnupg"
-                    | "id_rsa"
-                    | "id_ed25519"
-                    | "id_ecdsa"
-            ) || part.starts_with(".env")
-                || ["secret", "credential", "password", "api_key", "token."]
-                    .iter()
-                    .any(|value| part.contains(value))
-                || [
-                    ".key",
-                    ".pfx",
-                    ".pem",
-                    ".p12",
-                    ".jks",
-                    ".keystore",
-                    ".env",
-                    ".sqlite",
-                    ".db",
-                ]
-                .iter()
-                .any(|ext| part.ends_with(ext))
-        })
-}
+pub(crate) use agent_servers::code::shareable_path;
 
 pub(crate) fn permitted_entry(tree: &Worktree, path: &RelPath) -> bool {
     permitted_entry_for_source(tree, path, false)

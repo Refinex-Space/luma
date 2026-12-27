@@ -104,6 +104,23 @@ struct Turn {
     steering: Option<Steering>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CodePolicy {
+    ReadOnly,
+    Editor,
+    Tasks,
+}
+
+impl CodePolicy {
+    fn from_sandbox(value: &Value) -> Self {
+        match value["type"].as_str() {
+            Some("dangerFullAccess") => Self::Tasks,
+            Some("workspaceWrite") => Self::Editor,
+            _ => Self::ReadOnly,
+        }
+    }
+}
+
 pub(super) struct Driver {
     wire: Wire,
     pub(super) authority: ide::Authority,
@@ -118,6 +135,7 @@ pub(super) struct Driver {
     skills_read: Option<u64>,
     manual_quota: bool,
     plan_mode: bool,
+    code_policy: CodePolicy,
     account: Option<codex::Account>,
     limits: codex::RateLimits,
     session: String,
@@ -177,6 +195,7 @@ impl Driver {
             let mut params =
                 json!({"cwd":cwd,"sessionId":original,"fork":fork,"executable":executable});
             params["ideTool"] = ide::definition();
+            params["codeTool"] = crate::code::definition();
             if provider == NativeProvider::Claude {
                 params["promptSuggestions"] = prompt_suggestions.into();
                 params["trustedConfig"] = json!(if trusted_config { "user" } else { "isolated" });
@@ -307,6 +326,7 @@ impl Driver {
                 skills_read: None,
                 manual_quota: false,
                 plan_mode: false,
+                code_policy: CodePolicy::ReadOnly,
                 ide_available: info.capabilities.iter().any(|cap| cap == "ide-read"),
                 wire,
                 account,
@@ -664,6 +684,7 @@ impl Driver {
                         bail!("Native turn could not start");
                     }
                 };
+                self.code_policy = CodePolicy::from_sandbox(&params["sandboxPolicy"]);
                 let request = self.wire.control(method, params).await?;
                 self.starting = Some(Starting {
                     request,
@@ -736,16 +757,20 @@ impl Driver {
                                     .as_ref()
                                     .is_some_and(codex::Account::is_current))
                         {
-                            permit.result(
-                                answer
-                                    .as_u64()
-                                    .and_then(|count| usize::try_from(count).ok())
-                                    .ok_or(if answer == false {
-                                        "IDE read denied"
-                                    } else {
-                                        "Project index unavailable"
-                                    }),
-                            )
+                            if permit.code_request().is_some() {
+                                permit.code_result(answer)
+                            } else {
+                                permit.result(
+                                    answer
+                                        .as_u64()
+                                        .and_then(|count| usize::try_from(count).ok())
+                                        .ok_or(if answer == false {
+                                            "IDE read denied"
+                                        } else {
+                                            "Project index unavailable"
+                                        }),
+                                )
+                            }
                         } else {
                             permit.result(Err("IDE read withdrawn"))
                         }
@@ -1402,13 +1427,45 @@ impl Driver {
             if method == "item/tool/call" && is_codex
                 || method == "ide/read" && (self.claude || self.open_code)
             {
-                let call = ide::validate(params).and_then(|call| {
+                let code = params["tool"] == crate::code::NAME;
+                let mut operation = None;
+                let call = (|| {
+                    if !code {
+                        return ide::validate(params);
+                    }
+                    ensure!(
+                        params["namespace"].is_null() && params["parentId"].is_null(),
+                        "Invalid code scope"
+                    );
+                    let request = crate::code::Request::parse(&params["arguments"])?;
+                    if request.writes() {
+                        let allowed = if is_codex {
+                            self.code_policy
+                                >= if request.runs() {
+                                    CodePolicy::Tasks
+                                } else {
+                                    CodePolicy::Editor
+                                }
+                        } else {
+                            params["codeEdits"] == true && !request.runs()
+                        };
+                        ensure!(!self.plan_mode && allowed, "read_only");
+                    }
+                    let id = string(params, "callId")?;
+                    ensure!(
+                        !id.is_empty() && id.len() <= 256,
+                        "Invalid IDE call identifier"
+                    );
+                    operation = Some(request);
+                    Ok(id)
+                })()
+                .and_then(|call| {
                     if self.claude || self.open_code {
                         ensure!(
                             params["sessionId"] == self.session
                                 && (params["parentId"].is_null() || params["parentId"].is_string())
                                 && self.projection.as_mut().is_some_and(|projection| projection
-                                    .consume_ide_call(&call, params["parentId"].as_str())),
+                                    .consume_ide_call(&call, params["parentId"].as_str(), code)),
                             "Unknown or stale IDE call"
                         );
                     }
@@ -1419,7 +1476,7 @@ impl Driver {
                     (Ok(call), Some(permit))
                         if self.called.len() < 256 && self.called.insert(call.clone()) =>
                     {
-                        let permit = permit.structured(
+                        let permit = permit.with_code(operation).structured(
                             self.claude
                                 || self.open_code
                                 || params["supportedResultFormat"] == "structuredContent",
@@ -1438,6 +1495,9 @@ impl Driver {
                         );
                         return send(updates, Update::Ide(self.next_ticket, question, permit))
                             .await;
+                    }
+                    (Err(error), _) if code && !is_codex => {
+                        json!({"success":false, "errorMessage":if error.to_string()=="read_only" {"read_only"}else{"invalid_arguments"}})
                     }
                     (Err(error), _) => ide::response(Err(&error.to_string())),
                     _ => ide::response(Err("IDE access unavailable, revoked or duplicate call")),
@@ -1542,6 +1602,14 @@ impl Driver {
                         .is_some_and(|cwd| std::path::Path::new(cwd) == self.cwd),
                 "Codex provider or project changed"
             );
+            // A server update may tighten, but must never widen, the scope
+            // requested for this turn. Retire approvals issued under the old scope.
+            let effective = CodePolicy::from_sandbox(&settings["sandboxPolicy"]);
+            if effective < self.code_policy {
+                self.code_policy = effective;
+                self.authority.invalidate_pending();
+                self.withdraw_ide(updates).await?;
+            }
             if let Some(projection) = &mut self.projection {
                 projection.core.update(|state| {
                     state.read_only_verified = settings["sandboxPolicy"]["type"] == "readOnly"
@@ -1887,6 +1955,19 @@ pub(super) fn pump(
                     }
                     Update::Quota(quota) => thread.update_reported_quota(Some(config.update_quota(*quota)), cx),
                     Update::Event(event) => event.apply(thread, cx)?,
+                    Update::Ide(ticket,_,permit) if permit.code_request().is_some() => {
+                        let commands=commands.clone();
+                        cx.spawn(async move |thread,cx|{
+                            let Some(thread)=thread.upgrade() else {return};
+                            let answer=match crate::code::invoke(&thread,&permit,cx).await{
+                                Ok(value)=>value,
+                                Err(error)=>Value::String(error.to_string()),
+                            };
+                            if commands.send(Command::Answer{ticket,answer}).await.is_err(){
+                                log::trace!("Code request owner ended");
+                            }
+                        }).detach();
+                    }
                     Update::Ask(ticket, question) | Update::Ide(ticket,question,_) => {
                         let answer = match question.present(thread, cx) {
                             Ok((id, answer)) => {
@@ -1993,4 +2074,19 @@ pub(super) fn pump(
                 .log_err();
         }
     })
+}
+
+#[cfg(test)]
+mod code_policy_tests {
+    use super::*;
+    #[test]
+    fn restricted_turns_cannot_run_host_tasks_or_recover_privilege_from_a_notification() {
+        let workspace = CodePolicy::from_sandbox(&json!({"type":"workspaceWrite"}));
+        let full = CodePolicy::from_sandbox(&json!({"type":"dangerFullAccess"}));
+        let read = CodePolicy::from_sandbox(&json!({"type":"readOnly"}));
+        assert!(workspace < CodePolicy::Tasks && read < CodePolicy::Editor);
+        assert_eq!(workspace.min(full), CodePolicy::Editor);
+        assert_eq!(full.min(read).min(full), CodePolicy::ReadOnly);
+        assert_eq!(CodePolicy::from_sandbox(&Value::Null), CodePolicy::ReadOnly);
+    }
 }

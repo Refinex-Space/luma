@@ -2,6 +2,7 @@ import { createServer as createIdeServer } from "node:net";
 import { randomBytes as ideNonce } from "node:crypto";
 import { realpath as ideRealpath } from "node:fs/promises";
 import { once as ideOnce } from "node:events";
+import { isDeepStrictEqual as sameIdeArguments } from "node:util";
 
 // OpenCode starts this stdio endpoint itself. Only the per-process transport
 // secret goes through the environment, never a credential in the command line.
@@ -19,11 +20,16 @@ socket.once("close", () => process.exit(0));
 `;
 
 const ideOverview = "luma_project_overview_v1";
-function noIdeArguments(value) {
-  return value && typeof value === "object" && !Array.isArray(value) && !Object.keys(value).length;
+const ideCode = "luma_code_v1";
+function validIdeArguments(tool, input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return false;
+  if (tool === ideOverview) return !Object.keys(input).length;
+  return tool === ideCode && typeof input.action === "string" && input.action.trim().length > 0
+    && Object.entries(input).every(([key, value]) =>
+      ["action", "reference", "value"].includes(key) && typeof value === "string");
 }
 
-export async function connectOpenCodeIde({ server, session }, { definition, request }) {
+export async function connectOpenCodeIde({ server, session }, { definition, codeTool, request }) {
   if (server.owned === false) return;
   const { client, signal } = server;
   const sessionID = session.id;
@@ -34,6 +40,7 @@ export async function connectOpenCodeIde({ server, session }, { definition, requ
   const location = { directory };
   const label = "luma" + ideNonce(7).toString("hex");
   const name = label + "_" + ideOverview;
+  const codeName = codeTool?.name === ideCode && session.parentID == null ? label + "_" + ideCode : undefined;
   const lease = ideNonce(32).toString("hex");
   const listener = createIdeServer();
   const ready = Promise.withResolvers();
@@ -62,7 +69,7 @@ export async function connectOpenCodeIde({ server, session }, { definition, requ
     channel?.destroy();
     if (listener.listening) listener.close();
   }
-  function begin({ id, signal: lifetime, calls = [] }) {
+  function begin({ id, signal: lifetime, calls = [], agent }) {
     if (turn?.id === id && turn?.lifetime === lifetime) suspend();
     else {
       end();
@@ -70,10 +77,13 @@ export async function connectOpenCodeIde({ server, session }, { definition, requ
     }
     if (closed || signal.aborted || lifetime.aborted) return;
     const abort = new AbortController();
-    generation = { id, abort, signal: AbortSignal.any([signal, lifetime, abort.signal]), calls: new Map() };
+    generation = { id, agent, abort, signal: AbortSignal.any([signal, lifetime, abort.signal]), calls: new Map() };
     for (const call of calls) {
-      if (call.name !== name || !noIdeArguments(call.input)) continue;
       const data = { ...call, sessionID };
+      // Only the still-running, unobserved tool from this turn's verified snapshot can
+      // complete a pending MCP request when OpenCode renames the session on first use.
+      if (codeName && call.name === codeName) observe({ type: "session.step.started", data });
+      else if (call.name !== name) continue;
       observe({ type: "session.tool.input.started", data });
       observe({ type: "session.tool.called", data: { ...data, executed: false } });
     }
@@ -88,7 +98,13 @@ export async function connectOpenCodeIde({ server, session }, { definition, requ
     // MCP metadata carries the server's session, not the provider's tool ID.
     // Reject ambiguous same-name calls instead of assigning them by arrival order.
     if (data.sessionID !== sessionID || !data.assistantMessageID) return;
+    if (type === "session.step.started") {
+      if ([...owner.calls.values()].some(call => call.tool === ideCode)) return end();
+      owner.writableMessage = owner.agent === "build" && data.agent === "build" ? data.assistantMessageID : undefined;
+      return;
+    }
     if (type === "session.step.ended" || type === "session.step.failed") {
+      if (owner.writableMessage === data.assistantMessageID) owner.writableMessage = undefined;
       for (const [key, call] of owner.calls) {
         if (call.message !== data.assistantMessageID) continue;
         call.abort.abort();
@@ -98,14 +114,18 @@ export async function connectOpenCodeIde({ server, session }, { definition, requ
     }
     if (!data.id) return;
     const key = sessionID + ":" + data.assistantMessageID + ":" + data.id;
-    if (type === "session.tool.input.started" && data.name === name) {
-      if (owner.calls.has(key) || owner.calls.size >= 64 || turn.claimed.has(key)) return end();
-      owner.calls.set(key, { key, message: data.assistantMessageID, active: false, used: false, abort: new AbortController() });
+    if (type === "session.tool.input.started") {
+      if (owner.calls.has(key)) return end();
+      const tool = data.name === name ? ideOverview : codeName && data.name === codeName ? ideCode : undefined;
+      if (!tool) return;
+      if (owner.calls.size >= 64 || turn.claimed.has(key)) return end();
+      owner.calls.set(key, { key, tool, message: data.assistantMessageID, active: false, used: false, abort: new AbortController() });
     }
     const call = owner.calls.get(key);
     if (!call) return;
     if (type === "session.tool.called") {
-      if (call.active || data.executed !== false || !noIdeArguments(data.input)) return end();
+      if (call.active || data.executed !== false || !validIdeArguments(call.tool, data.input)) return end();
+      call.input = { ...data.input };
       call.active = true;
       if (owner.calls.size !== 1) return end();
     } else if (type === "session.tool.success" || type === "session.tool.failed") {
@@ -122,16 +142,18 @@ export async function connectOpenCodeIde({ server, session }, { definition, requ
       client.session.active({ signal }),
     ]);
     return latest.id === sessionID && latest.projectID === projectID && !latest.revert &&
+      (call.tool !== ideCode || (latest.parentID == null && latest.agent === owner.agent)) &&
       await ideRealpath(latest.location.directory) === directory && Boolean(active[sessionID]) &&
       !inbox.some(item => item.type === "move") && owner.calls.get(call.key) === call &&
       owner.calls.size === 1 && generation === owner && !signal.aborted;
   }
 
   async function execute(id, params) {
-    const denied = { isError: true, content: [{ type: "text", text: "IDE read denied" }] };
+    const isCode = params?.name === ideCode;
+    const denied = { isError: true, content: [{ type: "text", text: isCode ? "IDE operation denied" : "IDE read denied" }] };
     const input = turn;
-    if (!input || input.lifetime.aborted || params?.name !== ideOverview ||
-        params._meta?.["ai.opencode/sessionID"] !== sessionID || !noIdeArguments(params.arguments) ||
+    if (!input || input.lifetime.aborted || (params?.name !== ideOverview && !(isCode && codeName)) ||
+        params._meta?.["ai.opencode/sessionID"] !== sessionID || !validIdeArguments(params.name, params.arguments) ||
         used.has(id) || used.size >= 4096 || pending.size) return denied;
     used.add(id);
     const controller = new AbortController();
@@ -148,13 +170,23 @@ export async function connectOpenCodeIde({ server, session }, { definition, requ
       if (call.used || !call.active) return denied;
       call.used = true;
       input.claimed.add(call.key);
+      if (call.tool !== params.name || !sameIdeArguments(call.input, params.arguments)) return denied;
       const receipt = AbortSignal.any([owner.signal, controller.signal, call.abort.signal, AbortSignal.timeout(90000)]);
       if (!await current(owner, call, receipt)) return denied;
-      const reply = await request({ tool: ideOverview, arguments: {}, callId: call.key }, receipt);
-      if (reply?.success !== true || !await current(owner, call, receipt)) return denied;
+      const reply = await request({
+        tool: call.tool, arguments: call.input, callId: call.key,
+        ...(isCode ? { codeEdits: owner.writableMessage === call.message } : {}),
+      }, receipt);
+      if (!await current(owner, call, receipt)) return denied;
+      if (reply?.success !== true) {
+        if (isCode && typeof reply?.errorMessage === "string") denied.content[0].text = reply.errorMessage;
+        return denied;
+      }
       const result = reply.structuredContent;
-      if (result?.version !== 1 || !Number.isSafeInteger(result.indexedFiles) || result.indexedFiles < 0) return denied;
-      const output = { version: 1, indexedFiles: result.indexedFiles };
+      if (result?.version !== 1) return denied;
+      if (isCode ? result.action !== call.input.action || !result.reference || !Array.isArray(result.locations)
+        : !Number.isSafeInteger(result.indexedFiles) || result.indexedFiles < 0) return denied;
+      const output = isCode ? result : { version: 1, indexedFiles: result.indexedFiles };
       return { structuredContent: output, content: [{ type: "text", text: JSON.stringify(output) }] };
     } catch {
       return denied;
@@ -174,8 +206,11 @@ export async function connectOpenCodeIde({ server, session }, { definition, requ
     if (method === "initialize") {
       response.result = { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: label, version: "1" } };
     } else if (method === "tools/list") {
-      const { name, description, inputSchema, outputSchema } = definition;
-      response.result = { tools: [{ name, description, inputSchema, outputSchema }] };
+      const definitions = codeName ? [definition, codeTool] : [definition];
+      response.result = { tools: definitions.map(({ name, description, inputSchema, outputSchema }) => ({
+        name, description, inputSchema, outputSchema,
+        annotations: { readOnlyHint: name === ideOverview, destructiveHint: name === ideCode, openWorldHint: name === ideCode },
+      })) };
       ready.resolve(true);
     } else if (method === "tools/call") response.result = await execute(id, params);
     else if (method === "ping") response.result = {};
@@ -248,7 +283,7 @@ export async function connectOpenCodeIde({ server, session }, { definition, requ
         throw new Error("MCP did not connect");
       }
     } finally { clearTimeout(timeout); }
-    return { name, begin, observe, suspend, end, close };
+    return { name, codeName, begin, observe, suspend, end, close };
   } catch {
     await close();
     return undefined;

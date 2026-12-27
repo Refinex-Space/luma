@@ -101,6 +101,8 @@ function streamFragment(block, fragment, final = false) {
 
 const overview = "luma_project_overview_v1";
 const ideName = `mcp__luma__${overview}`;
+const code = "luma_code_v1";
+const codeName = `mcp__luma__${code}`;
 
 function toolEvent(id, title, input, parentId) {
   const path = input?.file_path ?? input?.notebook_path ?? input?.path;
@@ -323,8 +325,10 @@ function createProjection() {
           const previous = sources.get(toolId);
           if (previous) {
             if (previous.parent !== parent || previous.name !== block.name || previous.stream !== stream
+              || (previous.codeCall && (previous.agent !== message.agent_id || message.aborted || message.isReplay))
               || !isDeepStrictEqual(previous.input, block.input)) {
               previous.ambiguous = true;
+              previous.codeCall?.abort();
               privateTools.add(toolId);
             }
             continue;
@@ -336,8 +340,9 @@ function createProjection() {
           }
           const title = sanitize(block.name);
           const tool = toolEvent(toolId, title, toolKinds.has(title) ? sanitize(block.input) : undefined, parent);
-          if (title === "AskUserQuestion" || (replay && title.startsWith("mcp__"))) privateTools.add(toolId);
+          if (title === "AskUserQuestion" || title === codeName || (replay && title.startsWith("mcp__"))) privateTools.add(toolId);
           sources.set(toolId, { name: block.name, input: block.input, parent, agent: message.agent_id,
+            codeCall: !replay && title === codeName ? new AbortController() : undefined,
             stream, ambiguous: Boolean((part && part.title !== block.name) || message.aborted || message.isReplay) });
           if (!complete.has(toolId)) {
             tools.set(toolId, tool);
@@ -403,6 +408,7 @@ function createProjection() {
           const id = block.tool_use_id;
           const source = sources.get(id);
           if (source && source.parent !== parent) continue;
+          source?.codeCall?.abort();
           const tool = tools.get(id) ?? complete.get(id) ?? toolEvent(id, "Claude", undefined, parent);
           const hidden = !source || source.ambiguous || privateTools.has(id);
           const images = !hidden && Array.isArray(block.content)
@@ -682,9 +688,9 @@ export async function diagnose({ cwd }, sdk) {
 }
 
 export async function createDriver({
-  cwd, sessionId, fork, emit, approve, ask, disconnected, onSubmitted, ideTool, ide,
+  cwd, sessionId, fork, emit, approve, ask, disconnected, onSubmitted, ideTool, codeTool, ide,
   trustedConfig = "isolated", promptSuggestions = false,
-}, sdk) {
+}, sdk, zod) {
   const env = claudeEnvironment();
   if (!["isolated", "user"].includes(trustedConfig)) throw new Error("Invalid Claude settings source.");
   const resume = sessionId != null;
@@ -712,6 +718,8 @@ export async function createDriver({
   const ideEnabled = ideTool?.name === overview && ideTool.inputSchema?.type === "object"
     && ideTool.inputSchema.additionalProperties === false && emptyArguments(ideTool.inputSchema.properties)
     && typeof ide === "function" && typeof approve === "function";
+  const codeEnabled = ideEnabled && codeTool?.name === code;
+  if (codeEnabled) zod ??= await import("zod");
 
   function decline(turn) {
     if (turn?.sent && turn === active && !turn.abort.signal.aborted) {
@@ -797,39 +805,57 @@ export async function createDriver({
       && !turn.abort.signal.aborted && !source?.ambiguous && turn.projection.tools.get(id)?.title === name;
   }
 
-  function ideSource(turn, id, agent) {
+  function ideSource(turn, id, agent, name, args) {
     const source = turn.projection.sources.get(id);
-    if (!source || !emptyArguments(source.input) || !turn.started || owners.get(id) !== turn.id) return false;
+    if (!source || source.name !== name || !turn.started || owners.get(id) !== turn.id) return false;
+    if (name === codeName) {
+      // SDK argument parsing may strip extra fields. Check the original model call as well.
+      return codeEnabled && source.codeCall && agent == null && !source.parent && source.agent == null && !Array.isArray(args)
+        && nonempty(args?.action) && Object.entries(args).every(([key, value]) =>
+          ["action", "reference", "value"].includes(key) && typeof value === "string")
+        && isDeepStrictEqual(args, source.input);
+    }
+    if (!emptyArguments(source.input) || !emptyArguments(args)) return false;
     if (!source.parent) return !agent && !source.agent;
     const task = tasks.get(agent);
     return Boolean(agent && agent === source.agent && task?.turnId === turn.id && !task.lifetime.signal.aborted
       && task.toolId === source.parent && owners.get(source.parent) === turn.id);
   }
 
-  async function callIde(args, extra) {
-    const denied = { isError: true, content: [{ type: "text", text: "IDE read not authorized." }] };
+  async function callIde(name, args, extra) {
+    const isCode = name === codeName;
+    const denied = { isError: true, content: [{ type: "text", text: isCode ? "IDE operation denied." : "IDE read not authorized." }] };
     // The SDK puts the CLI's ID in MCP metadata. The MCP request number is unrelated.
     const id = extra?._meta?.["claudecode/toolUseId"];
     const turn = active;
     const grant = turn?.grants.get(id);
     if (!grant) return denied;
     turn.grants.delete(id);
-    if (!emptyArguments(args) || !extra.signal) return denied;
+    if (grant.name !== name || !isDeepStrictEqual(grant.input, args) || !extra.signal) return denied;
     const signal = AbortSignal.any([extra.signal, grant.signal, AbortSignal.timeout(90000)]);
-    const valid = () => currentTool(turn, ideName, id, signal) && ideSource(turn, id, grant.agent);
+    const valid = () => currentTool(turn, name, id, signal) && ideSource(turn, id, grant.agent, name, args);
     if (!valid()) return denied;
     try {
       await verifyIdentity();
       if (!valid()) return denied;
       const parentId = turn.projection.sources.get(id).parent;
       const response = await ide({
-        tool: overview, callId: id, arguments: {}, ...(parentId ? { parentId } : {}),
+        tool: isCode ? code : overview, callId: id, arguments: grant.input, ...(parentId ? { parentId } : {}),
+        ...(isCode ? { codeEdits: turn.settings.mode === turn.requested.mode
+          && ["default", "acceptEdits"].includes(turn.settings.mode) } : {}),
       }, signal);
-      if (!valid() || response?.success !== true) return denied;
+      if (!valid()) return denied;
       await verifyIdentity();
+      if (!valid()) return denied;
+      if (response?.success !== true) {
+        if (isCode && nonempty(response?.errorMessage)) denied.content[0].text = response.errorMessage;
+        return denied;
+      }
       const data = response.structuredContent;
-      if (!valid() || data?.version !== 1 || !count(data.indexedFiles)) return denied;
-      const structuredContent = { version: 1, indexedFiles: data.indexedFiles };
+      if (data?.version !== 1) return denied;
+      if (isCode ? data.action !== args.action || !nonempty(data.reference) || !Array.isArray(data.locations)
+        : !count(data.indexedFiles)) return denied;
+      const structuredContent = isCode ? data : { version: 1, indexedFiles: data.indexedFiles };
       return { structuredContent, content: [{ type: "text", text: JSON.stringify(structuredContent) }] };
     } catch {
       return denied;
@@ -838,11 +864,21 @@ export async function createDriver({
 
   function ideServers() {
     if (!ideEnabled) return {};
-    const tool = sdk.tool(overview, ideTool.description, {}, callIde, {
+    const tools = [sdk.tool(overview, ideTool.description, {}, callIde.bind(null, ideName), {
       alwaysLoad: true, annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    });
-    const luma = sdk.createSdkMcpServer({ name: "luma", version: "1.0.0", tools: [tool] });
-    luma.tools = [{ name: overview, permission_policy: "always_ask" }];
+    })];
+    if (codeEnabled) {
+      const { action, reference, value } = codeTool.inputSchema.properties;
+      const optional = ({ maxLength }) => (maxLength ? zod.string().max(maxLength) : zod.string()).optional();
+      tools.push(sdk.tool(code, codeTool.description, {
+        action: action.enum ? zod.enum(action.enum) : zod.string(),
+        reference: optional(reference), value: optional(value),
+      }, callIde.bind(null, codeName), {
+        alwaysLoad: true, annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+      }));
+    }
+    const luma = sdk.createSdkMcpServer({ name: "luma", version: "1.0.0", tools });
+    luma.tools = tools.map(({ name }) => ({ name, permission_policy: "always_ask" }));
     return { luma };
   }
 
@@ -852,12 +888,15 @@ export async function createDriver({
     const id = options?.toolUseID;
     if (!turn || !nonempty(id) || !options.signal || turn.requests.has(id)
       || !currentTool(turn, name, id, options.signal)) return denied;
-    const isIde = name === ideName;
+    const isCode = name === codeName;
+    const isIde = name === ideName || isCode;
     if (isIde && (!ideEnabled || id.length > 256 || options.mcpServer?.source !== "sdk" || options.mcpServer.name !== "luma"
-      || !emptyArguments(args) || !ideSource(turn, id, options.agentID))) return denied;
+      || !ideSource(turn, id, options.agentID, name, args))) return denied;
+    const input = isIde ? { ...args } : undefined;
     turn.requests.add(id);
     const task = tasks.get(options.agentID);
     const signal = AbortSignal.any([turn.abort.signal, turn.segment.signal, options.signal,
+      ...(isCode ? [turn.codeMode.signal, turn.projection.sources.get(id).codeCall.signal] : []),
       ...(task ? [task.lifetime.signal] : [])]);
     if (signal.aborted) return denied;
     if (name === "AskUserQuestion") {
@@ -876,16 +915,17 @@ export async function createDriver({
       }));
       return { behavior: "allow", updatedInput: { questions: args.questions, answers }, toolUseID: id };
     }
-    const detail = JSON.stringify(sanitize({
+    const knownAction = isCode && codeTool.inputSchema.properties.action.enum?.includes(input.action);
+    const detail = isCode ? (knownAction ? input.action : code) : JSON.stringify(sanitize({
       input: args, description: options.description, reason: options.decisionReason, blockedPath: options.blockedPath,
       agent: options.agentID, server: options.mcpServer,
     }), null, 2);
     try {
-      const allowed = await approve({ id, title: sanitize(options.title || name), detail }, signal);
+      const allowed = await approve({ id, title: isCode ? "Luma IDE" : sanitize(options.title || name), detail }, signal);
       if (allowed === true && currentTool(turn, name, id, signal)) {
         await verifyIdentity();
         if (!currentTool(turn, name, id, signal)) return denied;
-        if (isIde) turn.grants.set(id, { signal, agent: options.agentID });
+        if (isIde) turn.grants.set(id, { signal, agent: options.agentID, name, input });
         return { behavior: "allow", updatedInput: args };
       }
     } catch {
@@ -1030,7 +1070,11 @@ export async function createDriver({
       ? (message.direction === "revert" ? message.original_model : message.fallback_model) : message.model;
     if (reported) turn.settings.model = alias(reported, turn.requested.model);
     if (message.effort !== undefined) turn.settings.effort = message.effort;
-    if (message.permissionMode) turn.settings.mode = message.permissionMode;
+    if (message.permissionMode && turn.settings.mode !== message.permissionMode) {
+      turn.codeMode.abort();
+      turn.codeMode = new AbortController();
+      turn.settings.mode = message.permissionMode;
+    }
     const fast = fastStatus(message);
     if (fast !== undefined) turn.settings.fast = fast;
     const actual = turn.settings;
@@ -1453,7 +1497,7 @@ export async function createDriver({
         id, outstanding: new Set([id]), abort: new AbortController(), segment: new AbortController(),
         requested: { model: selected.id, effort, fast: Boolean(fast), mode }, image: selected.image,
         suggest: promptSuggestions && enabled && typeof suggest === "function" ? suggest : undefined,
-        requests: new Set(), forms: new Set(), projection: createProjection(), grants: new Map(),
+        requests: new Set(), forms: new Set(), projection: createProjection(), grants: new Map(), codeMode: new AbortController(),
       };
       revision++;
       active = turn;

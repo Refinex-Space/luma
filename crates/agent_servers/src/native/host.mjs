@@ -32,7 +32,20 @@ function lumaRequest(method, request, signal) {
       if (!lumaPending.delete(id)) return;
       signal?.removeEventListener("abort", withdraw);
       if (!result || turn !== lumaTurn || turn.stopping || signal?.aborted || lumaClosing) return resolve(cancel);
-      if (method === "ide/read") return resolve(result.success === true ? result : cancel);
+      if (method === "ide/read") {
+        if (request.tool !== "luma_code_v1") return resolve(result.success === true ? result : cancel);
+        if (result.success === true) {
+          const { version, action, reference, data, locations } = result.structuredContent ?? {};
+          if (version !== 1 || action !== request.arguments?.action || typeof reference !== "string" || !reference ||
+              !data || typeof data !== "object" || Array.isArray(data) || !Array.isArray(locations)) return resolve(cancel);
+          return resolve({ success: true, structuredContent: { version, action, reference, data, locations } });
+        }
+        const reason = result.errorMessage;
+        if (result.success === false && typeof reason === "string" && reason.length > 0 && reason.length <= 512) {
+          return resolve({ success: false, errorMessage: reason });
+        }
+        return resolve(cancel);
+      }
       if (method === "approve") return resolve(result.allow === true);
       if (result.action === "decline") return resolve({ action: "decline" });
       if (result.action !== "accept" || !result.content || typeof result.content !== "object" ||
@@ -112,7 +125,7 @@ async function lumaDispatch({ id, method, params, result }) {
       clientVersion: process.env.LUMA_OPENCODE_CLIENT_VERSION,
       connectIde: typeof connectOpenCodeIde === "function" && params.ideTool
         ? context => connectOpenCodeIde(context, {
-          definition: params.ideTool,
+          definition: params.ideTool, codeTool: params.codeTool,
           request: (request, signal) => lumaRequest("ide/read", request, signal),
         }) : undefined,
       approve: (request, signal) => lumaRequest("approve", request, signal),

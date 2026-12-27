@@ -200,23 +200,7 @@ impl Enhancement {
     }
 }
 
-pub fn is_sensitive(text: &str) -> bool {
-    static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r#"(?ix)
-            -----BEGIN\s+(?:[A-Z]+\s+)*PRIVATE\s+KEY-----
-            | (?-u:\b)(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|glpat-|AKIA|ASIA|AIza)[a-z0-9_-]{12,}
-            | eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]+\.[a-z0-9_-]+
-            | [a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@
-            | bearer\s+[a-z0-9+/._=-]{8,} | basic\s+[a-z0-9+/=]{16,}
-            | (?:api[_\x20-]?key|authorization|cookie|token|password|passwd|secret|密码|令牌|密钥)
-                ["']?\s*[:=：]\s*["']?[^\s"'{};,]+
-        "#,
-        )
-        .expect("valid credential pattern")
-    });
-    CREDENTIAL.is_match(text)
-}
+pub use agent_servers::code::sensitive as is_sensitive;
 
 static INJECTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?ix)

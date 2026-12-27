@@ -365,6 +365,7 @@ pub struct LocalLspStore {
     pub language_servers: HashMap<LanguageServerId, LanguageServerState>,
     buffers_being_formatted: HashSet<BufferId>,
     last_workspace_edits_by_language_server: HashMap<LanguageServerId, ProjectTransaction>,
+    read_only_requests: Arc<Mutex<HashMap<LanguageServerId, usize>>>,
     language_server_watched_paths: HashMap<LanguageServerId, LanguageServerWatchedPaths>,
     watched_manifest_filenames: HashSet<ManifestName>,
     language_server_paths_watched_for_rename:
@@ -4596,14 +4597,24 @@ impl LocalLspStore {
         cx: &mut AsyncApp,
     ) -> Result<lsp::ApplyWorkspaceEditResponse> {
         let this = this.upgrade().context("project project closed")?;
-        let language_server = this
-            .read_with(cx, |this, _| this.language_server_for_id(server_id))
+        let (language_server, read_only) = this
+            .read_with(cx, |this, _| {
+                let local = this.as_local()?;
+                Some((
+                    local.language_server_for_id(server_id)?,
+                    local.read_only_requests.lock().contains_key(&server_id),
+                ))
+            })
             .context("language server not found")?;
-        if language_server.name() == JDTLS {
+        if read_only || language_server.name() == JDTLS {
             return Ok(lsp::ApplyWorkspaceEditResponse {
                 applied: false,
                 failed_change: None,
-                failure_reason: Some("Java edits require a local preview".into()),
+                failure_reason: Some(if read_only {
+                    "Workspace edits are unavailable during a read-only request".into()
+                } else {
+                    "Java edits require a local preview".into()
+                }),
             });
         }
         let transaction = match Self::deserialize_workspace_edit(
@@ -5592,6 +5603,7 @@ impl LspStore {
                 language_server_ids: Default::default(),
                 language_servers: Default::default(),
                 last_workspace_edits_by_language_server: Default::default(),
+                read_only_requests: Default::default(),
                 language_server_watched_paths: Default::default(),
                 language_server_paths_watched_for_rename: Default::default(),
                 language_server_dynamic_registrations: Default::default(),
@@ -6745,6 +6757,33 @@ impl LspStore {
             context.as_ref(),
             check,
         )
+    }
+
+    /// For a direct request against an already-open local document, the
+    /// server-wide capabilities may describe a different document selector.
+    pub fn opened_buffer_supports(
+        &self,
+        buffer: &Buffer,
+        server_id: LanguageServerId,
+        method: &str,
+        mut supports: impl FnMut(&lsp::ServerCapabilities) -> bool,
+        cx: &App,
+    ) -> bool {
+        let Some(local) = self.as_local() else {
+            return false;
+        };
+        let Some(LanguageServerState::Running {
+            adapter, server, ..
+        }) = local.language_servers.get(&server_id)
+        else {
+            return false;
+        };
+        local
+            .buffers_opened_in_servers
+            .get(&buffer.remote_id())
+            .is_some_and(|servers| servers.contains(&server_id))
+            && text_document_capabilities_for_buffer(local, method, buffer, adapter, server, cx)
+                .any(|capabilities| supports(capabilities.server_capabilities))
     }
 
     pub(crate) fn text_document_capability_matches_for_server(
@@ -12874,6 +12913,25 @@ impl LspStore {
 
     pub fn language_server_for_id(&self, id: LanguageServerId) -> Option<Arc<LanguageServer>> {
         self.as_local()?.language_server_for_id(id)
+    }
+
+    /// LSP does not link a server-initiated workspace/applyEdit to the request
+    /// that caused it. Reject push edits from this server until the last preview
+    /// request completes or is cancelled. Other servers remain unaffected.
+    pub fn prevent_workspace_edits(&self, id: LanguageServerId) -> Option<impl Drop + use<>> {
+        let local = self.as_local()?;
+        local.language_server_for_id(id)?;
+        let requests = local.read_only_requests.clone();
+        *requests.lock().entry(id).or_default() += 1;
+        Some(defer(move || {
+            let mut active = requests.lock();
+            if let Some(count) = active.get_mut(&id) {
+                *count -= 1;
+                if *count == 0 {
+                    active.remove(&id);
+                }
+            }
+        }))
     }
 
     fn on_lsp_progress(

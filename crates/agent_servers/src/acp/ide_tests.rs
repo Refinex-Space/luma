@@ -12,7 +12,7 @@ use util::path_list::PathList;
 async fn real_acp_reads_project_index_and_revokes(cx: &mut gpui::TestAppContext) {
     cx.executor().allow_parking();
     let timeout = cx.background_executor.timer(Duration::from_secs(65));
-    smol::future::or(exercise(cx), async {
+    smol::future::or(exercise(false, cx), async {
         timeout.await;
         anyhow::bail!("ACP interoperability timed out")
     })
@@ -20,7 +20,20 @@ async fn real_acp_reads_project_index_and_revokes(cx: &mut gpui::TestAppContext)
     .expect("real ACP tool exchange");
 }
 
-async fn exercise(cx: &mut gpui::TestAppContext) -> Result<()> {
+#[gpui::test]
+#[ignore = "installed OpenCode ACP and Luma, isolated local model only"]
+async fn real_acp_reads_edits_and_revokes_editor_selection(cx: &mut gpui::TestAppContext) {
+    cx.executor().allow_parking();
+    let timeout = cx.background_executor.timer(Duration::from_secs(90));
+    smol::future::or(exercise(true, cx), async {
+        timeout.await;
+        anyhow::bail!("Editor call timed out")
+    })
+    .await
+    .expect("real ACP editor exchange");
+}
+
+async fn exercise(code: bool, cx: &mut gpui::TestAppContext) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     let cwd = root.join("orders 示例");
@@ -50,11 +63,16 @@ async fn exercise(cx: &mut gpui::TestAppContext) -> Result<()> {
         json!(root)
     );
     let model = root.join("model.mjs");
+    fs::write(
+        root.join("code-contract.json"),
+        include_str!("../native/fixtures/code-contract.json"),
+    )?;
     fs::write(&model, include_str!("../native/fixtures/acp-chat.mjs"))?;
     let mut server = smol::process::Command::new("/usr/bin/sandbox-exec")
         .args(["-p", &policy])
         .arg(&node)
         .arg(model)
+        .arg(if code { "code" } else { "overview" })
         .env_clear()
         .env("HOME", &root)
         .current_dir(&root)
@@ -92,7 +110,7 @@ async fn exercise(cx: &mut gpui::TestAppContext) -> Result<()> {
         ],
     };
     let fs = crate::e2e_tests::init_test(cx).await;
-    fs.insert_tree(&cwd, json!({"a.rs":"","b.rs":"","c.rs":""}))
+    fs.insert_tree(&cwd, json!({"a.rs":"let disk = 1;","b.rs":"","c.rs":""}))
         .await;
     let project = Project::test(fs, [cwd.as_path()], cx).await;
     cx.run_until_parked();
@@ -154,7 +172,24 @@ async fn exercise(cx: &mut gpui::TestAppContext) -> Result<()> {
             }
         })
     });
-    for round in 1..=3 {
+    let buffer = if code {
+        let path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path(cwd.join("a.rs"), cx)
+            })
+            .context("file")?;
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(path, cx))
+            .await?;
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(4..8, "draft")], None, cx);
+        });
+        cx.update(|cx| crate::code::share(&thread, &buffer, 4..9, true, cx))?;
+        Some(buffer)
+    } else {
+        None
+    };
+    for round in 1..=if code { 5 } else { 3 } {
         let mut result = thread.update(cx, |thread, cx| thread.send_raw("project overview", cx));
         let mut prompts = 0;
         loop {
@@ -162,15 +197,22 @@ async fn exercise(cx: &mut gpui::TestAppContext) -> Result<()> {
                 request=permissions.recv().fuse()=>{
                     let id=request?;
                     let access=tools(cx)?;
-                    assert_eq!(access.status(),AcpIdeStatus::AwaitingApproval);
+                    if code {
+                        assert!(cx.read(|cx|crate::code::is_approval(&thread,id,cx)));
+                        let report=cx.read(|cx|crate::code::report(&thread,cx)).context("preview")?;
+                        assert!(report.preview.contains("a.rs"));
+                        if round==3 {assert!(report.preview.contains("- draft\n+ fixed"));}
+                    }else{
+                        assert_eq!(access.status(),AcpIdeStatus::AwaitingApproval);
+                    }
                     prompts+=1;
-                    assert!(round<3 && prompts==1);
-                    if round==2 {
+                    assert!(round<if code {5}else{3} && prompts==1);
+                    if round==if code {4}else{2} {
                         cx.update(|cx|access.toggle(cx))?;
                         assert_eq!(tools(cx)?.status(),AcpIdeStatus::Revoked);
                         assert!(cx.update(|cx|access.toggle(cx)).is_err());
                     }
-                    thread.update(cx,|thread,cx|thread.select_permission_option(id,"allow".into(),cx));
+                    thread.update(cx,|thread,cx|thread.select_permission_option(id,if code && round==2 {"deny"}else{"allow"}.into(),cx));
                 }
                 done=result.as_mut().fuse()=>{
                     assert!(done?.is_some());
@@ -197,6 +239,26 @@ async fn exercise(cx: &mut gpui::TestAppContext) -> Result<()> {
             "round {round}, permissions {prompts}, discovery {:?}, response {text}",
             tools(cx)?.status()
         );
+        if let Some(buffer) = &buffer {
+            assert_eq!(prompts, usize::from(round < 5));
+            assert_eq!(
+                text.trim(),
+                match round {
+                    1 => "selection received",
+                    3 => "edit received, 20 stale actions and 2 restricted tasks rejected",
+                    _ => "withheld",
+                }
+            );
+            assert_eq!(
+                buffer.read_with(cx, |buffer, _| buffer.text()),
+                if round < 3 {
+                    "let draft = 1;"
+                } else {
+                    "let fixed = 1;"
+                }
+            );
+            continue;
+        }
         assert_eq!(prompts, usize::from(round != 3));
         assert_eq!(
             text.trim(),
@@ -220,6 +282,7 @@ async fn exercise(cx: &mut gpui::TestAppContext) -> Result<()> {
         .read(|cx| AcpIdeTools::for_thread(&restored, cx))
         .context("restored bridge")?;
     assert_eq!(fresh.last_read(), None);
+    assert!(!cx.read(|cx| crate::code::shared(&restored, cx)));
     assert!(cx.update(|cx| previous.toggle(cx)).is_err());
     assert_ne!(fresh.status(), AcpIdeStatus::Revoked);
     eprintln!("reopened from history without a prior grant");

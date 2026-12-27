@@ -1509,6 +1509,49 @@ test("a title gap restores only the unobserved, running root IDE call verified b
   assert.equal(await state.running, "completed");
 });
 
+test("an OpenCode title gap preserves a running code call's agent and input once without exposing results", async context => {
+  const begins = [];
+  const ide = {
+    name: "luma0123456789abcd_luma_project_overview_v1", codeName: "luma0123456789abcd_luma_code_v1",
+    begin: value => begins.push(value), suspend() {}, end() {}, observe() {}, async close() {},
+  };
+  const state = fixture();
+  const driver = await state.open({ connectIde: async () => ide });
+  const running = driver.prompt({ ...input, agent: "build" });
+  context.after(async () => {
+    await driver.close();
+    await Promise.allSettled([running]);
+  });
+  await state.submitted;
+  state.start();
+  const args = { action: "selection" };
+  const id = state.prompts[0].id;
+  state.client.message.list = async () => ({ data: [
+    { type: "user", id, text: "fixture" },
+    { type: "assistant", id: message.assistantMessageID, model, agent: "build", content: [
+      { type: "tool", id: "waiting", name: ide.codeName, executed: false, state: { status: "running", input: args } },
+    ] },
+  ], cursor: {} });
+  const log = state.logs.get(sessionID);
+  state.client.session.log = async function* () {
+    yield { type: "log.synced", aggregateID: sessionID, seq: log.length - 1 };
+  };
+  for (const count of [2, 3]) {
+    state.send("session.usage.recorded", { tokens }, { missing: true });
+    state.send("session.renamed");
+    await until(() => begins.length === count);
+  }
+  assert.equal(begins[1].agent, "build");
+  assert.deepEqual(begins[1].calls, [{
+    id: "waiting", name: ide.codeName, assistantMessageID: message.assistantMessageID, input: args, agent: "build",
+  }]);
+  assert.deepEqual(begins[2].calls, []);
+  state.send("session.tool.success", { ...message, id: "waiting", content: [{ type: "text", text: "private-marker" }] });
+  state.send("session.execution.succeeded");
+  assert.equal(await running, "completed");
+  assert.doesNotMatch(JSON.stringify(state.events), /private-marker/);
+});
+
 test("workspace limits require a supported, signed-in OpenCode integration and stable identity", async context => {
   const meter = { percent: 45.5, resetsAt: 1770000000000, limited: false };
   const budget = { limit: 24.5, spent: 6.25, per: "set", scope: "combined", coverage: "models", shared: true,
