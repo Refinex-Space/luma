@@ -2556,6 +2556,10 @@ impl Render for MessageEditor {
                         ..Default::default()
                     },
                 )
+                .with_placeholder_color(crate::ui::placeholder_color(
+                    cx.theme().colors().panel_background,
+                    cx,
+                ))
             });
         let context = self.editor_context_strip(cx);
         let details = self.attachment_details(cx);

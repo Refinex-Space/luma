@@ -106,7 +106,13 @@ impl PermissionChoice {
                     .child(
                         div()
                             .text_ui_sm(cx)
-                            .text_color(cx.theme().colors().text_muted)
+                            .text_color(
+                                crate::ui::control_label(
+                                    cx.theme().colors().elevated_surface_background,
+                                    cx,
+                                )
+                                .color(cx),
+                            )
                             .child(self.hint),
                     ),
             )
@@ -120,11 +126,11 @@ impl PermissionChoice {
             .into_any_element()
     }
 
-    fn picker(self, compact: bool) -> PopoverMenu<ContextMenu> {
+    fn picker(self, compact: bool, cx: &App) -> PopoverMenu<ContextMenu> {
         let color = if self.warning {
             Color::Warning
         } else {
-            Color::Muted
+            crate::ui::control_label(cx.theme().colors().panel_background, cx)
         };
         let trigger = Button::new("thread-full-access", if compact { "" } else { self.title })
             .label_size(LabelSize::Small)
@@ -141,6 +147,11 @@ impl PermissionChoice {
             .when(self.warning, |button| {
                 button.style(ButtonStyle::Tinted(TintColor::Warning))
             })
+            .selected_label_color(Color::Custom(ui::utils::ensure_minimum_contrast(
+                Color::Selected.color(cx),
+                cx.theme().colors().panel_background,
+                65.,
+            )))
             .aria_label(self.title)
             .aria_description(ui::t("Permissions for this thread"))
             .tab_index(0isize);

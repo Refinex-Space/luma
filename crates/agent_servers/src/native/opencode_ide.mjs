@@ -2,6 +2,7 @@ import { createServer as createIdeServer } from "node:net";
 import { randomBytes as ideNonce } from "node:crypto";
 import { realpath as ideRealpath } from "node:fs/promises";
 import { once as ideOnce } from "node:events";
+import { setTimeout as waitForIdeStatus } from "node:timers/promises";
 import { isDeepStrictEqual as sameIdeArguments } from "node:util";
 
 // OpenCode starts this stdio endpoint itself. Only the per-process transport
@@ -266,8 +267,8 @@ export async function connectOpenCodeIde({ server, session }, { definition, code
   if (signal.aborted) return;
   signal.addEventListener("abort", stopTransport, { once: true });
   try {
-    const list = async () => {
-      const result = await client.mcp.list({ location }, { signal });
+    const list = async (requestSignal = signal) => {
+      const result = await client.mcp.list({ location }, { signal: requestSignal });
       if (await ideRealpath(result.location.directory) !== directory) throw new Error("Wrong MCP location");
       return result.data;
     };
@@ -281,11 +282,24 @@ export async function connectOpenCodeIde({ server, session }, { definition, code
     };
     await client.experimental.mcp.add({ location, server: label, config }, { signal });
     registered = true;
-    let timeout;
+    const deadline = new AbortController();
+    const connecting = AbortSignal.any([signal, deadline.signal]);
+    const timeout = setTimeout(() => {
+      ready.resolve(false);
+      deadline.abort();
+    }, 6000);
     try {
-      if (!await Promise.race([ready.promise, new Promise(resolve => { timeout = setTimeout(resolve, 6000, false); })]) ||
-          !(await list()).some(item => item.name === label && item.status?.status === "connected") || closed) {
-        throw new Error("MCP did not connect");
+      if (!await ready.promise) throw new Error("MCP did not connect");
+      // OpenCode may publish the connected status after reading our tools/list
+      // response. Only repeat the status read for this exact pending instance.
+      for (let delay = 25; ; delay = Math.min(delay * 2, 400)) {
+        connecting.throwIfAborted();
+        const entry = (await list(connecting)).find(item => item.name === label);
+        connecting.throwIfAborted();
+        if (closed) throw new Error("MCP transport closed");
+        if (entry?.status?.status === "connected") break;
+        if (entry?.status?.status !== "pending") throw new Error("MCP did not connect");
+        await waitForIdeStatus(delay, undefined, { signal: connecting });
       }
     } finally { clearTimeout(timeout); }
     return { name, codeName, resourceName, begin, observe, suspend, end, close };

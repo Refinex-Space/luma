@@ -243,6 +243,19 @@ fn check_directory(absolute: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn path_may_be_shared(path: &ProjectPath, cx: &App) -> bool {
+    !DisableAiSettings::get_global(cx).disable_ai
+        && !DisableAiSettings::get(Some(path.into()), cx).disable_ai
+        && [
+            WorktreeSettings::get_global(cx),
+            WorktreeSettings::get(Some(path.into()), cx),
+        ]
+        .iter()
+        .all(|settings| {
+            !settings.is_path_private(&path.path) && !settings.is_path_excluded(&path.path)
+        })
+}
+
 fn check_path(project: &Project, path: &ProjectPath, write: bool, cx: &App) -> Result<()> {
     ensure!(
         project.is_local() && !project.is_shared() && project.visible_worktrees(cx).count() == 1,
@@ -259,8 +272,7 @@ fn check_path(project: &Project, path: &ProjectPath, write: bool, cx: &App) -> R
     ensure!(
         tree.is_local()
             && tool_path(&path.path)
-            && !DisableAiSettings::get_global(cx).disable_ai
-            && !DisableAiSettings::get(Some(path.into()), cx).disable_ai
+            && path_may_be_shared(path, cx)
             && path
                 .path
                 .ancestors()
@@ -282,9 +294,7 @@ fn check_path(project: &Project, path: &ProjectPath, write: bool, cx: &App) -> R
         WorktreeSettings::get(Some(path.into()), cx),
     ] {
         ensure!(
-            !settings.is_path_private(&path.path)
-                && !settings.is_path_excluded(&path.path)
-                && (!write || !settings.is_path_read_only(&path.path)),
+            !write || !settings.is_path_read_only(&path.path),
             "restricted"
         );
     }

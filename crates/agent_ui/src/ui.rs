@@ -12,8 +12,61 @@ pub use terminal_tool_header::*;
 pub use undo_reject_toast::*;
 
 use acp_thread::AgentDescriptionFormat;
-use gpui::{App, ElementId, SharedString};
+use editor::{Editor, EditorElement, EditorStyle};
+use gpui::{App, ElementId, Entity, SharedString, TextStyle};
+use settings::Settings as _;
+use theme_settings::ThemeSettings;
 use ui::{IconButton, Tooltip, prelude::*};
+
+pub(crate) fn placeholder_color(background: gpui::Hsla, cx: &App) -> gpui::Hsla {
+    ui::utils::ensure_minimum_contrast(cx.theme().colors().text_placeholder, background, 60.)
+}
+
+pub(crate) fn render_query_input(
+    editor: &Entity<Editor>,
+    has_error: bool,
+    background: gpui::Hsla,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme().colors();
+    let (color, use_syntax) = if has_error {
+        (Color::Error.color(cx), false)
+    } else {
+        (theme.text, true)
+    };
+
+    let settings = ThemeSettings::get_global(cx);
+
+    let text_style = TextStyle {
+        color,
+        font_family: settings.ui_font.family.clone(),
+        font_features: settings.ui_font.features.clone(),
+        font_fallbacks: settings.ui_font.fallbacks.clone(),
+        font_size: rems(0.875).into(),
+        font_weight: settings.ui_font.weight,
+        line_height: relative(1.3),
+        ..TextStyle::default()
+    };
+    let mut style = EditorStyle {
+        background,
+        local_player: cx.theme().players().local(),
+        text: text_style,
+        ..EditorStyle::default()
+    };
+    if use_syntax {
+        style.syntax = cx.theme().syntax().clone();
+    }
+    EditorElement::new(editor, style).with_placeholder_color(placeholder_color(background, cx))
+}
+
+pub(crate) fn control_label(background: gpui::Hsla, cx: &App) -> Color {
+    let muted = cx.theme().colors().text_muted;
+    if ui::utils::calculate_contrast_ratio(muted, background) >= 4.5 {
+        Color::Muted
+    } else {
+        Color::Default
+    }
+}
 
 pub(crate) fn tool_status_color(color: Color, cx: &App) -> Color {
     Color::Custom(ui::utils::ensure_minimum_contrast(

@@ -7092,7 +7092,7 @@ impl ThreadView {
                         this.with_pending_approvals(index, rendered.into_any_element(), cx);
                     let row = this.animated_row(entry, rendered, cx);
                     centered_container(row).into_any_element()
-                } else if this.generating_indicator_in_list {
+                } else if this.generating_indicator_in_list && this.show_generation_status(cx) {
                     let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
                         || this.has_pending_request_elicitation(cx);
                     let rendered = this.render_generating(confirmation, cx);
@@ -8602,6 +8602,15 @@ impl ThreadView {
             self.list_state.splice(entries_count..entries_count + 1, 0);
             self.generating_indicator_in_list = false;
         }
+    }
+
+    pub(super) fn show_generation_status(&self, cx: &App) -> bool {
+        // An inline decision or its offscreen jump already conveys this wait.
+        // Keep the list slot so resolving a request does not move the reader.
+        self.conversation
+            .read(cx)
+            .pending_permission_request_for_session(&self.session_id, cx)
+            .is_none()
     }
 
     fn render_generating(&self, confirmation: bool, cx: &App) -> impl IntoElement {
@@ -13850,6 +13859,7 @@ impl ThreadView {
                             .flex_1()
                             .w_full()
                             .child(self.render_entries(cx))
+                            .map(|container| self.measure_paused_tail(container, cx))
                             .vertical_scrollbar_for(&list_state, window, cx),
                     )
                     .children(self.latest_button(cx))

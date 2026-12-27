@@ -480,9 +480,15 @@ impl Target {
         } else {
             None
         };
+        subscriptions.push(cx.observe_global::<settings::SettingsStore>(move |cx| {
+            if let Some(scope) = lookup(id, cx) {
+                scope.recheck_deliveries(cx);
+            }
+        }));
         let scope = Rc::new(Scope {
             target: self.clone(),
             entries: Default::default(),
+            deliveries: Default::default(),
             pending: Default::default(),
             recent: Default::default(),
             busy: Default::default(),
@@ -635,6 +641,70 @@ impl Drop for Grant {
     }
 }
 
+type ResolvedPolicy = dyn Fn(&App) -> bool + Send + Sync;
+
+struct DeliveryPolicy {
+    resolved: std::sync::OnceLock<Box<ResolvedPolicy>>,
+    group: Group,
+    inputs: Vec<String>,
+    extra_inputs: std::sync::Mutex<Vec<Vec<String>>>,
+    revoked: AtomicBool,
+}
+
+impl DeliveryPolicy {
+    fn new(operation: &Operation, name: &str, raw: Option<String>) -> Result<Self> {
+        let mut inputs = vec![name.to_owned(), operation.action.clone()];
+        if name == "database.list" {
+            inputs.push("List ".into());
+        }
+        if name == "browser.open" {
+            let url = operation.args["url"]
+                .as_str()
+                .context("invalid_arguments")?;
+            let origin = url::Url::parse(url)
+                .map_err(|_| anyhow!("invalid_arguments"))?
+                .origin();
+            inputs.push(format!("open {}", origin.ascii_serialization()));
+        }
+        if let Some(raw) = raw {
+            inputs.push(raw);
+        }
+        for item in operation
+            .args
+            .as_object()
+            .into_iter()
+            .flat_map(|fields| fields.values())
+        {
+            if let Some(text) = item.as_str() {
+                inputs.push(text.to_string());
+            }
+        }
+        Ok(Self {
+            resolved: Default::default(),
+            group: operation.group,
+            inputs,
+            extra_inputs: Default::default(),
+            revoked: AtomicBool::new(false),
+        })
+    }
+
+    fn allowed(&self, target: &Target, cx: &App) -> bool {
+        if target.check_policy(self.group, &self.inputs, cx).is_err()
+            || self.resolved.get().is_some_and(|policy| !policy(cx))
+        {
+            return false;
+        }
+        // The database handler also checks a local source identifier which is
+        // absent from the wire request. Release the lock before calling user policy.
+        let Ok(checks) = self.extra_inputs.lock().map(|inputs| inputs.clone()) else {
+            return false;
+        };
+        checks
+            .iter()
+            .all(|inputs| (target.policy)(self.group, inputs, cx))
+    }
+}
+
 #[derive(Clone)]
 pub struct Call {
     pub action: String,
@@ -648,8 +718,7 @@ pub struct Call {
     dispatched: Arc<AtomicBool>,
     cancel: async_channel::Receiver<()>,
     name: String,
-    group: Group,
-    inputs: Rc<Vec<String>>,
+    policy: Arc<DeliveryPolicy>,
     reveal: Rc<RefCell<Option<Rc<Reveal>>>>,
 }
 
@@ -657,7 +726,7 @@ impl Call {
     pub fn validate(&self, cx: &App) -> Result<()> {
         ensure!((self.live)() && self.target.is_current(cx), "revoked");
         ensure!(
-            (self.target.policy)(self.group, &self.inputs, cx),
+            (self.target.policy)(self.policy.group, &self.policy.inputs, cx),
             "restricted"
         );
         if let Some(owner) = &self.target.owner {
@@ -675,9 +744,34 @@ impl Call {
         }
         Ok(())
     }
+    // Only the host knows the effective destination (for example, the path
+    // resolved against an SSH working directory). Re-evaluate it on the UI
+    // thread while the transport still owns the response.
+    pub fn watch_delivery_policy(
+        &self,
+        check: impl Fn(&App) -> bool + Send + Sync + 'static,
+        cx: &App,
+    ) -> Result<()> {
+        self.validate(cx)?;
+        ensure!(check(cx), "restricted");
+        self.policy
+            .resolved
+            .set(Box::new(check))
+            .map_err(|_| anyhow!("duplicate_request"))
+    }
+
     pub fn check_policy(&self, extra: &[String], cx: &App) -> Result<()> {
         self.validate(cx)?;
-        self.target.check_policy(self.group, extra, cx)
+        self.target.check_policy(self.policy.group, extra, cx)?;
+        let mut checks = self
+            .policy
+            .extra_inputs
+            .lock()
+            .map_err(|_| anyhow!("revoked"))?;
+        if !checks.iter().any(|inputs| inputs == extra) {
+            checks.push(extra.to_vec());
+        }
+        Ok(())
     }
     pub fn is_live(&self) -> Live {
         self.live.clone()
@@ -712,6 +806,7 @@ impl Global for Registry {}
 struct Scope {
     target: Target,
     entries: RefCell<Vec<Weak<Entry>>>,
+    deliveries: RefCell<Vec<std::sync::Weak<DeliveryPolicy>>>,
     pending: Cell<Option<PermissionRequestId>>,
     recent: RefCell<VecDeque<Activity>>,
     busy: Cell<bool>,
@@ -898,6 +993,34 @@ pub(crate) async fn invoke(
 }
 
 impl Scope {
+    fn recheck_deliveries(&self, cx: &App) {
+        // A list response also carries resource references. Its lease must
+        // end when the host no longer permits discovery of that destination.
+        let entries = self
+            .entries
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>();
+        for entry in entries {
+            entry.check(cx);
+        }
+        let deliveries = self
+            .deliveries
+            .borrow()
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect::<Vec<_>>();
+        for delivery in deliveries {
+            if !cx.has_global::<settings::SettingsStore>() || !delivery.allowed(&self.target, cx) {
+                delivery.revoked.store(true, Ordering::Release);
+            }
+        }
+        self.deliveries
+            .borrow_mut()
+            .retain(|weak| weak.strong_count() > 0);
+    }
+
     fn notify(&self, cx: &mut App) {
         if let Some(owner) = self.target.owner.as_ref().and_then(WeakEntity::upgrade) {
             cx.defer(move |cx| owner.update(cx, |_, cx| cx.notify()));
@@ -958,13 +1081,16 @@ impl Scope {
             .iter()
             .map(|entry| (entry.revoked.clone(), entry.created))
             .collect::<Vec<_>>();
+        let policy = Arc::new(DeliveryPolicy::new(&operation, &name, request.value)?);
         // This check also runs on the transport thread immediately before
         // writing a queued reply. Do not retain any GPUI object in it.
         let registered = Arc::new(std::sync::OnceLock::<Arc<AtomicBool>>::new());
-        permit.bind_resources(Arc::new({
+        permit.bind_delivery(Arc::new({
             let registered = registered.clone();
+            let policy = policy.clone();
             move || {
                 !closed.load(Ordering::Acquire)
+                    && !policy.revoked.load(Ordering::Acquire)
                     && trust.as_ref().is_none_or(|revoked| !revoked.is_closed())
                     && leases.iter().all(|(revoked, time)| {
                         !revoked.load(Ordering::Acquire) && time.elapsed() < LIFETIME
@@ -984,32 +1110,6 @@ impl Scope {
         if name == "browser.open" {
             target.opening = Some(registered.clone());
         }
-        let mut inputs = vec![name.clone(), operation.action.clone()];
-        if name == "database.list" {
-            inputs.push("List ".into());
-        }
-        if name == "browser.open" {
-            let url = operation.args["url"]
-                .as_str()
-                .context("invalid_arguments")?;
-            let origin = url::Url::parse(url)
-                .map_err(|_| anyhow!("invalid_arguments"))?
-                .origin();
-            inputs.push(format!("open {}", origin.ascii_serialization()));
-        }
-        if let Some(raw) = request.value {
-            inputs.push(raw);
-        }
-        for item in operation
-            .args
-            .as_object()
-            .into_iter()
-            .flat_map(|fields| fields.values())
-        {
-            if let Some(text) = item.as_str() {
-                inputs.push(text.to_string());
-            }
-        }
         let call = Call {
             action: operation.action,
             arguments: operation.args,
@@ -1022,11 +1122,15 @@ impl Scope {
             dispatched: Arc::default(),
             cancel: stop,
             name,
-            group: operation.group,
-            inputs: Rc::new(inputs),
+            policy,
             reveal: Default::default(),
         };
         self.check(&call, &selected, cx)?;
+        {
+            let mut deliveries = self.deliveries.borrow_mut();
+            deliveries.retain(|weak| weak.strong_count() > 0);
+            deliveries.push(Arc::downgrade(&call.policy));
+        }
         let scope = self.clone();
         let start = Instant::now();
         scope.busy.set(true);
@@ -1055,7 +1159,11 @@ impl Scope {
             .filter(|_| call.action != "list")
             .map(Rc::downgrade)
             .unwrap_or_default();
-        let name_for_log = format!("{} · {}", call.group.title(), action_label(&call.action));
+        let name_for_log = format!(
+            "{} · {}",
+            call.policy.group.title(),
+            action_label(&call.action)
+        );
         Ok(cx.spawn(async move |cx| {
             let finish = util::defer({
                 let scope = scope.clone();
@@ -1153,7 +1261,11 @@ impl Scope {
             .map(|entry| format!("{} · {}", entry.label, entry.access))
             .collect::<Vec<_>>()
             .join("\n");
-        let mut detail = format!("{} · {}", call.group.title(), action_label(&call.action));
+        let mut detail = format!(
+            "{} · {}",
+            call.policy.group.title(),
+            action_label(&call.action)
+        );
         if !description.is_empty() {
             detail.push_str(&format!("\n{description}"));
         }
@@ -1213,7 +1325,7 @@ impl Scope {
                     .enumerate()
                     .map(|(index, item)| {
                         json!({
-                            "alias":format!("{}-{}",call.group.name(),index+1),
+                            "alias":format!("{}-{}",call.policy.group.name(),index+1),
                             "reference":item.reference,"access":item.access
                         })
                     })

@@ -234,6 +234,7 @@
 
 - [Developing Luma](./development.md)
   - [Agent runtime internals](./development/agent-runtimes.md)
+  - [Agent tool migration](./development/agent-tool-migration.md)
   - [Browser internals](./development/browser.md)
   - [Database internals](./development/database.md)
   - [Code Quality internals](./development/code-quality.md)

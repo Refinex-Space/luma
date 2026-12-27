@@ -2,15 +2,15 @@ use super::*;
 use gpui::TestAppContext;
 use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
 
-struct Fixture {
-    project: Entity<Project>,
-    buffer: Entity<Buffer>,
-    other: Entity<Buffer>,
+pub(super) struct Fixture {
+    pub(super) project: Entity<Project>,
+    pub(super) buffer: Entity<Buffer>,
+    pub(super) other: Entity<Buffer>,
     session: Session,
 }
 
 impl Fixture {
-    async fn new(cx: &mut TestAppContext) -> Result<Self> {
+    pub(super) async fn new(cx: &mut TestAppContext) -> Result<Self> {
         let fs = crate::e2e_tests::init_test(cx).await;
         let root = std::path::Path::new(util::path!("/orders"));
         fs.insert_tree(root,json!({"main.rs":"fn disk() {}","other.rs":"fn other() {}","notes.txt":"password = test-value","hidden":{"a":""}})).await;
@@ -384,4 +384,38 @@ fn diagnostic_deltas_require_an_approved_baseline() {
     data["added"] = json!([]);
     data["removed"] = json!(["issue"]);
     assert!(summary("diagnostics", &data).contains("+0  −1"));
+}
+
+#[gpui::test]
+async fn selection_grant_ends_when_shared_path_becomes_private(cx: &mut TestAppContext) {
+    use acp_thread::{AgentConnection, StubAgentConnection};
+    let fixture = Fixture::new(cx).await.expect("trusted project");
+    let project = &fixture.project;
+    let thread = cx
+        .update(|cx| {
+            Rc::new(StubAgentConnection::new()).new_session(
+                project.clone(),
+                project.read(cx).default_path_list(cx),
+                cx,
+            )
+        })
+        .await
+        .expect("isolated thread");
+    cx.update(|cx| {
+        binding::share(&thread, &fixture.buffer, 3..8, false, cx).expect("explicit share");
+        assert!(binding::shared(&thread, cx));
+    });
+    let update = |pattern: &str, cx: &mut TestAppContext| {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |user| {
+                user.project.worktree.private_files =
+                    Some(serde_json::from_value(json!([pattern])).expect("path filter"));
+            })
+        });
+        cx.run_until_parked();
+        cx.read(|cx| binding::shared(&thread, cx))
+    };
+    assert!(update("**/unrelated.rs", cx));
+    assert!(!update("**/main.rs", cx), "hidden source must end sharing");
+    assert!(!update("**/unrelated.rs", cx), "grant must not revive");
 }

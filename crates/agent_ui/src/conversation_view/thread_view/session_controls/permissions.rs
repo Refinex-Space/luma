@@ -127,7 +127,7 @@ impl ThreadView {
         let thread = self.thread.entity_id();
         let owner = cx.weak_entity();
         let workspace = self.workspace.clone();
-        choice.picker(compact).menu(move |window, cx| {
+        choice.picker(compact, cx).menu(move |window, cx| {
             let (permissions, claude, ready) = owner
                 .update(cx, |view, cx| {
                     (
@@ -140,7 +140,19 @@ impl ThreadView {
                 .ok()?;
             let width = (window.viewport_size().width - px(44.)).clamp(px(180.), px(330.));
             Some(ContextMenu::build(window, cx, |menu, _, cx| {
-                let mut menu = menu.header(ui::t("Permissions for this thread"));
+                let mut menu = menu.custom_row(|_, cx| {
+                    h_flex()
+                        .py_1()
+                        .child(
+                            Label::new(ui::t("Permissions for this thread"))
+                                .size(LabelSize::Small)
+                                .color(crate::ui::control_label(
+                                    cx.theme().colors().elevated_surface_background,
+                                    cx,
+                                )),
+                        )
+                        .into_any_element()
+                });
                 if let Some(catalog) = claude {
                     let idle = ready && catalog.can_change_claude_mode(cx);
                     menu = menu.label(if idle {

@@ -14,7 +14,7 @@ const codeTool = { name: "luma_code_v1", description: "Work with the shared sele
   }, additionalProperties: false, required: ["action"] } };
 const allowed = { success: true, structuredContent: { version: 1, indexedFiles: 3, ignored: "private" } };
 
-async function fixture(context, read = () => allowed) {
+async function fixture(context, read = () => allowed, registration) {
   const directory = await realpath(process.cwd());
   const session = { id: "ses_test", projectID: "project", location: { directory } };
   const lifetime = new AbortController();
@@ -26,6 +26,7 @@ async function fixture(context, read = () => allowed) {
         assert.equal(location.directory, directory);
         assert.notEqual(server, "user-owned");
         assert.equal(config.pool, false);
+        assert.equal(registered, undefined, "register only once");
         registered = server;
         const { LUMA_IDE_PORT, LUMA_IDE_LEASE } = config.environment;
         socket = connect(Number(LUMA_IDE_PORT), "127.0.0.1");
@@ -44,7 +45,9 @@ async function fixture(context, read = () => allowed) {
     } },
     mcp: { async list({ location }) {
       return { location, data: [{ name: "user-owned" },
-        ...(registered ? [{ name: registered, status: { status: "connected" } }] : [])] };
+        ...(registered ? [{ name: registered, status: {
+          status: registration ? registration.states.shift() : "connected",
+        } }] : [])] };
     } },
     session: {
       get: async () => session,
@@ -65,8 +68,14 @@ async function fixture(context, read = () => allowed) {
   const bridge = await connectOpenCodeIde({ server: { client, signal: lifetime.signal }, session }, {
     definition, codeTool, request(request, signal) { requests.push({ request, signal }); return read(request, signal); },
   });
+  context.after(async () => { await bridge?.close(); socket?.destroy(); });
+  if (registration?.reject) {
+    assert.equal(bridge, undefined);
+    assert.deepEqual(removed, [registered]);
+    assert.equal(requests.length, 0);
+    return;
+  }
   assert.ok(bridge);
-  context.after(async () => { await bridge.close(); socket.destroy(); });
   const begin = () => bridge.begin({ id: "msg_owner", signal: lifetime.signal });
   function observe(id, sessionID = session.id) {
     const data = { id, sessionID, assistantMessageID: "msg_assistant" };
@@ -89,6 +98,26 @@ async function fixture(context, read = () => allowed) {
   }
   return { client, session, begin, observe, call, bridge, requests, removed, lifetime, write, tools, startCode, code };
 }
+
+test("OpenCode waits for its registration to leave pending without replaying a tool", async context => {
+  const states = ["pending", "pending", "connected"];
+  const state = await fixture(context, undefined, { states });
+  assert.equal(states.length, 0);
+  assert.equal(state.requests.length, 0);
+  assert.equal(state.removed.length, 0);
+  state.begin();
+  state.observe("first");
+  assert.equal((await state.call(2)).structuredContent.indexedFiles, 3);
+  assert.equal(state.requests.length, 1);
+});
+
+test("OpenCode never retries a denied, failed or missing registration as pending", async context => {
+  for (const status of ["disabled", "needs_auth", "failed", undefined]) {
+    const states = [status, "connected"];
+    await fixture(context, undefined, { states, reject: true });
+    assert.deepEqual(states, ["connected"]);
+  }
+});
 
 test("OpenCode code calls bind the live root tool, input and build agent before and after approval", async context => {
   const args = { action: "replace", reference: "ref", value: "draft" };

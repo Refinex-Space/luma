@@ -1547,6 +1547,9 @@ impl ConfigOptionPickerDelegate {
                         .tab_index(0isize)
                         .aria_label(description.clone())
                         .toggle_state(active)
+                        .selected_label_color(Color::Custom(ui::utils::ensure_minimum_contrast(
+                            Color::Selected.color(cx),cx.theme().colors().element_selected,65.
+                        )))
                         .selected_style(ButtonStyle::Filled)
                         .tooltip(Tooltip::text(description))
                         .on_click(move |_, window, cx| {
@@ -1564,7 +1567,10 @@ impl ConfigOptionPickerDelegate {
             .child(
                 Label::new(agent)
                     .size(LabelSize::Small)
-                    .color(Color::Muted)
+                    .color(crate::ui::control_label(
+                        cx.theme().colors().elevated_surface_background,
+                        cx,
+                    ))
                     .truncate(),
             )
             .child(h_flex().w_full().flex_wrap().gap_1().children(settings))
@@ -1615,6 +1621,33 @@ impl PickerDelegate for ConfigOptionPickerDelegate {
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
         ui::t("Select an option…").into()
+    }
+
+    fn render_editor(
+        &self,
+        editor: &Arc<dyn picker::ErasedEditor>,
+        _window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<gpui::Div> {
+        let editor = editor.as_any().downcast_ref::<Entity<editor::Editor>>()?;
+        let search = crate::ui::render_query_input(
+            editor,
+            false,
+            cx.theme().colors().elevated_surface_background,
+            cx,
+        );
+        Some(
+            v_flex()
+                .child(
+                    h_flex()
+                        .h_9()
+                        .px_2p5()
+                        .flex_none()
+                        .overflow_hidden()
+                        .child(div().flex_1().child(search)),
+                )
+                .child(ui::Divider::horizontal()),
+        )
     }
 
     fn render_header(

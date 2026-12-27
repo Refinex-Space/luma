@@ -24,7 +24,14 @@ pub(super) fn render_heading(project: &Project, editor: &Entity<MessageEditor>, 
                     .size(IconSize::Small)
                     .color(Color::Muted),
             )
-            .child(Label::new(project_name).color(Color::Muted).truncate())
+            .child(
+                Label::new(project_name)
+                    .color(crate::ui::control_label(
+                        cx.theme().colors().panel_background,
+                        cx,
+                    ))
+                    .truncate(),
+            )
         })
 }
 
@@ -39,6 +46,8 @@ pub(super) fn render_shortcuts(
         let entry = workspace.project().read(cx).entry_for_path(&path, cx)?;
         (!entry.is_dir()).then_some(path)
     });
+    let colors = cx.theme().colors();
+    let foreground = crate::ui::control_label(colors.panel_background, cx);
     let shortcuts = [
         (
             "explain-current-file",
@@ -83,8 +92,14 @@ pub(super) fn render_shortcuts(
                             .size(ButtonSize::Medium)
                             .style(ButtonStyle::OutlinedGhost)
                             .label_size(LabelSize::Small)
-                            .start_icon(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
-                            .color(Color::Muted)
+                            .start_icon(Icon::new(icon).size(IconSize::Small).color(
+                                if missing_file {
+                                    Color::Disabled
+                                } else {
+                                    foreground
+                                },
+                            ))
+                            .color(foreground)
                             .disabled(missing_file)
                             .tooltip(Tooltip::text(if missing_file {
                                 ui::t("Open a file to explain it")
@@ -198,7 +213,10 @@ impl ConversationView {
                             .child(
                                 Label::new(ui::t("Local draft · Not sent"))
                                     .size(LabelSize::Small)
-                                    .color(Color::Muted),
+                                    .color(crate::ui::control_label(
+                                        cx.theme().colors().elevated_surface_background,
+                                        cx,
+                                    )),
                             )
                             .when(
                                 matches!(
@@ -278,11 +296,11 @@ impl ConversationView {
             .child(render_heading(self.project.read(cx), editor, cx))
             .child(self.render_offline_editor(editor,cx))
             .when_some(reason.clone(), |area, reason| area.child(
-                div().px_3().pb_2().child(Label::new(reason).size(LabelSize::Small).color(Color::Muted))
+                div().px_3().pb_2().child(Label::new(reason).size(LabelSize::Small))
             ))
             .when(claude, |area| area.child(div().px_3().pb_2().child(
                 Label::new(ui::t("Claude Code subscriptions use Terminal. Chat uses the configured SDK account."))
-                    .size(LabelSize::Small).color(Color::Muted))))
+                    .size(LabelSize::Small))))
             .child(h_flex().px_3().justify_end().gap_2().flex_wrap()
                 .when(claude, |row| row.child(Button::new("open-claude-terminal",ui::t("New terminal session"))
                     .tab_index(0isize).on_click(cx.listener(|this,_,window,cx| {

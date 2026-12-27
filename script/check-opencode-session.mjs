@@ -9,7 +9,7 @@ const cli = realpathSync(process.env.LUMA_TEST_OPENCODE_EXECUTABLE ??
   execFileSync("/usr/bin/which", ["opencode"], { encoding: "utf8" }).trim());
 const source = "crates/agent_servers/src/native";
 const output = resolve(execFileSync("git", ["rev-parse", "--git-path", "luma-agent-rebuild"],
-  { encoding: "utf8" }).trim(), "07-opencode");
+  { encoding: "utf8" }).trim(), process.env.LUMA_REBUILD_PHASE === "12" ? "12-release" : "07-opencode");
 mkdirSync(output, { recursive: true });
 const root = mkdtempSync(join(output, "check-"));
 const installation = process.argv[2] ? realpathSync(process.argv[2]) : join(root, "install");

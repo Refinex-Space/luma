@@ -79,8 +79,14 @@ impl Report {
     }
 }
 
+struct QueuedLocations {
+    paths: Vec<ProjectPath>,
+    live: std::sync::Weak<std::sync::atomic::AtomicBool>,
+}
+
 struct Binding {
     session: Session,
+    queued: RefCell<Vec<QueuedLocations>>,
     pending: Cell<Option<PermissionRequestId>>,
     owner: WeakEntity<AcpThread>,
     _subscriptions: Vec<Subscription>,
@@ -192,9 +198,27 @@ pub fn share(
             move |cx| {
                 if let Some(thread) = owner.upgrade()
                     && let Some(current) = binding(&thread, cx)
-                    && current.session.project(cx).is_err()
                 {
-                    release(id, cx);
+                    if current.session.project(cx).is_err()
+                        || !path_may_be_shared(&current.session.0.selection.borrow().path, cx)
+                    {
+                        release(id, cx);
+                    } else {
+                        current.queued.borrow_mut().retain(|queued| {
+                            let Some(live) = queued.live.upgrade() else {
+                                return false;
+                            };
+                            if queued
+                                .paths
+                                .iter()
+                                .any(|path| !path_may_be_shared(path, cx))
+                            {
+                                live.store(false, std::sync::atomic::Ordering::Release);
+                                return false;
+                            }
+                            true
+                        });
+                    }
                 }
             }
         }),
@@ -206,6 +230,7 @@ pub fn share(
         id,
         Rc::new(Binding {
             session,
+            queued: RefCell::default(),
             owner: thread.downgrade(),
             pending: Cell::default(),
             _subscriptions: subscriptions,
@@ -446,6 +471,34 @@ pub fn supports_tasks(thread: &Entity<AcpThread>, cx: &App) -> bool {
 }
 
 impl Binding {
+    // Report locations change on the next request. A queued reply must retain
+    // its own paths until the transport consumes it, never the document text.
+    fn protect_locations(&self, permit: &ide::Permit, cx: &App) -> Result<()> {
+        let paths: Vec<_> = self
+            .session
+            .0
+            .report
+            .borrow()
+            .locations
+            .iter()
+            .map(|location| location.path.clone())
+            .collect();
+        ensure!(
+            paths.iter().all(|path| path_may_be_shared(path, cx)),
+            "revoked"
+        );
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut queued = self.queued.borrow_mut();
+        queued.retain(|reply| reply.live.strong_count() != 0);
+        queued.push(QueuedLocations {
+            paths,
+            live: std::sync::Arc::downgrade(&live),
+        });
+        permit.bind_delivery(std::sync::Arc::new(move || {
+            live.load(std::sync::atomic::Ordering::Acquire)
+        }))
+    }
+
     fn live(
         &self,
         permit: &ide::Permit,
@@ -534,7 +587,10 @@ impl Binding {
                 anyhow::Ok(plan.execute(cx))
             })?
             .await?;
-        cx.update(|cx| self.live(permit, generation, cx))?;
+        cx.update(|cx| {
+            self.live(permit, generation, cx)?;
+            self.protect_locations(permit, cx)
+        })?;
         ensure!(result["action"] == action, "invalid_result");
         Ok(result)
     }
@@ -639,6 +695,75 @@ pub(crate) async fn invoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[gpui::test]
+    async fn queued_locations_use_their_own_visible_paths(cx: &mut gpui::TestAppContext) {
+        use acp_thread::{AgentConnection, StubAgentConnection};
+        let fixture = super::super::tests::Fixture::new(cx)
+            .await
+            .expect("project");
+        let project = &fixture.project;
+        let thread = cx
+            .update(|cx| {
+                Rc::new(StubAgentConnection::new()).new_session(
+                    project.clone(),
+                    project.read(cx).default_path_list(cx),
+                    cx,
+                )
+            })
+            .await
+            .expect("thread");
+        let (first, second) = cx.update(|cx| {
+            share(&thread, &fixture.buffer, 3..8, false, cx).expect("grant");
+            let binding = binding(&thread, cx).expect("active grant");
+            let read = |buffer: &Entity<Buffer>| {
+                let location = Document::capture(project.read(cx), buffer, 3..7, false, cx)
+                    .expect("visible")
+                    .location(cx);
+                binding.session.0.report.borrow_mut().locations = vec![location];
+                let request = Request::parse(&json!({"action":"selection"})).expect("request");
+                let permit = ide::Authority::fixture(Uuid::new_v4())
+                    .issue()
+                    .expect("permit")
+                    .with_code(Some(request));
+                permit
+                    .bind_selection(binding.session.0.revoked.clone())
+                    .expect("bound");
+                binding
+                    .protect_locations(&permit, cx)
+                    .expect("visible response");
+                permit
+            };
+            (read(&fixture.other), read(&fixture.buffer))
+        });
+        assert!(first.valid_for_code() && second.valid_for_code());
+        let change = |hidden: bool, cx: &mut gpui::TestAppContext| {
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |user| {
+                    user.project.worktree.private_files = hidden
+                        .then(|| serde_json::from_value(json!(["**/other.rs"])).expect("settings"));
+                })
+            });
+            cx.run_until_parked();
+        };
+        change(true, cx);
+        change(false, cx);
+        assert!(!first.valid_for_code());
+        assert!(second.valid_for_code());
+        let value =
+            json!({"version":1,"action":"selection","data":{"marker":"before-policy-update"}});
+        assert!(
+            !first
+                .code_result(value.clone())
+                .to_string()
+                .contains("before-policy-update")
+        );
+        assert!(
+            second
+                .code_result(value)
+                .to_string()
+                .contains("before-policy-update")
+        );
+    }
     #[test]
     fn unknown_permissions_do_not_open_a_host_task() {
         for name in [

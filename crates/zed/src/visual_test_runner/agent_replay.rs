@@ -419,6 +419,8 @@ struct Recording<'a> {
     start: Instant,
     elapsed: u64,
     continuous: bool,
+    previous_capture: Option<image::RgbaImage>,
+    encoded: Vec<u8>,
 }
 
 impl Recording<'_> {
@@ -534,13 +536,22 @@ impl Recording<'_> {
         let time = self.start.elapsed().as_millis();
         let pixels = cx.capture_screenshot(self.handle.into())?;
         let readback = start.elapsed().as_micros();
-        let file = fs::File::create_new(self.output.join(format!("{name}.png")))?;
-        PngEncoder::new_with_quality(file, CompressionType::Fast, FilterType::Sub).write_image(
-            &pixels,
-            pixels.width(),
-            pixels.height(),
-            image::ExtendedColorType::Rgba8,
-        )?;
+        // Read back every scheduled frame. Reduced motion can leave hundreds
+        // of identical frames, and PNG encoding competes with the live fixture.
+        if !self.previous_capture.as_ref().is_some_and(|previous| {
+            previous.dimensions() == pixels.dimensions() && previous.as_raw() == pixels.as_raw()
+        }) {
+            self.encoded.clear();
+            PngEncoder::new_with_quality(&mut self.encoded, CompressionType::Fast, FilterType::Sub)
+                .write_image(
+                    &pixels,
+                    pixels.width(),
+                    pixels.height(),
+                    image::ExtendedColorType::Rgba8,
+                )?;
+            self.previous_capture = self.continuous.then_some(pixels);
+        }
+        fs::File::create_new(self.output.join(format!("{name}.png")))?.write_all(&self.encoded)?;
         let row = json!({"frame":name,"script_ms":self.elapsed,"wall_ms":time,"tick_us":work,
             "through_capture_us":readback,"state":state});
         writeln!(self.trace, "{row}")?;
@@ -632,6 +643,8 @@ pub(super) fn run(
         start: Instant::now(),
         elapsed: 0,
         continuous: case.starts_with("motion-"),
+        previous_capture: None,
+        encoded: Vec::new(),
     };
     if case == "legacy-420" {
         recording.frame("choose", 400, cx)?;
@@ -836,7 +849,13 @@ pub(super) fn run(
             position(cx) == (1, 2, true),
             "original size did not follow the selected image"
         );
-        cx.simulate_keystrokes(handle.into(), "left =");
+        cx.simulate_keystrokes(handle.into(), "=");
+        recording.frame("original-plus", 100, cx)?;
+        ensure!(position(cx).0 == 1 && cx.read(|cx| gallery.read(cx).zoom()) == 1.5);
+        cx.simulate_keystrokes(handle.into(), "-");
+        recording.frame("original-minus", 100, cx)?;
+        ensure!(position(cx) == (1, 2, true));
+        cx.simulate_keystrokes(handle.into(), "0 left =");
         recording.frame("zoom", 150, cx)?;
         ensure!(position(cx) == (0, 2, false) && cx.read(|cx| gallery.read(cx).zoom()) > 1.);
         cx.simulate_keystrokes(handle.into(), "0 cmd-c");
@@ -1331,7 +1350,7 @@ pub(super) fn run(
             if acp {
                 recording.click_row("maven", 139., cx)?;
             } else if sdk_420 {
-                sdk::allow_once(&recording, cx)?;
+                sdk::allow_once(&recording, "maven", cx)?;
             } else {
                 thread.update(cx, |thread, cx| -> Result<()> {
                     let id = thread

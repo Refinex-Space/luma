@@ -364,18 +364,47 @@ pub(super) fn select_settings(
     Ok(())
 }
 
-pub(super) fn allow_once(recording: &Recording<'_>, cx: &mut VisualTestAppContext) -> Result<()> {
-    let bounds = cx
+pub(super) fn allow_once(
+    recording: &Recording<'_>,
+    tool_id: &str,
+    cx: &mut VisualTestAppContext,
+) -> Result<()> {
+    let (viewport, row) = cx
         .read(|cx| {
             let view = recording.panel.read(cx).active_thread_view(cx)?;
-            Some(view.read(cx).list_state.viewport_bounds())
+            let view = view.read(cx);
+            let thread = view.thread.read(cx);
+            let mut pending = thread.pending_permission_requests();
+            let request = pending.next()?.generic_request()?;
+            if pending.next().is_some() || &request.session_id != thread.session_id() {
+                return None;
+            }
+            let meta = request.meta.as_ref()?;
+            // A shell approval can precede the tool snapshot. Its card is
+            // attached to the preceding entry until the command starts.
+            let index = if let Some(tool) = meta.get("luma.toolCallId") {
+                let id = tool.as_str()?;
+                if id != tool_id {
+                    return None;
+                }
+                thread.tool_call(&acp_v2::ToolCallId::new(id))?.0
+            } else {
+                usize::try_from(meta.get("luma.afterEntry")?.as_u64()?).ok()?
+            };
+            Some((
+                view.list_state.viewport_bounds(),
+                view.list_state.bounds_for_item(index)?,
+            ))
         })
-        .context("missing approval viewport")?;
-    cx.simulate_click(
-        recording.handle.into(),
-        point(bounds.right() - px(182.), bounds.bottom() - px(65.)),
-        Modifiers::none(),
+        .with_context(|| format!("missing approval row for {tool_id}"))?;
+    // A short turn ends above the composer. Locate its decision in the measured
+    // row instead of assuming a second status line below every approval.
+    let position = point(row.right() - px(182.), row.bottom() - px(24.));
+    ensure!(
+        viewport.contains(&position) && row.contains(&position),
+        "approval outside viewport for {tool_id}: {row:?} in {viewport:?}"
     );
+    cx.simulate_click(recording.handle.into(), position, Modifiers::none());
     Ok(())
 }
 
@@ -550,7 +579,7 @@ pub(super) fn verify(
         cx.read(|cx| thread.read(cx).pending_permission_requests().count()) == 1
             && tools.last_read().is_none()
     );
-    allow_once(recording, cx)?;
+    allow_once(recording, "overview-1", cx)?;
     wait(cx, |cx| {
         thread
             .read(cx)

@@ -219,7 +219,7 @@ fn segment(
                     let workspace = workspace.clone();
                     if file {
                         button
-                            .tooltip(Tooltip::text(tooltip.clone()))
+                            .tooltip(Tooltip::text(tooltip))
                             .on_click(move |_, _, cx| reveal(&workspace, &path, cx))
                             .into_any_element()
                     } else {
@@ -227,7 +227,7 @@ fn segment(
                         PopoverMenu::new(("status-folder", index))
                             .anchor(Anchor::BottomLeft)
                             .attach(Anchor::TopLeft)
-                            .trigger_with_tooltip(button, Tooltip::text(tooltip.clone()))
+                            .trigger_with_tooltip(button, Tooltip::text(tooltip))
                             .menu(move |window, cx| {
                                 let menu = ContextMenu::build(window, cx, |menu, _, cx| {
                                     directory_menu(menu, &path, &active, &workspace, cx)

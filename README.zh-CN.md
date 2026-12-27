@@ -22,25 +22,29 @@ Luma 使用 [Fjord 标识](./assets/brand/README.md)和独立的桌面应用标�
 | 代码导航 | Tree-sitter 提供语法和结构信息，语言服务器提供定义跳转、引用查找、工作区符号搜索等功能。具体可用命令取决于语言服务器。[语言支持](./crates/language) · [LSP](./crates/lsp) |
 | 代码质量 | 在可信项目目录中自动运行本地 SonarLint Core 分析。在 Code Quality 面板查看规则、应用官方修复或把问题添加到 Agent 草稿。[使用与限制](./docs/src/code-quality.md#zh) · [构建离线组件](./docs/src/development/code-quality-bundle.md#zh) |
 | 数据库预览版 | 在原生面板浏览 SQL 对象、Redis 键和 Elasticsearch 索引，执行有界查询并审查变更。[使用说明与限制](./docs/src/database.md) |
-| 浏览器预览版 | 在工作区标签页使用 Chromium，点选批注、预览 CSS 变更，授权内置智能体或 MCP 客户端操作本地页面。先执行 `node script/install-browser.mjs` 安装独立运行时。[使用说明](./docs/src/browser.md#zh) · [MCP 接入](./tooling/browser/MCP.md) · [开发说明](./docs/src/development/browser.md) |
+| 浏览器预览版 | 在工作区标签页使用 Chromium，点选批注、预览 CSS 变更，向支持工具的对话或已授权的 MCP 客户端共享一个本地页面。先执行 `node script/install-browser.mjs` 安装独立运行时。[使用说明](./docs/src/browser.md#zh) · [MCP 接入](./tooling/browser/MCP.md) · [开发说明](./docs/src/development/browser.md) |
 | Git | 暂存、提交、切换分支、与基准分支比较、审查 Diff、浏览提交图、解决冲突，以及管理关联的 Git Worktree。[Git 界面](./crates/git_ui) · [Worktree 操作](./crates/git_ui_core) |
 | 提示词强化 | 点击附件按钮旁的星光图标，结合相关上下文改写草稿。发送前可以继续编辑或恢复原稿。[模型选择与隐私](./docs/src/ai/prompt-enhancer.md#zh) |
-| 终端与智能体 | 基于 Alacritty 和 PTY 的终端、终端线程。Agent 面板支持内置的 Luma Agent 和兼容 Agent Client Protocol（ACP）的智能体。[终端](./crates/terminal) · [Agent 界面](./crates/agent_ui) · [ACP 线程](./crates/acp_thread) |
+| 终端与智能体 | 在智能体面板使用 Codex、Claude Code、OpenCode 或兼容 Agent Client Protocol（ACP）的智能体。CLI 和 Shell 在基于 Alacritty 的独立终端会话中运行。[终端](./crates/terminal) · [Agent 界面](./crates/agent_ui) · [ACP 线程](./crates/acp_thread) |
 | 扩展 | Wasmtime 运行 WebAssembly 扩展。语言支持、主题和其他能力由各扩展提供。[扩展宿主](./crates/extension_host) · [扩展 API](./crates/extension_api) |
+
+## 选择智能体连接
+
+打开一个可信、未共享的本地项目文件夹。在“设置 → AI → 智能体连接”检查运行时，然后在智能体面板选择“新建会话 → 智能体名称 → 对话”。发送前核对账号、模型和权限。可以向支持工具的对话[共享编辑器选区或资源](./docs/src/ai/tools.md)，也可以在“会话详情 → 工具”撤销访问。
+
+| 智能体 | 对话 | 终端命令 |
+| --- | --- | --- |
+| [Codex](https://developers.openai.com/codex/cli) | Codex App Server 使用 Codex 管理的 ChatGPT 登录或 API 密钥。 | `codex` |
+| [Claude Code](https://code.claude.com/docs/en/cli-reference) | Claude Agent SDK 需要 Anthropic API 密钥。个人订阅请使用 CLI。 | `claude` |
+| [OpenCode](https://opencode.ai/docs/cli/) | OpenCode 2 Server 使用在 OpenCode 中配置的提供方。 | `opencode` |
+
+在“外部智能体”安装 [ACP 适配器](./docs/src/ai/external-agents.md)。同一产品的已知适配器列在“高级连接”下。重新打开会话时沿用原连接。旧版内置智能体的会话保留为[只读历史](./docs/src/ai/zed-agent.md)。要把最后一轮对话交给其他智能体，先选择“创建交接草稿”，核对内容后再发送。新会话不继承旧授权。
 
 ## 在终端运行编程智能体
 
-在项目中打开集成终端，运行已安装的 CLI。
+在智能体名称下选择“新建终端会话”，直接运行已安装的 CLI。登录、计费、工具和历史由 CLI 及其提供方管理。可选的 IDE 配对只在逐次批准后提供项目索引中的文件总数。选择“新建会话 → 终端”会打开普通 Shell。只有创建或重建这种 Shell 时才会执行 `agent.terminal_init_command`。
 
-| 智能体 | 命令 |
-| --- | --- |
-| [Claude Code](https://code.claude.com/docs/en/cli-reference) | `claude` |
-| [Codex CLI](https://developers.openai.com/codex/cli) | `codex` |
-| [OpenCode](https://opencode.ai/docs/cli/) | `opencode` |
-
-CLI 继续使用自身的 Harness、Skills、MCP 服务、工具、会话历史和上下文。各 CLI 需要单独安装和登录，账号与计费由对应服务商管理。
-
-通过继承自 Zed 的 **Agent Panel → New Thread → Terminal** 入口，可以在会话侧栏打开一个终端线程。`agent.terminal_init_command` 可以在 Shell 创建或重建时启动指定 CLI。CLI 自己决定如何恢复会话。继承的 ACP 集成也可在 Agent 面板中打开兼容的外部智能体，具体取决于适配器和注册表的可用性。[终端线程](./docs/src/ai/terminal-threads.md) · [外部智能体](./docs/src/ai/external-agents.md) · [并行智能体与 Worktree](./docs/src/ai/parallel-agents.md)
+[对话配置](./docs/src/ai/native-runtimes.md) · [终端会话](./docs/src/ai/terminal-threads.md) · [并行智能体与 Worktree](./docs/src/ai/parallel-agents.md) · [运行时能力和工具迁移](./docs/src/development/agent-runtimes.md)
 
 ## 从源码构建和运行
 

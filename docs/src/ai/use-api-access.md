@@ -38,7 +38,7 @@ After configuring a provider, [select a model for the IDE feature](./agent-setti
 
 ## API Keys and Environment Variables {#api-keys}
 
-Most API-access providers can be configured on the **Settings → AI → LLM Providers** page with {#action agent::OpenSettings}. Keys saved through Zed are stored in the system keychain, not in `settings.json`.
+Open {#action agent::OpenSettings} and choose **LLM Providers** under **AI Assistance** to configure API access. Luma stores keys you save there in the system keychain.
 
 Zed also reads provider-specific environment variables. Non-empty [environment variables](../environment.md) take precedence over keychain values. If a key comes from an environment variable, unset the variable and restart Zed to stop using it.
 
@@ -410,7 +410,7 @@ The available configuration options for custom OpenCode models are:
 - `subscription` (optional): `"zen"` or `"go"`; defaults to `"zen"`
 - `custom_model_api_url` (optional): custom API base URL to use instead of the default OpenCode API
 
-Custom OpenCode models are listed in the model dropdown in the Agent Panel.
+Select the custom model under [AI Assistance](./agent-settings.md#feature-specific-models). [OpenCode Chat](./native-runtimes.md#opencode) gets its model list from the connected OpenCode server.
 
 ### Anthropic-Compatible Endpoints {#anthropic-compatible}
 

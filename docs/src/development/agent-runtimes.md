@@ -1,21 +1,55 @@
 # Agent runtime internals
 
-Start with [Native agent runtimes](../ai/native-runtimes.md) for setup. To trace an execution, identify the agent selected in **New Thread**. A model name alone says little about which process can run tools.
+To trace a request, check the connection selected in **New Thread**. The same model can run through several processes with different permissions. See [Chat setup](../ai/native-runtimes.md), [runtime capabilities](#capabilities) and [the tool migration table](./agent-tool-migration.md) to find the owner of a request.
 
 ## Execution owners {#owners}
 
-| Selection          | Entry point under `crates/`                                | Execution and storage                                                                                 |
-| ------------------ | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| Codex · App Server | `agent_servers/src/native/codex.rs`                        | Codex App Server owns the thread, model, approval policy, sandbox, tools and history.                 |
-| Claude Code · SDK  | `agent_servers/src/native/claude.mjs`                      | The official SDK runs Claude Code with streaming input, permission callbacks and persistent sessions. |
-| OpenCode · Server  | `agent_servers/src/native/opencode.mjs`                    | OpenCode runs its own HTTP server, event stream, model plugins, sessions and permissions.             |
-| ACP                | `agent_servers/src/custom.rs` and `agent_servers/src/acp/` | Registry and custom command agents negotiate capabilities. The agent owns any supported history.      |
+| Selection          | Entry point under `crates/`                                   | Execution and storage                                                                                 |
+| ------------------ | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Codex · App Server | `agent_servers/src/native/codex.rs`                           | Codex App Server owns the thread, model, approval policy, sandbox, tools and history.                 |
+| Claude Code · SDK  | `agent_servers/src/native/claude.mjs`                         | The official SDK runs Claude Code with streaming input, permission callbacks and persistent sessions. |
+| OpenCode · Server  | `agent_servers/src/native/opencode.mjs`                       | OpenCode runs its own HTTP server, event stream, model plugins, sessions and permissions.             |
+| ACP                | `agent_servers/src/custom.rs` and `agent_servers/src/acp/`    | Registry and custom command agents negotiate capabilities. The agent owns any supported history.      |
+| Terminal           | `agent_ui/src/agent_panel.rs`, `terminal` and `terminal_view` | Luma owns the PTY and tab. The CLI or shell owns its input, output and session.                       |
 
 `agent_ui::Agent::NativeRuntime` identifies a provider. `Agent::LegacyHistory` opens the read-only reader in `ide_ai/src/history.rs` and has no server connection. The reader never creates a session, replays a tool call or writes to the legacy store. A provider implements `AgentServer`, so the connection cache can reuse a project connection. Each native session gets a separate process tree, input queue, event sequence, authorization map and cancellation boundary. This costs more memory than a shared daemon and isolates simultaneous runs and their approvals.
 
 `agent_servers/src/native.rs` implements `AgentConnection`. It checks the requested project, reserves a session key during resume, and attaches a driver to a weak GPUI thread handle. `AcpThread` provides the existing GPUI timeline, permission cards, token display and submission tracking. The native drivers use their vendor protocols on the wire.
 
 The project and workspace own Git worktrees, notifications, sidebar activity and editable handoff drafts. `ide_ai/src/prompt_enhancer.rs` builds a bounded rewrite request for an explicit model. `agent_ui/src/agent_panel/summary.rs` previews the last visible text exchange before requesting a summary. Neither model receives tools or the runtime's session ID. A handoff can cross providers without forwarding approvals, tool state, credentials or internal protocol frames. Each target starts a new session. A fork stays with the original provider.
+
+## Runtime capabilities {#capabilities}
+
+Read each column against the current connection and model. A catalog entry shows what you can request. Check the response to learn what the runtime applied. Missing usage and cost stay unknown. See [approval boundaries](./agent-tool-migration.md#chat-routes) for the separate rules on IDE operations.
+
+| Capability         | Codex                                                                                            | Claude Code                                                     | OpenCode                                                       | ACP                                                            | Terminal                                       |
+| ------------------ | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------- | ---------------------------------------------- |
+| Identity           | Codex-managed ChatGPT or API key                                                                 | First-party Anthropic API key from the environment              | Provider and project on the private server                     | Adapter sign-in and reported status                            | CLI login or shell environment                 |
+| Model              | App Server `model/list`                                                                          | SDK `supportedModels` and `setModel`                            | Enabled agent, provider and model ID                           | Negotiated model options                                       | CLI picker or flags                            |
+| Reasoning          | Supported efforts per model                                                                      | SDK effort choices per model                                    | Named variants, including non-reasoning variants               | Advertised reasoning options                                   | CLI settings                                   |
+| Speed              | Catalog tiers for a session or supported turn                                                    | Fast if the SDK and model allow it                              | Linked faster model of the same provider                       | Advertised speed options                                       | CLI settings                                   |
+| Cost               | No per-turn price from this driver                                                               | SDK total and per-model estimates when reported                 | Reported step cost                                             | Amount and currency when supplied                              | CLI or provider billing                        |
+| Usage              | Thread tokens and ChatGPT quota windows                                                          | Main loop, cumulative model usage and observed rate limits      | Step tokens, cache and eligible Go or Console limits           | Agent usage events and optional quota query                    | CLI display only                               |
+| Commands           | Skills, `/plan`, `/compact` and review                                                           | SDK command list, including compact when offered                | Commands, skills and session compaction                        | Adapter commands                                               | CLI commands or shell input                    |
+| Approvals          | Sandbox and reviewer policy, per-call or turn grants                                             | Permission mode and SDK callback                                | Server rules and permission requests                           | Session permission requests                                    | CLI prompts, separate pairing consent          |
+| Session operations | Steer and interrupt. Verified ChatGPT history supports resume, fork, rename, archive and revert. | Steer, interrupt, resume or fork under the original API profile | Queue, steer, cancel, interrupt, resume or fork in the project | Cancel, list, load, resume or fork as negotiated               | CLI resume if supported. No chat conversion.   |
+| Verification       | App Server 0.179.0, local Responses service                                                      | SDK 0.3.358 with CLI 2.1.358, local Messages service            | Matching client and server 2.4.4 and 2.6.7, local model        | OpenCode ACP on both versions negotiated v1. v2 used fixtures. | Three installed CLIs and a shell in local PTYs |
+
+These checks used isolated macOS projects. The installed programs ran against local model substitutes. Fixtures cover additional controls, including account limits, rejected settings and delivery races. OpenCode 2.6.4 has a matching launcher entry but lacks the same installed-server checks. Paid access, subscription eligibility, real bills, organization policies and Windows or Linux desktop behavior remain unverified.
+
+**New terminal session** launches a fresh CLI directly. **Terminal** runs the ordinary shell and honors `agent.terminal_init_command`. Optional pairing on supported macOS and Linux installations uses a separate process and grants one project count per approval. Codex binds the first verified root thread, OpenCode binds the new session and Claude binds the CLI process. Revoke pairing before changing accounts. Luma cannot detect every identity change inside that process.
+
+## Upgrading an existing profile {#retirement}
+
+The desktop depends on `agent_servers`, `agent_ui`, `acp_thread` and `ide_ai`. The former `agent` and `eval_cli` packages, `NativeAgentServer`, `NativeAgentConnection`, `run_turn_internal` and `SiblingThreadHost` are retired. `script/check-agent-retirement.mjs` verifies the two server implementations, native IDs, default keymaps, dependencies and optional unstripped binary symbols.
+
+The stored ID `Zed Agent` and display name `Luma Agent` identify [read-only history](../ai/zed-agent.md). Bare legacy values such as `NativeAgent` and `TextThread` decode as `Agent::LegacyHistory`. An explicit custom connection can retain a matching display name. The old `agent::ManageProfiles` key binding opens settings.
+
+The reader opens `threads/threads.db` read-only and limits each record to 64 MiB. It shows an original draft separately from the last visible exchange. Keep the original store if a record is damaged or its project is ambiguous.
+
+In `agent_ui/src/thread_metadata_store.rs`, `ThreadMetadataDb::index_history` adds missing sidebar entries by agent, session and project. A savepoint protects draft rows and worktree links when an older sidebar still has a cleanup migration pending. The original SQL stays unchanged. The `interrupted_upgrade_preserves_draft_and_worktree_in_a_copy` test interrupts an upgrade on a copy and checks recovery.
+
+Existing external chats keep their connection IDs. If the previous default was the retired agent, choose a new recipient explicitly. A handoff copies up to 16 KiB of reviewed text into a local draft. Connecting leaves it unsent. Use [profile migration](../ai/agent-profiles.md) to check retained denials. Old grants, sandbox exceptions and model choices cannot authorize the new chat. The `agent` settings namespace still covers panel behavior and [IDE assistance](../ai/agent-settings.md#feature-specific-models).
 
 ## Protocols and identity {#protocols}
 
@@ -41,7 +75,7 @@ The Usage tab loads `account/rateLimits/read` after opening a ChatGPT session. M
 
 The Codex driver owns the single writer in `agent_servers/src/session.rs`. The adapter in `native/events.rs` translates live and replayed items before applying view changes. Only public reasoning summaries enter this path. The foreground pump materializes approved changes in the existing GPUI views. A turn ID binds one local submission. A stop received before acknowledgement waits for that submission. Control traffic continues while adjacent output waits in a bounded queue.
 
-The versioned project overview uses the experimental dynamic tool channel. Discovery supplies an empty-argument schema. Only a live per-call permit can query the trusted project index. A resolved request, revocation, stop or identity change invalidates it. All other tools still run under the provider's own policies. See [native runtime controls](../ai/native-runtimes.md#codex).
+The project overview, editor and resource tools use the experimental dynamic tool channel. Only the overview accepts an empty argument object. A live per-call permit can query the trusted project index. A resolved request, revocation, stop or identity change invalidates it. Codex's own tools follow its policies. See [native runtime controls](../ai/native-runtimes.md#codex).
 
 For offline checks on macOS, use `node script/check-codex-session.mjs` to inspect the installed schema, then build the visual runner as described below. Use `node script/agent-replay.mjs --phase=02` for the synthetic timeline and `node script/agent-replay.mjs --phase=02 recorded` to replay the sanitized Stop hook trace from the installed App Server and local model fixture.
 
@@ -59,7 +93,7 @@ For ACP, the optional [session/options](https://agentclientprotocol.com/announce
 
 Luma offers a separate stdio server in [ACP v1](https://agentclientprotocol.com/protocol/v1/session-setup) and when [ACP v2](https://agentclientprotocol.com/protocol/v2/session-setup) advertises stdio. The desktop executable handles the relay before opening a window. Each session gets a distinct loopback listener and a one-use environment value. The host matches the session identifier in MCP metadata to the active root thread. OpenCode supplies this as `ai.opencode/sessionID`. A provider with no verifiable identifier can discover the tool but cannot read the index. The host rechecks the project, current turn and permit after approval. Never persist the relay environment, its endpoint or an approval in the thread store.
 
-The SDK MCP server exposes the same empty-argument project overview as Codex. It requires the SDK’s matching tool-use ID, a live IDE permit and the original trusted worktree. Terminal pairing uses a separate stdio MCP configuration and verifies the local socket peer and its parent process. Removing the pairing closes the stream. Neither path grants permission to read file contents.
+The Claude SDK MCP server exposes the same three IDE tools as Codex. Each request needs a matching SDK tool-use ID, a live IDE permit and the original trusted worktree. Terminal pairing uses a separate stdio MCP configuration and verifies the local socket peer and its parent process. Removing the pairing closes the stream. Only the overview is available there.
 
 ## Composer predictions {#predictions}
 
@@ -109,9 +143,16 @@ Only new assistant message bodies can initiate automatic Markdown image requests
 
 The existing SQLite `sidebar_threads` table stores thread metadata. The native session key includes the provider, a format version and its opaque session ID. The driver validates the key and the original project on recovery. The provider supplies the transcript. Existing ACP and Luma keys are unchanged. Returning to an older build leaves native sessions in the provider store. Use a build that understands the native keys to reopen them.
 
-To add a driver, define a distinct provider ID, restrict the launch environment, and implement open, history, input, permissions, interruption and shutdown. Advertise only supported operations. Supply tests for concurrent instances, repeated request IDs, late responses, incompatible versions and lost connections. Keep provider branches out of the composer.
-
 The separation between a driver instance and a thread follows the pattern in [T3 Code's adapter registry](https://github.com/pingdotgg/t3code/blob/169a96ec61a9/apps/server/src/orchestration-v2/ProviderAdapterRegistry.ts). Its [event sink](https://github.com/pingdotgg/t3code/blob/169a96ec61a9/apps/server/src/orchestration-v2/EventSink.ts) persists a transactional event log for multi-client recovery. Luma uses the existing local sidebar index and native replay, avoiding a second authoritative transcript.
+
+### Add a runtime {#add-runtime}
+
+For a process that already implements ACP, [add a custom connection](../ai/external-agents.md#custom-agents) and test the capabilities it negotiates. For a new native protocol, work under `crates/agent_servers/src/`.
+
+1. Add a stable ID to `NativeProvider` and `ALL` in `native.rs`. Keep the versioned session key distinct from ACP and legacy IDs. Check the **New Thread** menu in `agent_ui/src/agent_panel/entry.rs`, the connection diagnostic, both locales and the explicit provider list in `script/check-agent-retirement.mjs`.
+2. In `native/launch.rs`, verify the executable, version, working folder and trust before starting a child. Limit the environment and keep authentication scoped to the provider. Use the existing `AgentServer` and `AgentConnection` interfaces. Expose a terminal option only if you can launch and identify that CLI independently.
+3. Implement the handshake and event mapping in `native/runtime.rs` and the provider adapter. Keep one owner for a running session. Bind every submission, response and approval to its instance. Map replay, messages and tool results into existing thread entries. Use `native/catalog.rs` for advertised choices and confirmed settings.
+4. Test open, send, steering where supported, interrupt, disconnect and shutdown. Test two simultaneous instances with repeated request IDs, late replies, a changed account and an incompatible executable. Reopen and fork under the original owner only. Keep unsupported controls unavailable and preserve unsent input on a failed connection.
 
 ## Trace an editor request {#editor-service}
 
@@ -127,13 +168,30 @@ Run `node script/check-ide-session.mjs` to check the local Maven, TypeScript and
 
 The four Chat routes advertise `luma_resources_v1` independently of `luma_code_v1`. The paired terminal advertises the overview only. Start with `database.list`, `ssh.list` or `browser.list`. Use the returned `reference` for a single resource. The optional `value` is a JSON object encoded as a string. The host rejects extra routing fields. A tool call carries no connection secrets.
 
-Follow `agent_servers/src/resources.rs` to the form of the request, workspace, root conversation, connection generation, action policy and resource-specific handler. Database grants own child sessions. SSH grants pin a connected endpoint. Browser grants pin one tab and origin. The registry stores weak handles and checks for revocation when a reply leaves the host. Database changes and SSH commands and uploads use their existing native review dialogs. Treat `verify_state` as an instruction to inspect the target before retrying.
+In `agent_servers/src/resources.rs`, `Target::share` binds a grant to the workspace, root conversation and connection generation for up to 30 minutes. Database grants own child sessions. SSH grants pin a connected endpoint. Browser grants pin one tab and origin. The registry stores weak handles and checks for revocation when a reply leaves the host. Database changes, SSH commands and uploads use their existing native review dialogs. Treat `verify_state` as an instruction to inspect the target before retrying.
+
+Use the group prefix and action together, for example `ssh.read`. The mode check below follows `resources::mutating`. A list can be empty. To read an item you need a valid share and approval. When the chat has no shared tab, `browser.open` can request a new loopback preview.
+
+| Prefix      | Read actions                                                                             | Actions requiring a writable mode                                                                               |
+| ----------- | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `database.` | `list`, `catalog`, `describe`, `browse`, `query`, `read_result`                          | `open_console` (draft only), `request_change`                                                                   |
+| `ssh.`      | `list`, `browse`, `read`                                                                 | `execute`, `upload`                                                                                             |
+| `browser.`  | `list`, `snapshot`, `inspect`, `screenshot`, `diagnostics`, `performance`, `annotations` | `open`, `click`, `hover`, `type`, `select`, `scroll`, `key`, `drag`, `emulate`, `resolve`, `navigate`, `reload` |
 
 On macOS, `node script/agent-replay.mjs --phase=10 ide-420` extends the editor replay with an isolated SQLite file and an ACP peer. Use `node script/check-browser-resource.mjs --gpui` for a separate local browser and TSX replay with a matching installed runtime. These tests use synthetic data.
 
+### Add an IDE tool or action {#add-ide-tool}
+
+Start with the [migration table](./agent-tool-migration.md). If you need the live editor, follow `selection` and `replace`. For an independently shared asset, follow `database.catalog` from `agent_servers/src/resources.rs` to `database_ui/src/integration.rs`.
+
+1. Extend the appropriate versioned action list, input validation and result schema in `code.rs` or `resources.rs`. Classify changes and process execution explicitly. Reject extra fields, caller-supplied identities, arbitrary paths outside the grant and stale references. Keep credentials inside the owning service.
+2. In `code/binding.rs`, validate the root thread, project, mode and current selection. Prepare a preview against the actual document versions. For a resource, use `Target::share`, retain its `Grant` in the owning panel and check `Call::validate` again after asynchronous work. Recheck approval before dispatch and the permit before releasing the reply. Never replay an uncertain write.
+3. For a new tool name, update discovery and dispatch together. Follow `native/codex.rs` for dynamic tools, `native/runtime.rs` and `native/host.mjs` for SDK schemas, `native/claude.mjs` and `native/opencode_ide.mjs` for MCP identity checks, and `native/ide.rs` plus `native/ide/acp.rs` for the ACP relay. Keep the terminal relay limited to the overview.
+4. Add the preview, reason for denial, stop-sharing action and accessible labels to the existing GPUI views. Extend `native/fixtures/code-contract.json` for actions that require a selection reference, or `resources/tests.rs` for grants. Exercise approval, refusal, revocation while waiting, replay after reconnect and a second session. Check the actual editor, service or disk separately from the transport test.
+
 ## Verify changes {#verify}
 
-Run from the repository root with Node.js 22 or newer on the path. The Rust protocol fixtures use a local Node process. The default JavaScript tests inject SDK doubles.
+Run from the repository root with Node.js 22 or newer for the protocol fixtures. Use Node.js 24 for the replay scripts. The Rust protocol fixtures use a local Node process. The default JavaScript tests inject SDK doubles.
 
 ```sh
 cargo test --locked -p agent_servers --lib native::
@@ -142,6 +200,24 @@ cargo test --locked -p agent_ui -p acp_thread -p sidebar -p ui -p settings_ui --
 node --test crates/agent_servers/src/native/*.test.mjs
 node script/check-i18n.mjs
 cargo build --locked -p zed --bin zed
+```
+
+Run `cargo test --locked -p agent_servers --lib` to include ACP, editor transactions, session state and resource policy tests.
+
+For an offscreen macOS replay, build the visual runner and run the retirement check against both unstripped binaries. The complete replay includes the [editor fixture prerequisites](#editor-service). To inspect history and the handoff draft alone, append `legacy-420` to the last command. The script prints a fresh output folder with `run.json`, frame timestamps and screenshots.
+
+```sh
+cargo build --locked -p zed --bin zed-visual-test-runner --features visual-tests
+node script/check-agent-retirement.mjs target/debug/zed target/debug/zed-visual-test-runner
+node script/agent-replay.mjs --phase=12
+```
+
+Check the local resource handlers separately. The SSH case needs macOS with `/usr/libexec/sftp-server`. The browser replay needs the [browser runtime](../browser.md#setup) and `tsc` on `PATH`. Set `LUMA_BROWSER_RUNTIME` to the absolute Electron version folder. The example uses the default macOS location. These checks use temporary data and a local development page.
+
+```sh
+cargo test --locked -p database_core -p database_ui --features database_ui/test-support --lib --test workbench
+cargo test --locked -p server_ui --lib ops::tests::ssh_resources_are_isolated_on_a_real_sftp_subsystem -- --exact
+LUMA_BROWSER_RUNTIME="$HOME/Library/Application Support/Luma/browser/45.7.0" LUMA_REBUILD_PHASE=12 node script/check-browser-resource.mjs --gpui
 ```
 
 On macOS, run the Claude contracts and local Messages service in an isolated home. Supply the directory containing an existing pinned npm installation as the last argument to reuse it. Running without an argument installs into a temporary folder. The check verifies the version, the platform binary against the distribution manifest and the SDK methods used by the adapter.
@@ -174,7 +250,7 @@ cp crates/agent_servers/src/native/*.mjs "$work/"
 )
 ```
 
-After the npm installation above, use the same temporary folder and an installed Claude CLI for two macOS integration tests. They check a real SDK round trip through the IDE permit, withdrawal, and the separate CLI stdio transport. The OpenCode command below runs the equivalent checks against the installed OpenCode server and CLI. Only the local Messages fixture supplies responses.
+After the npm installation above, use the same temporary folder and an installed Claude CLI on macOS. These tests cover the overview, editor and resource calls, revocation and the separate CLI stdio transport. The OpenCode command runs the equivalent checks against the installed server and CLI. Local model fixtures supply the responses.
 
 ```sh
 LUMA_TEST_CLAUDE_ROOT="$work" LUMA_TEST_CLAUDE_SDK=1 cargo test --locked -p agent_servers --features e2e --lib real_claude_ -- --ignored --test-threads=1
@@ -185,6 +261,13 @@ On macOS, install the native Codex CLI and run the following check to exercise t
 
 ```sh
 cargo test --locked -p agent_servers --features e2e --lib codex_finishes_two_turns_with_real_stop_hooks
+```
+
+Run the Codex editor and resource exchange against the local Responses service. The second command checks that a new App Server process cannot recover resource access by resuming or forking a thread.
+
+```sh
+cargo test --locked -p agent_servers --features e2e --lib real_app_server_ -- --test-threads=1
+node script/check-resource-resume.mjs
 ```
 
 For a macOS offscreen UI run with a simulated Codex process, use the visual test binary. Set `LUMA_NATIVE_GALLERY=1` to check immediate follow-up, image previews, the permission picker, thread menus and history replay. Repeat with `LUMA_NATIVE_SIGNED_OUT=1` to inspect the sign-in prompt. Set `LUMA_NATIVE_DETAILS=1` to exercise image input, a missing terminal notification, the resizable inspector, menus and runtime settings. Add `LUMA_NATIVE_LIGHT=1` to check Luma Light.

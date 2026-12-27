@@ -14,7 +14,7 @@ assert.equal(process.platform, "darwin", "This isolation profile requires sandbo
 assert(args.length <= 1, "Pass an existing, isolated install directory or omit it to install");
 const output = resolve(execFileSync("git", ["rev-parse", "--git-path", "luma-agent-rebuild"], {
   encoding: "utf8",
-}).trim(), "06-claude");
+}).trim(), process.env.LUMA_REBUILD_PHASE === "12" ? "12-release" : "06-claude");
 mkdirSync(output, { recursive: true });
 const temp = mkdtempSync(join(output, "check-"));
 const installed = args[0] ? realpathSync(args[0]) : join(temp, "install");

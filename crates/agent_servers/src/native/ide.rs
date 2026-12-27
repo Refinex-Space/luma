@@ -353,7 +353,7 @@ impl Authority {
 }
 
 impl Permit {
-    pub(crate) fn bind_resources(&self, live: crate::resources::Live) -> Result<()> {
+    pub(crate) fn bind_delivery(&self, live: crate::resources::Live) -> Result<()> {
         self.delivery
             .set(live)
             .map_err(|_| anyhow::anyhow!("duplicate_request"))

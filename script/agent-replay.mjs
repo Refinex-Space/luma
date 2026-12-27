@@ -10,7 +10,8 @@ const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 const args = process.argv.slice(2);
 const workspace = args[0] === "--phase=03";
 const blocks = args[0] === "--phase=04";
-const retire = args[0] === "--phase=11";
+const release = args[0] === "--phase=12";
+const retire = release || args[0] === "--phase=11";
 const resources = retire || args[0] === "--phase=10";
 const ide = resources || args[0] === "--phase=09";
 const acp = ide || args[0] === "--phase=08";
@@ -19,7 +20,7 @@ const claude = openCode || args[0] === "--phase=06";
 const motion = claude || args[0] === "--phase=05";
 const current = motion || blocks || workspace || args[0] === "--phase=02";
 if (current) args.shift();
-const phase = retire ? "11-retire" : resources ? "10-resources" : ide ? "09-ide" : acp ? "08-acp" : openCode ? "07-opencode" : claude ? "06-claude" : motion ? "05-motion" : blocks ? "04-blocks"
+const phase = release ? "12-release" : retire ? "11-retire" : resources ? "10-resources" : ide ? "09-ide" : acp ? "08-acp" : openCode ? "07-opencode" : claude ? "06-claude" : motion ? "05-motion" : blocks ? "04-blocks"
     : workspace ? "03-workspace" : current ? "02-codex" : "01-baseline";
 const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), phase);
 const scenarios = ["narrow-dark", "narrow-light", "wide-dark", "wide-light", "narrow-targets",
@@ -231,7 +232,7 @@ function measure(directory, scenario, log) {
             "group-2": ["navigation-details", "search-details", "parallel", "extension-details",
                 "child-error-details", "failed-output", "hunks", "line-12", "line-21"],
             "group-3": ["draft-fence", "code", "table", "chart-source", "chart", "invalid", "image",
-                "gallery", "original", "zoom", "fit", "return"],
+                "gallery", "original", "original-plus", "original-minus", "zoom", "fit", "return"],
         };
         for (const label of labels[scenario]) at(label);
         summary.width = frames.at(-1).state.width;

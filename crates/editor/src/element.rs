@@ -354,6 +354,7 @@ struct RenderBlocksOutput {
 
 pub struct EditorElement {
     editor: Entity<Editor>,
+    placeholder_color: Option<Hsla>,
     style: EditorStyle,
     split_side: Option<SplitSide>,
     git_comparison: bool,
@@ -372,9 +373,15 @@ impl EditorElement {
         Self {
             editor: editor.clone(),
             style,
+            placeholder_color: None,
             split_side: None,
             git_comparison: false,
         }
+    }
+
+    pub fn with_placeholder_color(mut self, color: Hsla) -> Self {
+        self.placeholder_color = Some(color);
+        self
     }
 
     pub fn set_split_side(&mut self, side: SplitSide) {
@@ -3227,6 +3234,7 @@ impl EditorElement {
     }
 
     fn layout_lines(
+        &self,
         rows: Range<DisplayRow>,
         snapshot: &EditorSnapshot,
         style: &EditorStyle,
@@ -3243,7 +3251,9 @@ impl EditorElement {
         // Show the placeholder when the editor is empty
         if snapshot.is_empty() {
             let font_size = style.text.font_size.to_pixels(window.rem_size());
-            let placeholder_color = cx.theme().colors().text_placeholder;
+            let placeholder_color = self
+                .placeholder_color
+                .unwrap_or_else(|| cx.theme().colors().text_placeholder);
             let placeholder_text = snapshot.placeholder_text();
 
             let placeholder_lines = placeholder_text
@@ -9555,7 +9565,7 @@ impl Element for EditorElement {
                         self.style.background,
                     );
 
-                    let mut line_layouts = Self::layout_lines(
+                    let mut line_layouts = self.layout_lines(
                         start_row..end_row,
                         &snapshot,
                         &self.style,

@@ -13,12 +13,28 @@ pub fn selector_trigger(
 ) -> ButtonLike {
     let label = label.into();
     let id = id.into();
-    let (chevron, foreground) = if expanded {
-        (IconName::ChevronUp, Color::Accent)
-    } else {
-        (IconName::ChevronDown, Color::Muted)
-    };
     let colors = cx.theme().colors();
+    let (chevron, foreground) = if expanded {
+        (
+            IconName::ChevronUp,
+            Color::Custom(ui::utils::ensure_minimum_contrast(
+                Color::Accent.color(cx),
+                colors.panel_background,
+                65.,
+            )),
+        )
+    } else {
+        let foreground = if ui::utils::calculate_contrast_ratio(
+            colors.text_muted,
+            colors.panel_background,
+        ) < 4.5
+        {
+            Color::Default
+        } else {
+            Color::Muted
+        };
+        (IconName::ChevronDown, foreground)
+    };
     ButtonLike::new(id.clone())
         .size(ButtonSize::None)
         .height(px(28.).into())

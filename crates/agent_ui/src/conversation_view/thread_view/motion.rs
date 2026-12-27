@@ -8,6 +8,7 @@ const DISCLOSE: Duration = Duration::from_millis(160);
 pub(super) struct TranscriptMotion {
     reading: bool,
     unread: bool,
+    tail_below_viewport: bool,
     dragging: bool,
     pub(super) hidden: bool,
     top: Option<ListOffset>,
@@ -60,6 +61,7 @@ impl ThreadView {
             self.sync_streaming_policy(cx);
         }
         self.motion.unread = false;
+        self.motion.tail_below_viewport = false;
         self.motion.top = None;
         self.motion.anchor.borrow_mut().take();
         self.list_state.set_follow_mode(FollowMode::Tail);
@@ -125,7 +127,39 @@ impl ThreadView {
         self.motion.top = top;
         if self.list_state.is_following_tail() {
             self.motion.unread = false;
+            self.motion.tail_below_viewport = false;
         }
+    }
+
+    pub(super) fn measure_paused_tail(&self, container: Div, cx: &Context<Self>) -> Div {
+        if self.list_state.is_following_tail() {
+            return container;
+        }
+        // An appended row is still unmeasured during render. Read its bounds
+        // after the virtual list has laid out the new rows, without resuming
+        // follow while the user inspects a tool or selects text.
+        let owner = cx.weak_entity();
+        container.on_children_prepainted(move |_, _, cx| {
+            let Some(owner) = owner.upgrade() else {
+                return;
+            };
+            let view = owner.read(cx);
+            let below = !view.list_state.is_following_tail()
+                && view.list_state.item_count() > 0
+                && !view.reached_end();
+            if view.motion.tail_below_viewport != below {
+                cx.defer(move |cx| {
+                    owner.update(cx, |view, cx| {
+                        if !view.list_state.is_following_tail()
+                            && view.motion.tail_below_viewport != below
+                        {
+                            view.motion.tail_below_viewport = below;
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        })
     }
 
     pub(in crate::conversation_view) fn note_output(
@@ -271,7 +305,7 @@ impl ThreadView {
     pub(super) fn latest_button(&self, cx: &Context<Self>) -> Option<Div> {
         if self.list_state.is_following_tail()
             || self.motion.dragging
-            || (!self.motion.unread && self.reached_end())
+            || !self.motion.tail_below_viewport
         {
             return None;
         }

@@ -20,7 +20,7 @@ Use OpenRouter when you want to route IDE assistance through OpenRouter.
 
 1. Visit [OpenRouter](https://openrouter.ai) and create an account.
 2. Generate an API key from your [OpenRouter keys page](https://openrouter.ai/keys).
-3. Open **Settings → AI → LLM Providers** with {#action agent::OpenSettings} and find the OpenRouter row.
+3. Open {#action agent::OpenSettings}, choose **LLM Providers** under **AI Assistance** and find the OpenRouter row.
 4. Enter your OpenRouter API key.
 
 Zed also reads `OPENROUTER_API_KEY` from the local Zed process environment.
@@ -106,7 +106,7 @@ Set `data_collection` to `"deny"` to exclude providers that collect user data, o
 Use Vercel AI Gateway when you want to route IDE assistance through Vercel.
 
 1. Create an API key from your Vercel AI Gateway keys page.
-2. Open **Settings → AI → LLM Providers** with {#action agent::OpenSettings} and find the Vercel AI Gateway row.
+2. Open {#action agent::OpenSettings}, choose **LLM Providers** under **AI Assistance** and find the Vercel AI Gateway row.
 3. Enter your Vercel AI Gateway API key.
 
 Zed also reads `VERCEL_AI_GATEWAY_API_KEY` from the local Zed process environment.

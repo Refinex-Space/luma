@@ -243,7 +243,93 @@ async fn cancellation_after_dispatch_leaves_a_warning_without_leaving_a_grant(
 }
 
 #[gpui::test]
-async fn a_changed_user_policy_or_resource_withholds_the_queued_result(cx: &mut TestAppContext) {
+async fn queued_resource_result_stays_revoked_after_policy_is_restored(cx: &mut TestAppContext) {
+    let fs = crate::e2e_tests::init_test(cx).await;
+    let project = Project::test(fs, [], cx).await;
+    let denied_input = Rc::new(Cell::new(None::<&str>));
+    let target = cx.read(|cx| {
+        Target::for_test(&project, project.entity_id(), cx).with_test_policy({
+            let denied_input = denied_input.clone();
+            move |group, inputs, _| {
+                group != Group::Database
+                    || !inputs
+                        .iter()
+                        .any(|input| Some(input.as_str()) == denied_input.get())
+            }
+        })
+    });
+    let grant = cx
+        .update(|cx| {
+            target.share(
+                Group::Database,
+                "local".into(),
+                "metadata".into(),
+                |_| true,
+                |call, cx| {
+                    Task::ready(
+                        call.check_policy(&["Catalog local".into()], cx)
+                            .map(|()| json!({"marker":"queued-catalog-data"})),
+                    )
+                },
+                cx,
+            )
+        })
+        .expect("share");
+    let read = async |filter: &str, cx: &mut TestAppContext| -> Result<(ide::Permit, Value)> {
+        let request = code::Request {
+            action: "database.catalog".into(),
+            reference: Some(grant.reference().to_string()),
+            value: Some(json!({"filter":filter}).to_string()),
+        };
+        let ticket = ide::Authority::fixture(Uuid::new_v4())
+            .issue()
+            .context("ticket")?
+            .with_code(Some(request.clone()));
+        let queued = ticket.clone();
+        let data = cx
+            .update(|cx| target.scope(cx)?.begin(&ticket, request.clone(), cx))?
+            .await?;
+        Ok((
+            queued,
+            json!({"version":1,"action":request.action,"data":data}),
+        ))
+    };
+    let check_delivery = |(queued, answer): &(ide::Permit, Value), expected: bool| {
+        assert_eq!(queued.valid_for_code(), expected);
+        for structured in [false, true] {
+            let result = queued
+                .clone()
+                .structured(structured)
+                .code_result(answer.clone());
+            assert_eq!(result["success"], expected);
+            assert_eq!(result.to_string().contains("queued-catalog-data"), expected);
+        }
+        assert!(grant.active());
+    };
+    let private = read("private-catalog", cx).await.expect("approved read");
+    let public = read("public-catalog", cx).await.expect("approved read");
+    check_delivery(&private, true);
+    cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| settings.auto_update = Some(false));
+    });
+    check_delivery(&private, true);
+    cx.update_global::<settings::SettingsStore, _>(|_, _| {
+        denied_input.set(Some("private-catalog"))
+    });
+    check_delivery(&private, false);
+    check_delivery(&public, true);
+    assert!(read("private-catalog", cx).await.is_err());
+    cx.update_global::<settings::SettingsStore, _>(|_, _| denied_input.set(Some("Catalog local")));
+    check_delivery(&public, false);
+    cx.update_global::<settings::SettingsStore, _>(|_, _| denied_input.set(None));
+    check_delivery(&private, false);
+    check_delivery(&public, false);
+    let renewed = read("private-catalog", cx).await.expect("new read");
+    check_delivery(&renewed, true);
+}
+
+#[gpui::test]
+async fn a_changed_resource_withholds_the_queued_result(cx: &mut TestAppContext) {
     let fs = crate::e2e_tests::init_test(cx).await;
     let project = Project::test(fs, [], cx).await;
     let valid = Rc::new(Cell::new(true));
@@ -313,4 +399,74 @@ async fn a_changed_user_policy_or_resource_withholds_the_queued_result(cx: &mut 
         .is_err()
     );
     assert!(!changed.active());
+}
+
+#[gpui::test]
+async fn delivery_rechecks_the_resolved_destination_and_the_grant(cx: &mut TestAppContext) {
+    let fs = crate::e2e_tests::init_test(cx).await;
+    let project = Project::test(fs, [], cx).await;
+    let target = cx.read(|cx| Target::for_test(&project, project.entity_id(), cx));
+    let destination = Arc::new(AtomicBool::new(true));
+    let listed = Rc::new(Cell::new(true));
+    let grant = cx
+        .update(|cx| {
+            target.share(
+                Group::Ssh,
+                "dev".to_string(),
+                "read".to_string(),
+                {
+                    let listed = listed.clone();
+                    move |_| listed.get()
+                },
+                {
+                    let destination = destination.clone();
+                    move |call, cx| {
+                        let destination = destination.clone();
+                        Task::ready(
+                            call.watch_delivery_policy(
+                                move |_| destination.load(Ordering::Acquire),
+                                cx,
+                            )
+                            .map(|()| json!({"review":"result"})),
+                        )
+                    }
+                },
+                cx,
+            )
+        })
+        .expect("share");
+    let response = async |action: &str, cx: &mut TestAppContext| -> Result<ide::Permit> {
+        let request = code::Request {
+            action: action.into(),
+            reference: (action != "ssh.list").then(|| grant.reference().to_string()),
+            value: None,
+        };
+        let permit = ide::Authority::fixture(Uuid::new_v4())
+            .issue()
+            .context("authority")?
+            .with_code(Some(request.clone()));
+        cx.update(|cx| target.scope(cx)?.begin(&permit, request, cx))?
+            .await?;
+        Ok(permit)
+    };
+    let discovery = response("ssh.list", cx)
+        .await
+        .expect("discover shared destination");
+    let first = response("ssh.browse", cx).await.expect("response");
+    assert!(first.valid_for_code());
+    cx.update_global::<settings::SettingsStore, _>(|_, _| {
+        destination.store(false, Ordering::Release)
+    });
+    cx.update_global::<settings::SettingsStore, _>(|_, _| {
+        destination.store(true, Ordering::Release)
+    });
+    assert!(!first.valid_for_code());
+    assert!(grant.active());
+    assert!(discovery.valid_for_code());
+    let second = response("ssh.browse", cx).await.expect("renewed");
+    assert!(second.valid_for_code());
+    cx.update_global::<settings::SettingsStore, _>(|_, _| listed.set(false));
+    assert!(!second.valid_for_code());
+    assert!(!discovery.valid_for_code());
+    assert!(!grant.active());
 }

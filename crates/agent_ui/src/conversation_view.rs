@@ -3780,20 +3780,14 @@ impl ConversationView {
                             }),
                     )
                 })
-                .children(auth_methods.iter().take(1).enumerate().map(|(ix, method)| {
+                .children(auth_methods.first().map(|method| {
                     let (method_id, name) = (method.method_id().clone(), method.name().to_string());
                     let agent_telemetry_id = connection.telemetry_id();
 
                     Button::new(method_id.0.clone(), name)
                         .label_size(LabelSize::Small)
                         .tab_index(0_isize)
-                        .map(|this| {
-                            if ix == 0 {
-                                this.style(ButtonStyle::Tinted(TintColor::Accent))
-                            } else {
-                                this.style(ButtonStyle::Outlined)
-                            }
-                        })
+                        .style(ButtonStyle::Outlined)
                         .when_some(method.description(), |this, description| {
                             this.tooltip(crate::ui::description_tooltip(
                                 description.into(),
@@ -3827,8 +3821,7 @@ impl ConversationView {
                                 Label::new(ui::t(
                                     "Enter this code only at auth.openai.com. Never share it.",
                                 ))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
+                                .size(LabelSize::Small),
                             ),
                     )
                 })
@@ -3878,8 +3871,7 @@ impl ConversationView {
                                 Label::new(ui::t(
                                     "Choose one of the following authentication options:",
                                 ))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
+                                .size(LabelSize::Small),
                             )
                         } else {
                             this.children(description.map(|desc| {
@@ -4508,7 +4500,7 @@ impl ConversationView {
             .severity(Severity::Error)
             .icon(IconName::XCircleFilled)
             .title(title)
-            .description(message)
+            .description_slot(div().text_color(cx.theme().colors().text).child(message))
             .actions_slot(action_slot)
             .into_any_element()
     }
@@ -5443,12 +5435,17 @@ impl Render for ConversationView {
                     .any(|submission| matches!(submission.state, acp_thread::SubmissionState::Disconnected { receipt: None }));
                 this.child(
                     h_flex()
+                        .w_full()
+                        .flex_none()
                         .p_2()
                         .gap_2()
                         .flex_wrap()
                         .when(unconfirmed, |this| this.child(
                             div().debug_selector(|| "saved-input-outcome-unknown".into())
-                                .child(Label::new(ui::t("Some messages were not confirmed. The agent may already have acted on them. Luma has not sent them again.")).size(LabelSize::Small))
+                                .w_full()
+                                .min_w_0()
+                                .text_ui_sm(cx)
+                                .child(ui::t("Some messages were not confirmed. The agent may already have acted on them. Luma has not sent them again."))
                         ))
                         .child(self.copy_saved_input_button(cx))
                         .when(
@@ -11106,9 +11103,19 @@ pub(crate) mod tests {
                 assert_eq!(view.root_session_id.as_ref(), Some(&session_id));
             });
         }
+        cx.simulate_resize(gpui::size(px(320.), px(800.)));
+        cx.run_until_parked();
+        let warning = cx
+            .debug_bounds("saved-input-outcome-unknown")
+            .expect("delivery warning");
         let copy = cx
             .debug_bounds("copy-saved-agent-input")
             .expect("copy while disconnected");
+        assert!(
+            warning.size.width <= px(320.) && warning.size.height > px(24.),
+            "{warning:?}"
+        );
+        assert!(warning.bottom() <= copy.top());
         cx.simulate_click(copy.center(), gpui::Modifiers::default());
         let saved: serde_json::Value = serde_json::from_str(
             &cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
@@ -17080,6 +17087,47 @@ pub(crate) mod tests {
                     .collect::<String>()
             );
         });
+    }
+
+    #[gpui::test]
+    async fn a_paused_reader_needs_a_jump_only_for_offscreen_content(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        let list = view.read_with(cx, |view, _| view.list_state.clone());
+        let append = |id: &str, body: String, cx: &mut VisualTestContext| {
+            thread
+                .update(cx, |thread, cx| {
+                    thread.upsert_assistant_message(
+                        acp_v2::AgentMessage::new(id.to_owned()).content(vec![body.into()]),
+                        cx,
+                    )
+                })
+                .expect("content");
+            cx.run_until_parked();
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        };
+        append("first", "Read file".into(), cx);
+        view.update(cx, |view, cx| view.pause_reading(cx));
+        append("second", "Search found two matches".into(), cx);
+        assert!(!list.is_following_tail());
+        assert!(
+            cx.debug_bounds("agent-jump-to-latest").is_none(),
+            "no offscreen result"
+        );
+        append("third", "new result\n\n".repeat(90), cx);
+        assert!(!list.is_following_tail());
+        let jump = cx
+            .debug_bounds("agent-jump-to-latest")
+            .expect("hidden output");
+        cx.simulate_click(jump.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(list.is_following_tail());
+        assert!(cx.debug_bounds("agent-jump-to-latest").is_none());
     }
 
     #[gpui::test]
@@ -24275,6 +24323,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("native-permission-literal").is_some());
         assert!(cx.debug_bounds("standalone-generic-permissions").is_none());
+        view.read_with(cx, |view, cx| assert!(!view.show_generation_status(cx)));
         thread.update(cx, |thread, cx| {
             thread
                 .handle_session_update(
@@ -24294,6 +24343,7 @@ pub(crate) mod tests {
         let jump = cx
             .debug_bounds("approval-jump-button")
             .expect("compact jump action");
+        view.read_with(cx, |view, cx| assert!(!view.show_generation_status(cx)));
         cx.simulate_click(jump.center(), gpui::Modifiers::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("pending-approval-jump").is_none());
@@ -24306,6 +24356,8 @@ pub(crate) mod tests {
                 "reject"
             ))
         );
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| assert!(view.show_generation_status(cx)));
     }
 
     #[gpui::test]

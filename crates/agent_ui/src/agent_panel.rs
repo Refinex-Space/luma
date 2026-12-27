@@ -6850,7 +6850,12 @@ impl AgentPanel {
         )
     }
 
-    fn render_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(
+        &self,
+        compact: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let agent_server_store = self.project.read(cx).agent_server_store().clone();
 
         let focus_handle = self.focus_handle(cx);
@@ -7057,14 +7062,14 @@ impl AgentPanel {
             .id("agent-worktree")
             .debug_selector(|| "agent-worktree".into())
             .flex_none()
-            .w(gpui::relative(0.30))
-            .max_w(px(144.))
+            .max_w(gpui::relative(if compact { 0.40 } else { 0.36 }))
             .overflow_hidden()
             .child(
-                Label::new(path_label)
-                    .size(LabelSize::Small)
-                    .alpha(0.8)
-                    .truncate_middle(),
+                div().max_w(px(144.)).overflow_hidden().child(
+                    Label::new(path_label)
+                        .size(LabelSize::Small)
+                        .truncate_middle(),
+                ),
             )
             .tooltip(Tooltip::text(full_path));
         let toolbar_content = {
@@ -7098,6 +7103,7 @@ impl AgentPanel {
                         .overflow_hidden()
                         .gap(DynamicSpacing::Base06.rems(cx))
                         .pl(DynamicSpacing::Base08.rems(cx))
+                        .when(compact, |this| this.gap(px(3.)).pl(px(6.)))
                         .when(agent_workspace, |this| this.pl_4().gap_2())
                         .child(selected_agent.into_any_element())
                         .child(
@@ -7105,6 +7111,7 @@ impl AgentPanel {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_1p5()
+                                .when(compact, |this| this.gap(px(3.)))
                                 .overflow_hidden()
                                 .child(h_flex().min_w_0().flex_initial().overflow_hidden().child(
                                     match empty_thread_title {
@@ -7118,10 +7125,12 @@ impl AgentPanel {
                 )
                 .child(
                     h_flex()
+                        .debug_selector(|| "agent-header-actions".into())
                         .px_1()
                         .h_full()
                         .flex_none()
                         .gap_1()
+                        .when(compact, |this| this.gap(px(0.)).px(px(2.)))
                         .children(self.render_thread_history_button(window, cx))
                         .when(can_create_entries, |this| {
                             this.child(
@@ -7144,6 +7153,7 @@ impl AgentPanel {
         h_flex()
             .id("agent-panel-toolbar")
             .debug_selector(|| "agent-chat-toolbar".into())
+            .w_full()
             .h(px(40.))
             .flex_shrink_0()
             .max_w_full()
@@ -7462,7 +7472,17 @@ impl Render for AgentPanel {
                 }))
                 .map(|parent| {
                     if !self.agent_workspace_active {
-                        return parent.child(self.render_toolbar(window, cx));
+                        return parent.child(div().w_full().flex_none().h(px(40.)).child(
+                            gpui::container_query(cx.processor(
+                                |panel, size: gpui::Size<Pixels>, window, cx| {
+                                    div().w(size.width).h_full().child(panel.render_toolbar(
+                                        size.width < window.rem_size() * 23.,
+                                        window,
+                                        cx,
+                                    ))
+                                },
+                            )),
+                        ));
                     }
                     parent.child(div().w_full().flex_none().h(px(40.)).child(
                         gpui::container_query(cx.processor(
@@ -7505,7 +7525,7 @@ impl Render for AgentPanel {
                                             .h_full()
                                             .min_w_0()
                                             .flex_1()
-                                            .child(panel.render_toolbar(window, cx)),
+                                            .child(panel.render_toolbar(false, window, cx)),
                                     )
                                     .child(controls)
                             },
@@ -9033,6 +9053,59 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn classic_toolbar_keeps_actions_at_the_panel_edge(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.update(|_, cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.flexible = false;
+            AgentSettings::override_global(settings, cx);
+        });
+        cx.simulate_resize(size(px(1420.), px(860.)));
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(false, window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        open_external_fixture(&panel, &mut cx);
+        let resize = |width, cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.set_panel_size_state::<AgentPanel>(
+                    workspace::dock::PanelSizeState {
+                        size: Some(px(width)),
+                        flex: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            let toolbar = cx.debug_bounds("agent-chat-toolbar").expect("toolbar");
+            let actions = cx.debug_bounds("agent-header-actions").expect("controls");
+            let project = cx.debug_bounds("agent-worktree").expect("worktree");
+            assert!(
+                (toolbar.size.width - px(width)).abs() <= px(3.),
+                "{toolbar:?}"
+            );
+            assert!((toolbar.right() - actions.right()).abs() <= px(1.));
+            assert!(project.right() <= actions.left() && project.size.width > px(0.));
+            assert!(cx.debug_bounds("agent-new-thread").is_some());
+            actions
+        };
+        let before = resize(320., &mut cx);
+        let view = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).expect("view"));
+        crate::test_support::type_draft_prompt(
+            &panel,
+            "检查空订单金额和服务端重试的测试以及共享的会话上下文",
+            &mut cx,
+        );
+        view.update_in(&mut cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert_eq!(resize(320., &mut cx), before);
+        for width in [420., 640.] {
+            resize(width, &mut cx);
+        }
+    }
+
+    #[gpui::test]
     async fn test_native_runtime_menu_and_legacy_name_collision(cx: &mut TestAppContext) {
         let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
         let id = NativeProvider::Codex.id();
@@ -10468,30 +10541,59 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[gpui::test]
     async fn agent_cli_uses_one_real_pty_with_literal_arguments_and_exit_status(
         cx: &mut TestAppContext,
     ) {
-        use std::os::unix::fs::PermissionsExt as _;
         let (panel, mut cx) = setup_panel(cx).await;
         cx.executor().allow_parking();
         let root = tempfile::tempdir().expect("isolated directory");
         let root = root.path().canonicalize().expect("fixture root");
         let cwd = root.join("工作树 & tests");
         std::fs::create_dir(&cwd).expect("worktree");
-        let program = root.join("agent cli");
-        std::fs::write(
-            &program,
-            r#"#!/bin/sh
+        #[cfg(unix)]
+        let program = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let program = root.join("agent cli");
+            std::fs::write(
+                &program,
+                r#"#!/bin/sh
 test -t 0 && test -t 1 || exit 3
 printf '%s\n' "$PWD" "$#" "$1" >> received
 exit 37
 "#,
-        )
-        .expect("write CLI");
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
-            .expect("executable");
+            )
+            .expect("write CLI");
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+            program
+        };
+        #[cfg(windows)]
+        let program = {
+            // An executable is needed to exercise ConPTY. Going through a batch
+            // file would change the quoting rules of the production launch.
+            let source = root.join("probe.rs");
+            let binary = root.join("agent cli.exe");
+            std::fs::write(&source,r#"use std::{env,io::{self,IsTerminal},fs::OpenOptions,io::Write};
+fn main() -> io::Result<()> {
+    assert!(io::stdin().is_terminal() && io::stdout().is_terminal());
+    let arguments=env::args().skip(1).collect::<Vec<_>>();
+    let mut record=OpenOptions::new().create_new(true).write(true).open("received")?;
+    writeln!(record,"{}\n{}\n{}",env::current_dir()?.canonicalize()?.display(),arguments.len(),arguments.join("\n"))?;
+    record.sync_all()?;
+    std::process::exit(37);
+}"#).expect("write fixture");
+            let status = std::process::Command::new("rustc")
+                .arg("--edition=2024")
+                .arg(&source)
+                .arg("-o")
+                .arg(&binary)
+                .status()
+                .expect("compile isolated CLI");
+            assert!(status.success());
+            binary
+        };
         let argument = "中文 ; $(echo must-not-evaluate)";
         let mut command = std::process::Command::new(&program);
         command.current_dir(&cwd).arg(argument);
@@ -10514,7 +10616,10 @@ exit 37
         assert_eq!(status.and_then(|exit| exit.code()), Some(37));
         assert_eq!(
             std::fs::read_to_string(cwd.join("received")).expect("record"),
-            format!("{}\n1\n{argument}\n", cwd.display())
+            format!(
+                "{}\n1\n{argument}\n",
+                cwd.canonicalize().expect("absolute worktree").display()
+            )
         );
         assert!(terminal.read_with(&cx, |terminal, _| terminal.is_pty()));
         assert!(

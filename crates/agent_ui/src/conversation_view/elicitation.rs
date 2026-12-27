@@ -2758,11 +2758,13 @@ impl<'a> ElicitationCard<'a> {
                                 .truncate(),
                             ),
                     )
-                    .child(
-                        Label::new(status_label)
-                            .size(LabelSize::Small)
-                            .color(status_color),
-                    ),
+                    .when(!native || !is_pending, |header| {
+                        header.child(
+                            Label::new(status_label)
+                                .size(LabelSize::Small)
+                                .color(status_color),
+                        )
+                    }),
             )
             .child(body)
             .when(is_pending || is_accepted_url, |this| {

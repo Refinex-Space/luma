@@ -879,12 +879,15 @@ impl Access {
     }
 
     fn policy(&self, inputs: &[String], command: Option<&str>, cx: &App) -> Result<bool> {
+        // A new deny rule invalidates the delivery permit too. Preserve the
+        // reason for the decision when the pending review is answered.
+        let needs_review = match ide_ai::ssh_permission(inputs, command, cx) {
+            ToolPermissionDecision::Deny(_) => return Err(anyhow!(DENIED)),
+            ToolPermissionDecision::Confirm => true,
+            ToolPermissionDecision::Allow => false,
+        };
         self.valid(cx)?;
-        match ide_ai::ssh_permission(inputs, command, cx) {
-            ToolPermissionDecision::Deny(_) => Err(anyhow!(DENIED)),
-            ToolPermissionDecision::Confirm => Ok(true),
-            ToolPermissionDecision::Allow => Ok(false),
-        }
+        Ok(needs_review)
     }
 
     async fn run(&self, input: SshInput, cx: &mut AsyncApp) -> Result<String> {
@@ -940,6 +943,19 @@ impl Access {
         } else {
             None
         };
+        cx.update(|cx| {
+            let inputs = inputs.clone();
+            let command = command.map(str::to_owned);
+            self.call.watch_delivery_policy(
+                move |cx| {
+                    !matches!(
+                        ide_ai::ssh_permission(&inputs, command.as_deref(), cx),
+                        ToolPermissionDecision::Deny(_)
+                    )
+                },
+                cx,
+            )
+        })?;
         if cx.update(|cx| self.policy(&inputs, command, cx))? && risk == Review::Routine {
             risk = Review::Policy;
         }

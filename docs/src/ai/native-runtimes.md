@@ -64,7 +64,7 @@ Each API key gets a separate folder under `external_agents/native/claude-config`
 
 Pick a model and an available effort or speed in the composer. The permission menu applies to the next turn. Review a rejected choice before resending. **Session details → Usage** separates the latest main loop from cumulative model usage, cache counts and reported cost. Rate notifications describe observed limits. They cannot tell you how much personal subscription usage remains.
 
-Claude can request **IDE project overview** through its built-in MCP connection. An SDK approval does not grant IDE access. Each IDE request shares only the indexed file count after confirmation. Revoke access under **Tools** to cancel a pending request and block further reads.
+Claude can request **IDE project overview** through its SDK MCP connection. Each approved overview request returns only the indexed file count. [Editor tools](#editor-tools) and [shared resources](#resources) require separate shares. An SDK approval alone grants no IDE access. Choose **Revoke access** under **Tools** to withdraw pending requests and end sharing.
 
 On macOS or Linux with a compatible `/usr/bin/nc` and a CLI that supports `--mcp-config` and `--session-id`, choose **New terminal with IDE pairing** to pair a fresh terminal session. Confirm each read separately. Choose **Revoke pairing** or close the terminal to end the connection. A regular **New terminal session** starts the CLI without pairing.
 
@@ -128,7 +128,7 @@ Keep passwords, private keys and one-time codes out of the conversation. Luma re
 
 Choose an installed agent from **New Thread**. For a second connection to Codex, Claude Code or OpenCode, check **Advanced connections** or **Custom connections**. A shared name does not link two connections' sign-ins or history.
 
-In **Settings → External Agents**, choose **Test Connection** to check the protocol version, history and transport capabilities. The check does not create a thread or call a model. The agent supplies the available models, speed and other options. If a change fails or times out, select again or choose **Use current settings**. Your draft stays in the editor.
+In **Settings → AI → External Agents**, choose **Test Connection** to check the protocol version, history and transport capabilities. The check does not create a thread or call a model. The agent supplies the available models, speed and other options. If a change fails or times out, select again or choose **Use current settings**. Your draft stays in the editor.
 
 In a trusted local folder, open **Session details → Tools**. An agent that discovers **IDE project overview** can ask for the indexed file count. Each read needs your approval. Discovery alone grants no access. The connection must identify the requesting session. If the agent omits that information or cannot connect, preview and attach the context yourself. **Revoke access** withdraws pending requests. **Ask again** lets the agent request a new approval.
 

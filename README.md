@@ -25,25 +25,27 @@ Luma uses the [Fjord mark](./assets/brand/README.md) and its own desktop applica
 | Code navigation | Tree-sitter syntax and structure, plus language server features such as go to definition, find references, and workspace symbols. Available commands depend on the language server. [Language support](./crates/language) · [LSP](./crates/lsp) |
 | Code Quality | Local SonarLint Core checks run automatically in trusted project folders. Use the Code Quality panel for rule details, supported fixes and optional Agent drafts. [Usage and limits](./docs/src/code-quality.md) · [Build the offline bundle](./docs/src/development/code-quality-bundle.md) |
 | Database preview | Explore SQL objects, Redis keys and Elasticsearch indices in a native panel. Run bounded queries and review changes. [Usage and limits](./docs/src/database.md) |
-| Browser preview | Open Chromium in a workspace tab, inspect a development page, preview CSS and share one local tab with a native Agent thread or an approved MCP client. Install the separate runtime with `node script/install-browser.mjs`. [Browser guide](./docs/src/browser.md) · [MCP setup](./tooling/browser/MCP.md) · [Runtime](./docs/src/development/browser.md) |
+| Browser preview | Open Chromium in a workspace tab, inspect a development page, preview CSS and share one local tab with a compatible chat or an approved MCP client. Install the separate runtime with `node script/install-browser.mjs`. [Browser guide](./docs/src/browser.md) · [MCP setup](./tooling/browser/MCP.md) · [Runtime](./docs/src/development/browser.md) |
 | Git | Stage changes, commit, switch branches, compare a branch against its base, review diffs, browse the commit graph, resolve conflicts, and manage linked worktrees. [Git UI](./crates/git_ui) · [Worktree operations](./crates/git_ui_core) |
 | Prompt enhancement | Use the sparkle next to the attachment button to revise a draft in place. You can restore the original or edit the result before sending. [Models and privacy](./docs/src/ai/prompt-enhancer.md) |
-| Terminal and agents | An Alacritty-based terminal backed by a PTY, Terminal Threads, and an Agent Panel for the built-in Luma Agent and compatible Agent Client Protocol (ACP) agents. [Terminal](./crates/terminal) · [Agent UI](./crates/agent_ui) · [ACP threads](./crates/acp_thread) |
+| Terminal and agents | Use Codex, Claude Code, OpenCode or an Agent Client Protocol (ACP) connection in the Agent Panel. Run CLIs and shells in separate Alacritty-based terminal threads. [Terminal](./crates/terminal) · [Agent UI](./crates/agent_ui) · [ACP threads](./crates/acp_thread) |
 | Extensions | A Wasmtime host runs WebAssembly extensions. Language support, themes, and other contributions depend on what each extension provides. [Extension host](./crates/extension_host) · [Extension API](./crates/extension_api) |
 
 ## Run your coding agent
 
-Open an integrated terminal in the project and run the CLI you have installed.
+Open one trusted local project folder outside a shared session. In **Settings → AI → Agent Connections**, check the runtime. In the Agent Panel, choose **New Thread**, select the agent and choose **Chat**. Review the account, model and permissions before sending. You can [share an editor selection or a resource](./docs/src/ai/tools.md) with a compatible chat and revoke access under **Session details → Tools**.
 
-| Agent | Command |
-| --- | --- |
-| [Claude Code](https://code.claude.com/docs/en/cli-reference) | `claude` |
-| [Codex CLI](https://developers.openai.com/codex/cli) | `codex` |
-| [OpenCode](https://opencode.ai/docs/cli/) | `opencode` |
+| Agent | Chat | Terminal command |
+| --- | --- | --- |
+| [Codex](https://developers.openai.com/codex/cli) | Codex App Server with ChatGPT or an API key managed by Codex | `codex` |
+| [Claude Code](https://code.claude.com/docs/en/cli-reference) | Claude Agent SDK with an Anthropic API key. Use the CLI for a personal subscription. | `claude` |
+| [OpenCode](https://opencode.ai/docs/cli/) | OpenCode 2 Server with a provider configured in OpenCode | `opencode` |
 
-The CLI retains its own harness, Skills, MCP servers, tools, session history, and context. Install and authenticate it separately. Its provider handles accounts and billing.
+For [ACP agents](./docs/src/ai/external-agents.md), install an adapter under **External Agents**. Known adapters for the same product appear under **Advanced connections**. Reopen each chat with its original connection. Earlier built-in conversations open as [read-only history](./docs/src/ai/zed-agent.md). Use **Create handoff draft** to review the last exchange before sending it to another agent. A handoff never transfers permissions.
 
-The inherited **Agent Panel → New Thread → Terminal** entry opens a shell in the Threads Sidebar. `agent.terminal_init_command` can start a CLI when that shell is created or recreated. The CLI still controls how its own session resumes. The inherited ACP path opens compatible external agents as Agent Panel threads, subject to the adapter and registry being available. [Terminal Threads](./docs/src/ai/terminal-threads.md) · [External agents](./docs/src/ai/external-agents.md) · [Parallel agents and worktrees](./docs/src/ai/parallel-agents.md)
+Choose **New terminal session** under an agent to run its installed CLI. The CLI manages sign-in, billing, tools and history. Optional IDE pairing shares only the indexed file count after approval. **New Thread → Terminal** opens an ordinary shell. Only that shell uses `agent.terminal_init_command` on creation or recreation.
+
+[Chat setup](./docs/src/ai/native-runtimes.md) · [Terminal Threads](./docs/src/ai/terminal-threads.md) · [Parallel agents and worktrees](./docs/src/ai/parallel-agents.md) · [Runtime capabilities and tool migration](./docs/src/development/agent-runtimes.md)
 
 ## Build and run from source
 

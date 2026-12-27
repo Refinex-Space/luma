@@ -6,13 +6,10 @@ use acp_thread::{
     AcpThread, AcpThreadEvent, AgentThreadEntry, AssistantMessageChunk, ToolCallContent,
 };
 use collections::HashMap;
-use editor::{
-    Editor, EditorElement, EditorEvent, EditorStyle, HighlightKey, SelectionEffects,
-    scroll::Autoscroll,
-};
+use editor::{Editor, EditorEvent, HighlightKey, SelectionEffects, scroll::Autoscroll};
 use gpui::{
     Action, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyContext, Subscription, Task,
-    TextStyle, WeakEntity, actions, prelude::*,
+    WeakEntity, actions, prelude::*,
 };
 use markdown::{
     Markdown, MarkdownOptions, ParsedMarkdown, filter_non_rendered_matches,
@@ -21,8 +18,6 @@ use markdown::{
 use multi_buffer::{Anchor, Event as MultiBufferEvent, MultiBufferOffset, MultiBufferSnapshot};
 use project::search::SearchQuery;
 use search::{SearchOption, SearchOptions, SearchSource};
-use settings::Settings as _;
-use theme_settings::ThemeSettings;
 use ui::{IconButtonShape, Tooltip, prelude::*};
 use util::paths::PathMatcher;
 
@@ -935,9 +930,10 @@ impl Render for ThreadSearchBar {
                     .border_color(theme.border)
                     .bg(theme.editor_background)
                     .rounded_md()
-                    .child(div().px_1().flex_1().child(render_query_input(
+                    .child(div().px_1().flex_1().child(crate::ui::render_query_input(
                         &self.query_editor,
                         in_error_state,
+                        theme.editor_background,
                         cx,
                     )))
                     .child(
@@ -1012,38 +1008,6 @@ impl Render for ThreadSearchBar {
             .child(bar_row)
             .children(error_row)
     }
-}
-
-fn render_query_input(editor: &Entity<Editor>, has_error: bool, app: &App) -> impl IntoElement {
-    let theme = app.theme().colors();
-    let (color, use_syntax) = if has_error {
-        (Color::Error.color(app), false)
-    } else {
-        (theme.text, true)
-    };
-
-    let settings = ThemeSettings::get_global(app);
-
-    let text_style = TextStyle {
-        color,
-        font_family: settings.ui_font.family.clone(),
-        font_features: settings.ui_font.features.clone(),
-        font_fallbacks: settings.ui_font.fallbacks.clone(),
-        font_size: rems(0.875).into(),
-        font_weight: settings.ui_font.weight,
-        line_height: relative(1.3),
-        ..TextStyle::default()
-    };
-    let mut style = EditorStyle {
-        background: theme.editor_background,
-        local_player: app.theme().players().local(),
-        text: text_style,
-        ..EditorStyle::default()
-    };
-    if use_syntax {
-        style.syntax = app.theme().syntax().clone();
-    }
-    EditorElement::new(editor, style)
 }
 
 fn nav_button(

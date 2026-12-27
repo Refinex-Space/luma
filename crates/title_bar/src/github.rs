@@ -114,7 +114,7 @@ impl GitHub {
         let http = cx.http_client();
         let executor = cx.background_executor().clone();
         let save = session.is_none();
-        let cli = matches!(session, Some(Session::Cli));
+        let cli = matches!(session, Some(Session::Cli(_)));
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = async {
                 let session = if let Some(session) = session {
@@ -183,7 +183,7 @@ impl GitHub {
         self.page = None;
         self.error = None;
         self.number = number;
-        let cli = matches!(session, Session::Cli);
+        let cli = matches!(session, Session::Cli(_));
         let request = api::repositories(cx.http_client(), session.clone(), account.id, number);
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(request).await;
@@ -302,7 +302,7 @@ impl GitHubDialog {
         cx.observe(&github, |_, _, cx| cx.notify()).detach();
         github.update(cx, |github, cx| {
             github.dialogs += 1;
-            if github.dialogs == 1 && matches!(github.identity, Some((Session::Cli, _))) {
+            if github.dialogs == 1 && matches!(github.identity, Some((Session::Cli(_), _))) {
                 github.load(github.number, cx);
             } else {
                 github.restore(cx);
@@ -334,7 +334,7 @@ impl Render for GitHubDialog {
         }
 
         if let Some((session, account)) = &github.identity {
-            let cli = matches!(session, Session::Cli);
+            let cli = matches!(session, Session::Cli(_));
             let page = github.number;
             let next = github.page.as_ref().is_some_and(|page| page.has_next);
             body =
@@ -576,7 +576,10 @@ impl Render for GitHubDialog {
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.github.update(cx, |github, cx| {
-                                        github.connect(Some(Session::Cli), cx)
+                                        github.connect(
+                                            Some(Session::Cli(cx.background_executor().clone())),
+                                            cx,
+                                        )
                                     })
                                 })),
                         )

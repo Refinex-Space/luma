@@ -27,7 +27,7 @@ Check the file version and language server status before relying on a result. Re
 
 Choose **Review edits** to let the agent propose editor changes. Review the diff and decide whether to apply it. A changed file can invalidate a proposal. Share the updated selection before requesting another edit.
 
-**Allow task requests** is separate. Review the executable, arguments and folder before approving a build or test. The runtime can also offer its own file, shell or web tools under its [permission and sandbox policies](./sandboxing.md).
+Only Codex Chat with **Full access** can request IDE builds and tests. This mode also lets Codex run its own commands outside the project. Enable **Allow task requests** separately and review the executable, arguments and folder for each request. Other agents can run their own tools under their [permission and sandbox policies](./sandboxing.md).
 
 ## Shared resources {#shared-resources}
 
