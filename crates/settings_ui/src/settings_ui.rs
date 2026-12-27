@@ -748,7 +748,7 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::TitleBarVisibility>(render_dropdown)
         .add_basic_renderer::<settings::WindowButtonLayoutContentDiscriminants>(render_dropdown)
         .add_basic_renderer::<settings::ScanSymlinksSetting>(render_dropdown)
-        .add_basic_renderer::<settings::FontSize>(render_editable_number_field)
+        .add_basic_renderer::<settings::FontSize>(render_font_size)
         .add_basic_renderer::<settings::LanguageModelSelection>(render_enhancement_model)
         .add_basic_renderer::<settings::OllamaModelName>(render_ollama_model_picker)
         .add_basic_renderer::<settings::SemanticTokens>(render_dropdown)
@@ -824,35 +824,7 @@ fn open_settings_editor_to_page(
             select_settings_file_target(target_file, settings_window, window, cx);
         }
 
-        settings_window.opening_link = false;
-        settings_window.search_bar.update(cx, |editor, cx| {
-            editor.set_text(String::new(), window, cx);
-        });
-        for page_filter in &mut settings_window.filter_table {
-            page_filter.fill(true);
-        }
-        settings_window.has_query = false;
-        settings_window.filter_matches_to_file();
-
-        let Some(navbar_entry_index) = settings_window
-            .navbar_entries
-            .iter()
-            .position(|entry| entry.is_root && entry.title.eq_ignore_ascii_case(&page))
-        else {
-            log::error!("settings page not found: {page}");
-            return;
-        };
-
-        settings_window.open_and_scroll_to_navbar_entry(
-            navbar_entry_index,
-            None,
-            false,
-            window,
-            cx,
-        );
-        settings_window
-            .list_state
-            .scroll_to(gpui::ListOffset::default());
+        settings_window.open_root_page(&page, window, cx);
     });
 }
 
@@ -872,6 +844,17 @@ fn open_settings_editor_at_target(
         if path.starts_with("languages.$(language)") {
             log::error!("language-specific settings links are not currently supported");
             return;
+        }
+
+        if path == agent_settings::CHAT_APPEARANCE_SETTINGS_PATH
+            && matches!(settings_window.current_file, SettingsUiFile::User)
+        {
+            // Chat appearance groups several separate preferences. Keep the AI
+            // navigation available instead of filtering by a synthetic JSON key.
+            settings_window.open_root_page("AI", window, cx);
+            if settings_window.navigate_to_sub_page(path, window, cx) {
+                return;
+            }
         }
 
         let query = format!("#{path}");
@@ -1898,6 +1881,7 @@ impl SubPageLink {
             _ => match self.json_path {
                 Some("llm_providers") => Some(IconName::AgentModel),
                 Some("native_runtimes") => Some(IconName::AgentActivity),
+                Some(agent_settings::CHAT_APPEARANCE_SETTINGS_PATH) => Some(IconName::FontSize),
                 Some(zed_actions::AGENT_SANDBOX_SETTINGS_PATH) => Some(IconName::Lock),
                 _ => None,
             },
@@ -2001,6 +1985,13 @@ impl SettingsUiFile {
 }
 
 impl SettingsWindow {
+    #[cfg(feature = "test-support")]
+    pub fn chat_appearance_visible(&self) -> bool {
+        self.sub_page_stack.last().is_some_and(|page| {
+            page.link.json_path == Some(agent_settings::CHAT_APPEARANCE_SETTINGS_PATH)
+        })
+    }
+
     #[cfg(feature = "test-support")]
     pub fn test_with_workspace(
         original_window: Option<WindowHandle<MultiWorkspace>>,
@@ -2285,6 +2276,25 @@ impl SettingsWindow {
         });
 
         this
+    }
+
+    fn open_root_page(&mut self, page: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.opening_link = false;
+        self.clear_search(window, cx);
+        // Cancel a preceding fuzzy search before it can navigate away again.
+        self.update_matches(cx);
+
+        let Some(navbar_entry_index) = self
+            .navbar_entries
+            .iter()
+            .position(|entry| entry.is_root && entry.title.eq_ignore_ascii_case(page))
+        else {
+            log::error!("settings page not found: {page}");
+            return;
+        };
+
+        self.open_and_scroll_to_navbar_entry(navbar_entry_index, None, false, window, cx);
+        self.list_state.scroll_to(gpui::ListOffset::default());
     }
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
@@ -5626,7 +5636,54 @@ fn render_editable_number_field<T: NumberFieldType + Send + Sync>(
 ) -> AnyElement {
     let (_, value) = SettingsStore::global(cx).get_value_from_file(file.to_settings(), field.pick);
     let value = value.copied().unwrap_or_else(T::min_value);
+    number_control(field, file, value, title, description, window, cx)
+}
 
+fn render_font_size(
+    field: SettingField<settings::FontSize>,
+    file: SettingsUiFile,
+    metadata: Option<&SettingsFieldMetadata>,
+    title: &'static str,
+    description: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let size = match field.json_path {
+        Some("agent_panel_font_size") => ThemeSettings::get_global(cx).agent_panel_font_size(cx),
+        Some("agent_ui_font_size") => ThemeSettings::get_global(cx).agent_ui_font_size(cx),
+        Some("agent_buffer_font_size") => ThemeSettings::get_global(cx).agent_buffer_font_size(cx),
+        _ => {
+            return render_editable_number_field(
+                field,
+                file,
+                metadata,
+                title,
+                description,
+                window,
+                cx,
+            );
+        }
+    };
+    number_control(
+        field,
+        file,
+        f32::from(size).into(),
+        title,
+        description,
+        window,
+        cx,
+    )
+}
+
+fn number_control<T: NumberFieldType + Send + Sync>(
+    field: SettingField<T>,
+    file: SettingsUiFile,
+    value: T,
+    title: &'static str,
+    description: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let id = field
         .json_path
         .map(|p| format!("numeric_stepper_{}", p))
@@ -5961,7 +6018,16 @@ fn render_font_picker(
         .get_value_from_file(file.to_settings(), field.pick)
         .1
         .cloned()
-        .map_or_else(|| SharedString::default(), |value| value.into_gpui());
+        .map(|value| value.into_gpui())
+        .unwrap_or_else(|| match field.json_path {
+            Some("agent_ui_font_family") => {
+                ThemeSettings::get_global(cx).agent_ui_font_family().clone()
+            }
+            Some("agent_buffer_font_family") => {
+                ThemeSettings::get_global(cx).agent_message_font().family
+            }
+            _ => SharedString::default(),
+        });
 
     let handle = ui::PopoverMenuHandle::default();
     PopoverMenu::new("font-picker")
@@ -8301,6 +8367,40 @@ pub mod test {
     }
 
     #[gpui::test]
+    async fn chat_appearance_is_searchable_and_opens_from_the_panel(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx, ..) = init_project_skill_test(cx).await;
+        let path = agent_settings::CHAT_APPEARANCE_SETTINGS_PATH;
+        settings_window.update_in(cx, |settings, window, cx| {
+            assert_eq!(settings.filter_by_json_path(&format!("#{path}")).len(), 1);
+            settings
+                .search_bar
+                .update(cx, |editor, cx| editor.set_text("theme", window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            open_settings_editor_at_target(Some(path), Some(SettingsFileTarget::User), None, cx);
+        });
+        cx.run_until_parked();
+        settings_window.read_with(cx, |settings, cx| {
+            assert!(settings.search_bar.read(cx).is_empty(cx));
+            assert!(!settings.has_query);
+            assert_eq!(settings.pages[settings.current_page_index()].title, "AI");
+            assert_eq!(
+                settings
+                    .sub_page_stack
+                    .last()
+                    .map(|page| page.link.title.as_ref()),
+                Some("Chat Appearance")
+            );
+        });
+        cx.run_until_parked();
+        settings_window.update_in(cx, |settings, window, cx| {
+            settings.pop_sub_page(window, cx);
+            assert!(settings.sub_page_stack.is_empty());
+        });
+    }
+
+    #[gpui::test]
     async fn native_runtimes_have_a_separate_refreshable_page(cx: &mut gpui::TestAppContext) {
         let (settings_window, cx, ..) = init_project_skill_test(cx).await;
         settings_window.update_in(cx, |settings, window, cx| {
@@ -8321,7 +8421,12 @@ pub mod test {
                 .collect::<Vec<_>>();
             assert_eq!(
                 links,
-                ["native_runtimes", "agent_servers", "context_servers"]
+                [
+                    agent_settings::CHAT_APPEARANCE_SETTINGS_PATH,
+                    "native_runtimes",
+                    "agent_servers",
+                    "context_servers",
+                ]
             );
             let assistance = ai
                 .items

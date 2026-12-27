@@ -1174,6 +1174,7 @@ mod tests {
             default_width: px(300.),
             default_height: px(600.),
             max_content_width: Some(px(850.)),
+            workspace_content_width: px(788.),
             default_model: None,
             prompt_enhancer_model: None,
             prompt_enhancer_context: true,

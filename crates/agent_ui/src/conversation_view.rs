@@ -5433,7 +5433,11 @@ impl Render for ConversationView {
             .bg(cx.theme().colors().panel_background)
             .when(agent_workspace, |this| {
                 this.when(!active_thread_renders_request_elicitations, |this| {
-                    this.px_1().pb_3().when(self.active_thread().is_none(), |this| this.max_w(px(796.)).mx_auto())
+                    this.px_1().pb_3().when(self.active_thread().is_none(), |this| {
+                        this.when_some(AgentSettings::get_global(cx).content_width(true), |this, width| {
+                            this.max_w(width + window.rem_size() * 0.5).mx_auto()
+                        })
+                    })
                 }).bg(cx.theme().colors().editor_background)
             })
             .child(v_flex().flex_1().min_h_0().child(content))

@@ -19,6 +19,8 @@ use settings::{
 pub use crate::git_prompt::{GitGenerationSettings, GitPromptKind};
 pub use crate::user_agents_md::{UserAgentsMd, UserAgentsMdState, init as init_user_agents_md};
 
+pub const CHAT_APPEARANCE_SETTINGS_PATH: &str = "agent.chat_appearance";
+
 /// Bounds on the width of the threads list. They constrain the configured
 /// default as well as the width the user drags to, so that no width the sidebar
 /// can hold is able to crowd out the editor or collapse the list.
@@ -160,6 +162,7 @@ pub struct AgentSettings {
     pub default_width: Pixels,
     pub default_height: Pixels,
     pub max_content_width: Option<Pixels>,
+    pub workspace_content_width: Pixels,
     pub default_model: Option<LanguageModelSelection>,
     pub prompt_enhancer_model: Option<LanguageModelSelection>,
     pub prompt_enhancer_context: bool,
@@ -280,6 +283,16 @@ pub fn language_model_to_selection(
 }
 
 impl AgentSettings {
+    pub fn content_width(&self, agent_workspace: bool) -> Option<Pixels> {
+        self.max_content_width.map(|panel| {
+            if agent_workspace {
+                self.workspace_content_width
+            } else {
+                panel
+            }
+        })
+    }
+
     pub fn get_layout(cx: &App) -> WindowLayout {
         let store = cx.global::<SettingsStore>();
         let merged = store.merged_settings();
@@ -468,11 +481,15 @@ impl Settings for AgentSettings {
             },
             default_width: agent.default_width.unwrap().into_gpui(),
             default_height: agent.default_height.unwrap().into_gpui(),
-            max_content_width: if agent.limit_content_width.unwrap() {
-                Some(agent.max_content_width.unwrap().into_gpui())
-            } else {
-                None
-            },
+            max_content_width: agent
+                .limit_content_width
+                .unwrap()
+                .then(|| agent.max_content_width.unwrap().into_gpui().max(px(320.))),
+            workspace_content_width: agent
+                .workspace_content_width
+                .unwrap()
+                .into_gpui()
+                .max(px(320.)),
             flexible: agent.flexible.unwrap(),
             default_model: agent.default_model,
             prompt_enhancer_model: agent.prompt_enhancer_model,
@@ -811,6 +828,39 @@ mod tests {
             .as_ref()
             .expect("default model");
         assert_eq!(model.model, "chosen-model");
+    }
+
+    #[gpui::test]
+    fn chat_width_limits_follow_the_active_surface(cx: &mut gpui::App) {
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        project::DisableAiSettings::register(cx);
+        AgentSettings::register(cx);
+        for (content, panel, workspace) in [
+            ("{}", Some(px(850.)), Some(px(788.))),
+            (
+                r#"{"agent":{"max_content_width":640,"workspace_content_width":1152}}"#,
+                Some(px(640.)),
+                Some(px(1152.)),
+            ),
+            (
+                r#"{"agent":{"max_content_width":5,"workspace_content_width":0}}"#,
+                Some(px(320.)),
+                Some(px(320.)),
+            ),
+            (
+                r#"{"agent":{"limit_content_width":false,"workspace_content_width":480}}"#,
+                None,
+                None,
+            ),
+        ] {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings(content, cx).expect("user settings");
+            });
+            let settings = AgentSettings::get_global(cx);
+            assert_eq!(settings.content_width(false), panel);
+            assert_eq!(settings.content_width(true), workspace);
+        }
     }
 
     #[gpui::test]

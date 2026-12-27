@@ -336,6 +336,39 @@ mod tests {
     }
 
     #[gpui::test]
+    fn agent_table_fills_the_response_and_reflows_after_resize(cx: &mut TestAppContext) {
+        let markdown = message(
+            "| 模块 | 技术选型 |\n| --- | --- |\n| 桌面端 | Tauri 2 + React + TypeScript |",
+            cx,
+        );
+        let (_view, cx) = conversation(&markdown, cx);
+        for width in [520., 960., 320., 280., 640.] {
+            cx.simulate_resize(size(px(width), px(720.)));
+            cx.run_until_parked();
+            let table = cx.debug_bounds("markdown_table").expect("response table");
+            let left = cx
+                .debug_bounds("markdown_table_header_cell_0")
+                .expect("left");
+            let right = cx
+                .debug_bounds("markdown_table_header_cell_1")
+                .expect("right");
+            let cell = cx.debug_bounds("markdown_table_cell_0_1").expect("value");
+            assert!(
+                (table.size.width - px(width)).abs() <= px(1.),
+                "{table:?} at {width}"
+            );
+            assert!((table.left() - left.left()).abs() <= px(2.));
+            assert!((right.left() - left.right()).abs() <= px(1.));
+            assert!(
+                (right.right() - table.right()).abs() <= px(2.),
+                "{right:?} {table:?}"
+            );
+            assert_eq!(cell.left(), right.left());
+            assert_eq!(cell.right(), right.right());
+        }
+    }
+
+    #[gpui::test]
     fn agent_table_selection_exports_and_scrolls_inside_its_block(cx: &mut TestAppContext) {
         let source = "| 名称 | 值 | Status | 空 | 说明 |\n| --- | ---: | --- | --- | --- |\n| A\\|B | 23 | `x\\|y` | | 中文 |\n| 第二行";
         let markdown = message(source, cx);

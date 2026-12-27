@@ -73,14 +73,11 @@ pub(super) fn subagent_label(thread: &AcpThread) -> SharedString {
 /// only appears for submissions that stay unsettled long enough to be worth reporting.
 pub(crate) const UNSETTLED_SUBMISSION_REVEAL_DELAY: Duration = Duration::from_secs(1);
 
-const WORKSPACE_COLUMN_WIDTH: f32 = 788.;
-
-fn workspace_column(column: Div) -> Div {
-    column
-        .w_full()
-        .min_w_0()
-        .max_w(px(WORKSPACE_COLUMN_WIDTH))
-        .mx_auto()
+fn workspace_column(column: Div, cx: &App) -> Div {
+    column.w_full().min_w_0().when_some(
+        AgentSettings::get_global(cx).content_width(true),
+        |column, width| column.max_w(width).mx_auto(),
+    )
 }
 
 pub(super) struct ThreadRecovery {
@@ -4375,7 +4372,7 @@ impl ThreadView {
         };
         let queue_expanded = self.queue_expanded;
 
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let max_content_width = AgentSettings::get_global(cx).content_width(agent_workspace);
         // Drop shadows have no opaque surface to blend into on a transparent
         // window, so they render as a dark halo; only apply them when opaque.
         let opaque_window =
@@ -6027,7 +6024,8 @@ impl ThreadView {
                 .subagent_association()
                 .is_none_or(|association| association.can_cancel);
 
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let max_content_width =
+            AgentSettings::get_global(cx).content_width(self.in_agent_workspace(cx));
 
         Some(
             h_flex()
@@ -6113,7 +6111,9 @@ impl ThreadView {
     ) -> AnyElement {
         if self.is_subagent() {
             return h_flex()
-                .when(self.in_agent_workspace(cx), workspace_column)
+                .when(self.in_agent_workspace(cx), |column| {
+                    workspace_column(column, cx)
+                })
                 .px_2()
                 .py_1()
                 .children(
@@ -6164,7 +6164,7 @@ impl ThreadView {
         } else {
             (IconName::Maximize, ui::t("Expand Message Editor"))
         };
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let max_content_width = AgentSettings::get_global(cx).content_width(agent_workspace);
         let composer_is_read_only = self.message_editor.read(cx).editor().read(cx).read_only(cx);
         let discard_draft_button = composer_is_read_only.then(|| {
             div()
@@ -6294,7 +6294,7 @@ impl ThreadView {
             None => Vec::new(),
         };
         h_flex()
-            .when(agent_workspace, workspace_column)
+            .when(agent_workspace, |column| workspace_column(column, cx))
             .debug_selector(|| "agent-composer".into())
             .w_full()
             .min_w_0()
@@ -7073,18 +7073,10 @@ impl ThreadView {
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
         self.prepare_transcript(cx);
         self.sync_activity(cx);
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
-        // The viewport includes the margins so the scrollbar and wheel hit area
-        // reach the pane edge. Only the rows share the composer's width limit.
-        let max_content_width = if self.in_agent_workspace(cx) {
-            Some(
-                max_content_width
-                    .unwrap_or(px(WORKSPACE_COLUMN_WIDTH))
-                    .min(px(WORKSPACE_COLUMN_WIDTH)),
-            )
-        } else {
-            max_content_width
-        };
+        // Only the rows share the composer's width limit. The wheel and
+        // scrollbar hit area must still reach the edge of the viewport.
+        let max_content_width =
+            AgentSettings::get_global(cx).content_width(self.in_agent_workspace(cx));
         let viewport = self.list_state.viewport_bounds().size.width;
         let content_width = max_content_width.map_or(viewport, |limit| limit.min(viewport));
         let centered_container = move |content: AnyElement| {
@@ -8790,10 +8782,14 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn response_markdown_style(window: &Window, cx: &App, thought: bool) -> MarkdownStyle {
+    fn response_markdown_style(&self, window: &Window, cx: &App, thought: bool) -> MarkdownStyle {
         let mut style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
         let fonts = theme_settings::ThemeSettings::get_global(cx);
-        let font_size = fonts.agent_ui_font_size(cx);
+        let font_size = if self.in_agent_workspace(cx) {
+            fonts.agent_ui_font_size(cx)
+        } else {
+            fonts.agent_panel_font_size(cx)
+        };
         let text = if thought { font_size * 0.94 } else { font_size };
         let line_height = relative(if thought { 1.48 } else { 1.62 });
         style.base_text_style.font_size = text.into();
@@ -8884,7 +8880,7 @@ impl ThreadView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let active = !thought && self.streaming_tail(cx) == Some(markdown.entity_id());
-        let style = Self::response_markdown_style(window, cx, thought);
+        let style = self.response_markdown_style(window, cx, thought);
         let element = self.render_markdown(markdown.clone(), style, reply_index);
         let element = self.track_reading_line(&markdown, element, cx);
         if !active {
@@ -14203,18 +14199,19 @@ impl ThreadView {
                         v_flex()
                             .size_full()
                             .min_h_0()
-                            .when(agent_workspace && !has_messages, workspace_column)
-                            .children(
-                                self.render_subagent_titlebar(cx)
-                                    .map(|header| header.when(wide_transcript, workspace_column)),
-                            )
+                            .when(agent_workspace && !has_messages, |column| {
+                                workspace_column(column, cx)
+                            })
+                            .children(self.render_subagent_titlebar(cx).map(|header| {
+                                header.when(wide_transcript, |column| workspace_column(column, cx))
+                            }))
                             .when_some(
                                 self.thread_search_visible
                                     .then(|| self.thread_search_bar.clone())
                                     .flatten(),
                                 |this, bar| {
                                     if wide_transcript {
-                                        this.child(workspace_column(div()).child(bar))
+                                        this.child(workspace_column(div(), cx).child(bar))
                                     } else {
                                         this.child(bar)
                                     }
@@ -14231,6 +14228,8 @@ impl ThreadView {
                                 })
                             })
                             .map(|area| {
+                                let column = wide_transcript
+                                    .then(|| workspace_column(v_flex(), cx).min_h_0());
                                 let controls = |panel: Div| {
                                     panel
                                         .children(self.render_checks(cx))
@@ -14268,8 +14267,8 @@ impl ThreadView {
                                         )
                                         .children(self.render_request_elicitations(cx))
                                 };
-                                if wide_transcript {
-                                    area.child(workspace_column(v_flex()).min_h_0().map(controls))
+                                if let Some(column) = column {
+                                    area.child(column.map(controls))
                                 } else {
                                     area.map(controls)
                                 }

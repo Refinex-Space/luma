@@ -82,6 +82,8 @@
   "agent_ui_font_family": null,
   // The default font size for agent responses in the agent panel. Falls back to the UI font size if unset.
   "agent_ui_font_size": null,
+  // IDE panel replies inherit an explicit agent_ui_font_size, otherwise use 87.5% of the UI size.
+  "agent_panel_font_size": null,
   // The font family for user messages and code. By default messages use the agent UI font and code uses the buffer font.
   "agent_buffer_font_family": null,
   // The default font size for user messages in the agent panel.
@@ -1240,6 +1242,8 @@
     // Maximum content width in pixels when limit_content_width is enabled.
     // Content will be centered within the panel.
     "max_content_width": 850,
+    // Maximum conversation width in the agent workspace when limit_content_width is enabled.
+    "workspace_content_width": 788,
     // IDE assistance has no default provider. Set default_model explicitly
     // or select a model for an individual feature. Chat models are separate.
     // Additional parameters for language model requests. When making a request to a model, parameters will be taken

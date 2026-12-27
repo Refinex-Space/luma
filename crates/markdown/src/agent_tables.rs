@@ -121,11 +121,7 @@ impl AgentTable {
         Some(lines.join("\n"))
     }
 
-    pub(super) fn total_width(&self, font_size: Pixels) -> Pixels {
-        (0..self.columns.len()).fold(px(2.), |sum, column| sum + self.width(column, font_size))
-    }
-
-    pub(super) fn width(&self, column: usize, font_size: Pixels) -> Pixels {
+    pub(super) fn min_width(&self, column: usize, font_size: Pixels) -> Pixels {
         // Headers are complete by the time CommonMark promotes a paragraph to a table.
         // Later rows may wrap, but cannot move columns while the reply streams.
         let width = self.widths.get(column).copied().unwrap_or(12);

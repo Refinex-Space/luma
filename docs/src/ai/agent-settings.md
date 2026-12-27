@@ -9,6 +9,30 @@ Open {#action agent::OpenSettings} or select **AI** in the Settings Editor. Choo
 
 You can edit the underlying JSON with {#action zed::OpenSettingsFile}. See [All Settings](../reference/all-settings.md) for the settings reference.
 
+## Chat appearance {#chat-appearance}
+
+Open **Chat Appearance** from the agent panel’s **…** menu or go to **Settings → AI → Chat Appearance**.
+
+- **Reply Font** and **Reply Font Size** control the conversation text. **IDE Reply Size** overrides the size in the IDE panel only. With both sizes unset, IDE replies use 87.5% of the interface size (14 px at the default 16 px). The agent workspace uses the interface size.
+- **Message and Code Font** and **Message and Code Size** apply to your input, sent messages and code. By default, messages use the reply font and code uses the editor font.
+- **Limit Content Width** centers conversations. Set **IDE Chat Width** for the IDE panel, including when expanded, and **Agent Workspace Width** for the full-screen workspace. Turn off the limit to fill the available space. Tables expand with the reply and scroll horizontally when their columns need more room.
+- **Agent Panel Flexible Sizing** controls the side panel itself. Turn it off to set a fixed default width. Double-click the panel divider to reset the panel to its default.
+
+Or add this to your settings.json:
+
+```json [settings]
+{
+  "agent_ui_font_size": 16,
+  "agent_panel_font_size": 14,
+  "agent_buffer_font_size": 14,
+  "agent": {
+    "limit_content_width": true,
+    "max_content_width": 850,
+    "workspace_content_width": 1000
+  }
+}
+```
+
 ## Agent Connections {#native-runtimes}
 
 Check Codex, Claude Code and OpenCode under **Agent Connections**. **Test Connection** checks availability and the model catalog without sending a prompt. Finding an executable on `PATH` doesn't establish that the account can use a particular model.

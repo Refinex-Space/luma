@@ -4042,8 +4042,8 @@ impl Element for MarkdownElement {
                                     .grid()
                                     .map(|grid| match grid_columns {
                                         None if agent_table.is_some() => {
-                                            // GPUI's max-content tracks have a zero minimum. They can
-                                            // shrink below fixed cell widths, overlapping hit targets.
+                                            // Min-content keeps each header's minimum width on narrow
+                                            // screens. The flexible tracks share any remaining space.
                                             grid.w_full().grid_cols_min_content(column_count as u16)
                                         }
                                         Some(count) => grid.w_full().grid_cols(count),
@@ -4051,9 +4051,6 @@ impl Element for MarkdownElement {
                                             grid.w_full().grid_cols_min_content(column_count as u16)
                                         }
                                         None => grid.grid_cols_max_content(column_count as u16),
-                                    })
-                                    .when_some(agent_table, |grid, table| {
-                                        grid.max_w(table.total_width(table_font_size))
                                     })
                                     .mb_2()
                                     .border_1()
@@ -4121,8 +4118,7 @@ impl Element for MarkdownElement {
                                 .flex()
                                 .flex_col()
                                 .when_some(agent_table, |cell, table| {
-                                    let width = table.width(col_index, table_font_size);
-                                    cell.w(width).min_w(width).max_w(width)
+                                    cell.min_w(table.min_width(col_index, table_font_size))
                                 })
                                 .h_full()
                                 .when(col_index > 0, |this| this.border_l_1())
@@ -4193,8 +4189,13 @@ impl Element for MarkdownElement {
                                     .flex_col()
                                     .flex_1()
                                     .w_full()
-                                    .when(document_layout || agent_table.is_some(), |content| {
+                                    .when(document_layout, |content| {
                                         content.min_w_0().overflow_hidden()
+                                    })
+                                    .when(agent_table.is_some(), |content| {
+                                        // Ignore the paragraph's unwrapped width during grid
+                                        // measurement, then fill the resolved column for wrapping.
+                                        content.w_0().min_w_full().overflow_hidden()
                                     })
                                     .justify_center()
                                     .text_align(text_align),

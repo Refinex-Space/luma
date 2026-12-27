@@ -209,6 +209,9 @@ pub struct ThemeSettingsContent {
     pub agent_ui_font_family: Option<FontFamilyName>,
     /// The font size for agent responses in the agent panel. Falls back to the UI font size if unset.
     pub agent_ui_font_size: Option<FontSize>,
+    /// Reply text size in the IDE agent panel, in pixels. Inherits an explicit
+    /// agent_ui_font_size, otherwise uses a compact size relative to the UI.
+    pub agent_panel_font_size: Option<FontSize>,
     /// Agent messages inherit the agent UI font and code inherits the buffer font unless overridden here.
     pub agent_buffer_font_family: Option<FontFamilyName>,
     /// The font size for user messages in the agent panel.

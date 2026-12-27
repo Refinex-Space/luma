@@ -214,6 +214,11 @@ pub struct AgentSettingsContent {
     ///
     /// Default: 850
     pub max_content_width: Option<crate::PixelSetting>,
+    /// Maximum width in pixels of the conversation and composer in the
+    /// agent workspace. Disable limit_content_width to use all available space.
+    ///
+    /// Default: 788
+    pub workspace_content_width: Option<crate::PixelSetting>,
     /// Explicit default for IDE assistance. External sessions select their own models.
     pub default_model: Option<LanguageModelSelection>,
     /// Model for Enhance Prompt. No request is made until a model is selected.

@@ -738,6 +738,148 @@ pub(super) fn run(
     if case.starts_with("meter-") {
         return measure_motion(case.ends_with("reduced"), &thread, &mut recording, cx);
     }
+    if matches!(
+        case,
+        "wide-reading" | "mixed-540-reading" | "mixed-320-reading"
+    ) {
+        use gpui::{AppContext as _, Bounds, UpdateGlobal as _, WindowBounds, WindowOptions, size};
+        use settings::{Settings as _, SettingsStore};
+        use theme_settings::ThemeSettings;
+
+        let wide = case == "wide-reading";
+        thread.update(cx, |thread, cx| {
+            thread.set_provisional_title("技术选型".into(), cx);
+            thread.upsert_user_message(
+                acp_v2::UserMessage::new("reading-request").content(vec!["介绍一下项目的技术栈。".into()]),
+                cx,
+            )?;
+            thread.upsert_assistant_message(acp_v2::AgentMessage::new("stack").content(vec![
+                "### 技术栈\n\n桌面应用与命令行共享核心逻辑，界面负责展示项目和运行结果。\n\n| 模块 | 技术选型 |\n| --- | --- |\n| 桌面端 | Tauri 2 + React + TypeScript |\n| 核心引擎 | Rust + Tokio |\n| 本地存储 | SQLite |\n| AI 接口 | MCP / STDIO |\n| 命令行 | 独立 CLI |\n\n后续可以接入更多服务。".into()
+            ]),cx)
+        })?;
+        recording.frame("default", 450, cx)?;
+        handle.update(cx, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.toggle_options_menu(&agent_ui::ToggleOptionsMenu, window, cx)
+            });
+        })?;
+        recording.frame("menu", 200, cx)?;
+        let preferences = super::open_visual_window(
+            cx,
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(930.), px(800.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    settings_ui::SettingsWindow::test_with_workspace(Some(handle), window, cx)
+                })
+            },
+        )?;
+        cx.run_until_parked();
+        // Use the actual menu hit target, with the settings window already
+        // open offscreen so this test never activates a desktop window.
+        cx.simulate_click(
+            handle.into(),
+            point(px(if wide { 1240. } else { 950. }), px(293.)),
+            Modifiers::none(),
+        );
+        let capture_preferences = |name: &str, cx: &mut VisualTestAppContext| -> Result<()> {
+            cx.run_until_parked();
+            cx.advance_clock(Duration::from_millis(300));
+            preferences.update(cx, |_, window, _| window.refresh())?;
+            cx.run_until_parked();
+            cx.capture_screenshot(preferences.into())?
+                .save(output.join(format!("{name}.png")))?;
+            Ok(())
+        };
+        capture_preferences("preferences", cx)?;
+        ensure!(
+            preferences.update(cx, |settings, _, _| settings.chat_appearance_visible())?,
+            "the panel menu did not open chat appearance"
+        );
+        if case == "mixed-540-reading" {
+            let file = paths::settings_file();
+            let home = PathBuf::from(std::env::var_os("HOME").context("fixture home")?);
+            ensure!(
+                home.ends_with("fixture")
+                    && home.starts_with(std::env::temp_dir().canonicalize()?)
+                    && file.starts_with(&home)
+                    && !file.try_exists()?,
+                "reading controls require a fresh isolated settings directory"
+            );
+            fs::create_dir_all(paths::config_dir())?;
+            // The visual fixture normally sets fixed docking only in memory.
+            // Persist it too so the first file-backed edit keeps this panel width.
+            fs::File::create_new(file)?.write_all(
+                br#"{"ui_font_size":16,"buffer_font_size":15,"agent":{"flexible":false}}"#,
+            )?;
+            cx.simulate_click(
+                preferences.into(),
+                point(px(884.), px(276.)),
+                Modifiers::none(),
+            );
+            wait(cx, |cx| {
+                ThemeSettings::get_global(cx).agent_panel_font_size(cx) == px(15.)
+            })
+            .context("the IDE size stepper did not update the live chat")?;
+            let saved: serde_json::Value = serde_json::from_slice(&fs::read(file)?)?;
+            ensure!(
+                saved["agent_panel_font_size"].as_f64() == Some(15.)
+                    && saved["buffer_font_size"].as_f64() == Some(15.)
+                    && saved["agent"]["flexible"] == false
+                    && saved.get("agent_buffer_font_size").is_none(),
+                "the setting did not persist independently"
+            );
+            capture_preferences("preferences-step", cx)?;
+            recording.frame("step", 200, cx)?;
+        }
+        let apply = |limit: bool, cx: &mut VisualTestAppContext| {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |content| {
+                        content.theme.agent_panel_font_size = Some(13_f32.into());
+                        content.theme.agent_ui_font_size = Some(18_f32.into());
+                        content.theme.agent_buffer_font_size = Some(15_f32.into());
+                        let agent = content.agent.get_or_insert_default();
+                        agent.limit_content_width = Some(limit);
+                        agent.max_content_width = Some(settings::PixelSetting(440.));
+                        agent.workspace_content_width = Some(settings::PixelSetting(1000.));
+                    });
+                });
+            });
+            cx.run_until_parked();
+            view.update(cx, |view, cx| view.scroll_to_end(cx));
+        };
+        apply(true, cx);
+        recording.frame("custom", 350, cx)?;
+        ensure!(
+            cx.read(|cx| {
+                let theme = ThemeSettings::get_global(cx);
+                theme.agent_panel_font_size(cx) == px(13.)
+                    && theme.agent_ui_font_size(cx) == px(18.)
+                    && agent_settings::AgentSettings::get_global(cx).content_width(wide)
+                        == Some(px(if wide { 1000. } else { 440. }))
+            }),
+            "chat preferences not applied"
+        );
+        capture_preferences("preferences-custom", cx)?;
+        apply(false, cx);
+        recording.frame("unlimited", 350, cx)?;
+        ensure!(cx.read(|cx| {
+            agent_settings::AgentSettings::get_global(cx)
+                .content_width(wide)
+                .is_none()
+        }));
+        capture_preferences("preferences-unlimited", cx)?;
+        preferences.update(cx, |_, window, _| window.remove_window())?;
+        return Ok(());
+    }
     if case == "group-3" {
         thread.update(cx, |thread, cx| {
             thread.set_provisional_title("订单校验".into(), cx);

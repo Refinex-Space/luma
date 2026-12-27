@@ -3974,7 +3974,10 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
-        self.agent_panel_menu_handle.toggle(window, cx);
+        // A conversation with a fork action reads the panel's current worktree
+        // while building the menu. Release the action handler's lease first.
+        let handle = self.agent_panel_menu_handle.clone();
+        window.defer(cx, move |window, cx| handle.toggle(window, cx));
     }
 
     pub fn toggle_new_thread_menu(
@@ -4015,15 +4018,24 @@ impl AgentPanel {
         match self.visible_font_size() {
             WhichFontSize::AgentFont => {
                 if persist {
+                    let in_panel = !self.agent_workspace_active;
                     update_settings_file(self.fs.clone(), cx, move |settings, cx| {
                         let agent_ui_font_size =
                             ThemeSettings::get_global(cx).agent_ui_font_size(cx) + delta;
                         let agent_buffer_font_size =
                             ThemeSettings::get_global(cx).agent_buffer_font_size(cx) + delta;
 
-                        let _ = settings.theme.agent_ui_font_size.insert(
-                            f32::from(theme_settings::clamp_font_size(agent_ui_font_size)).into(),
-                        );
+                        if in_panel {
+                            let size =
+                                ThemeSettings::get_global(cx).agent_panel_font_size(cx) + delta;
+                            settings.theme.agent_panel_font_size =
+                                Some(f32::from(theme_settings::clamp_font_size(size)).into());
+                        } else {
+                            settings.theme.agent_ui_font_size = Some(
+                                f32::from(theme_settings::clamp_font_size(agent_ui_font_size))
+                                    .into(),
+                            );
+                        }
                         let _ = settings.theme.agent_buffer_font_size.insert(
                             f32::from(theme_settings::clamp_font_size(agent_buffer_font_size))
                                 .into(),
@@ -4053,8 +4065,13 @@ impl AgentPanel {
         match self.visible_font_size() {
             WhichFontSize::AgentFont => {
                 if action.persist {
+                    let in_panel = !self.agent_workspace_active;
                     update_settings_file(self.fs.clone(), cx, move |settings, _| {
-                        settings.theme.agent_ui_font_size = None;
+                        if in_panel {
+                            settings.theme.agent_panel_font_size = None;
+                        } else {
+                            settings.theme.agent_ui_font_size = None;
+                        }
                         settings.theme.agent_buffer_font_size = None;
                     });
                 } else {
@@ -6705,6 +6722,16 @@ impl AgentPanel {
                         }
 
                         menu = menu
+                            .when(!showing_terminal, |menu| {
+                                menu.action_with_icon(
+                                    ui::t("Chat Appearance"),
+                                    IconName::FontSize,
+                                    Box::new(zed_actions::OpenSettingsAt {
+                                        path: agent_settings::CHAT_APPEARANCE_SETTINGS_PATH.into(),
+                                        target: Some(zed_actions::OpenSettingsAtTarget::User),
+                                    }),
+                                )
+                            })
                             .action_with_icon(
                                 ui::t("Settings"),
                                 IconName::Settings,
@@ -10163,6 +10190,93 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn chat_workspace_width_can_grow_or_fill_without_changing_the_panel(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        open_external_fixture(&panel, &mut cx);
+        cx.simulate_resize(size(px(1920.), px(900.)));
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx)
+        });
+        cx.run_until_parked();
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("thread")
+        });
+        let thread = view.read_with(&cx, |view, _| view.thread.clone());
+        thread.update(&mut cx, |thread, cx| {
+            thread
+                .upsert_local_user_message(
+                    acp_thread::ClientUserMessageId::new(),
+                    vec!["Check the total".into()],
+                    cx,
+                )
+                .expect("message");
+        });
+        for width in [Some(1060.), Some(520.), None] {
+            cx.update(|window, cx| {
+                let mut settings = AgentSettings::get_global(cx).clone();
+                settings.max_content_width = width.map(|_| px(680.));
+                settings.workspace_content_width = px(width.unwrap_or(788.));
+                AgentSettings::override_global(settings, cx);
+                window.refresh();
+            });
+            cx.run_until_parked();
+            let viewport = view.read_with(&cx, |view, _| view.list_state.viewport_bounds());
+            let composer = cx.debug_bounds("agent-composer").expect("composer");
+            let message = cx.debug_bounds("user-message-row-0").expect("message");
+            let target = width.map(px).unwrap_or(viewport.size.width);
+            assert!(
+                (composer.size.width - target).abs() < px(2.),
+                "{composer:?} - {target:?}"
+            );
+            assert!(
+                (message.size.width - target).abs() < px(2.),
+                "{message:?} - {target:?}"
+            );
+            assert!((composer.center().x - viewport.center().x).abs() < px(2.));
+            assert!((message.center().x - composer.center().x).abs() < px(2.));
+        }
+    }
+
+    #[gpui::test]
+    async fn chat_panel_font_inherits_overrides_and_keeps_workspace_zoom(cx: &mut TestAppContext) {
+        let (_panel, mut cx) = setup_panel(cx).await;
+        for (workspace, panel, expected) in [
+            (None, None, 14.),
+            (Some(18.), None, 18.),
+            (Some(18.), Some(13.), 13.),
+            (None, Some(15.), 15.),
+        ] {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |content| {
+                        content.theme.ui_font_size = Some(16_f32.into());
+                        content.theme.agent_ui_font_size = workspace.map(settings::FontSize);
+                        content.theme.agent_panel_font_size = panel.map(settings::FontSize);
+                    });
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let fonts = ThemeSettings::get_global(cx);
+                assert_eq!(fonts.agent_panel_font_size(cx), px(expected));
+                assert_eq!(fonts.agent_ui_font_size(cx), px(workspace.unwrap_or(16.)));
+                theme_settings::adjust_agent_ui_font_size(cx, |size| size + px(1.));
+                assert_eq!(
+                    ThemeSettings::get_global(cx).agent_panel_font_size(cx),
+                    px(expected + 1.)
+                );
+                theme_settings::reset_agent_ui_font_size(cx);
+                assert_eq!(
+                    ThemeSettings::get_global(cx).agent_panel_font_size(cx),
+                    px(expected)
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     async fn test_agent_workspace_centered_composer_and_editor_round_trip(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
         open_external_fixture(&panel, &mut cx);
@@ -13243,6 +13357,7 @@ fn main() -> io::Result<()> {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("MENU_ITEM-Settings").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Chat Appearance").is_some());
         for label in [
             "MENU_ITEM-Skills",
             "MENU_ITEM-Profiles",

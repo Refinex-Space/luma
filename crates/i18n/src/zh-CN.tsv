@@ -183,6 +183,7 @@ Agent Review	智能体审阅
 Agent Servers	智能体服务器
 Agent Setup	配置智能体
 Agent Update Available	智能体有可用更新
+Agent Workspace Width	智能体工作台宽度
 Agent access can be requested again	已恢复智能体请求，后续操作将重新核验
 Agent access · Includes data	智能体权限 · 包含业务数据
 Agent access · Metadata only	智能体权限 · 仅元数据
@@ -279,6 +280,7 @@ Append entry	追加条目
 Append this issue and its code to a draft for review	将此问题及其代码附加到草稿，以供审阅
 Append value	追加值
 Application menu	应用菜单
+Applies to the agent workspace and panel unless the IDE has its own size.	用于智能体工作台和未单独设置字号的 IDE 面板。
 Apply	应用
 Apply Quick Fix	应用快速修复
 Apply changes	应用更改
@@ -428,6 +430,7 @@ Business	企业版
 Busy	忙碌
 But first, to access models on AWS, you need to:	要访问 AWS 模型，请先完成以下步骤。
 Button Layout	按钮布局
+By default, messages use the reply font and code uses the editor font.	默认情况下，消息使用回复字体，代码使用编辑器字体。
 C support is built-in to Luma!	Luma 已内置 C 语言支持！
 C++ support is built-in to Luma!	Luma 已内置 C++ 支持！
 CA certificate	CA 证书
@@ -502,6 +505,7 @@ Categories	分类
 Caution	注意
 Center	居中
 Center on Match	居中显示匹配项
+Center the conversation. Turn off to fill the available width.	将对话居中显示。关闭后铺满可用宽度。
 Centered Layout Left Padding	居中布局左边距
 Centered Layout Right Padding	居中布局右边距
 Change Actions	更改操作
@@ -527,6 +531,7 @@ Channels	频道
 Character counts at which to show wrap guides in the editor.	指定在编辑器的哪些字符列显示换行参考线。
 Character counts at which to show wrap guides.	指定在哪些字符列显示换行参考线。
 Character set	字符集
+Chat Appearance	对话外观
 Chat about anything with no tools.	不使用工具的自由对话。
 Chat about your codebase.	讨论你的代码库。
 Check OpenSSH, the trusted host key, SSH agent and database port	请检查 OpenSSH、受信任的主机密钥、SSH 代理和数据库端口
@@ -825,6 +830,7 @@ Continue Thread	继续执行线程
 Continue the conversation, @ to include files	继续对话，@ 引用文件
 Continue the conversation, @ to include files, / for commands	继续对话，@ 引用文件，/ 使用命令
 Continue this interactive rebase?	继续本次交互式变基？
+Conversation Width	对话宽度
 Conversation authorization	对话授权
 Conversation changes	会话更改
 Copied	已复制
@@ -889,6 +895,7 @@ Disabled · Plain TCP	关闭 · 普通 TCP
 Discard the resolutions and return to the original commit.	将丢弃本次冲突解决结果并回到原始提交。
 Disk	磁盘
 Do Not Ignore Whitespace	保留空白
+Docked Panel	停靠面板
 Document exceeds the preview limit. Copy is disabled.	文档超出预览上限，已禁用复制。
 Document source is unavailable	无法获取文档原文
 Documents	文档
@@ -978,6 +985,8 @@ Focus conversation	专注会话
 Focus this pane	聚焦此栏
 Fold into the previous commit	合并到前一个提交
 Folder exceeds 250,000 entries. Partial listing is read-only.	目录超过 25 万项。当前仅列出部分内容，已切换至只读。
+Font size for the input, your messages and code blocks.	用于输入框、你发送的消息和代码块。
+Fonts, text sizes and conversation width.	设置对话字体、字号和阅读宽度。
 Foreign key	外键
 Foreign keys require other tables or form a cycle. No SQL file was created.	外键依赖未包含的表或存在循环依赖，未生成 SQL 文件。
 Git could not complete the rebase. Check repository status.	Git 未能完成变基，请检查仓库状态。
@@ -994,6 +1003,8 @@ I accept connecting without certificate verification	我接受不验证服务器
 I accept sending credentials and data in plaintext	我接受凭据和数据可能以明文传输的风险
 I accept skipping hostname verification	我接受不验证服务器主机名的风险
 I accept that TLS may fall back to plaintext	我接受 TLS 不可用时使用明文连接
+IDE Chat Width	IDE 对话宽度
+IDE Reply Size	IDE 面板回复字号
 Identity	身份
 Ignore All Whitespace	忽略全部空白
 Ignore Leading and Trailing Whitespace	忽略行首和行尾空白
@@ -1061,9 +1072,13 @@ Match	匹配
 Match all conditions	满足所有条件
 Match phrase	短语匹配
 Maximize Editor	放大编辑器
+Maximum reading width in the IDE panel, including when expanded. Minimum 320 px.	IDE 面板及其放大视图中的最大阅读宽度，最小为 320 像素。
+Maximum width of messages and the input in the full-screen agent workspace. Minimum 320 px.	全屏智能体工作台中消息与输入框的最大宽度，最小为 320 像素。
 Memory	内存
 Merge Base	合并基点
 Merge cancelled. Your draft is still open.	合并已取消，草稿仍保留在当前标签页。
+Message and Code Font	输入与代码字体
+Message and Code Size	输入与代码字号
 Missing	缺失
 Modify column	修改列
 Modify table	修改表
@@ -1117,6 +1132,7 @@ On failure, restore the unchanged previous version, reload it and check again.	�
 On update	更新时
 One-way sync · Destination-only files are kept.	单向同步 · 保留仅在目标中存在的文件
 Only InnoDB tables can be dumped consistently	仅支持对 InnoDB 表进行一致性转储
+Only affects replies in the IDE panel. Defaults to a compact size unless you set the reply size.	只影响 IDE 面板中的回复。未指定回复字号时使用较小的默认字号。
 Only changes tracked in this conversation are shown. They may include manual edits.	仅显示此会话跟踪的更改，可能包含手动编辑。
 Only lossless type widening is supported	仅支持可无损扩大的列类型
 Only read-only results can be exported in full	仅只读结果支持全量导出
@@ -1317,11 +1333,14 @@ Remove from Changelist	移出变更列表
 Rename Changelist…	重命名变更列表…
 Replace conflict markers in the open file. Review the result, then save and stage it separately.	将替换当前文件中的冲突标记。请检查合并结果，再保存并暂存文件。
 Replace this file and verify its contents. Reload and rollback require separate approval.	替换文件并核验内容。重载和回退需另行审批。
+Reply Font	回复字体
+Reply Font Size	回复字号
 Repository, author, subject or hash…	仓库、作者、提交标题或哈希…
 Repository-relative file or folder…	仓库内的文件或目录…
 Requires a trusted local repository with write access.	仅支持可信且可写的本地仓库。
 Reset Conflict	重置当前冲突
 Reset columns	重置列
+Resize the side panel with the window. Turn off to choose a fixed default width.	侧栏宽度随窗口调整。关闭后可设置固定的默认宽度。
 Resolve Conflicts…	解决冲突…
 Resolve all conflicts before applying.	请先解决所有冲突。
 Resolve and stage the conflicts, then right-click a log entry to continue or abort.	解决冲突并暂存后，右键单击日志中的提交以继续或中止。
@@ -3028,6 +3047,7 @@ Update staged files	更新暂存文件
 Update the index	更新暂存区
 Use an absolute Linux path without traversal or controls.	请使用 Linux 绝对路径，不能包含目录跳转或控制字符。
 Use local time for timestamps without a time zone.	无时区的时间戳按本地时间处理。
+Uses the interface font by default.	默认使用界面字体。
 Verified servers	已验证服务器
 Verify and authorize	验证并授权
 Verify the SSH identity before granting access.	请先验证 SSH 身份，再授权。
