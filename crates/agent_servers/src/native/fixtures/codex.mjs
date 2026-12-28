@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
 import { appendFileSync, readFileSync } from "node:fs";
+import { win32 } from "node:path";
 import { createInterface } from "node:readline";
 
 const scenario = process.argv[2];
-const cwd = process.cwd();
+const cwd = scenario === "windows-cwd" ? process.argv[3] : process.cwd();
+function checkDirectory(directory) {
+  if (scenario === "windows-cwd") {
+    assert.equal(win32.toNamespacedPath(directory), win32.toNamespacedPath(cwd));
+  } else {
+    assert.equal(directory, cwd);
+  }
+}
 const send = value => process.stdout.write(JSON.stringify(value) + "\n");
 let initialized = false;
 let accountReads = 0;
@@ -74,7 +82,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       });
       break;
     case "skills/list":
-      assert.deepEqual(params.cwds, [cwd]);
+      assert(Array.isArray(params.cwds) && params.cwds.length === 1);
+      checkDirectory(params.cwds[0]);
       reply({ data: [{ cwd, skills:[
         { name:"review", description:"Review a diff", enabled:true, path:cwd+"/review/SKILL.md" },
         { name:"hidden", description:"Disabled", enabled:false, path:cwd+"/hidden/SKILL.md" }
@@ -121,6 +130,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "thread/list":
       assert.equal(params.currentAccountOnly,true);
+      if (scenario === "windows-cwd") assert.equal(params.cwd, cwd);
       assert.deepEqual(params.includedThreadIds,["thread-1"]);
       reply({data:scenario==="foreign-account"?[]:[{id:"thread-1",cwd,modelProvider:"openai"}]});
       break;
@@ -165,7 +175,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         assert.equal(params.excludeTurns, true);
         assert.equal(params.dynamicTools, undefined);
       }
-      assert.equal(params.cwd, cwd);
+      checkDirectory(params.cwd);
       assert.equal(params.approvalPolicy, "on-request");
       assert.equal(params.sandbox, "read-only");
       if (scenario.startsWith("restore-")) {

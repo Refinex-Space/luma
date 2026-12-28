@@ -94,6 +94,43 @@ fn codex_checks_authentication_workspace_provider_and_replay() -> Result<()> {
 }
 
 #[test]
+fn windows_codex_uses_the_same_directory_for_skills_and_thread_history() -> Result<()> {
+    smol::block_on(async {
+        for (canonical, reported, resume, fork) in [
+            (
+                r"\\?\C:\工作区\My Project",
+                r"C:\工作区\My Project",
+                false,
+                false,
+            ),
+            (r"\\?\D:\dev\agent", r"D:\dev\agent", true, false),
+            (
+                r"\\?\UNC\host\share\project",
+                r"\\host\share\project",
+                true,
+                true,
+            ),
+        ] {
+            let mut launch = launch("windows-cwd")?;
+            launch.cwd = canonical.into();
+            launch.command.arg(reported);
+            let (_driver, info) = runtime::Driver::open(
+                NativeProvider::Codex,
+                launch,
+                resume.then(|| "thread-1".to_owned()),
+                fork,
+                "1.0".to_owned(),
+                false,
+            )
+            .await?;
+            assert_eq!(info.session_id, if fork { "fork-2" } else { "thread-1" });
+            assert!(info.commands.iter().any(|command| command.name == "review"));
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn login_does_not_request_session_capabilities() -> Result<()> {
     smol::block_on(async {
         let mut wire = wire::Wire::spawn(launch("login-only")?)?;

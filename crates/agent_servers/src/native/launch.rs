@@ -206,6 +206,27 @@ pub(super) struct Launch {
     pub module: Option<tempfile::NamedTempFile>,
 }
 
+impl Launch {
+    /// Codex and Node return ordinary drive and UNC paths even when started
+    /// with an extended-length path. Keep the same spelling for every RPC,
+    /// including exact-match history filters and later settings notifications.
+    pub(super) fn protocol_cwd(&self) -> PathBuf {
+        if let Some(path) = self
+            .cwd
+            .to_str()
+            .and_then(|path| path.strip_prefix(r"\\?\"))
+        {
+            if let Some(share) = path.strip_prefix(r"UNC\") {
+                return PathBuf::from(format!(r"\\{share}"));
+            }
+            if matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+                return PathBuf::from(path);
+            }
+        }
+        self.cwd.clone()
+    }
+}
+
 pub(super) async fn open(
     provider: NativeProvider,
     project: &Entity<Project>,
@@ -710,18 +731,69 @@ fn search_path(cwd: Option<&Path>) -> Result<OsString> {
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
     ]);
-    Ok(env::join_paths(paths.filter(|path| {
-        path.is_absolute()
-            && path
-                .canonicalize()
-                .is_ok_and(|entry| !cwd.is_some_and(|cwd| entry.starts_with(cwd)))
-    }))?)
+    Ok(env::join_paths(
+        paths.filter(|path| allowed_search_directory(path, cwd)),
+    )?)
+}
+
+fn allowed_search_directory(path: &Path, cwd: Option<&Path>) -> bool {
+    path.is_absolute()
+        && path
+            .canonicalize()
+            .is_ok_and(|entry| !cwd.is_some_and(|cwd| entry.starts_with(cwd)))
 }
 
 fn resolve(name: &str, path: &OsStr, cwd: Option<&Path>) -> Result<PathBuf> {
+    if cfg!(windows) {
+        return resolve_windows(
+            name,
+            path,
+            cwd,
+            env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
+            env::var_os("APPDATA").as_deref().map(Path::new),
+        );
+    }
     let binary = which::which_in(name, Some(path), cwd.unwrap_or_else(|| paths::home_dir()))
         .with_context(|| format!("Install {name} and make it available on PATH"))?;
-    resolve_installed_program(name, binary, cwd, cfg!(windows))
+    resolve_installed_program(name, binary, cwd, false)
+}
+
+fn resolve_windows(
+    name: &str,
+    path: &OsStr,
+    cwd: Option<&Path>,
+    local: Option<&Path>,
+    roaming: Option<&Path>,
+) -> Result<PathBuf> {
+    // A running desktop may not have inherited an installer's PATH update.
+    // Search the user install locations last, without changing the child's PATH.
+    let standalone = local
+        .filter(|_| name == "codex")
+        .map(|root| root.join("Programs/OpenAI/Codex/bin"));
+    let npm = roaming.map(|root| root.join("npm"));
+    let defaults = standalone
+        .into_iter()
+        .chain(npm)
+        .filter(|path| allowed_search_directory(path, cwd));
+    let mut failure = None;
+    for directory in env::split_paths(path).chain(defaults) {
+        if !directory.is_absolute() {
+            continue;
+        }
+        for extension in ["exe", "cmd", "ps1"] {
+            let candidate = directory.join(format!("{name}.{extension}"));
+            if !candidate.is_file() {
+                continue;
+            }
+            match resolve_installed_program(name, candidate, cwd, true) {
+                Ok(program) => return Ok(program),
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+    }
+    Err(failure.unwrap_or_else(|| anyhow!("Install {name} and make it available on PATH")))
 }
 
 fn resolve_installed_program(
@@ -819,7 +891,16 @@ fn windows_npm_executable(name: &str, shim: &Path, cwd: Option<&Path>) -> Option
         if target["name"] != package || target["version"] != version {
             return None;
         }
-        platform.join("vendor").join(triple).join("bin/codex.exe")
+        let vendor = platform.join("vendor").join(triple);
+        let binary = vendor.join("bin").join("codex.exe");
+        // Older platform packages used codex/ instead. A broken or invalid
+        // current entry must still fail the checks below.
+        match binary.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                vendor.join("codex").join("codex.exe")
+            }
+            _ => binary,
+        }
     } else {
         folder.join(entry)
     };
@@ -962,13 +1043,21 @@ pub(super) fn prepare(
             command.env("LUMA_OPENCODE_CLIENT_VERSION", version);
         }
     }
-    Ok(Launch {
+    let launch = Launch {
         executor,
         command,
         cwd,
         executable,
         module,
-    })
+    };
+    // A name ending in a dot or space can denote a different directory
+    // outside the verbatim namespace. Verify only our own trusted root.
+    #[cfg(windows)]
+    ensure!(
+        launch.protocol_cwd().canonicalize()? == launch.cwd,
+        "Native runtime cannot represent this project directory"
+    );
+    Ok(launch)
 }
 
 pub(super) fn login(
@@ -1147,7 +1236,8 @@ mod tests {
         let temporary = tempfile::tempdir()?;
         let root = temporary.path().canonicalize()?;
         let cwd = root.join("project");
-        let tools = root.join("npm 工具 & scripts");
+        let roaming = root.join("npm 工具 & scripts");
+        let tools = roaming.join("npm");
         let modules = tools.join("node_modules");
         let package = modules.join("@openai/codex");
         std::fs::create_dir(&cwd)?;
@@ -1160,30 +1250,94 @@ mod tests {
             ("x64", "x86_64-pc-windows-msvc")
         };
         let dependency = format!("@openai/codex-win32-{arch}");
-        let version = format!("0.179.0-win32-{arch}");
         let platform = modules.join(&dependency);
         let binary = platform.join("vendor").join(triple).join("bin/codex.exe");
         std::fs::create_dir_all(binary.parent().context("package folder")?)?;
         std::fs::write(&binary, b"MZ fixture")?;
-        std::fs::write(
-            package.join("package.json"),
-            serde_json::json!({
-                "name":"@openai/codex","version":"0.179.0","bin":{"codex":"bin/codex.js"},
-                "optionalDependencies":{(dependency):format!("npm:@openai/codex@{version}")}
-            })
-            .to_string(),
-        )?;
-        let resolve = || resolve_installed_program("codex", shim.clone(), Some(&cwd), true);
+        let resolve = || resolve_windows("codex", OsStr::new(""), Some(&cwd), None, Some(&roaming));
         let manifest = platform.join("package.json");
+        let install = |release: &str| -> Result<()> {
+            let version = format!("{release}-win32-{arch}");
+            std::fs::write(
+                package.join("package.json"),
+                serde_json::json!({
+                    "name":"@openai/codex","version":release,"bin":{"codex":"bin/codex.js"},
+                    "optionalDependencies":{(&dependency):format!("npm:@openai/codex@{version}")}
+                })
+                .to_string(),
+            )?;
+            assert!(resolve().is_err());
+            std::fs::write(
+                &manifest,
+                serde_json::json!({"name":"@openai/codex","version":version}).to_string(),
+            )?;
+            Ok(())
+        };
         std::fs::write(&manifest, br#"{"name":"@openai/codex","version":"old"}"#)?;
-        assert!(resolve().is_err());
-        std::fs::write(
-            &manifest,
-            serde_json::json!({"name":"@openai/codex","version":version}).to_string(),
-        )?;
+        install("0.179.0")?;
         assert_eq!(resolve()?, binary.canonicalize()?);
         std::fs::write(&binary, b"@echo off")?;
         assert!(resolve().is_err());
+
+        let legacy = platform.join("vendor").join(triple).join("codex/codex.exe");
+        std::fs::create_dir_all(legacy.parent().context("legacy package folder")?)?;
+        std::fs::write(&legacy, b"MZ fixture")?;
+        assert!(resolve().is_err());
+        std::fs::remove_file(&binary)?;
+        install("0.120.0")?;
+        assert_eq!(resolve()?, legacy.canonicalize()?);
+        Ok(())
+    }
+
+    #[test]
+    fn windows_codex_discovery_preserves_path_priority_and_ignores_unsafe_candidates() -> Result<()>
+    {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().canonicalize()?;
+        let project = root.join("project");
+        let tools = root.join("Tools & CLI");
+        let local = root.join("Local Data");
+        let standalone = local.join("Programs/OpenAI/Codex/bin");
+        for directory in [&project, &tools, &standalone] {
+            std::fs::create_dir_all(directory)?;
+        }
+        let path = env::join_paths([&project, &tools])?;
+        let resolve = || resolve_windows("codex", &path, Some(&project), Some(&local), None);
+        std::fs::write(project.join("codex.exe"), b"MZ project")?;
+        std::fs::write(tools.join("codex.cmd"), b"@echo off")?;
+        assert!(resolve().is_err());
+        let installed = standalone.join("codex.exe");
+        std::fs::write(&installed, b"MZ installed")?;
+        assert_eq!(resolve()?, installed.canonicalize()?);
+        let preferred = tools.join("codex.exe");
+        std::fs::write(&preferred, b"MZ preferred")?;
+        assert_eq!(resolve()?, preferred.canonicalize()?);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn windows_install_directory_cannot_delegate_executable_selection_to_the_project() -> Result<()>
+    {
+        use std::os::unix::fs::symlink;
+        let temporary = tempfile::tempdir()?;
+        let roaming = temporary.path().canonicalize()?;
+        let project = roaming.join("project");
+        std::fs::create_dir(&project)?;
+        let outside = roaming.join("outside.exe");
+        std::fs::write(&outside, b"MZ fixture")?;
+        symlink(&project, roaming.join("npm"))?;
+        symlink(outside, project.join("codex.exe"))?;
+        assert!(
+            resolve_windows(
+                "codex",
+                OsStr::new(""),
+                Some(&project),
+                None,
+                Some(&roaming)
+            )
+            .is_err()
+        );
         Ok(())
     }
 

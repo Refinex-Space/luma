@@ -183,7 +183,7 @@ impl Driver {
         version: String,
         prompt_suggestions: bool,
     ) -> Result<(Self, SessionInfo)> {
-        let cwd = launch.cwd.clone();
+        let cwd = launch.protocol_cwd();
         let executable = launch.executable.clone();
         let setting = |name: &str| {
             launch
