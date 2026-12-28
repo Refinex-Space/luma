@@ -697,28 +697,15 @@ impl KeymapEditor {
         let action_query = self.current_action_query(cx);
         let keystroke_query = self.current_keystroke_query(cx);
         let exact_match = self.search_mode.exact_match();
-        let os = cx.platform_info().os;
-
+        let by_keystroke = matches!(self.search_mode, SearchMode::KeyStroke { .. });
         let timer = cx.background_executor().timer(Duration::from_secs(1));
-        self.search_query_debounce = Some(cx.background_spawn({
-            let action_query = action_query.clone();
-            let keystroke_query = keystroke_query.clone();
-            async move {
-                timer.await;
-
-                let keystroke_query = keystroke_query
-                    .into_iter()
-                    .map(|keystroke| keystroke.inner().unparse(os))
-                    .collect::<Vec<String>>()
-                    .join(" ");
-
-                telemetry::event!(
-                    "Keystroke Search Completed",
-                    action_query = action_query,
-                    keystroke_query = keystroke_query,
-                    keystroke_exact_match = exact_match
-                )
-            }
+        self.search_query_debounce = Some(cx.background_spawn(async move {
+            timer.await;
+            telemetry::event!(
+                "Keystroke Search Completed",
+                by_keystroke,
+                keystroke_exact_match = exact_match
+            );
         }));
         cx.spawn(async move |this, cx| {
             Self::update_matches(this.clone(), action_query, keystroke_query, cx).await?;
@@ -1360,25 +1347,10 @@ impl KeymapEditor {
         let keybind = keybind.clone();
         let keymap_editor = cx.entity();
 
-        let keystroke = keybind.keystroke_text().cloned().unwrap_or_default();
-        let arguments = keybind
-            .action()
-            .arguments
-            .as_ref()
-            .map(|arguments| arguments.text.clone());
-        let context = keybind
-            .context()
-            .map(|context| context.local_str().unwrap_or("global"));
-        let action = keybind.action().name;
-        let source = keybind.keybind_source().map(|source| source.name());
-
         telemetry::event!(
             "Edit Keybinding Modal Opened",
-            keystroke = keystroke,
-            action = action,
-            source = source,
-            context = context,
-            arguments = arguments,
+            create,
+            source = keybind.keybind_source().as_ref().map(KeybindSource::name),
         );
 
         let temp_dir = self.action_args_temp_dir.as_ref().map(|dir| dir.path());
@@ -1507,7 +1479,7 @@ impl KeymapEditor {
             return;
         };
 
-        telemetry::event!("Keybinding Context Copied", context = context);
+        telemetry::event!("Keybinding Context Copied");
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(context));
     }
 
@@ -1524,7 +1496,7 @@ impl KeymapEditor {
             return;
         };
 
-        telemetry::event!("Keybinding Action Copied", action = action);
+        telemetry::event!("Keybinding Action Copied");
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(action));
     }
 
@@ -3712,8 +3684,6 @@ async fn save_keybinding_update(
         }
     };
 
-    let (new_keybinding, removed_keybinding, source) = operation.generate_telemetry(os);
-
     let updated_keymap_contents = settings::KeymapFile::update_keybinding(
         operation,
         keymap_contents,
@@ -3722,7 +3692,9 @@ async fn save_keybinding_update(
         deprecated_aliases,
         os,
     )
-    .map_err(|err| err.context("Could not save updated keybinding"))?;
+    .context(ui::t(
+        "Could not save the shortcut. Check the keymap and reopen the binding.",
+    ))?;
     fs.write(
         paths::keymap_file().as_path(),
         updated_keymap_contents.as_bytes(),
@@ -3732,9 +3704,8 @@ async fn save_keybinding_update(
 
     telemetry::event!(
         "Keybinding Updated",
-        new_keybinding = new_keybinding,
-        removed_keybinding = removed_keybinding,
-        source = source
+        create,
+        source = existing.keybind_source().as_ref().map(KeybindSource::name)
     );
     Ok(())
 }
@@ -3768,7 +3739,6 @@ async fn remove_keybinding(
         target_keybind_source: existing.keybind_source().unwrap_or(KeybindSource::User),
     };
 
-    let (new_keybinding, removed_keybinding, source) = operation.generate_telemetry(os);
     let updated_keymap_contents = settings::KeymapFile::update_keybinding(
         operation,
         keymap_contents,
@@ -3777,7 +3747,9 @@ async fn remove_keybinding(
         deprecated_aliases,
         os,
     )
-    .context("Failed to update keybinding")?;
+    .context(ui::t(
+        "Could not remove the shortcut. Check the keymap and reopen the binding.",
+    ))?;
     fs.write(
         paths::keymap_file().as_path(),
         updated_keymap_contents.as_bytes(),
@@ -3787,9 +3759,7 @@ async fn remove_keybinding(
 
     telemetry::event!(
         "Keybinding Removed",
-        new_keybinding = new_keybinding,
-        removed_keybinding = removed_keybinding,
-        source = source
+        source = existing.keybind_source().as_ref().map(KeybindSource::name)
     );
     Ok(())
 }
@@ -4272,6 +4242,82 @@ mod tests {
         keymap_editor.read_with(&cx, |editor, _| {
             assert_eq!(visible_rows_for_action(editor, "zed::OpenKeymap").len(), 2);
         });
+    }
+
+    #[gpui::test]
+    async fn keymap_editor_never_resurrects_a_stale_binding(cx: &mut TestAppContext) {
+        let initial = r#"[{
+            "context": "Editor",
+            "bindings": {"ctrl-f11": ["zed::OpenBrowser", {"url":"synthetic-argument"}]}
+        }]"#;
+        let (fs, editor, mut view) = setup_keymap_editor(cx, initial).await;
+        let path = paths::keymap_file().as_path();
+        let original_writes = fs.write_count_for_path(path);
+        let (binding, mapper, aliases, os, workspace) =
+            editor.update_in(&mut view, |editor, window, cx| {
+                editor.selected_index = visible_rows_for_action(editor, "zed::OpenBrowser")
+                    .first()
+                    .copied();
+                let binding = editor
+                    .selected_binding()
+                    .expect("mapped browser action")
+                    .clone();
+                editor.edit_binding(&EditBinding, window, cx);
+                (
+                    binding,
+                    cx.keyboard_mapper().clone(),
+                    cx.deprecated_actions_to_preferred_actions().clone(),
+                    cx.platform_info().os,
+                    editor.workspace.clone(),
+                )
+            });
+        view.run_until_parked();
+        let modal = workspace
+            .read_with(&view, |workspace, cx| {
+                workspace.active_modal::<KeybindingEditorModal>(cx)
+            })
+            .expect("live workspace")
+            .expect("edit dialog");
+        modal.update_in(&mut view, |modal, window, cx| {
+            modal.cancel(&menu::Cancel, window, cx)
+        });
+        view.run_until_parked();
+        assert_eq!(fs.write_count_for_path(path), original_writes);
+        assert_eq!(fs.load(path).await.expect("unchanged"), initial);
+
+        let filesystem: Arc<dyn Fs> = fs.clone();
+        let mapping = binding.get_action_mapping().expect("existing mapping");
+        for current in [
+            "[]".to_owned(),
+            initial.replace("synthetic-argument", "other"),
+            initial.replace("bindings", "unbind"),
+            initial.replace("ctrl-f11", "ctrl-f9"),
+        ] {
+            fs.write(path, current.as_bytes())
+                .await
+                .expect("external edit");
+            let writes = fs.write_count_for_path(path);
+            let error = save_keybinding_update(
+                false,
+                binding.clone(),
+                &mapping,
+                Some(r#"{"url":"new-argument"}"#),
+                &filesystem,
+                mapper.as_ref(),
+                &aliases,
+                os,
+            )
+            .await
+            .expect_err("stale replacement");
+            assert!(!format!("{error:#}").contains("argument"));
+            assert!(
+                remove_keybinding(binding.clone(), &filesystem, mapper.as_ref(), &aliases, os)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs.write_count_for_path(path), writes);
+            assert_eq!(fs.load(path).await.expect("preserved"), current);
+        }
     }
 
     #[gpui::test]

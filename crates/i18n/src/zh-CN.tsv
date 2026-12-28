@@ -8397,3 +8397,5 @@ Language service unavailable	语言服务不可用
 Not all implementations could be resolved	部分实现无法解析
 Call target could not be resolved	无法解析调用目标
 Value crosses an unresolved boundary	值流经过无法解析的边界
+Could not save the shortcut. Check the keymap and reopen the binding.	无法保存快捷键。请检查键位配置，再重新打开该绑定。
+Could not remove the shortcut. Check the keymap and reopen the binding.	无法删除快捷键。请检查键位配置，再重新打开该绑定。
