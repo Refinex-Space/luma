@@ -50,6 +50,7 @@ struct Scan {
     bindings: Vec<Binding>,
     catalog: packages::Catalog,
     registrations: Vec<OpenLspBufferHandle>,
+    _pending_documents: Vec<Entity<Buffer>>,
     dispatches: Vec<Dispatch>,
     implementations: BTreeMap<(usize, usize, usize), Vec<(ProjectPath, wire::Target)>>,
     visited: Vec<Query>,
@@ -201,9 +202,11 @@ impl Project {
                     // even if the picker has not dropped the result yet.
                     let cancelled = access.guard.cancelled();
                     let handles = scan.registrations;
-                    registrations = Some(cx.foreground_executor().spawn(async move {
+                    registrations = Some(cx.spawn(async move |cx| {
                         cancelled.await;
-                        drop(handles);
+                        // GPUI drains entity release observers at the end of an
+                        // update. An idle editor may not produce a next event.
+                        cx.update(|_| drop(handles));
                     }));
                 }
             }
@@ -283,14 +286,34 @@ impl Access {
         let (server, servers) = link.unzip();
         let scan = server.and_then(|server| {
             let snapshot = project.worktree_for_id(tree, cx)?.read(cx).snapshot();
+            let store = project.lsp_store();
+            let mut pending_documents = Vec::new();
+            let mut remaining = BYTES.saturating_sub(bytes);
             let opened = project
                 .opened_buffers(cx)
                 .into_iter()
                 .filter_map(|handle| {
                     let document = handle.read(cx);
                     let path = ProjectPath::from_file(document.file()?.as_ref(), cx);
-                    (path.worktree_id == tree)
-                        .then(|| (path, (handle.entity_id(), document.version())))
+                    if path.worktree_id != tree {
+                        return None;
+                    }
+                    // Closing the previous picker schedules its last didClose. A
+                    // new scan can already see that buffer in its version map.
+                    // Keep the identity alive only until this scan resolves it,
+                    // without extending the old server registration or trust.
+                    if pending_documents.len() < DOCUMENTS - 1
+                        && document.len() <= remaining
+                        && store
+                            .read(cx)
+                            .is_value_trace_only(document.remote_id(), server)
+                        && !document.is_dirty()
+                        && !document.has_conflict()
+                    {
+                        remaining -= document.len();
+                        pending_documents.push(handle.clone());
+                    }
+                    Some((path, (handle.entity_id(), document.version())))
                 })
                 .collect();
             Some(Scan {
@@ -304,6 +327,7 @@ impl Access {
                 bindings: Vec::new(),
                 catalog: packages::Catalog::default(),
                 registrations: Vec::new(),
+                _pending_documents: pending_documents,
                 dispatches: Vec::new(),
                 implementations: BTreeMap::new(),
                 visited: Vec::new(),

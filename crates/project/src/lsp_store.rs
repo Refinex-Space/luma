@@ -6107,6 +6107,16 @@ impl LspStore {
         self.buffer_reload_tasks.insert(buffer_id, task);
     }
 
+    pub(crate) fn is_value_trace_only(&self, buffer: BufferId, server: LanguageServerId) -> bool {
+        self.as_local().is_some_and(|local| {
+            !local.registered_buffers.contains_key(&buffer)
+                && local
+                    .value_trace_buffers
+                    .get(&buffer)
+                    .is_some_and(|servers| servers.contains_key(&server))
+        })
+    }
+
     /// Keep a document open on the already selected, read-only server without starting
     /// any servers or opting this buffer into automatic registration.
     pub(crate) fn register_value_trace_buffer(

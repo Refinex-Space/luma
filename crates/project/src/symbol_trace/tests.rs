@@ -176,7 +176,7 @@ impl Fixture {
                         )),
                         definition_provider: Some(lsp::OneOf::Left(true)),
                         references_provider: values.then_some(lsp::OneOf::Left(true)),
-                        implementation_provider: (!typescript)
+                        implementation_provider: (!typescript || values)
                             .then_some(lsp::ImplementationProviderCapability::Simple(true)),
                         ..Default::default()
                     },
@@ -833,6 +833,157 @@ async fn value_flow_dispatch_reuses_declaration_without_collapsing_calls(cx: &mu
         );
     });
     assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+async fn value_flow_immediate_requery_keeps_temporary_documents_resolvable(
+    cx: &mut TestAppContext,
+) {
+    use language::value_flow::{Direction, Kind};
+
+    let fixture = dispatch_fixture(cx).await;
+    // Starting the next query without pumping the dispatcher exercises the
+    // interval in which the previous result has dropped but its didClose is queued.
+    for (needle, direction) in [
+        ("value }", Direction::Sources),
+        ("amount:", Direction::Sinks),
+        ("value }", Direction::Sources),
+    ] {
+        let trace = fixture
+            .project
+            .update(cx, |owner, cx| {
+                let offset = DYNAMIC_CALLS.find(needle).expect("selector");
+                owner.trace_values(
+                    fixture.source.clone(),
+                    fixture.source.read(cx).anchor_after(offset),
+                    direction,
+                    cx,
+                )
+            })
+            .await
+            .expect("trace");
+        cx.read(|cx| {
+            let (flow, docs) = trace.checked(&fixture.project, cx).expect("live");
+            let sources = flow
+                .steps
+                .iter()
+                .filter(|step| {
+                    step.kind == Kind::Parameter && step.dispatch.is_some() && step.document != 0
+                })
+                .map(|step| step.document)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                sources.len(),
+                2,
+                "{needle}: {} documents, {flow:?}",
+                docs.len()
+            );
+        });
+    }
+}
+
+#[gpui::test]
+async fn value_flow_typescript_repeated_dispatch_preserves_each_argument(cx: &mut TestAppContext) {
+    use language::value_flow::{Direction, Kind};
+    let source = "import { Step } from './step'; export function test(s: Step, a: number, b: number) { const left = s.apply(a); const right = s.apply(b); return left + right; }";
+    let base = "export interface Step { apply(x: number): number; }";
+    let add = "import { Step } from './step'; export class Add implements Step { apply(x: number): number { return x + 1; } }";
+    let double = "import { Step } from './step'; export class Double implements Step { apply(x: number): number { return x * 2; } }";
+    let fixture = Fixture::at(
+        true,
+        true,
+        &[
+            ("dynamic.ts", source),
+            ("step.ts", base),
+            ("add.ts", add),
+            ("double.ts", double),
+        ],
+        "dynamic.ts",
+        false,
+        cx,
+    )
+    .await;
+    let declaration = function_location("step.ts", base, "apply");
+    fixture
+        .server
+        .set_request_handler::<RawDefinition, _, _>(move |params, _| {
+            let at_call = params["position"]["character"]
+                .as_u64()
+                .is_some_and(|offset| {
+                    source
+                        .match_indices("apply")
+                        .any(|(i, _)| i as u64 == offset)
+                });
+            let target = if at_call {
+                json!(declaration)
+            } else {
+                Value::Null
+            };
+            async move { Ok(target) }
+        });
+    fixture
+        .server
+        .set_request_handler::<request::GotoImplementation, _, _>(move |_, _| async move {
+            Ok(Some(lsp::GotoDefinitionResponse::Array(vec![
+                function_location("add.ts", add, "apply"),
+                function_location("double.ts", double, "apply"),
+                function_location("add.ts", add, "apply"),
+            ])))
+        });
+    fixture
+        .server
+        .set_request_handler::<request::References, _, _>(|_, _| async { Ok(Some(Vec::new())) });
+    for (input, direction, call, other) in [
+        ("left +", Direction::Sources, "apply(a)", "b"),
+        ("right;", Direction::Sources, "apply(b)", "a"),
+        ("a: number", Direction::Sinks, "apply(a)", "b"),
+        ("b: number", Direction::Sinks, "apply(b)", "a"),
+    ] {
+        let trace = fixture
+            .project
+            .update(cx, |owner, cx| {
+                let offset = source.find(input).expect("selection");
+                owner.trace_values(
+                    fixture.source.clone(),
+                    fixture.source.read(cx).anchor_after(offset),
+                    direction,
+                    cx,
+                )
+            })
+            .await
+            .expect("trace");
+        cx.read(|cx| {
+            let (flow, docs) = trace.checked(&fixture.project, cx).expect("live");
+            let mut owners = BTreeSet::new();
+            for step in flow
+                .steps
+                .iter()
+                .filter(|step| step.document != 0 && step.kind == Kind::Parameter)
+            {
+                let dispatch = step.dispatch.as_ref().expect("possible target");
+                assert_eq!(
+                    dispatch.definition.reference.start,
+                    source.find(call).expect("call site")
+                );
+                let range = step
+                    .dispatch_owners
+                    .as_ref()
+                    .expect("owner")
+                    .implementation
+                    .clone();
+                let text = docs.get(step.document).expect("document").read(cx).text();
+                assert!(owners.insert(text.get(range).expect("type name").to_owned()));
+            }
+            assert_eq!(
+                owners,
+                BTreeSet::from(["Add".to_owned(), "Double".to_owned()]),
+                "{input}"
+            );
+            assert!(!flow.steps.iter().any(|step| step.document == 0
+                && step.kind == Kind::Parameter
+                && source.get(step.range.clone()) == Some(other)));
+        });
+    }
 }
 
 #[gpui::test]
