@@ -1,5 +1,5 @@
 use super::*;
-use fuzzy_nucleo::{Case, StringMatchCandidate, StringMatchOptions, match_strings};
+use fuzzy_nucleo::{Case, StringMatchCandidate, StringMatchOptions, StringMatcher};
 use gpui::SharedString;
 use language::BufferSnapshot;
 use text::PointUtf16;
@@ -423,6 +423,14 @@ pub(super) fn search(
     cancelled: &AtomicBool,
 ) -> Vec<SymbolMatch> {
     let (qualifier, leaf) = SymbolQuery::parts(query.text);
+    let mut matcher = StringMatcher::new(
+        leaf,
+        StringMatchOptions {
+            case: Case::Ignore,
+            cancel_flag: Some(cancelled),
+            ..Default::default()
+        },
+    );
     let mut found = Vec::new();
     for segment in &snapshot.segments {
         for (enabled, table) in [
@@ -440,25 +448,15 @@ pub(super) fn search(
             let matches = if leaf.is_empty() {
                 itertools::Either::Left((0..table.candidates.len()).map(|id| (id, 0., Vec::new())))
             } else {
-                itertools::Either::Right(
-                    match_strings(
-                        &table.candidates,
-                        leaf,
-                        StringMatchOptions {
-                            case: Case::Ignore,
-                            cancel_flag: Some(cancelled),
-                            ..Default::default()
-                        },
-                    )
-                    .into_iter()
-                    .map(|matched| {
+                itertools::Either::Right(matcher.match_candidates(&table.candidates).map(
+                    |matched| {
                         (
                             table.ordinal(matched.candidate_id),
                             matched.score,
                             matched.positions,
                         )
-                    }),
-                )
+                    },
+                ))
             };
             let mut added = 0;
             'names: for (candidate_id, score, positions) in matches {
@@ -501,6 +499,9 @@ pub(super) fn search(
                 }
             }
         }
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Vec::new();
     }
     found.sort_unstable_by(|a, b| {
         b.exact
@@ -593,7 +594,7 @@ mod tests {
                 .is_sorted()
         );
         let order = |candidates: &[StringMatchCandidate]| {
-            match_strings(candidates, "ca", StringMatchOptions::default())
+            fuzzy_nucleo::match_strings(candidates, "ca", StringMatchOptions::default())
                 .into_iter()
                 .map(|hit| hit.string)
                 .collect::<Vec<_>>()

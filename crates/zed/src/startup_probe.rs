@@ -565,7 +565,7 @@ async fn check_interaction(
                 workspace.read(cx).active_item_as::<Editor>(cx) == Some(editor.clone())
                     && selection.start.0 == range.start
                     && selection.end.0 == range.end
-                    && editor.read(cx).text(cx).get(range.clone()) == Some("ProjectPanel"),
+                    && editor.read(cx).text(cx).get(range) == Some("ProjectPanel"),
                 "Wrong jump location"
             );
             Ok((activated, selected, redrawn, Instant::now()))

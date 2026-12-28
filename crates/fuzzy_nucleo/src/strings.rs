@@ -195,6 +195,71 @@ where
     results
 }
 
+/// Compiles a single search pattern for multiple independent candidate sets.
+/// The matcher and its result capacity live only for the duration of the query.
+pub struct StringMatcher<'a> {
+    query: Option<Query>,
+    options: StringMatchOptions<'a>,
+    matcher: Option<nucleo::Matcher>,
+    results: Vec<StringMatch>,
+}
+
+impl<'a> StringMatcher<'a> {
+    pub fn new(query: &str, options: StringMatchOptions<'a>) -> Self {
+        Self {
+            query: Query::build(query, options.case),
+            options,
+            matcher: None,
+            results: Vec::new(),
+        }
+    }
+
+    pub fn match_candidates<T: Borrow<StringMatchCandidate>>(
+        &mut self,
+        candidates: &[T],
+    ) -> std::vec::Drain<'_, StringMatch> {
+        self.collect_matches(candidates);
+        self.results.drain(..)
+    }
+
+    fn collect_matches<T: Borrow<StringMatchCandidate>>(&mut self, candidates: &[T]) {
+        self.results.clear();
+        if candidates.is_empty() {
+            return;
+        }
+        let max_results = self.options.max_results.resolve(candidates.len());
+        let Some(query) = &self.query else {
+            self.results = empty_query_results(candidates, max_results);
+            return;
+        };
+        let matcher = self
+            .matcher
+            .get_or_insert_with(|| matcher::get_matcher(nucleo::Config::DEFAULT));
+        self.results.reserve(max_results);
+        let outcome = match_string_helper(
+            candidates,
+            query,
+            matcher,
+            self.options.length_penalty,
+            &mut self.results,
+            self.options.cancel_flag,
+        );
+        if outcome.is_err() || is_cancelled(self.options.cancel_flag, atomic::Ordering::Acquire) {
+            self.results.clear();
+            return;
+        }
+        gpui_util::truncate_to_bottom_n_sorted_by(&mut self.results, max_results, &|a, b| b.cmp(a));
+    }
+}
+
+impl Drop for StringMatcher<'_> {
+    fn drop(&mut self) {
+        if let Some(matcher) = self.matcher.take() {
+            matcher::return_matcher(matcher);
+        }
+    }
+}
+
 pub fn match_strings<T>(
     candidates: &[T],
     query: &str,
@@ -203,40 +268,12 @@ pub fn match_strings<T>(
 where
     T: Borrow<StringMatchCandidate>,
 {
-    let StringMatchOptions {
-        max_results,
-        cancel_flag,
-        case,
-        length_penalty,
-    } = options;
     if candidates.is_empty() {
         return Vec::new();
     }
-    let max_results = max_results.resolve(candidates.len());
-
-    let Some(query) = Query::build(query, case) else {
-        return empty_query_results(candidates, max_results);
-    };
-
-    let config = nucleo::Config::DEFAULT;
-    let mut matcher = matcher::get_matcher(config);
-    let mut results = Vec::with_capacity(max_results);
-
-    let outcome = match_string_helper(
-        candidates,
-        &query,
-        &mut matcher,
-        length_penalty,
-        &mut results,
-        cancel_flag,
-    );
-
-    matcher::return_matcher(matcher);
-    if outcome.is_err() || is_cancelled(cancel_flag, atomic::Ordering::Acquire) {
-        return Vec::new();
-    }
-    gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
-    results
+    let mut matcher = StringMatcher::new(query, options);
+    matcher.collect_matches(candidates);
+    std::mem::take(&mut matcher.results)
 }
 
 fn empty_query_results<T: Borrow<StringMatchCandidate>>(
@@ -346,6 +383,45 @@ mod tests {
             .enumerate()
             .map(|(id, s)| StringMatchCandidate::new(id, *s))
             .collect()
+    }
+
+    #[test]
+    fn segmented_matching_preserves_scores_positions_and_cancellation() {
+        let cancelled = AtomicBool::new(false);
+        let settings = StringMatchOptions {
+            cancel_flag: Some(&cancelled),
+            ..options()
+        };
+        let mut matcher = StringMatcher::new("pp", settings);
+        for names in [
+            &["ProjectPanel", "PanelPopup", "support", "PanelPopup"][..],
+            &["πΠ", "P项目P", "ProjectPanel"],
+            &[],
+            &["none", "apps"],
+        ] {
+            let batch = candidates(names);
+            let expected = match_strings(&batch, "pp", settings);
+            let actual = matcher.match_candidates(&batch).collect::<Vec<_>>();
+            assert_eq!(expected.len(), actual.len());
+            for (expected, actual) in expected.iter().zip(actual) {
+                assert_eq!(actual.candidate_id, expected.candidate_id);
+                assert_eq!(actual.string, expected.string);
+                assert_eq!(actual.score, expected.score);
+                assert_eq!(actual.positions, expected.positions);
+            }
+        }
+        let batch = candidates(&["ProjectPanel", "PanelPopup"]);
+        assert!(matcher.match_candidates(&batch).next().is_some());
+        cancelled.store(true, atomic::Ordering::Release);
+        assert_eq!(matcher.match_candidates(&batch).count(), 0);
+        cancelled.store(false, atomic::Ordering::Release);
+        assert_eq!(matcher.match_candidates(&batch).count(), 2);
+        assert_eq!(
+            StringMatcher::new(" ", settings)
+                .match_candidates(&batch)
+                .count(),
+            2
+        );
     }
 
     #[gpui::test]
