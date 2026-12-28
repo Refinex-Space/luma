@@ -7332,6 +7332,45 @@ async fn test_multicursor_input_preserves_yaml_indentation(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+async fn test_large_input_preserves_multibyte_text_and_selection_on_undo(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(rust_lang()), cx));
+    for count in [1, 512] {
+        let suffix = "    retained!(\"λ\");\n".repeat(count);
+        let original = format!("fn f() {{\n    call!(\"界ˇ后\");\n{suffix}}}");
+        cx.set_state(&original);
+        cx.update_editor(|editor, window, cx| editor.handle_input("新🦀", window, cx));
+        cx.wait_for_autoindent_applied().await;
+        cx.assert_editor_state(&format!("fn f() {{\n    call!(\"界新🦀ˇ后\");\n{suffix}}}"));
+        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+        cx.assert_editor_state(&original);
+
+        let selected = format!("fn f() {{\n    call!(\"界«a\nbˇ»后\");\n{suffix}}}");
+        cx.set_state(&selected);
+        cx.update_editor(|editor, window, cx| {
+            editor.handle_input("甲\n乙", window, cx);
+            editor.handle_input("字", window, cx);
+        });
+        cx.wait_for_autoindent_applied().await;
+        cx.assert_editor_state(&format!(
+            "fn f() {{\n    call!(\"界甲\n        乙字ˇ后\");\n{suffix}}}"
+        ));
+        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+        cx.assert_editor_state(&format!(
+            "fn f() {{\n    call!(\"界甲\n        乙ˇ后\");\n{suffix}}}"
+        ));
+        // The test buffer does not time-group autoindent with text input.
+        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+        cx.assert_editor_state(&format!(
+            "fn f() {{\n    call!(\"界甲\n乙ˇ后\");\n{suffix}}}"
+        ));
+        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+        cx.assert_editor_state(&selected);
+    }
+}
+
+#[gpui::test]
 async fn test_multicursor_input_autoindents_multiline_replacements(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

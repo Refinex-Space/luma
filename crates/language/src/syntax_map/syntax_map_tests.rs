@@ -825,6 +825,52 @@ fn test_non_local_changes_create_injections(cx: &mut App) {
 }
 
 #[gpui::test]
+fn test_local_edit_keeps_distant_injection_layers_shared(cx: &mut App) {
+    let registry = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+    let language = rust_lang();
+    registry.add(language.clone());
+    let source = format!(
+        "fn f() {{\n    first!(1);\n{}    last!(2);\n}}",
+        "    retained!(value);\n".repeat(512)
+    );
+    let mut buffer = Buffer::new(
+        ReplicaId::LOCAL,
+        BufferId::new(1).expect("valid buffer id"),
+        source,
+    );
+    let mut syntax = SyntaxMap::new(&buffer);
+    syntax.set_language_registry(registry.clone());
+    syntax.reparse(language.clone(), &buffer);
+    let first = range_for_text(&buffer, "first!");
+    let last = range_for_text(&buffer, "last!");
+    buffer.edit([(first, "first"), (last, "last")]);
+    syntax.interpolate(&buffer);
+    let previous = syntax.snapshot();
+    syntax.reparse(language.clone(), &buffer);
+
+    let mut reference = SyntaxMap::new(&buffer);
+    reference.set_language_registry(registry);
+    reference.reparse(language, &buffer);
+    let content = |snapshot: &SyntaxSnapshot| {
+        snapshot
+            .layers(&buffer)
+            .into_iter()
+            .map(|layer| (layer.node().range(), layer.node().to_sexp()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(content(&syntax), content(&reference));
+    // Removing both edge injections shifts the ordinals but leaves the
+    // interior subtree intact. Matching text alone would miss a linear copy.
+    let retained = previous.layers.iter().nth(256).expect("middle macro");
+    assert!(
+        syntax
+            .layers
+            .iter()
+            .any(|layer| std::ptr::eq(layer, retained))
+    );
+}
+
+#[gpui::test]
 fn test_creating_many_injections_in_one_edit(cx: &mut App) {
     test_edit_sequence(
         "Rust",

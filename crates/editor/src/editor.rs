@@ -11856,6 +11856,18 @@ impl Editor {
             text_style.refine(text_style_refinement)
         }
 
+        // At two pixels the overview needs one cell per source column. Keep
+        // explicit typography settings and the full editor's ligatures intact.
+        #[cfg(target_os = "macos")]
+        if self.mode.is_minimap()
+            && text_style.font_features.tag_value_list().is_empty()
+            && text_style.font_fallbacks.is_none()
+        {
+            static CELL_FEATURES: std::sync::LazyLock<gpui::FontFeatures> =
+                std::sync::LazyLock::new(gpui::FontFeatures::disable_ligatures);
+            text_style.font_features = CELL_FEATURES.clone();
+        }
+
         let background = match self.mode {
             EditorMode::SingleLine => cx.theme().system().transparent,
             EditorMode::AutoHeight { .. } => cx.theme().system().transparent,

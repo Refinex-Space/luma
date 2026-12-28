@@ -70,6 +70,39 @@ struct FontKey {
     font_fallbacks: Option<FontFallbacks>,
 }
 
+// Only the bundled Lilex faces with contextual alternates disabled have this
+// contract. A fixed-pitch flag alone doesn't exclude substitutions or kerning.
+struct FixedAscii {
+    postscript_name: String,
+    glyphs: [GlyphId; 95],
+    advance: f64,
+    metrics: Metrics,
+}
+
+impl FixedAscii {
+    fn new(font: &FontKitFont, postscript_name: String) -> Option<Self> {
+        let metrics = font.metrics();
+        let width = font.advance(font.glyph_for_char(' ')?).ok()?.x();
+        if width <= 0. || metrics.units_per_em == 0 {
+            return None;
+        }
+        let mut glyphs = [GlyphId(0); 95];
+        for (entry, character) in glyphs.iter_mut().zip(' '..='~') {
+            let glyph = font.glyph_for_char(character)?;
+            if glyph == 0 || font.advance(glyph).ok()?.x() != width {
+                return None;
+            }
+            *entry = GlyphId(glyph);
+        }
+        Some(Self {
+            postscript_name,
+            glyphs,
+            advance: f64::from(width) / f64::from(metrics.units_per_em),
+            metrics,
+        })
+    }
+}
+
 struct TabParagraphStyle(CFType);
 
 // This contains only immutable CTParagraphStyle objects, which Core Text permits
@@ -89,6 +122,7 @@ struct AppleTextSystemState {
     /// CoreText rebuilds its glyph advance cache for every new `CTFont`, so `layout_line`
     /// keeps the fonts it sets instead of making a fresh one for each run of each line.
     sized_fonts: FxHashMap<(FontId, u32), CTFont>,
+    fixed_ascii: FxHashMap<FontId, FixedAscii>,
 }
 
 /// Font sizes can animate, so the cache is cleared rather than left to grow.
@@ -107,6 +141,7 @@ impl AppleTextSystem {
             has_color_glyphs: Vec::new(),
             tab_paragraph_styles: FxHashMap::default(),
             sized_fonts: FxHashMap::default(),
+            fixed_ascii: FxHashMap::default(),
         }))
     }
 }
@@ -304,14 +339,16 @@ impl AppleTextSystemState {
         features: &FontFeatures,
         fallbacks: Option<&FontFallbacks>,
     ) -> Result<SmallVec<[FontId; 4]>> {
+        let miniature = name == ".ZedMono"
+            && fallbacks.is_none()
+            && matches!(features.tag_value_list(), [(tag, 0)] if tag == "calt");
         let name = gpui::font_name_with_fallbacks(name, ".AppleSystemUIFont");
 
         let mut font_ids = SmallVec::new();
         let mut postscript_names_seen = FxHashSet::default();
-        let family = self
-            .memory_source
-            .select_family_by_name(name)
-            .or_else(|_| self.system_source.select_family_by_name(name))?;
+        let family = self.memory_source.select_family_by_name(name);
+        let miniature = miniature && name == "Lilex" && family.is_ok();
+        let family = family.or_else(|_| self.system_source.select_family_by_name(name))?;
         for font in family.fonts() {
             let mut font = font.load()?;
 
@@ -398,6 +435,9 @@ impl AppleTextSystemState {
             }
             let font_id = FontId(self.fonts.len());
             font_ids.push(font_id);
+            if miniature && let Some(face) = FixedAscii::new(&font, postscript_name.clone()) {
+                self.fixed_ascii.insert(font_id, face);
+            }
             self.font_ids_by_postscript_name
                 .insert(postscript_name, font_id);
             self.has_color_glyphs.push(has_color_glyphs(&font));
@@ -581,6 +621,91 @@ impl AppleTextSystemState {
     }
 
     fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
+        if font_size == px(2.)
+            && let Some(layout) = self.layout_miniature(text, font_size, font_runs)
+        {
+            return layout;
+        }
+        self.layout_line_with_core_text(text, font_size, font_runs)
+    }
+
+    fn layout_miniature(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+    ) -> Option<LineLayout> {
+        if text.is_empty() || !text.bytes().all(|byte| matches!(byte, b' '..=b'~')) {
+            return None;
+        }
+        let mut layout = LineLayout {
+            font_size,
+            len: text.len(),
+            ..Default::default()
+        };
+        let mut offset = 0usize;
+        let mut width = 0.0_f64;
+        let mut alternate = false;
+        for run in font_runs {
+            let end = offset.checked_add(run.len)?;
+            let bytes = text.as_bytes().get(offset..end)?;
+            if bytes.is_empty() {
+                return None;
+            }
+            let face = self.fixed_ascii.get(&run.font_id)?;
+            let font_id = *self
+                .font_ids_by_postscript_name
+                .get(&face.postscript_name)?;
+            let scale = f32::from(font_size) / face.metrics.units_per_em as f32;
+            layout.ascent = layout.ascent.max(px(face.metrics.ascent * scale));
+            layout.descent = layout.descent.max(px(-face.metrics.descent * scale));
+            // Match the run boundaries and alternating sizes in the full path.
+            let size = f32::from(font_size);
+            let step = face.advance * f64::from(if alternate { size.next_up() } else { size });
+            if layout
+                .runs
+                .last()
+                .is_none_or(|last| last.font_id != font_id)
+            {
+                layout.runs.push(ShapedRun {
+                    font_id,
+                    glyphs: ShapedGlyphs::with_capacity(run.len),
+                });
+            }
+            let glyphs = &mut layout.runs.last_mut()?.glyphs;
+            for &byte in bytes {
+                glyphs.push(ShapedGlyph {
+                    id: *face.glyphs.get(usize::from(byte - b' '))?,
+                    position: point(px(width as f32), Pixels::ZERO),
+                    index: offset,
+                    is_emoji: false,
+                });
+                offset += 1;
+                width += step;
+            }
+            alternate = !alternate;
+        }
+        if offset != text.len() {
+            return None;
+        }
+        layout.width = px(width as f32);
+        for run in &layout.runs {
+            if !self
+                .sized_fonts
+                .contains_key(&(run.font_id, f32::from(font_size).to_bits()))
+            {
+                self.sized_font(run.font_id, font_size);
+            }
+        }
+        Some(layout)
+    }
+
+    fn layout_line_with_core_text(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+    ) -> LineLayout {
         // Construct the attributed string, converting UTF8 ranges to UTF16 ranges.
         let mut string = CFMutableAttributedString::new();
         let mut max_ascent = 0.0f32;
@@ -1231,6 +1356,84 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn miniature_ascii_layout_agrees_with_core_text() -> anyhow::Result<()> {
+        let fonts = AppleTextSystem::new();
+        fonts.add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Bold.ttf"
+            )),
+            std::borrow::Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            )),
+        ])?;
+        let mut mono = font(".ZedMono");
+        mono.features = FontFeatures::disable_ligatures();
+        let regular = fonts.font_id(&mono)?;
+        mono.weight = gpui::FontWeight::BLACK;
+        let bold = fonts.font_id(&mono)?;
+        let ascii: String = (' '..='~').collect();
+        let operators = "0xF1 |=> /* -> */ >>= && != .. __ <>".repeat(8);
+        let mut state = fonts.0.write();
+        for text in [&ascii, &operators] {
+            let runs = [
+                FontRun {
+                    font_id: bold,
+                    len: 6,
+                },
+                FontRun {
+                    font_id: regular,
+                    len: 11,
+                },
+                FontRun {
+                    font_id: bold,
+                    len: text.len() - 17,
+                },
+            ];
+            let line = state.layout_line(text, px(2.), &runs);
+            assert!(
+                state.tab_paragraph_styles.is_empty(),
+                "simple text entered the full typesetter"
+            );
+            let reference = state.layout_line_with_core_text(text, px(2.), &runs);
+            assert_eq!(line.len, reference.len);
+            assert_eq!(line.ascent, reference.ascent);
+            assert_eq!(line.descent, reference.descent);
+            assert!((line.width - reference.width).abs() < px(0.001));
+            assert_eq!(line.runs.len(), reference.runs.len());
+            for (run, expected) in line.runs.iter().zip(&reference.runs) {
+                assert_eq!(run.font_id, expected.font_id);
+                assert_eq!(run.glyphs.len(), expected.glyphs.len());
+                for (glyph, original) in run.glyphs.iter().zip(expected.glyphs.iter()) {
+                    assert_eq!(glyph.id, original.id);
+                    assert_eq!(glyph.index, original.index);
+                    assert_eq!(glyph.position.y, original.position.y);
+                    assert!((glyph.position.x - original.position.x).abs() < px(0.001));
+                }
+            }
+            state.tab_paragraph_styles.clear();
+        }
+        drop(state);
+        let default_mono = fonts.font_id(&font(".ZedMono"))?;
+        for (text, font_id, size) in [
+            ("a\tb", regular, 2.),
+            ("e\u{301}文", regular, 2.),
+            ("שלום", bold, 2.),
+            (">>>", default_mono, 2.),
+            ("code", bold, 14.),
+        ] {
+            let mut state = fonts.0.write();
+            state.tab_paragraph_styles.clear();
+            let runs = [FontRun {
+                font_id,
+                len: text.len(),
+            }];
+            assert_eq!(state.layout_line(text, px(size), &runs).len, text.len());
+            assert!(!state.tab_paragraph_styles.is_empty(), "{text}");
         }
         Ok(())
     }
