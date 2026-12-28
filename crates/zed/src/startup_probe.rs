@@ -1,0 +1,399 @@
+use std::{
+    cell::{Cell, RefCell},
+    env,
+    io::{self, Write as _},
+    mem::MaybeUninit,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result, ensure};
+use editor::{Editor, MultiBufferOffset, actions::MoveRight};
+use futures::{FutureExt as _, channel::oneshot};
+use gpui::{App, AppContext as _, AsyncApp, Focusable as _, UpdateGlobal as _, WindowOptions};
+use nix::libc;
+use project::{symbol_index::SymbolIndex, trusted_worktrees::TrustedWorktrees};
+use release_channel::ReleaseChannel;
+use serde_json::{Value, json};
+use settings::SettingsStore;
+use uuid::Uuid;
+use workspace::{
+    AppState, MultiWorkspace, OpenMode, ToggleWorktreeSecurity, Workspace,
+    security_modal::SecurityModal,
+};
+
+use crate::{Args, STARTUP_TIME};
+
+pub(super) struct Probe {
+    root: PathBuf,
+    source: PathBuf,
+    settle: Duration,
+}
+
+pub(super) fn fail(error: anyhow::Error) -> ! {
+    eprintln!("Startup probe failed: {error}");
+    std::process::exit(1)
+}
+
+fn temporary(path: &Path) -> bool {
+    path.starts_with("/private/tmp") || path.starts_with("/private/var/folders")
+}
+
+impl Probe {
+    pub(super) fn from_args(args: &Args) -> Result<Option<Self>> {
+        let Some(settle_ms) = args.startup_probe else {
+            return Ok(None);
+        };
+        ensure!(
+            !cfg!(debug_assertions)
+                && *release_channel::RELEASE_CHANNEL == ReleaseChannel::Dev
+                && env::var_os("ZED_DEVELOPMENT_USE_KEYCHAIN").is_none()
+                && !*zed_env_vars::ZED_STATELESS,
+            "expected a release build of the dev channel without a keychain or stateless override"
+        );
+        ensure!(
+            args.askpass.is_none()
+                && args.crash_handler.is_none()
+                && !args.printenv
+                && !args.dump_all_actions
+                && !args.system_specs
+                && settle_ms <= 60_000,
+            "incompatible startup arguments"
+        );
+        let home = paths::home_dir();
+        let data = home.join("data");
+        ensure!(
+            home.parent() == Some(Path::new("/private/tmp"))
+                && home
+                    .file_name()
+                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"luma-native-"))
+                && home.canonicalize()? == *home
+                && env::var_os("CFFIXED_USER_HOME").as_deref() == Some(home.as_os_str())
+                && env::temp_dir() == home.join("tmp")
+                && args.user_data_dir.as_deref().map(Path::new) == Some(data.as_path())
+                && data.canonicalize()? == data
+                && data.read_dir()?.next().is_none(),
+            "run through script/native-startup-probe.mjs with a fresh private home"
+        );
+        let [root, source] = args.paths_or_urls.as_slice() else {
+            anyhow::bail!("expected an isolated project root and source file");
+        };
+        let root = PathBuf::from(root);
+        let source = PathBuf::from(source);
+        ensure!(
+            temporary(&root)
+                && root.is_dir()
+                && !home.starts_with(&root)
+                && !root.starts_with(home)
+                && root.canonicalize()? == root
+                && source.starts_with(&root)
+                && source.is_file()
+                && source.canonicalize()? == source,
+            "expected a temporary source tree without symlinks"
+        );
+        mark("preflight")?;
+        Ok(Some(Self {
+            root,
+            source,
+            settle: Duration::from_millis(settle_ms),
+        }))
+    }
+
+    pub(super) fn open(self, state: Arc<AppState>, cx: &mut App) {
+        cx.spawn(async move |cx| {
+            if let Err(error) = self.measure(state, cx).await {
+                fail(error);
+            }
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
+
+    async fn measure(self, state: Arc<AppState>, cx: &mut AsyncApp) -> Result<()> {
+        ensure!(
+            !state.client.telemetry().metrics_enabled()
+                && !state.client.telemetry().diagnostics_enabled(),
+            "telemetry must be disabled"
+        );
+        mark("desktop_initialized")?;
+        cx.update(|cx| {
+            ensure!(
+                cx.graphical_environment().is_none(),
+                "expected headless startup"
+            );
+            // Git metadata is deliberately absent from the isolated fixture.
+            // Include deeply nested files just as the normal repository scan does.
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(r#"{"file_scan_depth":0}"#, cx)
+                    .result()
+            })?;
+            Ok::<_, anyhow::Error>(())
+        })?;
+        let observed = Rc::new(RefCell::new(None));
+        let _observer = cx.update(|cx| {
+            let observed = observed.clone();
+            cx.observe_new::<SymbolIndex>(move |_, _, cx| {
+                observed.replace(Some(cx.entity()));
+            })
+        });
+
+        // GPUI's open_window_sync draws its initial scene before delivering the
+        // MultiWorkspace creation effect. Hidden windows do not promise a display tick.
+        let drawn = Rc::new(Cell::new(false));
+        let _first_scene = cx.update(|cx| {
+            let drawn = drawn.clone();
+            cx.observe_new::<MultiWorkspace>(move |_, window, _| {
+                if window.is_some()
+                    && !drawn.replace(true)
+                    && let Err(error) = mark("first_scene")
+                {
+                    fail(error);
+                }
+            })
+        });
+        let (sender, prompt) = oneshot::channel();
+        let sender = Cell::new(Some(sender));
+        let _security = cx.update(|cx| {
+            cx.observe_new::<SecurityModal>(move |_, _, _| {
+                if let Some(sender) = sender.take()
+                    && sender.send(()).is_err()
+                {
+                    log::error!("startup probe no longer waiting for restricted mode");
+                }
+            })
+        });
+
+        // open_paths also activates its returned window. Add with no target
+        // constructs the same local project without ever ordering the window front.
+        let opened = cx
+            .update(|cx| {
+                Workspace::new_local(
+                    vec![self.root.clone(), self.source.clone()],
+                    state,
+                    None,
+                    Some(Default::default()),
+                    None,
+                    OpenMode::Add,
+                    cx,
+                )
+            })
+            .await
+            .context("could not open the local workspace")?;
+        ensure!(drawn.get(), "missing initial workspace scene");
+        for item in opened.opened_items.into_iter().flatten() {
+            item.context("could not open the requested document")?;
+        }
+        mark("document_opened")?;
+        let workspace = opened.workspace;
+        let window = opened.window.into();
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        let restricted = |cx: &App| {
+            TrustedWorktrees::has_restricted_worktrees(&project.read(cx).worktree_store(), cx)
+        };
+        ensure!(
+            cx.update(|cx| restricted(cx)),
+            "expected a restricted worktree"
+        );
+        futures::select_biased! {
+            result = prompt.fuse() => result.context("missing worktree security prompt")?,
+            _ = cx.background_executor().timer(Duration::from_secs(10)).fuse() => {
+                anyhow::bail!("timed out waiting for the worktree security prompt");
+            }
+        }
+        cx.update_window(window, |_, window, cx| -> Result<()> {
+            let modal = workspace
+                .read(cx)
+                .active_modal::<SecurityModal>(cx)
+                .context("expected the worktree security prompt")?;
+            window.draw(cx).clear(cx);
+            let handle = modal.focus_handle(cx);
+            ensure!(handle.is_rendered(window), "security prompt did not render");
+            handle.dispatch_action(&ToggleWorktreeSecurity, window, cx);
+            Ok(())
+        })??;
+
+        cx.update_window(window, |_, window, cx| -> Result<()> {
+            ensure!(
+                restricted(cx)
+                    && !window.has_active_prompt()
+                    && !workspace
+                        .update(cx, |workspace, cx| workspace.has_active_modal(window, cx)),
+                "restricted mode was not applied"
+            );
+            let item = workspace
+                .read(cx)
+                .active_item(cx)
+                .context("no active item")?;
+            let path = item.project_path(cx).context("missing project path")?;
+            let project = project.read(cx);
+            ensure!(
+                project.absolute_path(&path, cx).as_deref() == Some(self.source.as_path())
+                    && project
+                        .worktree_for_id(path.worktree_id, cx)
+                        .is_some_and(
+                            |root| root.read(cx).abs_path().as_ref() == self.root.as_path()
+                        ),
+                "the active document is not in the requested project"
+            );
+            let editor = workspace
+                .read(cx)
+                .active_item_as::<Editor>(cx)
+                .context("the active item is not an editor")?;
+            ensure!(!editor.read(cx).read_only(cx), "the editor is read only");
+            let handle = editor.focus_handle(cx);
+            handle.focus(window, cx);
+            window.draw(cx).clear(cx);
+            ensure!(
+                handle.is_rendered(window) && handle.is_focused(window),
+                "editor did not take GPUI focus"
+            );
+            let cursor = |cx: &mut App| {
+                editor.update(cx, |editor, cx| {
+                    editor
+                        .selections
+                        .newest::<MultiBufferOffset>(&editor.display_snapshot(cx))
+                        .head()
+                })
+            };
+            let before = cursor(cx);
+            handle.dispatch_action(&MoveRight, window, cx);
+            ensure!(cursor(cx) > before, "editor did not respond to MoveRight");
+            window.draw(cx).clear(cx);
+            Ok(())
+        })??;
+        mark("editor_ready")?;
+        cx.update(check_hidden)?;
+
+        // This observation follows the editor check. A scan that completed
+        // earlier is already ready, so this is only an upper bound.
+        project
+            .read_with(cx, |project, cx| project.wait_for_initial_scan(cx))
+            .await;
+        mark("scan_observed")?;
+        let index = observed.take().context("missing workspace symbol index")?;
+        let progress = loop {
+            let progress = index.read_with(cx, |index, _| index.progress());
+            if !progress.building {
+                break progress;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(10))
+                .await;
+        };
+        mark("index_complete")?;
+        cx.background_executor().timer(self.settle).await;
+        mark("settled")?;
+        cx.update(check_hidden)?;
+        let files = project.read_with(cx, |project, cx| {
+            project
+                .visible_worktrees(cx)
+                .map(|tree| tree.read(cx).visible_file_count())
+                .sum::<usize>()
+        });
+        ensure!(files > 0, "no project files were scanned");
+        report(
+            json!({"ok": true, "visible_files": files, "indexed_files": progress.parsed + progress.reused, "skipped":progress.skipped, "declarations":progress.declarations, "restricted": true, "hidden": true}),
+        )
+    }
+}
+
+pub(super) fn check_paths() -> Result<()> {
+    for directory in [
+        paths::data_dir(),
+        paths::config_dir(),
+        paths::database_dir(),
+        paths::state_dir(),
+        paths::logs_dir(),
+        paths::temp_dir(),
+        &env::temp_dir(),
+    ] {
+        ensure!(
+            directory.starts_with(paths::home_dir()),
+            "path outside the isolated profile"
+        );
+        std::fs::create_dir_all(directory)?;
+        ensure!(
+            directory.canonicalize()? == *directory,
+            "profile contains a symlink"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn hidden_window_options(display: Option<Uuid>, cx: &mut App) -> WindowOptions {
+    WindowOptions {
+        show: false,
+        focus: false,
+        tabbing_identifier: None,
+        ..crate::build_window_options(display, cx)
+    }
+}
+
+fn check_hidden(cx: &mut App) -> Result<()> {
+    // GPUI visibility alone also returns false for occluded windows. Assert
+    // AppKit's isVisible flag from the native diagnostics as a separate check.
+    let state = cx.debug_state();
+    ensure!(
+        cx.windows().len() == 1
+            && state
+                .pointer("/platform/app_is_active")
+                .and_then(Value::as_bool)
+                == Some(false)
+            && state
+                .pointer("/windows/0/platform/is_visible")
+                .and_then(Value::as_bool)
+                == Some(false)
+            && state
+                .pointer("/windows/0/platform/is_key_window")
+                .and_then(Value::as_bool)
+                == Some(false),
+        "the probe must stay hidden and inactive"
+    );
+    Ok(())
+}
+
+fn mark(phase: &str) -> Result<()> {
+    let elapsed = STARTUP_TIME
+        .get()
+        .context("missing startup time")?
+        .elapsed();
+    let mut task = MaybeUninit::<libc::proc_taskinfo>::uninit();
+    let mut usage = MaybeUninit::<libc::rusage>::uninit();
+    let size = i32::try_from(size_of::<libc::proc_taskinfo>())?;
+    // SAFETY: each buffer matches the requested Darwin structure. Both
+    // calls operate on this process and are checked before reading the data.
+    let (resident, peak) = unsafe {
+        let bytes = libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTASKINFO,
+            0,
+            task.as_mut_ptr().cast(),
+            size,
+        );
+        ensure!(
+            bytes == size && libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) == 0,
+            "could not sample this process's memory"
+        );
+        (
+            task.assume_init().pti_resident_size,
+            usage.assume_init().ru_maxrss,
+        )
+    };
+    ensure!(resident > 0 && peak > 0, "empty memory sample");
+    report(json!({
+        "phase": phase,
+        "main_ms": elapsed.as_secs_f64() * 1000.0,
+        "rss_bytes": resident,
+        "peak_rss_bytes": peak,
+    }))
+}
+
+fn report(value: Value) -> Result<()> {
+    let mut output = io::stdout().lock();
+    writeln!(output, "LUMA_STARTUP {value}")?;
+    output.flush()?;
+    Ok(())
+}
