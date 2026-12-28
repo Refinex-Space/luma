@@ -31,7 +31,7 @@ use workspace::{
     DismissDecision, MAX_RECENT_SELECTIONS, ModalView, SplitDirection, Workspace,
     item::PreviewTabsSettings, notifications::NotifyResultExt,
 };
-use zed_actions::search;
+use zed_actions::{ChangeKeybinding, search};
 
 use providers::file_query;
 
@@ -84,6 +84,7 @@ fn register<A: Action>(
             return;
         }
 
+        let original_contexts = window.context_stack();
         let focus = window
             .focused(cx)
             .unwrap_or_else(|| workspace.focus_handle(cx));
@@ -206,6 +207,7 @@ fn register<A: Action>(
                 history,
                 project,
                 focus,
+                original_contexts,
                 input,
                 active_path,
                 recent,
@@ -283,6 +285,7 @@ struct Session {
     index_generation: usize,
     invalidated_paths: HashSet<ProjectPath>,
     confirm_when_ready: Option<bool>,
+    unassignable_action: Option<usize>,
 }
 
 impl Session {
@@ -326,13 +329,20 @@ struct Hit {
 }
 
 impl Hit {
-    fn key(&self) -> (Tab, SharedString, SharedString, u32) {
-        let column = match &self.target {
-            Target::Indexed(symbol) => symbol.point.column,
-            Target::Symbol(symbol, _) => symbol.range.start.0.column,
+    fn key(&self) -> (Tab, SharedString, SharedString, usize) {
+        let discriminator = match &self.target {
+            Target::Indexed(symbol) => symbol.point.column as usize,
+            Target::Symbol(symbol, _) => symbol.range.start.0.column as usize,
+            // The command table is fixed for this modal. Two actions can share a label and name.
+            Target::Action(index) => *index,
             _ => 0,
         };
-        (self.tab, self.location.clone(), self.title.clone(), column)
+        (
+            self.tab,
+            self.location.clone(),
+            self.title.clone(),
+            discriminator,
+        )
     }
 
     fn preview(&self, project: &Project, cx: &App) -> Option<PreviewUpdate> {
@@ -362,6 +372,7 @@ struct SearchEverywhere {
     history: Entity<History>,
     project: Entity<Project>,
     focus: FocusHandle,
+    original_contexts: Vec<gpui::KeyContext>,
     input: Entity<Editor>,
     active_path: Option<ProjectPath>,
     recent: Vec<ProjectPath>,
@@ -436,6 +447,9 @@ impl SearchEverywhere {
         }
         self.moved = true;
         self.search.confirm_when_ready = None;
+        if self.selected != index {
+            self.search.unassignable_action = None;
+        }
         self.selected = index;
         self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
         self.update_preview(window, cx);
@@ -645,42 +659,98 @@ impl SearchEverywhere {
             }
         }
         if !self.search.pending()
-            && let Some(split) = self.search.confirm_when_ready.take()
+            && let Some(secondary) = self.search.confirm_when_ready.take()
         {
-            self.confirm(split, window, cx);
+            self.confirm(secondary, window, cx);
         }
         cx.notify();
     }
 
-    fn dispatch(&mut self, action: Box<dyn Action>, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus, cx);
-        cx.emit(DismissEvent);
-        window.dispatch_action(action, cx);
+    fn available_action(&self, index: usize, window: &Window, cx: &App) -> Option<&dyn Action> {
+        let action = self.commands.get(index)?.action.as_ref();
+        (self.command_name)(action, cx)?;
+        window
+            .is_action_available_in(action, &self.focus, cx)
+            .then_some(action)
     }
 
-    fn confirm(&mut self, split: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn dismiss_and_dispatch(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        dispatch: impl FnOnce(&FocusHandle, &mut Window, &mut App) + 'static,
+    ) {
+        window.focus(&self.focus, cx);
+        cx.emit(DismissEvent);
+        let focus = self.focus.clone();
+        // Let the modal close before opening another one. Window::dispatch_action can fall back
+        // to the root node if the original editor disappears while dismissal is pending.
+        window.defer(cx, move |window, cx| {
+            if focus.is_focused(window) {
+                dispatch(&focus, window, cx);
+            }
+        });
+    }
+
+    fn confirm_action(
+        &mut self,
+        index: usize,
+        secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let Some(action) = self.available_action(index, window, cx) else {
+            cx.notify();
+            return;
+        };
+        let request = if secondary {
+            let Some(request) = ChangeKeybinding::for_action(
+                action,
+                &self.focus,
+                &self.original_contexts,
+                window,
+                cx,
+            ) else {
+                self.search.unassignable_action = Some(index);
+                cx.notify();
+                return;
+            };
+            Some(request)
+        } else {
+            None
+        };
+        let command_name = self.command_name;
+        let action = action.boxed_clone();
+        self.dismiss_and_dispatch(window, cx, move |focus, window, cx| {
+            let action = action.as_ref();
+            if command_name(action, cx).is_none() {
+                return;
+            }
+            if let Some(request) = request {
+                request.dispatch_if_current(action, focus, window, cx);
+            } else if window.is_action_available_in(action, focus, cx) {
+                focus.dispatch_action(action, window, cx);
+            }
+        });
+    }
+
+    fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(hit) = self.hits.get(self.selected) else {
             if self.search.pending() {
-                self.search.confirm_when_ready = Some(split);
+                self.search.confirm_when_ready = Some(secondary);
             }
             return;
         };
-        let target = hit.target.clone();
-        if let Target::Action(index) = target {
-            let Some(command) = self.commands.get(index) else {
-                return;
-            };
-            if (self.command_name)(&*command.action, cx).is_none()
-                || !window.is_action_available_in(&*command.action, &self.focus, cx)
-            {
-                self.error = Some(ui::t("This action is no longer available").into());
-                cx.notify();
-                return;
-            }
-            self.dispatch(command.action.boxed_clone(), window, cx);
-            return;
+        self.search.confirm_when_ready = None;
+        if let Target::Action(index) = hit.target {
+            return self.confirm_action(index, secondary, window, cx);
         }
 
+        let target = hit.target.clone();
+        let split = secondary;
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };

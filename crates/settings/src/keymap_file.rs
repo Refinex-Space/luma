@@ -960,16 +960,15 @@ impl KeymapFile {
 
         // Unbind entries suppress defaults. They are never editable bindings,
         // even if their action, keys and context match an obsolete selection.
-        let find_binding =
-            |target: &KeybindUpdateTarget<'_>| -> Result<Option<BindingLocation<'_>>> {
-                let value = target.action_value()?;
+        let matching_shortcuts =
+            |target: &KeybindUpdateTarget<'_>| -> Result<Vec<BindingLocation<'_>>> {
                 let context = target
                     .context
                     .filter(|text| !text.is_empty())
                     .map(KeyBindingContextPredicate::parse)
                     .transpose()
                     .map_err(|_| anyhow::anyhow!("Invalid keybinding context"))?;
-                let mut found: Option<BindingLocation<'_>> = None;
+                let mut found = Vec::new();
                 for (index, section) in keymap.sections().enumerate() {
                     let Some(bindings) = &section.bindings else {
                         continue;
@@ -987,48 +986,106 @@ impl KeymapFile {
                         continue;
                     }
                     for (keys, action) in &bindings.entries {
-                        if !action_value_matches_target(&action.0, &value, deprecated_aliases) {
-                            continue;
-                        }
-                        let keys_match = keys
-                            .split_whitespace()
-                            .map(|key| {
-                                let key = Keystroke::parse_with_os(key, os).ok()?;
-                                Some(KeybindingKeystroke::new_with_mapper(
-                                    key,
-                                    section.use_key_equivalents,
-                                    keyboard_mapper,
-                                ))
-                            })
-                            .eq(target.keystrokes.iter().cloned().map(Some));
-                        if !keys_match {
+                        let mut sequence = keys.split_whitespace();
+                        if !target.keystrokes.iter().all(|expected| {
+                            sequence
+                                .next()
+                                .and_then(|key| Keystroke::parse_with_os(key, os).ok())
+                                .is_some_and(|key| {
+                                    KeybindingKeystroke::new_with_mapper(
+                                        key,
+                                        section.use_key_equivalents,
+                                        keyboard_mapper,
+                                    ) == *expected
+                                })
+                        }) || sequence.next().is_some()
+                        {
                             continue;
                         }
                         anyhow::ensure!(
                             !bindings.duplicate_keys,
                             "Duplicate keys in keymap section"
                         );
-                        if let Some(location) = &mut found {
-                            location.ambiguous = true;
-                            return Ok(found);
-                        }
-                        found = Some(BindingLocation {
+                        found.push(BindingLocation {
                             index,
                             section,
                             keys,
-                            ambiguous: false,
+                            action: &action.0,
                         });
                     }
                 }
                 Ok(found)
             };
 
-        if let KeybindUpdateOperation::Remove {
-            target,
-            target_keybind_source: KeybindSource::User,
-        } = &operation
-        {
-            let location = find_binding(target)?.context("Could not find keybinding to remove")?;
+        let find_binding =
+            |target: &KeybindUpdateTarget<'_>| -> Result<Option<BindingLocation<'_>>> {
+                let value = target.action_value()?;
+                let mut matches = matching_shortcuts(target)?.into_iter().filter(|location| {
+                    action_value_matches_target(location.action, &value, deprecated_aliases)
+                });
+                let first = matches.next();
+                Ok(first.filter(|_| matches.next().is_none()))
+            };
+
+        let removal = match &operation {
+            KeybindUpdateOperation::RemoveUser { bindings, selected } => {
+                let target = bindings.get(*selected).context("No selected shortcut")?;
+                let entries = matching_shortcuts(target)?;
+                // The same chord may have a chain A, B, A. Removing the first A
+                // leaves a different effective action than removing the last A.
+                anyhow::ensure!(
+                    entries.len() == bindings.len(),
+                    "Shortcut assignments have changed"
+                );
+                for (actual, expected) in entries.iter().zip(bindings) {
+                    anyhow::ensure!(
+                        expected.keystrokes == target.keystrokes
+                            && expected.context == target.context
+                            && action_value_matches_target(
+                                actual.action,
+                                &expected.action_value()?,
+                                deprecated_aliases
+                            ),
+                        "Shortcut assignments have changed"
+                    );
+                }
+                Some(
+                    entries
+                        .into_iter()
+                        .nth(*selected)
+                        .context("No selected shortcut")?,
+                )
+            }
+            KeybindUpdateOperation::Remove {
+                target,
+                target_keybind_source: KeybindSource::User,
+            } => {
+                let value = target.action_value()?;
+                let entries = matching_shortcuts(target)?;
+                let mut matches = entries.iter().filter(|location| {
+                    action_value_matches_target(location.action, &value, deprecated_aliases)
+                });
+                let location = matches
+                    .next()
+                    .context("Could not find keybinding to remove")?;
+                // A caller without row identity may only remove indistinguishable copies.
+                anyhow::ensure!(
+                    matches.next().is_none()
+                        || entries.iter().all(|entry| {
+                            entry.keys == location.keys
+                                && entry.section.context == location.section.context
+                                && entry.section.use_key_equivalents
+                                    == location.section.use_key_equivalents
+                                && entry.is_only_entry()
+                                && entry.action == location.action
+                        }),
+                    "More than one binding matches the shortcut"
+                );
+                Some(*location)
+            }
+            _ => None,
+        };
+        if let Some(location) = removal {
             let keys = ["bindings", location.keys];
             let path: &[&str] = if location.is_only_entry() { &[] } else { &keys };
             let (range, value) = replace_top_level_array_value_in_json_text(
@@ -1046,10 +1103,6 @@ impl KeymapFile {
         if let KeybindUpdateOperation::Replace { source, target, .. } = operation {
             let location = find_binding(&target)?
                 .context("The original keybinding has changed. Reopen it before editing.")?;
-            anyhow::ensure!(
-                !location.ambiguous,
-                "More than one keybinding matches. Edit the keymap file to select one."
-            );
             let old_path = ["bindings", location.keys];
             let same_context = target.context == source.context;
             if same_context || location.is_only_entry() {
@@ -1116,9 +1169,7 @@ impl KeymapFile {
                 .map(find_binding)
                 .transpose()?
                 .flatten()
-                .is_some_and(|location| {
-                    !location.ambiguous && location.section.use_key_equivalents
-                });
+                .is_some_and(|location| location.section.use_key_equivalents);
             if use_key_equivalents {
                 value.insert("use_key_equivalents".to_string(), true.into());
             }
@@ -1195,11 +1246,12 @@ impl KeymapFile {
             }
         }
 
+        #[derive(Clone, Copy)]
         struct BindingLocation<'a> {
             index: usize,
             section: &'a KeymapSection,
             keys: &'a str,
-            ambiguous: bool,
+            action: &'a Value,
         }
 
         impl BindingLocation<'_> {
@@ -1224,6 +1276,11 @@ pub enum KeybindUpdateOperation<'a> {
     Add {
         source: KeybindUpdateTarget<'a>,
         from: Option<KeybindUpdateTarget<'a>>,
+    },
+    /// The full group in file order, before the editor sorts and filters rows.
+    RemoveUser {
+        bindings: Vec<KeybindUpdateTarget<'a>>,
+        selected: usize,
     },
     Remove {
         target: KeybindUpdateTarget<'a>,

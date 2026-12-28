@@ -1811,6 +1811,12 @@ pub fn json_lang() -> Arc<Language> {
 
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-support"))]
+pub fn keybinding_context_lang() -> Arc<Language> {
+    test_language("zed-keybind-context", tree_sitter_rust::LANGUAGE.into())
+}
+
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn markdown_lang() -> Arc<Language> {
     test_language("markdown", tree_sitter_md::LANGUAGE.into())
 }

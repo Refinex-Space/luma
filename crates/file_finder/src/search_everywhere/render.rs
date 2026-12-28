@@ -1,29 +1,28 @@
-use std::{ops::Range, path::Path};
+use std::{ops::Range, path::Path, sync::Arc};
 
 use file_icons::FileIcons;
 use gpui::{DismissEvent, Focusable, Role, uniform_list};
 use picker::PreviewLayout;
 use ui::{Checkbox, ContextMenu, HighlightedLabel, KeyBinding, PopoverMenu, Tooltip, prelude::*};
-use zed_actions::search;
+use zed_actions::{ChangeKeybinding, search};
 
-use super::{SearchEverywhere, Tab, Target};
+use super::{Hit, SearchEverywhere, Tab, Target};
 
 impl SearchEverywhere {
     fn find_in_files(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.tab == Tab::Text;
-        self.dispatch(
-            Box::new(search::OpenFindInFiles {
-                query: self.query.clone(),
-                replacement: replace.then(String::new),
-                case_sensitive: text && self.filters.case_sensitive,
-                whole_word: text && self.filters.whole_word,
-                regex: text && self.filters.regex,
-                include_ignored: self.filters.include_external,
-                ..Default::default()
-            }),
-            window,
-            cx,
-        );
+        let action = search::OpenFindInFiles {
+            query: self.query.clone(),
+            replacement: replace.then(String::new),
+            case_sensitive: text && self.filters.case_sensitive,
+            whole_word: text && self.filters.whole_word,
+            regex: text && self.filters.regex,
+            include_ignored: self.filters.include_external,
+            ..Default::default()
+        };
+        self.dismiss_and_dispatch(window, cx, move |focus, window, cx| {
+            focus.dispatch_action(&action, window, cx);
+        });
     }
 
     fn tabs(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -296,6 +295,7 @@ impl SearchEverywhere {
             Tab::Text | Tab::All => Icon::new(IconName::TextHighlight),
         };
         let key = hit.key();
+        let session = self.search.cancelled.clone();
         Some(
             h_flex()
                 .id(("search-row", index))
@@ -325,9 +325,10 @@ impl SearchEverywhere {
                 }))
                 .on_click(
                     cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                        if let Some(index) = this.hits.iter().position(|hit| hit.key() == key) {
-                            this.selected = index;
-                            this.moved = true;
+                        if Arc::ptr_eq(&session, &this.search.cancelled)
+                            && let Some(index) = this.hits.iter().position(|hit| hit.key() == key)
+                        {
+                            this.select(index, window, cx);
                             this.confirm(
                                 event.modifiers().alt || event.modifiers().secondary(cx),
                                 window,
@@ -389,7 +390,20 @@ impl SearchEverywhere {
                         )
                     }
                     Target::Action(id) => row.when_some(self.commands.get(*id), |row, command| {
-                        row.child(KeyBinding::for_action_in(&*command.action, &self.focus, cx))
+                        // An unbound action must not inherit a shortcut from the search field.
+                        row.when_some(
+                            ChangeKeybinding::effective_binding(
+                                &*command.action,
+                                &self.original_contexts,
+                                cx,
+                            ),
+                            |row, binding| {
+                                row.child(KeyBinding::from_keystrokes(
+                                    binding.keystrokes().into(),
+                                    KeyBinding::is_vim_mode(cx),
+                                ))
+                            },
+                        )
                     }),
                     _ => row.child(
                         Label::new(hit.tab.label())
@@ -420,22 +434,74 @@ impl SearchEverywhere {
         .into()
     }
 
-    fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn confirm_button(
+        &self,
+        hit: &Hit,
+        button: Button,
+        secondary: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let action: &dyn gpui::Action = if secondary {
+            &menu::SecondaryConfirm
+        } else {
+            &menu::Confirm
+        };
+        let focus = self.focus_handle(cx);
+        let session = self.search.cancelled.clone();
+        let key = hit.key();
+        button
+            .label_size(LabelSize::Small)
+            .key_binding(KeyBinding::for_action_in(action, &focus, cx).size(rems_from_px(12_f32)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if Arc::ptr_eq(&session, &this.search.cancelled)
+                    && this
+                        .hits
+                        .get(this.selected)
+                        .is_some_and(|hit| hit.key() == key)
+                {
+                    this.confirm(secondary, window, cx);
+                }
+            }))
+    }
+
+    fn footer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selection = self.hits.get(self.selected);
+        let action = selection.and_then(|hit| match hit.target {
+            Target::Action(index) => self.available_action(index, window, cx),
+            _ => None,
+        });
+        let request = action.and_then(|action| {
+            ChangeKeybinding::for_action(action, &self.focus, &self.original_contexts, window, cx)
+        });
         let progress = self.index.read(cx).progress();
         let indexing = self.search.index_pending && progress.building;
-        h_flex()
+        let footer = h_flex()
             .flex_none()
             .h_8()
             .px_3()
             .gap_2()
             .when_some(selection, |footer, hit| {
+                let error: Option<SharedString> = match hit.target {
+                    Target::Action(_) if action.is_none() => {
+                        Some(ui::t("This action is no longer available").into())
+                    }
+                    Target::Action(index)
+                        if request.is_none() && self.search.unassignable_action == Some(index) =>
+                    {
+                        Some(ui::t("This action cannot be assigned a shortcut.").into())
+                    }
+                    _ => None,
+                };
                 footer.child(
                     div().min_w_0().flex_1().overflow_hidden().child(
-                        Label::new(hit.location.clone())
+                        Label::new(error.as_ref().unwrap_or(&hit.location).clone())
                             .truncate_start()
                             .size(LabelSize::Small)
-                            .color(Color::Muted),
+                            .color(if error.is_some() {
+                                Color::Error
+                            } else {
+                                Color::Muted
+                            }),
                     ),
                 )
             })
@@ -468,23 +534,59 @@ impl SearchEverywhere {
                         .color(Color::Muted)
                         .size(LabelSize::Small),
                 )
+            });
+        let Some(hit) = selection else {
+            return footer;
+        };
+        if !matches!(hit.target, Target::Action(_)) {
+            return footer.child(
+                self.confirm_button(
+                    hit,
+                    Button::new("everywhere-split", ui::t("Open in Right Split"))
+                        .color(Color::Accent)
+                        .tooltip(Tooltip::for_action_title_in(
+                            ui::t("Open in Right Split"),
+                            &menu::SecondaryConfirm,
+                            &self.focus_handle(cx),
+                        )),
+                    true,
+                    cx,
+                ),
+            );
+        }
+        footer
+            .when_some(request, |footer, request| {
+                let label = if request.binding.is_some() {
+                    ui::t("Change Keybinding…")
+                } else {
+                    ui::t("Add Keybinding…")
+                };
+                footer.child(
+                    self.confirm_button(
+                        hit,
+                        Button::new("everywhere-keybinding", label)
+                            .start_icon(Icon::new(IconName::Keyboard).size(IconSize::Small)),
+                        true,
+                        cx,
+                    ),
+                )
             })
-            .when(
-                selection.is_some_and(|hit| !matches!(hit.target, Target::Action(_))),
-                |footer| {
-                    footer.child(
-                        Button::new("everywhere-split", ui::t("Open in Right Split"))
-                            .color(Color::Accent)
-                            .tooltip(Tooltip::for_action_title(
-                                ui::t("Open in Right Split"),
-                                &menu::SecondaryConfirm,
-                            ))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.confirm(true, window, cx)),
-                            ),
-                    )
-                },
-            )
+            .when(action.is_some(), |footer| {
+                footer.child(
+                    self.confirm_button(
+                        hit,
+                        Button::new("everywhere-run", ui::t("Run"))
+                            .start_icon(
+                                Icon::new(IconName::PlayFilled)
+                                    .size(IconSize::Small)
+                                    .color(Color::Accent),
+                            )
+                            .color(Color::Accent),
+                        false,
+                        cx,
+                    ),
+                )
+            })
     }
 }
 
@@ -617,6 +719,6 @@ impl Render for SearchEverywhere {
                     )
                 })
             })
-            .child(self.footer(cx))
+            .child(self.footer(window, cx))
     }
 }

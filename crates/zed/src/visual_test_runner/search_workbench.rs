@@ -263,6 +263,8 @@ pub(super) fn preview(
         store.set_user_settings(&settings.to_string(), cx).result()
     })?;
     app_state.languages.add(language::rust_lang());
+    app_state.languages.add(language::json_lang());
+    app_state.languages.add(language::keybinding_context_lang());
     let mut servers = app_state.languages.register_fake_lsp(
         "Rust",
         language::FakeLspAdapter {
@@ -295,16 +297,19 @@ pub(super) fn preview(
         theme::GlobalTheme::update_theme(cx, registry.get(theme)?);
         app_state.languages.set_theme(cx.theme().clone());
         trusted_worktrees::init(Default::default(), cx);
+        keymap_editor::init(cx);
         file_finder::init_search_everywhere(cx, command_palette::searchable_command_name);
         project_symbols::init_with_search(cx, Some(|| Box::new(zed_actions::search::FindSymbol)));
-        cx.bind_keys(settings::KeymapFile::load_asset_allow_partial_failure(
+        for path in [
             "keymaps/default-macos.json",
-            cx,
-        )?);
-        cx.bind_keys(settings::KeymapFile::load_asset_allow_partial_failure(
             "keymaps/specific-overrides-macos.json",
-            cx,
-        )?);
+        ] {
+            let mut bindings = settings::KeymapFile::load_asset_allow_partial_failure(path, cx)?;
+            for binding in &mut bindings {
+                binding.set_meta(settings::KeybindSource::Default.meta());
+            }
+            cx.bind_keys(bindings);
+        }
         Ok(())
     })?;
     let project = create_project_with_worktree(root, &app_state, cx)?;
@@ -691,6 +696,52 @@ pub(super) fn preview(
     shot("05-actions", cx)?;
     press("escape", cx);
     ensure!(!modal(cx)?, "Search Everywhere did not dismiss");
+    let selection = |cx: &VisualTestAppContext| {
+        source.read_with(cx, |editor, _| {
+            let range = editor.selections.newest_anchor();
+            range.start..range.end
+        })
+    };
+    let before = selection(cx);
+    for palette in [false, true] {
+        if palette {
+            cx.dispatch_action(handle.into(), zed_actions::command_palette::Toggle);
+        } else {
+            cx.dispatch_action(handle.into(), zed_actions::search::FindAction);
+        }
+        settle(cx);
+        input("editor: select all", cx);
+        shot(if palette { "05d-command" } else { "05a-action" }, cx)?;
+        cx.dispatch_action(handle.into(), menu::SecondaryConfirm);
+        settle(cx);
+        ensure!(
+            modal(cx)?
+                && workspace.read_with(cx, |ws, cx| ws.active_item_as::<Editor>(cx).is_none())
+                && selection(cx) == before,
+            "Editing a shortcut should preserve the original selection and open the binding dialog"
+        );
+        shot(
+            if palette {
+                "05e-command-binding"
+            } else {
+                "05b-action-binding"
+            },
+            cx,
+        )?;
+        cx.dispatch_action(handle.into(), menu::Cancel);
+        settle(cx);
+        ensure!(!modal(cx)?, "Shortcut editor did not dismiss");
+        if !palette {
+            shot("05c-keymap", cx)?;
+        }
+        press("cmd-w", cx);
+        ensure!(
+            workspace.read_with(cx, |ws, cx| ws.active_item_as::<Editor>(cx))
+                == Some(source.clone())
+                && selection(cx) == before,
+            "Closing the keymap did not restore the source editor"
+        );
+    }
     press("cmd-f cmd-a", cx);
     input("available", cx);
     ensure!(

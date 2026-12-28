@@ -14,6 +14,7 @@ async fn setup(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestCo
             "editor::SelectAll" => Some("编辑器：全选  editor: select all".into()),
             "search::FindClass" => Some("搜索：查找类  search: find class".into()),
             "search::FindFile" => Some("搜索：查找文件  search: find file".into()),
+            "zed::OpenSettings" => Some("打开设置  open settings".into()),
             _ => None,
         });
         let keymap = if cfg!(target_os = "macos") {
@@ -258,6 +259,249 @@ async fn slash_executes_bilingual_command_in_original_editor(cx: &mut TestAppCon
             Point::new(0, 0)..Point::new(2, 0)
         );
     }
+}
+
+fn capture_keybindings(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Entity<Vec<ChangeKeybinding>> {
+    let focus = cx.update(|window, cx| window.focused(cx).expect("original editor"));
+    let requests = cx.new(|_| Vec::new());
+    workspace.update(cx, |workspace, cx| {
+        let requests = requests.clone();
+        workspace.register_action(move |workspace, request: &ChangeKeybinding, window, cx| {
+            assert!(workspace.active_modal::<SearchEverywhere>(cx).is_none());
+            assert!(focus.is_focused(window));
+            requests.update(cx, |requests, _| requests.push(request.clone()));
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    requests
+}
+
+#[gpui::test]
+async fn secondary_confirm_changes_keybinding_without_running_action(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    let original_selection = selection(&workspace, cx);
+    let requests = capture_keybindings(&workspace, cx);
+    cx.update(|_, cx| {
+        // The action and chord agree across contexts, but only the editor is focused.
+        cx.bind_keys(
+            ["Editor", "DatabaseGrid && !Editor", "Terminal"].map(|context| {
+                gpui::KeyBinding::new("ctrl-f12", editor::actions::SelectAll, Some(context))
+            }),
+        );
+    });
+
+    for (index, query) in ["/全选", "select all"].into_iter().enumerate() {
+        if query.starts_with('/') {
+            cx.dispatch_action(search::SearchEverywhere);
+        } else {
+            cx.dispatch_action(search::FindAction);
+        }
+        cx.simulate_input(query);
+        settle(cx);
+        let picker = modal(&workspace, cx);
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(picker.hits.len(), 1);
+            assert_eq!(
+                picker.hits.first().map(|hit| hit.location.as_str()),
+                Some("editor::SelectAll")
+            );
+        });
+        if index == 0 {
+            cx.simulate_keystrokes("alt-enter");
+        } else {
+            let row = cx.debug_bounds("search-everywhere-row-0").expect("action");
+            cx.simulate_click(row.center(), Modifiers::alt());
+        }
+        settle(cx);
+        assert_eq!(selection(&workspace, cx), original_selection);
+        requests.read_with(cx, |requests, _| {
+            assert_eq!(requests.len(), index + 1);
+            let request = requests.last().expect("change existing shortcut");
+            assert_eq!(request.action, "editor::SelectAll");
+            let binding = request.binding.as_ref().expect("original shortcut");
+            assert_eq!(binding.context.as_deref(), Some("Editor"));
+            assert_eq!(binding.keystrokes.first().expect("key").key(), "f12");
+        });
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<SearchEverywhere>(cx).is_none());
+            assert_eq!(workspace.panes().len(), 1);
+        });
+    }
+}
+
+#[gpui::test]
+async fn action_footer_uses_search_shortcuts_and_runs_once(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    let requests = capture_keybindings(&workspace, cx);
+    let executions = cx.new(|_| 0);
+    workspace.update(cx, |workspace, cx| {
+        let executions = executions.clone();
+        workspace.register_action(move |workspace, _: &zed_actions::OpenSettings, _, cx| {
+            assert!(workspace.active_modal::<SearchEverywhere>(cx).is_none());
+            executions.update(cx, |count, _| *count += 1);
+        });
+        cx.clear_key_bindings();
+        let context = Some("SearchEverywhere > Editor");
+        cx.bind_keys([
+            gpui::KeyBinding::new("f8", menu::Confirm, context),
+            gpui::KeyBinding::new("f9", menu::SecondaryConfirm, context),
+            gpui::KeyBinding::new("f10", zed_actions::OpenSettings, context),
+        ]);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_resize(size(px(420.), px(480.)));
+
+    for (index, shortcut) in ["KEY_BINDING-f9", "KEY_BINDING-f8"].into_iter().enumerate() {
+        cx.dispatch_action(search::FindAction);
+        cx.simulate_input("settings");
+        settle(cx);
+        assert!(cx.debug_bounds("KEY_BINDING-f10").is_none());
+        let button = cx.debug_bounds(shortcut).expect("search shortcut");
+        let dialog = cx.debug_bounds("search-everywhere").expect("modal");
+        assert!(dialog.contains(&button.center()));
+        cx.simulate_click(button.center(), Modifiers::none());
+        settle(cx);
+        executions.read_with(cx, |count, _| assert_eq!(*count, index));
+        requests.read_with(cx, |requests, _| {
+            assert_eq!(requests.len(), 1);
+            let request = requests.first().expect("add new shortcut");
+            assert_eq!(request.action, "zed::OpenSettings");
+            assert!(request.binding.is_none());
+        });
+    }
+
+    cx.dispatch_action(search::FindAction);
+    cx.simulate_input("打开设置");
+    settle(cx);
+    modal(&workspace, cx).update_in(cx, |picker, window, cx| {
+        picker.confirm(false, window, cx);
+        picker.confirm(false, window, cx);
+    });
+    settle(cx);
+    executions.read_with(cx, |count, _| assert_eq!(*count, 2));
+}
+
+#[gpui::test]
+async fn deferred_action_confirm_only_applies_to_the_current_query(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    let original_selection = selection(&workspace, cx);
+    let requests = capture_keybindings(&workspace, cx);
+    cx.dispatch_action(search::FindAction);
+    cx.simulate_input("find file");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    picker.update_in(cx, |picker, window, cx| {
+        picker.refresh(window, cx);
+        assert!(picker.hits.is_empty() && picker.search.pending());
+        picker.confirm(true, window, cx);
+        picker
+            .input
+            .update(cx, |input, cx| input.set_text("全选", window, cx));
+    });
+    settle(cx);
+    requests.read_with(cx, |requests, _| assert!(requests.is_empty()));
+    assert_eq!(picker, modal(&workspace, cx));
+    picker.update_in(cx, |picker, window, cx| {
+        assert_eq!(picker.query, "全选");
+        picker.refresh(window, cx);
+        assert!(picker.hits.is_empty() && picker.search.pending());
+        picker.confirm(true, window, cx);
+        picker.confirm(true, window, cx);
+    });
+    settle(cx);
+    assert_eq!(selection(&workspace, cx), original_selection);
+    requests.read_with(cx, |requests, _| {
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests.first().expect("current request").action,
+            "editor::SelectAll"
+        );
+    });
+}
+
+#[gpui::test]
+async fn action_dispatch_rechecks_bindings_and_focus_after_dismissal(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    let original_selection = selection(&workspace, cx);
+    let requests = capture_keybindings(&workspace, cx);
+    for secondary in [true, false] {
+        cx.dispatch_action(search::FindAction);
+        cx.simulate_input("select all");
+        settle(cx);
+        modal(&workspace, cx).update_in(cx, |picker, window, cx| {
+            picker.confirm(secondary, window, cx);
+            assert!(picker.focus.is_focused(window));
+            if secondary {
+                cx.clear_key_bindings();
+            } else {
+                window.blur(cx);
+            }
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<SearchEverywhere>(cx).is_none());
+        });
+        requests.read_with(cx, |requests, _| assert!(requests.is_empty()));
+        assert_eq!(selection(&workspace, cx), original_selection);
+    }
+}
+
+#[gpui::test]
+async fn actions_hidden_during_dismissal_are_neither_executed_nor_rebound(cx: &mut TestAppContext) {
+    struct Hidden;
+    impl gpui::Global for Hidden {}
+
+    let (workspace, cx) = setup(cx).await;
+    let original_selection = selection(&workspace, cx);
+    let requests = capture_keybindings(&workspace, cx);
+    for secondary in [true, false] {
+        cx.dispatch_action(search::FindAction);
+        cx.simulate_input("select all");
+        settle(cx);
+        modal(&workspace, cx).update_in(cx, |picker, window, cx| {
+            picker.command_name =
+                |action, cx| (!cx.has_global::<Hidden>()).then(|| action.name().into());
+            picker.confirm(secondary, window, cx);
+            assert!(picker.focus.is_focused(window));
+            cx.set_global(Hidden);
+        });
+        settle(cx);
+        requests.read_with(cx, |requests, _| assert!(requests.is_empty()));
+        assert_eq!(selection(&workspace, cx), original_selection);
+        cx.update(|_, cx| cx.remove_global::<Hidden>());
+    }
+}
+
+#[gpui::test]
+async fn unavailable_keybinding_or_original_focus_keeps_search_open(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    let original_selection = selection(&workspace, cx);
+    cx.dispatch_action(search::FindAction);
+    cx.simulate_input("select all");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    cx.simulate_keystrokes("alt-enter");
+    assert_eq!(picker, modal(&workspace, cx));
+    picker.update(cx, |picker, cx| {
+        assert!(picker.search.unassignable_action.is_some());
+        picker.focus = cx.focus_handle();
+        cx.notify();
+    });
+    cx.simulate_keystrokes("enter alt-enter");
+    settle(cx);
+    assert_eq!(picker, modal(&workspace, cx));
+    assert_eq!(selection(&workspace, cx), original_selection);
+    picker.update_in(cx, |picker, window, cx| {
+        assert!(!picker.focus.is_rendered(window));
+        assert!(picker.focus_handle(cx).is_focused(window));
+        let index = picker.search.unassignable_action.expect("action");
+        assert!(picker.available_action(index, window, cx).is_none());
+    });
 }
 
 #[gpui::test(iterations = 3)]

@@ -8399,3 +8399,12 @@ Call target could not be resolved	无法解析调用目标
 Value crosses an unresolved boundary	值流经过无法解析的边界
 Could not save the shortcut. Check the keymap and reopen the binding.	无法保存快捷键。请检查键位配置，再重新打开该绑定。
 Could not remove the shortcut. Check the keymap and reopen the binding.	无法删除快捷键。请检查键位配置，再重新打开该绑定。
+This action cannot be assigned a shortcut.	无法为此操作分配快捷键。
+Multiple shortcuts match. Select a binding to edit.	有多个匹配的快捷键。请选择要编辑的绑定。
+This shortcut has changed. Choose it again.	此快捷键已更改，请重新选择。
+This shortcut conflicts with {action} and {count} more bindings.	此快捷键与“{action}”及其他 {count} 个绑定冲突。
+This shortcut conflicts with {action}.	此快捷键与“{action}”冲突。
+One other binding uses this shortcut.	另有 1 个绑定使用此快捷键。
+{count} other bindings use this shortcut.	另有 {count} 个绑定使用此快捷键。
+View bindings	查看绑定
+Selects all text in the editor.	选中编辑器中的全部文本。
