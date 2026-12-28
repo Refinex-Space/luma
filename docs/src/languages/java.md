@@ -95,6 +95,20 @@ editor context menu or the command palette.
 | Toggle Project Symbols                     | Search for workspace symbols and library classes returned by the server.                                                |
 | Rename                                     | Request a semantic rename. Review the affected files before saving.                                                     |
 
+### Trace a value through a static call
+
+Wait for JDT to finish importing your trusted local project. Place the caret
+on a local variable or parameter and choose **Value Sources** or **Value Uses**.
+Follow the argument into the called static method, then follow its return value
+back to the corresponding call. Filter by method or file path. Press `Enter`
+to open the selected expression.
+
+A trace can follow a chain of declared module dependencies one call at a time.
+Production code cannot follow a test-only dependency. A missing source root,
+ambiguous binding, generated file or unresolved project import can stop the
+trace. If you edit a file or refresh the model, run the trace again.
+See [Finding and navigating](../finding-navigating.md#trace-values-inside-a-method).
+
 ### Inspect usages while editing {#inspect-java-usages}
 
 Choose **Project** for locations inside the current worktree or **Libraries**

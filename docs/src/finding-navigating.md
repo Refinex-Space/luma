@@ -25,6 +25,18 @@ Luma indexes local source files in the background, including files you have neve
 
 The local index follows the files visible in your project. It skips private files, symbolic links, and files over 8 MiB. It uses supported language outlines and can recognize common Java type and member declarations before the Java extension loads. Trusted local projects can reuse a cache of saved declarations across sessions. Remote projects use open documents and language server results.
 
+### Trace values through direct calls {#trace-values-inside-a-method}
+
+In a trusted, unshared local project, place the caret on a variable or parameter. Run **Value Sources** to find which assignments can reach it. Use **Value Uses** to follow reads, arguments and returns.
+
+1. Type a relative path, method name or expression to filter the list.
+2. Select a row to preview the corresponding file. The header shows the path. A narrow window puts the preview below the results.
+3. Press `Enter` to select the expression in its file. Open it in a split to keep the caller visible, or press `Esc` to return without navigating.
+
+Luma connects an argument to its parameter and the return value to that specific call. In the same local worktree it can follow direct Rust functions, named TypeScript imports and Java static methods when a language server identifies a unique target. For Java, wait for project import to finish. Each step across modules needs a visible dependency in the direction of the call.
+
+If a language server cannot confirm the next step, you can still inspect the local path. **Partial results** can indicate an ambiguous call, dynamic dispatch, recursion, a hidden source file or an analysis limit. After an edit, project reimport or access change, start a new trace.
+
 ## Find and replace in a file
 
 Press {#kb buffer_search::Deploy} to find text or {#kb buffer_search::DeployReplace} to replace it. Select text first to start with that selection. Use the selection filter to limit changes to a block.
