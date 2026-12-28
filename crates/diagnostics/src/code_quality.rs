@@ -29,7 +29,7 @@ use std::{
     time::Duration,
 };
 use util::ResultExt as _;
-use workspace::Workspace;
+use workspace::{Workspace, dock::PanelActivity};
 
 actions!(
     code_quality,
@@ -89,6 +89,45 @@ struct FileResult {
     unsaved: bool,
     buffer: Option<(EntityId, clock::Global)>,
 }
+
+#[derive(Default)]
+struct AnalysisResults {
+    files: BTreeMap<PathBuf, FileResult>,
+    issue_count: usize,
+    degraded_files: usize,
+}
+
+// The dock redraws even when the panel is closed. Keep map access read-only so
+// no report can change without updating the totals used on the render path.
+impl std::ops::Deref for AnalysisResults {
+    type Target = BTreeMap<PathBuf, FileResult>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.files
+    }
+}
+
+impl AnalysisResults {
+    fn insert(&mut self, path: PathBuf, report: FileResult) {
+        self.issue_count += report.issues.len();
+        self.degraded_files += usize::from(report.degraded.is_some());
+        if let Some(previous) = self.files.insert(path, report) {
+            self.subtract(&previous);
+        }
+    }
+
+    fn remove(&mut self, path: &Path) -> Option<FileResult> {
+        let previous = self.files.remove(path)?;
+        self.subtract(&previous);
+        Some(previous)
+    }
+
+    fn subtract(&mut self, report: &FileResult) {
+        self.issue_count -= report.issues.len();
+        self.degraded_files -= usize::from(report.degraded.is_some());
+    }
+}
+
 #[derive(Clone)]
 enum Scope {
     Current,
@@ -151,9 +190,10 @@ struct QualityService {
     workspace: WeakEntity<Workspace>,
     server: lsp::LanguageServerId,
     status: String,
+    last_outcome: PanelActivity,
     running: bool,
     current: Option<PathBuf>,
-    results: BTreeMap<PathBuf, FileResult>,
+    results: AnalysisResults,
     tracked_fix: Option<TrackedFix>,
     engine: Option<Engine>,
     pending: VecDeque<PathBuf>,
@@ -214,8 +254,9 @@ fn register(workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Con
             workspace: handle,
             server,
             status: ui::t("Waiting for a supported file").into(),
+            last_outcome: PanelActivity::Idle,
             running: false,
-            results: BTreeMap::new(),
+            results: AnalysisResults::default(),
             tracked_fix: None,
             current: None,
             engine: None,
@@ -242,6 +283,9 @@ fn register(workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Con
                 .await;
             this.update(cx, |this, cx| {
                 this.optional = optional;
+                if this.activity() == PanelActivity::Stopped {
+                    return;
+                }
                 for path in this
                     .tracked
                     .values()
@@ -375,6 +419,18 @@ fn eligible(path: &Path, config: &Config) -> bool {
 }
 
 impl QualityService {
+    fn activity(&self) -> PanelActivity {
+        if self.running
+            || self.discovery.is_some()
+            || !self.pending.is_empty()
+            || !self.timers.is_empty()
+        {
+            PanelActivity::Running
+        } else {
+            self.last_outcome
+        }
+    }
+
     fn blocked(&self, cx: &App) -> Option<&'static str> {
         let project = self.project.read(cx);
         if Options::get_global(cx).0.enabled == Some(false) {
@@ -584,7 +640,9 @@ impl QualityService {
                                 | "jsconfig.json"
                                 | "package.json"
                         )
-                    ) && (self.running || !self.results.is_empty() || !self.tracked.is_empty())
+                    ) && (self.activity() == PanelActivity::Running
+                        || !self.results.is_empty()
+                        || !self.tracked.is_empty())
                     {
                         self.reconfigure(cx);
                         return;
@@ -710,13 +768,20 @@ impl QualityService {
         if self.active_analysis.as_deref() == Some(path) {
             self.active_analysis = None;
         }
-        self.timers.remove(path);
+        if self.timers.remove(path).is_some() && self.activity() != PanelActivity::Running {
+            cx.notify();
+        }
+        let queued_files = self.pending.len();
         self.pending.retain(|queued| queued != path);
+        self.skipped += queued_files - self.pending.len();
         if let Some(fix) = self.tracked_fix.as_mut().filter(|fix| fix.path == path) {
             fix.state = Recheck::Stale;
             cx.notify();
         }
         if self.results.remove(path).is_some() {
+            if self.last_outcome == PanelActivity::Completed {
+                self.last_outcome = PanelActivity::Incomplete;
+            }
             self.refresh_java_report(path, false, cx);
             self.publish(path, &[], cx).log_err();
             cx.notify();
@@ -732,6 +797,11 @@ impl QualityService {
         };
         if config.automatic == Some(false) {
             return;
+        }
+        if self.activity() != PanelActivity::Running {
+            self.last_outcome = PanelActivity::Idle;
+            self.status = ui::t("Waiting for analysis").into();
+            cx.notify();
         }
         let delay =
             Duration::from_millis(config.debounce_ms.unwrap_or(750).clamp(100, 10000).into());
@@ -757,6 +827,7 @@ impl QualityService {
 
     fn reconfigure(&mut self, cx: &mut Context<Self>) {
         self.cancel(cx);
+        self.last_outcome = PanelActivity::Idle;
         self.reset_review(cx);
         self.reset_java_reports();
         if self.blocked(cx).is_some() {
@@ -765,7 +836,7 @@ impl QualityService {
             fix.state = Recheck::NoCoverage;
         }
         if !self.results.is_empty() {
-            self.results.clear();
+            self.results = AnalysisResults::default();
             self.project.read(cx).lsp_store().update(cx, |store, cx| {
                 store.clear_local_diagnostic_source(self.server, cx)
             });
@@ -809,6 +880,7 @@ impl QualityService {
         self.failures = 0;
         self.skipped = 0;
         self.last_error = None;
+        self.last_outcome = PanelActivity::Stopped;
         self.status = self.blocked(cx).unwrap_or(ui::t("Stopped")).into();
         cx.notify();
     }
@@ -948,6 +1020,7 @@ impl QualityService {
             }
         }
         if self.pending.is_empty() && !self.running {
+            self.last_outcome = PanelActivity::Idle;
             self.status = ui::t("No eligible files").into();
             cx.notify();
             return;
@@ -1012,7 +1085,9 @@ impl QualityService {
                     let snapshot = this.read_with(cx, |service, cx| {
                         let buffer = buffer.read(cx);
                         anyhow::ensure!(
-                            service.blocked(cx).is_none()
+                            stamp == service.sequence
+                                && service.active_analysis.as_ref() == Some(&path)
+                                && service.blocked(cx).is_none()
                                 && buffer_path(buffer, cx).as_ref() == Some(&path)
                                 && service.config(&path, cx).is_some(),
                             ui::t("Analysis target is no longer available")
@@ -1076,26 +1151,34 @@ impl QualityService {
                         this.cancel(cx);
                         return;
                     }
+                    // A dependency can invalidate the file before it even opens. Neither
+                    // a late open error nor an analyzer response belongs to the new input.
+                    if this.active_analysis.take().as_ref() != Some(&path) {
+                        if let Ok((engine, _, _)) = result {
+                            this.engine = engine;
+                        }
+                        if !this.pending.contains(&path) {
+                            this.skipped += 1;
+                        }
+                        this.next(cx);
+                        return;
+                    }
                     let checking = this.tracked_fix.as_ref().is_some_and(|fix| {
                         fix.path == path && fix.state == Recheck::Analyzing(stamp)
                     });
-                    let current = this.active_analysis.take().as_ref() == Some(&path);
                     let outcome = result.and_then(|(engine, result, buffer)| {
                         this.engine = engine;
-                        // The local buffer may be unchanged while a dependency
-                        // invalidates the classpath used by this in-flight analysis.
-                        if !current {
-                            return Ok(Recheck::Stale);
-                        }
                         let mut result = result?;
                         result.unsaved = buffer.read(cx).is_dirty();
                         if (result.unsaved && !this.tracked.values().any(|(open, _)| open == &path))
                             || buffer_path(buffer.read(cx), cx).as_ref() != Some(&path)
                             || !result.matches(&buffer, cx)
                         {
+                            this.skipped += 1;
                             return Ok(Recheck::Stale);
                         }
                         let Some((_, _, options)) = this.config(&path, cx) else {
+                            this.skipped += 1;
                             return Ok(Recheck::NoCoverage);
                         };
                         let check = this.tracked_fix.as_mut().filter(|_| checking).map(|fix| {
@@ -1136,30 +1219,30 @@ impl QualityService {
             }));
             return;
         }
-        let partial = self
-            .results
-            .values()
-            .filter(|report| report.degraded.is_some())
-            .count();
+        let partial = self.results.degraded_files;
         self.status = if let Some(error) = &self.last_error {
+            self.last_outcome = PanelActivity::Failed;
             if ui::is_chinese() {
                 format!("{} 项失败 · {error}", self.failures)
             } else {
                 format!("{} failed · {error}", self.failures)
             }
         } else if self.skipped > 0 {
+            self.last_outcome = PanelActivity::Incomplete;
             if ui::is_chinese() {
                 format!("部分完成 · 已跳过至少 {} 项", self.skipped)
             } else {
                 format!("Partial · {}+ skipped", self.skipped)
             }
         } else if partial > 0 {
+            self.last_outcome = PanelActivity::Incomplete;
             if ui::is_chinese() {
                 format!("降级分析 · {partial} 个文件")
             } else {
                 format!("Degraded · {partial} files")
             }
         } else {
+            self.last_outcome = PanelActivity::Completed;
             ui::t("Ready").into()
         };
         self.finish_review(cx);

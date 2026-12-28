@@ -35,6 +35,7 @@
 //!   UPDATE_BASELINE - Set to update baseline images instead of comparing
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
 //!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, compact, or rust directory.
+//!     Use activity/{light,dark,compact} with the packaged Code Quality runtime to exercise analysis.
 //!   LUMA_SEARCH_VISUAL - Capture native search interactions in a light, dark or compact directory.
 //!   LUMA_MARKDOWN_VISUAL - Exercise the Markdown document in an absolute light, dark or compact directory.
 //!   LUMA_GIT_VISUAL - Capture the isolated Git workbench in an absolute dark, light, or compact directory.
@@ -3403,12 +3404,24 @@ fn run_tool_window_preview(
         "Luma Light"
     };
     std::fs::create_dir_all(output)?;
-    let settings = serde_json::json!({
+    let mut settings = serde_json::json!({
         "theme": theme_name, "ui_language":"zh-CN",
         "maven": {"auto_import":false, "offline":true},
         "code_quality": {"automatic":false},
         "title_bar": {"show_sign_in":false}
     });
+    let activity = output
+        .parent()
+        .is_some_and(|parent| parent.ends_with("activity"));
+    if activity {
+        settings["code_quality"]["rules"] = serde_json::json!({"python:S139":{"enabled":true}});
+        std::fs::write(root.join("clean.py"), "print('in stock')\n")?;
+        std::fs::write(
+            root.join("stock.py"),
+            "print('in stock')  # inventory available\n",
+        )?;
+        std::fs::write(root.join("broken.py"), "def invalid(:\n")?;
+    }
     cx.update_global::<settings::SettingsStore, _>(|store, cx| {
         store.set_user_settings(&settings.to_string(), cx).result()
     })?;
@@ -3660,6 +3673,108 @@ fn run_tool_window_preview(
             && maven.read(cx).running().is_none()),
         "Unexpected dock or Maven execution"
     );
+    if activity {
+        use workspace::dock::{PanelActivity, PanelCount, PanelStatus};
+
+        let quality = cx
+            .read(|cx| {
+                workspace
+                    .read(cx)
+                    .bottom_dock()
+                    .read(cx)
+                    .visible_panel()
+                    .cloned()
+            })
+            .context("Expected a Code Quality tool window")?;
+        anyhow::ensure!(quality.persistent_name() == "CodeQualityPanel");
+        let open = |file: &str, cx: &mut VisualTestAppContext| -> Result<()> {
+            let path = spring::wait_for(cx, 10, file, |cx| {
+                let project = workspace.read(cx).project().read(cx);
+                Ok(project
+                    .find_project_path(root.join(file), cx)
+                    .filter(|path| project.entry_for_path(path, cx).is_some()))
+            })?;
+            let task = cx.update_window(handle.into(), |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_path(path, None, true, window, cx)
+                })
+            })?;
+            cx.background_executor.allow_parking();
+            let opened = cx.foreground_executor.block_test(task);
+            cx.background_executor.forbid_parking();
+            opened?;
+            cx.run_until_parked();
+            Ok(())
+        };
+        let expect = |activity, count, cx: &VisualTestAppContext| -> Result<()> {
+            let status = cx.read(|cx| quality.button_status(cx));
+            anyhow::ensure!(
+                status
+                    == PanelStatus {
+                        activity,
+                        count,
+                        unread: false
+                    },
+                "Expected {activity:?} and {count:?}, found {status:?}"
+            );
+            anyhow::ensure!(
+                cx.read(|cx| !workspace.read(cx).bottom_dock().read(cx).is_open()),
+                "Analysis must not open the dock"
+            );
+            Ok(())
+        };
+        let settle = |cx: &VisualTestAppContext| {
+            spring::wait_for(cx, 45, "the local analyzer", |cx| {
+                let status = quality.button_status(cx);
+                Ok((status.activity != PanelActivity::Running).then_some(()))
+            })
+        };
+        let tool = point(px(17.), px(height - 46.));
+        cx.simulate_click(handle.into(), tool, Modifiers::none());
+        open("clean.py", cx)?;
+        expect(PanelActivity::Idle, None, cx)?;
+        capture("03a-idle", cx)?;
+        dispatch("code_quality::AnalyzeCurrentFile", cx)?;
+        expect(PanelActivity::Running, None, cx)?;
+        capture("03b-running", cx)?;
+        dispatch("code_quality::CancelAnalysis", cx)?;
+        expect(PanelActivity::Stopped, None, cx)?;
+        capture("03c-stopped", cx)?;
+        dispatch("code_quality::AnalyzeCurrentFile", cx)?;
+        settle(cx)?;
+        expect(PanelActivity::Completed, None, cx)?;
+        capture("03c-completed", cx)?;
+        open("stock.py", cx)?;
+        dispatch("code_quality::AnalyzeCurrentFile", cx)?;
+        settle(cx)?;
+        let issues = Some(PanelCount::Issues(1));
+        expect(PanelActivity::Completed, issues, cx)?;
+        capture("03d-issues", cx)?;
+        let badge = point(px(26.), px(height - 55.));
+        cx.simulate_mouse_move(handle.into(), badge, None, Modifiers::none());
+        cx.advance_clock(std::time::Duration::from_millis(700));
+        capture("03e-tooltip", cx)?;
+        cx.simulate_click(handle.into(), badge, Modifiers::none());
+        cx.run_until_parked();
+        anyhow::ensure!(
+            cx.read(|cx| workspace
+                .read(cx)
+                .bottom_dock()
+                .read(cx)
+                .visible_panel()
+                .is_some_and(|panel| panel.panel_id() == quality.panel_id())),
+            "Badge swallowed the panel action"
+        );
+        capture("03f-issue-list", cx)?;
+        cx.simulate_click(handle.into(), tool, Modifiers::none());
+        open("broken.py", cx)?;
+        dispatch("code_quality::AnalyzeCurrentFile", cx)?;
+        settle(cx)?;
+        expect(PanelActivity::Failed, issues, cx)?;
+        capture("03g-error", cx)?;
+        cx.simulate_click(handle.into(), tool, Modifiers::none());
+        capture("03h-error-list", cx)?;
+    }
     cx.simulate_mouse_down(
         handle.into(),
         button,

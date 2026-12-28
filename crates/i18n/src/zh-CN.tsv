@@ -3143,6 +3143,7 @@ Open multiple	打开多个文件
 Open query window	打开查询窗口
 Open repo in new project	在新项目中打开仓库
 Open table	打开表
+Open terminals	已打开的终端
 Open the Markdown preview in writing mode so you can edit blocks in place.	在写作模式下打开 Markdown 预览，可直接编辑文档块。
 Open the pull request page?	打开拉取请求页面？
 Open the settings to configure providers	打开设置以配置服务商
@@ -6750,6 +6751,7 @@ Enter one environment variable per line as KEY or KEY=value.	每行一个环境�
 Environment variable names must be unique.	环境变量名称不能重复。
 Environment variables	环境变量
 Exit code	退出码
+Exit status unknown	退出状态未知
 Health check failed	健康检查失败
 Health endpoint	健康端点
 Health endpoint unavailable	健康端点不可用
@@ -7732,6 +7734,7 @@ Attachments	附件
 Custom connections	自定义连接
 Pinned	已置顶
 Unread	未读
+Unread terminal bell	有未读终端响铃
 Agent terminal	智能体终端
 Quote in draft	引用到草稿
 View sent message	查看发送时的消息

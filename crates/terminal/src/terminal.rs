@@ -3314,16 +3314,14 @@ impl Terminal {
             unsafe { append_text_to_term(&mut self.term.lock(), &lines_to_show) };
         }
 
-        match hide {
-            HideStrategy::Never => {}
-            HideStrategy::Always => {
-                cx.emit(Event::CloseTerminal);
-            }
-            HideStrategy::OnSuccess => {
-                if finished_successfully {
-                    cx.emit(Event::CloseTerminal);
-                }
-            }
+        if hide == HideStrategy::Always
+            || (hide == HideStrategy::OnSuccess && finished_successfully)
+        {
+            cx.emit(Event::CloseTerminal);
+        } else {
+            // A silent task can exit without a final PTY wakeup. Retained tabs
+            // still need to display the exit status and any generated summary.
+            cx.emit(Event::Wakeup);
         }
     }
 
@@ -4909,6 +4907,69 @@ mod tests {
         );
         let input_log = terminal.update(cx, |terminal, _| terminal.take_input_log());
         assert_eq!(input_log, vec![b"user input".to_vec()]);
+    }
+
+    #[gpui::test]
+    async fn silent_task_exit_wakes_the_view_once(cx: &mut TestAppContext) {
+        let terminal = init_terminal_test(cx, b"");
+        let mut events = cx.events(&terminal);
+
+        for (exit, hide, expected, event) in [
+            (
+                Some(ExitStatus::default()),
+                HideStrategy::Never,
+                TaskStatus::Completed { success: true },
+                Event::Wakeup,
+            ),
+            (
+                None,
+                HideStrategy::OnSuccess,
+                TaskStatus::Unknown,
+                Event::Wakeup,
+            ),
+            (
+                Some(ExitStatus::default()),
+                HideStrategy::OnSuccess,
+                TaskStatus::Completed { success: true },
+                Event::CloseTerminal,
+            ),
+            (
+                None,
+                HideStrategy::Always,
+                TaskStatus::Unknown,
+                Event::CloseTerminal,
+            ),
+        ] {
+            let mode = TerminalMode::task(SpawnInTerminal {
+                hide,
+                show_summary: false,
+                show_command: false,
+                ..Default::default()
+            });
+            let TerminalModeKind::Task {
+                state,
+                completion_tx,
+            } = mode.0
+            else {
+                unreachable!("task mode");
+            };
+            let completion = terminal.update(cx, |terminal, cx| {
+                terminal.task = Some(state);
+                terminal.completion_tx = Some(completion_tx);
+                terminal.wait_for_completed_task(cx)
+            });
+            terminal.update(cx, |terminal, cx| {
+                terminal.register_task_finished(exit, cx);
+                terminal.register_task_finished(None, cx);
+            });
+            assert_eq!(events.try_recv(), Ok(event));
+            assert!(events.try_recv().is_err());
+            assert_eq!(completion.await, exit);
+            assert_eq!(
+                terminal.read_with(cx, |terminal, _| terminal.task().map(|task| task.status)),
+                Some(expected)
+            );
+        }
     }
 
     #[gpui::test]

@@ -548,7 +548,10 @@ impl TerminalView {
     }
 
     pub fn clear_bell(&mut self, cx: &mut Context<TerminalView>) {
-        self.has_bell = false;
+        if self.has_bell {
+            self.has_bell = false;
+            cx.emit(ItemEvent::UpdateTab);
+        }
         cx.emit(Event::Wakeup);
     }
 
@@ -1124,6 +1127,9 @@ impl TerminalView {
         self._terminal_subscriptions =
             subscribe_for_terminal_events(&terminal, self.workspace.clone(), window, cx);
         self.terminal = terminal;
+        self.has_bell = false;
+        cx.emit(ItemEvent::UpdateTab);
+        cx.notify();
     }
 
     fn rerun_button(&self, task: &TaskState) -> Option<IconButton> {
@@ -1197,7 +1203,10 @@ fn subscribe_for_terminal_events(
                 }
 
                 Event::Bell => {
-                    terminal_view.has_bell = true;
+                    if !terminal_view.has_bell {
+                        terminal_view.has_bell = true;
+                        cx.emit(ItemEvent::UpdateTab);
+                    }
                     if let TerminalBell::System = TerminalSettings::get_global(cx).bell {
                         window.play_system_bell();
                     }

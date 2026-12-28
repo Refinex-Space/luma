@@ -21,6 +21,7 @@ fn stale() -> &'static str {
 pub(super) struct Checks {
     pub strict: bool,
     pub last_commit_ok: bool,
+    pub(super) outcome: PanelActivity,
     generation: u64,
     pending: Option<Task<()>>,
     report: Option<Arc<Report>>,
@@ -29,6 +30,14 @@ pub(super) struct Checks {
 }
 
 impl Checks {
+    pub(super) fn activity(&self) -> PanelActivity {
+        if self.pending.is_some() {
+            PanelActivity::Running
+        } else {
+            self.outcome
+        }
+    }
+
     pub fn reset(&mut self) {
         // Never reuse a request number when switching away and back to the same checkout.
         *self = Self {
@@ -44,6 +53,7 @@ impl Checks {
         self.generation += 1;
         self.pending = None;
         self.report = None;
+        self.outcome = PanelActivity::Incomplete;
         self.message = Some(stale());
         self.expanded = false;
         true
@@ -618,6 +628,7 @@ impl GitPanel {
         }
         self.commit_checks.invalidate();
         if !self.can_check_staged_changes(cx) || self.project.read(cx).is_shared() {
+            self.commit_checks.outcome = PanelActivity::Incomplete;
             self.commit_checks.message = Some(ui::t(
                 "Requires a trusted local repository with write access.",
             ));
@@ -649,11 +660,16 @@ impl GitPanel {
                     panel.commit_checks.pending = None;
                     match result {
                         Ok(Ok(report)) if report.current(panel, cx) => {
+                            panel.commit_checks.outcome = report.outcome();
                             panel.commit_checks.expanded = !report.verified();
                             panel.commit_checks.report = Some(Arc::new(report));
                         }
-                        Ok(Ok(_)) => panel.commit_checks.message = Some(stale()),
+                        Ok(Ok(_)) => {
+                            panel.commit_checks.outcome = PanelActivity::Incomplete;
+                            panel.commit_checks.message = Some(stale());
+                        }
                         _ => {
+                            panel.commit_checks.outcome = PanelActivity::Failed;
                             panel.commit_checks.message =
                                 Some(ui::t("Could not verify the staged changes"))
                         }
@@ -715,22 +731,30 @@ impl GitPanel {
 }
 
 impl Report {
-    fn status(&self) -> (&'static str, Color) {
-        if self.index.is_empty() {
-            return (ui::t("Nothing staged"), Color::Muted);
-        }
+    fn outcome(&self) -> PanelActivity {
         if !self.whitespace_ok
             || self
                 .reviews
                 .iter()
                 .any(|check| !check.lines.errors.is_empty() || !check.lines.warnings.is_empty())
         {
-            return (ui::t("Commit checks found issues"), Color::Error);
+            PanelActivity::Failed
+        } else if self.verified() {
+            PanelActivity::Completed
+        } else {
+            PanelActivity::Incomplete
         }
-        if !self.verified() {
-            return (ui::t("Staged changes not fully verified"), Color::Warning);
+    }
+
+    fn status(&self) -> (&'static str, Color) {
+        if self.index.is_empty() {
+            return (ui::t("Nothing staged"), Color::Muted);
         }
-        (ui::t("Staged changes verified"), Color::Success)
+        match self.outcome() {
+            PanelActivity::Failed => (ui::t("Commit checks found issues"), Color::Error),
+            PanelActivity::Completed => (ui::t("Staged changes verified"), Color::Success),
+            _ => (ui::t("Staged changes not fully verified"), Color::Warning),
+        }
     }
 
     fn details(&self, generation: u64, cx: &Context<GitPanel>) -> AnyElement {
@@ -924,6 +948,7 @@ impl GitPanel {
     pub(crate) fn render_commit_checks(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let checks = &self.commit_checks;
         let pending = checks.pending.is_some();
+        let generation = checks.generation;
         let (status, color) = if pending {
             (ui::t("Running commit checks…"), Color::Muted)
         } else if let Some(message) = checks.message {
@@ -1000,9 +1025,17 @@ impl GitPanel {
                 .icon_size(IconSize::Small)
                 .disabled(self.pending_commit.is_some())
                 .on_click(cx.listener(move |panel, _, _, cx| {
+                    if generation != panel.commit_checks.generation
+                        || panel.pending_commit.is_some()
+                    {
+                        return;
+                    }
                     if pending {
-                        panel.invalidate_checks(cx);
-                        panel.commit_checks.message = Some(ui::t("Cancelled"));
+                        if panel.commit_checks.pending.is_some() {
+                            panel.invalidate_checks(cx);
+                            panel.commit_checks.outcome = PanelActivity::Stopped;
+                            panel.commit_checks.message = Some(ui::t("Cancelled"));
+                        }
                     } else {
                         panel.run_commit_checks(cx);
                     }

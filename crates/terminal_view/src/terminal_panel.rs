@@ -32,7 +32,7 @@ use workspace::{
     MoveItemToPaneInDirection, MovePaneDown, MovePaneLeft, MovePaneRight, MovePaneUp, Pane,
     PaneGroup, SplitDirection, SplitDown, SplitLeft, SplitMode, SplitRight, SplitUp, SwapPaneDown,
     SwapPaneLeft, SwapPaneRight, SwapPaneUp, ToggleZoom, Workspace,
-    dock::{DockPosition, Panel, PanelEvent, PanelHandle},
+    dock::{DockPosition, Panel, PanelActivity, PanelCount, PanelEvent, PanelHandle, PanelStatus},
     item::SerializableItem,
     move_active_item, pane,
     tasks::{RunningTaskControl, TaskLaunch},
@@ -1809,6 +1809,19 @@ impl Focusable for TerminalPanel {
     }
 }
 
+fn include_task_status(activity: PanelActivity, task: TaskStatus) -> PanelActivity {
+    // A running task should remain visible even if an older tab failed. Once
+    // all tasks exit, a successful tab cannot mask a failure or missing result.
+    match (activity, task) {
+        (PanelActivity::Running, _) | (_, TaskStatus::Running) => PanelActivity::Running,
+        (PanelActivity::Failed, _) | (_, TaskStatus::Completed { success: false }) => {
+            PanelActivity::Failed
+        }
+        (PanelActivity::Unknown, _) | (_, TaskStatus::Unknown) => PanelActivity::Unknown,
+        (_, TaskStatus::Completed { success: true }) => PanelActivity::Completed,
+    }
+}
+
 impl Panel for TerminalPanel {
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
         self.active_pane.focus_handle(cx)
@@ -1899,21 +1912,33 @@ impl Panel for TerminalPanel {
         })
     }
 
-    fn icon_label(&self, _window: &Window, cx: &App) -> Option<String> {
-        if !TerminalSettings::get_global(cx).show_count_badge {
-            return None;
+    fn button_status(&self, cx: &App) -> PanelStatus {
+        let mut status = PanelStatus::default();
+        let mut count = 0;
+        for pane in self.center.panes() {
+            let pane = pane.read(cx);
+            count += pane.items_len();
+            for item in pane.items() {
+                if status.unread && status.activity == PanelActivity::Running {
+                    break;
+                }
+                if let Some(view) = item.downcast::<TerminalView>() {
+                    let view = view.read(cx);
+                    status.unread |= view.has_bell();
+                    if let Some(task) = view.terminal().read(cx).task() {
+                        status.activity = include_task_status(status.activity, task.status);
+                    }
+                } else if status.activity != PanelActivity::Running
+                    && item.downcast::<FailedToSpawnTerminal>().is_some()
+                {
+                    status.activity = PanelActivity::Failed;
+                }
+            }
         }
-        let count = self
-            .center
-            .panes()
-            .into_iter()
-            .map(|pane| pane.read(cx).items_len())
-            .sum::<usize>();
-        if count == 0 {
-            None
-        } else {
-            Some(count.to_string())
+        if count > 0 && TerminalSettings::get_global(cx).show_count_badge {
+            status.count = Some(PanelCount::Terminals(count));
         }
+        status
     }
 
     fn persistent_name() -> &'static str {
@@ -2024,7 +2049,11 @@ impl TerminalProvider {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, num::NonZero, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        num::NonZero,
+        rc::Rc,
+    };
 
     use super::*;
     use crate::persistence::{SerializedPane, SerializedPaneGroup};
@@ -2189,6 +2218,10 @@ mod tests {
                         "should spawn `FailedToSpawnTerminal` pane"
                     );
                     assert_eq!(terminal_panel.pending_terminals_to_add, 0);
+                    assert_eq!(
+                        terminal_panel.button_status(cx).activity,
+                        PanelActivity::Failed
+                    );
                 })
             })
             .unwrap();
@@ -2653,6 +2686,20 @@ mod tests {
     }
     impl workspace::ModalView for FocusOnlyModal {}
 
+    fn display_terminal(cx: &mut App) -> Entity<Terminal> {
+        cx.new(|cx| {
+            terminal::TerminalBuilder::new_display_only(
+                terminal::terminal_settings::CursorShape::default(),
+                terminal::terminal_settings::AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                util::paths::PathStyle::local(),
+            )
+            .subscribe(cx)
+        })
+    }
+
     async fn open_center_display_terminal(
         workspace: &Entity<Workspace>,
         cx: &mut VisualTestContext,
@@ -2660,18 +2707,7 @@ mod tests {
         workspace
             .update_in(cx, |workspace, window, cx| {
                 TerminalPanel::add_center_terminal(workspace, window, cx, |_, cx| {
-                    let terminal = cx.new(|cx| {
-                        terminal::TerminalBuilder::new_display_only(
-                            terminal::terminal_settings::CursorShape::default(),
-                            terminal::terminal_settings::AlternateScroll::On,
-                            None,
-                            0,
-                            cx.background_executor(),
-                            util::paths::PathStyle::local(),
-                        )
-                        .subscribe(cx)
-                    });
-                    gpui::Task::ready(Ok(terminal))
+                    gpui::Task::ready(Ok(display_terminal(cx)))
                 })
             })
             .await
@@ -3012,6 +3048,222 @@ mod tests {
             .expect("Failed to initialize workspace with terminal panel");
 
         (window_handle, terminal_panel)
+    }
+
+    fn add_display_tab(
+        panel: &TerminalPanel,
+        pane: &Entity<Pane>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<TerminalView> {
+        let terminal = display_terminal(cx);
+        let view = cx.new(|cx| {
+            TerminalView::new(
+                terminal,
+                panel.workspace.clone(),
+                None,
+                panel.project.clone(),
+                window,
+                cx,
+            )
+        });
+        pane.update(cx, |pane, cx| {
+            pane.add_item(Box::new(view.clone()), true, false, None, window, cx)
+        });
+        view
+    }
+
+    fn observe_collapsed_panel(
+        panel: &Entity<TerminalPanel>,
+        cx: &mut VisualTestContext,
+    ) -> Rc<Cell<Option<PanelStatus>>> {
+        let observed = Rc::new(Cell::new(None));
+        cx.update(|_, cx| {
+            let observed = observed.clone();
+            cx.observe(panel, move |panel, cx| {
+                let panel = panel.read(cx);
+                assert!(!panel.active);
+                observed.set(Some(panel.button_status(cx)));
+            })
+            .detach();
+        });
+        observed
+    }
+
+    #[test]
+    fn terminal_panel_task_status_is_independent_of_tab_order() {
+        let mut statuses = Vec::new();
+        for (task, expected) in [
+            (
+                TaskStatus::Completed { success: true },
+                PanelActivity::Completed,
+            ),
+            (TaskStatus::Unknown, PanelActivity::Unknown),
+            (
+                TaskStatus::Completed { success: false },
+                PanelActivity::Failed,
+            ),
+            (TaskStatus::Running, PanelActivity::Running),
+        ] {
+            statuses.push(task);
+            let tasks = statuses.iter().copied();
+            assert_eq!(
+                tasks.clone().fold(PanelActivity::Idle, include_task_status),
+                expected
+            );
+            assert_eq!(
+                tasks.rev().fold(PanelActivity::Idle, include_task_status),
+                expected
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn collapsed_panel_status_tracks_bells_and_all_split_tabs(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (window, panel) = init_workspace_with_panel(cx).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let (split, view) = panel.update_in(cx, |panel, window, cx| {
+            let project = panel.project.upgrade().expect("workspace project");
+            let split = new_terminal_pane(panel.workspace.clone(), project, false, window, cx);
+            panel
+                .center
+                .split(&panel.active_pane, &split, SplitDirection::Right);
+            add_display_tab(panel, &panel.active_pane, window, cx);
+            let view = add_display_tab(panel, &split, window, cx);
+            add_display_tab(panel, &split, window, cx);
+            (split, view)
+        });
+        cx.run_until_parked();
+        let status =
+            |cx: &VisualTestContext| panel.read_with(cx, |panel, cx| panel.button_status(cx));
+        assert_eq!(status(cx), PanelStatus::default());
+        let observed = observe_collapsed_panel(&panel, cx);
+        let terminal = view.read_with(cx, |view, _| view.terminal().clone());
+        terminal.update(cx, |_, cx| cx.emit(terminal::Event::Bell));
+        let unread = PanelStatus {
+            unread: true,
+            ..Default::default()
+        };
+        assert_eq!(status(cx), unread);
+        assert_eq!(observed.take(), Some(unread));
+        terminal.update(cx, |_, cx| cx.emit(terminal::Event::Bell));
+        assert_eq!(observed.take(), None);
+
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.terminal.get_or_insert_default().show_count_badge = Some(true);
+                });
+            });
+        });
+        split.update_in(cx, |pane, window, cx| {
+            pane.activate_item(0, true, false, window, cx);
+        });
+        let counted = PanelStatus {
+            count: Some(PanelCount::Terminals(3)),
+            ..unread
+        };
+        assert_eq!(status(cx), counted);
+        assert_eq!(observed.take(), Some(counted));
+        view.update(cx, TerminalView::clear_bell);
+        assert_eq!(
+            observed.take(),
+            Some(PanelStatus {
+                unread: false,
+                ..counted
+            })
+        );
+        view.update(cx, TerminalView::clear_bell);
+        assert_eq!(observed.take(), None);
+
+        terminal.update(cx, |_, cx| cx.emit(terminal::Event::Bell));
+        split.update_in(cx, |pane, window, cx| {
+            pane.remove_item(view.entity_id(), false, true, window, cx);
+        });
+        assert_eq!(
+            status(cx),
+            PanelStatus {
+                count: Some(PanelCount::Terminals(2)),
+                ..Default::default()
+            }
+        );
+        assert_eq!(observed.take(), Some(status(cx)));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn collapsed_panel_status_tracks_silent_task_exit_and_reuse(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        let (window, panel) = init_workspace_with_panel(cx).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let view = panel.update_in(cx, |panel, window, cx| {
+            add_display_tab(panel, &panel.active_pane, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| cx.set_global(terminal::HeadlessTerminal(true)));
+        let observed = observe_collapsed_panel(&panel, cx);
+        for (program, expected) in [
+            ("false", PanelActivity::Failed),
+            ("true", PanelActivity::Completed),
+        ] {
+            let builder = cx
+                .update(|_, cx| {
+                    terminal::TerminalBuilder::new(
+                        None,
+                        terminal::TerminalMode::task(SpawnInTerminal {
+                            hide: task::HideStrategy::Never,
+                            show_summary: false,
+                            show_command: false,
+                            ..Default::default()
+                        }),
+                        Shell::Program(program.to_owned()),
+                        HashMap::default(),
+                        terminal::terminal_settings::CursorShape::default(),
+                        terminal::terminal_settings::AlternateScroll::On,
+                        None,
+                        vec![],
+                        Duration::ZERO,
+                        false,
+                        0,
+                        cx,
+                        vec![],
+                        util::paths::PathStyle::local(),
+                    )
+                })
+                .await
+                .expect("headless task");
+            let (terminal, completion) = view.update_in(cx, |view, window, cx| {
+                let terminal = cx.new(|cx| builder.subscribe(cx));
+                let completion = terminal.read(cx).wait_for_completed_task(cx);
+                view.set_terminal(terminal.clone(), window, cx);
+                (terminal, completion)
+            });
+            let running = PanelStatus {
+                activity: PanelActivity::Running,
+                ..Default::default()
+            };
+            assert_eq!(observed.take(), Some(running));
+            terminal.update(cx, |_, cx| cx.emit(terminal::Event::Bell));
+            assert_eq!(
+                observed.take(),
+                Some(PanelStatus {
+                    unread: true,
+                    ..running
+                })
+            );
+            let exit = completion.await.expect("task exit");
+            assert_eq!(exit.success(), expected == PanelActivity::Completed);
+            assert_eq!(
+                observed.take(),
+                Some(PanelStatus {
+                    activity: expected,
+                    unread: true,
+                    count: None,
+                })
+            );
+        }
     }
 
     #[gpui::test]

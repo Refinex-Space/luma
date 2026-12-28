@@ -10,7 +10,7 @@ use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 use ui::{ContextMenu, ListItem, PopoverMenu, Tooltip, prelude::*};
 use workspace::{
     Workspace,
-    dock::{DockPosition, Panel, PanelEvent},
+    dock::{DockPosition, Panel, PanelActivity, PanelCount, PanelEvent, PanelStatus},
 };
 
 actions!(
@@ -188,7 +188,7 @@ impl QualityPanel {
         }
         let service = self.service.read(cx);
         let mut results = Results::default();
-        for (path, file) in &service.results {
+        for (path, file) in service.results.iter() {
             if self.current_only && Some(path) != service.current.as_ref() {
                 continue;
             }
@@ -501,7 +501,7 @@ impl QualityPanel {
     }
 
     fn toolbar(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
-        let running = self.service.read(cx).running || self.service.read(cx).discovery.is_some();
+        let running = self.service.read(cx).activity() == PanelActivity::Running;
         h_flex()
             .flex_shrink_0()
             .w_full()
@@ -1167,7 +1167,8 @@ impl QualityPanel {
         }
         let service = self.service.read(cx);
         let status = service.status.clone();
-        let failed = !service.running && service.last_error.is_some();
+        let activity = service.activity();
+        let failed = activity == PanelActivity::Failed;
         let empty = if failed && self.results.files == 0 {
             ui::t("Analysis failed")
         } else if let Some(reason) = service.blocked(cx) {
@@ -1175,7 +1176,7 @@ impl QualityPanel {
         } else if self.current_only && service.current.is_none() {
             ui::t("No active file")
         } else if self.results.files == 0 {
-            if service.running {
+            if activity == PanelActivity::Running {
                 ui::t("Analyzing…")
             } else if self.current_only {
                 ui::t("Current file has not been analyzed")
@@ -1352,17 +1353,17 @@ impl Panel for QualityPanel {
     fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
         Some(ui::t("Code Quality"))
     }
-    fn icon_label(&self, _: &Window, cx: &App) -> Option<String> {
+    fn button_status(&self, cx: &App) -> PanelStatus {
         let service = self.service.read(cx);
-        if service.running {
-            return Some("…".into());
+        if service.blocked(cx).is_some() {
+            return PanelStatus::default();
         }
-        let count = service
-            .results
-            .values()
-            .map(|file| file.issues.len())
-            .sum::<usize>();
-        (count > 0).then(|| count.to_string())
+        let count = service.results.issue_count;
+        PanelStatus {
+            activity: service.activity(),
+            count: (count > 0).then_some(PanelCount::Issues(count)),
+            ..Default::default()
+        }
     }
     fn toggle_action(&self) -> Box<dyn Action> {
         Box::new(ToggleFocus)
@@ -1457,6 +1458,179 @@ mod tests {
                 range: [1, 0, 1, 1],
             }],
         }
+    }
+
+    #[gpui::test]
+    async fn code_quality_collapsed_button_tracks_scan_and_cancel(cx: &mut TestAppContext) {
+        use futures_lite::{StreamExt as _, future::poll_once};
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            crate::init(cx);
+            editor::init(cx);
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.run_until_parked();
+        let panel = multi.read_with(&*cx, |multi, cx| {
+            multi
+                .workspace()
+                .read(cx)
+                .panel::<QualityPanel>(cx)
+                .expect("panel")
+        });
+        let service = panel.read_with(&*cx, |panel, _| panel.service.clone());
+        let status = |cx: &gpui::VisualTestContext| {
+            panel.read_with(cx, |panel, cx| {
+                assert!(!panel.active);
+                panel.button_status(cx)
+            })
+        };
+        assert_eq!(status(cx), PanelStatus::default());
+
+        let mut changes = cx.notifications(&panel);
+        service.update(cx, |service, cx| service.scan(Scope::Workspace, cx));
+        assert_eq!(status(cx).activity, PanelActivity::Running);
+        assert_eq!(poll_once(changes.next()).await, Some(Some(())));
+        service.update(cx, |service, cx| service.cancel(cx));
+        assert_eq!(poll_once(changes.next()).await, Some(Some(())));
+        cx.run_until_parked();
+        assert_eq!(status(cx).activity, PanelActivity::Stopped);
+        service.update(cx, |service, cx| service.scan(Scope::Workspace, cx));
+        cx.run_until_parked();
+        assert_eq!(status(cx), PanelStatus::default(), "empty worktree");
+
+        let path = PathBuf::from(util::path!("/root/a.py"));
+        service.update(cx, |service, cx| {
+            service.results.insert(path.clone(), FileResult::default());
+            service.next(cx);
+        });
+        assert_eq!(status(cx).activity, PanelActivity::Completed);
+        assert_eq!(status(cx).count, None);
+        service.update(cx, |service, cx| {
+            service.results.insert(
+                path.clone(),
+                FileResult {
+                    issues: vec![issue("python:S1", "INFO", "Example")],
+                    degraded: Some("example".into()),
+                    ..Default::default()
+                },
+            );
+            service.next(cx);
+        });
+        assert_eq!(status(cx).activity, PanelActivity::Incomplete);
+        assert_eq!(status(cx).count, Some(PanelCount::Issues(1)));
+        let other = PathBuf::from(util::path!("/root/b.py"));
+        service.update(cx, |service, cx| {
+            for target in [&path, &other] {
+                service.results.insert(
+                    target.clone(),
+                    FileResult {
+                        issues: vec![issue("python:S2", "INFO", "Example")],
+                        ..Default::default()
+                    },
+                );
+            }
+            service.next(cx);
+        });
+        assert_eq!(status(cx).activity, PanelActivity::Completed);
+        assert_eq!(status(cx).count, Some(PanelCount::Issues(2)));
+        service.update(cx, |service, cx| service.invalidate(&other, cx));
+        assert_eq!(status(cx).activity, PanelActivity::Incomplete);
+        assert_eq!(status(cx).count, Some(PanelCount::Issues(1)));
+        service.update(cx, |service, cx| service.scan(Scope::Workspace, cx));
+        assert_eq!(status(cx).activity, PanelActivity::Running);
+        assert_eq!(status(cx).count, Some(PanelCount::Issues(1)));
+        service.update(cx, |service, cx| service.cancel(cx));
+        assert_eq!(status(cx).activity, PanelActivity::Stopped);
+        assert_eq!(status(cx).count, Some(PanelCount::Issues(1)));
+        service.update(cx, |service, cx| service.reconfigure(cx));
+        assert_eq!(status(cx), PanelStatus::default());
+        service.update(cx, |service, cx| {
+            // Hold the worker while a queued file becomes unavailable. An earlier
+            // successful result must not make the interrupted batch look complete.
+            service.running = true;
+            service.enqueue(vec![other.clone()], 1, false, cx);
+            service.invalidate(&other, cx);
+            service.results.insert(path.clone(), FileResult::default());
+            service.running = false;
+            service.next(cx);
+        });
+        assert_eq!(status(cx).activity, PanelActivity::Incomplete);
+        service.update(cx, |service, cx| service.enqueue(vec![path], 1, false, cx));
+        assert_eq!(status(cx).activity, PanelActivity::Incomplete);
+    }
+
+    #[gpui::test(iterations = 5)]
+    async fn code_quality_button_tracks_edits_restart_and_late_errors(cx: &mut TestAppContext) {
+        use crate::code_quality::inspection_actions::tests::setup;
+        use futures_lite::{StreamExt as _, future::poll_once};
+        use gpui::UpdateGlobal as _;
+
+        let (mut cx, service) = setup(cx).await;
+        let path = cx.buffer_lsp_url.to_file_path().expect("file");
+        let panel = cx.update_workspace(|workspace, _, cx| {
+            workspace.panel::<QualityPanel>(cx).expect("panel")
+        });
+        let activity = |cx: &gpui::VisualTestContext| {
+            panel.read_with(cx, |panel, cx| panel.button_status(cx).activity)
+        };
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .project
+                        .code_quality
+                        .get_or_insert_default()
+                        .max_file_kb = Some(1);
+                });
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| service.update(cx, QualityService::cancel));
+        assert_eq!(activity(&cx), PanelActivity::Stopped);
+
+        // A small on-disk file with an oversized unsaved edit fails before launching a process.
+        let mut changes = cx.notifications(&panel);
+        cx.update_buffer(|buffer, cx| buffer.edit([(0..0, " ".repeat(1025))], None, cx));
+        cx.run_until_parked();
+        assert_eq!(activity(&cx), PanelActivity::Running);
+        assert_eq!(poll_once(changes.next()).await, Some(Some(())));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(400));
+        cx.update_buffer(|buffer, cx| buffer.edit([(0..0, " ")], None, cx));
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(400));
+        cx.run_until_parked();
+        assert_eq!(activity(&cx), PanelActivity::Running);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(351));
+        cx.run_until_parked();
+        assert_eq!(activity(&cx), PanelActivity::Failed);
+        cx.update(|_, cx| service.update(cx, QualityService::restart));
+        assert_eq!(activity(&cx), PanelActivity::Running);
+        cx.update(|_, cx| {
+            service.update(cx, |service, cx| {
+                service.scan(Scope::Open, cx);
+                assert_eq!(service.pending.front(), Some(&path));
+                // Deliver the old task's error even though cancellation normally drops its handle.
+                service.task.take().expect("analysis").detach();
+                service.cancel(cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(activity(&cx), PanelActivity::Stopped);
+        cx.update(|_, cx| {
+            service.update(cx, |service, cx| {
+                service.restart(cx);
+                service.invalidate(&path, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(activity(&cx), PanelActivity::Incomplete);
     }
 
     #[gpui::test]
@@ -2059,8 +2233,9 @@ mod tests {
                 });
         });
         cx.run_until_parked();
-        panel.read_with(&*cx, |panel, _| {
+        panel.read_with(&*cx, |panel, cx| {
             assert_eq!((panel.results.visible, panel.results.total), (0, 3));
+            assert_eq!(panel.button_status(cx).count, Some(PanelCount::Issues(3)));
             assert!(!panel.details);
         });
     }

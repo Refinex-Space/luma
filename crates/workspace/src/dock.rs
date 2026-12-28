@@ -18,7 +18,10 @@ use settings::{
     Settings, SettingsStore, TerminalDockPosition, ToolWindowButton, ToolWindowPosition,
 };
 use std::sync::Arc;
-use ui::{ContextMenu, CountBadge, Divider, DividerColor, Tooltip, prelude::*, right_click_menu};
+use ui::{
+    CommonAnimationExt as _, ContextMenu, CountBadge, Divider, DividerColor, Tooltip, prelude::*,
+    right_click_menu,
+};
 use util::ResultExt as _;
 
 pub(crate) const RESIZE_HANDLE_SIZE: Pixels = px(6.);
@@ -35,6 +38,150 @@ pub enum PanelEvent {
 }
 
 pub use proto::PanelId;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelActivity {
+    #[default]
+    Idle,
+    Running,
+    Completed,
+    Incomplete,
+    Unknown,
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelCount {
+    Changes(usize),
+    Terminals(usize),
+    Issues(usize),
+}
+
+/// A terminal can ring during a task and a scan can fail with earlier results
+/// still available. Keep those signals independent of the visible badge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelStatus {
+    pub activity: PanelActivity,
+    pub count: Option<PanelCount>,
+    pub unread: bool,
+}
+
+impl PanelActivity {
+    fn label(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Idle => return None,
+            Self::Running => ui::t("Running"),
+            Self::Completed => ui::t("Completed"),
+            Self::Incomplete => ui::t("Partial results"),
+            Self::Unknown => ui::t("Exit status unknown"),
+            Self::Failed => ui::t("Failed"),
+            Self::Stopped => ui::t("Stopped"),
+        })
+    }
+
+    fn marker(self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let (icon, color) = match self {
+            Self::Idle => return None,
+            Self::Running if cx.reduce_motion() => (IconName::Clock, Color::Accent),
+            Self::Running => (IconName::LoadCircle, Color::Accent),
+            Self::Completed => (IconName::Check, Color::Success),
+            Self::Incomplete => (IconName::Warning, Color::Warning),
+            Self::Unknown => (IconName::CircleHelp, Color::Muted),
+            Self::Failed => (IconName::Close, Color::Error),
+            Self::Stopped => (IconName::Stop, Color::Muted),
+        };
+        let fill = color.color(cx);
+        let glyph = Icon::new(icon)
+            .size(IconSize::Custom(rems_from_px(10_f32)))
+            .color(Color::Custom(ui::utils::icon_on_accent(fill)))
+            .when(self == Self::Running && !cx.reduce_motion(), |icon| {
+                icon.with_rotate_animation(1)
+            });
+        Some(
+            h_flex()
+                .absolute()
+                .bottom_neg_0p5()
+                .right_neg_0p5()
+                .size_3p5()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(cx.theme().colors().panel_background)
+                .bg(fill)
+                .child(glyph),
+        )
+    }
+}
+
+impl PanelCount {
+    fn details(self) -> (&'static str, usize) {
+        match self {
+            Self::Changes(count) => (ui::t("Changes"), count),
+            Self::Terminals(count) => (ui::t("Open terminals"), count),
+            Self::Issues(count) => (ui::t("Problems"), count),
+        }
+    }
+}
+
+impl PanelStatus {
+    fn visible_activity(self) -> PanelActivity {
+        // A successful scan with findings is not an all-clear. The issue
+        // count takes precedence, but the tooltip still reports completion.
+        if self.activity == PanelActivity::Completed
+            && matches!(self.count, Some(PanelCount::Issues(_)))
+        {
+            PanelActivity::Idle
+        } else {
+            self.activity
+        }
+    }
+
+    fn description(self) -> Option<SharedString> {
+        let count = self.count.map(|count| {
+            let (label, value) = count.details();
+            format!("{label} {value}")
+        });
+        let mut parts = [
+            self.activity.label(),
+            self.unread.then(|| ui::t("Unread terminal bell")),
+            count.as_deref(),
+        ]
+        .into_iter()
+        .flatten();
+        let mut description = parts.next()?.to_owned();
+        for part in parts {
+            description.push_str(" · ");
+            description.push_str(part);
+        }
+        Some(description.into())
+    }
+
+    // Keep the overlays out of flex layout so changing status cannot move the icon.
+    fn decorate<T: ParentElement>(self, button: T, cx: &App) -> T {
+        button
+            .children(self.count.map(|count| {
+                let badge = CountBadge::new(count.details().1);
+                if matches!(count, PanelCount::Issues(_)) {
+                    badge.tint(Color::Warning)
+                } else {
+                    badge
+                }
+            }))
+            .children(self.visible_activity().marker(cx))
+            .children(self.unread.then(|| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_2()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(cx.theme().colors().panel_background)
+                    .bg(cx.theme().colors().icon_accent)
+            }))
+    }
+}
 
 pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn persistent_name() -> &'static str;
@@ -74,8 +221,8 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn icon(&self, window: &Window, cx: &App) -> Option<ui::IconName>;
     fn icon_tooltip(&self, window: &Window, cx: &App) -> Option<&'static str>;
     fn toggle_action(&self) -> Box<dyn Action>;
-    fn icon_label(&self, _window: &Window, _: &App) -> Option<String> {
-        None
+    fn button_status(&self, _cx: &App) -> PanelStatus {
+        PanelStatus::default()
     }
     fn is_zoomed(&self, _window: &Window, _cx: &App) -> bool {
         false
@@ -134,7 +281,7 @@ pub trait PanelHandle: Send + Sync {
     fn icon(&self, window: &Window, cx: &App) -> Option<ui::IconName>;
     fn icon_tooltip(&self, window: &Window, cx: &App) -> Option<&'static str>;
     fn toggle_action(&self, window: &Window, cx: &App) -> Box<dyn Action>;
-    fn icon_label(&self, window: &Window, cx: &App) -> Option<String>;
+    fn button_status(&self, cx: &App) -> PanelStatus;
     fn panel_focus_handle(&self, cx: &App) -> FocusHandle;
     /// See `Panel::activation_focus_handle`.
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle;
@@ -253,8 +400,8 @@ where
         self.read(cx).toggle_action()
     }
 
-    fn icon_label(&self, window: &Window, cx: &App) -> Option<String> {
-        self.read(cx).icon_label(window, cx)
+    fn button_status(&self, cx: &App) -> PanelStatus {
+        self.read(cx).button_status(cx)
     }
 
     fn to_any(&self) -> AnyView {
@@ -1803,7 +1950,8 @@ impl Render for PanelButtons {
                 };
 
                 let focus_handle = dock.panel_button_focus_handle(window, cx);
-                let icon_label = entry.panel.icon_label(window, cx);
+                let status = entry.panel.button_status(cx);
+                let description = status.description();
 
                 Some(
                     right_click_menu(name)
@@ -1927,12 +2075,20 @@ impl Render for PanelButtons {
                             } else {
                                 IconSize::Small
                             };
+                            let shortcut = ui::KeyBinding::for_action(&*action, cx)
+                                .keyboard_shortcut_text(window, cx);
                             let button = IconButton::new((name, is_active_button as u64), icon)
                                 .icon_size(icon_size)
                                 .icon_color(icon_color)
                                 .selected_icon_color(selected_icon)
                                 .tab_index(0isize)
                                 .aria_label(icon_tooltip)
+                                .when_some(description.clone(), |button, text| {
+                                    button.aria_description(text)
+                                })
+                                .when_some(shortcut, |button, shortcut| {
+                                    button.aria_keyshortcuts(shortcut)
+                                })
                                 .toggle_state(is_active_button)
                                 .on_click({
                                     let action = action.boxed_clone();
@@ -1943,7 +2099,16 @@ impl Render for PanelButtons {
                                 })
                                 .when(!is_active, |this| {
                                     this.tooltip(move |_window, cx| {
-                                        Tooltip::for_action(tooltip.clone(), &*action, cx)
+                                        if let Some(description) = &description {
+                                            Tooltip::with_meta(
+                                                tooltip.clone(),
+                                                Some(&*action),
+                                                description.clone(),
+                                                cx,
+                                            )
+                                        } else {
+                                            Tooltip::for_action(tooltip.clone(), &*action, cx)
+                                        }
                                     })
                                 })
                                 .render(window, cx)
@@ -2020,13 +2185,7 @@ impl Render for PanelButtons {
                                         ))
                                     }
                                 })
-                                .when_some(
-                                    icon_label
-                                        .clone()
-                                        .filter(|_| !is_active_button)
-                                        .and_then(|label| label.parse::<usize>().ok()),
-                                    |this, count| this.child(CountBadge::new(count)),
-                                )
+                                .map(|button| status.decorate(button, cx))
                         }),
                 )
             })
@@ -2110,6 +2269,143 @@ impl StatusItemView for PanelButtons {
 pub mod test {
     use super::*;
     use gpui::{App, Context, Window, actions, div};
+
+    #[cfg(all(test, debug_assertions))]
+    #[gpui::test]
+    async fn panel_badge_survives_collapse_and_never_moves_its_button(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::tests::init_test(cx);
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| crate::MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(&*cx, |multi, _| multi.workspace().clone());
+        cx.simulate_accessibility_activation();
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.register_action(|workspace, _: &ToggleTestPanel, window, cx| {
+                workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            });
+            let panel = cx.new(|cx| {
+                let mut panel = TestPanel::new(DockPosition::Bottom, 0, cx);
+                panel.status = Some(PanelStatus::default());
+                panel
+            });
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.close_panel::<TestPanel>(window, cx);
+            panel
+        });
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("tool-button-TestPanel").expect("button");
+        for (activity, description) in [
+            (PanelActivity::Running, ui::t("Running")),
+            (PanelActivity::Unknown, ui::t("Exit status unknown")),
+            (PanelActivity::Incomplete, ui::t("Partial results")),
+            (PanelActivity::Failed, ui::t("Failed")),
+            (PanelActivity::Stopped, ui::t("Stopped")),
+            (PanelActivity::Completed, ui::t("Completed")),
+            (PanelActivity::Idle, ""),
+        ] {
+            panel.update(cx, |panel, cx| {
+                panel.status = Some(PanelStatus {
+                    activity,
+                    ..Default::default()
+                });
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("tool-button-TestPanel"), Some(bounds));
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert!(!workspace.bottom_dock().read(cx).is_open());
+                let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+                let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+                let nodes = tree["nodes"].as_object().expect("tree nodes");
+                let button = nodes
+                    .values()
+                    .find(|node| node["aria"]["label"] == "TestPanel")
+                    .expect("named panel button");
+                assert_eq!(
+                    button["aria"]["description"].as_str().unwrap_or_default(),
+                    description
+                );
+            });
+        }
+        panel.update(cx, |panel, cx| {
+            panel.status = Some(PanelStatus {
+                activity: PanelActivity::Failed,
+                count: Some(PanelCount::Terminals(152)),
+                unread: true,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("tool-button-TestPanel"), Some(bounds));
+        let detail = format!(
+            "{} · {} · {} 152",
+            ui::t("Failed"),
+            ui::t("Unread terminal bell"),
+            ui::t("Open terminals")
+        );
+        for sidebars in [true, false] {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .workspace
+                        .tool_windows
+                        .get_or_insert_default()
+                        .sidebars = Some(sidebars);
+                });
+            });
+            cx.run_until_parked();
+            let bounds = cx
+                .debug_bounds("tool-button-TestPanel")
+                .expect("tool button");
+            for open in [true, false] {
+                cx.simulate_click(
+                    bounds.top_right() + gpui::point(px(-4.), px(4.)),
+                    gpui::Modifiers::none(),
+                );
+                cx.run_until_parked();
+                workspace.update_in(cx, |workspace, window, cx| {
+                    assert_eq!(
+                        workspace.bottom_dock().read(cx).is_visible(),
+                        open,
+                        "click at the badge, sidebars={sidebars}, bounds={bounds:?}"
+                    );
+                    let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+                    let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+                    let nodes = tree["nodes"].as_object().expect("tree nodes");
+                    assert_eq!(
+                        nodes
+                            .values()
+                            .filter(|node| {
+                                node["aria"]["label"] == "TestPanel"
+                                    && node["aria"]["description"] == detail
+                            })
+                            .count(),
+                        1
+                    );
+                });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn panel_badge_does_not_signal_all_clear_with_issues() {
+        let mut status = PanelStatus {
+            activity: PanelActivity::Completed,
+            ..Default::default()
+        };
+        assert_eq!(status.visible_activity(), PanelActivity::Completed);
+        status.count = Some(PanelCount::Issues(1));
+        assert_eq!(status.visible_activity(), PanelActivity::Idle);
+        assert_eq!(
+            status.description().as_deref(),
+            Some(format!("{} · {} 1", ui::t("Completed"), ui::t("Problems")).as_str())
+        );
+        status.activity = PanelActivity::Failed;
+        assert_eq!(status.visible_activity(), PanelActivity::Failed);
+    }
 
     #[cfg(test)]
     #[test]
@@ -2226,6 +2522,7 @@ pub mod test {
     }
 
     pub struct TestPanel {
+        pub status: Option<PanelStatus>,
         pub position: DockPosition,
         pub zoomed: bool,
         pub active: bool,
@@ -2246,6 +2543,7 @@ pub mod test {
     impl TestPanel {
         pub fn new(position: DockPosition, activation_priority: u32, cx: &mut App) -> Self {
             Self {
+                status: None,
                 position,
                 zoomed: false,
                 active: false,
@@ -2350,11 +2648,15 @@ pub mod test {
         }
 
         fn icon(&self, _window: &Window, _: &App) -> Option<ui::IconName> {
-            None
+            self.status.map(|_| IconName::ListTodo)
         }
 
         fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
-            None
+            self.status.map(|_| "TestPanel")
+        }
+
+        fn button_status(&self, _: &App) -> PanelStatus {
+            self.status.unwrap_or_default()
         }
 
         fn toggle_action(&self) -> Box<dyn Action> {

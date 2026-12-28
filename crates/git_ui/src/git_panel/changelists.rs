@@ -1875,6 +1875,97 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn git_panel_badge_preserves_new_drafts_on_uncommit(cx: &mut TestAppContext) {
+        for (template, prior_draft, next_draft) in [
+            (None, None, None),
+            (None, None, Some("Another draft")),
+            (Some("Subject\n"), Some("Subject\nEdited"), None),
+            (Some("Subject\n"), None, None),
+        ] {
+            let Fixture {
+                fs,
+                panel,
+                project,
+                mut cx,
+                ..
+            } = fixture(cx).await;
+            panel.update_in(&mut cx, |panel, window, cx| {
+                panel
+                    .commit_message_buffer(cx)
+                    .update(cx, |buffer, cx| buffer.set_text("Local change", cx));
+                assert!(panel.commit_changes(panel.commit_options(), window, cx));
+            });
+            settle_git_panel(&project, &panel, &mut cx).await;
+            panel.read_with(&cx, |panel, cx| {
+                assert_eq!(panel.button_status(cx).activity, PanelActivity::Completed);
+                RepositoryTarget::capture(panel, cx)
+                    .expect("checked out project")
+                    .validate_repository(panel, cx)
+                    .expect("local trusted repository");
+            });
+            if let Some(template) = template {
+                fs.with_git_state(path!("/a/repo/.git").as_ref(), false, |state| {
+                    state.commit_template = Some(GitCommitTemplate {
+                        template: template.to_owned(),
+                    });
+                })
+                .expect("template");
+                panel.update_in(&mut cx, GitPanel::reopen_commit_buffer);
+                cx.run_until_parked();
+            }
+            panel.update_in(&mut cx, |panel, window, cx| {
+                let buffer = panel.commit_message_buffer(cx);
+                assert_eq!(buffer.read(cx).text(), template.unwrap_or_default());
+                if let Some(draft) = prior_draft {
+                    buffer.update(cx, |buffer, cx| buffer.set_text(draft, cx));
+                }
+                panel.uncommit(window, cx);
+                assert_eq!(panel.button_status(cx).activity, PanelActivity::Running);
+                if let Some(text) = next_draft {
+                    panel
+                        .commit_message_buffer(cx)
+                        .update(cx, |buffer, cx| buffer.set_text(text, cx));
+                }
+            });
+            cx.run_until_parked();
+            panel.read_with(&cx, |panel, cx| {
+                assert_eq!(panel.button_status(cx).activity, PanelActivity::Completed);
+                assert_eq!(
+                    panel.commit_message_buffer(cx).read(cx).text(),
+                    next_draft.or(prior_draft).unwrap_or("initial commit")
+                );
+            });
+            fs.with_git_state(path!("/a/repo/.git").as_ref(), false, |state| {
+                assert!(state.commit_history.is_empty());
+            })
+            .expect("the local commit was undone");
+        }
+    }
+
+    #[gpui::test]
+    async fn git_panel_badge_drops_in_flight_checks_on_repository_switch(cx: &mut TestAppContext) {
+        let Fixture {
+            panel,
+            project,
+            other,
+            mut cx,
+            ..
+        } = fixture(cx).await;
+        panel.update(&mut cx, |panel, cx| {
+            panel.run_commit_checks(cx);
+            assert_eq!(panel.button_status(cx).activity, PanelActivity::Running);
+            other.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+            // The store has switched, but the panel's observer hasn't run yet.
+            assert_eq!(panel.button_status(cx), PanelStatus::default());
+        });
+        settle_git_panel(&project, &panel, &mut cx).await;
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.active_repository(), Some(&other));
+            assert_eq!(panel.button_status(cx).activity, PanelActivity::Idle);
+        });
+    }
+
+    #[gpui::test]
     async fn commit_checks_strict_mode_never_auto_stages_or_drops_the_draft(
         cx: &mut TestAppContext,
     ) {
