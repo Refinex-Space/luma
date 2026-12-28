@@ -16,7 +16,7 @@ use gpui::{
 use language::Buffer;
 use project::{
     Project, TaskSourceKind, WorktreeId,
-    trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent},
+    trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent, WorktreeTrustVersion},
 };
 use remote::ConnectionState;
 use task::{
@@ -57,11 +57,17 @@ pub trait RunningTaskControl {
 #[derive(Clone)]
 pub struct TaskLaunch(Rc<Launch>);
 
+struct TaskRoot {
+    id: WorktreeId,
+    tree: Option<EntityId>,
+    access: Option<WorktreeTrustVersion>,
+}
+
 struct Launch {
     owner: WeakEntity<Workspace>,
     project: WeakEntity<Project>,
     store: EntityId,
-    roots: Vec<(WorktreeId, Option<EntityId>)>,
+    roots: Vec<TaskRoot>,
     revision: Option<(EntityId, u64)>,
     revoked: Arc<AtomicBool>,
     _subscriptions: Vec<Subscription>,
@@ -130,12 +136,16 @@ impl TaskLaunch {
         workspace: &Workspace,
         source: &TaskSourceKind,
         task: &ResolvedTask,
+        origin: Option<WorktreeId>,
         cx: &mut Context<Workspace>,
     ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let project = workspace.project().clone();
         let owner = cx.weak_entity();
         let mut ids = HashSet::default();
+        // The caret can be in a neighboring excerpt. The invoked source is
+        // authoritative even for a task with no explicit working directory.
+        ids.extend(origin);
         if let TaskSourceKind::Worktree { id, .. } = source {
             ids.insert(*id);
         }
@@ -157,14 +167,18 @@ impl TaskLaunch {
         if ids.is_empty() {
             ids.extend(current.visible_worktrees(cx).map(|tree| tree.read(cx).id()));
         }
+        let trust = TrustedWorktrees::try_get_global(cx);
         let roots = ids
             .iter()
             .copied()
-            .map(|id| {
-                (
-                    id,
-                    current.worktree_for_id(id, cx).map(|tree| tree.entity_id()),
-                )
+            .map(|id| TaskRoot {
+                id,
+                tree: current.worktree_for_id(id, cx).map(|tree| tree.entity_id()),
+                access: trust.as_ref().and_then(|trust| {
+                    trust
+                        .read(cx)
+                        .worktree_trust_version(&current.worktree_store(), id, cx)
+                }),
             })
             .collect();
         let revision = configuration_revision(current, cx);
@@ -227,12 +241,12 @@ impl TaskLaunch {
             && !project.is_shared()
             && !project.is_via_collab()
             && !project.is_disconnected(cx)
-            && self.0.roots.iter().all(|(id, original)| {
-                original.is_some()
+            && self.0.roots.iter().all(|source| {
+                source.tree.is_some()
                     && project
-                        .worktree_for_id(*id, cx)
+                        .worktree_for_id(source.id, cx)
                         .map(|tree| tree.entity_id())
-                        == *original
+                        == source.tree
             })
     }
 
@@ -246,10 +260,11 @@ impl TaskLaunch {
         let store = project.worktree_store();
         TrustedWorktrees::try_get_global(cx).is_some_and(|trust| {
             trust.update(cx, |trust, cx| {
-                self.0
-                    .roots
-                    .iter()
-                    .all(|(tree, _)| trust.can_trust(&store, *tree, cx))
+                self.0.roots.iter().all(|source| {
+                    trust.can_trust(&store, source.id, cx)
+                        && source.access.is_some()
+                        && trust.worktree_trust_version(&store, source.id, cx) == source.access
+                })
             })
         })
     }
@@ -486,6 +501,7 @@ impl Workspace {
             resolved_task,
             omit_history,
             None,
+            None,
             window,
             cx,
         );
@@ -504,6 +520,29 @@ impl Workspace {
             task_source_kind,
             resolved_task,
             omit_history,
+            None,
+            Some(Box::new(on_complete)),
+            window,
+            cx,
+        );
+    }
+
+    /// Carry the document’s worktree through task preparation and launch.
+    pub fn schedule_buffer_task(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        source: TaskSourceKind,
+        task: ResolvedTask,
+        on_complete: impl FnOnce(ScheduledTaskResult, &mut AsyncWindowContext) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = buffer.read(cx).file().map(|file| file.worktree_id(cx));
+        self.schedule_resolved_task_internal(
+            source,
+            task,
+            false,
+            origin,
             Some(Box::new(on_complete)),
             window,
             cx,
@@ -515,6 +554,7 @@ impl Workspace {
         task_source_kind: TaskSourceKind,
         resolved_task: ResolvedTask,
         omit_history: bool,
+        origin: Option<WorktreeId>,
         on_complete: Option<TaskCompletionHandler>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
@@ -531,7 +571,7 @@ impl Workspace {
             }
             return;
         }
-        let launch = TaskLaunch::new(self, &task_source_kind, &resolved_task, cx);
+        let launch = TaskLaunch::new(self, &task_source_kind, &resolved_task, origin, cx);
         let template =
             current_template(self.project.read(cx), &task_source_kind, &resolved_task, cx);
         let save = resolved_task.resolved.save;
@@ -1067,9 +1107,16 @@ mod tests {
         neighbor.resolved.cwd = Some("/other".into());
         let live = Rc::new(Cell::new(true));
         let launch = fixture.workspace.update(cx, |workspace, cx| {
-            let neighbor = TaskLaunch::new(workspace, &TaskSourceKind::UserInput, &neighbor, cx);
+            let neighbor =
+                TaskLaunch::new(workspace, &TaskSourceKind::UserInput, &neighbor, None, cx);
             neighbor.started(Control(live.clone()), cx);
-            TaskLaunch::new(workspace, &TaskSourceKind::UserInput, &fixture.task, cx)
+            TaskLaunch::new(
+                workspace,
+                &TaskSourceKind::UserInput,
+                &fixture.task,
+                None,
+                cx,
+            )
         });
         let flag = launch.cancellation_flag();
         trust.update(cx, |trust, cx| {

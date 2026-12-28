@@ -20,9 +20,9 @@ use crate::{
     DisplayRow, Editor, EditorSettings, EditorSnapshot, LSP_REQUEST_DEBOUNCE_TIMEOUT, LspDataKind,
     SelectionEffects,
     actions::ToggleCodeLens,
+    code_actions::CodeActionTarget,
     display_map::{BlockPlacement, BlockProperties, BlockStyle, CustomBlockId, RenderBlock},
     hover_links::HoverLink,
-    runnables::RunnableTaskStatus,
 };
 
 mod usage_popup;
@@ -174,7 +174,7 @@ fn java_lens_kind(command: &str) -> Option<project::java_project::JavaUsageKind>
     }
 }
 
-fn schedule_task(
+pub(super) fn schedule_task(
     task_template: task::TaskTemplate,
     action: &CodeAction,
     editor: &mut Editor,
@@ -186,12 +186,28 @@ fn schedule_task(
         cwd: task_template.cwd.as_ref().map(std::path::PathBuf::from),
         ..TaskContext::default()
     };
-    let language_name = editor
+    let Some(buffer) = editor
         .buffer()
         .read(cx)
         .buffer(action.range.start.buffer_id)
-        .and_then(|buffer| buffer.read(cx).language())
-        .map(|language| language.name());
+    else {
+        return true;
+    };
+    let Some(target) = CodeActionTarget::capture(editor, &buffer, cx) else {
+        return true;
+    };
+    if workspace
+        .read(cx)
+        .project()
+        .read(cx)
+        .lsp_store()
+        .read(cx)
+        .language_server_for_id(action.server_id)
+        .is_none()
+    {
+        return true;
+    }
+    let language_name = buffer.read(cx).language().map(|language| language.name());
     let task_source_kind = match language_name {
         Some(language_name) => TaskSourceKind::Lsp {
             server: action.server_id,
@@ -212,45 +228,18 @@ fn schedule_task(
     else {
         return true;
     };
-    let runnable_task_key = editor
-        .buffer()
-        .read(cx)
-        .buffer(action.range.start.buffer_id)
-        .and_then(|buffer| {
-            let buffer_snapshot = buffer.read(cx).snapshot();
-            let buffer_id = buffer_snapshot.remote_id();
-            let offset = BufferOffset(action.range.start.to_offset(&buffer_snapshot));
-            editor.runnable_task_key_for_offset(buffer_id, offset)
-        });
-    if let Some((buffer_id, buffer_row)) = runnable_task_key {
-        editor.set_runnable_task_status(buffer_id, buffer_row, RunnableTaskStatus::Running, cx);
-    }
-    let editor_handle = cx.weak_entity();
-    workspace.update(cx, |workspace, cx| {
-        if let Some((buffer_id, buffer_row)) = runnable_task_key {
-            workspace.schedule_resolved_task_with_completion(
-                task_source_kind,
-                resolved_task,
-                false,
-                move |result, cx| {
-                    editor_handle
-                        .update(cx, |editor, cx| {
-                            editor.set_runnable_task_status(
-                                buffer_id,
-                                buffer_row,
-                                RunnableTaskStatus::from(result),
-                                cx,
-                            );
-                        })
-                        .ok();
-                },
-                window,
-                cx,
-            );
-        } else {
-            workspace.schedule_resolved_task(task_source_kind, resolved_task, false, window, cx);
-        }
-    });
+    let snapshot = buffer.read(cx).snapshot();
+    let offset = BufferOffset(action.range.start.to_offset(&snapshot));
+    let indicator = editor.runnable_task_key_for_offset(snapshot.remote_id(), offset);
+    let task = editor.schedule_code_action_task(
+        target,
+        buffer,
+        (task_source_kind, resolved_task),
+        indicator,
+        window,
+        cx,
+    );
+    editor.detach_and_notify_err(task, window, cx);
     true
 }
 

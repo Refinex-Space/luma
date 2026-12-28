@@ -1,6 +1,166 @@
 use super::*;
+use project::trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct CodeActionTarget {
+    generation: u64,
+    buffer: EntityId,
+    version: clock::Global,
+    selection: Selection<Anchor>,
+    path: Option<ProjectPath>,
+    root: Option<EntityId>,
+    trust: Option<project::trusted_worktrees::WorktreeTrustVersion>,
+    servers: HashSet<LanguageServerId>,
+}
+
+impl CodeActionTarget {
+    pub(super) fn capture(editor: &Editor, buffer: &Entity<Buffer>, cx: &App) -> Option<Self> {
+        let document = buffer.read(cx);
+        if editor.read_only(cx)
+            || document.read_only()
+            || editor
+                .buffer()
+                .read(cx)
+                .buffer(document.remote_id())
+                .as_ref()
+                != Some(buffer)
+        {
+            return None;
+        }
+        let path = document
+            .file()
+            .map(|file| ProjectPath::from_file(file.as_ref(), cx));
+        let mut root = None;
+        let mut trust = None;
+        let mut servers = HashSet::default();
+        if let Some(project) = editor.project() {
+            let project = project.read(cx);
+            if let Some(path) = &path {
+                let tree = path.worktree_id;
+                if let Some(store) = TrustedWorktrees::try_get_global(cx) {
+                    trust = Some(store.read(cx).worktree_trust_version(
+                        &project.worktree_store(),
+                        tree,
+                        cx,
+                    )?);
+                }
+                root = Some(project.worktree_for_id(tree, cx)?.entity_id());
+            }
+            if let Some(ids) = project
+                .lsp_store()
+                .read(cx)
+                .language_server_ids_for_opened_buffer(document.remote_id())
+            {
+                servers.clone_from(ids);
+            }
+        }
+        Some(Self {
+            generation: editor.code_action_generation,
+            buffer: buffer.entity_id(),
+            version: document.version(),
+            selection: *editor.selections.newest_anchor(),
+            path,
+            root,
+            trust,
+            servers,
+        })
+    }
+
+    fn current(&self, editor: &Editor, buffer: &Entity<Buffer>, cx: &App) -> bool {
+        self.generation == editor.code_action_generation
+            && Self::capture(editor, buffer, cx).as_ref() == Some(self)
+    }
+
+    fn can_present(
+        &self,
+        editor: &Editor,
+        buffer: &Entity<Buffer>,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.current(editor, buffer, cx)
+            && editor.focus_handle(cx).is_rendered(window)
+            && editor.focus_handle(cx).contains_focused(window, cx)
+            && editor.workspace().is_none_or(|workspace| {
+                Workspace::for_window(window, cx).is_none_or(|current| current == workspace)
+            })
+    }
+}
 
 impl Editor {
+    pub(super) fn code_action_worktree(&self, cx: &App) -> Option<project::WorktreeId> {
+        // Gutter actions in an excerpted document can belong to a different
+        // project root than the caret.
+        if let Some(CodeContextMenu::CodeActions(menu)) = self.context_menu.borrow().as_ref() {
+            return menu.target.path.as_ref().map(|path| path.worktree_id);
+        }
+        let buffers = self.buffer.read(cx);
+        let buffer = buffers
+            .as_singleton()
+            .or_else(|| buffers.buffer(self.selections.newest_anchor().head().buffer_id()?))?;
+        buffer.read(cx).file().map(|file| file.worktree_id(cx))
+    }
+
+    pub(super) fn observe_code_action_trust(
+        project: &Entity<Project>,
+        cx: &mut Context<Self>,
+    ) -> Option<Subscription> {
+        let trust = TrustedWorktrees::try_get_global(cx)?;
+        let store = project.read(cx).worktree_store().downgrade();
+        Some(cx.subscribe(&trust, move |editor, _, event, cx| {
+            if let TrustedWorktreesEvent::Restricted(owner, paths) = event
+                && owner == &store
+                && (paths.is_empty()
+                    || editor
+                        .code_action_worktree(cx)
+                        .is_some_and(|tree| paths.contains(&PathTrust::Worktree(tree))))
+            {
+                // Restoring trust cannot revive a proposal collected before revocation.
+                editor.invalidate_code_actions();
+                cx.notify();
+            }
+        }))
+    }
+
+    pub(super) fn invalidate_code_actions(&mut self) {
+        self.cancel_pending_code_action_menu();
+        self.code_action_generation = self.code_action_generation.wrapping_add(1);
+        self.code_actions_for_selection = CodeActionsForSelection::None;
+        let menu = self.context_menu.get_mut();
+        if matches!(menu, Some(CodeContextMenu::CodeActions(_))) {
+            *menu = None;
+        }
+    }
+
+    pub(super) fn code_action_server_removed(
+        &mut self,
+        server: LanguageServerId,
+        cx: &mut Context<Self>,
+    ) {
+        let affected = match &self.code_actions_for_selection {
+            CodeActionsForSelection::Fetching { target, .. } => target
+                .as_ref()
+                .is_some_and(|target| target.servers.contains(&server)),
+            CodeActionsForSelection::Ready(ready) => {
+                ready.target.servers.contains(&server)
+                    || ready
+                        .actions
+                        .iter()
+                        .any(|candidate| candidate.action.server_id == server)
+            }
+            CodeActionsForSelection::None => false,
+        };
+        if affected
+            || matches!(self.context_menu.get_mut(), Some(CodeContextMenu::CodeActions(menu)) if menu.target.servers.contains(&server))
+        {
+            self.invalidate_code_actions();
+            cx.notify();
+        }
+    }
+
     pub fn register_code_action_provider(&mut self, provider: Rc<dyn CodeActionProvider>) {
         if !self
             .code_action_providers
@@ -21,10 +181,6 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let quick_launch = action.quick_launch;
-        // Diagnostic providers may have finished since the last selection change.
-        if self.code_action_providers.len() > 1 {
-            self.refresh_code_actions_for_selection(window, cx);
-        }
         let mut context_menu = self.context_menu.borrow_mut();
         if let Some(CodeContextMenu::CodeActions(code_actions)) = context_menu.as_ref() {
             if code_actions.deployed_from == action.deployed_from {
@@ -39,6 +195,16 @@ impl Editor {
             }
         }
         drop(context_menu);
+        // Diagnostic providers may have finished since the last selection change.
+        if !matches!(action.deployed_from, Some(CodeActionSource::RunMenu(_)))
+            && (self.code_action_providers.len() > 1
+                || matches!(
+                    self.code_actions_for_selection,
+                    CodeActionsForSelection::None
+                ))
+        {
+            self.refresh_code_actions_for_selection(window, cx);
+        }
         let snapshot = self.snapshot(window, cx);
         let deployed_from = action.deployed_from.clone();
         let action = action.clone();
@@ -66,10 +232,13 @@ impl Editor {
         else {
             return;
         };
+        let Some(target) = CodeActionTarget::capture(self, &buffer, cx) else {
+            return;
+        };
         let buffer_id = buffer.read(cx).remote_id();
         let tasks = self
             .runnables
-            .runnables((buffer_id, buffer_row))
+            .current_row((buffer_id, buffer_row), &target.version)
             .map(|t| Arc::new(t.to_owned()));
 
         let project = self.project.clone();
@@ -117,24 +286,30 @@ impl Editor {
             }
         };
 
-        let toggle_task = cx.spawn_in(window, async move |editor, cx| {
-            let (resolved_tasks, debug_scenarios, task_context) = runnable_task.await?;
+        // A later selection may finish fetching while task/debug configuration
+        // is being resolved. Only await the request that the user opened.
+        let code_actions = match (&deployed_from, &self.code_actions_for_selection) {
+            (Some(CodeActionSource::RunMenu(_)), _) | (_, CodeActionsForSelection::None) => None,
+            (_, CodeActionsForSelection::Fetching { task, .. }) => Some(task.clone()),
+            (_, CodeActionsForSelection::Ready(ready)) => {
+                Some(Task::ready(Some(ready.clone())).shared())
+            }
+        };
 
-            let code_actions = if let Some(CodeActionSource::RunMenu(_)) = &deployed_from {
-                None
-            } else {
-                editor.update(cx, |editor, _cx| match &editor.code_actions_for_selection {
-                    CodeActionsForSelection::None => None,
-                    CodeActionsForSelection::Fetching(task) => Some(task.clone()),
-                    CodeActionsForSelection::Ready(action_fetch_ready) => {
-                        Some(Task::ready(Some(action_fetch_ready.clone())).shared())
-                    }
-                })?
+        self.pending_code_action_menu = cx.spawn_in(window, async move |editor, cx| {
+            let Some((resolved_tasks, debug_scenarios, task_context)) =
+                runnable_task.await.log_err()
+            else {
+                return;
             };
             let code_actions = match code_actions {
                 Some(code_actions) => code_actions
                     .await
-                    .filter(|ActionFetchReady { location, .. }| {
+                    .filter(|ready| {
+                        if *ready.target != target {
+                            return false;
+                        }
+                        let location = &ready.location;
                         let snapshot = location.buffer.read_with(cx, |buffer, _| buffer.snapshot());
                         let point_range = location.range.to_point(&snapshot);
                         (point_range.start.row..=point_range.end.row).contains(&buffer_row)
@@ -143,61 +318,88 @@ impl Editor {
                 None => None,
             };
 
-            editor.update_in(cx, |editor, window, cx| {
-                let spawn_straight_away = quick_launch
-                    && resolved_tasks
-                        .as_ref()
-                        .is_some_and(|tasks| tasks.templates.len() == 1)
-                    && code_actions
-                        .as_ref()
-                        .is_none_or(|actions| actions.is_empty())
-                    && debug_scenarios.is_empty();
+            editor
+                .update_in(cx, |editor, window, cx| {
+                    if !target.can_present(editor, &buffer, window, cx) {
+                        return;
+                    }
+                    let spawn_straight_away = quick_launch
+                        && resolved_tasks
+                            .as_ref()
+                            .is_some_and(|tasks| tasks.templates.len() == 1)
+                        && code_actions
+                            .as_ref()
+                            .is_none_or(|actions| actions.is_empty())
+                        && debug_scenarios.is_empty();
 
-                crate::hover_popover::hide_hover(editor, cx);
-                let actions = CodeActionContents::new(
-                    resolved_tasks,
-                    code_actions,
-                    debug_scenarios,
-                    task_context.unwrap_or_default(),
-                );
+                    crate::hover_popover::hide_hover(editor, cx);
+                    let actions = CodeActionContents::new(
+                        resolved_tasks,
+                        code_actions,
+                        debug_scenarios,
+                        task_context.unwrap_or_default(),
+                    );
 
-                // Don't show the menu if there are no actions available
-                if actions.is_empty() {
+                    // Don't show the menu if there are no actions available
+                    if actions.is_empty() {
+                        cx.notify();
+                        return;
+                    }
+
+                    *editor.context_menu.borrow_mut() =
+                        Some(CodeContextMenu::CodeActions(CodeActionsMenu {
+                            target,
+                            buffer,
+                            actions: Rc::new(actions),
+                            selected_item: Default::default(),
+                            scroll_handle: UniformListScrollHandle::default(),
+                            deployed_from,
+                        }));
                     cx.notify();
-                    return Task::ready(Ok(()));
-                }
-
-                *editor.context_menu.borrow_mut() =
-                    Some(CodeContextMenu::CodeActions(CodeActionsMenu {
-                        buffer,
-                        actions,
-                        selected_item: Default::default(),
-                        scroll_handle: UniformListScrollHandle::default(),
-                        deployed_from,
-                    }));
-                cx.notify();
-                if spawn_straight_away
-                    && let Some(task) = editor.confirm_code_action(
-                        &ConfirmCodeAction { item_ix: Some(0) },
-                        window,
-                        cx,
-                    )
-                {
-                    return task;
-                }
-
-                Task::ready(Ok(()))
-            })
+                    if spawn_straight_away
+                        && let Some(task) = editor.confirm_code_action(
+                            &ConfirmCodeAction { item_ix: Some(0) },
+                            window,
+                            cx,
+                        )
+                    {
+                        // Once confirmed, application outlives the presentation request.
+                        editor.detach_and_notify_err(task, window, cx);
+                    }
+                })
+                .log_err();
         });
-        self.runnables_for_selection_toggle = cx.background_spawn(async move {
-            match toggle_task.await {
-                Ok(code_action_spawn) => match code_action_spawn.await {
-                    Ok(()) => {}
-                    Err(e) => log::error!("failed to spawn a toggled code action: {e:#}"),
-                },
-                Err(e) => log::error!("failed to toggle code actions: {e:#}"),
-            }
-        })
+    }
+
+    pub(super) fn cancel_pending_code_action_menu(&mut self) -> bool {
+        if self.pending_code_action_menu.is_ready() {
+            return false;
+        }
+        self.pending_code_action_menu = Task::ready(());
+        true
+    }
+
+    pub(super) fn confirm_rendered_code_action(
+        &mut self,
+        rendered: &Rc<CodeActionContents>,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<()>>> {
+        // A click from the previous frame may arrive after the picker was rebuilt.
+        let Some(CodeContextMenu::CodeActions(menu)) = self.context_menu.get_mut() else {
+            return None;
+        };
+        if !Rc::ptr_eq(rendered, &menu.actions) {
+            return None;
+        }
+        self.confirm_code_action(
+            &ConfirmCodeAction {
+                item_ix: Some(index),
+            },
+            window,
+            cx,
+        )
     }
 
     pub fn confirm_code_action(
@@ -206,10 +408,6 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
-        if self.read_only(cx) {
-            return None;
-        }
-
         let actions_menu =
             if let CodeContextMenu::CodeActions(menu) = self.hide_context_menu(window, cx)? {
                 menu
@@ -217,6 +415,12 @@ impl Editor {
                 return None;
             };
 
+        if !actions_menu
+            .target
+            .can_present(self, &actions_menu.buffer, window, cx)
+        {
+            return None;
+        }
         let action_ix = action.item_ix.unwrap_or(actions_menu.selected_item);
         let action = actions_menu.actions.get(action_ix)?;
         let title = action.label();
@@ -226,50 +430,14 @@ impl Editor {
         let workspace = self.workspace()?;
 
         match action {
-            CodeActionsItem::Task(task_source_kind, resolved_task) => {
-                if let Some((buffer_id, buffer_row)) = runnable_task_key {
-                    self.set_runnable_task_status(
-                        buffer_id,
-                        buffer_row,
-                        RunnableTaskStatus::Running,
-                        cx,
-                    );
-                }
-                let editor = cx.weak_entity();
-                workspace.update(cx, |workspace, cx| {
-                    if let Some((buffer_id, buffer_row)) = runnable_task_key {
-                        workspace.schedule_resolved_task_with_completion(
-                            task_source_kind,
-                            resolved_task,
-                            false,
-                            move |result, cx| {
-                                editor
-                                    .update(cx, |editor, cx| {
-                                        editor.set_runnable_task_status(
-                                            buffer_id,
-                                            buffer_row,
-                                            RunnableTaskStatus::from(result),
-                                            cx,
-                                        );
-                                    })
-                                    .ok();
-                            },
-                            window,
-                            cx,
-                        );
-                    } else {
-                        workspace.schedule_resolved_task(
-                            task_source_kind,
-                            resolved_task,
-                            false,
-                            window,
-                            cx,
-                        );
-                    }
-
-                    Some(Task::ready(Ok(())))
-                })
-            }
+            CodeActionsItem::Task(source, task) => Some(self.schedule_code_action_task(
+                actions_menu.target,
+                buffer,
+                (source, task),
+                runnable_task_key,
+                window,
+                cx,
+            )),
             CodeActionsItem::CodeAction { action, provider } => {
                 if code_lens::try_handle_client_command(&action, self, &workspace, window, cx) {
                     return Some(Task::ready(Ok(())));
@@ -315,22 +483,111 @@ impl Editor {
                 }))
             }
             CodeActionsItem::DebugScenario(scenario) => {
-                let context = actions_menu.actions.context.into();
+                let context = actions_menu.actions.context.clone().into();
 
-                workspace.update(cx, |workspace, cx| {
-                    dap::send_telemetry(&scenario, TelemetrySpawnLocation::Gutter, cx);
-                    workspace.start_debug_session(
-                        scenario,
-                        context,
-                        Some(buffer),
-                        None,
-                        window,
-                        cx,
-                    );
-                });
-                Some(Task::ready(Ok(())))
+                Some(self.dispatch_code_action(
+                    actions_menu.target,
+                    buffer,
+                    window,
+                    cx,
+                    move |_, buffer, workspace, window, cx| {
+                        dap::send_telemetry(&scenario, TelemetrySpawnLocation::Gutter, cx);
+                        workspace.start_debug_session(
+                            scenario,
+                            context,
+                            Some(buffer),
+                            None,
+                            window,
+                            cx,
+                        );
+                    },
+                ))
             }
         }
+    }
+
+    pub(super) fn schedule_code_action_task(
+        &self,
+        target: CodeActionTarget,
+        buffer: Entity<Buffer>,
+        (source, task): (project::TaskSourceKind, task::ResolvedTask),
+        indicator: Option<(BufferId, BufferRow)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.dispatch_code_action(
+            target,
+            buffer,
+            window,
+            cx,
+            move |editor, buffer, workspace, window, cx| {
+                if let Some((buffer_id, row)) = indicator {
+                    editor.update(cx, |editor, cx| {
+                        editor.set_runnable_task_status(
+                            buffer_id,
+                            row,
+                            RunnableTaskStatus::Running,
+                            cx,
+                        );
+                    });
+                }
+                let editor = editor.downgrade();
+                workspace.schedule_buffer_task(
+                    &buffer,
+                    source,
+                    task,
+                    move |result, cx| {
+                        if let Some((buffer_id, row)) = indicator
+                            && let Some(editor) = editor.upgrade()
+                        {
+                            editor.update(cx, |editor, cx| {
+                                editor.set_runnable_task_status(
+                                    buffer_id,
+                                    row,
+                                    RunnableTaskStatus::from(result),
+                                    cx,
+                                );
+                            });
+                        }
+                    },
+                    window,
+                    cx,
+                );
+            },
+        )
+    }
+
+    fn dispatch_code_action(
+        &self,
+        target: CodeActionTarget,
+        buffer: Entity<Buffer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        dispatch: impl FnOnce(
+            Entity<Self>,
+            Entity<Buffer>,
+            &mut Workspace,
+            &mut Window,
+            &mut Context<Workspace>,
+        ) + 'static,
+    ) -> Task<Result<()>> {
+        // TaskLaunch may ask the active editor for its project path. Release
+        // this editor's update borrow before entering the workspace.
+        cx.spawn_in(window, async move |editor, cx| {
+            cx.update(|window, cx| {
+                let Some(editor) = editor.upgrade() else {
+                    return;
+                };
+                if !target.can_present(editor.read(cx), &buffer, window, cx) {
+                    return;
+                }
+                if let Some(workspace) = editor.read(cx).workspace() {
+                    workspace.update(cx, |workspace, cx| {
+                        dispatch(editor, buffer, workspace, window, cx);
+                    });
+                }
+            })
+        })
     }
 
     fn runnable_task_key_for_source(
@@ -419,87 +676,114 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.code_actions_for_selection = CodeActionsForSelection::Fetching(
-            cx.spawn_in(window, async move |editor, cx| {
+        // A menu may still hold a clone of the shared task after a new query
+        // replaces it. Cancellation alone cannot prevent a late publication.
+        self.invalidate_code_actions();
+        if self.code_action_providers.is_empty() || self.read_only(cx) {
+            return;
+        }
+        let generation = self.code_action_generation;
+        let task = cx
+            .spawn_in(window, async move |editor, cx| {
                 cx.background_executor()
                     .timer(CODE_ACTIONS_DEBOUNCE_TIMEOUT)
                     .await;
 
-                let (start_buffer, start, _, end, _newest_selection) = editor
-                    .update(cx, |editor, cx| {
-                        let newest_selection = *editor.selections.newest_anchor();
-                        if newest_selection.head().diff_base_anchor().is_some() {
-                            return None;
-                        }
-                        let display_snapshot = editor.display_snapshot(cx);
-                        let newest_selection_adjusted =
-                            editor.selections.newest_adjusted(&display_snapshot);
-                        let buffer = editor.buffer.read(cx);
-
-                        let (start_buffer, start) =
-                            buffer.text_anchor_for_position(newest_selection_adjusted.start, cx)?;
-                        let (end_buffer, end) =
-                            buffer.text_anchor_for_position(newest_selection_adjusted.end, cx)?;
-
-                        Some((start_buffer, start, end_buffer, end, newest_selection))
-                    })
-                    .ok()
-                    .flatten()
-                    .filter(|(start_buffer, _, end_buffer, _, _)| start_buffer == end_buffer)?;
-
-                let (providers, tasks) = editor
-                    .update_in(cx, |editor, window, cx| {
-                        let providers = editor.code_action_providers.clone();
-                        let tasks = editor
-                            .code_action_providers
-                            .iter()
-                            .map(|provider| {
-                                provider.code_actions(&start_buffer, start..end, window, cx)
-                            })
-                            .collect::<Vec<_>>();
-                        (providers, tasks)
-                    })
-                    .ok()?;
-
-                let mut actions = Vec::new();
-                for (provider, provider_actions) in
-                    providers.into_iter().zip(future::join_all(tasks).await)
-                {
-                    if let Some(provider_actions) = provider_actions.log_err() {
-                        actions.extend(provider_actions.into_iter().map(|action| {
-                            AvailableCodeAction {
-                                action,
-                                provider: provider.clone(),
-                            }
-                        }));
-                    }
-                }
-
+                let result = Self::fetch_code_actions(&editor, generation, cx).await;
                 editor
                     .update(cx, |editor, cx| {
-                        let new_actions = if actions.is_empty() {
-                            editor.code_actions_for_selection = CodeActionsForSelection::None;
-                            None
-                        } else {
-                            let new_actions = ActionFetchReady {
-                                location: Location {
-                                    buffer: start_buffer,
-                                    range: start..end,
-                                },
-                                actions: Rc::from(actions),
-                            };
-                            editor.code_actions_for_selection =
-                                CodeActionsForSelection::Ready(new_actions.clone());
-                            Some(new_actions)
+                        if editor.code_action_generation != generation {
+                            return None;
+                        }
+                        let ready = result.filter(|ready| {
+                            ready.target.current(editor, &ready.location.buffer, cx)
+                        });
+                        editor.code_actions_for_selection = match &ready {
+                            Some(ready) => CodeActionsForSelection::Ready(ready.clone()),
+                            None => CodeActionsForSelection::None,
                         };
                         cx.notify();
-                        new_actions
+                        ready
                     })
                     .ok()
                     .flatten()
             })
-            .shared(),
-        );
+            .shared();
+        self.code_actions_for_selection = CodeActionsForSelection::Fetching { task, target: None };
+    }
+
+    async fn fetch_code_actions(
+        editor: &WeakEntity<Self>,
+        generation: u64,
+        cx: &mut AsyncWindowContext,
+    ) -> Option<ActionFetchReady> {
+        let (start_buffer, start, end, target, providers, tasks) = editor
+            .update_in(cx, |editor, window, cx| {
+                if editor.code_action_generation != generation
+                    || editor
+                        .selections
+                        .newest_anchor()
+                        .head()
+                        .diff_base_anchor()
+                        .is_some()
+                {
+                    return None;
+                }
+                let display_snapshot = editor.display_snapshot(cx);
+                let selection = editor.selections.newest_adjusted(&display_snapshot);
+                let buffer = editor.buffer.read(cx);
+                let (start_buffer, start) = buffer.text_anchor_for_position(selection.start, cx)?;
+                let (end_buffer, end) = buffer.text_anchor_for_position(selection.end, cx)?;
+                if start_buffer != end_buffer {
+                    return None;
+                }
+
+                let target = Rc::new(CodeActionTarget::capture(editor, &start_buffer, cx)?);
+                // Capture server membership at issue time. By the time a
+                // removal event runs, the server is gone from the live store.
+                if let CodeActionsForSelection::Fetching {
+                    target: pending, ..
+                } = &mut editor.code_actions_for_selection
+                {
+                    *pending = Some(target.clone());
+                } else {
+                    return None;
+                }
+                let providers = editor.code_action_providers.clone();
+                let tasks = providers
+                    .iter()
+                    .map(|provider| provider.code_actions(&start_buffer, start..end, window, cx))
+                    .collect::<Vec<_>>();
+                Some((start_buffer, start, end, target, providers, tasks))
+            })
+            .ok()??;
+
+        let mut actions = Vec::new();
+        for (provider, provider_actions) in providers.into_iter().zip(future::join_all(tasks).await)
+        {
+            if let Some(provider_actions) = provider_actions.log_err() {
+                actions.extend(
+                    provider_actions
+                        .into_iter()
+                        .map(|action| AvailableCodeAction {
+                            action,
+                            provider: provider.clone(),
+                        }),
+                );
+            }
+        }
+
+        if actions.is_empty() {
+            return None;
+        }
+        Some(ActionFetchReady {
+            target,
+            location: Location {
+                buffer: start_buffer,
+                range: start..end,
+            },
+            actions: Rc::from(actions),
+        })
     }
 
     fn debug_scenarios(

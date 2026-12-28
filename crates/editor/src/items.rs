@@ -907,11 +907,13 @@ impl Item for Editor {
     }
 
     fn deactivated(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_code_actions();
         let selection = self.selections.newest_anchor();
         self.push_to_nav_history(selection.head(), None, true, false, cx);
     }
 
     fn workspace_deactivated(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_code_actions();
         self.hide_hovered_link(cx);
     }
 

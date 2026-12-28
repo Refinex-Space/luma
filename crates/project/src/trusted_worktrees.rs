@@ -176,6 +176,10 @@ pub struct TrustedWorktreesStore {
     db_trusted_paths: DbTrustedPaths,
     trusted_paths: TrustedPaths,
     restricted: HashMap<WeakEntity<WorktreeStore>, HashSet<WorktreeId>>,
+    // A restriction and a subsequent grant can occur in one GPUI update,
+    // before observers get either event. Retain that boundary for live requests.
+    revocations: HashMap<WeakEntity<WorktreeStore>, HashMap<WorktreeId, u64>>,
+    last_clear: u64,
     worktree_trust_serialization: Task<()>,
     #[cfg(feature = "test-support")]
     casing_resolution_hold: Option<futures::channel::oneshot::Receiver<()>>,
@@ -186,6 +190,14 @@ struct StoreData {
     upstream_client: Option<(AnyProtoClient, ProjectId)>,
     downstream_client: Option<(AnyProtoClient, ProjectId)>,
     host: Option<RemoteConnectionIdentity<'static>>,
+}
+
+/// Identity of an uninterrupted period of access to a specific worktree.
+/// This token is never persisted and is not an authorization by itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WorktreeTrustVersion {
+    last_clear: u64,
+    revocations: u64,
 }
 
 /// A unit of trust consideration inside a particular host:
@@ -246,6 +258,8 @@ impl TrustedWorktreesStore {
             trusted_paths: HashMap::default(),
             worktree_stores: HashMap::default(),
             restricted: HashMap::default(),
+            revocations: HashMap::default(),
+            last_clear: 0,
             worktree_trust_serialization: Task::ready(()),
             #[cfg(feature = "test-support")]
             casing_resolution_hold: None,
@@ -260,6 +274,14 @@ impl TrustedWorktreesStore {
         let (release, hold) = futures::channel::oneshot::channel();
         self.casing_resolution_hold = Some(hold);
         release
+    }
+
+    /// Read the recorded restriction for one root without requesting trust.
+    /// Absence of a restriction does not grant permission to launch a new service.
+    fn is_worktree_restricted(&self, store: &Entity<WorktreeStore>, worktree: WorktreeId) -> bool {
+        self.restricted
+            .get(&store.downgrade())
+            .is_some_and(|roots| roots.contains(&worktree))
     }
 
     /// Whether a particular worktree store has associated worktrees that are restricted, or an associated host is restricted.
@@ -448,10 +470,7 @@ impl TrustedWorktreesStore {
         for restricted_path in restricted_paths {
             match restricted_path {
                 PathTrust::Worktree(worktree_id) => {
-                    self.restricted
-                        .entry(worktree_store.clone())
-                        .or_default()
-                        .insert(worktree_id);
+                    self.record_restriction(&worktree_store, worktree_id);
                     restricted.insert(PathTrust::Worktree(worktree_id));
                 }
                 PathTrust::AbsPath(..) => debug_panic!("Unexpected: cannot restrict an abs path"),
@@ -550,6 +569,8 @@ impl TrustedWorktreesStore {
     /// Requires Zed's restart to take proper effect.
     pub fn clear_trusted_paths(&mut self, cx: &mut Context<Self>) {
         // Revoke live execution before the workspace asynchronously clears the database and reloads.
+        self.last_clear = self.last_clear.wrapping_add(1);
+        self.revocations.clear();
         for store in self.worktree_stores.keys() {
             cx.emit(TrustedWorktreesEvent::Restricted(
                 store.clone(),
@@ -560,15 +581,48 @@ impl TrustedWorktreesStore {
         self.db_trusted_paths.clear();
     }
 
-    /// Checks whether a certain worktree is trusted (or on a larger trust level).
-    /// If not, emits [`TrustedWorktreesEvent::Restricted`] event if for the first time and not trusted, or no corresponding worktree store was found.
-    ///
-    /// No events or data adjustment happens when `trust_all_worktrees` auto trust is enabled.
-    pub fn can_trust(
-        &mut self,
+    /// Check the same policy as can_trust without recording a restriction,
+    /// prompting, or sending messages when a menu is merely being rendered.
+    pub fn worktree_trust_version(
+        &self,
+        store: &Entity<WorktreeStore>,
+        tree: WorktreeId,
+        cx: &App,
+    ) -> Option<WorktreeTrustVersion> {
+        self.is_trusted(store, tree, cx)
+            .then(|| WorktreeTrustVersion {
+                last_clear: self.last_clear,
+                revocations: self
+                    .revocations
+                    .get(&store.downgrade())
+                    .and_then(|versions| versions.get(&tree))
+                    .copied()
+                    .unwrap_or_default(),
+            })
+    }
+
+    fn record_restriction(&mut self, store: &WeakEntity<WorktreeStore>, tree: WorktreeId) {
+        if self
+            .restricted
+            .entry(store.clone())
+            .or_default()
+            .insert(tree)
+        {
+            let revision = self
+                .revocations
+                .entry(store.clone())
+                .or_default()
+                .entry(tree)
+                .or_default();
+            *revision = revision.wrapping_add(1);
+        }
+    }
+
+    fn is_trusted(
+        &self,
         worktree_store: &Entity<WorktreeStore>,
         worktree_id: WorktreeId,
-        cx: &mut Context<Self>,
+        cx: &App,
     ) -> bool {
         if ProjectSettings::get_global(cx).session.trust_all_worktrees {
             return true;
@@ -582,16 +636,11 @@ impl TrustedWorktreesStore {
         let path_style = worktree.read(cx).path_style();
         // Zed opened an "internal" directory: e.g. a tmp dir for `keymap_editor.rs` needs.
         if !worktree.read(cx).is_visible() {
-            log::debug!("Skipping worktree trust checks for not visible {worktree_path:?}");
             return true;
         }
 
         let is_file = worktree.read(cx).is_single_file();
-        if self
-            .restricted
-            .get(&weak_worktree_store)
-            .is_some_and(|restricted_worktrees| restricted_worktrees.contains(&worktree_id))
-        {
+        if self.is_worktree_restricted(worktree_store, worktree_id) {
             return false;
         }
 
@@ -627,10 +676,31 @@ impl TrustedWorktreesStore {
             }
         }
 
-        self.restricted
-            .entry(weak_worktree_store.clone())
-            .or_default()
-            .insert(worktree_id);
+        false
+    }
+
+    /// Checks whether a certain worktree is trusted (or on a larger trust level).
+    /// If not, emits [`TrustedWorktreesEvent::Restricted`] event if for the first time and not trusted, or no corresponding worktree store was found.
+    ///
+    /// No events or data adjustment happens when `trust_all_worktrees` auto trust is enabled.
+    pub fn can_trust(
+        &mut self,
+        worktree_store: &Entity<WorktreeStore>,
+        worktree_id: WorktreeId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_trusted(worktree_store, worktree_id, cx) {
+            return true;
+        }
+        let Some(worktree) = worktree_store.read(cx).worktree_for_id(worktree_id, cx) else {
+            return false;
+        };
+        if self.is_worktree_restricted(worktree_store, worktree_id) {
+            return false;
+        }
+        let weak_worktree_store = worktree_store.downgrade();
+        self.record_restriction(&weak_worktree_store, worktree_id);
+        let worktree_path = worktree.read(cx).abs_path();
         log::info!("Worktree {worktree_path:?} is not trusted");
         if let Some(store_data) = self.worktree_stores.get(&weak_worktree_store) {
             if let Some((downstream_client, downstream_project_id)) = &store_data.downstream_client
@@ -767,6 +837,7 @@ impl TrustedWorktreesStore {
     ) {
         self.worktree_stores
             .retain(|worktree_store, _| worktree_store.is_upgradable());
+        self.revocations.retain(|store, _| store.is_upgradable());
         let weak_worktree_store = worktree_store.downgrade();
         self.worktree_stores.insert(
             weak_worktree_store.clone(),

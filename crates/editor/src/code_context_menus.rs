@@ -37,9 +37,7 @@ use util::ResultExt;
 use crate::hover_popover::{hover_markdown_style, open_markdown_url};
 use crate::{
     CodeActionProvider, CompletionId, CompletionProvider, DisplayRow, Editor, EditorStyle,
-    ResolvedTasks,
-    actions::{ConfirmCodeAction, ConfirmCompletion},
-    split_words, styled_runs_for_code_label,
+    ResolvedTasks, actions::ConfirmCompletion, split_words, styled_runs_for_code_label,
 };
 use crate::{CodeActionSource, EditorSettings};
 use collections::{HashMap, HashSet, VecDeque};
@@ -2140,7 +2138,8 @@ impl CodeActionsItem {
 }
 
 pub struct CodeActionsMenu {
-    pub actions: CodeActionContents,
+    pub(crate) target: crate::code_actions::CodeActionTarget,
+    pub actions: Rc<CodeActionContents>,
     pub buffer: Entity<Buffer>,
     pub selected_item: usize,
     pub scroll_handle: UniformListScrollHandle,
@@ -2247,6 +2246,7 @@ impl CodeActionsMenu {
                         let selected = item_ix == selected_item;
                         let colors = cx.theme().colors();
 
+                        let rendered_actions = actions.clone();
                         ListItem::new(item_ix)
                             .inset(true)
                             .toggle_state(selected)
@@ -2263,14 +2263,13 @@ impl CodeActionsMenu {
                             )
                             .on_click(cx.listener(move |editor, _, window, cx| {
                                 cx.stop_propagation();
-                                if let Some(task) = editor.confirm_code_action(
-                                    &ConfirmCodeAction {
-                                        item_ix: Some(item_ix),
-                                    },
+                                if let Some(task) = editor.confirm_rendered_code_action(
+                                    &rendered_actions,
+                                    item_ix,
                                     window,
                                     cx,
                                 ) {
-                                    task.detach_and_log_err(cx)
+                                    editor.detach_and_notify_err(task, window, cx);
                                 }
                             }))
                     })

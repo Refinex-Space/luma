@@ -933,12 +933,16 @@ enum LspDataKind {
 
 enum CodeActionsForSelection {
     None,
-    Fetching(Shared<Task<Option<ActionFetchReady>>>),
+    Fetching {
+        task: Shared<Task<Option<ActionFetchReady>>>,
+        target: Option<Rc<code_actions::CodeActionTarget>>,
+    },
     Ready(ActionFetchReady),
 }
 
 #[derive(Clone)]
 struct ActionFetchReady {
+    target: Rc<code_actions::CodeActionTarget>,
     location: Location,
     actions: Rc<[AvailableCodeAction]>,
 }
@@ -1059,7 +1063,8 @@ pub struct Editor {
     find_all_references_task_sources: Vec<Anchor>,
     next_completion_id: CompletionId,
     code_actions_for_selection: CodeActionsForSelection,
-    runnables_for_selection_toggle: Task<()>,
+    code_action_generation: u64,
+    pending_code_action_menu: Task<()>,
     quick_selection_highlight_task: Option<(Range<Anchor>, Task<()>)>,
     debounced_selection_highlight_task: Option<(Range<Anchor>, Task<()>)>,
     debounced_selection_highlight_complete: bool,
@@ -2156,6 +2161,9 @@ impl Editor {
 
         let mut project_subscriptions = Vec::new();
         if full_mode && let Some(project) = project.as_ref() {
+            if let Some(subscription) = Self::observe_code_action_trust(project, cx) {
+                project_subscriptions.push(subscription);
+            }
             project_subscriptions.push(cx.subscribe_in(
                 project,
                 window,
@@ -2197,7 +2205,8 @@ impl Editor {
                     project::Event::RefreshSemanticTokens { .. } => {
                         editor.refresh_semantic_tokens(None, true, cx);
                     }
-                    project::Event::LanguageServerRemoved(_) => {
+                    project::Event::LanguageServerRemoved(server) => {
+                        editor.code_action_server_removed(*server, cx);
                         editor.registered_buffers.clear();
                         editor.register_visible_buffers(cx);
                         editor.invalidate_semantic_tokens(None);
@@ -2205,6 +2214,19 @@ impl Editor {
                         editor.update_lsp_data(None, window, cx);
                         editor.refresh_inlay_hints(InlayHintRefreshReason::ServerRemoved, cx);
                         editor.refresh_document_highlights(cx);
+                    }
+                    project::Event::Closed
+                    | project::Event::DisconnectedFromHost
+                    | project::Event::DisconnectedFromRemote { .. }
+                    | project::Event::WorktreePathsChanged { .. } => {
+                        editor.invalidate_code_actions();
+                        cx.notify();
+                    }
+                    project::Event::WorktreeRemoved(tree) => {
+                        if editor.code_action_worktree(cx) == Some(*tree) {
+                            editor.invalidate_code_actions();
+                            cx.notify();
+                        }
                     }
                     project::Event::SnippetEdit(id, snippet_edits) => {
                         // todo(lw): Non singletons
@@ -2517,7 +2539,8 @@ impl Editor {
             next_inlay_id: 0,
             code_action_providers,
             code_actions_for_selection: CodeActionsForSelection::None,
-            runnables_for_selection_toggle: Task::ready(()),
+            code_action_generation: 0,
+            pending_code_action_menu: Task::ready(()),
             quick_selection_highlight_task: None,
             debounced_selection_highlight_task: None,
             debounced_selection_highlight_complete: false,
@@ -3111,32 +3134,43 @@ impl Editor {
                     None => source,
                 };
                 let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
-                target.update(cx, |pane, cx| {
-                    if focus_item || pane.items_len() == 0 {
-                        pane.add_item(
-                            Box::new(editor.clone()),
-                            split.is_some() && focus_item,
-                            focus_item,
-                            None,
-                            window,
-                            cx,
-                        );
-                    } else {
-                        // Keep a tab selected by the user while the buffer was created.
-                        pane.add_item_inner(
-                            Box::new(editor.clone()),
-                            false,
-                            false,
-                            false,
-                            Some(pane.items_len()),
-                            window,
-                            cx,
-                        );
-                    }
-                });
+                Self::insert_after_request(
+                    &target,
+                    editor.clone(),
+                    split.is_some(),
+                    focus_item,
+                    window,
+                    cx,
+                );
                 anyhow::Ok(editor)
             })?
         })
+    }
+
+    fn insert_after_request(
+        pane: &Entity<Pane>,
+        editor: Entity<Self>,
+        split: bool,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        pane.update(cx, |pane, cx| {
+            if focus || pane.items_len() == 0 {
+                pane.add_item(Box::new(editor), split && focus, focus, None, window, cx);
+            } else {
+                // Keep the user's selected document, including at the tab limit.
+                pane.add_item_inner(
+                    Box::new(editor),
+                    false,
+                    false,
+                    false,
+                    Some(pane.items_len()),
+                    window,
+                    cx,
+                );
+            }
+        });
     }
 
     fn new_file_vertical(
@@ -3528,6 +3562,9 @@ impl Editor {
     }
 
     pub fn set_read_only(&mut self, read_only: bool) {
+        if self.read_only != read_only {
+            self.invalidate_code_actions();
+        }
         self.read_only = read_only;
     }
 
@@ -3682,6 +3719,7 @@ impl Editor {
         dismissed |= self.hide_blame_popover(true, cx);
         dismissed |= hide_hover(self, cx);
         dismissed |= self.hide_signature_help(cx, SignatureHelpHiddenBy::Escape);
+        dismissed |= self.cancel_pending_code_action_menu();
         dismissed |= self.hide_context_menu(window, cx).is_some();
         dismissed |= self.mouse_context_menu.take().is_some();
         dismissed |= is_user_requested
@@ -3827,9 +3865,21 @@ impl Editor {
 
         workspace.update_in(cx, |workspace, window, cx| {
             let project = workspace.project().clone();
+            // The provider may have finished long after a tab or workspace switch.
+            // Keep the edits accessible without redirecting subsequent keystrokes.
+            let destination = workspace
+                .pane_for_item_id(editor.entity_id())
+                .unwrap_or_else(|| workspace.active_pane().clone());
+            let focus = &destination == workspace.active_pane()
+                && editor
+                    .upgrade()
+                    .is_some_and(|source| source.focus_handle(cx).contains_focused(window, cx))
+                && !workspace.has_active_modal(window, cx)
+                && Workspace::for_window(window, cx)
+                    .is_none_or(|active| active.entity_id() == cx.entity_id());
             let editor =
                 cx.new(|cx| Editor::for_multibuffer(excerpt_buffer, Some(project), window, cx));
-            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            Self::insert_after_request(&destination, editor.clone(), false, focus, window, cx);
             editor.update(cx, |editor, cx| {
                 editor.highlight_background(
                     HighlightKey::Editor,
@@ -10463,6 +10513,7 @@ impl Editor {
                 self.refresh_runnables(None, window, cx);
             }
             multi_buffer::Event::LanguageChanged(buffer_id, is_fresh_language) => {
+                self.invalidate_code_actions();
                 if !is_fresh_language {
                     self.registered_buffers.remove(&buffer_id);
                 }
@@ -10498,6 +10549,7 @@ impl Editor {
             multi_buffer::Event::DirtyChanged => cx.emit(EditorEvent::DirtyChanged),
             multi_buffer::Event::Saved => cx.emit(EditorEvent::Saved),
             multi_buffer::Event::FileHandleChanged(buffer_id) => {
+                self.invalidate_code_actions();
                 if let Some(buffer) = self.buffer.read(cx).buffer(*buffer_id) {
                     jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
                 }
@@ -10506,12 +10558,15 @@ impl Editor {
                 cx.emit(EditorEvent::FileHandleChanged);
             }
             multi_buffer::Event::CapabilityChanged => {
+                self.invalidate_code_actions();
                 cx.emit(EditorEvent::CapabilityChanged);
                 cx.notify();
             }
-            multi_buffer::Event::Reloaded | multi_buffer::Event::BufferDiffChanged => {
+            multi_buffer::Event::Reloaded => {
+                self.invalidate_code_actions();
                 cx.emit(EditorEvent::TitleChanged)
             }
+            multi_buffer::Event::BufferDiffChanged => cx.emit(EditorEvent::TitleChanged),
             multi_buffer::Event::DiagnosticsUpdated => {
                 self.update_diagnostics_state(window, cx);
             }
@@ -11275,6 +11330,7 @@ impl Editor {
     }
 
     pub fn handle_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_code_action_menu();
         self.markdown_slash_menu = None;
         self.cursor_animations.clear();
         self.blink_manager.update(cx, BlinkManager::disable);
