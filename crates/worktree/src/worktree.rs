@@ -7845,42 +7845,33 @@ async fn stream_utf8_into_rope(
     let mut line_ending = None;
     let mut scratch = String::new();
     let mut pending = prefix;
-    let mut buf = vec![0u8; STREAM_BLOCK_BYTES];
     let mut eof = reached_eof;
-
     loop {
-        // Fill a whole block before decoding, so that each `Rope::push` gets a
-        // slice large enough to build its chunks in parallel.
-        while !eof && pending.len() < STREAM_BLOCK_BYTES {
-            let n = file
-                .read(&mut buf)
+        if !eof {
+            // Read directly behind the header or the partial character left by
+            // the last block. A short read is not EOF. Take also bounds the
+            // amount consumed before we yield to another file.
+            let room = STREAM_BLOCK_BYTES - pending.len();
+            pending.reserve_exact(room);
+            let count = std::io::Read::take(&mut *file, room as u64)
+                .read_to_end(&mut pending)
                 .with_context(|| format!("reading bytes of the file {abs_path:?}"))?;
-            if n == 0 {
-                eof = true;
-            } else {
-                pending.extend_from_slice(&buf[..n]);
-            }
+            eof = count < room;
         }
 
-        // Decode as much of `pending` as forms complete UTF-8.
-        let valid_len = match std::str::from_utf8(&pending) {
-            Ok(_) => pending.len(),
-            // A multi-byte character straddling the block boundary; the rest of
-            // it arrives with the next block.
-            Err(e) if e.error_len().is_none() && !eof => e.valid_up_to(),
-            // Genuinely not UTF-8, or truncated at EOF: fall back.
+        let valid = match std::str::from_utf8(&pending) {
+            Ok(text) => text,
+            Err(error) if !eof && error.error_len().is_none() => {
+                std::str::from_utf8(&pending[..error.valid_up_to()])?
+            }
             Err(_) => return Ok(None),
         };
-
-        // Hold back a trailing carriage return until we know what follows it.
-        let emit_len = if !eof && valid_len > 0 && pending[valid_len - 1] == b'\r' {
-            valid_len - 1
+        let text = if eof {
+            valid
         } else {
-            valid_len
+            // CRLF may be split across two reads.
+            valid.strip_suffix('\r').unwrap_or(valid)
         };
-
-        let text = std::str::from_utf8(&pending[..emit_len])
-            .expect("a prefix of validated UTF-8 is itself valid UTF-8");
 
         // ISO-2022-JP and friends are valid UTF-8 but carry escape sequences, so
         // they need the full-file encoding detector rather than this fast path.
@@ -7895,7 +7886,8 @@ async fn stream_utf8_into_rope(
         }
 
         push_normalized(&mut rope, text, &mut scratch);
-        pending.drain(..emit_len);
+        let consumed = text.len();
+        pending.drain(..consumed);
 
         if eof {
             break;
@@ -7975,6 +7967,71 @@ mod tests {
             .await
             .unwrap()
             .map(|(rope, line_ending)| (rope.to_string(), line_ending))
+    }
+
+    #[test]
+    fn stream_utf8_retries_interrupted_reads_and_keeps_the_header() -> anyhow::Result<()> {
+        struct ShortReads {
+            bytes: std::io::Cursor<Vec<u8>>,
+            interrupted: bool,
+        }
+        impl std::io::Read for ShortReads {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let count = output.len().min(347);
+                self.bytes.read(&mut output[..count])
+            }
+        }
+        let prefix = vec![b'a'; 1024];
+        let mut expected = "a".repeat(1024);
+        expected.push_str("🦀\n模块\n");
+        let mut reader = ShortReads {
+            bytes: std::io::Cursor::new("🦀\r\n模块\r".as_bytes().to_vec()),
+            interrupted: false,
+        };
+        let (text, _) = futures_lite::future::block_on(stream_utf8_into_rope(
+            &mut reader,
+            prefix,
+            false,
+            Path::new("test"),
+            true,
+        ))?
+        .expect("valid encoded source");
+        assert_eq!(text.to_string(), expected);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a real tracked UTF-8 source file supplied by the release benchmark"]
+    fn benchmark_document_rope() -> anyhow::Result<()> {
+        let path = PathBuf::from(std::env::var_os("LUMA_DOCUMENT_BENCH").expect("benchmark path"));
+        let mut expected = std::fs::read_to_string(&path)?;
+        let expected_ending = LineEnding::detect(&expected);
+        LineEnding::normalize(&mut expected);
+        for iteration in 0..25 {
+            let start = std::time::Instant::now();
+            let mut reader = std::fs::File::open(&path)?;
+            let (header, eof) = file_content::read_byte_header(&mut reader)?;
+            let (rope, ending) = futures_lite::future::block_on(stream_utf8_into_rope(
+                &mut reader,
+                header,
+                eof,
+                &path,
+                true,
+            ))?
+            .expect("benchmark must be plain UTF-8");
+            let elapsed_us = start.elapsed().as_micros();
+            assert_eq!(ending, expected_ending);
+            assert!(rope.to_string() == expected);
+            eprintln!(
+                "DOCUMENT iteration={iteration} bytes={} us={elapsed_us}",
+                rope.len()
+            );
+        }
+        Ok(())
     }
 
     #[test]
