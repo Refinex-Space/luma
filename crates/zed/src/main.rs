@@ -49,6 +49,7 @@ use remote::RemoteConnectionOptions;
 use reqwest_client::ReqwestClient;
 
 use assets::Assets;
+#[cfg(not(target_os = "macos"))]
 use parking_lot::Mutex;
 use project::{Project, ProjectGroupKey, trusted_worktrees};
 use recent_projects::{RemoteSettings, open_remote_project};
@@ -541,6 +542,14 @@ fn main() {
     }
 
     app.run(move |cx| {
+        #[cfg(target_os = "macos")]
+        let embedded_fonts = {
+            let source = cx.asset_source().clone();
+            let text_system = cx.text_system().clone();
+            cx.background_spawn(
+                async move { Assets.load_fonts_into(source.as_ref(), &text_system) },
+            )
+        };
         let app_db = cx.foreground_executor().block_on(database);
         let identifiers = system_identifier.map(|identifier| {
             (
@@ -769,8 +778,16 @@ fn main() {
             cx,
         );
 
+        // Resolve the actual configured families only after registration. An early
+        // fallback could otherwise live in the text cache for the entire session.
+        #[cfg(target_os = "macos")]
+        if let Err(error) = cx.foreground_executor().block_on(embedded_fonts) {
+            log::error!("Unable to load bundled fonts, using system fallback: {error:#}");
+        }
         theme_settings::init(theme::LoadThemes::All(Box::new(Assets)), cx);
         eager_load_active_theme_and_icon_theme(fs.clone(), cx);
+        #[cfg(target_os = "macos")]
+        prewarm_fonts(cx);
         theme_extension::init(
             extension_host_proxy,
             ThemeRegistry::global(cx),
@@ -823,6 +840,7 @@ fn main() {
         recent_projects::init(cx);
         dev_container::init(cx);
 
+        #[cfg(not(target_os = "macos"))]
         load_embedded_fonts(cx);
         #[cfg(target_os = "linux")]
         prewarm_fonts(cx);
@@ -2406,6 +2424,7 @@ fn parse_url_arg(arg: &str, cx: &App) -> String {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn load_embedded_fonts(cx: &App) {
     let asset_source = cx.asset_source();
     let font_paths = asset_source.list("fonts").unwrap();
@@ -2430,7 +2449,7 @@ fn load_embedded_fonts(cx: &App) {
         .unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn prewarm_fonts(cx: &mut App) {
     let theme_settings = theme::theme_settings(cx);
     let ui_font = theme_settings.ui_font(cx).clone();

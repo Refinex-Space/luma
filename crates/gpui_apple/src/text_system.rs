@@ -1,4 +1,4 @@
-// Modified by Luma to load the pinned test font from this package.
+// Modified by Luma to reuse the layout font at paint time and use a local test font.
 use anyhow::anyhow;
 use core_foundation::{
     array::{CFArray, CFArrayRef},
@@ -454,6 +454,23 @@ impl AppleTextSystemState {
         Ok(bounds.dilate(DevicePixels(1)))
     }
 
+    fn raster_font(&self, font_id: FontId, size: Pixels) -> Result<Cow<'_, CTFont>> {
+        // Core Text can change tracking even for adjacent point sizes. Do not
+        // reuse the size nudged by layout to break a ligature between runs.
+        if let Some(font) = self.sized_fonts.get(&(font_id, f32::from(size).to_bits())) {
+            return Ok(Cow::Borrowed(font));
+        }
+        // A fallback run or an evicted layout can miss the cache. Keep glyph
+        // rasterization read-only so concurrent renderers never need an upgrade.
+        let font = self
+            .fonts
+            .get(font_id.0)
+            .ok_or_else(|| anyhow!("Unknown font for rasterization"))?;
+        Ok(Cow::Owned(
+            font.native_font().clone_with_font_size(size.into()),
+        ))
+    }
+
     fn rasterize_glyph(
         &self,
         params: &RenderGlyphParams,
@@ -527,9 +544,7 @@ impl AppleTextSystemState {
             } else {
                 cx.set_gray_fill_color(0.0, 1.0);
             }
-            self.fonts[params.font_id.0]
-                .native_font()
-                .clone_with_font_size(f32::from(params.font_size) as CGFloat)
+            self.raster_font(params.font_id, params.font_size)?
                 .draw_glyphs(
                     &[params.glyph_id.0 as CGGlyph],
                     &[CGPoint::new(
@@ -1163,6 +1178,61 @@ mod tests {
         // Runs of different fonts that both fall back to Geeza Pro for Arabic.
         assert_eq!(glyphs("لا", &[(helvetica, 4)]).len(), 1, "لا as one run");
         assert_eq!(glyphs("لا", &[(helvetica, 2), (times, 2)]).len(), 2);
+    }
+
+    #[test]
+    fn rasterization_reuses_only_the_exact_layout_font_and_preserves_pixels() -> anyhow::Result<()>
+    {
+        use gpui::RenderGlyphParams;
+        use std::borrow::Cow;
+
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica"))?;
+        let text = "Aa中文🎨";
+        for size in [13., 15.5] {
+            let font_size = px(size);
+            let line = fonts.layout_line(
+                text,
+                font_size,
+                &[FontRun {
+                    font_id,
+                    len: text.len(),
+                }],
+            );
+            let mut state = fonts.0.write();
+            assert!(matches!(
+                state.raster_font(font_id, font_size)?,
+                Cow::Borrowed(_)
+            ));
+            assert!(matches!(
+                state.raster_font(font_id, px(size.next_up()))?,
+                Cow::Owned(_)
+            ));
+            assert!(line.runs.iter().any(|run| run.font_id != font_id));
+            for run in &line.runs {
+                for glyph in &run.glyphs {
+                    for scale_factor in [1., 2.] {
+                        let params = RenderGlyphParams {
+                            font_id: run.font_id,
+                            glyph_id: glyph.id,
+                            font_size,
+                            subpixel_variant: gpui::point(1, 0),
+                            scale_factor,
+                            is_emoji: glyph.is_emoji,
+                            subpixel_rendering: false,
+                            dilation: 1,
+                        };
+                        let bounds = state.raster_bounds(&params)?;
+                        let before = std::mem::take(&mut state.sized_fonts);
+                        let fresh = state.rasterize_glyph(&params, bounds)?;
+                        state.sized_fonts = before;
+                        let cached = state.rasterize_glyph(&params, bounds)?;
+                        assert_eq!(cached, fresh);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
