@@ -23,7 +23,7 @@ use language::{Anchor, Bias, Buffer, Point, ToOffset, ToPoint};
 use picker::{MatchLocation, PreviewBackend, PreviewUpdate};
 use project::{
     Project, ProjectPath, Symbol,
-    symbol_index::{IndexedSymbol, SymbolIndex},
+    symbol_index::{IndexedSymbol, ResolvedDeclaration, SymbolIndex},
 };
 use settings::Settings;
 use util::ResultExt;
@@ -478,19 +478,32 @@ impl SearchEverywhere {
                 let project = self.project.clone();
                 let include_ignored = self.filters.include_external;
                 let symbol = symbol.clone();
+                let index = self.index.clone();
                 let preview = preview.clone();
                 preview.clear(cx);
                 self.preview_task = Some(cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(45))
                         .await;
-                    let Ok((buffer, location)) =
-                        resolve_indexed(&project, symbol, include_ignored, cx).await
+                    let Ok(target) =
+                        resolve_indexed(&project, &index, symbol, include_ignored, cx).await
                     else {
                         return;
                     };
                     this.update_in(cx, |_, window, cx| {
-                        preview.update(PreviewUpdate::from_buffer(buffer, location), window, cx);
+                        let Some(range) = target.current_range(cx) else {
+                            return;
+                        };
+                        let buffer = target.buffer();
+                        let location = MatchLocation {
+                            anchor_range: buffer.read(cx).anchor_range_inside(range.clone()),
+                            range,
+                        };
+                        preview.update(
+                            PreviewUpdate::from_buffer(buffer.clone(), location),
+                            window,
+                            cx,
+                        );
                     })
                     .log_err();
                 }));
@@ -674,6 +687,7 @@ impl SearchEverywhere {
         let allow_preview = PreviewTabsSettings::get_global(cx).enable_preview_from_file_finder;
         let query = self.query.clone();
         let include_ignored = self.filters.include_external;
+        let index = self.index.clone();
         cx.emit(DismissEvent);
         cx.spawn_in(window, async move |_, cx| {
             let outcome = async {
@@ -718,14 +732,19 @@ impl SearchEverywhere {
                         tests::jump_step("dispatch");
                         let project =
                             workspace.read_with(cx, |workspace, _| workspace.project().clone());
-                        let (buffer, location) =
-                            resolve_indexed(&project, symbol, include_ignored, cx).await?;
+                        let target =
+                            resolve_indexed(&project, &index, symbol, include_ignored, cx).await?;
                         workspace.update_in(cx, |workspace, window, cx| {
+                            let range = target.current_range(cx).ok_or_else(|| {
+                                anyhow::anyhow!(ui::t("Declaration changed. Search again."))
+                            })?;
+                            let buffer = target.buffer().clone();
                             let snapshot = buffer.read(cx).as_text_snapshot();
-                            let range = location.anchor_range.start.to_point(snapshot)
-                                ..location.anchor_range.end.to_point(snapshot);
-                            open_buffer(workspace, buffer, range, split, window, cx);
-                        })?;
+                            let points = snapshot.offset_to_point(range.start)
+                                ..snapshot.offset_to_point(range.end);
+                            open_buffer(workspace, buffer, points, split, window, cx);
+                            anyhow::Ok(())
+                        })??;
                     }
                     Target::Symbol(symbol, revision) => {
                         let buffer = workspace
@@ -817,10 +836,11 @@ fn open_buffer(
 
 async fn resolve_indexed(
     project: &Entity<Project>,
+    index: &Entity<SymbolIndex>,
     symbol: IndexedSymbol,
     include_ignored: bool,
     cx: &mut gpui::AsyncWindowContext,
-) -> anyhow::Result<(Entity<Buffer>, MatchLocation)> {
+) -> anyhow::Result<ResolvedDeclaration> {
     let stale = ui::t("Declaration changed. Search again.");
     let buffer = project
         .update(cx, |project, cx| {
@@ -836,45 +856,19 @@ async fn resolve_indexed(
         .await?;
     #[cfg(test)]
     tests::jump_step("open");
-    cx.update(|_, cx| Buffer::ensure_syntax(&buffer, cx))?;
-    buffer
-        .read_with(cx, |buffer, _| buffer.parsing_idle())
-        .await;
-    #[cfg(test)]
-    tests::jump_step("parse");
-    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
-    let version = snapshot.version().clone();
-    let path = symbol.path.clone();
-    let range = cx
-        .background_spawn(async move { symbol.resolve(&snapshot) })
+    let target = index
+        .update(cx, |index, cx| {
+            index.resolve_in_buffer(symbol, buffer, include_ignored, cx)
+        })
         .await?
         .ok_or_else(|| anyhow::anyhow!("{stale}"))?;
     #[cfg(test)]
-    tests::jump_step("resolve");
-    let anchor_range = buffer.read_with(cx, |buffer, cx| {
-        anyhow::ensure!(
-            buffer.version() == version
-                && project::symbol_index::can_navigate(
-                    project.read(cx),
-                    &path,
-                    include_ignored,
-                    cx
-                )
-                && buffer.file().is_some_and(|file| {
-                    !file.disk_state().is_deleted()
-                        && ProjectPath::from_file(file.as_ref(), cx) == path
-                }),
-            "{stale}"
-        );
-        anyhow::Ok(buffer.anchor_range_inside(range.clone()))
-    })?;
-    Ok((
-        buffer,
-        MatchLocation {
-            range,
-            anchor_range,
-        },
-    ))
+    tests::jump_step(if target.reused_index {
+        "verify"
+    } else {
+        "resolve"
+    });
+    Ok(target)
 }
 
 fn symbol_is_current(

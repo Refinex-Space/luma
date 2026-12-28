@@ -81,6 +81,9 @@ struct IndexedFile {
     revision: Revision,
     ignored: bool,
     data: Arc<FileSymbols>,
+    // Never serialized. A reloaded cache can suggest a target but cannot
+    // attest to the parser instance or to the structure of this declaration.
+    parsed_language: Option<std::sync::Weak<Language>>,
 }
 
 #[derive(Clone, Default)]
@@ -92,6 +95,121 @@ pub struct SymbolSnapshot {
 impl SymbolSnapshot {
     pub fn search(&self, query: SymbolQuery<'_>, cancelled: &AtomicBool) -> Vec<SymbolMatch> {
         names::search(self, query, cancelled)
+    }
+}
+
+/// The destination is checked again in the window update that applies the
+/// selection. The worktree or the language can change without a text edit.
+pub struct ResolvedDeclaration {
+    project: Entity<Project>,
+    buffer: Entity<language::Buffer>,
+    path: ProjectPath,
+    include_ignored: bool,
+    version: clock::Global,
+    language: Option<Arc<Language>>,
+    encoding: &'static encoding_rs::Encoding,
+    line_ending: language::LineEnding,
+    has_bom: bool,
+    entry: Option<(ProjectEntryId, u64)>,
+    disk_state: language::DiskState,
+    range: Range<usize>,
+    pub reused_index: bool,
+    pub syntax_wait: Duration,
+}
+
+impl ResolvedDeclaration {
+    pub fn buffer(&self) -> &Entity<language::Buffer> {
+        &self.buffer
+    }
+
+    pub fn current_range(&self, cx: &App) -> Option<Range<usize>> {
+        let project = self.project.read(cx);
+        let buffer = self.buffer.read(cx);
+        let file = buffer.file()?;
+        if file.disk_state().is_deleted()
+            || file.disk_state() != self.disk_state
+            || file.is_private()
+            || ProjectPath::from_file(file.as_ref(), cx) != self.path
+            || buffer.version() != self.version
+            || buffer.language().map(Arc::as_ptr) != self.language.as_ref().map(Arc::as_ptr)
+            || buffer.encoding() != self.encoding
+            || buffer.has_bom() != self.has_bom
+            || buffer.line_ending() != self.line_ending
+            || project.get_open_buffer(&self.path, cx).as_ref() != Some(&self.buffer)
+            || !can_navigate(project, &self.path, self.include_ignored, cx)
+        {
+            return None;
+        }
+        if let Some((id, inode)) = self.entry {
+            let current = project.entry_for_path(&self.path, cx)?;
+            if (current.id, current.inode) != (id, inode)
+                || worktree::File::from_dyn(Some(file))?.project_entry_id() != Some(id)
+            {
+                return None;
+            }
+            // File events precede the buffer reload. The text version alone
+            // cannot detect that interval or a same-path replacement.
+            if file.as_local().is_some()
+                && (self.disk_state.mtime() != current.mtime
+                    || self.disk_state.size() != Some(current.size)
+                    || buffer.saved_mtime() != current.mtime
+                    || (self.reused_index && buffer.has_conflict()))
+            {
+                return None;
+            }
+        }
+        Some(self.range.clone())
+    }
+}
+
+impl SymbolSnapshot {
+    fn proves_declaration(
+        &self,
+        symbol: &IndexedSymbol,
+        snapshot: &language::BufferSnapshot,
+        entry: ProjectEntryId,
+    ) -> bool {
+        let Some(language) = snapshot.language() else {
+            return false;
+        };
+        let Some(file) = self
+            .segments
+            .iter()
+            .filter(|segment| segment.root == symbol.path.worktree_id)
+            .flat_map(|segment| &segment.files)
+            .find(|file| file.revision.id == entry && file.path == symbol.path)
+        else {
+            return false;
+        };
+        if !file
+            .parsed_language
+            .as_ref()
+            .is_some_and(|parser| parser.ptr_eq(&Arc::downgrade(language)))
+            || snapshot.len() as u64 != file.revision.size
+            || self.invalid.contains(&symbol.path)
+        {
+            return false;
+        }
+
+        // Records are ordered by byte offset. A name alone does not identify
+        // an overload, and a disk cache entry cannot supply this proof.
+        let records = &file.data.records;
+        let start =
+            records.partition_point(|record| (record.range.start as usize) < symbol.range.start);
+        records
+            .iter()
+            .skip(start)
+            .take_while(|record| record.range.start as usize == symbol.range.start)
+            .any(|record| {
+                record.offsets() == symbol.range
+                    && record.name == symbol.name
+                    && SymbolKind::from_proto(record.kind) == symbol.kind
+                    && record.signature == symbol.signature
+                    && file.data.containers.get(record.container as usize)
+                        == Some(&symbol.container)
+                    && symbol.point == text::PointUtf16::new(record.row, record.column)
+            })
+            && cache::matches_text(&file.data.digest, snapshot)
     }
 }
 
@@ -260,6 +378,84 @@ impl SymbolIndex {
     }
     pub fn snapshot(&self) -> SymbolSnapshot {
         self.snapshot.clone()
+    }
+
+    pub fn resolve_in_buffer(
+        &self,
+        symbol: IndexedSymbol,
+        buffer: Entity<language::Buffer>,
+        include_ignored: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<Option<ResolvedDeclaration>>> {
+        let project = self.project.read(cx);
+        if !can_navigate(project, &symbol.path, include_ignored, cx)
+            || project.get_open_buffer(&symbol.path, cx).as_ref() != Some(&buffer)
+        {
+            return Task::ready(Ok(None));
+        }
+        let entry = project
+            .entry_for_path(&symbol.path, cx)
+            .map(|entry| (entry.id, entry.inode));
+        language::Buffer::ensure_syntax(&buffer, cx);
+        let target = buffer.read(cx);
+        let Some(file) = target.file() else {
+            return Task::ready(Ok(None));
+        };
+        let mut destination = ResolvedDeclaration {
+            project: self.project.clone(),
+            path: symbol.path.clone(),
+            include_ignored,
+            language: target.language().cloned(),
+            encoding: target.encoding(),
+            line_ending: target.line_ending(),
+            has_bom: target.has_bom(),
+            version: target.version(),
+            entry,
+            disk_state: file.disk_state(),
+            buffer: buffer.clone(),
+            range: symbol.range.clone(),
+            reused_index: false,
+            syntax_wait: Duration::ZERO,
+        };
+        let proof = entry
+            .filter(|_| {
+                !target.is_dirty()
+                    && !target.has_bom()
+                    && target.encoding() == encoding_rs::UTF_8
+                    && target.line_ending() == language::LineEnding::Unix
+                    && target.file().is_some_and(|file| file.as_local().is_some())
+            })
+            .map(|(id, _)| (self.snapshot(), target.snapshot(), id));
+        let idle = target.parsing_idle();
+        cx.spawn(async move |_, cx| {
+            if let Some((index, snapshot, entry)) = proof {
+                let candidate = symbol.clone();
+                destination.reused_index = cx
+                    .background_spawn(async move {
+                        index.proves_declaration(&candidate, &snapshot, entry)
+                    })
+                    .await;
+            }
+            if !destination.reused_index {
+                let started = std::time::Instant::now();
+                idle.await;
+                destination.syntax_wait = started.elapsed();
+                if cx.update(|cx| destination.current_range(cx)).is_none() {
+                    return Ok(None);
+                }
+                let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+                let Some(range) = cx
+                    .background_spawn(async move { symbol.resolve(&snapshot) })
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                destination.range = range;
+            }
+            Ok(cx
+                .update(|cx| destination.current_range(cx))
+                .map(|_| destination))
+        })
     }
 
     pub fn include_ignored(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -506,11 +702,32 @@ pub fn can_navigate(
     include_ignored: bool,
     cx: &App,
 ) -> bool {
+    use settings::Settings as _;
+
     let Some(tree) = project.worktree_for_id(path.worktree_id, cx) else {
         return false;
     };
     let tree = tree.read(cx);
     if !tree.is_visible() || !permitted_ancestors(&tree.snapshot(), &path.path) {
+        return false;
+    }
+    // A settings update can invalidate existing index hits before the scan
+    // publishes the new flags, including in a parent directory.
+    let allowed = |settings: &crate::WorktreeSettings| {
+        !settings.is_path_private(&path.path) && !settings.is_path_excluded(&path.path)
+    };
+    if tree.is_local()
+        && (!allowed(crate::WorktreeSettings::get_global(cx))
+            || !path.path.ancestors().all(|ancestor| {
+                allowed(crate::WorktreeSettings::get(
+                    Some(settings::SettingsLocation {
+                        worktree_id: path.worktree_id,
+                        path: ancestor,
+                    }),
+                    cx,
+                ))
+            }))
+    {
         return false;
     }
     if let Some(entry) = tree.entry_for_path(&path.path) {
@@ -1135,8 +1352,20 @@ async fn index_file(
             Origin::Parsed,
         )
     };
+    let parsed_language = input
+        .language
+        .as_ref()
+        .filter(|language| {
+            matches!(origin, Origin::Parsed)
+                && language
+                    .grammar()
+                    .is_some_and(|grammar| grammar.outline_config.is_some())
+                && source.as_bytes() == bytes.as_slice()
+        })
+        .map(Arc::downgrade);
     Ok((
         Arc::new(IndexedFile {
+            parsed_language,
             path: input.path,
             revision: input.revision,
             ignored: input.ignored,

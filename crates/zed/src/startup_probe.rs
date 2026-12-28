@@ -516,25 +516,16 @@ async fn check_interaction(
         })?
         .await?;
     let opened = Instant::now();
-    cx.update(|cx| language::Buffer::ensure_syntax(&buffer, cx));
-    buffer
-        .read_with(cx, |buffer, _| buffer.parsing_idle())
-        .await;
-    let parsed = Instant::now();
-    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
-    let version = snapshot.version().clone();
-    let range = cx
-        .background_spawn(async move { symbol.resolve(&snapshot) })
+    let destination = index
+        .update(cx, |index, cx| {
+            index.resolve_in_buffer(symbol, buffer.clone(), false, cx)
+        })
         .await?
         .context("Stale symbol")?;
     let resolved = Instant::now();
     let (activated, selected, redrawn, checked) =
         cx.update_window(window, |_, window, cx| -> Result<_> {
-            ensure!(
-                can_navigate(project.read(cx), &path, false, cx)
-                    && buffer.read(cx).version() == version,
-                "Target changed"
-            );
+            let range = destination.current_range(cx).context("Target changed")?;
             let snapshot = buffer.read(cx).as_text_snapshot();
             let points = snapshot.offset_to_point(range.start)..snapshot.offset_to_point(range.end);
             let editor = workspace.update(cx, |workspace, cx| {
@@ -576,6 +567,7 @@ async fn check_interaction(
         "input_draw_ms": elapsed(input, cleared),
         "undo": true,
         "unopened_top_result": true,
+        "index_reused": destination.reused_index,
         "lookup_ms": elapsed(started, queried),
         "lookup_to_draw_ms": elapsed(started, finished),
         "phases_ms": {
@@ -587,8 +579,8 @@ async fn check_interaction(
             "undo_draw": elapsed(undo, undone),
             "undo_flush": elapsed(undone, undo_flushed),
             "target_open": elapsed(queried, opened),
-            "syntax": elapsed(opened, parsed),
-            "resolve": elapsed(parsed, resolved),
+            "syntax": destination.syntax_wait.as_secs_f64() * 1000.,
+            "resolve": (resolved - opened - destination.syntax_wait).as_secs_f64() * 1000.,
             "activate": elapsed(resolved, activated),
             "select": elapsed(activated, selected),
             "redraw": elapsed(selected, redrawn),

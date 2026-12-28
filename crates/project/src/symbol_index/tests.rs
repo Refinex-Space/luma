@@ -67,6 +67,208 @@ fn find(index: &Entity<SymbolIndex>, name: &str, cx: &TestAppContext) -> Vec<Ind
 }
 
 #[gpui::test]
+async fn navigation_reuses_only_live_parses_and_rechecks_the_destination(cx: &mut TestAppContext) {
+    let (fs, project) = setup(cx).await;
+    let directory = tempfile::tempdir().expect("cache directory");
+    let create = |cx: &mut TestAppContext| {
+        cx.new(|cx| SymbolIndex::test_with_cache(project.clone(), directory.path().to_owned(), cx))
+    };
+    let index = create(cx);
+    wait(cx);
+    let symbol = find(&index, "Data", cx).pop().expect("Data declaration");
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer(symbol.path.clone(), cx)
+        })
+        .await
+        .expect("target buffer");
+    wait(cx);
+    let locate = |index: &Entity<SymbolIndex>, symbol: IndexedSymbol, cx: &mut TestAppContext| {
+        index.update(cx, |index, cx| {
+            index.resolve_in_buffer(symbol, buffer.clone(), false, cx)
+        })
+    };
+    let target = locate(&index, symbol.clone(), cx)
+        .await
+        .expect("revalidation")
+        .expect("fresh");
+    assert!(target.reused_index);
+    assert_eq!(
+        cx.read(|cx| target.current_range(cx)),
+        Some(symbol.range.clone())
+    );
+    buffer.update(cx, |buffer, _| {
+        buffer.set_encoding(encoding_rs::WINDOWS_1252)
+    });
+    assert!(cx.read(|cx| target.current_range(cx)).is_none());
+    buffer.update(cx, |buffer, _| buffer.set_encoding(encoding_rs::UTF_8));
+    let queued = locate(&index, symbol.clone(), cx);
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_line_ending(language::LineEnding::Windows, cx)
+    });
+    assert!(queued.await.expect("line endings changed").is_none());
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_line_ending(language::LineEnding::Unix, cx)
+    });
+    let mut wrong = symbol.clone();
+    wrong.signature = 1;
+    assert!(
+        locate(&index, wrong, cx)
+            .await
+            .expect("signature")
+            .is_none()
+    );
+    let mut wrong = symbol.clone();
+    wrong.path = find(&index, "init", cx).pop().expect("other file").path;
+    assert!(locate(&index, wrong, cx).await.expect("path").is_none());
+
+    drop(index);
+    let cached = create(cx);
+    wait(cx);
+    assert!(cached.read_with(cx, |index, _| index.progress().reused > 0));
+    let from_disk = locate(&cached, symbol.clone(), cx)
+        .await
+        .expect("cache")
+        .expect("current");
+    assert!(!from_disk.reused_index);
+
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "// λ\n")], None, cx));
+    wait(cx);
+    assert!(cx.read(|cx| target.current_range(cx)).is_none());
+    let moved = locate(&cached, symbol.clone(), cx)
+        .await
+        .expect("edits")
+        .expect("moved declaration");
+    assert!(!moved.reused_index);
+    let shift = "// λ\n".len();
+    assert_eq!(
+        cx.read(|cx| moved.current_range(cx)),
+        Some(symbol.range.start + shift..symbol.range.end + shift)
+    );
+    buffer.update(cx, |buffer, cx| buffer.set_language(None, cx));
+    assert!(cx.read(|cx| moved.current_range(cx)).is_none());
+    fs.remove_file(path!("/alpha/inner/data.rs").as_ref(), Default::default())
+        .await
+        .expect("remove fixture");
+    wait(cx);
+    assert!(
+        locate(&cached, symbol, cx)
+            .await
+            .expect("removed")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+async fn navigation_rechecks_path_policy_and_worktree_before_selection(cx: &mut TestAppContext) {
+    let (_, project) = setup(cx).await;
+    let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));
+    wait(cx);
+    let symbol = find(&index, "Data", cx).pop().expect("Data declaration");
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer(symbol.path.clone(), cx)
+        })
+        .await
+        .expect("destination");
+    wait(cx);
+    let locate = |cx: &mut TestAppContext| {
+        index.update(cx, |index, cx| {
+            index.resolve_in_buffer(symbol.clone(), buffer.clone(), false, cx)
+        })
+    };
+    let target = locate(cx).await.expect("current").expect("visible");
+    let queued = locate(cx);
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |user| {
+            user.project.worktree.private_files =
+                Some(serde_json::from_value(json!(["**/data.rs"])).expect("private file"));
+        });
+    });
+    assert!(cx.read(|cx| target.current_range(cx)).is_none());
+    assert!(queued.await.expect("privacy changed").is_none());
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |user| user.project.worktree.private_files = None);
+    });
+    wait(cx);
+    let target = locate(cx).await.expect("restored").expect("visible");
+    let queued = locate(cx);
+    project.update(cx, |project, cx| {
+        project.remove_worktree(symbol.path.worktree_id, cx)
+    });
+    assert!(cx.read(|cx| target.current_range(cx)).is_none());
+    assert!(queued.await.expect("removed root").is_none());
+}
+
+#[gpui::test]
+async fn navigation_rejects_a_new_disk_state_before_the_buffer_reloads(cx: &mut TestAppContext) {
+    let (_, project) = setup(cx).await;
+    let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));
+    wait(cx);
+    let symbol = find(&index, "Data", cx).pop().expect("Data declaration");
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer(symbol.path.clone(), cx)
+        })
+        .await
+        .expect("destination");
+    wait(cx);
+    let target = index
+        .update(cx, |index, cx| {
+            index.resolve_in_buffer(symbol, buffer.clone(), false, cx)
+        })
+        .await
+        .expect("revalidation")
+        .expect("fresh file");
+    cx.update(|cx| {
+        let version = buffer.read(cx).version();
+        let mut file = worktree::File::from_dyn(buffer.read(cx).file())
+            .expect("local file")
+            .clone();
+        if let language::DiskState::Present { size, .. } = &mut file.disk_state {
+            *size += 1;
+        }
+        buffer.update(cx, |buffer, cx| buffer.file_updated(Arc::new(file), cx));
+        assert_eq!(version, buffer.read(cx).version());
+        assert!(target.current_range(cx).is_none());
+    });
+}
+
+#[gpui::test]
+async fn navigation_reparses_normalized_text_and_renamed_overlays(cx: &mut TestAppContext) {
+    let (fs, project) = setup(cx).await;
+    fs.insert_file(
+        path!("/alpha/inner/data.rs"),
+        b"// note\r\nstruct Data;\r\n".to_vec(),
+    )
+    .await;
+    let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));
+    wait(cx);
+    let symbol = find(&index, "Data", cx).pop().expect("normalized symbol");
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer(symbol.path.clone(), cx)
+        })
+        .await
+        .expect("target");
+    wait(cx);
+    let locate = |cx: &mut TestAppContext| {
+        index.update(cx, |index, cx| {
+            index.resolve_in_buffer(symbol.clone(), buffer.clone(), false, cx)
+        })
+    };
+    let target = locate(cx).await.expect("revalidation").expect("normalized");
+    assert!(!target.reused_index);
+    let range = cx
+        .read(|cx| target.current_range(cx))
+        .expect("normalized range");
+    assert_eq!(range, symbol.range);
+    buffer.update(cx, |buffer, cx| buffer.edit([(range, "Renamed")], None, cx));
+    wait(cx);
+    assert!(locate(cx).await.expect("overlay").is_none());
+}
+
+#[gpui::test]
 async fn updates_and_removals_maintain_worktree_identity(cx: &mut TestAppContext) {
     let (fs, project) = setup(cx).await;
     let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));

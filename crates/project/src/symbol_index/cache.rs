@@ -48,6 +48,14 @@ pub(super) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+pub(super) fn matches_text(expected: &str, text: &language::BufferSnapshot) -> bool {
+    let mut digest = Sha256::new();
+    for chunk in text.as_rope().chunks() {
+        digest.update(chunk.as_bytes());
+    }
+    format!("{:x}", digest.finalize()) == expected
+}
+
 pub(super) fn path(base: &Path, root: &Path) -> PathBuf {
     let mut hash = Sha256::new();
     // The platform cache is shared across profiles. Neither a worktree ID
