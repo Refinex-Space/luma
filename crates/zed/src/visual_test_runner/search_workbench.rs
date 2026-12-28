@@ -9,8 +9,8 @@ use theme::ActiveTheme as _;
 const INVENTORY_PATH: &str = "src/inventory.rs";
 const PRICING_PATH: &str = "src/pricing.rs";
 const PRICE_PATH: &str = "src/price.rs";
-const DOUBLE_PATH: &str = "src/peak.rs";
-const ADD_PATH: &str = "src/standard.rs";
+const DOUBLE_PATH: &str = "src/peak/plan.rs";
+const ADD_PATH: &str = "src/standard/plan.rs";
 
 const LIBRARY: &str = r#"pub struct Inventory {
     available: u32,
@@ -100,7 +100,16 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
     let sandbox = tempfile::Builder::new().prefix("luma-search-").tempdir()?;
     let home = sandbox.path().canonicalize()?;
     let root = home.join("warehouse");
-    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join("src/peak"))?;
+    fs::create_dir_all(root.join("src/standard"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='warehouse'\nversion='0.1.0'\n[lib]\npath='src/lib.rs'\n",
+    )?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "mod inventory; mod price; mod pricing; mod peak { pub mod plan; } mod standard { pub mod plan; }\n",
+    )?;
     fs::create_dir_all(root.join("tests"))?;
     fs::write(root.join(INVENTORY_PATH), LIBRARY)?;
     fs::write(root.join(PRICING_PATH), PRICING)?;

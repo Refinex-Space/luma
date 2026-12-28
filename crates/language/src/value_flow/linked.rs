@@ -1,7 +1,7 @@
 use super::{
     Binding, BufferSnapshot, Calls, Direction, Dispatch, Flow, Frame, Query, State, Trace,
     calls::{self, Method, Position},
-    children, dispatch, function, identifier_text, rust_imports,
+    children, dispatch, function, identifier_text, rust_imports, typescript_imports,
 };
 use crate::HighlightSource;
 use anyhow::{Context as _, Result, ensure};
@@ -74,6 +74,43 @@ pub fn rust_call_import(
                 && !matches!(path.root.as_ref(), "crate" | "self" | "super" | "Self")
                 && allowed.iter().any(|name| *name == path.root)
         })
+}
+
+/// The project supplies exact permitted package entry points. A successful
+/// import check still needs a unique definition with the exported name.
+pub fn typescript_call_import(
+    snapshot: &BufferSnapshot,
+    reference: Range<usize>,
+    allowed: &[String],
+) -> bool {
+    if allowed.is_empty()
+        || snapshot
+            .language()
+            .is_none_or(|language| !matches!(language.name().as_ref(), "TypeScript" | "TSX"))
+    {
+        return false;
+    }
+    let Ok(tree) = Syntax::from_snapshot(snapshot) else {
+        return false;
+    };
+    let module = tree.identifier(&reference).and_then(|name| {
+        let call = typescript_imports::invocation(name)?;
+        let scope = typescript_imports::Scope::read(snapshot, tree.root())?;
+        let target = scope.call(snapshot, call)?;
+        (target.reference == name).then_some(target.module?)
+    });
+    module.is_some_and(|module| {
+        let quoted = identifier_text(snapshot, module);
+        let Some(package) = quoted.get(1..quoted.len().saturating_sub(1)) else {
+            return false;
+        };
+        !package.starts_with(['.', '#'])
+            && !package.contains(['\\', ':'])
+            && !package
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+            && allowed.iter().any(|name| name == package)
+    })
 }
 
 /// JDT may return a reference spanning the method name and its argument list.
@@ -268,6 +305,7 @@ fn trace_inner(
                     documents,
                     syntax(binding.caller)?,
                     syntax(binding.callee)?,
+                    &mut calls,
                 )
             });
             if let Some((caller, callee)) = pair {
@@ -308,14 +346,16 @@ fn trace_inner(
 
 fn resolve<'a>(
     binding: &Binding,
-    documents: &[BufferSnapshot],
+    documents: &'a [BufferSnapshot],
     caller: &'a Syntax<'_>,
     callee: &'a Syntax<'_>,
+    calls: &mut Calls<'a>,
 ) -> Option<(Method<'a>, Method<'a>)> {
     let reference = caller.identifier(&binding.reference)?;
     let declaration = callee.identifier(&binding.declaration)?;
+    let program = caller.root();
     let mut call = reference.parent()?;
-    if call.kind() == "scoped_identifier" {
+    if matches!(call.kind(), "scoped_identifier" | "member_expression") {
         call = call.parent()?;
     }
     let caller = enclosing_method(call)?;
@@ -324,7 +364,6 @@ fn resolve<'a>(
         || callee.has_error()
         || caller.descendant_count() > calls::MAX_NODES
         || callee.descendant_count() > calls::MAX_NODES
-        || calls::direct_reference(call) != Some(reference)
         || callee.child_by_field_name("name") != Some(declaration)
         || calls::direct_arity(callee)? != children(call.child_by_field_name("arguments")?).count()
     {
@@ -333,16 +372,21 @@ fn resolve<'a>(
 
     let caller_source = documents.get(binding.caller)?;
     let callee_source = documents.get(binding.callee)?;
-    let name = identifier_text(caller_source, reference);
     let target = identifier_text(callee_source, declaration);
-    if callee.kind() == "function_item" {
+    if callee.kind() == "function_declaration" {
+        let imported = calls
+            .typescript_scope(binding.caller, caller_source, program)?
+            .call(caller_source, call)?;
+        if imported.reference != reference || imported.name != target {
+            return None;
+        }
+    } else if calls::direct_reference(call) != Some(reference) {
+        return None;
+    } else if callee.kind() == "function_item" {
         if rust_imports::call(caller_source, reference)?.name() != target {
             return None;
         }
-    } else if name != target
-        && !(callee.kind() == "function_declaration"
-            && imported_alias(caller_source, caller, &name, &target))
-    {
+    } else if identifier_text(caller_source, reference) != target {
         return None;
     }
     if let Some(object) = call.child_by_field_name("object") {
@@ -361,29 +405,4 @@ fn resolve<'a>(
             node: callee,
         },
     ))
-}
-
-fn imported_alias(
-    source: &BufferSnapshot,
-    mut caller: Node<'_>,
-    alias: &str,
-    target: &str,
-) -> bool {
-    while let Some(parent) = caller.parent() {
-        caller = parent;
-    }
-    caller.descendant_count() <= calls::MAX_NODES * 4
-        && children(caller)
-            .filter(|statement| statement.kind() == "import_statement")
-            .any(|statement| {
-                calls::walk(statement).any(|(node, _)| {
-                    node.kind() == "import_specifier"
-                        && node
-                            .child_by_field_name("alias")
-                            .is_some_and(|local| identifier_text(source, local) == alias)
-                        && node
-                            .child_by_field_name("name")
-                            .is_some_and(|name| identifier_text(source, name) == target)
-                })
-            })
 }

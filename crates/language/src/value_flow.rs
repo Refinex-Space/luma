@@ -4,6 +4,7 @@ mod linked;
 #[cfg(test)]
 mod linked_tests;
 mod rust_imports;
+mod typescript_imports;
 
 use crate::BufferSnapshot;
 use anyhow::{Context as _, Result};
@@ -107,7 +108,9 @@ pub enum Query {
     },
 }
 
-pub use linked::{dispatch_reference, rust_call_import, trace_linked, trace_with_dispatch};
+pub use linked::{
+    dispatch_reference, rust_call_import, trace_linked, trace_with_dispatch, typescript_call_import,
+};
 
 fn function(node: Node<'_>) -> bool {
     matches!(

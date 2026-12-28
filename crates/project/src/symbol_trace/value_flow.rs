@@ -220,6 +220,12 @@ impl Project {
     }
 }
 
+fn same_language(left: &LanguageName, right: &LanguageName) -> bool {
+    left == right
+        || (matches!(left.as_ref(), "TypeScript" | "TSX")
+            && matches!(right.as_ref(), "TypeScript" | "TSX"))
+}
+
 impl Access {
     fn capture(
         project: &Project,
@@ -310,8 +316,13 @@ impl Access {
         let mut subscriptions =
             project.observe_trace_document(root, &trust, server.into_iter().collect(), &active, cx);
         let manifests = packages::Watch::default();
-        if server.is_some() && root.path.path.extension() == Some("rs") {
-            subscriptions.push(manifests.subscribe(tree, "Cargo.toml", active.clone(), cx));
+        let filename = match root.path.path.extension() {
+            Some("rs") => Some("Cargo.toml"),
+            Some("ts" | "tsx") => Some("package.json"),
+            _ => None,
+        };
+        if let Some(filename) = filename.filter(|_| server.is_some()) {
+            subscriptions.push(manifests.subscribe(tree, filename, active.clone(), cx));
         }
         let source = Source {
             owner: cx.weak_entity(),
@@ -365,14 +376,13 @@ impl Access {
             })
             && self.versions.iter().all(|(buffer, version)| {
                 let document = buffer.read(cx);
-                document
-                    .language()
-                    .is_some_and(|language| language.name() == self.guard.source.language)
-                    && project
-                        .read(cx)
-                        .lsp_store()
-                        .read(cx)
-                        .is_current_document_version(document, server, *version)
+                document.language().is_some_and(|language| {
+                    same_language(&language.name(), &self.guard.source.language)
+                }) && project
+                    .read(cx)
+                    .lsp_store()
+                    .read(cx)
+                    .is_current_document_version(document, server, *version)
             })
     }
 }
@@ -692,7 +702,7 @@ impl Scan {
         }) {
             return None;
         }
-        let permit = if caller.path.extension() == Some("rs") {
+        let permit = if matches!(caller.path.extension(), Some("rs" | "ts" | "tsx")) {
             // Resolve only the directory metadata until the package edge is
             // proven. Never register the target first and filter it afterwards.
             self.snapshot_for(&target, session.access, session.project, cx)
@@ -841,7 +851,7 @@ impl Scan {
                 let Some(language) = source.language() else {
                     return Some(None);
                 };
-                if language.name() != access.guard.source.language {
+                if !same_language(&language.name(), &access.guard.source.language) {
                     return None;
                 }
                 if registration.is_none() {
@@ -903,7 +913,10 @@ impl Project {
             return false;
         }
         let extension = caller.path.extension();
-        if extension != callee.path.extension() {
+        if extension != callee.path.extension()
+            && !(matches!(extension, Some("ts" | "tsx"))
+                && matches!(callee.path.extension(), Some("ts" | "tsx")))
+        {
             return false;
         }
         match java {

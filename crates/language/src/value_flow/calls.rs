@@ -1,9 +1,8 @@
 use super::{
     BufferSnapshot, Edge, Flow, Kind, Query, State, children, dispatch, function, identifier_text,
-    rust_imports,
+    rust_imports, typescript_imports,
 };
 use std::{
-    borrow::Cow,
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Range,
@@ -219,11 +218,24 @@ pub(super) struct Calls<'a> {
     callers: BTreeMap<Position, Vec<Method<'a>>>,
     scopes: BTreeSet<Position>,
     indexed_nodes: usize,
-    mutable: BTreeMap<usize, BTreeSet<Cow<'a, str>>>,
+    typescript: BTreeMap<usize, typescript_imports::Scope<'a>>,
     pub(super) truncated: bool,
 }
 
 impl<'a> Calls<'a> {
+    pub(super) fn typescript_scope(
+        &mut self,
+        document: usize,
+        source: &'a BufferSnapshot,
+        program: Node<'a>,
+    ) -> Option<&typescript_imports::Scope<'a>> {
+        use std::collections::btree_map::Entry;
+        Some(match self.typescript.entry(document) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(typescript_imports::Scope::read(source, program)?),
+        })
+    }
+
     pub(super) fn reject(&mut self, reference: Position) {
         self.targets.insert(reference, None);
     }
@@ -317,12 +329,7 @@ impl<'a> Calls<'a> {
                             node.kind(),
                             "identifier" | "shorthand_property_identifier_pattern"
                         ) {
-                            let name = text(node);
-                            self.mutable
-                                .entry(document)
-                                .or_default()
-                                .insert(name.clone());
-                            blocked.insert(name);
+                            blocked.insert(text(node));
                         }
                     }
                 }
@@ -359,31 +366,10 @@ impl<'a> Calls<'a> {
         }
 
         if scope.kind() == "program" {
-            let mutable = self.mutable.entry(document).or_default();
-            // A TypeScript function declaration is a mutable binding. A write
-            // in another function may precede this call at runtime.
-            for (node, _) in walk(scope) {
-                if matches!(
-                    node.kind(),
-                    "assignment_expression"
-                        | "augmented_assignment_expression"
-                        | "update_expression"
-                        | "for_in_statement"
-                ) && let Some(left) = node
-                    .child_by_field_name("left")
-                    .or_else(|| node.child_by_field_name("argument"))
-                {
-                    for (name, _) in walk(left) {
-                        if matches!(
-                            name.kind(),
-                            "identifier" | "shorthand_property_identifier_pattern"
-                        ) {
-                            mutable.insert(text(name));
-                        }
-                    }
-                }
-            }
-            blocked.extend(mutable.iter().cloned());
+            let Some(typescript) = self.typescript_scope(document, source, scope) else {
+                return;
+            };
+            blocked.extend(typescript.mutable.iter().cloned());
         }
 
         for caller in methods {
@@ -653,9 +639,9 @@ impl<'a> Flow<'a> {
         !self.typescript
             || self
                 .calls
-                .mutable
+                .typescript
                 .get(&self.document)
-                .is_some_and(|mutable| !mutable.contains(&self.text(name)))
+                .is_some_and(|scope| !scope.mutable.contains(&self.text(name)))
     }
 
     pub(super) fn call(&mut self, node: Node<'_>) -> usize {
@@ -687,13 +673,23 @@ impl<'a> Flow<'a> {
             .child_by_field_name("object")
             .or_else(|| node.child_by_field_name("function"));
         let mut block_import = false;
-        let reference = direct_reference(node).filter(|name| {
-            if !self.stable_name(*name) || self.state.wildcard_import {
+        let reference = if self.typescript {
+            self.calls
+                .typescript
+                .get(&self.document)
+                .and_then(|scope| scope.call(self.source, node))
+                .map(|target| target.reference)
+        } else {
+            direct_reference(node)
+        };
+        let reference = reference.filter(|name| {
+            if self.state.wildcard_import {
                 return false;
             }
             let Some(receiver) = receiver else {
                 return true;
             };
+            let receiver = receiver.child_by_field_name("object").unwrap_or(receiver);
             let word = self.text(receiver);
             let Some(binding) = self
                 .state

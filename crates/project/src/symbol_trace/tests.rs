@@ -82,6 +82,10 @@ impl Fixture {
                 if corpus {
                     user.project.worktree.file_scan_depth = Some(0);
                 }
+                user.project.worktree.file_scan_exclusions = Some(
+                    serde_json::from_value(json!(["**/omitted-package"]))
+                        .expect("excluded directory"),
+                );
                 user.project.worktree.private_files =
                     Some(serde_json::from_value(json!(["**/hidden.rs"])).expect("private file"))
             });
@@ -128,7 +132,7 @@ impl Fixture {
                     }),
                     ..Default::default()
                 },
-                None,
+                values.then(|| language::tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
             ))
         } else {
             language::rust_lang()
@@ -142,6 +146,26 @@ impl Fixture {
                 .id();
             let name = language.name();
             project.languages().add(language);
+            if typescript && values {
+                project.languages().add(Arc::new(Language::new(
+                    LanguageConfig {
+                        name: "TSX".into(),
+                        matcher: Arc::new(LanguageMatcher {
+                            path_suffixes: vec!["tsx".into()],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    Some(language::tree_sitter_typescript::LANGUAGE_TSX.into()),
+                )));
+                project.languages().register_fake_lsp_adapter(
+                    "TSX",
+                    FakeLspAdapter {
+                        name: "origin-server",
+                        ..Default::default()
+                    },
+                );
+            }
             let servers = project.languages().register_fake_lsp(
                 name,
                 FakeLspAdapter {
@@ -1491,6 +1515,224 @@ async fn cargo_workspace_rejects_changed_or_linked_manifests(cx: &mut TestAppCon
     cx.run_until_parked();
     let result = module_sources(&fixture, CARGO_USE, cx).await;
     assert_no_module_target(&fixture, &result, CARGO_TARGET, cx);
+}
+
+const NPM_ROOT: &str = r#"{"private":true,"workspaces":["packages/*"]}"#;
+const NPM_APP: &str =
+    r#"{"name":"@store/app","version":"1.0.0","dependencies":{"@store/math":"^1.0.0"}}"#;
+const NPM_DEV: &str =
+    r#"{"name":"@store/app","version":"1.0.0","devDependencies":{"@store/math":"^1.0.0"}}"#;
+const NPM_MATH: &str = r#"{"name":"@store/math","version":"1.2.0","exports":{".":"./src/index.ts","./cost":"./src/total.ts"}}"#;
+const TSX_USE: &str = "import { total as price } from '@store/math/cost'; export function view(count: number) { const value = price(count); return value; }";
+const TS_IMPL: &str = "export function total(input: number) { return input + 7; }";
+const TS_CALLER: &str = "packages/app/src/view.tsx";
+const TS_TARGET: &str = "packages/math/src/total.ts";
+
+async fn npm_fixture(
+    manifest: &str,
+    caller: &str,
+    source: &str,
+    extra: &[(&str, &str)],
+    cx: &mut TestAppContext,
+) -> Fixture {
+    let mut files = vec![
+        ("package.json", NPM_ROOT),
+        ("packages/app/package.json", manifest),
+        ("packages/math/package.json", NPM_MATH),
+        (caller, source),
+        (TS_TARGET, TS_IMPL),
+        ("packages/math/src/index.ts", TS_IMPL),
+    ];
+    files.extend_from_slice(extra);
+    let fixture = Fixture::at(true, true, &files, caller, false, cx).await;
+    mock_module_call(
+        &fixture, caller, source, "price", TS_TARGET, TS_IMPL, "total",
+    );
+    fixture
+}
+
+#[gpui::test]
+async fn npm_workspace_tsx_crosses_only_an_exported_subpath_and_rechecks_references(
+    cx: &mut TestAppContext,
+) {
+    let fixture = npm_fixture(NPM_APP, TS_CALLER, TSX_USE, &[], cx).await;
+    let result = module_sources(&fixture, TSX_USE, cx).await;
+    let target = cx.read(|cx| {
+        let (trace, docs) = result.checked(&fixture.project, cx).expect("current");
+        assert!(
+            trace.steps.iter().any(
+                |step| step.document == 1 && step.kind == language::value_flow::Kind::Parameter
+            ),
+            "{trace:?}"
+        );
+        docs.get(1).expect("target").clone()
+    });
+    let reverse = fixture
+        .project
+        .update(cx, |owner, cx| {
+            let anchor = target
+                .read(cx)
+                .anchor_after(TS_IMPL.find("input").expect("parameter"));
+            owner.trace_values(
+                target.clone(),
+                anchor,
+                language::value_flow::Direction::Sources,
+                cx,
+            )
+        })
+        .await
+        .expect("incoming");
+    cx.read(|cx| {
+        let (trace, docs) = reverse.checked(&fixture.project, cx).expect("current");
+        assert!(
+            trace
+                .steps
+                .iter()
+                .any(|s| docs.get(s.document) == Some(&fixture.source)
+                    && s.kind == language::value_flow::Kind::Parameter),
+            "{trace:?}"
+        );
+    });
+    let fs = fixture
+        .project
+        .read_with(cx, |owner, _| owner.fs().as_fake());
+    fs.insert_file(
+        path!("/trace/packages/math/package.json"),
+        br#"{"name":"@store/math","version":"1.2.0","exports":{}}"#.to_vec(),
+    )
+    .await;
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert!(!result.current(&fixture.project, cx));
+        assert!(!reverse.current(&fixture.project, cx));
+    });
+}
+
+#[gpui::test]
+async fn npm_workspace_denies_wrong_entry_missing_edge_and_duplicate_member(
+    cx: &mut TestAppContext,
+) {
+    for (manifest, code, extra) in [
+        (NPM_APP, TSX_USE.replace("/cost", ""), vec![]),
+        (
+            NPM_APP,
+            TSX_USE.replace("@store/math/cost", "../../math/src/total"),
+            vec![],
+        ),
+        (NPM_DEV, TSX_USE.to_owned(), vec![]),
+        (r#"{"name":"@store/app"}"#, TSX_USE.to_owned(), vec![]),
+        (
+            NPM_APP,
+            TSX_USE.to_owned(),
+            vec![("packages/duplicate/package.json", NPM_MATH)],
+        ),
+    ] {
+        let fixture = npm_fixture(manifest, TS_CALLER, &code, &extra, cx).await;
+        let result = module_sources(&fixture, &code, cx).await;
+        assert_no_module_target(&fixture, &result, TS_TARGET, cx);
+    }
+}
+
+#[gpui::test]
+async fn npm_workspace_rejects_unlisted_peer_added_after_lookup(cx: &mut TestAppContext) {
+    use fs::Fs as _;
+    let caller = "packages/app/tests/view.test.tsx";
+    let fixture = npm_fixture(NPM_DEV, caller, TSX_USE, &[], cx).await;
+    let trace = module_sources(&fixture, TSX_USE, cx).await;
+    assert_eq!(
+        cx.read(|cx| trace
+            .checked(&fixture.project, cx)
+            .expect("current")
+            .1
+            .len()),
+        2
+    );
+    let fs = fixture
+        .project
+        .read_with(cx, |owner, _| owner.fs().as_fake());
+    fs.create_dir(Path::new(path!("/trace/packages/duplicate")))
+        .await
+        .expect("new package");
+    fs.insert_file(
+        path!("/trace/packages/duplicate/package.json"),
+        NPM_MATH.as_bytes().to_vec(),
+    )
+    .await;
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| trace.current(&fixture.project, cx)));
+}
+
+#[gpui::test]
+async fn npm_workspace_does_not_assume_hidden_members_are_unique(cx: &mut TestAppContext) {
+    let fixture = npm_fixture(
+        NPM_APP,
+        TS_CALLER,
+        TSX_USE,
+        &[("packages/omitted-package/package.json", NPM_MATH)],
+        cx,
+    )
+    .await;
+    let result = module_sources(&fixture, TSX_USE, cx).await;
+    assert_no_module_target(&fixture, &result, TS_TARGET, cx);
+}
+
+#[gpui::test]
+async fn npm_workspace_test_path_exported_in_production_cannot_use_dev_dependencies(
+    cx: &mut TestAppContext,
+) {
+    let manifest = r#"{"name":"@store/app","exports":{".":"./tests/api.tsx"},"devDependencies":{"@store/math":"^1.0.0"}}"#;
+    let fixture = npm_fixture(manifest, "packages/app/tests/api.tsx", TSX_USE, &[], cx).await;
+    let result = module_sources(&fixture, TSX_USE, cx).await;
+    assert_no_module_target(&fixture, &result, TS_TARGET, cx);
+}
+
+#[gpui::test]
+async fn npm_workspace_same_package_ts_to_tsx_and_dirty_manifest(cx: &mut TestAppContext) {
+    let source = "import { total as price } from './view'; export function check(count: number) { const value = price(count); return value; }";
+    let caller = "app/src/check.ts";
+    let target = "app/src/view.tsx";
+    let fixture = Fixture::at(
+        true,
+        true,
+        &[
+            ("app/package.json", r#"{"name":"app"}"#),
+            (caller, source),
+            (target, TS_IMPL),
+        ],
+        caller,
+        false,
+        cx,
+    )
+    .await;
+    mock_module_call(&fixture, caller, source, "price", target, TS_IMPL, "total");
+    let manifest = fixture
+        .project
+        .update(cx, |owner, cx| {
+            owner.open_local_buffer(path!("/trace/app/package.json"), cx)
+        })
+        .await
+        .expect("open");
+    cx.run_until_parked();
+    let result = module_sources(&fixture, source, cx).await;
+    cx.read(|cx| {
+        let (trace, docs) = result.checked(&fixture.project, cx).expect("current");
+        assert_eq!(docs.len(), 2, "{trace:?}");
+        assert!(
+            trace.steps.iter().any(
+                |step| step.document == 1 && step.kind == language::value_flow::Kind::Parameter
+            )
+        );
+    });
+    manifest.update(cx, |file, cx| file.set_text(r#"{"name":"changed"}"#, cx));
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| result.current(&fixture.project, cx)));
+}
+
+#[cfg(unix)]
+#[gpui::test]
+#[ignore = "requires real TypeScript sources, controlled manifests and captured language service ranges"]
+async fn benchmark_npm_workspace_value_flow(cx: &mut TestAppContext) {
+    replay_package_call("LUMA_TS_FLOW_FIXTURE", true, cx).await;
 }
 
 #[cfg(unix)]

@@ -1,11 +1,21 @@
 use super::{
     Binding, Direction, Dispatch, Kind, Query, Trace, dispatch_reference, rust_call_import,
     tests::{document, java, typescript},
-    trace_linked, trace_with_dispatch,
+    trace_linked, trace_with_dispatch, typescript_call_import,
 };
-use crate::rust_lang;
+use crate::{Language, LanguageConfig, rust_lang};
 use gpui::TestAppContext;
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
+
+fn tsx() -> Arc<Language> {
+    Arc::new(Language::new(
+        LanguageConfig {
+            name: "TSX".into(),
+            ..Default::default()
+        },
+        Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+    ))
+}
 
 fn identifier(source: &str, marker: &str) -> Range<usize> {
     let start = source.find(marker).expect("marker");
@@ -874,6 +884,212 @@ fn data_flow_linked_rust_and_typescript_use_identifiers_in_both_directions(
             }
         ));
         assert!(contains(&sinks, 0, caller, Kind::Binding, "result"));
+    }
+}
+
+#[gpui::test]
+fn data_flow_typescript_import_checks_the_exact_package_and_call(cx: &mut TestAppContext) {
+    let allowed = ["@shop/core".to_owned(), "@shop/core/price".to_owned()];
+    for (imports, function) in [
+        ("import { type Order, total } from '@shop/core';", "total"),
+        (
+            r#"import other, { total as charge } from "@shop/core/price";"#,
+            "charge",
+        ),
+        ("import * as costs from '@shop/core';", "costs.total"),
+    ] {
+        let caller =
+            format!("{imports} function run(input: number) {{ return {function}(input); }}");
+        let name = function.rsplit('.').next().expect("call name");
+        let reference = identifier(&caller, &format!("{name}(input"));
+        for language in [typescript(), tsx()] {
+            let snapshot = document(language, &caller, cx);
+            assert!(
+                typescript_call_import(&snapshot, reference.clone(), &allowed),
+                "{caller}"
+            );
+            for invalid in [
+                0..usize::MAX,
+                reference.start..reference.start,
+                reference.start..reference.end - 1,
+                reference.start..reference.end + 1,
+                caller.find("input)").expect("argument")..caller.rfind(')').expect("end"),
+            ] {
+                assert!(!typescript_call_import(&snapshot, invalid, &allowed));
+            }
+            assert!(!typescript_call_import(&snapshot, reference.clone(), &[]));
+            assert!(!typescript_call_import(
+                &snapshot,
+                reference.clone(),
+                &["@shop/other".to_owned()]
+            ));
+        }
+    }
+}
+
+#[gpui::test]
+fn data_flow_typescript_import_rejects_ambiguous_or_shadowed_names(cx: &mut TestAppContext) {
+    let named = "import { total as charge } from '@shop/core';";
+    let namespace = "import * as costs from '@shop/core';";
+    let allowed = ["@shop/core".to_owned(), "../core".to_owned()];
+    for (imports, body) in [
+        ("", "charge(input)"),
+        ("// import { charge } from '@shop/core';\n", "charge(input)"),
+        ("import { charge } from '../core';", "charge(input)"),
+        (
+            "import { charge } from '@shop/core/price';",
+            "charge(input)",
+        ),
+        ("import type { charge } from '@shop/core';", "charge(input)"),
+        ("import { type charge } from '@shop/core';", "charge(input)"),
+        ("import charge from '@shop/core';", "charge(input)"),
+        ("import charge = require('@shop/core');", "charge(input)"),
+        (
+            "import { charge } from '@shop/core'; import { charge } from 'other';",
+            "charge(input)",
+        ),
+        (
+            "import { charge } from '@shop/core'; import charge from 'other';",
+            "charge(input)",
+        ),
+        (
+            "import { charge } from '@shop/core'; function charge() {}",
+            "charge(input)",
+        ),
+        (named, "charge(input); const charge = other"),
+        (named, "charge(input); if (input) { var charge = other; }"),
+        (named, "const { charge } = other; charge(input)"),
+        (named, "function inner(charge: any) { charge(input); }"),
+        (named, "try {} catch (charge) { charge(input); }"),
+        (named, "charge = other; charge(input)"),
+        (
+            named,
+            "function replace() { charge = other; } charge(input)",
+        ),
+        (named, "total(input)"),
+        (named, "other.charge(input)"),
+        (named, "new charge(input)"),
+        (namespace, "const costs = other; costs.charge(input)"),
+        (namespace, "costs.charge = other; costs.charge(input)"),
+        (namespace, "costs[method] = other; costs.charge(input)"),
+        (namespace, "costs?.charge(input)"),
+        (namespace, "other.costs.charge(input)"),
+        (namespace, "costs(input)"),
+        ("import { costs } from '@shop/core';", "costs.charge(input)"),
+        (
+            "import type * as costs from '@shop/core';",
+            "costs.charge(input)",
+        ),
+    ] {
+        let caller = format!("{imports} function run(input: number) {{ {body} }}");
+        let end = caller.find("(input)").expect("call");
+        let start = caller
+            .get(..end)
+            .expect("prefix")
+            .rfind(|ch: char| !ch.is_alphabetic())
+            .expect("separator")
+            + 1;
+        assert!(
+            !typescript_call_import(&document(typescript(), &caller, cx), start..end, &allowed),
+            "{caller}"
+        );
+    }
+}
+
+#[gpui::test]
+fn data_flow_typescript_import_requires_the_original_name(cx: &mut TestAppContext) {
+    let caller = "import { total as charge } from '@shop/core';
+        function run(input: number) { return charge(input); }";
+    let callee = "export function charge(amount: number) { return amount; }";
+    let documents = [
+        document(tsx(), caller, cx),
+        document(typescript(), callee, cx),
+    ];
+    let binding = Binding {
+        caller: 0,
+        reference: identifier(caller, "charge(input"),
+        callee: 1,
+        declaration: identifier(callee, "charge(amount"),
+    };
+    let (trace, _) = trace_linked(
+        &documents,
+        caller.find("input:").expect("argument"),
+        Direction::Sinks,
+        &[binding],
+    )
+    .expect("wrong imported name");
+    assert!(
+        trace.incomplete && trace.steps.iter().all(|step| step.document == 0),
+        "{trace:?}"
+    );
+}
+
+#[gpui::test]
+fn data_flow_typescript_import_crosses_tsx_in_both_directions(cx: &mut TestAppContext) {
+    let callee = "export function total(amount: number) { return amount + 1; }";
+    for (imports, function) in [
+        ("import { total } from '@shop/core';", "total"),
+        (
+            "import { total as charge } from '@shop/core/price';",
+            "charge",
+        ),
+        ("import * as costs from '@shop/core';", "costs.total"),
+    ] {
+        let caller = format!(
+            "{imports} function run(input: number) {{ const result = {function}(input); return result; }}"
+        );
+        let name = function.rsplit('.').next().expect("call name");
+        let reference = identifier(&caller, &format!("{name}(input"));
+        for (from, to) in [(typescript(), tsx()), (tsx(), typescript())] {
+            let documents = [document(from, &caller, cx), document(to, callee, cx)];
+            let offset = caller.find("result;").expect("use");
+            let (_, queries) =
+                trace_with_dispatch(&documents, offset, Direction::Sources, &[], &[])
+                    .expect("pending import");
+            assert_eq!(
+                queries,
+                [Query::Definition {
+                    document: 0,
+                    reference: reference.clone()
+                }],
+                "{caller}"
+            );
+            let mut binding = Binding {
+                caller: 0,
+                reference: reference.clone(),
+                callee: 1,
+                declaration: identifier(callee, "total(amount"),
+            };
+            let (sources, _) = trace_with_dispatch(
+                &documents,
+                offset,
+                Direction::Sources,
+                std::slice::from_ref(&binding),
+                &[],
+            )
+            .expect("imported function");
+            assert!(
+                contains(&sources, 1, callee, Kind::Parameter, "amount"),
+                "{sources:?}"
+            );
+            assert!(contains(&sources, 0, &caller, Kind::Parameter, "input"));
+            assert!(sources.steps.iter().all(|step| step.dispatch.is_none()));
+
+            let mut documents = documents;
+            documents.reverse();
+            std::mem::swap(&mut binding.caller, &mut binding.callee);
+            let (callers, _) = trace_linked(
+                &documents,
+                callee.find("amount:").expect("parameter"),
+                Direction::Sources,
+                &[binding],
+            )
+            .expect("caller through imported name");
+            assert!(
+                contains(&callers, 1, &caller, Kind::Parameter, "input"),
+                "{callers:?}"
+            );
+        }
     }
 }
 

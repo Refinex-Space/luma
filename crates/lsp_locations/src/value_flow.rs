@@ -291,9 +291,28 @@ impl Candidate {
     }
 }
 
+// Include the shortest directory suffix that distinguishes otherwise
+// identical entry points such as src/lib.rs and src/index.ts.
+fn document_label<'a>(path: &'a str, paths: &[SharedString]) -> &'a str {
+    for (slash, _) in path.rmatch_indices('/') {
+        if let Some(suffix) = path.get(slash + 1..)
+            && !paths.iter().any(|other| {
+                other.as_str() != path
+                    && other
+                        .strip_suffix(suffix)
+                        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+            })
+        {
+            return suffix;
+        }
+    }
+    path
+}
+
 struct Row {
     step: Step,
     path: SharedString,
+    file_label: SharedString,
     text: SharedString,
     highlight: Range<usize>,
     owner: Option<SharedString>,
@@ -375,7 +394,7 @@ impl Row {
                 })
                 .when(multiple_files, |line| {
                     line.child(
-                        Label::new(self.file_name().to_owned())
+                        Label::new(self.file_label.clone())
                             .truncate()
                             .size(LabelSize::Small)
                             .color(if self.step.document == 0 {
@@ -394,10 +413,6 @@ impl Row {
                     .truncate(),
             )
         })
-    }
-
-    fn file_name(&self) -> &str {
-        self.path.rsplit('/').next().unwrap_or_default()
     }
 }
 
@@ -480,6 +495,20 @@ impl Flow {
             }
         })
         .detach();
+        let paths = buffers
+            .iter()
+            .map(|buffer| {
+                buffer
+                    .read(cx)
+                    .file()
+                    .map(|file| SharedString::from(file.path().as_unix_str().to_owned()))
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
+        let labels = paths
+            .iter()
+            .map(|path| SharedString::from(document_label(path.as_str(), &paths).to_owned()))
+            .collect::<Vec<_>>();
         let mut candidates = BTreeMap::new();
         let entries = trace.steps.iter().cloned().filter_map(|step| {
             let candidate = if let Some(dispatch) = &step.dispatch {
@@ -528,6 +557,7 @@ impl Flow {
                     .into()
             });
             Some(Row {
+                file_label: labels.get(step.document)?.clone(),
                 step,
                 path: path.path.as_unix_str().to_owned().into(),
                 text: text.into(),
@@ -821,7 +851,7 @@ impl PickerDelegate for Flow {
             IconName::ArrowDownRight
         };
         let position = if row.candidate.is_some() {
-            format!("{}:{}", row.file_name(), row.line)
+            format!("{}:{}", row.file_label, row.line)
         } else {
             row.line.to_string()
         };
@@ -900,6 +930,33 @@ mod tests {
     use editor::test::editor_lsp_test_context::EditorLspTestContext;
     use gpui::TestAppContext;
     use project::trusted_worktrees::{self, PathTrust};
+
+    #[test]
+    fn value_flow_paths_distinguish_crate_and_package_entry_points() {
+        let paths = [
+            "packages/store/src/index.ts",
+            "packages/tools/src/index.ts",
+            "src/index.ts",
+            "app/src/unique.ts",
+            "pkg/otherindex.ts",
+            "app/lib.rs",
+            "lib.rs",
+        ]
+        .map(SharedString::from);
+        assert_eq!(
+            document_label("packages/store/src/index.ts", &paths),
+            "store/src/index.ts"
+        );
+        assert_eq!(
+            document_label("packages/tools/src/index.ts", &paths),
+            "tools/src/index.ts"
+        );
+        assert_eq!(document_label("src/index.ts", &paths), "src/index.ts");
+        assert_eq!(document_label("app/src/unique.ts", &paths), "unique.ts");
+        assert_eq!(document_label("pkg/otherindex.ts", &paths), "otherindex.ts");
+        assert_eq!(document_label("app/lib.rs", &paths), "app/lib.rs");
+        assert_eq!(document_label("lib.rs", &paths), "lib.rs");
+    }
 
     fn trust_project(context: &mut EditorLspTestContext) {
         context.update_workspace(|workspace, _, cx| {
