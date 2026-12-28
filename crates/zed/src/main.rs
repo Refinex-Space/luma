@@ -423,6 +423,26 @@ fn main() {
         return;
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        #[cfg(feature = "startup-probe")]
+        let prewarm = !isolated || std::env::var_os("LUMA_COLD_PIPELINES").is_none();
+        #[cfg(not(feature = "startup-probe"))]
+        let prewarm = true;
+
+        if prewarm {
+            background_executor
+                .spawn(async {
+                    if let Err(error) = gpui_apple::metal_renderer::MetalRenderer::prewarm() {
+                        log::warn!(
+                            "Metal prewarm failed, retrying when opening a window: {error:#}"
+                        );
+                    }
+                })
+                .detach();
+        }
+    }
+
     // Native startup and the connection migrations are independent. Join
     // before any reads of trust records, settings or previous session state.
     let database = background_executor.spawn(async { db::AppDatabase::new() });
