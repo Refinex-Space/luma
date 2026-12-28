@@ -1,7 +1,7 @@
 use super::{
     Binding, BufferSnapshot, Calls, Direction, Dispatch, Flow, Frame, Query, State, Trace,
     calls::{self, Method, Position},
-    children, dispatch, function, identifier_text,
+    children, dispatch, function, identifier_text, rust_imports,
 };
 use crate::HighlightSource;
 use anyhow::{Context as _, Result, ensure};
@@ -48,6 +48,32 @@ impl<'a> Syntax<'a> {
         ) && node.byte_range() == *range)
             .then_some(node)
     }
+}
+
+/// Checks a Rust call against the dependency names visible to the caller.
+/// The project must separately verify the package and the unique definition.
+pub fn rust_call_import(
+    snapshot: &BufferSnapshot,
+    reference: Range<usize>,
+    allowed: &[String],
+) -> bool {
+    if allowed.is_empty()
+        || snapshot
+            .language()
+            .is_none_or(|language| language.name().as_ref() != "Rust")
+    {
+        return false;
+    }
+    let Ok(tree) = Syntax::from_snapshot(snapshot) else {
+        return false;
+    };
+    tree.identifier(&reference)
+        .and_then(|name| rust_imports::call(snapshot, name))
+        .is_some_and(|path| {
+            path.member.is_some()
+                && !matches!(path.root.as_ref(), "crate" | "self" | "super" | "Self")
+                && allowed.iter().any(|name| *name == path.root)
+        })
 }
 
 /// JDT may return a reference spanning the method name and its argument list.
@@ -309,7 +335,11 @@ fn resolve<'a>(
     let callee_source = documents.get(binding.callee)?;
     let name = identifier_text(caller_source, reference);
     let target = identifier_text(callee_source, declaration);
-    if name != target
+    if callee.kind() == "function_item" {
+        if rust_imports::call(caller_source, reference)?.name() != target {
+            return None;
+        }
+    } else if name != target
         && !(callee.kind() == "function_declaration"
             && imported_alias(caller_source, caller, &name, &target))
     {

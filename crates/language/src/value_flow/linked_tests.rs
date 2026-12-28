@@ -1,5 +1,5 @@
 use super::{
-    Binding, Direction, Dispatch, Kind, Query, Trace, dispatch_reference,
+    Binding, Direction, Dispatch, Kind, Query, Trace, dispatch_reference, rust_call_import,
     tests::{document, java, typescript},
     trace_linked, trace_with_dispatch,
 };
@@ -874,6 +874,233 @@ fn data_flow_linked_rust_and_typescript_use_identifiers_in_both_directions(
             }
         ));
         assert!(contains(&sinks, 0, caller, Kind::Binding, "result"));
+    }
+}
+
+#[gpui::test]
+fn data_flow_linked_rust_imports_pair_calls_and_returns(cx: &mut TestAppContext) {
+    let callee = "pub fn total(amount: i64) -> i64 { amount + 1 }";
+    for (imports, local, function) in [
+        ("", "", "core_cost::total"),
+        ("", "", "::core_cost::total"),
+        ("use core_cost::total;", "", "total"),
+        ("use core_cost as costs;", "", "costs::total"),
+        ("use core_cost as costs; use costs::total;", "", "total"),
+        ("use core_cost as costs;", "use costs::total;", "total"),
+        ("use core_cost::total as charge;", "", "charge"),
+        (
+            "use core_cost::{price::{base, total as charge}};",
+            "",
+            "charge",
+        ),
+        ("", "use core_cost::{self as costs, total};", "costs::total"),
+        ("", "use core_cost::total;", "total"),
+        ("", "use core_cost::total as charge;", "charge"),
+    ] {
+        let caller = format!(
+            "{imports} fn run(label: &str, input: i64, other: i64) -> i64 {{
+                {local}
+                let first = {function}(input);
+                let second = {function}(other);
+                first + second
+            }}"
+        );
+        let documents = [
+            document(rust_lang(), &caller, cx),
+            document(rust_lang(), callee, cx),
+        ];
+        let name = function.rsplit("::").next().expect("call name");
+        let bindings = ["input", "other"].map(|argument| Binding {
+            caller: 0,
+            reference: identifier(&caller, &format!("{name}({argument}")),
+            callee: 1,
+            declaration: identifier(callee, "total("),
+        });
+        let offset = caller.find("input:").expect("argument");
+        assert!(
+            rust_call_import(
+                &documents[0],
+                bindings[0].reference.clone(),
+                &["core_cost".into()],
+            ),
+            "{caller}"
+        );
+        assert!(!rust_call_import(
+            &documents[0],
+            bindings[0].reference.clone(),
+            &["other".into()],
+        ));
+        let (_, queries) = trace_linked(&documents, offset, Direction::Sinks, &[]).expect("lookup");
+        assert_eq!(
+            queries,
+            [Query::Definition {
+                document: 0,
+                reference: bindings[0].reference.clone(),
+            }],
+            "{caller}"
+        );
+        let (sinks, _) =
+            trace_linked(&documents, offset, Direction::Sinks, &bindings).expect("sinks");
+        assert!(
+            contains(&sinks, 1, callee, Kind::Parameter, "amount"),
+            "{caller} {sinks:?}"
+        );
+        assert!(contains(&sinks, 0, &caller, Kind::Binding, "first"));
+        assert!(!contains(&sinks, 0, &caller, Kind::Binding, "second"));
+        let (sources, _) = trace_linked(
+            &documents,
+            caller.find("first +").expect("result"),
+            Direction::Sources,
+            &bindings,
+        )
+        .expect("sources");
+        assert!(contains(&sources, 1, callee, Kind::Return, "amount + 1"));
+        assert!(contains(&sources, 0, &caller, Kind::Parameter, "input"));
+        assert!(!contains(&sources, 0, &caller, Kind::Parameter, "other"));
+
+        let [caller_doc, callee_doc] = documents;
+        let incoming = bindings.map(|binding| Binding {
+            caller: 1,
+            callee: 0,
+            ..binding
+        });
+        let (sources, queries) = trace_linked(
+            &[callee_doc, caller_doc],
+            callee.find("amount:").expect("parameter"),
+            Direction::Sources,
+            &incoming,
+        )
+        .expect("incoming");
+        assert!(queries.contains(&Query::References {
+            document: 0,
+            declaration: identifier(callee, "total("),
+        }));
+        for argument in ["input", "other"] {
+            assert!(contains(&sources, 1, &caller, Kind::Parameter, argument));
+        }
+    }
+}
+
+#[gpui::test]
+fn data_flow_rust_import_requires_one_visible_external_path(cx: &mut TestAppContext) {
+    let allowed = ["core_cost".to_owned()];
+    for (outer, local, function) in [
+        ("", "", "total"),
+        ("", "", "other::total"),
+        ("", "", "crate::core_cost::total"),
+        ("", "", "self::core_cost::total"),
+        ("", "", "super::core_cost::total"),
+        ("mod core_cost {}", "", "core_cost::total"),
+        ("use another as core_cost;", "", "core_cost::total"),
+        ("use other as core_cost; use core_cost::total;", "", "total"),
+        ("use other::total;", "use core_cost as other;", "total"),
+        ("use core_cost as costs;", "", "::costs::total"),
+        (
+            "#[cfg(test)] /* inactive */ use core_cost::total;",
+            "",
+            "total",
+        ),
+        ("use core_cost::total;", "let total = factory();", "total"),
+        ("use crate::core_cost::total as charge;", "", "charge"),
+        (
+            "use core_cost::total as charge;",
+            "let charge = |v| v;",
+            "charge",
+        ),
+        ("use core_cost::total;", "let (r#total, _) = pair;", "total"),
+        (
+            "use core_cost::total;",
+            "fn total(x: i64) -> i64 { x }",
+            "total",
+        ),
+        ("use core_cost::total;", "use other::*;", "total"),
+        ("use core_cost::*;", "", "total"),
+        ("use core_cost::{total, nested::*};", "", "total"),
+        ("use core_cost::total; use other::total;", "", "total"),
+        ("use core_cost::total;", "use other::total;", "total"),
+        ("use core_cost as c; use other as c;", "", "c::total"),
+        ("mod unrelated { use core_cost::total; }", "", "total"),
+        ("", "{ use core_cost::total; }", "total"),
+        (
+            "#[cfg(feature = \"enabled\")] use core_cost::total;",
+            "",
+            "total",
+        ),
+        ("// use core_cost::total;\n", "", "total"),
+        ("", "", "core_cost.total"),
+    ] {
+        let caller = format!("{outer} fn run(input: i64) -> i64 {{ {local} {function}(input) }}");
+        let name = function.rsplit([':', '.']).next().expect("call name");
+        let reference = identifier(&caller, &format!("{name}(input"));
+        assert!(
+            !rust_call_import(&document(rust_lang(), &caller, cx), reference, &allowed),
+            "{caller}"
+        );
+    }
+    let source = "use core_cost::total; fn run(input: i64) { total(input); }";
+    let snapshot = document(rust_lang(), source, cx);
+    let name = identifier(source, "total(input");
+    for range in [
+        0..usize::MAX,
+        0..0,
+        name.start..name.end - 1,
+        name.start..name.end + 1,
+        source.find("total;").expect("import")..source.find(';').expect("end"),
+        source.find("input)").expect("argument")..source.rfind(')').expect("end"),
+    ] {
+        assert!(!rust_call_import(&snapshot, range, &allowed));
+    }
+    assert!(!rust_call_import(&snapshot, name, &[]));
+}
+
+#[gpui::test]
+fn data_flow_rust_import_does_not_override_ambiguous_or_incompatible_links(
+    cx: &mut TestAppContext,
+) {
+    let caller = "use core_cost::total as charge;
+        fn run(input: i64) -> i64 { let result = charge(input); result }";
+    let callee = "pub fn total(amount: i64) -> i64 { amount }";
+    let binding = Binding {
+        caller: 0,
+        reference: identifier(caller, "charge("),
+        callee: 1,
+        declaration: identifier(callee, "total("),
+    };
+    for (target, bindings) in [
+        (
+            callee,
+            vec![
+                binding.clone(),
+                Binding {
+                    callee: 2,
+                    ..binding.clone()
+                },
+            ],
+        ),
+        (
+            "pub fn total(amount: &i64) -> i64 { *amount }",
+            vec![binding.clone()],
+        ),
+        (
+            "pub fn charge(amount: i64) -> i64 { amount }",
+            vec![Binding {
+                declaration: identifier("pub fn charge(", "charge("),
+                ..binding
+            }],
+        ),
+    ] {
+        let documents = [caller, target, callee].map(|source| document(rust_lang(), source, cx));
+        let (trace, _) = trace_linked(
+            &documents,
+            caller.find("input:").expect("input"),
+            Direction::Sinks,
+            &bindings,
+        )
+        .expect("rejected link");
+        assert!(
+            trace.incomplete && trace.steps.iter().all(|step| step.document == 0),
+            "{trace:?}"
+        );
     }
 }
 

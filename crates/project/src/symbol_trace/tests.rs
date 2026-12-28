@@ -56,9 +56,32 @@ impl Fixture {
         files: &[(&str, &str)],
         cx: &mut TestAppContext,
     ) -> Self {
+        Self::at(
+            typescript,
+            values,
+            files,
+            if typescript { "app.ts" } else { "lib.rs" },
+            false,
+            cx,
+        )
+        .await
+    }
+
+    async fn at(
+        typescript: bool,
+        values: bool,
+        files: &[(&str, &str)],
+        origin: &str,
+        corpus: bool,
+        cx: &mut TestAppContext,
+    ) -> Self {
+        use fs::Fs as _;
         cx.update(|cx| {
             let mut settings = SettingsStore::test(cx);
             settings.update_user_settings(cx, |user| {
+                if corpus {
+                    user.project.worktree.file_scan_depth = Some(0);
+                }
                 user.project.worktree.private_files =
                     Some(serde_json::from_value(json!(["**/hidden.rs"])).expect("private file"))
             });
@@ -82,8 +105,15 @@ impl Fixture {
             }
         }
         for (path, contents) in files {
-            fs.insert_file(&root.join(path), contents.as_bytes().to_vec())
-                .await;
+            let file = root.join(path);
+            fs.create_dir(file.parent().expect("parent"))
+                .await
+                .expect("directories");
+            fs.insert_file(file, contents.as_bytes().to_vec()).await;
+        }
+        #[cfg(unix)]
+        if corpus {
+            add_replay_corpus(&fs, root).await;
         }
         fs.insert_file(path!("/external.rs"), b"external".to_vec())
             .await;
@@ -144,10 +174,7 @@ impl Fixture {
         });
         let (source, registration) = project
             .update(cx, |project, cx| {
-                project.open_local_buffer_with_lsp(
-                    root.join(if typescript { "app.ts" } else { "lib.rs" }),
-                    cx,
-                )
+                project.open_local_buffer_with_lsp(root.join(origin), cx)
             })
             .await
             .expect("source");
@@ -1088,6 +1115,492 @@ async fn value_flow_reverse_reference_requires_exact_definition(cx: &mut TestApp
         assert!(flow.incomplete);
         assert!(flow.steps.iter().all(|step| step.document == 0));
     });
+}
+
+const CARGO_USE: &str = "fn charge(amount:i32) -> i32 { let value = costs::total(amount); value }";
+const CARGO_MATH: &str = "pub fn total(input:i32) -> i32 { input + 7 }";
+const CARGO_ROOT: &str = "[workspace]\nmembers=['packages/*']\n[workspace.dependencies]\ncosts={package='price-math',path='packages/math'}\n";
+const CARGO_APP: &str = "[package]\nname='app'\nversion='0.1.0'\n";
+const CARGO_TARGET: &str = "packages/math/src/lib.rs";
+const CARGO_CLIENT: &str = "packages/app/src/lib.rs";
+
+fn function_location(path: &str, source: &str, name: &str) -> lsp::Location {
+    let start = source.rfind(name).expect("identifier") as u32;
+    lsp::Location::new(
+        uri(path).parse().expect("URI"),
+        span(0, start, start + name.len() as u32),
+    )
+}
+
+fn mock_module_call(
+    fixture: &Fixture,
+    caller: &str,
+    source: &str,
+    reference: &str,
+    target: &str,
+    definition: &str,
+    name: &str,
+) {
+    let call = function_location(caller, source, reference);
+    let method = function_location(target, definition, name);
+    mock_module_locations(fixture, call, method);
+}
+
+fn mock_module_locations(fixture: &Fixture, call: lsp::Location, method: lsp::Location) {
+    fixture.server.set_request_handler::<RawDefinition, _, _>({
+        let call = call.clone();
+        let method = method.clone();
+        move |params, _| {
+            let at_call = params["position"] == json!(call.range.start)
+                && params["textDocument"]["uri"] == call.uri.as_str();
+            let target = if at_call { json!(method) } else { Value::Null };
+            async move { Ok(target) }
+        }
+    });
+    fixture
+        .server
+        .set_request_handler::<request::References, _, _>(move |params, _| {
+            let position = params.text_document_position;
+            let rows = if position.text_document.uri == method.uri
+                && position.position == method.range.start
+            {
+                vec![call.clone()]
+            } else {
+                Vec::new()
+            };
+            async move { Ok(Some(rows)) }
+        });
+}
+
+async fn module_sources(
+    fixture: &Fixture,
+    source: &str,
+    cx: &mut TestAppContext,
+) -> value_flow::ValueTrace {
+    fixture
+        .project
+        .update(cx, |owner, cx| {
+            owner.trace_values(
+                fixture.source.clone(),
+                fixture
+                    .source
+                    .read(cx)
+                    .anchor_after(source.rfind("value").expect("use")),
+                language::value_flow::Direction::Sources,
+                cx,
+            )
+        })
+        .await
+        .expect("module trace")
+}
+
+async fn cargo_fixture(
+    manifest: &str,
+    location: &str,
+    source: &str,
+    cx: &mut TestAppContext,
+) -> Fixture {
+    let fixture = Fixture::at(
+        false,
+        true,
+        &[
+            ("Cargo.toml", CARGO_ROOT),
+            ("packages/app/Cargo.toml", manifest),
+            (
+                "packages/math/Cargo.toml",
+                "[package]\nname='price-math'\nversion='0.1.0'\n",
+            ),
+            (location, source),
+            (CARGO_TARGET, CARGO_MATH),
+        ],
+        location,
+        false,
+        cx,
+    )
+    .await;
+    mock_module_call(
+        &fixture,
+        location,
+        source,
+        "total",
+        CARGO_TARGET,
+        CARGO_MATH,
+        "total",
+    );
+    fixture
+}
+
+fn assert_no_module_target(
+    fixture: &Fixture,
+    result: &value_flow::ValueTrace,
+    target: &str,
+    cx: &TestAppContext,
+) {
+    cx.read(|cx| {
+        let (trace, documents) = result.checked(&fixture.project, cx).expect("current");
+        assert!(trace.incomplete, "{trace:?}");
+        assert_eq!(documents.len(), 1, "{trace:?}");
+        let owner = fixture.project.read(cx);
+        let path = owner
+            .find_project_path(&Path::new(path!("/trace")).join(target), cx)
+            .expect("target path");
+        assert!(
+            owner.get_open_buffer(&path, cx).is_none(),
+            "opened a disallowed package"
+        );
+    })
+}
+
+#[gpui::test]
+async fn cargo_workspace_rejects_missing_dependency_and_wrong_alias_before_open(
+    cx: &mut TestAppContext,
+) {
+    for (manifest, code) in [
+        (CARGO_APP.to_owned(), CARGO_USE.to_owned()),
+        (
+            format!("{CARGO_APP}[dev-dependencies]\ncosts.workspace=true\n"),
+            CARGO_USE.to_owned(),
+        ),
+        (
+            format!("{CARGO_APP}[dependencies]\ncosts.workspace=true\n"),
+            CARGO_USE.replace("costs::", "other::"),
+        ),
+        (
+            format!("{CARGO_APP}[dependencies]\ncosts={{path='../../../escape'}}\n"),
+            CARGO_USE.to_owned(),
+        ),
+    ] {
+        let fixture = cargo_fixture(&manifest, CARGO_CLIENT, &code, cx).await;
+        let result = module_sources(&fixture, &code, cx).await;
+        assert_no_module_target(&fixture, &result, CARGO_TARGET, cx);
+    }
+}
+
+#[gpui::test]
+async fn cargo_workspace_inherited_path_round_trip_and_nearer_manifest_invalidation(
+    cx: &mut TestAppContext,
+) {
+    let manifest = format!("{CARGO_APP}[dependencies]\ncosts.workspace=true\n");
+    let fixture = cargo_fixture(&manifest, CARGO_CLIENT, CARGO_USE, cx).await;
+    let result = module_sources(&fixture, CARGO_USE, cx).await;
+    let leaf = cx.read(|cx| {
+        let (trace, docs) = result.checked(&fixture.project, cx).expect("current");
+        assert!(
+            trace
+                .steps
+                .iter()
+                .any(|s| s.document == 1 && s.kind == language::value_flow::Kind::Parameter),
+            "{trace:?}"
+        );
+        docs.get(1).expect("target").clone()
+    });
+    let inverse = fixture
+        .project
+        .update(cx, |owner, cx| {
+            owner.trace_values(
+                leaf.clone(),
+                leaf.read(cx)
+                    .anchor_after(CARGO_MATH.find("input").expect("parameter")),
+                language::value_flow::Direction::Sources,
+                cx,
+            )
+        })
+        .await
+        .expect("inverse");
+    cx.read(|cx| {
+        let (flow, docs) = inverse.checked(&fixture.project, cx).expect("current");
+        assert!(
+            flow.steps
+                .iter()
+                .any(|s| docs.get(s.document) == Some(&fixture.source)
+                    && s.kind == language::value_flow::Kind::Parameter),
+            "{flow:?}"
+        );
+    });
+    let fs = fixture
+        .project
+        .read_with(cx, |project, _| project.fs().as_fake());
+    fs.insert_file(
+        path!("/trace/packages/math/src/Cargo.toml"),
+        b"[package]\nname='other'".to_vec(),
+    )
+    .await;
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert!(!result.current(&fixture.project, cx));
+        assert!(!inverse.current(&fixture.project, cx));
+    });
+}
+
+#[gpui::test]
+async fn cargo_workspace_dev_dependency_is_available_in_integration_tests_only(
+    cx: &mut TestAppContext,
+) {
+    let manifest = format!("{CARGO_APP}[dev-dependencies]\ncosts.workspace=true\n");
+    let code = "use costs::total as cost; fn charge(amount:i32) -> i32 { let value = cost(amount); value }";
+    let path = "packages/app/tests/cost.rs";
+    let fixture = cargo_fixture(&manifest, path, code, cx).await;
+    mock_module_call(
+        &fixture,
+        path,
+        code,
+        "cost",
+        CARGO_TARGET,
+        CARGO_MATH,
+        "total",
+    );
+    let trace = module_sources(&fixture, code, cx).await;
+    cx.read(|cx| {
+        let (flow, docs) = trace.checked(&fixture.project, cx).expect("current");
+        assert_eq!(docs.len(), 2, "{flow:?}");
+        assert!(
+            flow.steps
+                .iter()
+                .any(|s| s.document == 1 && s.kind == language::value_flow::Kind::Parameter),
+            "{flow:?}"
+        );
+    });
+}
+
+#[gpui::test]
+async fn cargo_workspace_library_inside_tests_does_not_gain_dev_dependencies(
+    cx: &mut TestAppContext,
+) {
+    let manifest = format!(
+        "{CARGO_APP}[lib]\npath='tests/api.rs'\n[dev-dependencies]\ncosts.workspace=true\n"
+    );
+    let fixture = cargo_fixture(&manifest, "packages/app/tests/api.rs", CARGO_USE, cx).await;
+    let result = module_sources(&fixture, CARGO_USE, cx).await;
+    assert_no_module_target(&fixture, &result, CARGO_TARGET, cx);
+}
+
+#[gpui::test]
+async fn cargo_workspace_ignores_unrelated_edits_but_rejects_dirty_ownership(
+    cx: &mut TestAppContext,
+) {
+    let manifest = format!("{CARGO_APP}[dependencies]\ncosts.workspace=true\n");
+    let fixture = cargo_fixture(&manifest, CARGO_CLIENT, CARGO_USE, cx).await;
+    let file = fixture
+        .project
+        .update(cx, |owner, cx| {
+            owner.open_local_buffer(path!("/trace/packages/app/Cargo.toml"), cx)
+        })
+        .await
+        .expect("open manifest");
+    cx.run_until_parked();
+    let trace = module_sources(&fixture, CARGO_USE, cx).await;
+    let fs = fixture
+        .project
+        .read_with(cx, |owner, _| owner.fs().as_fake());
+    fs.insert_file(path!("/trace/unrelated.rs"), b"fn unrelated() {}".to_vec())
+        .await;
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert_eq!(
+            trace
+                .checked(&fixture.project, cx)
+                .expect("still current")
+                .1
+                .len(),
+            2
+        );
+    });
+    file.update(cx, |buffer, cx| buffer.set_text(CARGO_APP, cx));
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| trace.current(&fixture.project, cx)));
+    let restricted = module_sources(&fixture, CARGO_USE, cx).await;
+    cx.read(|cx| {
+        let (flow, docs) = restricted
+            .checked(&fixture.project, cx)
+            .expect("local result");
+        assert!(flow.incomplete);
+        assert_eq!(docs.len(), 1);
+    });
+}
+
+#[gpui::test]
+async fn cargo_workspace_discards_late_definition_after_dependency_change(cx: &mut TestAppContext) {
+    let manifest = format!("{CARGO_APP}[dependencies]\ncosts.workspace=true\n");
+    let fixture = cargo_fixture(&manifest, CARGO_CLIENT, CARGO_USE, cx).await;
+    let (started, received) = async_channel::bounded(1);
+    let (reply, paused) = async_channel::bounded(1);
+    fixture
+        .server
+        .set_request_handler::<RawDefinition, _, _>(move |_, _| {
+            let started = started.clone();
+            let paused = paused.clone();
+            async move {
+                started.send(()).await?;
+                paused.recv().await?;
+                Ok(json!(function_location(CARGO_TARGET, CARGO_MATH, "total")))
+            }
+        });
+    let task = fixture.project.update(cx, |owner, cx| {
+        owner.trace_values(
+            fixture.source.clone(),
+            fixture
+                .source
+                .read(cx)
+                .anchor_after(CARGO_USE.rfind("value").expect("use")),
+            language::value_flow::Direction::Sources,
+            cx,
+        )
+    });
+    received.recv().await.expect("pending definition");
+    let fs = fixture
+        .project
+        .read_with(cx, |owner, _| owner.fs().as_fake());
+    let path = path!("/trace/packages/app/Cargo.toml");
+    fs.insert_file(path, CARGO_APP.as_bytes().to_vec()).await;
+    cx.run_until_parked();
+    fs.insert_file(path, manifest.into_bytes()).await;
+    cx.run_until_parked();
+    if let Err(error) = reply.try_send(()) {
+        assert!(error.is_closed(), "unexpected duplicate response");
+    }
+    assert!(
+        task.await.is_err(),
+        "an older server reply crossed a manifest change"
+    );
+    cx.read(|cx| {
+        let owner = fixture.project.read(cx);
+        let target = owner
+            .find_project_path(&Path::new(path!("/trace")).join(CARGO_TARGET), cx)
+            .expect("project path");
+        assert!(owner.get_open_buffer(&target, cx).is_none());
+    });
+}
+
+#[gpui::test]
+async fn cargo_workspace_rejects_changed_or_linked_manifests(cx: &mut TestAppContext) {
+    let manifest = format!("{CARGO_APP}[dependencies]\ncosts.workspace=true\n");
+    let fixture = cargo_fixture(&manifest, CARGO_CLIENT, CARGO_USE, cx).await;
+    let result = module_sources(&fixture, CARGO_USE, cx).await;
+    let fs = fixture
+        .project
+        .read_with(cx, |owner, _| owner.fs().as_fake());
+    let path = path!("/trace/packages/app/Cargo.toml");
+    fs.insert_file(path, CARGO_APP.as_bytes().to_vec()).await;
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| result.current(&fixture.project, cx)));
+    drop(result);
+    fs.insert_file(path!("/external.toml"), manifest.as_bytes().to_vec())
+        .await;
+    fs.insert_symlink(path, Path::new(path!("/external.toml")).to_owned())
+        .await;
+    cx.run_until_parked();
+    let result = module_sources(&fixture, CARGO_USE, cx).await;
+    assert_no_module_target(&fixture, &result, CARGO_TARGET, cx);
+}
+
+#[cfg(unix)]
+async fn replay_package_call(variable: &str, typescript: bool, cx: &mut TestAppContext) {
+    use language::value_flow::{Direction, Kind};
+    let path =
+        std::env::var_os(variable).expect("captured LSP call and original workspace sources");
+    let capture: Value =
+        serde_json::from_slice(&std::fs::read(path).expect("read capture")).expect("capture");
+    let caller = capture["caller"].as_str().expect("caller");
+    let callee = capture["callee"].as_str().expect("callee");
+    let parameter = capture["parameter"]
+        .as_str()
+        .expect("destination parameter");
+    let offset = capture["offset"].as_u64().expect("selected source") as usize;
+    let files = capture["files"]
+        .as_object()
+        .expect("workspace snapshot")
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str().expect("text file")))
+        .collect::<Vec<_>>();
+    let fixture = Fixture::at(typescript, true, &files, caller, true, cx).await;
+    let location = |file: &str, key: &str| {
+        lsp::Location::new(
+            uri(file).parse().expect("local URI"),
+            serde_json::from_value(capture[key].clone()).expect("LSP range"),
+        )
+    };
+    mock_module_locations(
+        &fixture,
+        location(caller, "reference"),
+        location(callee, "declaration"),
+    );
+    check_replay_corpus(&fixture.project, cx);
+    let start = std::time::Instant::now();
+    let result = fixture
+        .project
+        .update(cx, |owner, cx| {
+            owner.trace_values(
+                fixture.source.clone(),
+                fixture.source.read(cx).anchor_after(offset),
+                Direction::Sinks,
+                cx,
+            )
+        })
+        .await
+        .expect("trace into dependency");
+    let (leaf, input) = cx.read(|cx| {
+        let (trace, docs) = result.checked(&fixture.project, cx).expect("fresh");
+        let leaf = docs.get(1).expect("dependency").clone();
+        let text = leaf.read(cx).text();
+        assert_eq!(
+            text,
+            capture["files"][callee].as_str().expect("definition text")
+        );
+        let step = trace
+            .steps
+            .iter()
+            .find(|s| {
+                s.document == 1
+                    && s.kind == Kind::Parameter
+                    && text.get(s.range.clone()) == Some(parameter)
+            })
+            .expect("parameter mapping");
+        eprintln!(
+            "PACKAGE_REPLAY fixture={variable} direction=outgoing files={} steps={} elapsed_us={}",
+            docs.len(),
+            trace.steps.len(),
+            start.elapsed().as_micros()
+        );
+        (leaf, step.range.start)
+    });
+    let start = std::time::Instant::now();
+    let reverse = fixture
+        .project
+        .update(cx, |owner, cx| {
+            owner.trace_values(
+                leaf.clone(),
+                leaf.read(cx).anchor_after(input),
+                Direction::Sources,
+                cx,
+            )
+        })
+        .await
+        .expect("trace to caller");
+    cx.read(|cx| {
+        let (trace, docs) = reverse.checked(&fixture.project, cx).expect("reverse");
+        assert!(
+            trace
+                .steps
+                .iter()
+                .any(|step| docs.get(step.document) == Some(&fixture.source)
+                    && step.kind == Kind::Parameter
+                    && step.range.contains(&offset)),
+            "{trace:?}"
+        );
+        eprintln!(
+            "PACKAGE_REPLAY fixture={variable} direction=incoming files={} steps={} elapsed_us={}",
+            docs.len(),
+            trace.steps.len(),
+            start.elapsed().as_micros()
+        );
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+#[ignore = "requires original IntelliJ dist-tools sources and captured rust-analyzer ranges"]
+async fn benchmark_cargo_workspace_value_flow(cx: &mut TestAppContext) {
+    replay_package_call("LUMA_RUST_FLOW_FIXTURE", false, cx).await;
 }
 
 #[cfg(unix)]

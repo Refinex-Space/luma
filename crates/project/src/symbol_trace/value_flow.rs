@@ -1,3 +1,5 @@
+mod packages;
+
 use super::*;
 use crate::lsp_store::OpenLspBufferHandle;
 use language::{
@@ -26,6 +28,7 @@ struct Access {
     server: Option<LanguageServerId>,
     java_revision: Option<u64>,
     versions: Vec<(Entity<Buffer>, i32)>,
+    manifests: packages::Watch,
 }
 
 #[derive(Clone)]
@@ -45,6 +48,7 @@ struct Scan {
     server: LanguageServerId,
     collection: Collection,
     bindings: Vec<Binding>,
+    catalog: packages::Catalog,
     registrations: Vec<OpenLspBufferHandle>,
     dispatches: Vec<Dispatch>,
     implementations: BTreeMap<(usize, usize, usize), Vec<(ProjectPath, wire::Target)>>,
@@ -56,7 +60,12 @@ struct Scan {
 
 impl ValueTrace {
     pub fn current(&self, project: &Entity<Project>, cx: &App) -> bool {
-        self.access.current(project, cx)
+        if self.access.current(project, cx) {
+            true
+        } else {
+            self.access.guard.source.active.close();
+            false
+        }
     }
 
     pub fn checked<'a>(
@@ -198,6 +207,7 @@ impl Project {
                     }));
                 }
             }
+            access.manifests.seal();
             let result = ValueTrace {
                 trace,
                 buffers,
@@ -286,6 +296,7 @@ impl Access {
                     origins: BTreeMap::new(),
                 },
                 bindings: Vec::new(),
+                catalog: packages::Catalog::default(),
                 registrations: Vec::new(),
                 dispatches: Vec::new(),
                 implementations: BTreeMap::new(),
@@ -296,8 +307,12 @@ impl Access {
             })
         });
         let (active, revoked) = async_channel::bounded(1);
-        let subscriptions =
+        let mut subscriptions =
             project.observe_trace_document(root, &trust, server.into_iter().collect(), &active, cx);
+        let manifests = packages::Watch::default();
+        if server.is_some() && root.path.path.extension() == Some("rs") {
+            subscriptions.push(manifests.subscribe(tree, "Cargo.toml", active.clone(), cx));
+        }
         let source = Source {
             owner: cx.weak_entity(),
             file: root.clone(),
@@ -321,6 +336,7 @@ impl Access {
                 guard,
                 server,
                 versions: Vec::new(),
+                manifests,
             },
             scan,
         ))
@@ -340,6 +356,7 @@ impl Access {
                 && source.file.current(project.read(cx), cx);
         };
         self.guard.current(project, cx)
+            && self.manifests.current(project.read(cx), cx)
             && self.java_revision.is_none_or(|revision| {
                 project
                     .read(cx)
@@ -493,7 +510,7 @@ impl Scan {
                 continue;
             }
             let Some(mut endpoint) = self
-                .endpoint(&anchor.path, target, selection, incoming, session, cx)
+                .endpoint(&anchor, target, selection, incoming, session, cx)
                 .await
             else {
                 self.incomplete = true;
@@ -543,7 +560,7 @@ impl Scan {
                 // only an implementation response can prove the reverse edge.
                 let declaration = if dynamic {
                     let Some(declaration) = self
-                        .endpoint(&endpoint.path, destination, span, false, session, cx)
+                        .endpoint(&endpoint, destination, span, false, session, cx)
                         .await
                     else {
                         self.incomplete = true;
@@ -565,13 +582,13 @@ impl Scan {
             };
             let binding = Binding {
                 caller: caller.document,
-                reference: caller.range,
+                reference: caller.range.clone(),
                 callee: declaration.document,
                 declaration: declaration.range,
             };
             if dynamic {
                 self.link_implementations(
-                    &caller.path,
+                    &caller,
                     binding,
                     incoming.then_some(&anchor),
                     session,
@@ -587,7 +604,7 @@ impl Scan {
 
     async fn link_implementations(
         &mut self,
-        caller: &ProjectPath,
+        caller: &Endpoint,
         definition: Binding,
         required: Option<&Endpoint>,
         session: &mut Session<'_>,
@@ -658,7 +675,7 @@ impl Scan {
 
     async fn endpoint(
         &mut self,
-        known: &ProjectPath,
+        known: &Endpoint,
         target: ProjectPath,
         selection: wire::Target,
         incoming: bool,
@@ -666,24 +683,38 @@ impl Scan {
         cx: &mut AsyncApp,
     ) -> Option<Endpoint> {
         let (caller, callee) = if incoming {
-            (&target, known)
+            (&target, &known.path)
         } else {
-            (known, &target)
+            (&known.path, &target)
         };
         if !session.project.read_with(cx, |owner, cx| {
             owner.value_call_visible(caller, callee, session.access.guard.source.java, cx)
         }) {
             return None;
         }
+        let permit = if caller.path.extension() == Some("rs") {
+            // Resolve only the directory metadata until the package edge is
+            // proven. Never register the target first and filter it afterwards.
+            self.snapshot_for(&target, session.access, session.project, cx)
+                .await?;
+            if !session.project.read_with(cx, |owner, cx| {
+                can_inspect_source(owner, &target, false, cx)
+            }) {
+                return None;
+            }
+            self.catalog.permit(caller, callee, session, cx).await?
+        } else {
+            packages::Permit::Local
+        };
+        if !incoming
+            && !permit
+                .accepts(session.buffers.get(known.document)?, &known.range, cx)
+                .await
+        {
+            return None;
+        }
         let (document, range) = self
-            .document(
-                &target,
-                selection,
-                session.access,
-                session.buffers,
-                session.project,
-                cx,
-            )
+            .document(&target, selection, incoming.then_some(&permit), session, cx)
             .await?;
         Some(Endpoint {
             path: target,
@@ -746,11 +777,13 @@ impl Scan {
         &mut self,
         path: &ProjectPath,
         target: wire::Target,
-        access: &mut Access,
-        buffers: &mut Vec<Entity<Buffer>>,
-        project: &Entity<Project>,
+        incoming: Option<&packages::Permit>,
+        session: &mut Session<'_>,
         cx: &mut AsyncApp,
     ) -> Option<(usize, Range<usize>)> {
+        let access = &mut *session.access;
+        let buffers = &mut *session.buffers;
+        let project = session.project;
         if !cx.update(|cx| access.current(project, cx)) {
             return None;
         }
@@ -761,6 +794,11 @@ impl Scan {
             let (start, end) = doc
                 .buffer
                 .read_with(cx, |buffer, _| target.offsets(buffer.as_rope()))?;
+            if let Some(permit) = incoming
+                && !permit.accepts(&doc.buffer, &(start..end), cx).await
+            {
+                return None;
+            }
             return Some((index, start..end));
         }
         if self.collection.visited.len() >= DOCUMENTS - 1
@@ -779,6 +817,14 @@ impl Scan {
             .await?;
         let &(start, end) = locations.first()?;
         let buffer = &document.buffer;
+        // A reference response points at a previously unknown caller. Its
+        // import can only be checked after reading the allowed caller, but
+        // still before exposing any text to the selected language server.
+        if let Some(permit) = incoming
+            && !permit.accepts(buffer, &(start..end), cx).await
+        {
+            return None;
+        }
         let mut registration = None;
         // An unopened target becomes eligible for the next definition request
         // only after the same server knows this exact text version.

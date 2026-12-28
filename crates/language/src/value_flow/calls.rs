@@ -1,5 +1,6 @@
 use super::{
     BufferSnapshot, Edge, Flow, Kind, Query, State, children, dispatch, function, identifier_text,
+    rust_imports,
 };
 use std::{
     borrow::Cow,
@@ -685,22 +686,40 @@ impl<'a> Flow<'a> {
         let receiver = node
             .child_by_field_name("object")
             .or_else(|| node.child_by_field_name("function"));
+        let mut block_import = false;
         let reference = direct_reference(node).filter(|name| {
-            self.stable_name(*name)
-                && !self.state.wildcard_import
-                && receiver.is_none_or(|name| {
-                    !self
-                        .state
-                        .scopes
-                        .iter()
-                        .any(|scope| scope.contains_key(&self.text(name)))
-                })
+            if !self.stable_name(*name) || self.state.wildcard_import {
+                return false;
+            }
+            let Some(receiver) = receiver else {
+                return true;
+            };
+            let word = self.text(receiver);
+            let Some(binding) = self
+                .state
+                .scopes
+                .iter()
+                .rev()
+                .find_map(|scope| scope.get(&word))
+            else {
+                return true;
+            };
+            // Block imports mask local functions too. Only a verified cross-file
+            // binding may lift that mask, never the local index's name match.
+            block_import = self.rust
+                && binding.is_none()
+                && receiver == *name
+                && rust_imports::call(self.source, *name).is_some_and(|path| path.member.is_some());
+            block_import
         });
         let resolved = reference.and_then(|name| {
             self.calls
                 .targets
                 .get(&Position::new(self.document, name.byte_range()))
                 .copied()
+                .filter(|target| {
+                    !block_import || target.is_none_or(|method| method.document != self.document)
+                })
         });
         let target = resolved.flatten();
         let receiver = receiver.filter(|_| target.is_none()).and_then(|receiver| {

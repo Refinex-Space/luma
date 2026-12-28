@@ -585,6 +585,17 @@ pub(crate) fn pending_source_directory(
     .then_some(parent.id)
 }
 
+/// The manifest itself may be absent. Check its policy and every existing
+/// directory before using metadata to distinguish absence from exclusion.
+pub(crate) fn can_check_manifest(project: &Project, path: &ProjectPath, cx: &App) -> bool {
+    project.is_local()
+        && !project.is_shared()
+        && !project.is_disconnected(cx)
+        && path.path.parent().is_some_and(|parent| {
+            visible_source_prefix(&project.worktree_store(), path, parent, false, cx)
+        })
+}
+
 fn visible_source_prefix(
     store: &Entity<crate::worktree_store::WorktreeStore>,
     path: &ProjectPath,
