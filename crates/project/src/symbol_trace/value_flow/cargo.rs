@@ -1,13 +1,20 @@
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use platform::{Condition, Platform};
 use semver::{Version, VersionReq};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
 use toml::Value;
 
+#[path = "cargo/platform.rs"]
+mod platform;
+
 type Manifests = BTreeMap<String, Arc<Value>>;
+
+const MAX_FEATURES: usize = 1024;
+const MAX_FEATURE_EDGES: usize = 4096;
 
 #[derive(Clone, Copy)]
 struct Manifest<'a> {
@@ -29,7 +36,201 @@ enum Target {
     Test,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Context {
+    platform: Option<Platform>,
+    features: Option<Features>,
+    no_default_features: Option<bool>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Features {
+    All,
+    Selected(BTreeSet<(Option<String>, String)>),
+}
+
+impl Context {
+    pub(super) fn from_options(options: Option<&serde_json::Value>) -> Self {
+        options.and_then(Self::parse).unwrap_or_default()
+    }
+
+    fn parse(options: &serde_json::Value) -> Option<Self> {
+        let options = options.as_object()?;
+        if options
+            .keys()
+            .any(|key| key.starts_with("cargo.") || key.starts_with("rust-analyzer"))
+            || options
+                .get("linkedProjects")
+                .is_some_and(|projects| projects.as_array().is_none_or(|list| !list.is_empty()))
+        {
+            return None;
+        }
+        let cargo = options.get("cargo")?.as_object()?;
+        // Extra command arguments, environment and custom cfgs can override
+        // the structured fields. Do not retain them or try to interpret them.
+        for (key, value) in cargo {
+            match key.as_str() {
+                "target" | "features" | "noDefaultFeatures" | "sysroot" | "sysrootSrc"
+                | "targetDir" | "allTargets" | "autoreload" | "noDeps" => {}
+                "buildScripts"
+                    if value
+                        .as_object()?
+                        .get("overrideCommand")
+                        .is_none_or(serde_json::Value::is_null) => {}
+                "configPath" if value.is_null() => {}
+                "extraArgs" | "metadataExtraArgs" | "cfgs" if value.as_array()?.is_empty() => {}
+                "extraEnv" if value.as_object()?.is_empty() => {}
+                _ => return None,
+            }
+        }
+        let platform = match cargo.get("target") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(target) => Some(Platform::parse(target.as_str()?)?),
+        };
+        let no_default_features = match cargo.get("noDefaultFeatures") {
+            Some(value) => Some(value.as_bool()?),
+            None => None,
+        };
+        let features = match cargo.get("features") {
+            None => None,
+            Some(value) if value.as_str() == Some("all") => Some(Features::All),
+            Some(value) => {
+                let names = value.as_array()?;
+                if names.len() > MAX_FEATURES {
+                    return None;
+                }
+                let mut selected = BTreeSet::new();
+                for name in names {
+                    let name = name.as_str()?;
+                    let (package, name) = match name.split_once('/') {
+                        Some((package, name)) => (Some(feature_name(package)?.to_owned()), name),
+                        None => (None, name),
+                    };
+                    selected.insert((package, feature_name(name)?.to_owned()));
+                }
+                if no_default_features == Some(false) {
+                    selected.insert((None, "default".to_owned()));
+                }
+                Some(Features::Selected(selected))
+            }
+        };
+        Some(Self {
+            platform,
+            features,
+            no_default_features,
+        })
+    }
+}
+
+fn feature_name(name: &str) -> Option<&str> {
+    (name.len() <= 256
+        && name.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+' | '.')))
+    .then_some(name)
+}
+
+impl Features {
+    fn enabled_dependencies<'a>(
+        &'a self,
+        caller: &'a Package<'_>,
+        dependencies: &[Dependency<'a>],
+    ) -> Option<BTreeSet<&'a str>> {
+        let definitions = match caller.manifest.value.get("features") {
+            Some(table) => Some(table.as_table()?),
+            None => None,
+        };
+        if definitions.is_some_and(|table| table.len() > MAX_FEATURES) {
+            return None;
+        }
+        // A dep: reference anywhere in the table suppresses the implicit
+        // feature, even when that particular reference is unreachable.
+        let mut hidden = BTreeSet::new();
+        let mut remaining = MAX_FEATURE_EDGES;
+        for (name, edges) in definitions.into_iter().flatten() {
+            feature_name(name)?;
+            let edges = edges.as_array()?;
+            remaining = remaining.checked_sub(edges.len())?;
+            for edge in edges {
+                if let Some(key) = edge.as_str()?.strip_prefix("dep:") {
+                    hidden.insert(feature_name(key)?);
+                }
+            }
+        }
+        let mut pending: Vec<_> = match self {
+            Self::All => definitions
+                .into_iter()
+                .flat_map(|table| table.keys())
+                .map(String::as_str)
+                .chain(
+                    dependencies
+                        .iter()
+                        .filter(|dep| dep.optional)
+                        .map(|dep| dep.key),
+                )
+                .collect(),
+            Self::Selected(selected) => selected
+                .iter()
+                .filter(|(package, _)| {
+                    package
+                        .as_deref()
+                        .is_none_or(|package| package == caller.name)
+                })
+                .map(|(_, name)| name.as_str())
+                .collect(),
+        };
+        let mut visited = BTreeSet::new();
+        let mut enabled = BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if !visited.insert(name) {
+                continue;
+            }
+            let Some(edges) = definitions.and_then(|table| table.get(name)) else {
+                if !hidden.contains(name) {
+                    enabled.insert(name);
+                }
+                continue;
+            };
+            for edge in edges.as_array()? {
+                let edge = edge.as_str()?;
+                if let Some(key) = edge.strip_prefix("dep:") {
+                    enabled.insert(key);
+                } else if let Some((key, feature)) = edge.split_once('/') {
+                    feature_name(feature)?;
+                    if let Some(key) = key.strip_suffix('?') {
+                        // A weak forward cannot activate an optional dependency.
+                        feature_name(key)?;
+                    } else {
+                        enabled.insert(feature_name(key)?);
+                    }
+                } else {
+                    pending.push(feature_name(edge)?);
+                }
+            }
+        }
+        Some(enabled)
+    }
+}
+
+struct Dependency<'a> {
+    key: &'a str,
+    value: &'a Value,
+    condition: Condition,
+    optional: bool,
+}
+
+#[cfg(test)]
 pub(super) fn imports(manifests: &Manifests, caller: &str, callee: &str) -> Option<Vec<String>> {
+    imports_with(manifests, caller, callee, &Context::default())
+}
+
+pub(super) fn imports_with(
+    manifests: &Manifests,
+    caller: &str,
+    callee: &str,
+    context: &Context,
+) -> Option<Vec<String>> {
     let caller = Path::new(caller);
     let callee = Path::new(callee);
     if [caller, callee].iter().any(|path| {
@@ -57,25 +258,53 @@ pub(super) fn imports(manifests: &Manifests, caller: &str, callee: &str) -> Opti
     {
         return None;
     }
+    let dependencies = caller.dependencies(from, context.platform.as_ref())?;
+    let enabled = context
+        .features
+        .as_ref()
+        .and_then(|features| features.enabled_dependencies(&caller, &dependencies));
     let mut names = Vec::new();
     let mut aliases = BTreeMap::new();
-    for section in ["dependencies", "dev-dependencies"] {
-        if section == "dev-dependencies" && from != Target::Test {
-            continue;
-        }
-        let Some(dependencies) = caller.manifest.value.get(section) else {
-            continue;
-        };
-        for (key, dependency) in dependencies.as_table()? {
-            let name = caller.import_name(key, dependency, &callee, workspace);
-            // Cargo keys can coincide in Rust after hyphen normalization or
-            // when a library target supplies a different name.
-            for alias in std::iter::once(key.replace('-', "_")).chain(name.iter().cloned()) {
-                if aliases.insert(alias, key).is_some_and(|other| other != key) {
-                    return None;
-                }
+    let mut uncertain = Vec::new();
+    for Dependency {
+        key,
+        value,
+        mut condition,
+        optional,
+    } in dependencies
+    {
+        if optional {
+            match &enabled {
+                Some(keys) if keys.contains(key) => {}
+                Some(_) if context.no_default_features.is_some() => continue,
+                _ => condition = Condition::Unknown,
             }
+        }
+        let name = caller.import_name(key, value, &callee, workspace);
+        let binding = (key, name.is_some());
+        for alias in std::iter::once(key.replace('-', "_")).chain(name.iter().cloned()) {
+            if condition == Condition::Unknown {
+                uncertain.push((alias, binding));
+            } else if aliases
+                .insert(alias, binding)
+                .is_some_and(|other| other != binding)
+            {
+                return None;
+            }
+        }
+        if condition == Condition::Enabled {
             names.extend(name);
+        }
+    }
+    // An unresolved section can invalidate an otherwise proven import,
+    // including when the same key might point at a different package. Other
+    // unknown names need not block unrelated unconditional imports.
+    for (alias, binding) in uncertain {
+        if let Some(confirmed) = aliases.get(&alias)
+            && confirmed.1
+            && *confirmed != binding
+        {
+            return None;
         }
     }
     names.sort_unstable();
@@ -241,6 +470,48 @@ impl<'a> Package<'a> {
         .then_some(Target::Library)
     }
 
+    fn dependencies(
+        &self,
+        from: Target,
+        platform: Option<&Platform>,
+    ) -> Option<Vec<Dependency<'a>>> {
+        let mut result = Vec::new();
+        let mut collect = |scope: &'a Value, condition: Condition| -> Option<()> {
+            for section in ["dependencies", "dev-dependencies"] {
+                if section == "dev-dependencies" && from != Target::Test {
+                    continue;
+                }
+                let Some(dependencies) = scope.get(section) else {
+                    continue;
+                };
+                for (key, value) in dependencies.as_table()? {
+                    let optional = flag(value, "optional", false)?;
+                    if optional && section == "dev-dependencies" {
+                        return None;
+                    }
+                    result.push(Dependency {
+                        key,
+                        value,
+                        condition,
+                        optional,
+                    });
+                }
+            }
+            Some(())
+        };
+        collect(self.manifest.value, Condition::Enabled)?;
+        if let Some(targets) = self.manifest.value.get("target") {
+            for (selector, scope) in targets.as_table()? {
+                let condition =
+                    platform.map_or(Condition::Unknown, |platform| platform.matches(selector));
+                if condition != Condition::Disabled {
+                    collect(scope, condition)?;
+                }
+            }
+        }
+        Some(result)
+    }
+
     fn import_name(
         &self,
         key: &str,
@@ -248,10 +519,8 @@ impl<'a> Package<'a> {
         callee: &Self,
         workspace: Manifest<'_>,
     ) -> Option<String> {
-        if flag(dependency, "optional", false)? {
-            return None;
-        }
-        let (base, dependency) = if dependency.get("workspace").is_some() {
+        let inherited = dependency.get("workspace").is_some();
+        let (base, dependency) = if inherited {
             if !flag(dependency, "workspace", false)?
                 || dependency.as_table()?.keys().any(|field| {
                     !matches!(
@@ -269,7 +538,7 @@ impl<'a> Package<'a> {
         } else {
             (self.manifest.directory, dependency)
         };
-        if flag(dependency, "optional", false)?
+        if inherited && flag(dependency, "optional", false)?
             || dependency.as_table()?.keys().any(|field| {
                 !matches!(
                     field.as_str(),
@@ -625,6 +894,282 @@ mod cargo_workspace {
             );
             assert_eq!(imports(&manifests, CALLEE, &source), None, "{entry}");
         }
+    }
+
+    #[test]
+    fn optional_target_dependency_needs_both_platform_and_feature_evidence() {
+        let manifests = workspace(
+            r#"[features]
+default = ["formats"]
+formats = ["codec"]
+codec = ["dep:my-core"]
+[target.'cfg(target_os = "linux")'.dependencies]
+my-core = { path = "../my-core", optional = true }"#,
+        );
+        let linux = "x86_64-unknown-linux-gnu";
+        let windows = "x86_64-pc-windows-msvc";
+        for (target, features, no_defaults, enabled) in [
+            (Some(linux), vec!["codec"], true, true),
+            (Some(linux), vec![], true, false),
+            (Some(linux), vec![], false, true),
+            (Some(windows), vec!["codec"], true, false),
+            (None, vec!["codec"], true, false),
+            (Some(linux), vec!["my-core"], true, false),
+        ] {
+            let options = serde_json::json!({"cargo": {
+                "buildScripts": {"enable": false}, "sysroot": null,
+                "target": target, "features": features, "noDefaultFeatures": no_defaults
+            }});
+            let context = Context::from_options(Some(&options));
+            assert_eq!(
+                imports_with(&manifests, CALLER, CALLEE, &context),
+                enabled.then(|| vec!["my_core".into()]),
+                "{options}"
+            );
+            assert_eq!(imports_with(&manifests, CALLEE, CALLER, &context), None);
+        }
+        assert_eq!(imports(&manifests, CALLER, CALLEE), None);
+    }
+
+    #[test]
+    fn unknown_target_cannot_disambiguate_a_conflicting_crate_name() {
+        let manifests = workspace(
+            "[dependencies]\nmy-core = { path = '../my-core' }\n[target.'cfg(unix)'.dependencies]\nmy_core = '1'",
+        );
+        assert_eq!(imports(&manifests, CALLER, CALLEE), None);
+    }
+
+    fn configured(manifests: &Manifests, cargo: serde_json::Value) -> Option<Vec<String>> {
+        let options = serde_json::json!({ "cargo": cargo });
+        imports_with(
+            manifests,
+            CALLER,
+            CALLEE,
+            &Context::from_options(Some(&options)),
+        )
+    }
+
+    #[test]
+    fn unknown_defaults_cannot_exclude_an_optional_competing_alias() {
+        use serde_json::json;
+
+        let manifests = workspace(
+            "[features]\ndefault = ['dep:my_core']\n[dependencies]\nmy-core = { path = '../my-core' }\nmy_core = { version = '1', optional = true }",
+        );
+        let unspecified = json!({"features": []});
+        let disabled = json!({"features": [], "noDefaultFeatures": true});
+        let enabled = json!({"features": [], "noDefaultFeatures": false});
+        assert_eq!(configured(&manifests, unspecified.clone()), None);
+        assert_eq!(configured(&manifests, enabled), None);
+        assert_eq!(
+            configured(&manifests, disabled.clone()),
+            Some(vec!["my_core".into()])
+        );
+        let options = |cargo| Context::from_options(Some(&json!({"cargo":cargo})));
+        assert!(options(unspecified) != options(disabled));
+    }
+
+    #[test]
+    fn explicit_targets_disambiguate_only_proven_inactive_aliases() {
+        use serde_json::json;
+        let linux = json!({"target": "x86_64-unknown-linux-gnu"});
+        let windows = json!({"target": "x86_64-pc-windows-msvc"});
+        let manifests = workspace(
+            "[target.x86_64-unknown-linux-gnu.dependencies]\nmy-core = { path = '../my-core' }\n[target.'cfg(windows)'.dependencies]\nmy_core = '1'",
+        );
+        assert_eq!(
+            configured(&manifests, linux.clone()),
+            Some(vec!["my_core".into()])
+        );
+        assert_eq!(configured(&manifests, windows), None);
+        assert_eq!(imports(&manifests, CALLER, CALLEE), None);
+        for conflict in [
+            "[target.'cfg(unix)'.dependencies]\nmy_core = '1'",
+            "[target.'cfg(not(custom))'.dependencies]\nmy_core = '1'",
+            "[target.'cfg(custom)'.dependencies]\nmy-core = { path = '../other' }",
+            "[target.'cfg(unix)'.dependencies]\nmy-core = { version = '2' }",
+        ] {
+            let manifests = workspace(&format!(
+                "[dependencies]\nmy-core = {{ path = '../my-core' }}\n{conflict}"
+            ));
+            assert_eq!(configured(&manifests, linux.clone()), None, "{conflict}");
+        }
+        let unrelated = workspace(
+            "[dependencies]\nmy-core = { path = '../my-core' }\nother-lib = '1'\n[target.'cfg(not(custom))'.dependencies]\nother_lib = '1'",
+        );
+        assert_eq!(configured(&unrelated, linux), Some(vec!["my_core".into()]));
+    }
+
+    #[test]
+    fn feature_closure_respects_renames_implicit_features_and_weak_forwards() {
+        use serde_json::json;
+        let dependency = "[dependencies]\ncodec-api = { path = '../my-core', package = 'my-core', optional = true }";
+        for (definitions, selected, enabled) in [
+            ("", json!(["codec-api"]), true),
+            ("", json!([]), false),
+            ("", json!(["my-core"]), false),
+            ("", json!(["codec_api"]), false),
+            ("", json!("all"), true),
+            ("main = ['codec-api']", json!(["app/main"]), true),
+            ("main = ['codec-api']", json!(["other/main"]), false),
+            ("main = ['codec-api/fast']", json!(["main"]), true),
+            ("main = ['codec-api?/fast']", json!(["main"]), false),
+            ("main = ['dep:codec-api']", json!(["codec-api"]), false),
+            ("main = ['dep:codec-api']", json!("all"), true),
+            (
+                "main = ['dep:codec-api']\ncodec-api = []",
+                json!(["codec-api"]),
+                false,
+            ),
+            ("main = ['other']\nother = ['main']", json!(["main"]), false),
+            (
+                "main = ['other']\nother = ['main', 'dep:codec-api']",
+                json!(["main"]),
+                true,
+            ),
+            ("main = ['dep:codec-api', 12]", json!(["main"]), false),
+        ] {
+            let mut manifests = workspace(&format!("{dependency}\n[features]\n{definitions}"));
+            manifests.insert(
+                "crates/my-core/Cargo.toml".into(),
+                manifest("[package]\nname = 'my-core'\n[features]\nfast = []"),
+            );
+            let cargo = json!({"features": selected, "noDefaultFeatures": true});
+            assert_eq!(
+                configured(&manifests, cargo),
+                enabled.then(|| vec!["codec_api".into()]),
+                "{definitions}, {selected}"
+            );
+        }
+    }
+
+    #[test]
+    fn inherited_optional_edges_still_check_membership_path_scope_and_version() {
+        use serde_json::json;
+        let mut manifests = workspace(
+            "[features]\nformats = ['dep:api']\n[target.'cfg(all(unix,not(windows)))'.dependencies]\napi = { workspace = true, optional = true }",
+        );
+        let cargo = json!({"target": "aarch64-apple-darwin", "features": ["formats"]});
+        for (extra, enabled) in [
+            ("version = '1'", true),
+            ("version = '2'", false),
+            ("optional = true", false),
+            ("git = 'unused'", false),
+        ] {
+            manifests.insert("Cargo.toml".into(), manifest(&format!(
+                "[workspace]\nmembers = ['crates/*']\n[workspace.dependencies]\napi = {{ path = 'crates/my-core', package = 'my-core', {extra} }}"
+            )));
+            assert_eq!(
+                configured(&manifests, cargo.clone()),
+                enabled.then(|| vec!["api".into()]),
+                "{extra}"
+            );
+        }
+        for (members, path) in [
+            ("crates/app", "crates/my-core"),
+            ("crates/my-core", "crates/my-core"),
+            ("crates/*", "other/../crates/my-core"),
+            ("crates/*", "../crates/my-core"),
+            ("crates/*", "crates/unrelated"),
+        ] {
+            manifests.insert("Cargo.toml".into(), manifest(&format!(
+                "[workspace]\nmembers = ['{members}']\n[workspace.dependencies]\napi = {{ path = '{path}', package = 'my-core' }}"
+            )));
+            assert_eq!(configured(&manifests, cargo.clone()), None);
+        }
+
+        let test = "crates/app/tests/details.rs";
+        let manifests =
+            workspace("[target.'cfg(unix)'.dev-dependencies]\nmy-core = { path = '../my-core' }");
+        let context = Context::from_options(Some(&json!({"cargo": cargo})));
+        assert_eq!(imports_with(&manifests, CALLER, CALLEE, &context), None);
+        assert_eq!(
+            imports_with(&manifests, test, CALLEE, &context),
+            Some(vec!["my_core".into()])
+        );
+    }
+
+    #[test]
+    fn conditional_edges_do_not_accept_overrides_or_guess_missing_options() {
+        use serde_json::json;
+        let conditional = workspace(
+            "[features]\ndefault = ['dep:my-core']\n[target.'cfg(unix)'.dependencies]\nmy-core = { path = '../my-core', optional = true }",
+        );
+        let ordinary = workspace("[dependencies]\nmy-core = { path = '../my-core' }");
+        let target = "x86_64-unknown-linux-gnu";
+        let valid = json!({"target": target, "features": [], "noDefaultFeatures": false});
+        assert_eq!(
+            configured(&conditional, valid.clone()),
+            Some(vec!["my_core".into()])
+        );
+        for invalid in [
+            json!({"target": [target]}),
+            json!({"target": "../custom.json"}),
+            json!({"target": "not-a-linux-gnu"}),
+            json!({"features": [null]}),
+            json!({"features": ["../invalid"]}),
+            json!({"features": ["dep:my-core"]}),
+            json!({"noDefaultFeatures": "false"}),
+            json!({"extraArgs": ["--all-features"]}),
+            json!({"metadataExtraArgs": ["--filter-platform"]}),
+            json!({"extraEnv": {"CARGO_BUILD_TARGET": target}}),
+            json!({"configPath": "./custom.toml"}),
+            json!({"cfgs": ["unix"]}),
+            json!({"buildScripts": {"overrideCommand": ["custom"]}}),
+        ] {
+            let mut cargo = valid.clone();
+            cargo
+                .as_object_mut()
+                .expect("options")
+                .extend(invalid.as_object().expect("override").clone());
+            assert_eq!(configured(&conditional, cargo.clone()), None, "{invalid}");
+            assert_eq!(configured(&ordinary, cargo), Some(vec!["my_core".into()]));
+        }
+        for options in [
+            json!({"cargo": valid, "cargo.features": ["default"]}),
+            json!({"cargo": valid, "linkedProjects": ["project.json"]}),
+            json!({"cargo": {"target": target}}),
+            json!({"cargo": {"target": target, "features": []}}),
+            json!({"cargo": {"features": [], "noDefaultFeatures": false}}),
+        ] {
+            let context = Context::from_options(Some(&options));
+            assert_eq!(
+                imports_with(&conditional, CALLER, CALLEE, &context),
+                None,
+                "{options}"
+            );
+        }
+        let manifests = workspace(
+            r#"[features]
+codec = []
+[target.'cfg(feature = "codec")'.dependencies]
+my-core = { path = '../my-core' }"#,
+        );
+        assert_eq!(
+            configured(&manifests, json!({"target": target, "features": ["codec"]})),
+            None
+        );
+    }
+
+    #[test]
+    fn feature_limits_do_not_truncate_evidence_or_grant_unseen_dependencies() {
+        use serde_json::json;
+        let selected = json!({"features": ["enable"]});
+        let edge = "'dep:my-core',";
+        for (count, enabled) in [(MAX_FEATURE_EDGES, true), (MAX_FEATURE_EDGES + 1, false)] {
+            let edges = edge.repeat(count);
+            let manifests = workspace(&format!(
+                "[dependencies]\nmy-core = {{ path = '../my-core', optional = true }}\n[features]\nenable = [{edges}]"
+            ));
+            assert_eq!(
+                configured(&manifests, selected.clone()),
+                enabled.then(|| vec!["my_core".into()])
+            );
+        }
+        let manifests =
+            workspace("[dependencies]\nmy-core = { path = '../my-core', optional = true }");
+        let too_many = vec!["my-core"; MAX_FEATURES + 1];
+        assert_eq!(configured(&manifests, json!({"features": too_many})), None);
     }
 
     #[test]

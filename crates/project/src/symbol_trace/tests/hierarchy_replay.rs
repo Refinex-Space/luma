@@ -439,3 +439,103 @@ async fn remove_edge_and_replay(from: &str, to: &str, cx: &mut TestAppContext) {
         }
     });
 }
+
+#[gpui::test]
+#[ignore = "requires the TextCompletionCharFilter JDT capture"]
+async fn direct_dispatch_requires_the_implementation_to_see_the_declaration(
+    cx: &mut TestAppContext,
+) {
+    use super::RawDefinition;
+    use serde_json::json;
+    let path = std::env::var_os("LUMA_DISPATCH_FIXTURE").expect("JDT dispatch");
+    let mut capture: Value =
+        serde_json::from_slice(&std::fs::read(path).expect("fixture")).expect("capture");
+    // Relocate an original implementation without changing the method or
+    // answer. The caller sees both modules but the child has no edge to its API.
+    let relocated = capture["files"][2]
+        .as_str()
+        .expect("implementation")
+        .replacen("lang-impl/", "isolated/", 1);
+    capture["files"][2] = json!(relocated);
+    capture["roots"]["data"].as_array_mut().expect("roots").push(json!({
+        "path":"/fixture/isolated/src","classpathEntry":"/isolated/src","projectName":"isolated",
+        "displayPath":"workspace/isolated/src","projectType":"ECLIPSE"
+    }));
+    let key = "org.eclipse.jdt.ls.core.classpathEntries";
+    let modules = capture["model"].as_array_mut().expect("model");
+    let caller = modules
+        .iter_mut()
+        .find(|item| item["project"] == "/lang-impl/")
+        .expect("caller");
+    caller["settings"][key]
+        .as_array_mut()
+        .expect("entries")
+        .push(json!({"kind":2,"path":"/isolated","attributes":{}}));
+    modules.push(json!({"project":"/isolated/","settings":{
+        "org.eclipse.jdt.ls.core.classpathEntries":[{"kind":3,"path":"/fixture/isolated/src","attributes":{}}],
+        "org.eclipse.jdt.ls.core.natureIds":["org.eclipse.jdt.core.javanature"],
+        "org.eclipse.jdt.ls.core.outputPath":"/fixture/isolated/bin"
+    }}));
+    let (mut fixture, tree, urls) = jdt_fixture(&capture, cx).await;
+    let location = |site: &Value| {
+        let document = site["document"].as_u64().expect("document") as usize;
+        lsp::Location::new(
+            urls.get(document).expect("URL").parse().expect("URI"),
+            serde_json::from_value(site["range"].clone()).expect("range"),
+        )
+    };
+    let declaration = location(&capture["definition"][0]);
+    let position = capture["position"].clone();
+    let target = location(&capture["implementations"][0]);
+    assert!(target.uri.as_str().contains("/isolated/"));
+    fixture
+        .server
+        .set_request_handler::<RawDefinition, _, _>(move |params, _| {
+            let answer = (params["position"] == position).then(|| json!(declaration));
+            async move { Ok(answer.unwrap_or(Value::Null)) }
+        });
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    fixture
+        .server
+        .set_request_handler::<request::GotoImplementation, _, _>({
+            let count = count.clone();
+            move |_, _| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let answer = lsp::GotoDefinitionResponse::Array(vec![target.clone()]);
+                async move { Ok(Some(answer)) }
+            }
+        });
+    start_jdt(&mut fixture, tree, cx).await;
+    let result = fixture
+        .project
+        .update(cx, |project, cx| {
+            let buffer = fixture.source.read(cx);
+            let offset = buffer.text().find("char c,").expect("parameter") + 5;
+            project.trace_values(
+                fixture.source.clone(),
+                buffer.anchor_after(offset),
+                Direction::Sinks,
+                cx,
+            )
+        })
+        .await
+        .expect("partial");
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    cx.read(|cx| {
+        let (flow, docs) = result.checked(&fixture.project, cx).expect("current");
+        assert!(docs.iter().any(|document| {
+            document
+                .read(cx)
+                .file()
+                .expect("local")
+                .path()
+                .as_unix_str()
+                == relocated
+        }));
+        assert!(
+            flow.steps.iter().all(|step| step.dispatch.is_none()),
+            "{flow:?}"
+        );
+        assert!(flow.incomplete);
+    });
+}

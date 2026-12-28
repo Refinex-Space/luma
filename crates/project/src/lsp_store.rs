@@ -272,6 +272,7 @@ impl FormatTrigger {
 #[derive(Clone)]
 struct UnifiedLanguageServer {
     id: LanguageServerId,
+    cargo_options_confirmed: bool,
     project_roots: HashSet<Arc<RelPath>>,
 }
 
@@ -778,6 +779,15 @@ impl LocalLspStore {
                         adapter.adapter.prepare_initialize_params(params, cx)
                     })?;
 
+                    if adapter.name.0.as_str() == "rust-analyzer" {
+                        lsp_store.update(cx, |store, _| {
+                            store.check_cargo_options(
+                                server_id,
+                                Some(&initialization_params),
+                                &workspace_config,
+                            )
+                        })?;
+                    }
                     Self::setup_lsp_messages(
                         lsp_store.clone(),
                         &language_server,
@@ -880,6 +890,7 @@ impl LocalLspStore {
             .entry(key)
             .or_insert(UnifiedLanguageServer {
                 id: server_id,
+                cargo_options_confirmed: false,
                 project_roots: Default::default(),
             });
         server_id
@@ -1137,6 +1148,11 @@ impl LocalLspStore {
                                 &mut cx,
                             )
                             .await?;
+                            if adapter.name().0.as_str() == "rust-analyzer" {
+                                this.update(&mut cx, |store, _| {
+                                    store.check_cargo_options(server_id, None, &workspace_config)
+                                })?;
+                            }
                             new_scope_uri.insert(workspace_config);
                         }
 
@@ -3295,6 +3311,7 @@ impl LocalLspStore {
             .entry(origin_seed)
             .or_insert_with(|| UnifiedLanguageServer {
                 id: language_server_id,
+                cargo_options_confirmed: false,
                 project_roots: Default::default(),
             });
     }
@@ -10873,6 +10890,15 @@ impl LspStore {
                                             )
                                             .await
                                             .ok()?;
+                                        if adapter.name.0.as_str() == "rust-analyzer" {
+                                            store
+                                                .update(cx, |store, _| {
+                                                    store.check_cargo_options(
+                                                        server_id, None, &settings,
+                                                    )
+                                                })
+                                                .ok()?;
+                                        }
                                         let java_sdk = (adapter.name == JDTLS)
                                             .then(|| crate::java_project::default_sdk(&settings));
                                         server
@@ -12951,6 +12977,53 @@ impl LspStore {
                     .values()
                     .any(|status| &status.name == server_name)
         })
+    }
+
+    // A server's lookup key predates adapter contributions and prepare_initialize_params.
+    // Retain only whether the options we can prove from that key were sent
+    // unchanged. A later workspace override revokes this proof until restart.
+    fn check_cargo_options(
+        &mut self,
+        server_id: LanguageServerId,
+        initialization: Option<&lsp::InitializeParams>,
+        workspace: &serde_json::Value,
+    ) {
+        let Some(local) = self.as_local_mut() else {
+            return;
+        };
+        let unmodified = workspace.is_null()
+            || workspace
+                .as_object()
+                .is_some_and(|fields| fields.is_empty());
+        for (seed, server) in &mut local.language_server_ids {
+            if server.id == server_id {
+                if let Some(params) = initialization {
+                    server.cargo_options_confirmed =
+                        seed.settings.initialization_options == params.initialization_options;
+                }
+                server.cargo_options_confirmed &= unmodified;
+            }
+        }
+    }
+
+    pub(crate) fn rust_analyzer_initialization_options(
+        &self,
+        server_id: LanguageServerId,
+        worktree_id: WorktreeId,
+    ) -> Option<&serde_json::Value> {
+        // The effective server can lag a settings change until its restart
+        // completes. Never substitute the configuration of another root.
+        let (seed, _) = self
+            .as_local()?
+            .language_server_ids
+            .iter()
+            .find(|(seed, server)| {
+                server.id == server_id
+                    && server.cargo_options_confirmed
+                    && seed.worktree_id == worktree_id
+                    && seed.name.0.as_str() == "rust-analyzer"
+            })?;
+        seed.settings.initialization_options.as_ref()
     }
 
     #[cfg(feature = "test-support")]

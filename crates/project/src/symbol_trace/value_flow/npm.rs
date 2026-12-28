@@ -6,21 +6,37 @@ use std::{
     sync::Arc,
 };
 
+#[path = "npm/tsconfig.rs"]
+mod tsconfig;
+
 type Manifests = BTreeMap<String, Arc<Value>>;
 
 const MAX_PATTERNS: usize = 64;
 const MAX_SPECIFIERS: usize = 64;
+const MAX_EXPORT_DEPTH: usize = 8;
 
+#[cfg(test)]
 pub(super) fn imports(manifests: &Manifests, caller: &str, callee: &str) -> Option<Vec<String>> {
-    let caller = source_file(caller)?;
+    imports_with(manifests, &Manifests::new(), caller, callee, false)
+}
+
+pub(super) fn imports_with(
+    manifests: &Manifests,
+    configurations: &Manifests,
+    caller: &str,
+    callee: &str,
+    require: bool,
+) -> Option<Vec<String>> {
+    let caller_path = source_file(caller)?;
     let callee = source_file(callee)?;
-    if caller.parent() == callee.parent()
-        && !packages(manifests).any(|(directory, _)| caller.starts_with(directory))
+    if caller_path.parent() == callee.parent()
+        && !packages(manifests).any(|(directory, _)| caller_path.starts_with(directory))
     {
         return Some(Vec::new());
     }
 
-    let caller = Package::owner(manifests, caller)?;
+    let caller_source = caller;
+    let caller = Package::owner(manifests, caller_path)?;
     let callee = Package::owner(manifests, callee)?;
     let test_only = caller.test_only();
     if caller.directory == callee.directory {
@@ -48,7 +64,8 @@ pub(super) fn imports(manifests: &Manifests, caller: &str, callee: &str) -> Opti
         Some(version) => Some(Version::parse(version.as_str()?).ok()?),
         None => None,
     };
-    let suffixes = callee.exports()?;
+    let resolution = tsconfig::resolve(configurations, caller_source, require)?;
+    let suffixes = callee.exports(&resolution)?;
     let mut imports = Vec::new();
     for section in ["dependencies", "devDependencies"] {
         if section == "devDependencies" && !test_only {
@@ -105,6 +122,7 @@ pub(super) fn imports(manifests: &Manifests, caller: &str, callee: &str) -> Opti
 
 fn source_file(path: &str) -> Option<&Path> {
     if !relative(path)
+        || path.contains('*')
         || !(path.ends_with(".ts") || path.ends_with(".tsx"))
         || path.ends_with(".d.ts")
         || path.ends_with(".d.tsx")
@@ -276,8 +294,12 @@ impl<'a> Package<'a> {
         })
     }
 
-    fn exports(&self) -> Option<Vec<&'a str>> {
+    fn exports(&self, resolution: &tsconfig::Resolution<'_>) -> Option<Vec<&'a str>> {
         let Some(exports) = self.value.get("exports") else {
+            // Unlike exports, legacy entries can be redirected by typesVersions.
+            if self.value.get("typesVersions").is_some() {
+                return None;
+            }
             let main = self
                 .value
                 .get("main")
@@ -297,7 +319,7 @@ impl<'a> Package<'a> {
             .as_object()
             .filter(|map| map.keys().any(|key| key.starts_with('.')))
         else {
-            return exported(exports, self.source).then_some(vec![""]);
+            return exported(exports, self.source, resolution).then_some(vec![""]);
         };
         let mut suffixes = Vec::new();
         for (path, entry) in paths {
@@ -308,7 +330,7 @@ impl<'a> Package<'a> {
                     continue;
                 }
             }
-            if exported(entry, self.source) {
+            if exported(entry, self.source, resolution) {
                 suffixes.push(suffix);
             }
         }
@@ -316,12 +338,15 @@ impl<'a> Package<'a> {
     }
 }
 
-fn exported(entry: &Value, source: &str) -> bool {
+fn exported(entry: &Value, source: &str, resolution: &tsconfig::Resolution<'_>) -> bool {
+    if let tsconfig::Resolution::Active(active) = resolution {
+        return matches!(select(entry, source, active, 0), Selection::Selected);
+    }
     let matches =
         |target: &Value| target.as_str().and_then(|path| path.strip_prefix("./")) == Some(source);
     if let Some(conditions) = entry.as_object() {
-        // No tsconfig or runtime condition set is available at this boundary.
-        // Only accept a value export when all known resolutions agree.
+        // Without a usable project configuration, keep only the pre-existing
+        // common value entry. A types-only export does not prove a value import.
         (conditions.contains_key("import") || conditions.contains_key("default"))
             && conditions.iter().all(|(condition, target)| {
                 matches!(
@@ -332,6 +357,51 @@ fn exported(entry: &Value, source: &str) -> bool {
     } else {
         matches(entry)
     }
+}
+
+fn valid_condition(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains(',')
+        && !name.chars().any(char::is_control)
+        && !name.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+enum Selection {
+    Selected,
+    NoMapping,
+    Blocked,
+}
+
+fn select(entry: &Value, source: &str, active: &BTreeSet<&str>, depth: usize) -> Selection {
+    if let Some(path) = entry.as_str()
+        && path.strip_prefix("./") == Some(source)
+    {
+        return Selection::Selected;
+    }
+    let Some(conditions) = entry.as_object() else {
+        // A different file, a null target and unsupported active targets all
+        // prevent falling through to a later condition.
+        return Selection::Blocked;
+    };
+    if depth >= MAX_EXPORT_DEPTH || conditions.keys().any(|name| !valid_condition(name)) {
+        return Selection::Blocked;
+    }
+    // serde_json preserves the manifest's order. The active set has no priority.
+    for (name, target) in conditions {
+        let versioned = name.starts_with("types@");
+        if !versioned && !active.contains(name.as_str()) {
+            continue;
+        }
+        match select(target, source, active, depth + 1) {
+            Selection::NoMapping => continue,
+            // The TS version is unknown. Both taking this branch and skipping
+            // it must lead to the same source before we can accept the edge.
+            Selection::Selected if versioned => continue,
+            result => return result,
+        }
+    }
+    Selection::NoMapping
 }
 
 fn matches_version(version: Option<&Version>, range: &str) -> bool {
@@ -399,6 +469,186 @@ mod npm_workspace {
                 })),
             ),
         ])
+    }
+
+    fn conditional(exports: Value) -> Manifests {
+        let mut manifests = workspace("^1");
+        manifests.insert(
+            CALLEE.into(),
+            Arc::new(json!({
+                "name": "@shop/core", "version": "1.2.3", "exports": exports
+            })),
+        );
+        manifests
+    }
+
+    fn configuration(module: &str, conditions: &[&str]) -> Value {
+        json!({
+            "compilerOptions": {
+                "module": module, "moduleResolution": "bundler", "customConditions": conditions
+            },
+            "include": ["packages/**/*.ts", "packages/**/*.tsx"]
+        })
+    }
+
+    #[test]
+    fn active_conditions_follow_manifest_order_and_match_the_exact_entry() {
+        let manifest = conditional(json!({
+            "./price": {
+                "mobile": "./src/index.ts", "import": "./src/browser.ts",
+                "require": "./src/server.ts", "default": "./src/fallback.ts"
+            },
+            "./other": {"import": "./src/browser.ts", "mobile": "./src/index.ts"}
+        }));
+        let imports_for = |configuration, target, require| {
+            let configurations =
+                BTreeMap::from([("repo/tsconfig.json".into(), Arc::new(configuration))]);
+            imports_with(&manifest, &configurations, APP, target, require)
+        };
+        let mobile = configuration("ESNext", &["mobile"]);
+        let browser = "repo/packages/core/src/browser.ts";
+        let server = "repo/packages/core/src/server.ts";
+        assert_eq!(
+            imports_for(mobile.clone(), CORE, false),
+            Some(vec!["@shop/core/price".into()])
+        );
+        assert_eq!(
+            imports_for(mobile.clone(), browser, false),
+            Some(vec!["@shop/core/other".into()])
+        );
+        assert_eq!(imports_for(mobile, CORE, true), None);
+        let general = configuration("Preserve", &[]);
+        assert_eq!(
+            imports_for(general.clone(), browser, false),
+            Some(vec!["@shop/core/other".into(), "@shop/core/price".into()])
+        );
+        assert_eq!(imports_for(general.clone(), CORE, false), None);
+        assert_eq!(imports_for(general.clone(), server, false), None);
+        assert_eq!(imports_for(general.clone(), browser, true), None);
+        assert_eq!(
+            imports_for(general, server, true),
+            Some(vec!["@shop/core/price".into()])
+        );
+    }
+
+    #[test]
+    fn nested_conditions_only_fall_through_when_no_mapping_applies() {
+        let configurations = BTreeMap::from([(
+            "repo/tsconfig.json".into(),
+            Arc::new(configuration("ESNext", &["mobile"])),
+        )]);
+        let selected = |entry| imports_with(&conditional(entry), &configurations, APP, CORE, false);
+        for entry in [
+            json!({"types": "./src/index.ts", "import": "./src/other.ts"}),
+            json!({"default": "./src/index.ts", "types": "./src/other.ts"}),
+            json!({"mobile": {"node": "./src/other.ts"}, "import": "./src/index.ts"}),
+            json!({"browser": "./src/other.ts", "import": {"types": "./src/index.ts"}}),
+            json!({"import": "./src/index.ts", "types@>=6": "./src/other.ts"}),
+            json!({"types@>=6": "./src/index.ts", "default": "./src/index.ts"}),
+        ] {
+            assert_eq!(
+                selected(entry.clone()),
+                Some(vec!["@shop/core".into()]),
+                "{entry}"
+            );
+        }
+        for entry in [
+            json!({"types@>=6": "./src/other.ts", "import": "./src/index.ts"}),
+            json!({"types@>=6": "./src/index.ts", "import": "./src/other.ts"}),
+            json!({"import": "./src/other.ts", "types": "./src/index.ts"}),
+            json!({"types": "./src/index.d.ts", "default": "./src/index.ts"}),
+            json!({"types": null, "default": "./src/index.ts"}),
+            json!({"mobile": {"import": null}, "default": "./src/index.ts"}),
+            json!({"mobile": ["./src/index.ts"], "default": "./src/index.ts"}),
+            json!({"mobile": "./src/../src/index.ts", "default": "./src/index.ts"}),
+            json!({"1": "./src/other.ts", "import": "./src/index.ts"}),
+            json!({"import": {"./path": "./src/index.ts"}, "default": "./src/index.ts"}),
+            json!({"./*": {"import": "./src/index.ts"}}),
+        ] {
+            assert_eq!(selected(entry.clone()), None, "{entry}");
+        }
+        let mut nested = json!("./src/index.ts");
+        for _ in 0..MAX_EXPORT_DEPTH {
+            nested = json!({"mobile": nested});
+        }
+        assert_eq!(selected(nested.clone()), Some(vec!["@shop/core".into()]));
+        assert_eq!(
+            selected(json!({"import": nested, "default": "./src/index.ts"})),
+            None
+        );
+    }
+
+    #[test]
+    fn uncertain_options_do_not_select_a_branch_or_authorize_require() {
+        let manifest = conditional(json!({
+            ".": {"mobile": "./src/index.ts", "import": "./src/other.ts"},
+            "./common": {"import": "./src/index.ts", "require": "./src/index.ts"}
+        }));
+        for configurations in [
+            Manifests::new(),
+            BTreeMap::from([(
+                "repo/tsconfig.json".into(),
+                Arc::new(configuration("NodeNext", &["mobile"])),
+            )]),
+        ] {
+            assert_eq!(
+                imports_with(&manifest, &configurations, APP, CORE, false),
+                Some(vec!["@shop/core/common".into()])
+            );
+            assert_eq!(
+                imports_with(&manifest, &configurations, APP, CORE, true),
+                None
+            );
+            assert_eq!(
+                imports_with(
+                    &manifest,
+                    &configurations,
+                    APP,
+                    "repo/packages/app/local.ts",
+                    false
+                ),
+                Some(Vec::new())
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_redirections_can_invalidate_even_an_unconditional_entry() {
+        let mut manifest = workspace("^1");
+        for config in [
+            json!({"extends": "./base.json"}),
+            json!({"references": [{"path": "../other"}]}),
+            json!({"compilerOptions": {"paths": {"@shop/core": ["./shadow.ts"]}}}),
+            json!({"compilerOptions": {"baseUrl": "./src"}}),
+            json!({"compilerOptions": {"moduleSuffixes": [".mobile", ""]}}),
+            json!({"compilerOptions": {"resolvePackageJsonExports": false}}),
+        ] {
+            let configurations =
+                Manifests::from([("repo/tsconfig.json".into(), Arc::new(config.clone()))]);
+            assert_eq!(
+                imports_with(&manifest, &configurations, APP, CORE, false),
+                None,
+                "{config}"
+            );
+            assert_eq!(
+                imports_with(
+                    &manifest,
+                    &configurations,
+                    APP,
+                    "repo/packages/app/src/local.ts",
+                    false
+                ),
+                Some(Vec::new())
+            );
+        }
+        manifest.insert(
+            CALLEE.into(),
+            Arc::new(json!({
+                "name": "@shop/core", "version": "1.2.3", "main": "./src/index.ts",
+                "typesVersions": {">=6": {"*": ["alternate/*"]}}
+            })),
+        );
+        assert_eq!(imports(&manifest, APP, CORE), None);
     }
 
     #[test]
@@ -811,6 +1061,7 @@ mod npm_workspace {
             "src/api.d.ts",
             "src/api.d.tsx",
             "src/main.js",
+            "src/*.ts",
             "src/../main.ts",
             "node_modules/a/index.ts",
             "__generated__/lib.ts",

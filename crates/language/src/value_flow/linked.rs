@@ -83,7 +83,18 @@ pub fn typescript_call_import(
     reference: Range<usize>,
     allowed: &[String],
 ) -> bool {
-    if allowed.is_empty()
+    typescript_call_imports(snapshot, reference, allowed, &[])
+}
+
+/// TypeScript's import assignment can select a different package export
+/// even when the module specifier and exported member are identical.
+pub fn typescript_call_imports(
+    snapshot: &BufferSnapshot,
+    reference: Range<usize>,
+    imports: &[String],
+    requires: &[String],
+) -> bool {
+    if (imports.is_empty() && requires.is_empty())
         || snapshot
             .language()
             .is_none_or(|language| !matches!(language.name().as_ref(), "TypeScript" | "TSX"))
@@ -100,6 +111,14 @@ pub fn typescript_call_import(
         (target.reference == name).then_some(target.module?)
     });
     module.is_some_and(|module| {
+        let allowed = if module
+            .parent()
+            .is_some_and(|parent| parent.kind() == "import_require_clause")
+        {
+            requires
+        } else {
+            imports
+        };
         let quoted = identifier_text(snapshot, module);
         let Some(package) = quoted.get(1..quoted.len().saturating_sub(1)) else {
             return false;

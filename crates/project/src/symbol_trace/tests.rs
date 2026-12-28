@@ -22,6 +22,20 @@ impl request::Request for RawDefinition {
     const METHOD: &'static str = request::GotoDefinition::METHOD;
 }
 
+struct RustLaunch<'a> {
+    cargo: &'a Value,
+    adapter: Option<Value>,
+}
+
+impl<'a> RustLaunch<'a> {
+    fn new(cargo: &'a Value) -> Self {
+        Self {
+            cargo,
+            adapter: None,
+        }
+    }
+}
+
 struct Fixture {
     project: Entity<Project>,
     source: Entity<Buffer>,
@@ -77,10 +91,30 @@ impl Fixture {
         corpus: bool,
         cx: &mut TestAppContext,
     ) -> Self {
+        Self::configured(typescript, values, files, origin, corpus, None, cx).await
+    }
+
+    async fn configured(
+        typescript: bool,
+        values: bool,
+        files: &[(&str, &str)],
+        origin: &str,
+        corpus: bool,
+        rust: Option<RustLaunch<'_>>,
+        cx: &mut TestAppContext,
+    ) -> Self {
         use fs::Fs as _;
         cx.update(|cx| {
             let mut settings = SettingsStore::test(cx);
             settings.update_user_settings(cx, |user| {
+                if let Some(launch) = &rust {
+                    user.project
+                        .lsp
+                        .0
+                        .entry("rust-analyzer".into())
+                        .or_default()
+                        .initialization_options = Some(json!({"cargo":launch.cargo}));
+                }
                 if corpus {
                     user.project.worktree.file_scan_depth = Some(0);
                 }
@@ -171,7 +205,12 @@ impl Fixture {
             let servers = project.languages().register_fake_lsp(
                 name,
                 FakeLspAdapter {
-                    name: "origin-server",
+                    name: if rust.is_some() {
+                        "rust-analyzer"
+                    } else {
+                        "origin-server"
+                    },
+                    initialization_options: rust.and_then(|launch| launch.adapter),
                     capabilities: lsp::ServerCapabilities {
                         text_document_sync: Some(lsp::TextDocumentSyncCapability::Kind(
                             lsp::TextDocumentSyncKind::INCREMENTAL,
@@ -2322,7 +2361,16 @@ async fn replay_package_call(variable: &str, typescript: bool, cx: &mut TestAppC
         .iter()
         .map(|(path, text)| (path.as_str(), text.as_str().expect("text file")))
         .collect::<Vec<_>>();
-    let fixture = Fixture::at(typescript, true, &files, caller, true, cx).await;
+    let fixture = Fixture::configured(
+        typescript,
+        true,
+        &files,
+        caller,
+        true,
+        capture.get("cargo").map(RustLaunch::new),
+        cx,
+    )
+    .await;
     let location = |file: &str, key: &str| {
         lsp::Location::new(
             uri(file).parse().expect("local URI"),
@@ -2351,6 +2399,14 @@ async fn replay_package_call(variable: &str, typescript: bool, cx: &mut TestAppC
     let (leaf, input) = cx.read(|cx| {
         let (trace, docs) = result.checked(&fixture.project, cx).expect("fresh");
         let leaf = docs.get(1).expect("dependency").clone();
+        assert_eq!(
+            leaf.read(cx)
+                .file()
+                .expect("selected entry")
+                .path()
+                .as_unix_str(),
+            callee
+        );
         let text = leaf.read(cx).text();
         assert_eq!(
             text,
@@ -2969,4 +3025,352 @@ async fn value_flow_local_result_stays_expired_after_trust_is_restored(cx: &mut 
     });
     cx.run_until_parked();
     assert!(!cx.read(|cx| trace.current(&fixture.project, cx)));
+}
+
+mod conditional_tests {
+    use super::*;
+
+    const TARGET_DEPENDENCY: &str = r#"
+[features]
+default = ["native"]
+native = ["dep:costs"]
+[target.'cfg(all(unix, target_os = "linux"))'.dependencies]
+costs = { workspace = true, optional = true }
+"#;
+
+    fn linux() -> Value {
+        json!({"target":"x86_64-unknown-linux-gnu","features":["native"],"noDefaultFeatures":true})
+    }
+
+    async fn feature_fixture(options: Option<RustLaunch<'_>>, cx: &mut TestAppContext) -> Fixture {
+        let manifest = format!("{CARGO_APP}{TARGET_DEPENDENCY}");
+        let fixture = Fixture::configured(
+            false,
+            true,
+            &[
+                ("Cargo.toml", CARGO_ROOT),
+                ("packages/app/Cargo.toml", &manifest),
+                (
+                    "packages/math/Cargo.toml",
+                    "[package]\nname='price-math'\nversion='0.1.0'\n",
+                ),
+                (CARGO_CLIENT, CARGO_USE),
+                (CARGO_TARGET, CARGO_MATH),
+            ],
+            CARGO_CLIENT,
+            false,
+            options,
+            cx,
+        )
+        .await;
+        mock_module_call(
+            &fixture,
+            CARGO_CLIENT,
+            CARGO_USE,
+            "total",
+            CARGO_TARGET,
+            CARGO_MATH,
+            "total",
+        );
+        fixture
+    }
+
+    #[gpui::test]
+    async fn cargo_workspace_uses_the_selected_target_and_retires_changed_options(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = feature_fixture(Some(RustLaunch::new(&linux())), cx).await;
+        let result = module_sources(&fixture, CARGO_USE, cx).await;
+        cx.read(|cx| {
+            let (flow, docs) = result.checked(&fixture.project, cx).expect("current");
+            assert_eq!(docs.len(), 2, "{flow:?}");
+            assert!(flow.steps.iter().any(
+                |step| step.document == 1 && step.kind == language::value_flow::Kind::Parameter
+            ));
+        });
+        for features in [json!([]), json!(["native"])] {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |user| {
+                    let mut cargo = linux();
+                    cargo["features"] = features;
+                    user.project
+                        .lsp
+                        .0
+                        .entry("rust-analyzer".into())
+                        .or_default()
+                        .initialization_options = Some(json!({ "cargo": cargo }));
+                });
+            });
+            assert!(!cx.read(|cx| result.current(&fixture.project, cx)));
+        }
+    }
+
+    #[gpui::test]
+    async fn cargo_workspace_restarts_the_selected_service_without_reusing_old_evidence(
+        cx: &mut TestAppContext,
+    ) {
+        let mut fixture = feature_fixture(Some(RustLaunch::new(&linux())), cx).await;
+        let original = module_sources(&fixture, CARGO_USE, cx).await;
+        let previous = fixture.server.server.server_id();
+        let mut replacements = fixture.project.update(cx, |owner, cx| {
+            let server = owner
+                .lsp_store()
+                .read(cx)
+                .language_server_for_id(previous)
+                .expect("chosen server");
+            let replacements = owner.languages().register_fake_lsp_server(
+                lsp::LanguageServerName::new_static("rust-analyzer"),
+                server.capabilities(),
+                None,
+            );
+            owner.restart_language_servers_for_buffers(
+                vec![fixture.source.clone()],
+                Default::default(),
+                cx,
+            );
+            replacements
+        });
+        fixture.server = replacements.next().await.expect("replacement service");
+        cx.run_until_parked();
+        assert_ne!(previous, fixture.server.server.server_id());
+        assert!(!cx.read(|cx| original.current(&fixture.project, cx)));
+        mock_module_call(
+            &fixture,
+            CARGO_CLIENT,
+            CARGO_USE,
+            "total",
+            CARGO_TARGET,
+            CARGO_MATH,
+            "total",
+        );
+        let current = module_sources(&fixture, CARGO_USE, cx).await;
+        cx.read(|cx| {
+            let (_, docs) = current.checked(&fixture.project, cx).expect("new service");
+            assert_eq!(docs.len(), 2);
+            assert!(!original.current(&fixture.project, cx));
+        });
+    }
+
+    #[gpui::test]
+    async fn cargo_workspace_rejects_unacknowledged_adapter_overrides(cx: &mut TestAppContext) {
+        let launch = RustLaunch {
+            cargo: &linux(),
+            adapter: Some(json!({"cargo":{"extraArgs":["--no-default-features"]}})),
+        };
+        let fixture = feature_fixture(Some(launch), cx).await;
+        let result = module_sources(&fixture, CARGO_USE, cx).await;
+        assert_no_module_target(&fixture, &result, CARGO_TARGET, cx);
+    }
+
+    #[gpui::test]
+    async fn cargo_workspace_denies_inactive_target_or_features_before_open(
+        cx: &mut TestAppContext,
+    ) {
+        let mut disabled = linux();
+        disabled["features"] = json!([]);
+        let mut windows = linux();
+        windows["target"] = json!("x86_64-pc-windows-msvc");
+        for options in [None, Some(&disabled), Some(&windows)] {
+            let fixture = feature_fixture(options.map(RustLaunch::new), cx).await;
+            let result = module_sources(&fixture, CARGO_USE, cx).await;
+            assert_no_module_target(&fixture, &result, CARGO_TARGET, cx);
+        }
+    }
+
+    const CONFIG: &str = r#"{
+        // Select the unbundled source files for the editor.
+        "compilerOptions":{
+            "moduleResolution":"bundler","module":"ESNext","customConditions":["development"],
+        },
+    }"#;
+    const PRESERVE: &str =
+        r#"{"compilerOptions":{"moduleResolution":"bundler","module":"Preserve"}}"#;
+    const ENTRIES: &str = r#"{"name":"@store/math","version":"1.2.0","exports":{"./cost":{"development":"./src/total.ts","import":"./src/main.ts","require":"./src/legacy.ts","default":"./src/fallback.ts"}}}"#;
+    const LEGACY: &str = "import math = require('@store/math/cost'); export function test(count: number) { const value = math.total(count); return value; }";
+    const LEGACY_TARGET: &str = "packages/math/src/legacy.ts";
+    const IMPORT_TARGET: &str = "packages/math/src/main.ts";
+
+    async fn export_fixture(
+        config: &str,
+        source: &str,
+        target: &str,
+        cx: &mut TestAppContext,
+    ) -> Fixture {
+        let fixture = Fixture::at(
+            true,
+            true,
+            &[
+                ("package.json", NPM_ROOT),
+                ("tsconfig.json", config),
+                ("packages/app/package.json", NPM_APP),
+                ("packages/math/package.json", ENTRIES),
+                (TS_CALLER, source),
+                (TS_TARGET, TS_IMPL),
+                (IMPORT_TARGET, TS_IMPL),
+                (LEGACY_TARGET, TS_IMPL),
+            ],
+            TS_CALLER,
+            false,
+            cx,
+        )
+        .await;
+        let reference = if source == LEGACY { "total" } else { "price" };
+        mock_module_call(
+            &fixture, TS_CALLER, source, reference, target, TS_IMPL, "total",
+        );
+        fixture
+    }
+
+    #[gpui::test]
+    async fn npm_workspace_resolves_an_export_only_for_the_matching_import_mode(
+        cx: &mut TestAppContext,
+    ) {
+        for (source, target, allowed) in [
+            (TSX_USE, IMPORT_TARGET, true),
+            (LEGACY, LEGACY_TARGET, true),
+            (TSX_USE, LEGACY_TARGET, false),
+            (LEGACY, IMPORT_TARGET, false),
+        ] {
+            let fixture = export_fixture(PRESERVE, source, target, cx).await;
+            let result = module_sources(&fixture, source, cx).await;
+            if allowed {
+                cx.read(|cx| {
+                    let (trace, docs) = result.checked(&fixture.project, cx).expect("live");
+                    assert_eq!(docs.len(), 2, "{source} {trace:?}");
+                    assert!(trace.steps.iter().any(|step| step.document == 1
+                        && step.kind == language::value_flow::Kind::Parameter));
+                });
+            } else {
+                assert_no_module_target(&fixture, &result, target, cx);
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn npm_workspace_tracks_nearer_tsconfig_creation_and_does_not_revive_old_hits(
+        cx: &mut TestAppContext,
+    ) {
+        use fs::Fs as _;
+        let fixture = export_fixture(CONFIG, TSX_USE, TS_TARGET, cx).await;
+        let trace = module_sources(&fixture, TSX_USE, cx).await;
+        cx.read(|cx| {
+            let (result, docs) = trace.checked(&fixture.project, cx).expect("live");
+            assert_eq!(docs.len(), 2, "{result:?}");
+        });
+        let fs = fixture
+            .project
+            .read_with(cx, |owner, _| owner.fs().as_fake());
+        let nearer = Path::new(path!("/trace/packages/app/tsconfig.json"));
+        fs.insert_file(nearer, PRESERVE.as_bytes().to_vec()).await;
+        cx.run_until_parked();
+        assert!(!cx.read(|cx| trace.current(&fixture.project, cx)));
+        let changed = module_sources(&fixture, TSX_USE, cx).await;
+        cx.read(|cx| {
+            let (result, docs) = changed.checked(&fixture.project, cx).expect("current");
+            assert!(result.incomplete);
+            assert_eq!(docs.len(), 1);
+        });
+        fs.remove_file(nearer, Default::default())
+            .await
+            .expect("remove test config");
+        cx.run_until_parked();
+        assert!(!cx.read(|cx| trace.current(&fixture.project, cx)));
+        assert!(!cx.read(|cx| changed.current(&fixture.project, cx)));
+        let restored = module_sources(&fixture, TSX_USE, cx).await;
+        assert_eq!(
+            cx.read(|cx| restored
+                .checked(&fixture.project, cx)
+                .expect("restored")
+                .1
+                .len()),
+            2
+        );
+        let config = fixture
+            .project
+            .update(cx, |owner, cx| {
+                owner.open_local_buffer(path!("/trace/tsconfig.json"), cx)
+            })
+            .await
+            .expect("config");
+        config.update(cx, |buffer, cx| buffer.edit([(0..0, " ")], None, cx));
+        assert!(!cx.read(|cx| restored.current(&fixture.project, cx)));
+        let dirty = module_sources(&fixture, TSX_USE, cx).await;
+        cx.read(|cx| {
+            assert_eq!(
+                dirty
+                    .checked(&fixture.project, cx)
+                    .expect("incomplete")
+                    .1
+                    .len(),
+                1
+            )
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    #[ignore = "requires the before/after vtsls replies for a recreated tsconfig"]
+    async fn replay_npm_workspace_stale_export(cx: &mut TestAppContext) {
+        use language::value_flow::{Direction, Kind};
+        let read = |key| -> Value {
+            let path = std::env::var_os(key).expect("captured vtsls reply");
+            serde_json::from_slice(&std::fs::read(path).expect("read reply")).expect("fixture")
+        };
+        let stale = read("LUMA_NPM_STALE_FLOW");
+        let fresh = read("LUMA_TS_FLOW_FIXTURE");
+        for key in ["files", "caller", "reference", "offset"] {
+            assert_eq!(stale[key], fresh[key]);
+        }
+        let stale_path = stale["callee"].as_str().expect("stale path");
+        let fresh_path = fresh["callee"].as_str().expect("fresh path");
+        assert_ne!(stale_path, fresh_path);
+        assert_eq!(stale["files"][stale_path], fresh["files"][fresh_path]);
+        let files = fresh["files"]
+            .as_object()
+            .expect("files")
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str().expect("text")))
+            .collect::<Vec<_>>();
+        let caller = fresh["caller"].as_str().expect("caller");
+        let offset = fresh["offset"].as_u64().expect("input") as usize;
+        let fixture = Fixture::at(true, true, &files, caller, true, cx).await;
+        check_replay_corpus(&fixture.project, cx);
+        let resolve = |reply: &Value, cx: &mut TestAppContext| {
+            let location = |filename: &str, key: &str| {
+                lsp::Location::new(
+                    uri(filename).parse().expect("URI"),
+                    serde_json::from_value(reply[key].clone()).expect("original range"),
+                )
+            };
+            mock_module_locations(
+                &fixture,
+                location(caller, "reference"),
+                location(reply["callee"].as_str().expect("target"), "declaration"),
+            );
+            fixture.project.update(cx, |owner, cx| {
+                owner.trace_values(
+                    fixture.source.clone(),
+                    fixture.source.read(cx).anchor_after(offset),
+                    Direction::Sinks,
+                    cx,
+                )
+            })
+        };
+        let rejected = resolve(&stale, cx).await.expect("earlier response");
+        assert_no_module_target(&fixture, &rejected, stale_path, cx);
+        let current = resolve(&fresh, cx).await.expect("updated response");
+        cx.read(|cx| {
+            let (flow, docs) = current.checked(&fixture.project, cx).expect("current");
+            let target = docs.get(1).expect("selected package").read(cx);
+            assert_eq!(
+                target.file().expect("target").path().as_unix_str(),
+                fresh_path
+            );
+            assert!(
+                flow.steps
+                    .iter()
+                    .any(|step| step.document == 1 && step.kind == Kind::Parameter)
+            );
+        });
+    }
 }

@@ -1832,6 +1832,41 @@ fn data_flow_typescript_import_checks_the_exact_package_and_call(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn data_flow_typescript_import_preserves_module_resolution_mode(cx: &mut TestAppContext) {
+    let allowed = ["@shop/core".to_owned()];
+    for (prefix, esm, require) in [
+        ("import * as costs from '@shop/core';", true, false),
+        ("import costs = require('@shop/core');", false, true),
+        ("import type costs = require('@shop/core');", false, false),
+        ("const costs = require('@shop/core');", false, false),
+        (
+            "import costs = require('@shop/core'); costs.total = other;",
+            false,
+            false,
+        ),
+    ] {
+        let caller = format!(
+            "{prefix} export function view(input: number) {{ return costs.total(input); }}"
+        );
+        let offset = caller.rfind("total").expect("member");
+        let reference = offset..offset + "total".len();
+        for language in [typescript(), tsx()] {
+            let snapshot = document(language, &caller, cx);
+            assert_eq!(
+                typescript_call_import(&snapshot, reference.clone(), &allowed),
+                esm,
+                "{caller}"
+            );
+            assert_eq!(
+                super::typescript_call_imports(&snapshot, reference.clone(), &[], &allowed),
+                require,
+                "{caller}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
 fn data_flow_typescript_import_rejects_ambiguous_or_shadowed_names(cx: &mut TestAppContext) {
     let named = "import { total as charge } from '@shop/core';";
     let namespace = "import * as costs from '@shop/core';";

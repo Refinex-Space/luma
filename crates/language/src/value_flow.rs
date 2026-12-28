@@ -112,7 +112,7 @@ pub enum Query {
 
 pub use linked::{
     dispatch_reference, dispatch_type_queries, rust_call_import, trace_linked, trace_with_dispatch,
-    trace_with_dispatch_evidence, typescript_call_import,
+    trace_with_dispatch_evidence, typescript_call_import, typescript_call_imports,
 };
 
 fn function(node: Node<'_>) -> bool {

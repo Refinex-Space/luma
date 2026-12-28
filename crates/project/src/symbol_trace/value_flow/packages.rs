@@ -31,7 +31,10 @@ struct Stamp {
 
 impl Stamp {
     fn current(&self, owner: &Project, path: &ProjectPath, cx: &App) -> bool {
-        if owner.entry_for_path(path, cx) != self.entry.as_ref() {
+        if owner.entry_for_path(path, cx) != self.entry.as_ref()
+            || !symbol_index::can_check_manifest(owner, path, cx)
+            || (self.entry.is_some() && !symbol_index::can_inspect_source(owner, path, false, cx))
+        {
             return false;
         }
         match (&self.opened, owner.get_open_buffer(path, cx)) {
@@ -62,22 +65,80 @@ impl Stamp {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct CargoProfile {
+    server: lsp::LanguageServerId,
+    running: cargo::Context,
+    requested: cargo::Context,
+    dynamic: bool,
+}
+
+impl CargoProfile {
+    fn read(
+        owner: &Project,
+        caller: &ProjectPath,
+        server: lsp::LanguageServerId,
+        cx: &App,
+    ) -> Self {
+        let settings = crate::lsp_store::language_server_settings_for(
+            settings::SettingsLocation {
+                worktree_id: caller.worktree_id,
+                path: &caller.path,
+            },
+            &lsp::LanguageServerName::new_static("rust-analyzer"),
+            cx,
+        );
+        let options = owner
+            .lsp_store()
+            .read(cx)
+            .rust_analyzer_initialization_options(server, caller.worktree_id);
+        // Only retain the target and feature choices. Dynamic overrides have
+        // no acknowledgement identifying the options used by this response.
+        let dynamic = settings
+            .and_then(|settings| settings.settings.as_ref())
+            .is_some_and(|value| {
+                value.as_object().is_none_or(|fields| {
+                    fields.keys().any(|key| {
+                        key == "cargo" || key.starts_with("cargo.") || key == "rust-analyzer"
+                    })
+                })
+            });
+        Self {
+            server,
+            running: cargo::Context::from_options(options),
+            requested: cargo::Context::from_options(
+                settings.and_then(|settings| settings.initialization_options.as_ref()),
+            ),
+            dynamic,
+        }
+    }
+
+    fn context(&self) -> cargo::Context {
+        if !self.dynamic && self.running == self.requested {
+            self.running.clone()
+        } else {
+            cargo::Context::default()
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inputs {
+    profiles: BTreeMap<ProjectPath, CargoProfile>,
     // A missing nearer manifest is part of the proof of package ownership.
     files: BTreeMap<ProjectPath, Stamp>,
     groups: BTreeSet<Arc<RelPath>>,
     sealed: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Watch(Rc<RefCell<Inputs>>);
 
 impl Watch {
     pub(super) fn subscribe(
         &self,
         tree: WorktreeId,
-        filename: &'static str,
+        filenames: &'static [&'static str],
         active: async_channel::Sender<()>,
         cx: &mut Context<Project>,
     ) -> Subscription {
@@ -85,7 +146,8 @@ impl Watch {
         cx.subscribe(&cx.entity(), move |project, _, event, cx| {
             let inputs = watched.borrow();
             let changed = |path: &Arc<RelPath>| {
-                path.file_name() == Some(filename)
+                path.file_name()
+                    .is_some_and(|name| filenames.contains(&name))
                     && (!inputs.sealed
                         || path
                             .parent()
@@ -126,11 +188,14 @@ impl Watch {
     }
 
     pub(super) fn current(&self, owner: &Project, cx: &App) -> bool {
-        self.0
-            .borrow()
+        let inputs = self.0.borrow();
+        inputs
             .files
             .iter()
             .all(|(path, expected)| expected.current(owner, path, cx))
+            && inputs.profiles.iter().all(|(path, profile)| {
+                *profile == CargoProfile::read(owner, path, profile.server, cx)
+            })
     }
 }
 
@@ -138,6 +203,7 @@ impl Watch {
 pub(super) struct Catalog {
     cargo: BTreeMap<String, Arc<toml::Value>>,
     npm: BTreeMap<String, Arc<serde_json::Value>>,
+    configurations: BTreeMap<String, Arc<serde_json::Value>>,
     expanded: BTreeSet<Arc<RelPath>>,
     bytes: u64,
     attempted: usize,
@@ -146,12 +212,17 @@ pub(super) struct Catalog {
 enum Manifest {
     Cargo(Arc<toml::Value>),
     Npm(Arc<serde_json::Value>),
+    TypeScript(Arc<serde_json::Value>),
 }
 
+#[derive(Clone)]
 pub(super) enum Permit {
     Local,
     Crates(Vec<String>),
-    Packages(Vec<String>),
+    Packages {
+        imports: Vec<String>,
+        requires: Vec<String>,
+    },
 }
 
 impl Permit {
@@ -161,23 +232,22 @@ impl Permit {
         reference: &Range<usize>,
         cx: &mut AsyncApp,
     ) -> bool {
-        match self {
-            Self::Local => true,
-            Self::Crates(names) | Self::Packages(names) => {
-                let rust = matches!(self, Self::Crates(_));
-                let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
-                let reference = reference.clone();
-                let names = names.clone();
-                cx.background_spawn(async move {
-                    if rust {
-                        graph::rust_call_import(&snapshot, reference, &names)
-                    } else {
-                        graph::typescript_call_import(&snapshot, reference, &names)
-                    }
-                })
-                .await
-            }
+        if matches!(self, Self::Local) {
+            return true;
         }
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let reference = reference.clone();
+        let permit = self.clone();
+        cx.background_spawn(async move {
+            match permit {
+                Self::Local => true,
+                Self::Crates(names) => graph::rust_call_import(&snapshot, reference, &names),
+                Self::Packages { imports, requires } => {
+                    graph::typescript_call_imports(&snapshot, reference, &imports, &requires)
+                }
+            }
+        })
+        .await
     }
 }
 
@@ -203,27 +273,62 @@ impl Catalog {
                 self.load(path, session, cx).await?;
             }
         }
-        if !rust {
-            self.npm_members(caller, callee, session, cx).await?;
-        }
-        let caller = caller.path.as_unix_str().to_owned();
-        let callee = callee.path.as_unix_str().to_owned();
-        let aliases = if rust {
+        let from = caller.path.as_unix_str().to_owned();
+        let to = callee.path.as_unix_str().to_owned();
+        if rust {
+            let server = session.access.server?;
+            let profile = session.project.read_with(cx, |owner, cx| {
+                CargoProfile::read(owner, caller, server, cx)
+            });
+            let context = profile.context();
+            session
+                .access
+                .manifests
+                .0
+                .borrow_mut()
+                .profiles
+                .insert(caller.clone(), profile);
             let manifests = self.cargo.clone();
-            cx.background_spawn(async move { cargo::imports(&manifests, &caller, &callee) })
-                .await?
-        } else {
-            let manifests = self.npm.clone();
-            cx.background_spawn(async move { npm::imports(&manifests, &caller, &callee) })
-                .await?
-        };
-        Some(if aliases.is_empty() {
-            Permit::Local
-        } else if rust {
-            Permit::Crates(aliases)
-        } else {
-            Permit::Packages(aliases)
+            let aliases = cx
+                .background_spawn(
+                    async move { cargo::imports_with(&manifests, &from, &to, &context) },
+                )
+                .await?;
+            return Some(if aliases.is_empty() {
+                Permit::Local
+            } else {
+                Permit::Crates(aliases)
+            });
+        }
+        if self.npm_members(caller, callee, session, cx).await? {
+            // Preserve negative lookups until the nearest config. Adding a
+            // closer config changes resolution even if the package is untouched.
+            let config = RelPath::from_unix_str("tsconfig.json").ok()?;
+            for directory in caller.path.ancestors().skip(1) {
+                let path = ProjectPath {
+                    worktree_id: caller.worktree_id,
+                    path: directory.join(config).into(),
+                };
+                self.load(path.clone(), session, cx).await?;
+                if self.configurations.contains_key(path.path.as_unix_str()) {
+                    break;
+                }
+            }
+        }
+        let manifests = self.npm.clone();
+        let configurations = self.configurations.clone();
+        cx.background_spawn(async move {
+            let imports = npm::imports_with(&manifests, &configurations, &from, &to, false);
+            if imports.as_ref().is_some_and(Vec::is_empty) {
+                return Some(Permit::Local);
+            }
+            let requires = npm::imports_with(&manifests, &configurations, &from, &to, true);
+            let imports = imports.unwrap_or_default();
+            let requires = requires.unwrap_or_default();
+            (!imports.is_empty() || !requires.is_empty())
+                .then_some(Permit::Packages { imports, requires })
         })
+        .await
     }
 
     async fn npm_members(
@@ -232,7 +337,7 @@ impl Catalog {
         callee: &ProjectPath,
         session: &mut Session<'_>,
         cx: &mut AsyncApp,
-    ) -> Option<()> {
+    ) -> Option<bool> {
         let file = RelPath::from_unix_str("package.json").ok()?;
         let owner = |path: &ProjectPath| {
             path.path
@@ -242,7 +347,7 @@ impl Catalog {
                 .find(|path| self.npm.contains_key(path.as_unix_str()))
         };
         if owner(caller) == owner(callee) {
-            return Some(());
+            return Some(false);
         }
         // A package name is only unambiguous after checking the other members
         // of its workspace. Never ask npm to expand globs or follow node_modules.
@@ -300,7 +405,7 @@ impl Catalog {
             }
             self.expanded.insert(root);
         }
-        Some(())
+        Some(true)
     }
 
     async fn check_member_names(
@@ -421,7 +526,7 @@ impl Catalog {
             }
             Some((stamp, owner.fs().clone(), owner.absolute_path(&path, cx)?))
         })?;
-        let is_cargo = path.path.file_name() == Some("Cargo.toml");
+        let filename = path.path.file_name()?.to_owned();
         let expected = stamp.entry.clone();
         self.bytes += expected.as_ref().map_or(0, |entry| entry.size);
         let active = session.access.guard.source.active.clone();
@@ -459,10 +564,13 @@ impl Catalog {
                     return None;
                 }
                 let text = text.to_string();
-                Some(Some(if is_cargo {
-                    Manifest::Cargo(Arc::new(toml::from_str(&text).ok()?))
-                } else {
-                    Manifest::Npm(Arc::new(serde_json::from_str(&text).ok()?))
+                Some(Some(match filename.as_str() {
+                    "Cargo.toml" => Manifest::Cargo(Arc::new(toml::from_str(&text).ok()?)),
+                    "package.json" => Manifest::Npm(Arc::new(serde_json::from_str(&text).ok()?)),
+                    "tsconfig.json" => Manifest::TypeScript(Arc::new(
+                        settings::parse_json_with_comments(&text).ok()?,
+                    )),
+                    _ => return None,
                 }))
             })
             .await?;
@@ -480,6 +588,10 @@ impl Catalog {
             Some(Manifest::Npm(manifest)) => {
                 self.npm
                     .insert(path.path.as_unix_str().to_owned(), manifest);
+            }
+            Some(Manifest::TypeScript(config)) => {
+                self.configurations
+                    .insert(path.path.as_unix_str().to_owned(), config);
             }
             None => {}
         }

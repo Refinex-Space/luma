@@ -356,13 +356,24 @@ impl Access {
         let mut subscriptions =
             project.observe_trace_document(root, &trust, server.into_iter().collect(), &active, cx);
         let manifests = packages::Watch::default();
-        let filename = match root.path.path.extension() {
-            Some("rs") => Some("Cargo.toml"),
-            Some("ts" | "tsx") => Some("package.json"),
-            _ => None,
-        };
-        if let Some(filename) = filename.filter(|_| server.is_some()) {
-            subscriptions.push(manifests.subscribe(tree, filename, active.clone(), cx));
+        if server.is_some() {
+            let filenames: &'static [&'static str] = match root.path.path.extension() {
+                Some("rs") => &["Cargo.toml"],
+                Some("ts" | "tsx") => &["package.json", "tsconfig.json"],
+                _ => &[],
+            };
+            if !filenames.is_empty() {
+                subscriptions.push(manifests.subscribe(tree, filenames, active.clone(), cx));
+                let active = active.clone();
+                let watched = manifests.clone();
+                subscriptions.push(cx.observe_global::<settings::SettingsStore>(
+                    move |owner, cx| {
+                        if !watched.current(owner, cx) {
+                            active.close();
+                        }
+                    },
+                ));
+            }
         }
         let source = Source {
             owner: cx.weak_entity(),
@@ -765,6 +776,27 @@ impl Scan {
                 })
                 .await?;
             if queries.is_empty() {
+                // A direct override needs no extra type lookup. Its two method
+                // locations still only establish visibility from the caller.
+                if proof.is_empty()
+                    && let Some(java) = session.access.guard.source.java
+                {
+                    let visible = session.project.read_with(cx, |project, cx| {
+                        let path = |document: usize| {
+                            let file = session.buffers.get(document)?.read(cx).file()?;
+                            Some(ProjectPath::from_file(file.as_ref(), cx))
+                        };
+                        Some(project.value_call_visible(
+                            &path(candidate.implementation)?,
+                            &path(candidate.definition.callee)?,
+                            Some(java),
+                            cx,
+                        ))
+                    });
+                    if visible != Some(true) {
+                        return Ok(false);
+                    }
+                }
                 for edge in proof {
                     if !self.type_bindings.contains(&edge) {
                         self.type_bindings.push(edge);
@@ -995,16 +1027,26 @@ impl Scan {
             return None;
         }
         let tree = self.snapshot_for(path, access, project, cx).await?;
-        let size = tree.entry_for_path(&path.path)?.size;
-        if usize::try_from(size).ok()? > BYTES.saturating_sub(self.bytes) {
+        let remaining = BYTES.saturating_sub(self.bytes);
+        let size = usize::try_from(tree.entry_for_path(&path.path)?.size).ok()?;
+        if size > remaining {
             return None;
         }
+        // An incoming reference can fail the import check only after the
+        // caller is read. That read must count even if it is never registered.
+        self.bytes += size;
         let (document, locations) = self
             .collection
             .resolve(&access.guard, &tree, path, vec![target], cx)
             .await?;
         let &(start, end) = locations.first()?;
         let buffer = &document.buffer;
+        let length = buffer.read_with(cx, |buffer, _| buffer.len());
+        if length > remaining {
+            self.bytes = BYTES;
+            return None;
+        }
+        self.bytes += length.saturating_sub(size);
         // A reference response points at a previously unknown caller. Its
         // import can only be checked after reading the allowed caller, but
         // still before exposing any text to the selected language server.
@@ -1023,7 +1065,7 @@ impl Scan {
                     return None;
                 }
                 let source = buffer.read(cx);
-                if source.len() > BYTES.saturating_sub(self.bytes) {
+                if source.len() != length {
                     return None;
                 }
                 let Some(language) = source.language() else {
@@ -1057,7 +1099,6 @@ impl Scan {
                     )
                 });
                 access.guard.source._subscriptions.extend(subscriptions);
-                self.bytes += buffer.read_with(cx, |buffer, _| buffer.len());
                 let index = buffers.len();
                 buffers.push(buffer.clone());
                 self.registrations.push(registration?);

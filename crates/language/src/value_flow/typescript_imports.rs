@@ -142,7 +142,9 @@ impl<'a> Scope<'a> {
         let Some(clause) = statement.child_by_field_name("import_clause") else {
             return;
         };
-        let module = statement.child_by_field_name("source").filter(|module| {
+        let require = clause.kind() == "import_require_clause";
+        let source_node = if require { clause } else { statement };
+        let module = source_node.child_by_field_name("source").filter(|module| {
             !type_only(statement)
                 && module.named_child_count() == 1
                 && module
@@ -167,7 +169,7 @@ impl<'a> Scope<'a> {
                     };
                     (local, None, true)
                 }
-                "identifier" if item.parent() == Some(clause) => (item, None, false),
+                "identifier" if item.parent() == Some(clause) => (item, None, require),
                 _ => continue,
             };
             self.imports
