@@ -31,6 +31,28 @@ function windowMetrics(row, collect) {
     collect("postDrawMs", observed - draw_end);
 }
 
+function interactionMetrics(row, collect) {
+    const trace = row.interaction;
+    if (trace == null) return;
+    assert(trace.undo && trace.unopened_top_result, "Incomplete input or navigation checks");
+    collect("inputDrawMs", trace.input_draw_ms);
+    collect("lookupMs", trace.lookup_ms);
+    collect("lookupToDrawMs", trace.lookup_to_draw_ms);
+    assert(trace.input_draw_ms > 0 && trace.lookup_ms <= trace.lookup_to_draw_ms);
+    if (trace.phases_ms === undefined) return;
+    const phases = trace.phases_ms;
+    const input = ["handle_input", "input_frame", "input_clear"];
+    const jump = ["target_open", "syntax", "resolve", "activate", "select", "redraw", "jump_check", "jump_flush"];
+    for (const name of [...input, "input_flush", "input_check", "undo_draw", "undo_flush", ...jump]) {
+        const metric = name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+        collect(metric + "Ms", phases[name]);
+    }
+    const sum = names => names.reduce((total, name) => total + phases[name], 0);
+    assert(Math.abs(sum(input) - trace.input_draw_ms) < 0.001, "Invalid input timeline");
+    assert(Math.abs(trace.lookup_ms + sum(jump) - trace.lookup_to_draw_ms) < 0.001, "Invalid jump timeline");
+    collect("lookupToFrameMs", trace.lookup_ms + sum(jump.slice(0, -2)));
+}
+
 function load(file) {
     const [input, ...runs] = readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
     const { group, summary, ...environment } = runs.pop();
@@ -73,6 +95,7 @@ function load(file) {
         collect("entryMs", samples.preflight.spawn_ms - samples.preflight.main_ms);
         collect("initializeMs", samples.desktop_initialized.main_ms);
         windowMetrics(row, collect);
+        interactionMetrics(row, collect);
         collect("windowMs", samples.first_scene.main_ms - samples.desktop_initialized.main_ms);
         collect("firstSceneMs", samples.first_scene.main_ms);
         collect("openMs", samples.document_opened.main_ms - samples.first_scene.main_ms);

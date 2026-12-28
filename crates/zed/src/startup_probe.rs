@@ -427,38 +427,54 @@ async fn check_interaction(
     use project::symbol_index::{SymbolQuery, can_navigate};
     use std::{sync::atomic::AtomicBool, time::Instant};
 
-    let input_ms = cx.update_window(window, |_, window, cx| -> Result<f64> {
-        let editor = workspace
-            .read(cx)
-            .active_item_as::<Editor>(cx)
-            .context("Expected the original editor")?;
-        let before = editor.read(cx).text(cx);
-        let offset = editor.update(cx, |editor, cx| {
-            editor
+    let elapsed = |start: Instant, end: Instant| end.duration_since(start).as_secs_f64() * 1000.;
+    let editor = workspace
+        .read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+        .context("Expected the original editor")?;
+    let selection = |cx: &mut AsyncApp| {
+        editor.update(cx, |editor, cx| {
+            let selection = editor
                 .selections
-                .newest::<MultiBufferOffset>(&editor.display_snapshot(cx))
-                .head()
-                .0
-        });
-        let started = Instant::now();
+                .newest::<MultiBufferOffset>(&editor.display_snapshot(cx));
+            selection.start.0..selection.end.0
+        })
+    };
+    let before = editor.read_with(cx, |editor, cx| editor.text(cx));
+    let original = selection(cx);
+    ensure!(original.is_empty(), "Expected a single caret");
+    let offset = original.start;
+    let (input, handled, drawn, cleared) = cx.update_window(window, |_, window, cx| {
+        let input = Instant::now();
         editor.update(cx, |editor, cx| editor.handle_input("x", window, cx));
-        window.draw(cx).clear(cx);
-        let elapsed = started.elapsed().as_secs_f64() * 1000.;
-        let changed = editor.read(cx).text(cx);
-        ensure!(
-            changed.len() == before.len() + 1 && changed.get(offset..offset + 1) == Some("x"),
-            "Text input failed"
-        );
+        let handled = Instant::now();
+        let frame = window.draw(cx);
+        let drawn = Instant::now();
+        frame.clear(cx);
+        (input, handled, drawn, Instant::now())
+    })?;
+    let flushed = Instant::now();
+    let changed = editor.read_with(cx, |editor, cx| editor.text(cx));
+    ensure!(
+        changed.get(..offset) == before.get(..offset)
+            && changed.get(offset..offset + 1) == Some("x")
+            && changed.get(offset + 1..) == before.get(offset..)
+            && selection(cx) == (offset + 1..offset + 1),
+        "Text input or caret mismatch"
+    );
+    let undo = Instant::now();
+    let undone = cx.update_window(window, |_, window, cx| {
         editor
             .focus_handle(cx)
             .dispatch_action(&editor::actions::Undo, window, cx);
         window.draw(cx).clear(cx);
-        ensure!(
-            editor.read(cx).text(cx) == before,
-            "Undo changed the source"
-        );
-        Ok(elapsed)
-    })??;
+        Instant::now()
+    })?;
+    let undo_flushed = Instant::now();
+    ensure!(
+        editor.read_with(cx, |editor, cx| editor.text(cx)) == before && selection(cx) == original,
+        "Undo changed the source or caret"
+    );
+    drop((before, changed));
     cx.update(check_hidden)?;
     let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
     let started = Instant::now();
@@ -483,7 +499,7 @@ async fn check_interaction(
         })
         .await
         .context("Missing indexed class")?;
-    let query_ms = started.elapsed().as_secs_f64() * 1000.;
+    let queried = Instant::now();
     ensure!(
         symbol.name.as_str() == "ProjectPanel"
             && symbol.path.path.as_unix_str() == "crates/project_panel/src/project_panel.rs",
@@ -499,62 +515,86 @@ async fn check_interaction(
             anyhow::Ok(owner.open_buffer(path.clone(), cx))
         })?
         .await?;
+    let opened = Instant::now();
     cx.update(|cx| language::Buffer::ensure_syntax(&buffer, cx));
     buffer
         .read_with(cx, |buffer, _| buffer.parsing_idle())
         .await;
+    let parsed = Instant::now();
     let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
     let version = snapshot.version().clone();
     let range = cx
         .background_spawn(async move { symbol.resolve(&snapshot) })
         .await?
         .context("Stale symbol")?;
-    cx.update_window(window, |_, window, cx| -> Result<()> {
-        ensure!(
-            can_navigate(project.read(cx), &path, false, cx)
-                && buffer.read(cx).version() == version,
-            "Target changed"
-        );
-        let snapshot = buffer.read(cx).as_text_snapshot();
-        let points = snapshot.offset_to_point(range.start)..snapshot.offset_to_point(range.end);
-        let editor = workspace.update(cx, |workspace, cx| {
-            workspace.open_project_item::<Editor>(
-                None,
-                buffer.clone(),
-                true,
-                true,
-                true,
-                false,
-                window,
-                cx,
-            )
-        });
-        editor.update(cx, |editor, cx| {
-            editor.go_to_singleton_buffer_range(points, window, cx)
-        });
-        window.draw(cx).clear(cx);
-        let selection = editor.update(cx, |editor, cx| {
-            editor
-                .selections
-                .newest::<MultiBufferOffset>(&editor.display_snapshot(cx))
-        });
-        ensure!(
-            workspace.read(cx).active_item_as::<Editor>(cx) == Some(editor.clone())
-                && selection.start.0 == range.start
-                && selection.end.0 == range.end
-                && editor.read(cx).text(cx).get(range.clone()) == Some("ProjectPanel"),
-            "Wrong jump location"
-        );
-        Ok(())
-    })??;
-    let jump_ms = started.elapsed().as_secs_f64() * 1000.;
+    let resolved = Instant::now();
+    let (activated, selected, redrawn, checked) =
+        cx.update_window(window, |_, window, cx| -> Result<_> {
+            ensure!(
+                can_navigate(project.read(cx), &path, false, cx)
+                    && buffer.read(cx).version() == version,
+                "Target changed"
+            );
+            let snapshot = buffer.read(cx).as_text_snapshot();
+            let points = snapshot.offset_to_point(range.start)..snapshot.offset_to_point(range.end);
+            let editor = workspace.update(cx, |workspace, cx| {
+                workspace.open_project_item::<Editor>(
+                    None,
+                    buffer.clone(),
+                    true,
+                    true,
+                    true,
+                    false,
+                    window,
+                    cx,
+                )
+            });
+            let activated = Instant::now();
+            editor.update(cx, |editor, cx| {
+                editor.go_to_singleton_buffer_range(points, window, cx)
+            });
+            let selected = Instant::now();
+            window.draw(cx).clear(cx);
+            let redrawn = Instant::now();
+            let selection = editor.update(cx, |editor, cx| {
+                editor
+                    .selections
+                    .newest::<MultiBufferOffset>(&editor.display_snapshot(cx))
+            });
+            ensure!(
+                workspace.read(cx).active_item_as::<Editor>(cx) == Some(editor.clone())
+                    && selection.start.0 == range.start
+                    && selection.end.0 == range.end
+                    && editor.read(cx).text(cx).get(range.clone()) == Some("ProjectPanel"),
+                "Wrong jump location"
+            );
+            Ok((activated, selected, redrawn, Instant::now()))
+        })??;
+    let finished = Instant::now();
     cx.update(check_hidden)?;
     Ok(json!({
-        "input_draw_ms": input_ms,
+        "input_draw_ms": elapsed(input, cleared),
         "undo": true,
         "unopened_top_result": true,
-        "lookup_ms": query_ms,
-        "lookup_to_draw_ms": jump_ms,
+        "lookup_ms": elapsed(started, queried),
+        "lookup_to_draw_ms": elapsed(started, finished),
+        "phases_ms": {
+            "handle_input": elapsed(input, handled),
+            "input_frame": elapsed(handled, drawn),
+            "input_clear": elapsed(drawn, cleared),
+            "input_flush": elapsed(cleared, flushed),
+            "input_check": elapsed(flushed, undo),
+            "undo_draw": elapsed(undo, undone),
+            "undo_flush": elapsed(undone, undo_flushed),
+            "target_open": elapsed(queried, opened),
+            "syntax": elapsed(opened, parsed),
+            "resolve": elapsed(parsed, resolved),
+            "activate": elapsed(resolved, activated),
+            "select": elapsed(activated, selected),
+            "redraw": elapsed(selected, redrawn),
+            "jump_check": elapsed(redrawn, checked),
+            "jump_flush": elapsed(checked, finished)
+        }
     }))
 }
 
