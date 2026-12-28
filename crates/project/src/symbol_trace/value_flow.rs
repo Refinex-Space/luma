@@ -775,28 +775,28 @@ impl Scan {
                     async move { graph::dispatch_type_queries(&snapshots, &candidate, &proof) }
                 })
                 .await?;
-            if queries.is_empty() {
-                // A direct override needs no extra type lookup. Its two method
-                // locations still only establish visibility from the caller.
-                if proof.is_empty()
-                    && let Some(java) = session.access.guard.source.java
-                {
-                    let visible = session.project.read_with(cx, |project, cx| {
-                        let path = |document: usize| {
-                            let file = session.buffers.get(document)?.read(cx).file()?;
-                            Some(ProjectPath::from_file(file.as_ref(), cx))
-                        };
-                        Some(project.value_call_visible(
-                            &path(candidate.implementation)?,
-                            &path(candidate.definition.callee)?,
-                            Some(java),
-                            cx,
-                        ))
-                    });
-                    if visible != Some(true) {
-                        return Ok(false);
-                    }
+            // A parallel generic parent can require its own evidence even
+            // when the direct method pair skips the parent lookup.
+            if queries.direct_parent
+                && let Some(java) = session.access.guard.source.java
+            {
+                let visible = session.project.read_with(cx, |project, cx| {
+                    let path = |document: usize| {
+                        let file = session.buffers.get(document)?.read(cx).file()?;
+                        Some(ProjectPath::from_file(file.as_ref(), cx))
+                    };
+                    Some(project.value_call_visible(
+                        &path(candidate.implementation)?,
+                        &path(candidate.definition.callee)?,
+                        Some(java),
+                        cx,
+                    ))
+                });
+                if visible != Some(true) {
+                    return Ok(false);
                 }
+            }
+            if queries.references.is_empty() {
                 for edge in proof {
                     if !self.type_bindings.contains(&edge) {
                         self.type_bindings.push(edge);
@@ -805,7 +805,7 @@ impl Scan {
                 return Ok(true);
             }
             let previous = visited.len();
-            for (document, range) in queries {
+            for (document, range) in queries.references {
                 let key = (document, range.start, range.end);
                 if !visited.insert(key) {
                     continue;

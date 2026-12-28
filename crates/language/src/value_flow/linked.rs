@@ -314,9 +314,9 @@ pub fn dispatch_type_queries(
     documents: &[BufferSnapshot],
     candidate: &Dispatch,
     type_bindings: &[Binding],
-) -> Result<Vec<(usize, Range<usize>)>> {
+) -> Result<super::DispatchTypeQueries> {
     if type_bindings.len() > hierarchy::MAX_BINDINGS {
-        return Ok(Vec::new());
+        return Ok(super::DispatchTypeQueries::default());
     }
     let indices = dispatch_documents(candidate)
         .into_iter()
@@ -335,7 +335,10 @@ pub fn dispatch_type_queries(
         &mut ReadAnnotations::default(),
         &mut proof,
     );
-    Ok(proof.queries)
+    Ok(super::DispatchTypeQueries {
+        direct_parent: proof.direct_parent,
+        references: proof.queries,
+    })
 }
 
 /// Document zero owns the selected byte offset. Reuse the document order when

@@ -209,6 +209,23 @@ fn data_flow_generic_rust_requires_the_exact_direct_trait_instance(cx: &mut Test
 }
 
 #[gpui::test]
+fn data_flow_direct_parent_requires_visibility_even_with_generic_siblings(cx: &mut TestAppContext) {
+    let caller = "function run(service: Step, amount: number) { return service.apply(amount); }";
+    let root = "export interface Step { apply(input: number): number; }";
+    let leaf = "interface Marker<T> {} export class Leaf implements Step, Marker<Other> { apply(value: number): number { return value; } }";
+    let other = "export class Other {}";
+    let documents = [caller, root, leaf, other].map(|text| document(typescript(), text, cx));
+    let target = candidate(caller, "apply(amount", root, leaf, 2);
+    let binding = type_binding((2, leaf), (3, other), "Other");
+    let pending = dispatch_type_queries(&documents, &target, &[]).expect("first step");
+    assert!(pending.direct_parent);
+    assert_eq!(pending.references, [(2, binding.reference.clone())]);
+    let complete = dispatch_type_queries(&documents, &target, &[binding]).expect("second step");
+    assert!(complete.references.is_empty());
+    assert!(complete.direct_parent);
+}
+
+#[gpui::test]
 fn data_flow_generic_nominal_arguments_require_the_same_document_and_name(cx: &mut TestAppContext) {
     let caller =
         "function run(service: Step<Item>, amount: Item) { return service.apply(amount); }";
@@ -231,7 +248,9 @@ fn data_flow_generic_nominal_arguments_require_the_same_document_and_name(cx: &m
         }
     }
     while !missing.is_empty() {
-        let queries = dispatch_type_queries(&documents, &target, &evidence).expect("queries");
+        let queries = dispatch_type_queries(&documents, &target, &evidence)
+            .expect("queries")
+            .references;
         assert!(!queries.is_empty(), "missing {missing:?}");
         for (document, range) in queries {
             let index = missing
@@ -244,6 +263,7 @@ fn data_flow_generic_nominal_arguments_require_the_same_document_and_name(cx: &m
     assert!(
         dispatch_type_queries(&documents, &target, &evidence)
             .expect("resolved")
+            .references
             .is_empty()
     );
     let check = |bindings: &[Binding], accepted: bool| {
@@ -609,7 +629,7 @@ fn data_flow_dispatch_verifies_cross_document_ancestry_in_both_directions(cx: &m
             document(implementation_language, leaf, cx),
             document(language.clone(), base, cx),
             document(language.clone(), narrow, cx),
-            document(language.clone(), narrow, cx),
+            document(language, narrow, cx),
         ];
         for (call, body, source, from, direction, to) in [
             (0, 2, caller, "amount", Direction::Sinks, "value"),
@@ -660,7 +680,9 @@ fn data_flow_dispatch_verifies_cross_document_ancestry_in_both_directions(cx: &m
             };
             for (given, wanted) in [(0, 2), (2, 3), (3, 4), (4, 4)] {
                 let proof = &evidence[..given];
-                let requests = dispatch_type_queries(&documents, &target, proof).expect("queries");
+                let requests = dispatch_type_queries(&documents, &target, proof)
+                    .expect("queries")
+                    .references;
                 let expected = evidence[given..wanted]
                     .iter()
                     .map(|binding| (binding.caller, binding.reference.clone()))
@@ -739,6 +761,7 @@ fn data_flow_dispatch_diamond_keeps_independent_implementations_and_calls(cx: &m
             assert!(
                 dispatch_type_queries(&documents, &target, &[])
                     .expect("local")
+                    .references
                     .is_empty()
             );
             targets.push(target);
@@ -971,6 +994,7 @@ fn data_flow_dispatch_does_not_guess_lexically_hidden_types_or_supertraits(
     assert!(
         dispatch_type_queries(&documents, &target, &[])
             .expect("Rust")
+            .references
             .is_empty()
     );
     let (trace, _) = trace_with_dispatch(

@@ -83,6 +83,14 @@ pub struct Dispatch {
     pub method: Range<usize>,
 }
 
+#[derive(Default)]
+pub struct DispatchTypeQueries {
+    /// The service resolves the method pair without an explicit type query.
+    /// This edge still requires an implementation-to-declaration access check.
+    pub direct_parent: bool,
+    pub references: Vec<(usize, Range<usize>)>,
+}
+
 /// Type names in the declaration and implementation documents of the same dispatch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DispatchOwners {

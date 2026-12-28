@@ -260,6 +260,7 @@ pub(super) struct Proof<'a> {
     scopes: BTreeMap<usize, Scope<'a>>,
     bindings: BTreeMap<Position, Option<&'a Binding>>,
     pub(super) queries: Vec<(usize, Range<usize>)>,
+    pub(super) direct_parent: bool,
     // A vacant result marks an ancestor of the active path. Completed entries
     // can be shared by both sides of a diamond without revisiting their parents.
     paths: BTreeMap<Position, Option<(Paths, Vec<Type>)>>,
@@ -287,6 +288,7 @@ impl<'a> Proof<'a> {
             scopes: BTreeMap::new(),
             bindings,
             queries: Vec::new(),
+            direct_parent: false,
             paths: BTreeMap::new(),
             substitution: Substitution::default(),
             edges: 0,
@@ -617,6 +619,7 @@ impl<'a> Proof<'a> {
         } else {
             None
         };
+        self.direct_parent = direct.is_some();
         let receiver =
             self.resolve(binding.caller, annotation.name, direct.map(|_| declaration))?;
         if receiver.is_none() {

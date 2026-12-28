@@ -41,7 +41,7 @@ impl<'a> Reference<'a> {
                 list.kind() != "type_arguments"
                     || list.has_error()
                     || list.named_child_count() == 0
-                    || list.named_child_count() as usize > MAX_ARGUMENTS
+                    || list.named_child_count() > MAX_ARGUMENTS
             })
         {
             return None;
@@ -67,7 +67,7 @@ pub(super) fn parameters(
     let Some(list) = owner.child_by_field_name("type_parameters") else {
         return Some(Vec::new());
     };
-    if list.has_error() || list.named_child_count() as usize > MAX_ARGUMENTS {
+    if list.has_error() || list.named_child_count() > MAX_ARGUMENTS {
         return None;
     }
     let mut parameters = Vec::new();
