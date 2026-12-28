@@ -516,6 +516,64 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn declarations_are_shared_only_in_one_syntax_generation(cx: &mut gpui::TestAppContext) {
+        use std::sync::Arc;
+        let path = Path::new("worker.rs");
+        let buffer =
+            cx.new(|cx| Buffer::local("struct Before;", cx).with_language(rust_lang(), cx));
+        cx.executor().run_until_parked();
+        let before = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let names = before.shared_declarations(path).expect("first lookup");
+        let again = buffer
+            .read_with(cx, |buffer, _| buffer.snapshot().shared_declarations(path))
+            .expect("next picker");
+        assert!(Arc::ptr_eq(&names, &again));
+        assert_eq!(names.first().expect("before").name, "Before");
+        buffer.update(cx, |buffer, cx| {
+            buffer.set_sync_parse_timeout(None);
+            buffer.set_text("struct During;", cx);
+            let pending = buffer
+                .snapshot()
+                .shared_declarations(path)
+                .expect("during parse");
+            assert_eq!(pending.first().expect("during").name, "During");
+        });
+        cx.executor().run_until_parked();
+        buffer.update(cx, |buffer, cx| {
+            let current = buffer
+                .snapshot()
+                .shared_declarations(path)
+                .expect("after parse");
+            assert!(!Arc::ptr_eq(&names, &current));
+            assert_eq!(current.first().expect("after").name, "During");
+            buffer.set_language(None, cx);
+            assert!(
+                buffer
+                    .snapshot()
+                    .shared_declarations(path)
+                    .expect("plain text")
+                    .is_empty()
+            );
+            buffer.set_text("class Item {}", cx);
+            let snapshot = buffer.snapshot();
+            assert!(
+                snapshot
+                    .shared_declarations(path)
+                    .expect("no grammar")
+                    .is_empty()
+            );
+            let java = snapshot
+                .shared_declarations(Path::new("Item.java"))
+                .expect("Java fallback");
+            assert_eq!(java.first().expect("class").name, "Item");
+        });
+        assert!(Arc::ptr_eq(
+            &names,
+            &before.shared_declarations(path).expect("old reader")
+        ));
+    }
+
+    #[gpui::test]
     async fn buffer_declarations_match_current_text_during_and_after_a_reparse(
         cx: &mut gpui::TestAppContext,
     ) {

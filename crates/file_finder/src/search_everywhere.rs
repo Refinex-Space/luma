@@ -714,6 +714,8 @@ impl SearchEverywhere {
                         }
                     }
                     Target::Indexed(symbol) => {
+                        #[cfg(test)]
+                        tests::jump_step("dispatch");
                         let project =
                             workspace.read_with(cx, |workspace, _| workspace.project().clone());
                         let (buffer, location) =
@@ -804,8 +806,12 @@ fn open_buffer(
     let pane = split.then(|| workspace.adjacent_pane(window, cx));
     let editor =
         workspace.open_project_item::<Editor>(pane, buffer, true, true, true, false, window, cx);
+    #[cfg(test)]
+    tests::jump_step("activate");
     editor.update(cx, |editor, cx| {
         editor.go_to_singleton_buffer_range(range, window, cx);
+        #[cfg(test)]
+        tests::jump_step("select");
     });
 }
 
@@ -828,9 +834,14 @@ async fn resolve_indexed(
             anyhow::Ok(project.open_buffer(symbol.path.clone(), cx))
         })?
         .await?;
+    #[cfg(test)]
+    tests::jump_step("open");
+    cx.update(|_, cx| Buffer::ensure_syntax(&buffer, cx))?;
     buffer
         .read_with(cx, |buffer, _| buffer.parsing_idle())
         .await;
+    #[cfg(test)]
+    tests::jump_step("parse");
     let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
     let version = snapshot.version().clone();
     let path = symbol.path.clone();
@@ -838,6 +849,8 @@ async fn resolve_indexed(
         .background_spawn(async move { symbol.resolve(&snapshot) })
         .await?
         .ok_or_else(|| anyhow::anyhow!("{stale}"))?;
+    #[cfg(test)]
+    tests::jump_step("resolve");
     let anchor_range = buffer.read_with(cx, |buffer, cx| {
         anyhow::ensure!(
             buffer.version() == version

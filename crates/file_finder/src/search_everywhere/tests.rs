@@ -581,6 +581,25 @@ async fn unopened_declarations_are_searchable_without_a_server(cx: &mut TestAppC
     });
 }
 
+thread_local! {
+    static JUMP: std::cell::RefCell<Option<Jump>> = const { std::cell::RefCell::new(None) };
+}
+
+struct Jump {
+    last: std::time::Instant,
+    steps: Vec<(&'static str, Duration)>,
+}
+
+pub(super) fn jump_step(phase: &'static str) {
+    JUMP.with_borrow_mut(|slot| {
+        if let Some(jump) = slot {
+            let now = std::time::Instant::now();
+            jump.steps.push((phase, now - jump.last));
+            jump.last = now;
+        }
+    });
+}
+
 #[gpui::test]
 #[ignore = "requires an isolated Luma source snapshot"]
 async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
@@ -594,7 +613,12 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
                 .join("crates/file_finder/src/search_everywhere.rs")
                 .is_file()
     );
+    let process = Instant::now();
     let _state = crate::file_finder_tests::init_test(cx);
+    eprintln!(
+        "STAGE init_ms={:.3}",
+        process.elapsed().as_secs_f64() * 1000.
+    );
     let cache = std::env::var_os("LUMA_SYMBOL_BENCH_CACHE").map(PathBuf::from);
     cx.update(|cx| {
         register_search(
@@ -627,9 +651,14 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
             started.elapsed().as_secs_f64() * 1000.
         );
     });
+    let window_start = Instant::now();
     let (multi, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    eprintln!(
+        "STAGE window_ms={:.3}",
+        window_start.elapsed().as_secs_f64() * 1000.
+    );
     let started = Instant::now();
     cx.dispatch_action(search::FindClass);
     let picker = modal(&workspace, cx);
@@ -638,7 +667,7 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
     let _matches = cx.cx.update(|cx| {
         cx.observe(&picker, move |picker, cx| {
             let modal = picker.read(cx);
-            if !matched && modal.hits.iter().any(|hit| hit.title == "BufferSearchBar") {
+            if !matched && modal.hits.iter().any(|hit| matches!(&hit.target,Target::Indexed(symbol) if symbol.name=="BufferSearchBar" && symbol.path.path.as_unix_str()=="crates/search/src/buffer_search.rs")) {
                 eprintln!(
                     "SYMBOL first_target_ms={:.2} building={}",
                     started.elapsed().as_secs_f64() * 1000.,
@@ -648,8 +677,8 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
             }
         })
     });
-    cx.simulate_input("BSB");
     let mut first = true;
+    let mut published = false;
     let _subscription = picker.update(cx, |_, cx| {
         cx.observe(&index, move |_, index, cx| {
             let progress = index.read(cx).progress();
@@ -661,8 +690,20 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
                 );
                 first = false;
             }
+            if !published
+                && progress.total > 0
+                && progress.parsed + progress.reused == progress.total
+            {
+                eprintln!(
+                    "SYMBOL published_ms={:.3} building={}",
+                    started.elapsed().as_secs_f64() * 1000.,
+                    progress.building
+                );
+                published = true;
+            }
         })
     });
+    cx.simulate_input("BSB");
     settle(cx);
     let progress = index.read_with(cx, |index, _| index.progress());
     eprintln!("SYMBOL index={progress:?}");
@@ -671,9 +712,13 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
         "SYMBOL initial={:.2}ms",
         started.elapsed().as_secs_f64() * 1000.
     );
+    eprintln!(
+        "STAGE ready_ms={:.3}",
+        process.elapsed().as_secs_f64() * 1000.
+    );
     let project_search = "crates/search/src/project_search.rs";
     let find_dialog = "crates/search/src/find_in_files.rs";
-    let queries = [
+    let mut queries = vec![
         (
             Tab::Classes,
             "BSB",
@@ -701,7 +746,15 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
         ),
         (Tab::Classes, "PSV", "ProjectSearchView", project_search),
     ];
-    for (tab, query, expected, path) in queries {
+    if root.join("intellij-community").is_dir() {
+        queries.push((
+            Tab::Classes,
+            "com.intellij.psi.PsiElement",
+            "PsiElement",
+            "intellij-community/platform/core-api/src/com/intellij/psi/PsiElement.java",
+        ));
+    }
+    for &(tab, query, expected, path) in &queries {
         for round in 0..3 {
             let tick = Instant::now();
             picker.update_in(cx, |picker, window, cx| {
@@ -721,13 +774,26 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
                     tick.elapsed().as_secs_f64() * 1000., picker.hits.len());
                 assert!(!picker.search.pending(), "query still pending: {query}");
                 assert_eq!(open, 0);
-                assert_eq!(rank, Some(1), "{query}");
+                assert_eq!(rank, Some(1), "{query}, leading names: {:?}", picker.hits.iter().take(6).map(|hit| &hit.title).collect::<Vec<_>>());
             });
         }
     }
     // Finish the unopened-file measurements before any navigation creates a buffer.
     drop(picker);
-    for (ordinal, (tab, query, expected, path)) in queries.into_iter().rev().enumerate() {
+    let rounds = std::env::var("LUMA_JUMP_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 20);
+    for (ordinal, (tab, query, expected, path)) in queries
+        .iter()
+        .copied()
+        .rev()
+        .cycle()
+        .take(queries.len() * rounds)
+        .enumerate()
+    {
+        let preparing = Instant::now();
         if ordinal != 0 {
             if tab == Tab::Classes {
                 cx.dispatch_action(search::FindClass);
@@ -741,9 +807,36 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
             });
             settle(cx);
         }
+        let preparing_ms = preparing.elapsed().as_secs_f64() * 1000.;
+        let (resident, existing, bytes) = workspace.read_with(cx, |workspace, cx| {
+            let project = project.read(cx);
+            let path = project
+                .find_project_path(root.join(path), cx)
+                .expect("benchmark path");
+            let buffer = project.get_open_buffer(&path, cx);
+            let existing = buffer.as_ref().is_some_and(|buffer| {
+                workspace
+                    .items_of_type::<Editor>(cx)
+                    .any(|editor| editor.read(cx).active_buffer(cx).as_ref() == Some(buffer))
+            });
+            (
+                buffer.is_some(),
+                existing,
+                project
+                    .entry_for_path(&path, cx)
+                    .expect("benchmark entry")
+                    .size,
+            )
+        });
         let jump = Instant::now();
+        JUMP.set(Some(Jump {
+            last: jump,
+            steps: Vec::with_capacity(6),
+        }));
         cx.dispatch_action(menu::Confirm);
         settle(cx);
+        jump_step("drain");
+        let stages = JUMP.take().expect("collect navigation stages");
         let editor = workspace.read_with(cx, |workspace, cx| {
             let selected = workspace.active_project_path(cx).expect("selected file");
             assert_eq!(selected.path.as_unix_str(), path);
@@ -759,9 +852,20 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
                 .collect();
             assert_eq!(selected, expected);
         });
+        let elapsed = jump.elapsed().as_secs_f64() * 1000.;
+        let stages = stages
+            .steps
+            .iter()
+            .map(|(name, duration)| format!("{name}_ms={:.3}", duration.as_secs_f64() * 1000.))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            stages.contains("select_ms="),
+            "expected an indexed jump: {stages}"
+        );
         eprintln!(
-            "SYMBOL jump_ms={:.2} query={query} path={path}",
-            jump.elapsed().as_secs_f64() * 1000.
+            "SYMBOL jump_ms={elapsed:.3} query={query} path={path} round={} resident={resident} editor={existing} bytes={bytes} prepare_ms={preparing_ms:.3} {stages}",
+            ordinal / queries.len()
         );
     }
     cx.background_executor.forbid_parking();
@@ -832,6 +936,36 @@ async fn index_handles_short_names_and_qualified_members_without_opening_files(
                 .collect::<String>(),
             "invalidate"
         );
+    });
+}
+
+#[gpui::test]
+async fn complete_capital_initials_beat_partial_prefixes_in_class_search(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    let fs = workspace.read_with(cx, |workspace, cx| {
+        workspace.project().read(cx).fs().as_fake()
+    });
+    fs.insert_file(
+        path!("/workspace/src/names.rs"),
+        b"struct BsbOption; struct BufferSearchBar; struct BufferSearchBarFactory;".to_vec(),
+    )
+    .await;
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("BSB");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    picker.read_with(cx, |picker, _| {
+        assert_eq!(picker.hits.len(), 3);
+        assert_eq!(
+            picker.hits.first().expect("initials").title,
+            "BufferSearchBar"
+        );
+    });
+    fs.insert_file(path!("/workspace/src/exact.rs"), b"struct BSB;".to_vec())
+        .await;
+    settle(cx);
+    picker.read_with(cx, |picker, _| {
+        assert_eq!(picker.hits.first().expect("exact").title, "BSB");
     });
 }
 

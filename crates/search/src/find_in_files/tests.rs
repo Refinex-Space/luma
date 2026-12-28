@@ -174,8 +174,21 @@ async fn benchmark_luma_find_replace(cx: &mut TestAppContext) {
                 dialog.results.hits.len()
             );
         });
-        let files = buffers(&dialog, &cx);
-        let original = contents(&files, &cx);
+        // Results already own the immutable pre-edit snapshots. Keeping a
+        // second String per source would inflate both replace and undo RSS.
+        let verify = |cx: &VisualTestContext, changed: bool| {
+            dialog.read_with(cx, |dialog, cx| {
+                for file in &dialog.results.files {
+                    let original = file.snapshot.text();
+                    let expected = if changed {
+                        original.replace(query, replacement)
+                    } else {
+                        original
+                    };
+                    assert!(file.buffer.read(cx).text() == expected);
+                }
+            });
+        };
         if replace_all {
             run(&dialog, Operation::All, &mut cx);
             assert!(dialog.read_with(&cx, |dialog, _| dialog.confirming));
@@ -187,10 +200,8 @@ async fn benchmark_luma_find_replace(cx: &mut TestAppContext) {
             dialog.read_with(&cx, |dialog, _| {
                 assert!(dialog.error.is_none(), "{:?}", dialog.error)
             });
-            for (buffer, source) in files.iter().zip(&original) {
-                let expected = source.replace(query, replacement);
-                assert!(buffer.read_with(&cx, |buffer, _| buffer.text() == expected));
-            }
+            verify(&cx, true);
+            eprintln!("STAGE checked_edit");
             let editor = workspace
                 .read_with(&cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
                 .expect("undoable editor");
@@ -200,7 +211,8 @@ async fn benchmark_luma_find_replace(cx: &mut TestAppContext) {
             });
             settle(&mut cx);
             eprintln!("undo {:?}", start.elapsed());
-            assert!(contents(&files, &cx) == original);
+            verify(&cx, false);
+            eprintln!("STAGE checked_undo");
         } else {
             workspace.update_in(&mut cx, |workspace, window, cx| {
                 workspace.hide_modal(window, cx)
@@ -208,6 +220,7 @@ async fn benchmark_luma_find_replace(cx: &mut TestAppContext) {
         }
         let expected = paths
             .iter()
+            .filter(|path| path.extension() == Some("rs"))
             .filter_map(|path| {
                 let source =
                     std::fs::read_to_string(root.join(path.as_unix_str())).expect("read source");
@@ -219,7 +232,8 @@ async fn benchmark_luma_find_replace(cx: &mut TestAppContext) {
             assert!(!expected.is_empty());
             assert_eq!(dialog.results.files.len(), expected.len());
             assert_eq!(dialog.results.hits.len(), expected.values().sum::<usize>());
-            for (file, source) in dialog.results.files.iter().zip(&original) {
+            for file in &dialog.results.files {
+                let source = file.snapshot.text();
                 assert_eq!(
                     expected.get(&file.key.path),
                     Some(&source.matches(query).count())
@@ -227,7 +241,7 @@ async fn benchmark_luma_find_replace(cx: &mut TestAppContext) {
                 assert!(
                     std::fs::read_to_string(root.join(file.key.path.as_unix_str()))
                         .expect("read source")
-                        == *source
+                        == source
                 );
             }
         });

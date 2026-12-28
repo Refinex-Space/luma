@@ -155,7 +155,10 @@ pub struct TreeSitterData {
     chunks: RowChunks,
     brackets_by_chunks: Mutex<HashMap<RowChunkId, Vec<BracketMatch>>>,
     highlights_by_chunks: ChunkHighlightCache,
+    declarations: std::sync::OnceLock<DeclarationSnapshot>,
 }
+
+type DeclarationSnapshot = (PathBuf, Arc<[crate::Declaration]>);
 
 pub(crate) const MAX_ROWS_IN_A_CHUNK: u32 = 50;
 pub(crate) const MAX_BYTES_TO_HIGHLIGHT_IN_A_CHUNK: usize = 4 * MAX_BYTES_TO_QUERY;
@@ -165,6 +168,7 @@ impl TreeSitterData {
         self.chunks = RowChunks::new(snapshot, MAX_ROWS_IN_A_CHUNK);
         self.brackets_by_chunks.get_mut().clear();
         self.highlights_by_chunks.clear();
+        self.declarations.take();
     }
 
     fn new(snapshot: &text::BufferSnapshot) -> Self {
@@ -172,6 +176,7 @@ impl TreeSitterData {
             chunks: RowChunks::new(snapshot, MAX_ROWS_IN_A_CHUNK),
             brackets_by_chunks: Mutex::new(HashMap::default()),
             highlights_by_chunks: ChunkHighlightCache::default(),
+            declarations: Default::default(),
         }
     }
 
@@ -3676,6 +3681,27 @@ impl Deref for Buffer {
 }
 
 impl BufferSnapshot {
+    /// Pickers are short-lived, but their queries often share a syntax generation.
+    /// Keep only names and ranges here. The path selects the fallback grammar
+    /// and can change without an edit when a file is renamed.
+    pub fn shared_declarations(&self, path: &std::path::Path) -> Result<Arc<[crate::Declaration]>> {
+        let slot = &self.tree_sitter_data.declarations;
+        if let Some((cached, items)) = slot.get()
+            && cached == path
+        {
+            return Ok(items.clone());
+        }
+        let items: Arc<[_]> = crate::buffer_declarations(self, path)?.into();
+        // A concurrent picker may have finished first. Neither the foreground
+        // thread nor a cancelled query should wait for another worker's parse.
+        let (cached, shared) = slot.get_or_init(|| (path.to_owned(), items.clone()));
+        Ok(if cached == path {
+            shared.clone()
+        } else {
+            items
+        })
+    }
+
     /// Returns [`IndentSize`] for a given line that respects user settings and
     /// language preferences.
     pub fn indent_size_for_line(&self, row: u32) -> IndentSize {
