@@ -5957,15 +5957,34 @@ impl LspStore {
         cx: &mut Context<Self>,
     ) {
         match event {
-            language::BufferEvent::Edited { .. } => {
-                self.on_buffer_edited(buffer, cx);
-            }
-
-            language::BufferEvent::Operation {
+            language::BufferEvent::Edited { .. }
+            | language::BufferEvent::Operation {
                 operation: language::Operation::UpdateLineEnding { .. },
                 ..
             } => {
-                self.on_buffer_edited(buffer, cx);
+                let buffer_id = buffer.read(cx).remote_id();
+                if self.as_local().is_some_and(|local| {
+                    local.value_trace_buffers.contains_key(&buffer_id)
+                        && !local.registered_buffers.contains_key(&buffer_id)
+                }) {
+                    // An earlier edit event can see text written after a queued
+                    // revocation. Drain those events before syncing a trace-only file.
+                    let store = cx.weak_entity();
+                    let version = buffer.read(cx).version();
+                    cx.defer(move |cx| {
+                        if let Some(store) = store.upgrade()
+                            && buffer.read(cx).version() == version
+                            && store
+                                .read(cx)
+                                .as_local()
+                                .is_some_and(|local| local.has_buffer_registration(buffer_id))
+                        {
+                            store.update(cx, |store, cx| store.on_buffer_edited(buffer, cx));
+                        }
+                    });
+                } else {
+                    self.on_buffer_edited(buffer, cx);
+                }
             }
 
             language::BufferEvent::Saved => {

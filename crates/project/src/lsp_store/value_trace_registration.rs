@@ -311,6 +311,17 @@ async fn value_trace_registration_revocation_detaches_held_traces_but_keeps_edit
     let trust = cx.update(|cx| TrustedWorktrees::try_get_global(cx).expect("trust"));
 
     cx.update(|cx| {
+        // This earlier edit queues a callback that will read the final buffer,
+        // including the edit made after revocation, before Restricted is delivered.
+        target.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "// queued\n")], None, cx)
+        });
+        assert!(
+            store
+                .read(cx)
+                .current_document_version(target.read(cx), server)
+                .is_none()
+        );
         trust.update(cx, |trust, cx| {
             trust.restrict(worktrees.downgrade(), paths.clone(), cx)
         });
