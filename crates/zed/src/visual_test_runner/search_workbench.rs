@@ -382,6 +382,24 @@ pub(super) fn preview(
         .read_with(cx, |workspace, cx| workspace.active_project_path(cx))
         .context("No active Rust file")?
         .worktree_id;
+    if cx.read(|cx| trusted_worktrees::TrustedWorktrees::has_restricted_worktrees(&store, cx)) {
+        cx.dispatch_action(
+            handle.into(),
+            zed_actions::search::OpenFindInFiles {
+                query: "self.available < $limit:identifier$".to_owned(),
+                context: zed_actions::search::FindContext::Structural,
+                replacement: Some("$limit$ > self.available".to_owned()),
+                ..Default::default()
+            },
+        );
+        press("alt-shift-enter enter", cx);
+        ensure!(
+            modal(cx)?,
+            "Restricted worktree cannot apply structural edits"
+        );
+        shot("01-restricted", cx)?;
+        press("escape", cx);
+    }
     cx.update(|cx| -> Result<()> {
         let trust =
             trusted_worktrees::TrustedWorktrees::try_get_global(cx).context("No worktree trust")?;
@@ -573,6 +591,38 @@ pub(super) fn preview(
             "Closing {name} did not restore the inventory editor"
         );
     }
+    cx.dispatch_action(
+        handle.into(),
+        zed_actions::search::OpenFindInFiles {
+            query: "self.available < $limit:identifier$".to_owned(),
+            context: zed_actions::search::FindContext::Structural,
+            replacement: Some("$limit$ > self.available".to_owned()),
+            ..Default::default()
+        },
+    );
+    shot("01-structural", cx)?;
+    press("alt-shift-enter", cx);
+    shot("01-structural-confirm", cx)?;
+    press("enter", cx);
+    ensure!(!modal(cx)?, "Structural replacement did not finish");
+    let result = workspace
+        .read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+        .context("No structural result")?;
+    ensure!(
+        result.read_with(cx, |editor, cx| editor
+            .text(cx)
+            .contains("quantity > self.available")),
+        "Missing structural substitution"
+    );
+    shot("01-structural-result", cx)?;
+    press("cmd-z", cx);
+    ensure!(
+        result.read_with(cx, |editor, cx| editor
+            .text(cx)
+            .contains("self.available < quantity")),
+        "Missing structural undo"
+    );
+    press("cmd-w", cx);
     press("cmd-t", cx);
     ensure!(
         modal(cx)?,

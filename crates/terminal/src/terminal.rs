@@ -44,7 +44,7 @@ use std::{
     process::ExitStatus,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -963,12 +963,18 @@ impl TerminalMode {
 
     /// Creates a running task terminal with an internally paired completion channel.
     pub fn task(spawned_task: SpawnInTerminal) -> Self {
+        Self::guarded_task(spawned_task, Arc::default())
+    }
+
+    /// A task can lose access while launch is queued on the background executor.
+    pub fn guarded_task(spawned_task: SpawnInTerminal, revoked: Arc<AtomicBool>) -> Self {
         let (completion_tx, completion_rx) = async_channel::bounded(1);
         Self(TerminalModeKind::Task {
             state: TaskState {
                 status: TaskStatus::Running,
                 completion_rx,
                 spawned_task,
+                revoked,
             },
             completion_tx,
         })
@@ -1250,16 +1256,17 @@ impl TerminalBuilder {
                     None => (util::shell::get_system_shell(), Vec::new()),
                 };
                 let subprocess = match spawn_task_subprocess(
-                    program,
-                    args,
+                    (program, args),
                     env.clone(),
                     working_directory.clone(),
                     term.clone(),
                     events_tx,
                     &background_executor,
+                    task.as_ref(),
                 ) {
                     Ok(subprocess) => subprocess,
                     Err(error) => {
+                        check_task_launch(task.as_ref())?;
                         bail!(TerminalError {
                             directory: working_directory,
                             program: shell_params.as_ref().map(|params| params.program.clone()),
@@ -1291,7 +1298,7 @@ impl TerminalBuilder {
                     shell_kind.tty_escape_args(),
                 );
 
-                //Setup the pty...
+                check_task_launch(task.as_ref())?;
                 let pty = match open_pty(&pty_options, TerminalBounds::default(), window_id) {
                     Ok(pty) => pty,
                     Err(error) => {
@@ -1416,6 +1423,9 @@ impl TerminalBuilder {
                 terminal.write_to_pty(b"\x0d");
             }
 
+            // Revocation can race the OS spawn itself. While the builder is
+            // unpublished, dropping this terminal cleans up only its own child.
+            check_task_launch(terminal.task())?;
             Ok(TerminalBuilder {
                 terminal,
                 events_rx,
@@ -1606,7 +1616,16 @@ pub struct TaskState {
     /// Kept private so it can only be paired by [`TerminalMode::task`] with the
     /// sender that reports this task's completion.
     completion_rx: Receiver<Option<ExitStatus>>,
+    revoked: Arc<AtomicBool>,
     pub spawned_task: SpawnInTerminal,
+}
+
+fn check_task_launch(task: Option<&TaskState>) -> Result<()> {
+    anyhow::ensure!(
+        !task.is_some_and(|task| task.revoked.load(Ordering::Acquire)),
+        "Task launch cancelled"
+    );
+    Ok(())
 }
 
 /// A status of the current terminal tab's task.
@@ -3411,13 +3430,13 @@ impl SubprocessHandle {
 /// drives its output into `term`, mirroring what the Alacritty event loop does
 /// for a PTY but without one. Used when [`HeadlessTerminal`] is enabled.
 fn spawn_task_subprocess(
-    program: String,
-    args: Vec<String>,
+    (program, args): (String, Vec<String>),
     env: HashMap<String, String>,
     working_directory: Option<PathBuf>,
     term: Arc<AlacrittyTermLock>,
     events_tx: futures::channel::mpsc::UnboundedSender<PtyEvent>,
     executor: &BackgroundExecutor,
+    task: Option<&TaskState>,
 ) -> Result<SubprocessHandle> {
     use futures::io::AsyncReadExt as _;
     use std::process::Stdio;
@@ -3429,6 +3448,7 @@ fn spawn_task_subprocess(
         command.current_dir(directory);
     }
 
+    check_task_launch(task)?;
     let mut child =
         util::process::Child::spawn(command, Stdio::null(), Stdio::piped(), Stdio::piped())?;
     let stdout = child.stdout.take();
@@ -3941,6 +3961,35 @@ mod tests {
             b"\nthree"
         );
         assert!(!previous_byte_was_cr);
+    }
+
+    #[gpui::test]
+    async fn task_launch_cancelled_while_waiting_for_background_executor(cx: &mut TestAppContext) {
+        for headless in [true, false] {
+            let revoked = Arc::new(AtomicBool::new(false));
+            let task = cx.update(|cx| {
+                cx.set_global(HeadlessTerminal(headless));
+                TerminalBuilder::new(
+                    None,
+                    TerminalMode::guarded_task(SpawnInTerminal::default(), revoked.clone()),
+                    Shell::Program("luma-nonexistent-cancelled-command".into()),
+                    HashMap::default(),
+                    SettingsCursorShape::default(),
+                    AlternateScroll::On,
+                    None,
+                    vec![],
+                    Duration::ZERO,
+                    false,
+                    0,
+                    cx,
+                    vec![],
+                    PathStyle::local(),
+                )
+            });
+            revoked.store(true, Ordering::Release);
+            let error = task.await.err().expect("revoked task started");
+            assert_eq!(error.to_string(), "Task launch cancelled");
+        }
     }
 
     /// Regression test for the agent terminal failing with `Not a tty (os error

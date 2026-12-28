@@ -25,6 +25,12 @@ Luma indexes local source files in the background, including files you have neve
 
 The local index follows the files visible in your project. It skips private files, symbolic links, and files over 8 MiB. It uses supported language outlines and can recognize common Java type and member declarations before the Java extension loads. Trusted local projects can reuse a cache of saved declarations across sessions. Remote projects use open documents and language server results.
 
+### Trace symbol origins
+
+Place the caret on a symbol and run **Trace Symbol Origins**. Review definitions, implementations and references before opening a result. The picker reports any missing sources. A result expires if its document, language server, worktree access or provider changes. Opening the picker does not execute code actions.
+
+Remote tracing requires compatible versions on both ends. Only open buffers shared with that host and carrying matching document versions are eligible. If the host cannot verify them, use **Go to Definition** for ordinary navigation.
+
 ### Trace values through direct calls {#trace-values-inside-a-method}
 
 In a trusted, unshared local project, place the caret on a variable or parameter. Run **Value Sources** to find which assignments can reach it. Use **Value Uses** to follow reads, arguments and returns.
@@ -36,6 +42,14 @@ In a trusted, unshared local project, place the caret on a variable or parameter
 Luma connects an argument to its parameter and the return value to that specific call. In the same local worktree it can follow direct Rust functions, named TypeScript imports and Java static methods when a language server identifies a unique target. For Java, wait for project import to finish. Each step across modules needs a visible dependency in the direction of the call.
 
 If a language server cannot confirm the next step, you can still inspect the local path. **Partial results** can indicate an ambiguous call, dynamic dispatch, recursion, a hidden source file or an analysis limit. After an edit, project reimport or access change, start a new trace.
+
+### Structural search and replace
+
+Open a trusted local source file with a syntax grammar. Choose **Structural Search** or **Structural Replace** in the command palette, or use the context filter in **Find in Files**. The active language determines which syntax tree to use. File masks and the project, directory, open files and current file scopes still apply.
+
+To reverse a comparison in Rust, search for `self.available < $limit:identifier$` and preview `$limit$ > self.available`. The capture keeps the identifier from each match. Repeat a name in the pattern to require the same subtree. Use a fixed identifier in the pattern so Luma can locate candidate files. Text inside a comment or string does not count as a code match.
+
+Verify the replacement preview and exclude any unwanted matches. **Replace all** requires confirmation and creates an undoable editor transaction. Overlapping ranges, unknown captures, invalid syntax, stale results and read-only targets stop the whole change. Run the project's compiler and tests to verify types and behavior.
 
 ## Find and replace in a file
 

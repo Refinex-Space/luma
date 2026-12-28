@@ -1,7 +1,12 @@
 use super::*;
-use crate::maven::{
-    MavenStore,
-    test_run::{TestReport, TestRequest, TestStatus},
+use crate::{
+    Event, File, PathChange, ProjectPath,
+    java_context::TestRelation,
+    java_project::JavaRootKind,
+    maven::{
+        MavenStore,
+        test_run::{TestCase, TestReport, TestRequest, TestStatus},
+    },
 };
 use futures::FutureExt as _;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,12 +29,94 @@ pub enum TestState {
 pub struct JavaTestResult {
     pub tree: WorktreeId,
     pub revision: u64,
+    pub version: JavaSemanticVersion,
+    pub source_revision: u64,
+    pub selectors: Vec<String>,
+    generation: u64,
     pub module: String,
     pub label: String,
     pub spec: TestSpec,
     pub report: TestReport,
     pub failed: Option<TestSpec>,
     pub locations: Vec<Option<(PathBuf, u32)>>,
+    relation: Option<TestRelation>,
+}
+
+impl JavaTestResult {
+    pub fn is_current(&self, project: &Project) -> bool {
+        project.java_runs.generation == self.generation
+            && project.java_runs.current_source_revision
+                == Some(project.java_source_revision(self.tree))
+            && project.java_semantic_state(self.tree, None)
+                == JavaSemanticState::Ready(self.version)
+    }
+}
+
+#[derive(Default)]
+struct TestInputs {
+    roots: BTreeMap<PathBuf, Option<JavaRootKind>>,
+}
+
+impl TestInputs {
+    fn for_module(snapshot: &JavaProjectSnapshot, module: &Path) -> Self {
+        let mut pending = vec![module];
+        let mut seen = BTreeSet::new();
+        let mut inputs = Self::default();
+        while let Some(directory) = pending.pop() {
+            if !seen.insert(directory) {
+                continue;
+            }
+            if let Some(dependencies) = snapshot.graph().dependencies(directory) {
+                pending.extend(dependencies.iter().map(PathBuf::as_path));
+            }
+            if let Some(module) = snapshot.module(directory) {
+                for root in &module.roots {
+                    if let Ok(path) = root.path.strip_prefix(&snapshot.root) {
+                        inputs.roots.insert(
+                            path.to_owned(),
+                            root.generated.is_none().then_some(root.kind),
+                        );
+                    }
+                }
+            }
+        }
+        inputs
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        let kind = path
+            .ancestors()
+            .find_map(|directory| self.roots.get(directory));
+        match kind {
+            Some(Some(JavaRootKind::Resource)) => true,
+            Some(Some(_)) => path
+                .extension()
+                .is_some_and(|extension| extension == "java"),
+            _ => false,
+        }
+    }
+
+    fn changed(
+        &self,
+        project: &Project,
+        tree: WorktreeId,
+        event: &Event,
+        cx: &App,
+    ) -> Option<bool> {
+        match event {
+            Event::BufferEdited { buffer_id, .. } => {
+                let buffer = project.buffer_store().read(cx).get(*buffer_id)?;
+                let file = File::from_dyn(buffer.read(cx).file())?;
+                (file.worktree_id(cx) == tree).then(|| self.contains(&file.path.as_std_path()))
+            }
+            Event::WorktreeUpdatedEntries(id, changes) if *id == tree => {
+                Some(changes.iter().any(|(path, _, change)| {
+                    *change != PathChange::Loaded && self.contains(&path.as_std_path())
+                }))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -37,12 +124,47 @@ pub(crate) struct Runs {
     current: TestState,
     pub(super) owner: Option<(WeakEntity<MavenStore>, u64)>,
     generation: u64,
+    current_source_revision: Option<u64>,
+    _watch_inputs: Option<gpui::Subscription>,
 }
 
 impl Project {
     pub fn java_tests(&self) -> &TestState {
         &self.java_runs.current
     }
+    /// Reports the declaration ranges that led to the selected method, not
+    /// coverage of its branches. An independent run cannot satisfy this check.
+    pub fn java_verified_test_lines(
+        &self,
+        path: &ProjectPath,
+        cx: &App,
+    ) -> Option<Vec<std::ops::Range<u32>>> {
+        let TestState::Finished(result) = self.java_tests() else {
+            return None;
+        };
+        let relation = result.relation.as_ref()?;
+        if !self.is_local()
+            || self.is_shared()
+            || self.is_read_only(cx)
+            || !result.is_current(self)
+            || result.source_revision != relation.source_revision
+            || result.version != relation.version
+            || result.module != relation.module
+            || result.selectors.as_slice() != [relation.selector.as_str()]
+            || result.spec.scope != TestScope::Method
+            || &relation.source != path
+            || result.report.outcome() != crate::maven::test_run::TestOutcome::Passed
+            || !result
+                .report
+                .cases
+                .iter()
+                .any(|case| passed_method(case, &relation.selector))
+        {
+            return None;
+        }
+        Some(vec![relation.lines.clone()])
+    }
+
     pub fn cancel_java_tests(&mut self, cx: &mut Context<Self>) {
         if let Some((maven, id)) = &self.java_runs.owner
             && let Some(maven) = maven.upgrade()
@@ -51,6 +173,13 @@ impl Project {
             cx.defer(move |cx| maven.update(cx, |maven, cx| maven.cancel_java_tests(id, cx)));
         }
     }
+}
+
+fn passed_method(case: &TestCase, selector: &str) -> bool {
+    case.status == TestStatus::Passed
+        && selector.split_once('#').is_some_and(|(class, method)| {
+            case.class == class && case.name.split(['(', '[']).next() == Some(method)
+        })
 }
 
 pub(super) struct TestFork {
@@ -71,9 +200,22 @@ impl JavaCatalog {
         label: String,
         cx: &mut App,
     ) -> Task<Result<()>> {
+        self.run_with_relation(module, spec, label, None, cx)
+    }
+
+    pub fn run_with_relation(
+        &self,
+        module: String,
+        spec: TestSpec,
+        label: String,
+        relation: Option<TestRelation>,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
         let catalog = self.clone();
         cx.spawn(async move |cx| {
-            catalog.start(module, spec, label, false, cx).await?;
+            catalog
+                .start_with_relation(module, spec, label, false, relation, cx)
+                .await?;
             Ok(())
         })
     }
@@ -84,6 +226,19 @@ impl JavaCatalog {
         spec: TestSpec,
         label: String,
         debug: bool,
+        cx: &mut AsyncApp,
+    ) -> Result<Option<TestFork>> {
+        self.start_with_relation(module, spec, label, debug, None, cx)
+            .await
+    }
+
+    async fn start_with_relation(
+        &self,
+        module: String,
+        spec: TestSpec,
+        label: String,
+        debug: bool,
+        relation: Option<TestRelation>,
         cx: &mut AsyncApp,
     ) -> Result<Option<TestFork>> {
         let binding = &self.binding;
@@ -117,13 +272,23 @@ impl JavaCatalog {
         let java = binding.runtime(&module, &label, cx).await?;
         let request = TestRequest {
             module: owner.directory.clone(),
-            selectors,
+            selectors: selectors.clone(),
             integration: spec.integration,
             java: java.clone(),
             debug_port: debug.then_some(0),
         };
         let maven = binding.project.update(cx, |project, cx| {
             binding.check(project, cx)?;
+            if let Some(relation) = &relation {
+                ensure!(
+                    spec.scope == TestScope::Method
+                        && module == relation.module
+                        && selectors.as_slice() == [relation.selector.as_str()]
+                        && binding.version == relation.version
+                        && project.java_source_revision(binding.tree) == relation.source_revision,
+                    "The related test has changed. Analyze the method again"
+                );
+            }
             ensure!(
                 project.java_runs.owner.is_none(),
                 "A Java test run is already active"
@@ -145,15 +310,32 @@ impl JavaCatalog {
         })??;
         let run = maven.update(cx, |store, cx| store.run_java_tests(request, cx))?;
         let id = run.id;
-        let generation = binding.project.update(cx, |project, cx| {
+        let inputs = TestInputs::for_module(&binding.snapshot, &owner.directory);
+        let tree = binding.tree;
+        let (generation, source_revision) = binding.project.update(cx, |project, cx| {
             project.java_runs.generation += 1;
+            let source_revision = project.java_source_revision(tree);
+            project.java_runs.current_source_revision = Some(source_revision);
+            // Ignore compiler output and unrelated modules. Once a selected input
+            // changes, restoring its contents cannot certify this invocation again.
+            project.java_runs._watch_inputs = Some(cx.subscribe_self(move |project, event, cx| {
+                if project.java_runs.current_source_revision.is_some()
+                    && let Some(changed) = inputs.changed(project, tree, event, cx)
+                {
+                    project.java_runs.current_source_revision =
+                        (!changed).then(|| project.java_source_revision(tree));
+                    if changed {
+                        cx.notify();
+                    }
+                }
+            }));
             project.java_runs.owner = Some((maven.downgrade(), id));
             project.java_runs.current = TestState::Running {
                 tree: binding.tree,
                 label: label.clone(),
             };
             cx.notify();
-            project.java_runs.generation
+            (project.java_runs.generation, source_revision)
         })?;
         let (cancel, cancelled) = async_channel::bounded(1);
         let (done, reaped) = async_channel::bounded(1);
@@ -201,10 +383,15 @@ impl JavaCatalog {
                     }
                 }
                 catalog.binding.server(cx)?;
-                let (locations, failed) = map_results(&report, &methods, spec.integration);
+                let (locations, failed) = map_results(&report.cases, &methods, spec.integration);
                 anyhow::Ok(Arc::new(JavaTestResult {
                     tree: catalog.tree,
                     revision: catalog.revision,
+                    version: catalog.binding.version,
+                    source_revision,
+                    selectors,
+                    relation,
+                    generation,
                     module,
                     label,
                     spec,
@@ -245,14 +432,14 @@ impl JavaCatalog {
 
 type Locations = Vec<Option<(PathBuf, u32)>>;
 fn map_results(
-    report: &TestReport,
+    cases: &[TestCase],
     methods: &BTreeMap<String, (TestClass, Vec<TestMethod>)>,
     integration: bool,
 ) -> (Locations, Option<TestSpec>) {
     let mut names = BTreeSet::new();
     let mut complete = true;
-    let mut locations = Vec::with_capacity(report.cases.len());
-    for case in &report.cases {
+    let mut locations = Vec::with_capacity(cases.len());
+    for case in cases {
         let source = methods.get(&case.class);
         let method = source.and_then(|(_, methods)| {
             let name = case.name.split(['(', '[']).next()?;
@@ -286,7 +473,50 @@ fn map_results(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::maven::test_run::TestCase;
+    #[test]
+    fn test_run_invalidation_uses_the_deepest_input_root() {
+        let inputs = TestInputs {
+            roots: BTreeMap::from([
+                ("shop/src".into(), Some(JavaRootKind::Source)),
+                ("shop/src/generated".into(), None),
+                ("shop/resources".into(), Some(JavaRootKind::Resource)),
+                ("policy/src".into(), Some(JavaRootKind::Source)),
+            ]),
+        };
+        for path in [
+            "shop/src/Order.java",
+            "policy/src/Cost.java",
+            "shop/resources/test.yml",
+        ] {
+            assert!(inputs.contains(Path::new(path)), "{path}");
+        }
+        for path in [
+            "shop/target/Order.class",
+            "shop/target/surefire-reports/TEST-order.xml",
+            "shop/src/generated/Bean.java",
+            "other/src/Order.java",
+        ] {
+            assert!(!inputs.contains(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn verified_test_identity_requires_the_exact_passing_method() {
+        let mut case = TestCase {
+            class: "shop.OrderTest".into(),
+            name: "total[1]".into(),
+            status: TestStatus::Passed,
+            duration_ms: 1,
+            message: None,
+            line: None,
+        };
+        assert!(passed_method(&case, "shop.OrderTest#total"));
+        assert!(!passed_method(&case, "other.OrderTest#total"));
+        assert!(!passed_method(&case, "shop.OrderTest#totalPrice"));
+        case.status = TestStatus::Skipped;
+        assert!(!passed_method(&case, "shop.OrderTest#total"));
+    }
+
     #[test]
     fn rerun_and_navigation_only_use_imported_source_identities() {
         let class = TestClass {
@@ -306,22 +536,18 @@ mod tests {
                 }],
             ),
         )]);
-        let mut report = TestReport {
-            success: false,
-            error: None,
-            cases: vec![TestCase {
-                class: class.class,
-                name: "test(String)[1]".into(),
-                status: TestStatus::Failed,
-                line: Some(12),
-                duration_ms: 5,
-                message: None,
-            }],
-        };
-        let (locations, failed) = map_results(&report, &methods, false);
+        let mut cases = vec![TestCase {
+            class: class.class,
+            name: "test(String)[1]".into(),
+            status: TestStatus::Failed,
+            line: Some(12),
+            duration_ms: 5,
+            message: None,
+        }];
+        let (locations, failed) = map_results(&cases, &methods, false);
         assert_eq!(locations, vec![Some((class.path, 12))]);
         assert_eq!(failed.expect("selector").names, ["p.ServiceTest#test"]);
-        report.cases.first_mut().expect("test").name = "test*".into();
-        assert!(map_results(&report, &methods, false).1.is_none());
+        cases.first_mut().expect("test").name = "test*".into();
+        assert!(map_results(&cases, &methods, false).1.is_none());
     }
 }

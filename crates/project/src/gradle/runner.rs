@@ -293,7 +293,7 @@ impl GradleImport {
                 catalog_files.push(catalog);
             }
         }
-        Ok(GradleProject {
+        let model = GradleProject {
             root: self.root,
             tree,
             settings_file: self.settings,
@@ -307,8 +307,11 @@ impl GradleImport {
             jvm_version: report.jvm_version,
             incomplete: report.incomplete,
             modules: report.modules,
+            test_tasks: report.test_tasks,
             origin: self.origin,
-        })
+        };
+        model.check_test_tasks()?;
+        Ok(model)
     }
 
     pub(super) fn recheck(&self, scope: &Scope) -> Result<()> {
@@ -318,7 +321,7 @@ impl GradleImport {
 }
 
 impl Origin {
-    fn recheck(&self, scope: &Scope, root: &Path, executable: &Path) -> Result<()> {
+    pub(super) fn recheck(&self, scope: &Scope, root: &Path, executable: &Path) -> Result<()> {
         ensure!(
             scope.worktree == self.worktree
                 && discover(root, scope)? == root
@@ -376,7 +379,7 @@ pub(super) fn private_directory() -> Result<tempfile::TempDir> {
     Ok(builder.tempdir()?)
 }
 
-fn command(
+pub(super) fn command(
     scope: &Scope,
     root: &Path,
     executable: &Path,
@@ -408,24 +411,39 @@ fn command(
     Ok(command)
 }
 
-pub(super) enum Export {
-    Project,
+pub(super) fn test_script(command: &mut Command, directory: &Path) -> Result<()> {
+    let script = directory.join("testing.gradle");
+    fs::File::create_new(&script)?.write_all(include_bytes!("testing.gradle"))?;
+    let mut property = std::ffi::OsString::from("-PlumaTestDirectory=");
+    property.push(directory);
+    command.arg("-I").arg(script).arg(property);
+    Ok(())
+}
+
+pub(super) enum Export<'a> {
+    Project(&'a mut Vec<TestTask>),
     Processors,
 }
 
 pub(super) async fn export(
     scope: &Scope,
     build: &GradleImport,
-    kind: Export,
+    kind: Export<'_>,
     cancelled: Receiver<()>,
     executor: BackgroundExecutor,
 ) -> Result<Vec<u8>> {
-    let (source, property, task) = match kind {
-        Export::Project => (SCRIPT, "-PlumaGradleReport=", ":lumaGradleModel"),
+    let (source, property, task, bindings) = match kind {
+        Export::Project(bindings) => (
+            SCRIPT,
+            "-PlumaGradleReport=",
+            ":lumaGradleModel",
+            Some(bindings),
+        ),
         Export::Processors => (
             include_str!("../../../../script/java-source-sets.gradle"),
             "-PlumaProcessingReport=",
             ":lumaJavaSourceSets",
+            None,
         ),
     };
     build.recheck(scope)?;
@@ -442,13 +460,26 @@ pub(super) async fn export(
     )?;
     let mut property = std::ffi::OsString::from(property);
     property.push(&output);
-    command.arg("-I").arg(script).arg(property).arg(task);
+    command.arg("-I").arg(script).arg(property);
+    if bindings.is_some() {
+        test_script(&mut command, &directory)?;
+    }
+    command.arg(task);
     execute(command, true, cancelled, executor).await?;
+    if let Some(bindings) = bindings {
+        *bindings = serde_json::from_slice(&report_bytes(&directory.join("test-tasks.json"))?)
+            .ok()
+            .context(stale())?;
+    }
+    report_bytes(&output)
+}
+
+fn report_bytes(output: &Path) -> Result<Vec<u8>> {
     let missing = i18n::t(
         "Gradle returned no usable project model. Check the distribution version and build plugins.",
     );
-    check_file(&output).ok().context(missing)?;
-    let file = fs::File::open(&output).ok().context(missing)?;
+    check_file(output).ok().context(missing)?;
+    let file = fs::File::open(output).ok().context(missing)?;
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file() && metadata.len() <= REPORT_LIMIT as u64,
@@ -466,8 +497,17 @@ pub(super) async fn import(
     cancelled: Receiver<()>,
     executor: BackgroundExecutor,
 ) -> Result<GradleProject> {
-    let bytes = export(&scope, &build, Export::Project, cancelled, executor).await?;
-    let report = Report::parse(&bytes, &build.root)?;
+    let mut bindings = Vec::new();
+    let bytes = export(
+        &scope,
+        &build,
+        Export::Project(&mut bindings),
+        cancelled,
+        executor,
+    )
+    .await?;
+    let mut report = Report::parse(&bytes, &build.root)?;
+    report.test_tasks = bindings;
     build.finish(scope.tree, report, Some(&scope))
 }
 

@@ -28,10 +28,10 @@ fn workspace_test_summary(report: &TestReport) -> String {
             ui::t("Skipped")
         )
     };
-    let state = if report.error.is_some() || !report.success || failed > 0 {
+    let state = if failed > 0 {
         ui::t("Failed")
     } else {
-        ui::t("Reported tests")
+        report.outcome().label()
     };
     format!("IDE · Java · {state}\n{counts}")
 }
@@ -380,6 +380,8 @@ impl ThreadView {
         let tree = project.worktree_for_id(run.tree, cx)?;
         let import = project.java_project(run.tree)?;
         if tree.read(cx).abs_path().as_ref() != root.as_path()
+            || project.is_shared()
+            || !run.is_current(project)
             || import.status() != &JavaImportStatus::Ready
             || import.snapshot()?.revision != run.revision
         {
@@ -817,11 +819,7 @@ mod tests {
     use super::*;
     #[test]
     fn blocks_workspace_report_counts_partial_and_failed_runs_without_leaking_messages() {
-        let mut report = TestReport {
-            success: false,
-            cases: vec![],
-            error: Some("untrusted reason".into()),
-        };
+        let mut report = TestReport::failed_for_test("untrusted reason");
         assert_eq!(
             workspace_test_summary(&report),
             "IDE · Java · Failed\nNo test report"

@@ -1,19 +1,32 @@
-use std::process::ExitStatus;
+use std::{
+    process::ExitStatus,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
 
 use anyhow::Result;
-use collections::HashSet;
-use gpui::{App, AppContext, AsyncWindowContext, Context, Entity, Task, TaskExt, WeakEntity};
+use collections::{HashMap, HashSet};
+use gpui::{
+    App, AppContext, AsyncWindowContext, Context, Entity, EntityId, Global, Subscription, Task,
+    TaskExt, WeakEntity,
+};
 use language::Buffer;
-use project::{TaskSourceKind, WorktreeId, trusted_worktrees::TrustedWorktrees};
+use project::{
+    Project, TaskSourceKind, WorktreeId,
+    trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent},
+};
 use remote::ConnectionState;
 use task::{
     DebugScenario, ResolvedTask, SaveStrategy, SharedTaskContext, SpawnInTerminal, TaskContext,
     TaskHook, TaskTemplate, TaskVariables, VariableName,
 };
 use ui::Window;
-use util::TryFutureExt;
+use util::ResultExt as _;
 
-use crate::{SaveIntent, Toast, Workspace, notifications::NotificationId};
+use crate::{Pane, SaveIntent, Toast, Workspace, notifications::NotificationId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScheduledTaskResult {
@@ -25,7 +38,400 @@ pub enum ScheduledTaskResult {
 
 type TaskCompletionHandler = Box<dyn FnOnce(ScheduledTaskResult, &mut AsyncWindowContext)>;
 
+type AfterStop = Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningTask {
+    pub id: task::TaskId,
+    pub label: String,
+    pub run_id: u64,
+    pub stopping: bool,
+    pub can_stop: bool,
+}
+
+pub trait RunningTaskControl {
+    fn can_stop(&self, cx: &App) -> bool;
+    fn stop(&self, cx: &mut App) -> bool;
+}
+
+#[derive(Clone)]
+pub struct TaskLaunch(Rc<Launch>);
+
+struct Launch {
+    owner: WeakEntity<Workspace>,
+    project: WeakEntity<Project>,
+    store: EntityId,
+    roots: Vec<(WorktreeId, Option<EntityId>)>,
+    revision: Option<(EntityId, u64)>,
+    revoked: Arc<AtomicBool>,
+    _subscriptions: Vec<Subscription>,
+    id: task::TaskId,
+    label: String,
+    run_id: u64,
+}
+
+struct ActiveRun {
+    launch: TaskLaunch,
+    control: Rc<dyn RunningTaskControl>,
+    stopping: bool,
+    after_stop: Option<AfterStop>,
+}
+
+#[derive(Default)]
+struct TaskRuns(HashMap<EntityId, Vec<ActiveRun>>);
+
+impl Global for TaskRuns {}
+
+fn configuration_revision(project: &Project, cx: &App) -> Option<(EntityId, u64)> {
+    let inventory = project.task_store().read(cx).task_inventory()?;
+    Some((
+        inventory.entity_id(),
+        inventory.read(cx).configuration_revision(),
+    ))
+}
+
+impl TaskLaunch {
+    fn revoke(flag: &Arc<AtomicBool>, cx: &mut Context<Workspace>) {
+        flag.store(true, Ordering::Release);
+        let key = cx.entity_id();
+        let control = cx
+            .default_global::<TaskRuns>()
+            .0
+            .get_mut(&key)
+            .and_then(|runs| {
+                let run = runs
+                    .iter_mut()
+                    .find(|run| Arc::ptr_eq(&run.launch.0.revoked, flag))?;
+                run.after_stop = None;
+                (!run.stopping).then(|| run.control.clone())
+            });
+        if let Some(control) = control
+            && control.can_stop(cx)
+            && control.stop(cx)
+            && let Some(run) = cx
+                .default_global::<TaskRuns>()
+                .0
+                .get_mut(&key)
+                .and_then(|runs| {
+                    runs.iter_mut()
+                        .find(|run| Arc::ptr_eq(&run.launch.0.revoked, flag))
+                })
+        {
+            run.stopping = true;
+        }
+        cx.notify();
+    }
+
+    pub fn cancellation_flag(&self) -> Arc<AtomicBool> {
+        self.0.revoked.clone()
+    }
+
+    fn new(
+        workspace: &Workspace,
+        source: &TaskSourceKind,
+        task: &ResolvedTask,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let project = workspace.project().clone();
+        let owner = cx.weak_entity();
+        let mut ids = HashSet::default();
+        if let TaskSourceKind::Worktree { id, .. } = source {
+            ids.insert(*id);
+        }
+        let current = project.read(cx);
+        if let Some(cwd) = &task.resolved.cwd {
+            for tree in current.visible_worktrees(cx) {
+                if cwd.starts_with(tree.read(cx).abs_path()) {
+                    ids.insert(tree.read(cx).id());
+                }
+            }
+        }
+        if ids.is_empty()
+            && let Some(path) = workspace
+                .active_item(cx)
+                .and_then(|item| item.project_path(cx))
+        {
+            ids.insert(path.worktree_id);
+        }
+        if ids.is_empty() {
+            ids.extend(current.visible_worktrees(cx).map(|tree| tree.read(cx).id()));
+        }
+        let roots = ids
+            .iter()
+            .copied()
+            .map(|id| {
+                (
+                    id,
+                    current.worktree_for_id(id, cx).map(|tree| tree.entity_id()),
+                )
+            })
+            .collect();
+        let revision = configuration_revision(current, cx);
+        let store = current.worktree_store().entity_id();
+        let revoked = Arc::new(AtomicBool::new(false));
+        let mut subscriptions = Vec::new();
+        if let Some(trust) = TrustedWorktrees::try_get_global(cx) {
+            let revoked = revoked.clone();
+            let ids = ids.clone();
+            subscriptions.push(cx.subscribe(&trust, move |_, _, event, cx| {
+                if let TrustedWorktreesEvent::Restricted(owner, paths) = event
+                    && owner.entity_id() == store
+                    && (paths.is_empty()
+                        || ids
+                            .iter()
+                            .any(|tree| paths.contains(&PathTrust::Worktree(*tree))))
+                {
+                    Self::revoke(&revoked, cx);
+                }
+            }));
+        }
+        subscriptions.push(cx.subscribe(&project, {
+            let revoked = revoked.clone();
+            move |_, _, event, cx| {
+                if matches!(
+                    event,
+                    project::Event::RemoteIdChanged(_) | project::Event::Closed
+                ) || matches!(event, project::Event::WorktreeRemoved(tree) if ids.contains(tree))
+                {
+                    Self::revoke(&revoked, cx);
+                }
+            }
+        }));
+        let key = owner.entity_id();
+        subscriptions.push(cx.on_release({
+            let revoked = revoked.clone();
+            move |_, cx| {
+                revoked.store(true, Ordering::Release);
+                cx.default_global::<TaskRuns>().0.remove(&key);
+            }
+        }));
+        Self(Rc::new(Launch {
+            owner,
+            project: project.downgrade(),
+            store,
+            roots,
+            revision,
+            revoked,
+            _subscriptions: subscriptions,
+            id: task.id.clone(),
+            label: task.display_label().to_owned(),
+            run_id: NEXT.fetch_add(1, Ordering::Relaxed),
+        }))
+    }
+
+    fn valid_owner(&self, project: &Project, cx: &App) -> bool {
+        !self.0.revoked.load(Ordering::Acquire)
+            && self.0.owner.upgrade().is_some()
+            && project.worktree_store().entity_id() == self.0.store
+            && !project.is_shared()
+            && !project.is_via_collab()
+            && !project.is_disconnected(cx)
+            && self.0.roots.iter().all(|(id, original)| {
+                original.is_some()
+                    && project
+                        .worktree_for_id(*id, cx)
+                        .map(|tree| tree.entity_id())
+                        == *original
+            })
+    }
+
+    fn authorized(&self, project: &Project, cx: &mut App) -> bool {
+        if !self.valid_owner(project, cx) {
+            return false;
+        }
+        if !project.is_local() || self.0.roots.is_empty() {
+            return true;
+        }
+        let store = project.worktree_store();
+        TrustedWorktrees::try_get_global(cx).is_some_and(|trust| {
+            trust.update(cx, |trust, cx| {
+                self.0
+                    .roots
+                    .iter()
+                    .all(|(tree, _)| trust.can_trust(&store, *tree, cx))
+            })
+        })
+    }
+
+    /// Recheck after a deferred terminal allocation as well as after saving.
+    pub fn permits(&self, project: &Project, cx: &mut App) -> bool {
+        self.authorized(project, cx) && self.0.revision == configuration_revision(project, cx)
+    }
+
+    pub fn started(&self, control: impl RunningTaskControl + 'static, cx: &mut App) {
+        // The terminal may have been created between the last background
+        // check and registration. Only this launch's exact handle is eligible.
+        if self.0.revoked.load(Ordering::Acquire) {
+            if control.can_stop(cx) {
+                control.stop(cx);
+            }
+            return;
+        }
+        let Some(project) = self.0.project.upgrade() else {
+            return;
+        };
+        if !project.read(cx).is_local()
+            || !self.valid_owner(project.read(cx), cx)
+            || !control.can_stop(cx)
+        {
+            return;
+        }
+        let key = self.0.owner.entity_id();
+        let active = cx.default_global::<TaskRuns>().0.entry(key).or_default();
+        if active
+            .iter()
+            .any(|run| run.launch.0.run_id == self.0.run_id)
+        {
+            return;
+        }
+        active.push(ActiveRun {
+            launch: self.clone(),
+            control: Rc::new(control),
+            stopping: false,
+            after_stop: None,
+        });
+        cx.notify(key);
+    }
+}
+
+fn current_template(
+    project: &Project,
+    source: &TaskSourceKind,
+    task: &ResolvedTask,
+    cx: &App,
+) -> Task<bool> {
+    let tree = match source {
+        TaskSourceKind::Worktree { id, .. } => Some(*id),
+        TaskSourceKind::AbsPath { .. } => None,
+        _ => return Task::ready(true),
+    };
+    let Some(inventory) = project.task_store().read(cx).task_inventory() else {
+        return Task::ready(false);
+    };
+    let templates = inventory.read(cx).list_tasks(None, None, tree, cx);
+    let expected = (source.clone(), task.original_task().clone());
+    cx.background_spawn(async move { templates.await.contains(&expected) })
+}
+
 impl Workspace {
+    fn active_run<'a>(&self, cx: &'a App) -> Option<&'a ActiveRun> {
+        cx.try_global::<TaskRuns>()?
+            .0
+            .get(&self.weak_self.entity_id())?
+            .last()
+    }
+
+    pub fn running_task(&self, cx: &App) -> Option<RunningTask> {
+        let run = self.active_run(cx)?;
+        Some(RunningTask {
+            id: run.launch.0.id.clone(),
+            label: run.launch.0.label.clone(),
+            run_id: run.launch.0.run_id,
+            stopping: run.stopping,
+            can_stop: !run.stopping
+                && self.owns_window_chrome()
+                && self.project.downgrade() == run.launch.0.project
+                && run.control.can_stop(cx),
+        })
+    }
+
+    pub fn stop_running_task(&mut self, run_id: u64, cx: &mut Context<Self>) -> bool {
+        self.stop_task_instance(run_id, None, cx)
+    }
+
+    pub fn stop_running_task_then(
+        &mut self,
+        run_id: u64,
+        cx: &mut Context<Self>,
+        on_stopped: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    ) -> bool {
+        self.stop_task_instance(run_id, Some(Box::new(on_stopped)), cx)
+    }
+
+    fn stop_task_instance(
+        &mut self,
+        run_id: u64,
+        restart: Option<AfterStop>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(run) = self.active_run(cx) else {
+            return false;
+        };
+        if run.launch.0.run_id != run_id
+            || run.stopping
+            || !self.owns_window_chrome()
+            || self.project.downgrade() != run.launch.0.project
+        {
+            return false;
+        }
+        let control = run.control.clone();
+        let launch = run.launch.clone();
+        let project = self.project.clone();
+        // Ending an owned process remains safe after access is withdrawn.
+        // Starting its replacement requires a fresh authorization.
+        let allowed =
+            restart.is_none() || project.update(cx, |project, cx| launch.permits(project, cx));
+        if !allowed || !control.can_stop(cx) || !control.stop(cx) {
+            return false;
+        }
+        let key = cx.entity_id();
+        let Some(run) = cx
+            .default_global::<TaskRuns>()
+            .0
+            .get_mut(&key)
+            .and_then(|tasks| tasks.last_mut())
+            .filter(|run| run.launch.0.run_id == run_id)
+        else {
+            return false;
+        };
+        run.stopping = true;
+        run.after_stop = restart;
+        cx.notify();
+        true
+    }
+
+    fn finish_task_instance(
+        &mut self,
+        launch: &TaskLaunch,
+        result: ScheduledTaskResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ScheduledTaskResult {
+        let key = cx.entity_id();
+        let runs = &mut cx.default_global::<TaskRuns>().0;
+        let Some(active) = runs.get_mut(&key) else {
+            return result;
+        };
+        let Some(index) = active
+            .iter()
+            .position(|run| run.launch.0.run_id == launch.0.run_id)
+        else {
+            return result;
+        };
+        let run = active.remove(index);
+        let latest = index == active.len();
+        if active.is_empty() {
+            runs.remove(&key);
+        }
+        cx.notify();
+        if latest
+            && self.owns_window_chrome()
+            && let Some(restart) = run.after_stop
+            && self
+                .project
+                .update(cx, |project, cx| launch.permits(project, cx))
+            && !run.control.can_stop(cx)
+        {
+            restart(self, window, cx);
+        }
+        if run.stopping {
+            ScheduledTaskResult::Cancelled
+        } else {
+            result
+        }
+    }
+
     pub fn can_schedule_tasks(&self, cx: &App) -> bool {
         match self.project.read(cx).remote_connection_state(cx) {
             None | Some(ConnectionState::Connected) => true,
@@ -113,68 +519,139 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        let spawn_in_terminal = resolved_task.resolved.clone();
-        if !omit_history {
-            if let Some(debugger_provider) = self.debugger_provider.as_ref() {
-                debugger_provider.task_scheduled(cx);
+        if self.terminal_provider.is_none() {
+            if !omit_history {
+                self.remember_task(task_source_kind, resolved_task, cx);
             }
-
-            self.project().update(cx, |project, cx| {
-                if let Some(task_inventory) =
-                    project.task_store().read(cx).task_inventory().cloned()
-                {
-                    task_inventory.update(cx, |inventory, _| {
-                        inventory.task_scheduled(task_source_kind, resolved_task);
-                    })
-                }
-            });
+            if let Some(on_complete) = on_complete {
+                cx.spawn_in(window, async move |_, cx| {
+                    on_complete(ScheduledTaskResult::Cancelled, cx)
+                })
+                .detach();
+            }
+            return;
         }
-
-        if self.terminal_provider.is_some() {
-            let task = cx.spawn_in(window, async move |workspace, cx| {
-                Self::save_for_task(&workspace, spawn_in_terminal.save, cx).await;
-
-                let spawn_task = workspace.update_in(cx, |workspace, window, cx| {
-                    workspace
-                        .terminal_provider
-                        .as_ref()
-                        .map(|terminal_provider| {
-                            terminal_provider.spawn(spawn_in_terminal, window, cx)
-                        })
-                });
-                if let Some(spawn_task) = spawn_task.ok().flatten() {
-                    let res = cx.background_spawn(spawn_task).await;
-                    let result = match res {
-                        Some(Ok(status)) => {
-                            if status.success() {
-                                log::debug!("Task spawn succeeded");
-                                ScheduledTaskResult::Success
-                            } else {
-                                log::debug!("Task spawn failed, code: {:?}", status.code());
-                                ScheduledTaskResult::Failure
-                            }
-                        }
-                        Some(Err(e)) => {
-                            log::error!("Task spawn failed: {e:#}");
-                            _ = workspace.update(cx, |w, cx| {
-                                let id = NotificationId::unique::<ResolvedTask>();
-                                w.show_toast(Toast::new(id, format!("Task spawn failed: {e}")), cx);
-                            });
-                            ScheduledTaskResult::SpawnFailed
-                        }
-                        None => {
-                            log::debug!("Task spawn got cancelled");
-                            ScheduledTaskResult::Cancelled
-                        }
-                    };
-                    if let Some(on_complete) = on_complete {
-                        on_complete(result, cx);
+        let launch = TaskLaunch::new(self, &task_source_kind, &resolved_task, cx);
+        let template =
+            current_template(self.project.read(cx), &task_source_kind, &resolved_task, cx);
+        let save = resolved_task.resolved.save;
+        let item = self.active_item(cx).map(|item| item.item_id());
+        let task = cx.spawn_in(window, async move |workspace, cx| {
+            let result = async {
+                let exists = template.await;
+                let can_run = |workspace: &mut Workspace, cx: &mut Context<Workspace>| {
+                    let allowed = exists
+                        && workspace.owns_window_chrome()
+                        && workspace.can_schedule_tasks(cx)
+                        && (save != SaveStrategy::Current
+                            || item == workspace.active_item(cx).map(|item| item.item_id()))
+                        && workspace
+                            .project
+                            .update(cx, |project, cx| launch.permits(project, cx));
+                    if !allowed {
+                        workspace.show_toast(
+                            Toast::new(
+                                NotificationId::unique::<ResolvedTask>(),
+                                ui::t("Task configuration or workspace access changed"),
+                            ),
+                            cx,
+                        );
                     }
-                } else if let Some(on_complete) = on_complete {
-                    on_complete(ScheduledTaskResult::Cancelled, cx);
+                    allowed
+                };
+                if !workspace.update(cx, can_run)?
+                    || !Self::save_task_inputs(&workspace, save, cx).await?
+                {
+                    return Ok(None);
                 }
-            });
-            self.scheduled_tasks.push(task);
+                let spawned = workspace.update_in(cx, |workspace, window, cx| {
+                    if !can_run(workspace, cx) {
+                        return None;
+                    }
+                    let task = resolved_task.resolved.clone();
+                    if !omit_history {
+                        workspace.remember_task(task_source_kind, resolved_task, cx);
+                    }
+                    let provider = workspace.terminal_provider.as_ref()?;
+                    Some(provider.spawn_tracked(task, launch.clone(), window, cx))
+                })?;
+                let Some(spawned) = spawned else {
+                    return Ok(None);
+                };
+                spawned.await.transpose()
+            }
+            .await;
+            let result = match result {
+                Ok(Some(status)) if status.success() => ScheduledTaskResult::Success,
+                Ok(Some(_)) => ScheduledTaskResult::Failure,
+                Ok(None) => ScheduledTaskResult::Cancelled,
+                Err(error) => {
+                    if let Some(workspace) = workspace.upgrade() {
+                        workspace.update(cx, |workspace, cx| {
+                            let id = NotificationId::unique::<ResolvedTask>();
+                            let label = ui::t("Task failed to start");
+                            workspace.show_toast(Toast::new(id, format!("{label}: {error}")), cx);
+                        });
+                    }
+                    ScheduledTaskResult::SpawnFailed
+                }
+            };
+            let result = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.finish_task_instance(&launch, result, window, cx)
+                })
+                .unwrap_or(ScheduledTaskResult::Cancelled);
+            if let Some(on_complete) = on_complete {
+                on_complete(result, cx);
+            }
+        });
+        self.scheduled_tasks.push(task);
+    }
+
+    fn remember_task(&self, source: TaskSourceKind, task: ResolvedTask, cx: &mut App) {
+        if let Some(provider) = self.debugger_provider.as_ref() {
+            provider.task_scheduled(cx);
+        }
+        let inventory = self
+            .project
+            .read(cx)
+            .task_store()
+            .read(cx)
+            .task_inventory()
+            .cloned();
+        if let Some(inventory) = inventory {
+            inventory.update(cx, |inventory, _| inventory.task_scheduled(source, task));
+        }
+    }
+
+    async fn save_task_inputs(
+        workspace: &WeakEntity<Self>,
+        strategy: SaveStrategy,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<bool> {
+        match strategy {
+            SaveStrategy::All => {
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        workspace.save_all_internal(SaveIntent::SaveAll, true, window, cx)
+                    })?
+                    .await
+            }
+            SaveStrategy::Current => {
+                let (project, pane, item) = workspace.read_with(cx, |workspace, cx| {
+                    (
+                        workspace.project.clone(),
+                        workspace.active_pane().clone(),
+                        workspace.active_item(cx),
+                    )
+                })?;
+                if let Some(item) = item {
+                    Pane::save_item(project, pane, item.as_ref(), SaveIntent::SaveAll, cx).await
+                } else {
+                    Ok(true)
+                }
+            }
+            SaveStrategy::None => Ok(true),
         }
     }
 
@@ -183,25 +660,9 @@ impl Workspace {
         save_strategy: SaveStrategy,
         cx: &mut AsyncWindowContext,
     ) {
-        let save_action = match save_strategy {
-            SaveStrategy::All => {
-                let save_all = workspace.update_in(cx, |workspace, window, cx| {
-                    let task = workspace.save_all_internal(SaveIntent::SaveAll, true, window, cx);
-                    cx.background_spawn(async { task.await.map(|_| ()) })
-                });
-                save_all.ok()
-            }
-            SaveStrategy::Current => {
-                let save_current = workspace.update_in(cx, |workspace, window, cx| {
-                    workspace.save_active_item(SaveIntent::SaveAll, window, cx)
-                });
-                save_current.ok()
-            }
-            SaveStrategy::None => None,
-        };
-        if let Some(save_action) = save_action {
-            save_action.log_err().await;
-        }
+        Self::save_task_inputs(workspace, save_strategy, cx)
+            .await
+            .log_err();
     }
 
     pub fn start_debug_session(
@@ -364,9 +825,12 @@ mod tests {
     };
     use gpui::{App, TestAppContext};
     use parking_lot::Mutex;
-    use project::{FakeFs, Project, TaskSourceKind};
+    use project::{
+        FakeFs, Project, TaskSourceKind,
+        trusted_worktrees::{self, PathTrust},
+    };
     use serde_json::json;
-    use std::sync::Arc;
+    use std::cell::Cell;
     use task::TaskTemplate;
 
     struct Fixture {
@@ -374,6 +838,375 @@ mod tests {
         item: Entity<TestItem>,
         task: ResolvedTask,
         dirty_before_spawn: Arc<Mutex<Option<bool>>>,
+    }
+
+    struct SimulatedTask {
+        running: Rc<Cell<bool>>,
+        complete: futures::channel::oneshot::Sender<()>,
+    }
+
+    #[derive(Clone, Default)]
+    struct ControlledProvider(Rc<std::cell::RefCell<Vec<SimulatedTask>>>);
+
+    struct Control(Rc<Cell<bool>>);
+
+    impl RunningTaskControl for Control {
+        fn can_stop(&self, _: &App) -> bool {
+            self.0.get()
+        }
+
+        fn stop(&self, _: &mut App) -> bool {
+            self.0.replace(false)
+        }
+    }
+
+    impl TerminalProvider for ControlledProvider {
+        fn spawn(
+            &self,
+            _: SpawnInTerminal,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Task<Option<Result<ExitStatus>>> {
+            Task::ready(None)
+        }
+
+        fn spawn_tracked(
+            &self,
+            _: SpawnInTerminal,
+            launch: TaskLaunch,
+            _: &mut Window,
+            cx: &mut App,
+        ) -> Task<Option<Result<ExitStatus>>> {
+            let (complete, ended) = futures::channel::oneshot::channel();
+            let running = Rc::new(Cell::new(true));
+            launch.started(Control(running.clone()), cx);
+            self.0.borrow_mut().push(SimulatedTask {
+                running: running.clone(),
+                complete,
+            });
+            cx.spawn(async move |_| {
+                ended.await.ok()?;
+                running.set(false);
+                Some(Ok(ExitStatus::default()))
+            })
+        }
+    }
+
+    fn launch_controlled(fixture: &Fixture, cx: &mut gpui::VisualTestContext) -> RunningTask {
+        fixture.workspace.update_in(cx, |workspace, window, cx| {
+            workspace.schedule_resolved_task(
+                TaskSourceKind::UserInput,
+                fixture.task.clone(),
+                false,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        fixture
+            .workspace
+            .read_with(cx, |workspace, cx| workspace.running_task(cx))
+            .expect("live task")
+    }
+
+    #[gpui::test]
+    async fn task_run_stops_only_the_current_instance_and_restarts_after_exit(
+        cx: &mut TestAppContext,
+    ) {
+        let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        let provider = ControlledProvider::default();
+        fixture.workspace.update(cx, |workspace, _| {
+            workspace.set_terminal_provider(provider.clone())
+        });
+        let first = launch_controlled(&fixture, cx);
+        let second = launch_controlled(&fixture, cx);
+        assert_eq!(first.id, second.id);
+        assert_ne!(first.run_id, second.run_id);
+        assert!(second.can_stop);
+        let resumed = Rc::new(Cell::new(false));
+        fixture.workspace.update(cx, |workspace, cx| {
+            assert!(!workspace.stop_running_task(first.run_id, cx));
+            let resumed = resumed.clone();
+            assert!(
+                workspace
+                    .stop_running_task_then(second.run_id, cx, move |_, _, _| resumed.set(true))
+            );
+            assert!(!workspace.stop_running_task(second.run_id, cx));
+            let task = workspace.running_task(cx).expect("pending stop");
+            assert!(task.stopping && !task.can_stop);
+        });
+        assert!(!resumed.get());
+        let latest = provider.0.borrow_mut().pop().expect("second");
+        assert!(!latest.running.get());
+        assert!(provider.0.borrow().first().expect("first").running.get());
+        latest.complete.send(()).expect("complete second");
+        cx.run_until_parked();
+        assert!(resumed.get());
+        assert_eq!(
+            fixture
+                .workspace
+                .read_with(cx, |workspace, cx| workspace.running_task(cx)),
+            Some(first)
+        );
+        provider
+            .0
+            .borrow_mut()
+            .pop()
+            .expect("first")
+            .complete
+            .send(())
+            .expect("complete first");
+        cx.run_until_parked();
+        assert!(
+            fixture
+                .workspace
+                .read_with(cx, |workspace, cx| workspace.running_task(cx))
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    async fn task_run_rejects_another_workspace_and_a_changed_restart_target(
+        cx: &mut TestAppContext,
+    ) {
+        let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        let provider = ControlledProvider::default();
+        fixture.workspace.update(cx, |workspace, _| {
+            workspace.set_terminal_provider(provider.clone())
+        });
+        let current = launch_controlled(&fixture, cx);
+        let project = fixture
+            .workspace
+            .read_with(cx, |workspace, _| workspace.project().clone());
+        let state = fixture
+            .workspace
+            .read_with(cx, |workspace, _| workspace.app_state.clone());
+        let other = cx.update(|window, cx| {
+            cx.new(|cx| Workspace::new(Default::default(), project.clone(), state, window, cx))
+        });
+        other.update(cx, |other, cx| {
+            assert!(other.running_task(cx).is_none());
+            assert!(!other.stop_running_task(current.run_id, cx));
+        });
+        let resumed = Rc::new(Cell::new(false));
+        fixture.workspace.update(cx, |workspace, cx| {
+            let resumed = resumed.clone();
+            assert!(
+                workspace
+                    .stop_running_task_then(current.run_id, cx, move |_, _, _| resumed.set(true))
+            );
+            let inventory = project
+                .read(cx)
+                .task_store()
+                .read(cx)
+                .task_inventory()
+                .expect("inventory")
+                .clone();
+            inventory.update(cx, |inventory, _| {
+                inventory
+                    .update_file_based_tasks(
+                        project::task_store::TaskSettingsLocation::Global(std::path::Path::new(
+                            "tasks.json",
+                        )),
+                        Some("[]"),
+                    )
+                    .expect("settings change");
+            });
+        });
+        provider
+            .0
+            .borrow_mut()
+            .pop()
+            .expect("current")
+            .complete
+            .send(())
+            .expect("complete");
+        cx.run_until_parked();
+        assert!(!resumed.get());
+        assert!(
+            fixture
+                .workspace
+                .read_with(cx, |workspace, cx| workspace.running_task(cx))
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    async fn task_run_late_registration_cannot_revive_after_retrust(cx: &mut TestAppContext) {
+        let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        let project = fixture
+            .workspace
+            .read_with(cx, |workspace, _| workspace.project().clone());
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        fs.insert_tree("/other", json!({})).await;
+        let other = project
+            .update(cx, |project, cx| {
+                project.create_worktree("/other", true, cx)
+            })
+            .await
+            .expect("neighbor");
+        let (store, trust, tree) = project.read_with(cx, |project, cx| {
+            (
+                project.worktree_store(),
+                TrustedWorktrees::try_get_global(cx).expect("trust"),
+                project
+                    .find_project_path("/root/file.txt", cx)
+                    .expect("root")
+                    .worktree_id,
+            )
+        });
+        let other_id = other.read_with(cx, |tree, _| tree.id());
+        trust.update(cx, |trust, cx| {
+            trust.trust(
+                &store,
+                [PathTrust::Worktree(other_id)].into_iter().collect(),
+                cx,
+            )
+        });
+        let mut neighbor = fixture.task.clone();
+        neighbor.resolved.cwd = Some("/other".into());
+        let live = Rc::new(Cell::new(true));
+        let launch = fixture.workspace.update(cx, |workspace, cx| {
+            let neighbor = TaskLaunch::new(workspace, &TaskSourceKind::UserInput, &neighbor, cx);
+            neighbor.started(Control(live.clone()), cx);
+            TaskLaunch::new(workspace, &TaskSourceKind::UserInput, &fixture.task, cx)
+        });
+        let flag = launch.cancellation_flag();
+        trust.update(cx, |trust, cx| {
+            trust.restrict(
+                store.downgrade(),
+                [PathTrust::Worktree(tree)].into_iter().collect(),
+                cx,
+            )
+        });
+        trust.update(cx, |trust, cx| {
+            trust.trust(
+                &store,
+                [PathTrust::Worktree(tree)].into_iter().collect(),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(flag.load(Ordering::Acquire));
+        let late = Rc::new(Cell::new(true));
+        cx.update(|_, cx| launch.started(Control(late.clone()), cx));
+        assert!(!late.get());
+        assert!(live.get(), "another worktree's task was stopped");
+    }
+
+    #[gpui::test]
+    async fn task_run_revocation_stops_its_instance_and_blocks_restart(cx: &mut TestAppContext) {
+        let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        let provider = ControlledProvider::default();
+        fixture.workspace.update(cx, |workspace, _| {
+            workspace.set_terminal_provider(provider.clone())
+        });
+        let run = launch_controlled(&fixture, cx);
+        let (tree, store, trust) = fixture.workspace.read_with(cx, |workspace, cx| {
+            let project = workspace.project().read(cx);
+            (
+                project
+                    .visible_worktrees(cx)
+                    .next()
+                    .expect("tree")
+                    .read(cx)
+                    .id(),
+                project.worktree_store(),
+                TrustedWorktrees::try_get_global(cx).expect("trust"),
+            )
+        });
+        trust.update(cx, |trust, cx| {
+            trust.restrict(
+                store.downgrade(),
+                [PathTrust::Worktree(tree)].into_iter().collect(),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(!provider.0.borrow().first().expect("task").running.get());
+        trust.update(cx, |trust, cx| {
+            trust.trust(
+                &store,
+                [PathTrust::Worktree(tree)].into_iter().collect(),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        fixture.workspace.update(cx, |workspace, cx| {
+            assert!(
+                !workspace.stop_running_task_then(run.run_id, cx, |_, _, _| panic!(
+                    "revoked task restarted"
+                ))
+            );
+        });
+        provider
+            .0
+            .borrow_mut()
+            .pop()
+            .expect("task")
+            .complete
+            .send(())
+            .expect("exit");
+        cx.run_until_parked();
+        assert!(
+            fixture
+                .workspace
+                .read_with(cx, |workspace, cx| workspace.running_task(cx))
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    async fn task_run_cannot_launch_a_removed_configuration(cx: &mut TestAppContext) {
+        let (fixture, cx) = create_fixture(cx, SaveStrategy::Current).await;
+        fixture.workspace.update_in(cx, |workspace, window, cx| {
+            let tree = workspace
+                .project()
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()
+                .expect("tree");
+            let kind = TaskSourceKind::Worktree {
+                id: tree.read(cx).id(),
+                directory_in_worktree: util::rel_path::RelPath::from_unix_str(".zed")
+                    .expect("config")
+                    .into(),
+                id_base: "local worktree tasks".into(),
+            };
+            workspace.schedule_resolved_task(kind, fixture.task, false, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*fixture.dirty_before_spawn.lock(), None);
+        assert!(cx.read(|cx| fixture.item.read(cx).is_dirty));
+    }
+
+    #[gpui::test]
+    async fn task_run_rechecks_trust_before_spawning(cx: &mut TestAppContext) {
+        let (fixture, cx) = create_fixture(cx, SaveStrategy::Current).await;
+        fixture.workspace.update_in(cx, |workspace, window, cx| {
+            workspace.schedule_resolved_task(
+                TaskSourceKind::UserInput,
+                fixture.task,
+                false,
+                window,
+                cx,
+            );
+            let project = workspace.project().read(cx);
+            let tree = project
+                .visible_worktrees(cx)
+                .next()
+                .expect("tree")
+                .read(cx)
+                .id();
+            let store = project.worktree_store().downgrade();
+            TrustedWorktrees::try_get_global(cx)
+                .expect("trust")
+                .update(cx, |trust, cx| {
+                    trust.restrict(store, [PathTrust::Worktree(tree)].into_iter().collect(), cx);
+                });
+        });
+        cx.run_until_parked();
+        assert_eq!(*fixture.dirty_before_spawn.lock(), None);
     }
 
     #[gpui::test]
@@ -466,13 +1299,31 @@ mod tests {
         cx.update(|cx| {
             let settings_store = settings::SettingsStore::test(cx);
             cx.set_global(settings_store);
+            trusted_worktrees::init(Default::default(), cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             register_serializable_item::<TestItem>(cx);
         });
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree("/root", json!({ "file.txt": "dirty" }))
             .await;
-        let project = Project::test(fs.clone(), ["/root".as_ref()], cx).await;
+        let project = Project::test_with_worktree_trust(fs.clone(), ["/root".as_ref()], cx).await;
+        project.update(cx, |project, cx| {
+            let tree = project
+                .visible_worktrees(cx)
+                .next()
+                .expect("tree")
+                .read(cx)
+                .id();
+            TrustedWorktrees::try_get_global(cx)
+                .expect("trust")
+                .update(cx, |trust, cx| {
+                    trust.trust(
+                        &project.worktree_store(),
+                        [PathTrust::Worktree(tree)].into_iter().collect(),
+                        cx,
+                    );
+                });
+        });
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
 
@@ -511,10 +1362,18 @@ mod tests {
         active: bool,
         cx: &mut gpui::VisualTestContext,
     ) -> Entity<TestItem> {
+        let tree = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .visible_worktrees(cx)
+                .next()
+                .expect("project root")
+                .read(cx)
+                .id()
+        });
         let item = cx.new(|cx| {
             TestItem::new(cx)
                 .with_dirty(true)
-                .with_project_items(&[TestProjectItem::new(1, name, cx)])
+                .with_project_items(&[TestProjectItem::new_in_worktree(1, name, tree, cx)])
         });
         workspace.update_in(cx, |workspace, window, cx| {
             let pane = workspace.active_pane().clone();

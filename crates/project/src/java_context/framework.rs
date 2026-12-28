@@ -1,3 +1,5 @@
+mod relations;
+
 use super::{Batch, Fact, Operation, Query, Scope};
 use crate::{
     Project, WorktreeId,
@@ -5,7 +7,7 @@ use crate::{
     spring::{
         SpringStatus,
         beans::{Bean, Location},
-        configuration::{BindingKind, ConfigurationIndex, Setting},
+        configuration::{BindingKind, ConfigurationIndex, IssueKind, Setting},
         endpoints::{EndpointIndex, Filter, Origin as EndpointOrigin},
         graph::{Availability, BeanGraph, Confidence, Origin, Reason},
     },
@@ -290,9 +292,33 @@ impl Selection<'_> {
     fn beans(&self, graph: &BeanGraph, operation: Operation, batch: &mut Batch) {
         let beans = &graph.index.beans;
         let at = self.position.and_then(|point| graph.at(self.path, point));
+        // BeanGraph::at deliberately returns no single answer for overlapping
+        // declarations. Retain visible alternatives for an explicit choice.
+        let declarations = self
+            .position
+            .filter(|_| at.is_none())
+            .map(|point| {
+                graph
+                    .index
+                    .beans_at(self.path, point)
+                    .into_iter()
+                    .filter(|bean| {
+                        (self.allows_module)(&bean.module) && (self.allows)(&bean.location.path)
+                    })
+                    .map(std::ptr::from_ref)
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        let ambiguous = declarations.len() > 1;
+        if ambiguous {
+            batch.reasons.insert("bean_ambiguous");
+        }
         let in_scope = |id: usize| {
             if self.position.is_some() {
                 at == Some(id)
+                    || beans
+                        .get(id)
+                        .is_some_and(|bean| declarations.contains(&std::ptr::from_ref(bean)))
             } else {
                 beans
                     .get(id)
@@ -333,7 +359,7 @@ impl Selection<'_> {
                     &bean.name,
                     &bean.location,
                     "spring_tools",
-                    "declared",
+                    if ambiguous { "candidate" } else { "declared" },
                 )
                 .with("type", &bean.ty)
                 .with("origin", origin)
@@ -551,7 +577,14 @@ impl Selection<'_> {
                 EndpointOrigin::Functional => "functional",
                 EndpointOrigin::Indexed => "indexed",
             };
-            let confidence = if endpoint.uncertain {
+            let safe_route = route_template(&endpoint.path);
+            let confidence = if !safe_route {
+                batch.reasons.insert("endpoint_route_filtered");
+                "unknown"
+            } else if !endpoint.conflicts.is_empty() {
+                batch.reasons.insert("endpoint_ambiguous");
+                "candidate"
+            } else if endpoint.uncertain {
                 batch.reasons.insert("endpoint_uncertain");
                 "candidate"
             } else {
@@ -586,13 +619,25 @@ impl Selection<'_> {
                 .with("http", method)
                 .with("origin", origin)
                 .with("constrained", constrained.to_string());
-                if route_template(&endpoint.path) {
+                if safe_route {
                     fact = fact.with("route", &endpoint.path);
-                } else {
-                    batch.reasons.insert("endpoint_route_filtered");
                 }
                 fact.related = Some((endpoint.mapping.path.clone(), endpoint.mapping.range));
                 if !batch.push(fact) {
+                    return;
+                }
+            }
+            if self.position.is_some() {
+                let mut owner = spring_fact(
+                    "controller",
+                    &endpoint.controller,
+                    &endpoint.controller_location,
+                    "spring_endpoints",
+                    confidence,
+                )
+                .with("handler", &endpoint.method);
+                owner.related = Some((endpoint.location.path.clone(), endpoint.location.range));
+                if !batch.push(owner) {
                     return;
                 }
             }
@@ -654,13 +699,26 @@ impl Selection<'_> {
             batch.reasons.insert("configuration_key_filtered");
             return true;
         }
+        let unresolved = setting.uncertain
+            || setting.problems.iter().any(|problem| {
+                matches!(
+                    problem.kind,
+                    IssueKind::Unsupported | IssueKind::Parse | IssueKind::Unknown
+                )
+            });
+        let ambiguous = setting
+            .problems
+            .iter()
+            .any(|problem| matches!(problem.kind, IssueKind::Conflict | IssueKind::Duplicate));
         let fact = |kind, location| {
             let mut fact = spring_fact(
                 kind,
                 &setting.key,
                 location,
                 "spring_configuration",
-                if setting.uncertain {
+                if unresolved {
+                    "unknown"
+                } else if ambiguous {
                     "candidate"
                 } else {
                     "declared"
@@ -671,8 +729,11 @@ impl Selection<'_> {
             }
             fact
         };
-        if setting.uncertain {
+        if unresolved {
             batch.reasons.insert("configuration_uncertain");
+        }
+        if ambiguous {
+            batch.reasons.insert("configuration_ambiguous");
         }
         let winner = setting
             .before
@@ -690,13 +751,29 @@ impl Selection<'_> {
                 let Some(location) = &source.location else {
                     continue;
                 };
-                if self.visible(&location.path, batch)
-                    && !batch.push(
-                        fact("property", location)
-                            .with("precedence", (rank + 1).to_string())
-                            .with("deprecated", setting.deprecated.to_string()),
-                    )
-                {
+                if !self.visible(&location.path, batch) {
+                    continue;
+                }
+                let property = || {
+                    fact("property", location)
+                        .with("precedence", (rank + 1).to_string())
+                        .with("deprecated", setting.deprecated.to_string())
+                };
+                let mut linked = false;
+                if self.position.is_some() {
+                    for binding in &setting.bindings {
+                        if !self.visible(&binding.location.path, batch) {
+                            continue;
+                        }
+                        let mut row = property().with("binding", binding_kind(binding.kind));
+                        row.related = Some((binding.location.path.clone(), binding.location.range));
+                        if !batch.push(row) {
+                            return false;
+                        }
+                        linked = true;
+                    }
+                }
+                if !linked && !batch.push(property()) {
                     return false;
                 }
             }
@@ -705,14 +782,8 @@ impl Selection<'_> {
                 if !self.visible(&binding.location.path, batch) {
                     continue;
                 }
-                let kind = match binding.kind {
-                    BindingKind::Field => "field",
-                    BindingKind::Value => "value",
-                    BindingKind::Prefix => "prefix",
-                    BindingKind::Enable => "enable",
-                    BindingKind::PropertySource => "property_source",
-                };
-                let mut row = fact("property_usage", &binding.location).with("binding", kind);
+                let mut row = fact("property_usage", &binding.location)
+                    .with("binding", binding_kind(binding.kind));
                 row.related = winner.map(|site| (site.path.clone(), site.range));
                 if !batch.push(row) {
                     return false;
@@ -720,6 +791,16 @@ impl Selection<'_> {
             }
         }
         true
+    }
+}
+
+fn binding_kind(kind: BindingKind) -> &'static str {
+    match kind {
+        BindingKind::Field => "field",
+        BindingKind::Value => "value",
+        BindingKind::Prefix => "prefix",
+        BindingKind::Enable => "enable",
+        BindingKind::PropertySource => "property_source",
     }
 }
 
@@ -774,6 +855,7 @@ fn mapping_fact(row: &Row, entity: &Row, confidence: MappingConfidence, batch: &
 
 impl Selection<'_> {
     fn entities(&self, index: &OrmIndex, batch: &mut Batch) {
+        let mapped = self.persistence_links(index, batch);
         let rows = &index.rows;
         let visible = |row: &Row| {
             (self.allows)(&row.primary.path)
@@ -808,7 +890,9 @@ impl Selection<'_> {
             }
         }
         if declarations.is_empty() {
-            batch.reasons.insert("orm_entity_unavailable");
+            if !mapped {
+                batch.reasons.insert("orm_entity_unavailable");
+            }
             return;
         }
 
@@ -928,7 +1012,7 @@ impl Selection<'_> {
                 );
             }
         }
-        if selected.is_empty() {
+        if selected.is_empty() && !mapped {
             batch.reasons.insert("orm_entity_unavailable");
         } else if self.name.is_some() && selected.len() > 1 {
             batch.reasons.insert("orm_entity_ambiguous");
@@ -982,6 +1066,89 @@ mod tests {
 
     fn has_detail(row: &Fact, key: &str, value: &str) -> bool {
         row.detail.get(key).is_some_and(|field| field == value)
+    }
+
+    #[test]
+    fn framework_navigation_preserves_co_located_beans_and_route_origins() {
+        let mut graph = BeanGraph::synthetic(2);
+        let graph = Arc::get_mut(&mut graph).expect("exclusive graph");
+        let beans = &mut Arc::get_mut(&mut graph.index)
+            .expect("exclusive beans")
+            .beans;
+        let source = beans.first().expect("source").location.clone();
+        beans.get_mut(1).expect("other").location = source.clone();
+        let graph = Index::Graph(Arc::new(BeanGraph::build(
+            graph.index.clone(),
+            &Default::default(),
+        )));
+        let selected = Selection {
+            position: Some(source.range.start),
+            ..select(&source.path, None)
+        };
+        let rows = graph.project(&selected, Operation::Beans);
+        assert_eq!(rows.rows.len(), 2);
+        assert!(rows.reasons.contains("bean_ambiguous"));
+        assert!(rows.rows.iter().all(|row| row.confidence == "candidate"));
+
+        let mut endpoints = EndpointIndex::synthetic(1);
+        let index = Arc::get_mut(&mut endpoints).expect("exclusive endpoints");
+        let route = index.endpoints.first_mut().expect("route");
+        route.controller_location.range = Range::new(Position::new(4, 0), Position::new(4, 10));
+        route.mapping.range = Range::new(Position::new(6, 0), Position::new(6, 10));
+        route.path = "/${lookup}/redacted".into();
+        let mapping = route.mapping.clone();
+        let controller = route.controller_location.clone();
+        let handler = route.location.clone();
+        index.reindex_test_locations();
+        let index = Index::Endpoints(endpoints);
+        for anchor in [&mapping, &controller, &handler] {
+            let query = Selection {
+                position: Some(anchor.range.start),
+                ..select(&anchor.path, None)
+            };
+            let result = index.project(&query, Operation::Endpoints);
+            assert!(result.rows.iter().any(|row| row.kind == "controller"
+                && row.range == Some(controller.range)
+                && row.related.as_ref().map(|(_, range)| *range) == Some(handler.range)));
+            assert!(result.rows.iter().any(|row| row.kind == "endpoint"
+                && row.confidence == "unknown"
+                && !row.detail.contains_key("route")));
+            assert!(result.reasons.contains("endpoint_route_filtered"));
+        }
+    }
+
+    #[test]
+    fn framework_navigation_links_properties_and_java_without_values() {
+        let index = Index::Configuration(ConfigurationIndex::synthetic(2));
+        for (operation, path, counterpart) in [
+            (
+                Operation::Configuration,
+                "/sample/application.yml",
+                "/sample/ClientProperties.java",
+            ),
+            (
+                Operation::PropertyUsages,
+                "/sample/ClientProperties.java",
+                "/sample/application.yml",
+            ),
+        ] {
+            let query = Selection {
+                position: Some(Position::new(1, 1)),
+                ..select(Path::new(path), None)
+            };
+            let result = index.project(&query, operation);
+            assert!(result.rows.iter().any(|row| row.name == "sample.item-1"
+                && row.path == Path::new(path)
+                && row.related.as_ref().is_some_and(|(path, range)| path
+                    == Path::new(counterpart)
+                    && range.start.line == 1)));
+            assert!(
+                result
+                    .rows
+                    .iter()
+                    .all(|row| !row.detail.contains_key("value"))
+            );
+        }
     }
 
     #[test]
@@ -1175,6 +1342,122 @@ mod tests {
             targets,
             table: None,
         }
+    }
+
+    #[test]
+    fn framework_navigation_follows_mapper_positions_and_keeps_table_scopes_separate() {
+        let xml = site("/store/Order.xml", 4);
+        let first = site("/store/OrderMapper.java", 7);
+        let second = site("/store/OrderMapper.java", 10);
+        let mut statement = mapping(
+            Kind::Statement,
+            "store.OrderMapper.find",
+            xml.clone(),
+            vec![first.clone(), second.clone()],
+        );
+        statement.confidence = MappingConfidence::Ambiguous;
+        statement.table = Some(java_orm::Table {
+            name: "orders".into(),
+            schema: Some("shop".into()),
+            catalog: None,
+            column: None,
+            explicit: true,
+        });
+        let mut unrelated = mapping(
+            Kind::Statement,
+            "billing.Mapper.other",
+            site("/billing/Order.xml", 3),
+            vec![site("/billing/Mapper.java", 2)],
+        );
+        unrelated.table = Some(java_orm::Table {
+            name: "orders".into(),
+            schema: Some("billing".into()),
+            catalog: None,
+            column: None,
+            explicit: true,
+        });
+        let mut dynamic = mapping(
+            Kind::Statement,
+            "store.OrderMapper.dynamic",
+            site("/store/Order.xml", 11),
+            vec![site("/store/OrderMapper.java", 13)],
+        );
+        dynamic.confidence = MappingConfidence::Inferred;
+        let index = Index::Persistence(OrmIndex::synthetic(vec![statement, unrelated, dynamic]));
+        for anchor in [&xml, &first, &second] {
+            let selected = Selection {
+                position: Some(anchor.range.start),
+                ..select(&anchor.path, None)
+            };
+            let result = index.project(&selected, Operation::EntityImpact);
+            let links = result
+                .rows
+                .iter()
+                .filter(|row| row.kind == "mapper_statement")
+                .collect::<Vec<_>>();
+            assert_eq!(links.len(), 2);
+            assert!(
+                links
+                    .iter()
+                    .all(|row| row.path == xml.path && row.confidence == "candidate")
+            );
+            assert!(
+                links
+                    .iter()
+                    .any(|row| row.related == Some((first.path.clone(), first.range)))
+            );
+            assert!(
+                links
+                    .iter()
+                    .any(|row| row.related == Some((second.path.clone(), second.range)))
+            );
+            assert!(
+                result
+                    .rows
+                    .iter()
+                    .any(|row| row.kind == "mapped_table" && row.name == "shop.orders")
+            );
+            assert!(
+                !result
+                    .rows
+                    .iter()
+                    .any(|row| row.path.starts_with("/billing"))
+            );
+        }
+        let lookup = select(&xml.path, Some("shop.orders"));
+        let result = index.project(&lookup, Operation::EntityImpact);
+        assert!(
+            result
+                .rows
+                .iter()
+                .any(|row| row.kind == "mapper_statement" && row.path == xml.path)
+        );
+        assert!(result.rows.iter().all(|row| {
+            row.path == xml.path
+                && row
+                    .detail
+                    .values()
+                    .all(|value| !value.contains("statement text"))
+        }));
+        let matches = index.project(&select(&xml.path, Some("orders")), Operation::EntityImpact);
+        assert!(matches.reasons.contains("orm_table_ambiguous"));
+        let hidden = Selection {
+            allows: &|path| path != first.path,
+            ..lookup
+        };
+        assert!(
+            index
+                .project(&hidden, Operation::EntityImpact)
+                .rows
+                .is_empty()
+        );
+        let dynamic = Selection {
+            position: Some(Position::new(11, 1)),
+            ..select(&xml.path, None)
+        };
+        let result = index.project(&dynamic, Operation::EntityImpact);
+        assert!(result.reasons.contains("orm_table_unresolved"));
+        assert!(result.rows.iter().all(|row| row.kind != "mapped_table"));
     }
 
     #[test]

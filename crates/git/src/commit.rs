@@ -165,6 +165,7 @@ pub(crate) enum CommitDiffObjectKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CommitDiffObject<'a> {
     pub oid: &'a str,
+    pub mode: &'a str,
     pub kind: CommitDiffObjectKind,
 }
 
@@ -222,6 +223,7 @@ fn parse_git_diff_raw_entry<'a>(metadata: &'a str, path: &'a str) -> Result<Comm
         status,
         old_object: (!old_oid.bytes().all(|byte| byte == b'0')).then(|| CommitDiffObject {
             oid: old_oid,
+            mode: old_mode,
             kind: if old_mode == GITLINK_MODE {
                 CommitDiffObjectKind::Gitlink
             } else {
@@ -230,6 +232,7 @@ fn parse_git_diff_raw_entry<'a>(metadata: &'a str, path: &'a str) -> Result<Comm
         }),
         new_object: (!new_oid.bytes().all(|byte| byte == b'0')).then(|| CommitDiffObject {
             oid: new_oid,
+            mode: new_mode,
             kind: if new_mode == GITLINK_MODE {
                 CommitDiffObjectKind::Gitlink
             } else {

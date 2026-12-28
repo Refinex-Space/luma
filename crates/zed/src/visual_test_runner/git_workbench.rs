@@ -382,9 +382,13 @@ pub(super) fn preview(
     let base = root.parent().context("Missing fixture directory")?;
     let only = env::var("LUMA_GIT_SCENE").unwrap_or_default();
     ensure!(
-        matches!(only.as_str(), "" | "review" | "merge") || (only == "history" && !compact),
+        matches!(only.as_str(), "" | "review" | "merge" | "checks")
+            || (only == "history" && !compact),
         "Unknown Git scene or unsupported window size"
     );
+    if only == "checks" {
+        return run_workspace(root, output, Scenario::Review, app_state, cx);
+    }
     if only.is_empty() || only == "review" {
         run_workspace(root, output, Scenario::Review, app_state.clone(), cx)?;
         run_workspace(
@@ -625,7 +629,95 @@ fn run_workspace(
         })?;
         match scenario {
             Scenario::Clean => probe.capture("00-clean", cx),
-            Scenario::Review => probe.exercise(cx),
+            Scenario::Review => {
+                if env::var("LUMA_GIT_SCENE").as_deref() != Ok("checks") {
+                    probe.exercise(cx)?;
+                }
+                let staged = cx.read(|cx| panel.read(cx).total_staged_count());
+                ensure!(staged > 0, "Expected a partially staged checkout");
+                cx.update(|cx| panel.update(cx, |panel, cx| panel.run_commit_checks(cx)));
+                wait_for(cx, 10, "the staged-only review", |cx| {
+                    let panel = panel.read(cx);
+                    ensure!(
+                        panel.total_staged_count() == staged,
+                        "Review changed the index selection"
+                    );
+                    match panel.staged_changes_verified(cx) {
+                        Some(verified) => {
+                            ensure!(
+                                !verified,
+                                "Partial staging cannot certify a working-tree test"
+                            );
+                            Ok(Some(()))
+                        }
+                        None => Ok(None),
+                    }
+                })?;
+                probe.capture("10-commit-checks", cx)?;
+                if env::var("LUMA_GIT_SCENE").as_deref() == Ok("checks") {
+                    let owner = cx.read(|cx| probe.workspace.read(cx).project().clone());
+                    let second = root
+                        .parent()
+                        .context("fixture parent")?
+                        .join("orders-check");
+                    branch_fixture(&second, false)?;
+                    let owner = add_visual_worktree(owner, &second, cx)?;
+                    let id = wait_for(cx, 10, "second review worktree", |cx| {
+                        let project = owner.read(cx);
+                        Ok(project
+                            .visible_worktrees(cx)
+                            .find(|tree| tree.read(cx).abs_path().as_ref() == second)
+                            .map(|tree| tree.read(cx).id()))
+                    })?;
+                    let trees = cx.read(|cx| owner.read(cx).worktree_store());
+                    cx.update(|cx| -> Result<()> {
+                        TrustedWorktrees::try_get_global(cx)
+                            .context("missing trust")?
+                            .update(cx, |trust, cx| {
+                                trust.trust(
+                                    &trees,
+                                    [PathTrust::Worktree(id)].into_iter().collect(),
+                                    cx,
+                                )
+                            });
+                        Ok(())
+                    })?;
+                    wait_for(cx, 10, "review repositories", |cx| {
+                        Ok((owner.read(cx).repositories(cx).len() >= 2).then_some(()))
+                    })?;
+                    cx.update(|cx| {
+                        repository.update(cx, |repo, cx| repo.set_as_active_repository(cx))
+                    });
+                    wait_for(cx, 10, "original review checkout", |cx| {
+                        Ok(
+                            (owner.read(cx).active_repository(cx).as_ref() == Some(&repository)
+                                && panel.read(cx).total_staged_count() == staged)
+                                .then_some(()),
+                        )
+                    })?;
+                    cx.update(|cx| panel.update(cx, |panel, cx| panel.run_commit_checks(cx)));
+                    wait_for(cx, 10, "report before repository change", |cx| {
+                        Ok((panel.read(cx).staged_changes_verified(cx) == Some(false))
+                            .then_some(()))
+                    })?;
+                    let git = cx.read(|cx| owner.read(cx).git_store().clone());
+                    cx.update(|cx| {
+                        git.update(cx, |git, cx| git.set_active_repo_for_worktree(id, cx))
+                    });
+                    wait_for(cx, 10, "report cleared after repository change", |cx| {
+                        let panel = panel.read(cx);
+                        Ok((owner
+                            .read(cx)
+                            .active_repository(cx)
+                            .is_some_and(|selected| selected != repository)
+                            && panel.total_staged_count() == 0
+                            && panel.staged_changes_verified(cx).is_none())
+                        .then_some(()))
+                    })?;
+                    probe.capture("10a-checkout-changed", cx)?;
+                }
+                Ok(())
+            }
             Scenario::Merge => probe.merge(cx),
             Scenario::History => probe.history(root, cx),
         }

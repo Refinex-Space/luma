@@ -1,5 +1,6 @@
 use super::*;
 use editor::{HighlightKey, MultiBuffer, multibuffer_context_lines};
+use gpui::TaskExt as _;
 use language::Capability;
 use util::ResultExt as _;
 
@@ -50,12 +51,19 @@ impl FindDialog {
                 .query
                 .clone()
                 .with_replacement(self.replacement.read(cx).text(cx))
-                .with_preserve_case(self.preserve_case),
+                .with_preserve_case(
+                    self.preserve_case && self.context != SearchContext::Structural,
+                ),
         )
     }
 
     pub(super) fn can_run(&self, operation: Operation, cx: &App) -> bool {
         if self.applying.is_some() || self.results.hits.is_empty() || self.filter.is_none() {
+            return false;
+        }
+        if self.context == SearchContext::Structural
+            && !structural::available(self.project.read(cx), cx)
+        {
             return false;
         }
         if operation == Operation::Open {
@@ -105,6 +113,10 @@ impl FindDialog {
 
     pub(super) fn pin_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_run(Operation::Open, cx) {
+            return;
+        }
+        if self.context == SearchContext::Structural {
+            self.execute(Operation::Open, window, cx);
             return;
         }
         let Some(workspace) = self.workspace.upgrade() else {
@@ -170,10 +182,14 @@ impl FindDialog {
         let Some(query) = self.replacement_query(cx) else {
             return;
         };
-        if query.as_str() != self.query.read(cx).text(cx) {
+        let Some(filter) = self.filter.as_ref() else {
+            return;
+        };
+        if filter.input != self.query.read(cx).text(cx) {
             self.schedule(window, cx);
             return;
         }
+        let pattern = filter.pattern.clone();
         let targets = self.targets(operation);
         if targets.is_empty() {
             return;
@@ -186,7 +202,7 @@ impl FindDialog {
             } else {
                 ui::t("Replace in Files")
             },
-            query.as_str().lines().next().unwrap_or_default()
+            filter.input.lines().next().unwrap_or_default()
         );
         let capability = if operation == Operation::Open {
             Capability::ReadOnly
@@ -207,9 +223,18 @@ impl FindDialog {
                         let snapshot = target.file.snapshot.clone();
                         let ranges = target.ranges.clone();
                         let query = query.clone();
+                        let pattern = pattern.clone();
                         let task = executor.spawn(async move {
                             let replacements = if operation == Operation::Open {
                                 vec![Arc::<str>::from(""); ranges.len()]
+                            } else if let Some(pattern) = pattern {
+                                pattern
+                                    .replacements(
+                                        &snapshot,
+                                        &ranges,
+                                        query.replacement().unwrap_or_default(),
+                                    )
+                                    .map_err(|_| anyhow::anyhow!(structural::replacement_error()))?
                             } else {
                                 prepare_replacements(&snapshot, &query, &ranges).await?
                             };
@@ -290,7 +315,15 @@ impl FindDialog {
             .into_iter()
             .map(|buffer| buffer.entity_id())
             .collect();
-        let filter = self.build_filter(cx)?;
+        let previous = self.filter.as_ref().ok_or_else(|| anyhow::anyhow!(stale))?;
+        let filter = self.build_filter(previous.pattern.clone(), cx)?;
+        anyhow::ensure!(filter.input == previous.input, "{stale}");
+        if let Some(pattern) = &filter.pattern {
+            let (language, _) = self
+                .pattern_input(cx)?
+                .ok_or_else(|| anyhow::anyhow!(stale))?;
+            anyhow::ensure!(Arc::ptr_eq(pattern.language(), &language), "{stale}");
+        }
         anyhow::ensure!(
             !writing || !self.project.read(cx).is_read_only(cx),
             "{readonly}"
@@ -300,7 +333,10 @@ impl FindDialog {
         for target in &targets {
             let file = &target.file;
             let buffer = file.buffer.read(cx);
-            anyhow::ensure!(file.current(cx) && filter.includes(&file.key), "{stale}");
+            anyhow::ensure!(
+                file.current(cx) && self.structural_current(file, cx) && filter.includes(&file.key),
+                "{stale}"
+            );
             if self.context != SearchContext::Anywhere {
                 anyhow::ensure!(
                     file.snapshot.syntax_update_count() == buffer.snapshot().syntax_update_count(),
@@ -311,6 +347,28 @@ impl FindDialog {
                 anyhow::ensure!(open.contains(&file.buffer.entity_id()), "{stale}");
             }
             if let Some(file) = buffer.file() {
+                if writing {
+                    let path = project::ProjectPath::from_file(file.as_ref(), cx);
+                    // The read-only patterns can change while confirmation is
+                    // open, long after the project's buffer capability was set.
+                    let settings = project::WorktreeSettings::get(Some((&path).into()), cx);
+                    let protected = if path.path.is_empty() {
+                        settings.is_std_path_read_only(&file.full_path(cx))
+                    } else {
+                        settings.is_path_read_only(&path.path)
+                    };
+                    anyhow::ensure!(!protected, "{readonly}");
+                    anyhow::ensure!(
+                        self.context != SearchContext::Structural
+                            || project::symbol_index::can_inspect_source(
+                                self.project.read(cx),
+                                &path,
+                                true,
+                                cx
+                            ),
+                        "{readonly}"
+                    );
+                }
                 let tree = self
                     .project
                     .read(cx)
@@ -331,6 +389,15 @@ impl FindDialog {
         }
         let (transaction, highlights) = if writing {
             anyhow::ensure!(!excerpts.read(cx).read_only(), "{readonly}");
+            let history = (!self.project.read(cx).fs().is_fake()).then(|| {
+                targets
+                    .iter()
+                    .map(|target| {
+                        let buffer = &target.file.buffer;
+                        (buffer.clone(), buffer.read(cx).text_snapshot())
+                    })
+                    .collect()
+            });
             // The result view has no selections or display state to preserve yet.
             // Attach it after committing, so it need not lay out both versions.
             let transaction = excerpts.update(cx, |excerpts, cx| {
@@ -341,6 +408,19 @@ impl FindDialog {
                 excerpts.finalize_last_transaction(cx);
                 transaction
             });
+            if transaction.is_some()
+                && let Some(changes) = history
+            {
+                self.project
+                    .update(cx, |project, cx| {
+                        project.record_buffer_history(
+                            project::local_history::HistorySource::Replace,
+                            changes,
+                            cx,
+                        )
+                    })
+                    .detach_and_log_err(cx);
+            }
             (transaction, Vec::new())
         } else {
             (
@@ -479,6 +559,10 @@ impl FindDialog {
         };
         let range = hit.range.clone();
         let snapshot = file.snapshot.clone();
+        let pattern = self
+            .filter
+            .as_ref()
+            .and_then(|filter| filter.pattern.clone());
         self.preview_task = Some(cx.spawn(async move |dialog, cx| {
             let pair = cx
                 .background_spawn(async move {
@@ -496,6 +580,21 @@ impl FindDialog {
                         }
                         short.into()
                     };
+                    if let Some(pattern) = pattern {
+                        let before: String = snapshot.text_for_range(range.clone()).collect();
+                        let result = pattern.replacements(
+                            &snapshot,
+                            std::slice::from_ref(&range),
+                            query.replacement().unwrap_or_default(),
+                        );
+                        return Some((
+                            preview(&before),
+                            match result {
+                                Ok(values) => preview(values.first()?),
+                                Err(_) => ui::t("Invalid structural replacement").into(),
+                            },
+                        ));
+                    }
                     if query.is_regex() {
                         let text = snapshot.text();
                         let replacement = query.replacement_for(&text, range.clone())?;

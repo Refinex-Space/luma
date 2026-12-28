@@ -1,6 +1,6 @@
 use crate::debugger_panel::DebugPanel;
 use dap::DapRegistry;
-use editor::{Editor, SelectionEffects, scroll::Autoscroll};
+use editor::{Editor, SelectionEffects, actions::ReviewJavaTest, scroll::Autoscroll};
 use gpui::{
     Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, PromptButton, PromptLevel,
     ScrollStrategy, Task, UniformListScrollHandle, WeakEntity, actions, uniform_list,
@@ -12,7 +12,8 @@ use project::{
         JavaCatalog, JavaTestResult, TestClass, TestMethod, TestScope, TestSpec, TestState,
         scenario,
     },
-    maven::test_run::{TestReport, TestStatus},
+    java_project::JavaSemanticState,
+    maven::test_run::{TestCase, TestOutcome, TestStatus},
     trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
 };
 use serde_json::json;
@@ -48,6 +49,9 @@ actions!(
 
 pub(super) fn register(workspace: &mut Workspace, _: &mut Context<Workspace>) {
     workspace
+        .register_action(|ws, review: &ReviewJavaTest, window, cx| {
+            show_workspace(ws, View::Tests, None, Some(review.clone()), window, cx)
+        })
         .register_action(|ws, _: &ShowJavaTests, window, cx| {
             show(ws, View::Tests, None, window, cx)
         })
@@ -101,6 +105,7 @@ struct Source {
     line: u32,
     buffer: Entity<Buffer>,
     snapshot: text::BufferSnapshot,
+    review: Option<ReviewJavaTest>,
 }
 
 impl Source {
@@ -124,6 +129,7 @@ impl Source {
             path: file.abs_path(cx),
             line: anchor.to_point(document).row.checked_add(1)?,
             snapshot: document.text_snapshot(),
+            review: None,
             buffer,
         })
     }
@@ -139,6 +145,16 @@ impl Source {
                     && file.abs_path(cx) == self.path
             })
     }
+
+    fn review_current(&self, project: &Project, cx: &App) -> bool {
+        self.review.as_ref().is_some_and(|review| {
+            review.version.tree == self.tree
+                && self.unchanged(cx)
+                && project.java_semantic_state(self.tree, None)
+                    == JavaSemanticState::Ready(review.version)
+                && project.java_source_revision(self.tree) == review.source_revision
+        })
+    }
 }
 
 fn show(
@@ -148,9 +164,24 @@ fn show(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    show_workspace(workspace, view, command, None, window, cx)
+}
+
+fn show_workspace(
+    workspace: &mut Workspace,
+    view: View,
+    command: Option<Command>,
+    review: Option<ReviewJavaTest>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let project = workspace.project().clone();
     let active = workspace.active_item_as::<JavaWorkspace>(cx);
-    let source = Source::active(workspace, cx);
+    let mut source = Source::active(workspace, cx);
+    let reviewing = review.is_some();
+    if let Some(source) = &mut source {
+        source.review = review;
+    }
     let tree = if let Some(item) = &active {
         item.read(cx).tree
     } else if let Some(source) = &source {
@@ -186,6 +217,14 @@ fn show(
     window.defer(cx, move |window, cx| {
         item.update(cx, |item, cx| {
             if item.pending.is_some() {
+                return;
+            }
+            if reviewing
+                && source
+                    .as_ref()
+                    .is_none_or(|source| !source.review_current(item.project.read(cx), cx))
+            {
+                item.invalidate(cx);
                 return;
             }
             if item.tree != tree {
@@ -299,6 +338,21 @@ fn declaration_at_line(
     unique_index(methods, |method| method.line == line).map(|method| Node::Method(index, method))
 }
 
+fn review_class(classes: &[TestClass], path: &Path, module: &str, name: &str) -> Option<usize> {
+    // Maven also applies -Dtest to prerequisite modules. Even a path match
+    // cannot disambiguate two classes with the same qualified name.
+    let index = unique_index(classes, |class| class.class == name)?;
+    let class = classes.get(index)?;
+    (class.module == module && class.path == path).then_some(index)
+}
+
+fn review_method(index: usize, methods: &[TestMethod], name: &str, current: bool) -> Option<Node> {
+    if !current {
+        return None;
+    }
+    unique_index(methods, |method| method.name == name).map(|method| Node::Method(index, method))
+}
+
 fn jdwp_port(input: &str) -> Option<u16> {
     let input = input.trim();
     if !input.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -343,9 +397,9 @@ struct Results {
 }
 
 impl Results {
-    fn from_report(report: &TestReport) -> Self {
+    fn from_cases(cases: &[TestCase]) -> Self {
         let mut summary = Self::default();
-        for (index, case) in report.cases.iter().enumerate() {
+        for (index, case) in cases.iter().enumerate() {
             let group = summary.groups.entry(case.class.clone()).or_default();
             group.cases.push(index);
             group.duration = group.duration.saturating_add(case.duration_ms);
@@ -363,6 +417,22 @@ impl Results {
         }
         summary
     }
+}
+
+pub(super) fn test_status(outcome: TestOutcome, current: bool) -> (&'static str, Color) {
+    if !current {
+        return (ui::t("Test results are out of date"), Color::Warning);
+    }
+    let color = match outcome {
+        TestOutcome::Passed => Color::Success,
+        TestOutcome::Failed => Color::Error,
+        TestOutcome::Cancelled => Color::Muted,
+        TestOutcome::NoTarget
+        | TestOutcome::AllSkipped
+        | TestOutcome::MissingReport
+        | TestOutcome::Truncated => Color::Warning,
+    };
+    (outcome.label(), color)
 }
 
 #[derive(Default)]
@@ -443,6 +513,7 @@ struct JavaWorkspace {
     port: Option<Entity<InputField>>,
     cursor: usize,
     selected: bool,
+    reviewed: Option<Source>,
     scroll: UniformListScrollHandle,
     message: Option<(String, Color)>,
     loading: Option<Task<()>>,
@@ -466,6 +537,10 @@ impl JavaWorkspace {
         cx.subscribe(&project, |this, _, event, cx| {
             match event {
                 Event::WorktreeRemoved(id) if this.tree == Some(*id) => this.tree = None,
+                Event::BufferEdited { .. } | Event::WorktreeUpdatedEntries(..)
+                    if this.reviewed.as_ref().is_some_and(|source| {
+                        !source.review_current(this.project.read(cx), cx)
+                    }) => {}
                 Event::RemoteIdChanged(_) | Event::Closed => {}
                 _ => return,
             }
@@ -495,6 +570,7 @@ impl JavaWorkspace {
             port: None,
             cursor: 0,
             selected: false,
+            reviewed: None,
             scroll: UniformListScrollHandle::new(),
             message: None,
             loading: None,
@@ -539,7 +615,13 @@ impl JavaWorkspace {
         let Some(catalog) = &self.catalog else {
             return false;
         };
-        if self.tree != Some(catalog.tree) || !catalog.is_current(cx) {
+        if self.tree != Some(catalog.tree)
+            || !catalog.is_current(cx)
+            || self
+                .reviewed
+                .as_ref()
+                .is_some_and(|source| !source.review_current(self.project.read(cx), cx))
+        {
             self.invalidate(cx);
             return false;
         }
@@ -554,6 +636,7 @@ impl JavaWorkspace {
     fn reset_cursor(&mut self) {
         self.cursor = 0;
         self.selected = false;
+        self.reviewed = None;
         self.scroll = UniformListScrollHandle::new();
     }
 
@@ -563,6 +646,7 @@ impl JavaWorkspace {
         }
         self.cursor = index;
         self.selected = true;
+        self.reviewed = None;
         self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
     }
 
@@ -611,11 +695,7 @@ impl JavaWorkspace {
     fn sync_results(&mut self, cx: &App) {
         let Some(catalog) = &self.catalog else { return };
         let result = match self.project.read(cx).java_tests() {
-            TestState::Finished(result)
-                if result.tree == catalog.tree && result.revision == catalog.revision =>
-            {
-                Some(result.clone())
-            }
+            TestState::Finished(result) if result.tree == catalog.tree => Some(result.clone()),
             _ => None,
         };
         match (&self.data.result, &result) {
@@ -629,7 +709,7 @@ impl JavaWorkspace {
         self.data.selections.remove(&View::Results);
         self.data.summary = result
             .as_ref()
-            .map(|result| Results::from_report(&result.report))
+            .map(|result| Results::from_cases(&result.report.cases))
             .unwrap_or_default();
         if let Some(result) = &result {
             for class in &catalog.classes {
@@ -764,8 +844,29 @@ impl JavaWorkspace {
         if self.view != View::Tests {
             return;
         }
-        let Some(index) = unique_index(&catalog.classes, |class| class.path == source.path) else {
-            return;
+        let index = if let Some(review) = &source.review {
+            self.selected = false;
+            if !source.review_current(self.project.read(cx), cx) {
+                return self.invalidate(cx);
+            }
+            let Some(index) = review_class(
+                &catalog.classes,
+                &source.path,
+                &review.module,
+                &review.class,
+            ) else {
+                return self.error(
+                    ui::t("No tests match the selected module, scope and runner"),
+                    cx,
+                );
+            };
+            index
+        } else {
+            let Some(index) = unique_index(&catalog.classes, |class| class.path == source.path)
+            else {
+                return;
+            };
+            index
         };
         let Some(class) = catalog.classes.get(index) else {
             return;
@@ -786,6 +887,9 @@ impl JavaWorkspace {
             .position(|row| *row == Node::Class(index))
         {
             self.select(row);
+            // While discovery is pending, Enter must not widen a method review
+            // to an entire class.
+            self.selected = source.review.is_none();
         }
         self.load_methods(index, Some((source, command)), window, cx);
     }
@@ -827,9 +931,29 @@ impl JavaWorkspace {
                     && this.view == View::Tests
                     && this.data.rows.get(this.cursor) == Some(&Node::Class(index))
                     && this.data.expanded.contains(&Node::Class(index))
-                    && this.can_start_from_editor(&source, cx)
                     && let Some(methods) = this.data.methods.get(&index)
                 {
+                    if let Some(review) = &source.review {
+                        if this.selected {
+                            return;
+                        }
+                        let current = this.can_start_from_editor(&source, cx)
+                            && source.review_current(this.project.read(cx), cx);
+                        let Some(target) = review_method(index, methods, &review.method, current)
+                            .and_then(|target| {
+                                this.data.rows.iter().position(|row| *row == target)
+                            })
+                        else {
+                            return this
+                                .error(ui::t("Java project changed. Refresh to continue."), cx);
+                        };
+                        this.select(target);
+                        this.reviewed = Some(source);
+                        return;
+                    }
+                    if !this.can_start_from_editor(&source, cx) {
+                        return;
+                    }
                     let Some(target) = declaration_at_line(index, class_line, methods, source.line)
                     else {
                         if command.is_some() {
@@ -1060,7 +1184,12 @@ impl JavaWorkspace {
             return;
         }
         let Some(catalog) = &self.catalog else { return };
-        let run = catalog.run(module, spec, label, cx);
+        let relation = self
+            .reviewed
+            .as_ref()
+            .and_then(|source| source.review.as_ref())
+            .map(|review| review.relation.clone());
+        let run = catalog.run_with_relation(module, spec, label, relation, cx);
         self.message = None;
         self.switch(View::Results, window, cx);
         let task = cx.spawn(async move |this, cx| {
@@ -1378,7 +1507,18 @@ impl JavaWorkspace {
             Node::Case(index) => {
                 let case = self.data.result.as_ref()?.report.cases.get(*index)?;
                 let (status, icon, color) = match case.status {
-                    TestStatus::Passed => (ui::t("Passed"), IconName::Check, Color::Success),
+                    TestStatus::Passed => {
+                        let current = self.data.result.as_ref()?.is_current(self.project.read(cx));
+                        (
+                            ui::t("Passed"),
+                            IconName::Check,
+                            if current {
+                                Color::Success
+                            } else {
+                                Color::Muted
+                            },
+                        )
+                    }
                     TestStatus::Failed => (ui::t("Failed"), IconName::XCircle, Color::Error),
                     TestStatus::Error => (ui::t("Error"), IconName::Warning, Color::Error),
                     TestStatus::Skipped => (ui::t("Skipped"), IconName::Dash, Color::Muted),
@@ -1711,23 +1851,26 @@ impl JavaWorkspace {
             && let Some(result) = &self.data.result
         {
             let summary = &self.data.summary;
+            let (status, color) = test_status(result.report.outcome(), result.is_current(project));
+            let error = result
+                .report
+                .error
+                .as_deref()
+                .map(ui::t)
+                .filter(|error| *error != status)
+                .unwrap_or_default();
             return Some((
                 format!(
-                    "{}  ·  {} {}  ·  {} {}  ·  {} {}  {}",
+                    "{status}  ·  {}  ·  {} {}  ·  {} {}  ·  {} {}  {error}",
                     result.label,
                     result.report.cases.len() - summary.failed - summary.skipped,
                     ui::t("Passed"),
                     summary.failed,
                     ui::t("Failed"),
                     summary.skipped,
-                    ui::t("Skipped"),
-                    result.report.error.as_deref().unwrap_or_default()
+                    ui::t("Skipped")
                 ),
-                if result.report.success && summary.failed == 0 {
-                    Color::Success
-                } else {
-                    Color::Error
-                },
+                color,
             ));
         }
         if !catalog.warnings.is_empty() {
@@ -1896,7 +2039,78 @@ pub fn selected_test(workspace: &Workspace, cx: &App) -> anyhow::Result<Option<T
 #[cfg(test)]
 mod tests {
     use super::*;
-    use project::maven::test_run::TestCase;
+
+    #[test]
+    fn java_review_matches_module_path_class_and_method_without_widening() {
+        let class = TestClass {
+            module: "shop".into(),
+            class: "shop.OrderTest".into(),
+            path: "shop/OrderTest.java".into(),
+            line: 1,
+            engine: "JUnit 5".into(),
+        };
+        let classes = std::slice::from_ref(&class);
+        assert_eq!(
+            review_class(classes, &class.path, "shop", &class.class),
+            Some(0)
+        );
+        assert!(review_class(classes, Path::new("other.java"), "shop", &class.class).is_none());
+        assert!(review_class(classes, &class.path, "inventory", &class.class).is_none());
+        assert!(review_class(classes, &class.path, "shop", "other.OrderTest").is_none());
+        let duplicate = TestClass {
+            module: "inventory".into(),
+            ..class.clone()
+        };
+        assert!(
+            review_class(
+                &[class.clone(), duplicate],
+                &class.path,
+                "shop",
+                &class.class
+            )
+            .is_none()
+        );
+        let methods = [
+            TestMethod {
+                name: "total".into(),
+                line: 4,
+            },
+            TestMethod {
+                name: "price".into(),
+                line: 4,
+            },
+        ];
+        assert_eq!(
+            review_method(0, &methods, "price", true),
+            Some(Node::Method(0, 1))
+        );
+        assert!(review_method(0, &methods, "price", false).is_none());
+        assert!(review_method(0, &methods, "missing", true).is_none());
+        let duplicate = [methods[0].clone(), methods[0].clone()];
+        assert!(review_method(0, &duplicate, "total", true).is_none());
+    }
+
+    #[test]
+    fn java_test_run_requires_current_results_for_success() {
+        for outcome in [
+            TestOutcome::Failed,
+            TestOutcome::NoTarget,
+            TestOutcome::MissingReport,
+            TestOutcome::Truncated,
+            TestOutcome::AllSkipped,
+            TestOutcome::Cancelled,
+        ] {
+            assert!(!matches!(test_status(outcome, true).1, Color::Success));
+        }
+        assert!(matches!(
+            test_status(TestOutcome::Passed, true).1,
+            Color::Success
+        ));
+        assert!(matches!(
+            test_status(TestOutcome::Passed, false).1,
+            Color::Warning
+        ));
+    }
 
     #[gpui::test]
     async fn java_workspace_requires_an_unambiguous_worktree(cx: &mut gpui::TestAppContext) {
@@ -2080,16 +2294,12 @@ mod tests {
             message: None,
             line: None,
         };
-        let summary = Results::from_report(&TestReport {
-            success: false,
-            error: None,
-            cases: vec![
-                case("p.A", TestStatus::Failed),
-                case("p.B", TestStatus::Passed),
-                case("p.A", TestStatus::Skipped),
-                case("p.B", TestStatus::Error),
-            ],
-        });
+        let summary = Results::from_cases(&[
+            case("p.A", TestStatus::Failed),
+            case("p.B", TestStatus::Passed),
+            case("p.A", TestStatus::Skipped),
+            case("p.B", TestStatus::Error),
+        ]);
         assert_eq!(summary.failed, 2);
         assert_eq!(summary.skipped, 1);
         assert_eq!(

@@ -19,6 +19,7 @@ pub mod modeline;
 mod outline;
 pub mod proto;
 mod runnable;
+pub mod structural;
 mod syntax_map;
 mod task_context;
 mod text_diff;
@@ -113,7 +114,7 @@ pub use buffer::Operation;
 pub use buffer::*;
 pub use declarations::{
     Declaration, buffer_declarations, declaration_at, declarations, is_type_declaration,
-    supports_declarations,
+    java_annotation_names, java_declaration_fingerprint, supports_declarations,
 };
 pub use diagnostic::{
     Diagnostic, DiagnosticMessage, DiagnosticSourceKind, RelatedInformation, RelatedLocation,

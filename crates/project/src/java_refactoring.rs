@@ -1,11 +1,14 @@
 mod actions;
 mod disk;
+mod impact;
 mod plan;
 mod transaction;
 
 use crate::{
     Project, ProjectPath, Worktree, WorktreeId,
-    java_project::{JavaOrigin, JavaPathKind, JavaProjectSnapshot, JavaRootKind, JavaSymbol},
+    java_project::{
+        JavaPathKind, JavaProjectSnapshot, JavaRootKind, JavaSemanticState, JavaSymbol,
+    },
     lsp_command::{GetCodeActions, LspCommand as _},
     project_settings::ProjectSettings,
 };
@@ -121,12 +124,17 @@ pub struct PreviewFile {
     pub diff: String,
     pub edit_count: usize,
     pub annotations: Vec<String>,
+    pub risks: Vec<String>,
+    pub test_source: Option<bool>,
+    pub first_changed_line: Option<u32>,
 }
 
 pub struct JavaPreview {
     pub title: String,
     pub files: Vec<PreviewFile>,
     pub warnings: Vec<String>,
+    pub affected_modules: Vec<String>,
+    analysis: impact::Revision,
     pub undo: bool,
     #[cfg(test)]
     fail_after: Option<usize>,
@@ -161,6 +169,7 @@ struct Root {
     server_id: LanguageServerId,
     server: Weak<LanguageServer>,
     java: Option<Arc<JavaProjectSnapshot>>,
+    semantic_state: JavaSemanticState,
 }
 
 impl Root {
@@ -175,15 +184,9 @@ impl Root {
         if owner.kind != JavaPathKind::Root(JavaRootKind::Source) {
             return None;
         }
-        let module = java.module(&owner.module)?;
-        let source = module
-            .roots
-            .iter()
-            .filter(|source| path.starts_with(&source.path))
-            .max_by_key(|source| source.path.components().count())?;
-        (source.kind == JavaRootKind::Source
-            && source.kind_origin != JavaOrigin::Unknown
-            && source.generated.is_none()
+        let (module, source) = java.source_ownership(path)?;
+        let source = source?;
+        (source.generated.is_none()
             && source.path.starts_with(&module.directory)
             && source.path != module.directory)
             .then_some(source.path.as_path())
@@ -205,10 +208,8 @@ impl Root {
             self.server.ptr_eq(&Arc::downgrade(&server)),
             "JDT LS has restarted"
         );
-        let java = current_import(project, self.id, self.server_id)?;
         ensure!(
-            self.java.as_ref().map(|snapshot| snapshot.revision)
-                == java.as_ref().map(|snapshot| snapshot.revision),
+            self.semantic_state == project.java_semantic_state(self.id, None),
             "Java project changed. Request another preview"
         );
         Ok(server)
@@ -283,26 +284,6 @@ impl Root {
         }
         Ok(relative)
     }
-}
-
-fn current_import(
-    project: &Project,
-    tree: WorktreeId,
-    server: LanguageServerId,
-) -> Result<Option<Arc<JavaProjectSnapshot>>> {
-    let mut states = project.java_projects_for_worktree(tree);
-    let Some((id, state)) = states.next() else {
-        return Ok(None);
-    };
-    ensure!(
-        states.next().is_none() && id == server,
-        "Ambiguous Java project import"
-    );
-    ensure!(
-        state.status() == &crate::java_project::JavaImportStatus::Ready,
-        "Wait for Java project import before refactoring"
-    );
-    Ok(state.snapshot().cloned())
 }
 
 #[derive(Clone)]
@@ -542,6 +523,21 @@ impl JavaRequest {
         let tree = project
             .worktree_for_id(symbol.worktree_id(), cx)
             .context("Missing Java worktree")?;
+        let semantic_state = project.java_semantic_state(symbol.worktree_id(), None);
+        let java = match semantic_state {
+            JavaSemanticState::Untracked => None,
+            JavaSemanticState::Ready(version) if version.server == symbol.server_id() => Some(
+                project
+                    .java_project(version.tree)
+                    .and_then(|state| state.snapshot())
+                    .context("Missing Java import")?
+                    .clone(),
+            ),
+            JavaSemanticState::Ready(_) | JavaSemanticState::Ambiguous => {
+                anyhow::bail!("Ambiguous Java project import")
+            }
+            _ => anyhow::bail!("Wait for Java project import before refactoring"),
+        };
         let root = Root {
             project: cx.weak_entity(),
             path: tree.read(cx).abs_path(),
@@ -549,7 +545,8 @@ impl JavaRequest {
             tree: tree.clone(),
             server_id: symbol.server_id(),
             server: Arc::downgrade(&server),
-            java: current_import(project, symbol.worktree_id(), symbol.server_id())?,
+            java,
+            semantic_state,
         };
         root.check(project, cx)?;
         root.relative(project, &path, cx)?;
@@ -802,7 +799,14 @@ impl JavaPreview {
     ) -> Result<Self> {
         let java = root.java.clone();
         let base = root.path.clone();
-        let (files, changes) = cx
+        let inputs = root
+            .project
+            .read_with(cx, |project, cx| {
+                impact::Inputs::capture(project, root.id, &changes, cx)
+            })?
+            .context("Missing refactoring worktree")?;
+        let analysis = inputs.revision.clone();
+        let (files, changes, affected_modules, warnings) = cx
             .background_spawn(async move {
                 let mut files = Vec::with_capacity(changes.len());
                 for change in &changes {
@@ -842,79 +846,24 @@ impl JavaPreview {
                         module,
                         edit_count: change.edit_count,
                         annotations: change.annotations.clone(),
+                        risks: Vec::new(),
+                        test_source: java.as_ref().and_then(|model| {
+                            model.source_ownership(path)?.1.map(|root| root.test)
+                        }),
+                        first_changed_line: first_changed_line(&change.before, &change.after),
                     });
                 }
-                anyhow::Ok((files, changes))
+                let (affected_modules, warnings) =
+                    inputs.analyze(&base, java.as_deref(), &changes, &mut files);
+                anyhow::Ok((files, changes, affected_modules, warnings))
             })
             .await?;
-        let (modules, index) = root.project.read_with(cx, |project, _| {
-            let Some(spring) = project.spring_project(root.id) else {
-                return (BTreeSet::new(), None);
-            };
-            let modules = changes
-                .iter()
-                .filter_map(|change| {
-                    let path = change.old_path.as_ref()?;
-                    spring.module(path).map(|module| module.name.clone())
-                })
-                .collect::<BTreeSet<_>>();
-            (modules, spring.index.clone())
-        })?;
-        let mut warnings = Vec::new();
-        if !modules.is_empty() {
-            warnings.push(i18n::t("Check Spring component scanning, constructor injection and configuration binding after this change.").to_string());
-        }
-        if let Some(index) = index {
-            let affected = changes
-                .iter()
-                .filter_map(|change| change.old_path.clone())
-                .collect::<BTreeSet<_>>();
-            let base = root.path.clone();
-            // A Java edit does not prove a dynamic injection will survive. Keep the
-            // Spring Tools evidence separate from the executable JDT edits.
-            warnings.extend(
-                cx.background_spawn(async move {
-                    let mut related = BTreeSet::new();
-                    for module in modules {
-                        for property in index.properties_for_scope(&module, true) {
-                            if affected.contains(&property.location.path) {
-                                related.insert(format!(
-                                    "Spring · {} · {} ({})",
-                                    property.module, property.name, property.ty
-                                ));
-                            }
-                        }
-                    }
-                    for bean in index
-                        .beans
-                        .iter()
-                        .filter(|bean| affected.contains(&bean.location.path))
-                    {
-                        related.insert(format!(
-                            "Spring · {} · {} · {}",
-                            bean.module, bean.name, bean.ty
-                        ));
-                        for (owner, injection) in index.usages(bean) {
-                            if let Ok(relative) = injection.location.path.strip_prefix(&base) {
-                                related.insert(format!(
-                                    "{} → {} · {}:{}",
-                                    owner.name,
-                                    bean.name,
-                                    relative.display(),
-                                    injection.location.range.start.line.saturating_add(1)
-                                ));
-                            }
-                        }
-                    }
-                    related
-                })
-                .await,
-            );
-        }
         Ok(Self {
             title,
             files,
             warnings,
+            affected_modules,
+            analysis,
             undo,
             root,
             #[cfg(test)]
@@ -933,6 +882,10 @@ impl JavaPreview {
             "This preview has expired"
         );
         self.root.check(project, cx)?;
+        ensure!(
+            self.analysis == impact::Revision::capture(project, self.root.id),
+            "Java project changed. Request another preview"
+        );
         for (path, document) in &self.documents {
             let relative = self.root.relative(project, path, cx)?;
             ensure!(
@@ -982,6 +935,18 @@ impl JavaPreview {
         }
         Ok(())
     }
+}
+
+fn first_changed_line(before: &str, after: &str) -> Option<u32> {
+    if before == after {
+        return None;
+    }
+    let common = before
+        .split_inclusive('\n')
+        .zip(after.split_inclusive('\n'))
+        .take_while(|(old, new)| old == new)
+        .count();
+    u32::try_from(common).ok()?.checked_add(1)
 }
 
 #[cfg(test)]

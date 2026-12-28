@@ -23,8 +23,8 @@ pub(super) struct Changelists {
 }
 
 #[derive(Clone)]
-struct RepositoryTarget {
-    repository: Entity<Repository>,
+pub(super) struct RepositoryTarget {
+    pub(super) repository: Entity<Repository>,
     head: Option<SharedString>,
     branch: Option<SharedString>,
 }
@@ -72,7 +72,7 @@ fn validate_git_environment(environment: &HashMap<String, String>) -> Result<()>
 }
 
 impl RepositoryTarget {
-    async fn validate_backend(&self, local: &LocalRepositoryState) -> Result<()> {
+    pub(super) async fn validate_backend(&self, local: &LocalRepositoryState) -> Result<()> {
         validate_git_environment(&local.environment)?;
         ensure!(
             local.backend.is_trusted()
@@ -94,7 +94,7 @@ impl RepositoryTarget {
         Ok(())
     }
 
-    fn capture(panel: &GitPanel, cx: &App) -> Option<Self> {
+    pub(super) fn capture(panel: &GitPanel, cx: &App) -> Option<Self> {
         let repository = panel.active_repository.clone()?;
         let repo = repository.read(cx);
         Some(Self {
@@ -112,7 +112,7 @@ impl RepositoryTarget {
         self.validate_repository(panel, cx)
     }
 
-    fn validate_repository(&self, panel: &GitPanel, cx: &App) -> Result<()> {
+    pub(super) fn validate_repository(&self, panel: &GitPanel, cx: &App) -> Result<()> {
         let repo = self.repository.read(cx);
         ensure!(
             panel.active_repository.as_ref() == Some(&self.repository)
@@ -152,6 +152,7 @@ pub(super) struct CommitGuard {
     panel: WeakEntity<GitPanel>,
     group: Option<String>,
     check: bool,
+    strict: Option<super::commit_checks::StrictGuard>,
 }
 
 impl CommitGuard {
@@ -199,8 +200,17 @@ impl CommitGuard {
                 .await
                 .map_err(|_| StagedCheckFailed)?;
         }
+        if let Some(strict) = &self.strict {
+            strict
+                .verify(&self.panel, &self.target, &local, &cx)
+                .await?;
+        }
         self.panel.read_with(&cx, |panel, cx| {
             self.target.validate_repository(panel, cx)?;
+            ensure!(
+                self.strict.is_some() == panel.strict_commit_checks(),
+                changed()
+            );
             ensure!(
                 self.group == panel.changelists.selected && !panel.changelists.writing,
                 changed()
@@ -444,7 +454,7 @@ impl GitPanel {
     }
 
     pub(super) fn commit_guard(&self, cx: &Context<Self>) -> Option<CommitGuard> {
-        if !self.has_changelists() && !self.check_staged_changes {
+        if !self.has_changelists() && !self.check_staged_changes && !self.strict_commit_checks() {
             return None;
         }
         let target = RepositoryTarget::capture(self, cx)?;
@@ -463,10 +473,14 @@ impl GitPanel {
             panel: cx.weak_entity(),
             group: self.changelists.selected.clone(),
             check: self.check_staged_changes,
+            strict: super::commit_checks::StrictGuard::capture(self, cx),
         })
     }
 
     pub(super) fn changelist_commit_blocker(&self, cx: &App) -> Option<&'static str> {
+        if let Some(reason) = self.checks_blocker(cx) {
+            return Some(reason);
+        }
         if self.check_staged_changes && !self.can_check_staged_changes(cx) {
             return Some(ui::t(
                 "Requires a trusted local repository with write access.",
@@ -1858,6 +1872,48 @@ mod tests {
             })
             .expect("untouched repository");
         }
+    }
+
+    #[gpui::test]
+    async fn commit_checks_strict_mode_never_auto_stages_or_drops_the_draft(
+        cx: &mut TestAppContext,
+    ) {
+        let Fixture {
+            fs,
+            panel,
+            other,
+            mut cx,
+            ..
+        } = fixture(cx).await;
+        panel.update_in(&mut cx, |panel, window, cx| {
+            assert!(!panel.strict_commit_checks());
+            panel
+                .commit_message_buffer(cx)
+                .update(cx, |buffer, cx| buffer.set_text("Retain this draft", cx));
+            panel.commit_menu_handle.show(window, cx);
+        });
+        draw_panel_frames(&mut cx);
+        cx.dispatch_action(menu::SelectFirst);
+        for _ in 0..5 {
+            cx.dispatch_action(menu::SelectNext);
+        }
+        cx.dispatch_action(menu::Confirm);
+        draw_panel_frames(&mut cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            assert!(panel.strict_commit_checks());
+            assert!(panel.checks_blocker(cx).is_some());
+            assert!(!panel.start_commit(panel.commit_options(), CommitAction::Local, window, cx));
+            assert_eq!(panel.commit_editor.read(cx).text(cx), "Retain this draft");
+            assert!(panel.pending_commit.is_none());
+        });
+        fs.with_git_state(Path::new(path!("/a/repo/.git")), false, |state| {
+            assert_eq!(state.head_contents, state.index_contents);
+            assert!(state.commit_history.is_empty());
+        })
+        .expect("untouched repository");
+        other.update(&mut cx, |repo, cx| repo.set_as_active_repository(cx));
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| assert!(!panel.strict_commit_checks()));
     }
 
     #[gpui::test]

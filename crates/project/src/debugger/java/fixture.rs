@@ -1,5 +1,6 @@
 //! Shared offline integration harness for JDT LS and Spring Tools.
 use super::*;
+use crate::java_project::JavaImportStatus;
 use crate::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
 use gpui::TestAppContext;
 use settings::SettingsStore;

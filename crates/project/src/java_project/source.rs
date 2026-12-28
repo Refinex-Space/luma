@@ -43,3 +43,40 @@ pub(crate) fn checked_offset(text: &Rope, position: Position) -> Option<usize> {
     (text.clip_point_utf16(point, Bias::Left) == point.0)
         .then(|| text.point_utf16_to_offset(point.0))
 }
+
+pub(super) fn snippet(text: &Rope, range: lsp::Range) -> Option<super::JavaUsageSnippet> {
+    if range.start.line != range.end.line || range.start >= range.end {
+        return None;
+    }
+    let start = checked_offset(text, range.start)?;
+    let end = checked_offset(text, range.end)?;
+    if end.checked_sub(start)? > 256 {
+        return None;
+    }
+    let point = text.offset_to_point(start);
+    let line_start = start.checked_sub(point.column as usize)?;
+    let line_end = line_start + text.line_len(point.row) as usize;
+    let from = text.clip_offset(line_start.max(start.saturating_sub(96)), Bias::Right);
+    let to = text.clip_offset(line_end.min(end.saturating_add(160)), Bias::Left);
+    let mut line = text.slice(from..to).to_string();
+    let indent = (line.len() - line.trim_start().len()).min(start - from);
+    line.drain(..indent);
+    let base = from + indent;
+    Some((line, start - base..end - base))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn java_usage_snippets_preserve_utf16_boundaries() {
+        let line = format!("{}服务.charge(1, 20);", "😀".repeat(90));
+        let text = Rope::from(format!("class Store {{\n   {line}\n}}").as_str());
+        let range = |start, end| lsp::Range::new(Position::new(1, start), Position::new(1, end));
+        let (excerpt, highlight) = snippet(&text, range(186, 192)).expect("method");
+        assert_eq!(excerpt.get(highlight), Some("charge"));
+        assert!(excerpt.len() < line.len());
+        assert!(snippet(&text, range(4, 5)).is_none());
+        assert!(snippet(&text, range(186, 9999)).is_none());
+    }
+}

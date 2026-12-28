@@ -56,6 +56,8 @@ actions!(
         ShowAnnotationProcessing,
         /// Show project usages of the selected Java symbol and refresh them as files change.
         FindUsages,
+        /// Trace callers and related tests from the Java symbol at the cursor.
+        AnalyzeSymbolImpact,
         /// Choose a semantic Java refactoring for the current selection and preview its changes.
         Refactor,
         /// Preview reverting the most recent Java refactoring in this project.
@@ -79,6 +81,19 @@ pub struct OpenJavaLens {
     pub anchor: text::Anchor,
     pub server_id: lsp::LanguageServerId,
     pub kind: project::java_project::JavaUsageKind,
+}
+
+/// Opens test discovery for review. The receiver verifies the active source,
+/// module and exact test method again before selecting a row.
+#[derive(PartialEq, Clone, Action)]
+#[action(no_json, no_register)]
+pub struct ReviewJavaTest {
+    pub relation: project::java_context::TestRelation,
+    pub module: String,
+    pub class: String,
+    pub method: String,
+    pub version: project::java_project::JavaSemanticVersion,
+    pub source_revision: u64,
 }
 
 /// Selects the next occurrence of the current selection.
@@ -1039,6 +1054,10 @@ actions!(
         ToggleSoftWrap,
         /// Toggles the tab bar display.
         ToggleTabBar,
+        /// Reviews and restores local changes in the current worktree.
+        ShowLocalHistory,
+        /// Traces the declarations, aliases and implementations of the selected symbol.
+        TraceSymbolOrigins,
         /// Traces assignments, parameters and direct calls that supply the selected value.
         ShowValueSources,
         /// Traces reads, arguments and returns reached by the selected value.

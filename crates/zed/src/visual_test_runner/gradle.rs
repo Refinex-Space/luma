@@ -327,6 +327,24 @@ impl Probe<'_> {
         self.search(":assets:noSuchTask", 0, cx)?;
         self.capture("11-no-results", cx)?;
         self.clear(cx);
+        if model
+            .test_tasks
+            .iter()
+            .any(|binding| binding.task == ":app:test")
+        {
+            cx.simulate_keystrokes(self.handle.into(), "right");
+            self.check(model.test_tasks.len(), None, cx)?;
+            self.search(":app:test", 1, cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "down enter");
+            self.check(3, None, cx)?;
+            self.capture("11a-test-targets", cx)?;
+            self.search("usesFallbackRecipient", 1, cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "down");
+            self.capture("11b-method-selection", cx)?;
+            self.clear(cx);
+            cx.simulate_keystrokes(self.handle.into(), "escape left");
+            self.check(tasks, None, cx)?;
+        }
         cx.simulate_keystrokes(self.handle.into(), "left left left left left");
         self.check(build_files, None, cx)?;
         let file = "app/build.gradle.kts";

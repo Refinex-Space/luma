@@ -1126,12 +1126,21 @@ impl SettingsStore {
                 });
             }
             (LocalSettingsPath::InWorktree(directory_path), LocalSettingsKind::Settings, None) => {
-                zed_settings_changed = self
+                let removed = self
                     .local_settings
                     .remove(&(root_id, directory_path.clone()))
                     .is_some();
                 self.file_errors
                     .remove(&SettingsFile::Project((root_id, directory_path)));
+                if removed {
+                    // Recomputing a subtree only visits surviving files. A deleted
+                    // override must also disappear from the per-setting lookup cache.
+                    for setting in self.setting_values.values_mut() {
+                        setting.clear_local_values(root_id);
+                    }
+                    self.recompute_values(Some((root_id, RelPath::empty())), cx);
+                }
+                return Ok(());
             }
             (
                 LocalSettingsPath::InWorktree(directory_path),
@@ -2081,6 +2090,53 @@ mod tests {
             store.get::<AutoUpdateSetting>(None),
             &AutoUpdateSetting { auto_update: false },
             "dev override from default settings should apply",
+        );
+    }
+
+    #[gpui::test]
+    fn deleting_local_settings_restores_parent_without_losing_children(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &default_settings());
+        store.register_setting::<DefaultLanguageSettings>();
+        let tree = WorktreeId::from_usize(1);
+        let other = WorktreeId::from_usize(2);
+        for (id, path, content) in [
+            (tree, rel_path("src"), Some(r#"{"tab_size":3}"#)),
+            (tree, rel_path("src/main"), Some(r#"{"tab_size":6}"#)),
+            (
+                tree,
+                rel_path("src/main/sub"),
+                Some(r#"{"preferred_line_length":91}"#),
+            ),
+            (other, rel_path("src/main"), Some(r#"{"tab_size":8}"#)),
+            (tree, rel_path("src/main"), None),
+        ] {
+            store
+                .set_local_settings(
+                    id,
+                    LocalSettingsPath::InWorktree(path.into()),
+                    LocalSettingsKind::Settings,
+                    content,
+                    cx,
+                )
+                .expect("change project settings");
+        }
+        let value = |worktree_id, path| {
+            store.get::<DefaultLanguageSettings>(Some(SettingsLocation { worktree_id, path }))
+        };
+        assert_eq!(value(tree, rel_path("src/main/App.java")).tab_size.get(), 3);
+        assert_eq!(
+            value(tree, rel_path("src/main/sub/Test.java"))
+                .tab_size
+                .get(),
+            3
+        );
+        assert_eq!(
+            value(tree, rel_path("src/main/sub/Test.java")).preferred_line_length,
+            91
+        );
+        assert_eq!(
+            value(other, rel_path("src/main/App.java")).tab_size.get(),
+            8
         );
     }
 

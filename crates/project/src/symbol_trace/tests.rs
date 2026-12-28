@@ -535,6 +535,30 @@ async fn semantic_revocation_before_dispatch_never_exposes_source(cx: &mut TestA
 }
 
 #[gpui::test]
+async fn semantic_legacy_remote_anchor_locations_need_an_independent_version(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new(false, cx).await;
+    let store = fixture
+        .project
+        .read_with(cx, |project, _| project.lsp_store());
+    store.update(cx, |store, cx| {
+        let id = *store
+            .relevant_server_ids_for_capability_check(&fixture.source, cx)
+            .iter()
+            .next()
+            .expect("language server");
+        store.insert_synced_server_capabilities(
+            id,
+            r#"{"definitionProvider":true,"lumaSymbolOriginsV1":19}"#,
+        );
+        assert_eq!(peer::negotiated(store, &fixture.source, cx), Some((id, 19)));
+        store.insert_synced_server_capabilities(id, r#"{"definitionProvider":true}"#);
+        assert_eq!(peer::negotiated(store, &fixture.source, cx), None);
+    });
+}
+
+#[gpui::test]
 async fn semantic_transient_worktree_changes_cancel_queued_callbacks(cx: &mut TestAppContext) {
     let fixture = Fixture::new(false, cx).await;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -553,6 +577,38 @@ async fn semantic_transient_worktree_changes_cancel_queued_callbacks(cx: &mut Te
     });
     assert!(pending.await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[gpui::test]
+async fn semantic_remote_host_does_not_inspect_another_peers_document(cx: &mut TestAppContext) {
+    use client::proto::{PeerId, REMOTE_SERVER_PEER_ID};
+    let fixture = Fixture::new(false, cx).await;
+    let store = fixture
+        .project
+        .read_with(cx, |project, _| project.buffer_store().clone());
+    let other = PeerId {
+        owner_id: 42,
+        id: 7,
+    };
+    for peer in [other, REMOTE_SERVER_PEER_ID] {
+        store
+            .update(cx, |store, cx| {
+                store.create_buffer_for_peer(&fixture.source, peer, cx)
+            })
+            .await
+            .expect("share with one peer");
+        cx.read(|cx| {
+            let project = fixture.project.read(cx);
+            let source = fixture.source.read(cx);
+            assert!(store.read(cx).is_shared(source.remote_id(), cx));
+            let path = ProjectPath::from_file(source.file().expect("source").as_ref(), cx);
+            let claim = peer::document(source, &path);
+            assert_eq!(
+                peer::inspect(project.lsp_store().read(cx), &claim, cx).is_some(),
+                peer == REMOTE_SERVER_PEER_ID
+            );
+        });
+    }
 }
 
 const QUOTE: &str = "fn quote(count: i32, other: i32) -> i32 { let cost = calc::price(count); let extra = calc::price(other); cost }";

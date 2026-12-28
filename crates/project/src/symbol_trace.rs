@@ -1,3 +1,5 @@
+mod peer;
+pub use peer::register_remote_symbol_origins;
 #[cfg(test)]
 mod tests;
 pub mod value_flow;
@@ -182,6 +184,7 @@ struct Source {
     file: Document,
     language: LanguageName,
     servers: Vec<Server>,
+    remote: Option<peer::Remote>,
     java: Option<JavaSemanticState>,
     active: async_channel::Sender<()>,
     cancellations: Vec<async_channel::Receiver<()>>,
@@ -200,7 +203,10 @@ impl Source {
             .cancellations
             .iter()
             .any(async_channel::Receiver::is_closed)
-            || !project.is_local()
+            || self.remote.as_ref().map_or_else(
+                || !project.is_local(),
+                |remote| !remote.current(project, &self.file.buffer, cx),
+            )
             || !self.file.current(project, cx)
             || self.java.is_some_and(|state| {
                 project.java_semantic_state(self.file.path.worktree_id, None) != state
@@ -215,7 +221,7 @@ impl Source {
         document
             .language()
             .is_some_and(|language| language.name() == self.language)
-            && ids.len() == self.servers.len()
+            && (self.remote.is_some() || ids.len() == self.servers.len())
             && self.servers.iter().all(|binding| {
                 ids.contains(&binding.id)
                     && store
@@ -267,6 +273,7 @@ impl SymbolTrace {
 
 enum Reply {
     Language(OriginKind, Result<Value, TraceGap>),
+    Remote(Result<peer::Batch, TraceGap>),
     Provider(Result<Vec<SymbolContribution>, TraceGap>),
 }
 
@@ -426,7 +433,7 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Result<Task<Result<SymbolTrace>>> {
         ensure!(
-            self.is_local() && !self.is_shared() && !self.is_disconnected(cx),
+            !self.is_shared() && !self.is_disconnected(cx),
             "{}",
             restricted()
         );
@@ -491,40 +498,68 @@ impl Project {
         let mut servers = Vec::new();
         let mut guards = Vec::new();
         let mut work = FuturesUnordered::new();
-        let uri = lsp::Uri::from_file_path(worktree.absolutize(&file.path.path))
-            .ok()
-            .context(stale())?;
-        lsp.update(cx, |store, cx| -> Result<()> {
-            for id in store.relevant_server_ids_for_capability_check(&buffer, cx) {
-                let server = store.language_server_for_id(id).context(stale())?;
-                let version = store
-                    .current_document_version(buffer.read(cx), id)
-                    .context(stale())?;
-                let encoding = server.capabilities().position_encoding;
-                ensure!(
-                    server.is_connected()
-                        && encoding
-                            .is_none_or(|encoding| encoding == lsp::PositionEncodingKind::UTF16),
-                    "{}",
-                    stale()
-                );
-                guards.push(store.prevent_workspace_edits(id).context(stale())?);
-                servers.push(Server {
-                    id,
-                    instance: Arc::downgrade(&server),
-                    version,
-                });
-                enqueue(store, &buffer, &server, &uri, snapshot.position, &work, cx);
-            }
-            Ok(())
-        })?;
+        let remote = if self.is_via_remote_server() {
+            let (remote, request) = peer::request(self, &file, snapshot.position, cx)?;
+            work.push(request);
+            Some(remote)
+        } else {
+            let uri = lsp::Uri::from_file_path(worktree.absolutize(&file.path.path))
+                .ok()
+                .context(stale())?;
+            lsp.update(cx, |store, cx| -> Result<()> {
+                for id in store.relevant_server_ids_for_capability_check(&buffer, cx) {
+                    let server = store.language_server_for_id(id).context(stale())?;
+                    let version = store
+                        .current_document_version(buffer.read(cx), id)
+                        .context(stale())?;
+                    let encoding = server.capabilities().position_encoding;
+                    ensure!(
+                        server.is_connected()
+                            && encoding.is_none_or(|encoding| encoding == lsp::PositionEncodingKind::UTF16),
+                        "{}",
+                        stale()
+                    );
+                    guards.push(store.prevent_workspace_edits(id).context(stale())?);
+                    servers.push(Server {
+                        id,
+                        instance: Arc::downgrade(&server),
+                        version,
+                    });
+                    enqueue(store, &buffer, &server, &uri, snapshot.position, &work, cx);
+                }
+                Ok(())
+            })?;
+            None
+        };
         ensure!(
             !work.is_empty() || !providers.is_empty(),
             TraceGap::Unavailable
         );
         let (active, revoked) = async_channel::bounded(1);
-        let ids = servers.iter().map(|server| server.id).collect();
-        let subscriptions = self.observe_trace_document(&file, &trust, ids, &active, cx);
+        let ids = servers
+            .iter()
+            .map(|server| server.id)
+            .chain(remote.as_ref().map(|remote| remote.server))
+            .collect();
+        let mut subscriptions = self.observe_trace_document(&file, &trust, ids, &active, cx);
+        if let Some(client) = self.remote_client() {
+            // The same entity can reconnect without a project-level disconnect.
+            // Observe the transition and latch the successful reconnect event.
+            subscriptions.push(cx.observe(&client, {
+                let active = active.clone();
+                move |_, client, cx| {
+                    if client.read(cx).connection_state() != remote::ConnectionState::Connected {
+                        active.close();
+                    }
+                }
+            }));
+            subscriptions.push(cx.subscribe(&client, {
+                let active = active.clone();
+                move |_, _, _: &remote::RemoteClientEvent, _| {
+                    active.close();
+                }
+            }));
+        }
         let mut gaps = BTreeSet::new();
         if providers.len() > MAX_PROVIDERS {
             gaps.insert(TraceGap::Limit);
@@ -540,6 +575,7 @@ impl Project {
             file,
             language,
             servers,
+            remote,
             java,
             active,
             cancellations,
@@ -646,6 +682,12 @@ impl Collection {
                     }
                 }
             }
+            Reply::Remote(Ok(batch)) => {
+                trace.gaps.extend(batch.gaps);
+                for (kind, path, target) in batch.rows {
+                    groups.entry((kind, path)).or_default().push(target);
+                }
+            }
             Reply::Provider(Ok(items)) => {
                 if items.len() > MAX_RESULTS {
                     trace.gaps.insert(TraceGap::Limit);
@@ -668,7 +710,7 @@ impl Collection {
                     }
                 }
             }
-            Reply::Provider(Err(gap)) | Reply::Language(_, Err(gap)) => {
+            Reply::Remote(Err(gap)) | Reply::Provider(Err(gap)) | Reply::Language(_, Err(gap)) => {
                 trace.gaps.insert(gap);
                 return Ok(());
             }

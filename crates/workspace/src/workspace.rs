@@ -338,9 +338,25 @@ pub trait TerminalProvider {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Option<Result<ExitStatus>>>;
+
+    /// Providers with a task-specific stop handle publish it only after the
+    /// terminal exists. A plain shell or an unrelated terminal is never a target.
+    fn spawn_tracked(
+        &self,
+        task: SpawnInTerminal,
+        _launch: tasks::TaskLaunch,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Option<Result<ExitStatus>>> {
+        self.spawn(task, window, cx)
+    }
 }
 
 pub trait DebuggerProvider {
+    fn run_toolbar(&self) -> Option<AnyView> {
+        None
+    }
+
     // `active_buffer` is used to resolve build task's name against language-specific tasks.
     fn start_session(
         &self,

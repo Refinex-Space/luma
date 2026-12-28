@@ -548,6 +548,7 @@ impl DapStore {
         };
         let session = Session::new(
             self.breakpoint_store.clone(),
+            self.worktree_store.downgrade(),
             session_id,
             parent_session,
             label,

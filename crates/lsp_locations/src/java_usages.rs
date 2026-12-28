@@ -1,3 +1,7 @@
+mod render;
+mod tree;
+
+use collections::HashMap;
 use editor::{
     Editor, SelectionEffects,
     actions::{FindUsages, OpenJavaLens},
@@ -5,16 +9,23 @@ use editor::{
 };
 use gpui::{
     Action, DispatchPhase, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
-    ScrollStrategy, Task, UniformListScrollHandle, WeakEntity, actions, uniform_list,
+    ScrollStrategy, Task, UniformListScrollHandle, WeakEntity, actions,
 };
 use language::{Bias, Buffer, point_from_lsp};
+use picker::{MatchLocation, PreviewBackend, PreviewUpdate};
 use project::{
-    Event, File, PathChange, Project,
-    java_project::{JavaSymbol, JavaUsage, JavaUsageKind, JavaUsages},
+    Event, File, PathChange, Project, WorktreeId, WorktreeSettings,
+    java_project::{
+        JavaSemanticState, JavaSymbol, JavaUsage, JavaUsageKind, JavaUsageScope, JavaUsageSnippet,
+        JavaUsages,
+    },
     trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
 };
-use std::{any::TypeId, time::Duration};
-use ui::{ListItem, Tooltip, prelude::*};
+use settings::{Settings as _, SettingsStore, WorktreeSettingsContent};
+use std::{any::TypeId, collections::BTreeSet, ops::Range, path::Path, sync::Arc, time::Duration};
+use tree::{ResultTree, Row};
+use ui::prelude::*;
+use util::{ResultExt as _, rel_path::RelPath};
 use workspace::{
     Workspace,
     dock::{DockPosition, Panel, PanelEvent},
@@ -96,27 +107,47 @@ fn show(
     cx: &mut Context<Workspace>,
 ) {
     let project = workspace.project().clone();
+    let mut unavailable = State::Unavailable;
     let query = source.and_then(|(buffer, anchor)| {
-        let symbol = project
-            .update(cx, |project, cx| {
-                project.java_symbol(buffer.clone(), anchor, cx)
-            })
-            .ok()?;
+        let symbol = match project.update(cx, |project, cx| {
+            project.java_symbol(buffer.clone(), anchor, cx)
+        }) {
+            Ok(symbol) => symbol,
+            Err(_) => {
+                if let Some(file) = File::from_dyn(buffer.read(cx).file()) {
+                    let state = project
+                        .read(cx)
+                        .java_semantic_state(file.worktree_id(cx), None);
+                    if matches!(
+                        state,
+                        JavaSemanticState::Ambiguous | JavaSemanticState::Restricted
+                    ) {
+                        unavailable = State::Blocked(state);
+                    }
+                }
+                return None;
+            }
+        };
         if requested_server.is_some_and(|id| symbol.server_id() != id) {
             return None;
         }
-        let name = SharedString::new(symbol.spelling());
         // Replacing a preview tab may close the last editor for this file.
         let registration = buffer.read(cx).file().is_some().then(|| {
             project.update(cx, |project, cx| {
                 project.register_buffer_with_language_servers(&buffer, cx)
             })
         });
-        Some((symbol, name, registration))
+        let visibility = Visibility::capture(project.read(cx), symbol.worktree_id(), cx);
+        Some(Query {
+            symbol,
+            anchor,
+            visibility,
+            _registration: registration,
+        })
     });
     let panel = workspace.panel::<JavaUsagesPanel>(cx).unwrap_or_else(|| {
         let workspace_handle = cx.weak_entity();
-        let panel = cx.new(|cx| JavaUsagesPanel::new(project, workspace_handle, cx));
+        let panel = cx.new(|cx| JavaUsagesPanel::new(project, workspace_handle, window, cx));
         workspace.add_panel(panel.clone(), window, cx);
         workspace.register_action(|workspace, _: &ToggleUsages, window, cx| {
             workspace.toggle_panel_focus::<JavaUsagesPanel>(window, cx);
@@ -124,54 +155,130 @@ fn show(
         panel
     });
     panel.update(cx, |panel, cx| {
+        panel.clear(unavailable, cx);
         panel.query = query;
         panel.kind = kind;
-        panel.library = false;
-        panel.cursor = 0;
-        panel.scroll = UniformListScrollHandle::new();
-        panel.refresh(false, cx);
+        panel.refresh(false, window, cx);
     });
     workspace.focus_panel::<JavaUsagesPanel>(window, cx);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Unavailable,
+    Blocked(JavaSemanticState),
     Loading,
     Ready,
     Failed,
     OpenFailed,
+    Cancelled,
+}
+
+struct Query {
+    symbol: JavaSymbol,
+    anchor: text::Anchor,
+    visibility: Visibility,
+    _registration: Option<project::lsp_store::OpenLspBufferHandle>,
+}
+
+#[derive(PartialEq)]
+struct Visibility {
+    global: WorktreeSettings,
+    local: Vec<(Arc<RelPath>, WorktreeSettingsContent)>,
+    roots: BTreeSet<Arc<Path>>,
+}
+
+impl Visibility {
+    fn capture(project: &Project, tree: WorktreeId, cx: &App) -> Self {
+        let root = project
+            .worktree_for_id(tree, cx)
+            .map(|tree| tree.read(cx).abs_path());
+        let roots = project
+            .visible_worktrees(cx)
+            .filter_map(|other| {
+                let other = other.read(cx);
+                (other.is_local()
+                    && !other.is_single_file()
+                    && other.abs_path().starts_with(root.as_ref()?))
+                .then(|| other.abs_path())
+            })
+            .collect();
+        let local = cx
+            .global::<SettingsStore>()
+            .local_settings(tree)
+            .filter(|(_, settings)| settings.worktree != WorktreeSettingsContent::default())
+            .map(|(path, settings)| (path, settings.worktree.clone()))
+            .collect();
+        Self {
+            global: WorktreeSettings::get_global(cx).clone(),
+            local,
+            roots,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Preview,
+    Editor,
+}
+
+enum Preview {
+    Empty,
+    Ready(Arc<dyn PreviewBackend>),
+    Failed,
+}
+
+fn checked_range(text: &Buffer, range: lsp::Range) -> Option<Range<text::Point>> {
+    let start = point_from_lsp(range.start);
+    let end = point_from_lsp(range.end);
+    if text.clip_point_utf16(start, Bias::Left) != start.0
+        || text.clip_point_utf16(end, Bias::Right) != end.0
+    {
+        return None;
+    }
+    Some(text.point_utf16_to_point(start.0)..text.point_utf16_to_point(end.0))
 }
 
 struct JavaUsagesPanel {
     focus: FocusHandle,
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
-    query: Option<(
-        JavaSymbol,
-        SharedString,
-        Option<project::lsp_store::OpenLspBufferHandle>,
-    )>,
+    query: Option<Query>,
     kind: JavaUsageKind,
     active: bool,
-    cursor: usize,
-    library: bool,
     state: State,
-    usages: JavaUsages,
+    semantics: Option<JavaSemanticState>,
+    tree: ResultTree,
     scroll: UniformListScrollHandle,
+    compact: bool,
+    preview_enabled: bool,
+    preview: Preview,
     revision: u64,
     task: Option<Task<()>>,
     navigation: Option<Task<()>>,
+    snippets: HashMap<usize, Option<JavaUsageSnippet>>,
+    snippet_task: Option<Task<()>>,
+    snippet_range: Option<Range<usize>>,
 }
 
 impl JavaUsagesPanel {
     fn new(
         project: Entity<Project>,
         workspace: WeakEntity<Workspace>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.subscribe(&project, |this, project, event, cx| {
-            let Some((symbol, ..)) = &this.query else {
+        cx.observe_in(&project, window, |this, _, window, cx| {
+            if this.query.is_some() && this.semantics != this.current_semantics(cx) {
+                this.refresh(false, window, cx);
+            }
+        })
+        .detach();
+        cx.observe_global_in::<SettingsStore>(window, Self::visibility_changed)
+            .detach();
+        cx.subscribe_in(&project, window, |this, project, event, window, cx| {
+            let Some(Query { symbol, .. }) = &this.query else {
                 return;
             };
             let tree = symbol.worktree_id();
@@ -189,7 +296,7 @@ impl JavaUsagesPanel {
                             })
                         });
                     if is_java {
-                        this.refresh(true, cx);
+                        this.refresh(true, window, cx);
                     }
                 }
                 Event::WorktreeUpdatedEntries(id, changes)
@@ -198,11 +305,18 @@ impl JavaUsagesPanel {
                             *change != PathChange::Loaded && path.extension() == Some("java")
                         }) =>
                 {
-                    this.refresh(true, cx)
+                    this.refresh(true, window, cx)
                 }
-                Event::LanguageServerRemoved(id) if *id == symbol.server_id() => this.clear(cx),
-                Event::WorktreeRemoved(id) if *id == tree => this.clear(cx),
-                Event::RemoteIdChanged(_) | Event::Closed => this.clear(cx),
+                Event::LanguageServerRemoved(id) if *id == symbol.server_id() => {
+                    this.clear(State::Unavailable, cx)
+                }
+                Event::WorktreeRemoved(id) if *id == tree => this.clear(State::Unavailable, cx),
+                Event::WorktreeAdded(_)
+                | Event::WorktreeRemoved(_)
+                | Event::WorktreePathsChanged { .. } => {
+                    this.visibility_changed(window, cx);
+                }
+                Event::RemoteIdChanged(_) | Event::Closed => this.clear(State::Unavailable, cx),
                 _ => {}
             }
         })
@@ -212,7 +326,7 @@ impl JavaUsagesPanel {
                 if let TrustedWorktreesEvent::Restricted(owner, _) = event
                     && *owner == this.project.read(cx).worktree_store().downgrade()
                 {
-                    this.clear(cx);
+                    this.clear(State::Blocked(JavaSemanticState::Restricted), cx);
                 }
             })
             .detach();
@@ -224,41 +338,104 @@ impl JavaUsagesPanel {
             query: None,
             kind: JavaUsageKind::References,
             active: false,
-            cursor: 0,
-            library: false,
             state: State::Unavailable,
-            usages: JavaUsages::default(),
+            semantics: None,
+            tree: ResultTree::default(),
             scroll: UniformListScrollHandle::new(),
+            compact: false,
+            preview_enabled: false,
+            preview: Preview::Empty,
             revision: 0,
             task: None,
             navigation: None,
+            snippets: HashMap::default(),
+            snippet_task: None,
+            snippet_range: None,
         }
     }
 
-    fn clear(&mut self, cx: &mut Context<Self>) {
-        self.query = None;
-        self.refresh(false, cx);
+    fn current_semantics(&self, cx: &App) -> Option<JavaSemanticState> {
+        let symbol = &self.query.as_ref()?.symbol;
+        Some(
+            self.project
+                .read(cx)
+                .java_semantic_state(symbol.worktree_id(), Some(symbol.server_id())),
+        )
     }
 
-    fn refresh(&mut self, edited: bool, cx: &mut Context<Self>) {
+    fn visibility_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(query) = &mut self.query else { return };
+        let next = Visibility::capture(self.project.read(cx), query.symbol.worktree_id(), cx);
+        if query.visibility != next {
+            query.visibility = next;
+            // A newly private target can disappear without a Java file event.
+            // Don't carry its selection or automatically preview the replacement.
+            self.preview_enabled = false;
+            self.tree.clear_selections();
+            self.refresh(false, window, cx);
+        }
+    }
+
+    fn current(&self, revision: u64, cx: &App) -> bool {
+        self.active
+            && revision == self.revision
+            && self.query.is_some()
+            && self.semantics == self.current_semantics(cx)
+    }
+
+    fn has_results(&self) -> bool {
+        matches!(self.state, State::Ready | State::OpenFailed)
+    }
+
+    fn invalidate(&mut self, cx: &mut Context<Self>) {
         self.revision += 1;
         self.task = None;
         self.navigation = None;
-        self.usages = JavaUsages::default();
-        self.state = State::Unavailable;
+        self.preview = Preview::Empty;
+        self.snippets.clear();
+        self.snippet_task = None;
+        self.snippet_range = None;
+        self.tree.set_items(JavaUsages::default(), self.kind);
         cx.notify();
-        let Some((symbol, ..)) = &self.query else {
+    }
+
+    fn clear(&mut self, state: State, cx: &mut Context<Self>) {
+        self.invalidate(cx);
+        self.state = state;
+        self.query = None;
+        self.semantics = None;
+        self.preview_enabled = false;
+        self.tree = ResultTree::default();
+        self.scroll = UniformListScrollHandle::new();
+    }
+
+    fn refresh(&mut self, edited: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(semantics) = self.current_semantics(cx) else {
             return;
         };
-        if !self.active {
+        if semantics == JavaSemanticState::Restricted {
+            self.clear(State::Blocked(semantics), cx);
             return;
         }
+        self.invalidate(cx);
+        self.semantics = Some(semantics);
+        if !self.active || self.state == State::Cancelled {
+            return;
+        }
+        if !matches!(
+            semantics,
+            JavaSemanticState::Ready(_) | JavaSemanticState::Untracked
+        ) {
+            self.state = State::Blocked(semantics);
+            return;
+        }
+        let Some(query) = &self.query else { return };
         self.state = State::Loading;
-        let symbol = symbol.clone();
+        let symbol = query.symbol.clone();
         let project = self.project.clone();
         let kind = self.kind;
         let revision = self.revision;
-        self.task = Some(cx.spawn(async move |panel, cx| {
+        self.task = Some(cx.spawn_in(window, async move |panel, cx| {
             if edited {
                 cx.background_executor()
                     .timer(Duration::from_millis(320))
@@ -281,300 +458,331 @@ impl JavaUsagesPanel {
                     .await;
             }
             panel
-                .update(cx, |panel, cx| {
-                    if panel.revision != revision {
+                .update_in(cx, |panel, window, cx| {
+                    if !panel.current(revision, cx) {
                         return;
                     }
+                    panel.task = None;
                     match result {
                         Ok(usages) => {
-                            panel.usages = usages;
                             panel.state = State::Ready;
-                            panel.cursor = panel.cursor.min(panel.rows().len().saturating_sub(1));
+                            panel.tree.set_items(usages, kind);
+                            panel.selection_changed(window, cx);
                         }
-                        Err(_) => panel.state = State::Failed,
+                        Err(_) => {
+                            panel.state = State::Failed;
+                            cx.notify();
+                        }
                     }
-                    cx.notify();
                 })
-                .ok();
+                .log_err();
         }));
     }
 
-    fn rows(&self) -> &[JavaUsage] {
-        if self.library {
-            &self.usages.libraries
-        } else {
-            &self.usages.project
+    fn set_kind(&mut self, kind: JavaUsageKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind != kind && self.query.is_some() {
+            self.kind = kind;
+            self.state = State::Unavailable;
+            self.refresh(false, window, cx);
         }
     }
 
-    fn open(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((symbol, ..)) = &self.query else {
+    fn queue_snippets(&mut self, range: Range<usize>, window: &Window, cx: &mut Context<Self>) {
+        if self.snippet_task.is_some() || self.tree.scope == Some(JavaUsageScope::Library) {
+            return;
+        }
+        // UniformList measures a single row before rendering the visible range.
+        // Coalesce both passes so one file read serves all of its visible hits.
+        if self.snippet_range.replace(range).is_none() {
+            cx.defer_in(window, |panel, _, cx| panel.load_snippets(cx));
+        }
+    }
+
+    fn load_snippets(&mut self, cx: &mut Context<Self>) {
+        let Some(range) = self.snippet_range.take() else {
             return;
         };
-        let Some(usage) = self.rows().get(index).cloned() else {
-            return;
-        };
-        let range = usage.range;
-        self.cursor = index;
-        let open = self
-            .project
-            .update(cx, |project, cx| project.open_java_usage(symbol, usage, cx));
+        let Some(query) = &self.query else { return };
         let revision = self.revision;
-        self.navigation = Some(cx.spawn_in(window, async move |panel, cx| {
-            let result = open.await;
+        if !self.current(revision, cx) || !self.has_results() {
+            return;
+        }
+        let cursor = self.tree.cursor;
+        let visible = std::iter::once(cursor)
+            .chain(range.filter(|index| *index != cursor))
+            .filter_map(|index| self.tree.rows.get(index)?.project_index())
+            .collect::<Vec<_>>();
+        if self.snippets.len() > 128 {
+            self.snippets.retain(|index, _| visible.contains(index));
+        }
+        let (indices, targets): (Vec<_>, Vec<_>) = visible
+            .into_iter()
+            .filter(|index| !self.snippets.contains_key(index))
+            .take(32)
+            .filter_map(|index| Some((index, self.tree.items.project.get(index)?.clone())))
+            .unzip();
+        if targets.is_empty() {
+            return;
+        }
+        let request = self.project.update(cx, |project, cx| {
+            project.java_usage_snippets(&query.symbol, targets, cx)
+        });
+        self.snippet_task = Some(cx.spawn(async move |panel, cx| {
+            let results = request.await;
             panel
-                .update_in(cx, |panel, window, cx| {
-                    if panel.revision != revision {
+                .update(cx, |panel, cx| {
+                    if !panel.current(revision, cx) {
                         return;
                     }
-                    let Some((buffer, range)) = result.ok().and_then(|buffer| {
-                        let text = buffer.read(cx);
-                        let start = point_from_lsp(range.start);
-                        let end = point_from_lsp(range.end);
-                        if text.clip_point_utf16(start, Bias::Left) != start.0
-                            || text.clip_point_utf16(end, Bias::Right) != end.0
-                        {
-                            return None;
-                        }
-                        let range =
-                            text.point_utf16_to_point(start.0)..text.point_utf16_to_point(end.0);
-                        Some((buffer, range))
-                    }) else {
-                        panel.state = State::OpenFailed;
-                        cx.notify();
-                        return;
-                    };
-                    if let Some(workspace) = panel.workspace.upgrade() {
-                        workspace.update(cx, |workspace, cx| {
-                            let editor = workspace.open_project_item::<Editor>(
-                                None, buffer, true, true, true, true, window, cx,
-                            );
-                            editor.update(cx, |editor, cx| {
-                                editor.change_selections(
-                                    SelectionEffects::scroll(Autoscroll::center()),
-                                    window,
-                                    cx,
-                                    |selections| selections.select_ranges([range]),
-                                );
-                            });
-                        });
-                        panel.state = State::Ready;
-                    }
+                    panel.snippet_task = None;
+                    // Cache missing lines too. Unavailable files should fall back to paths
+                    // instead of retrying a read on every frame.
+                    let lines = results
+                        .log_err()
+                        .unwrap_or_else(|| vec![None; indices.len()]);
+                    panel.snippets.extend(indices.into_iter().zip(lines));
                     cx.notify();
                 })
-                .ok();
+                .log_err();
+        }));
+    }
+
+    fn set_scope(
+        &mut self,
+        scope: Option<JavaUsageScope>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tree.scope != scope {
+            self.tree.scope = scope;
+            self.tree.rebuild(self.kind);
+            self.scroll = UniformListScrollHandle::new();
+            self.selection_changed(window, cx);
+        }
+    }
+
+    fn selection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigation = None;
+        self.preview = Preview::Empty;
+        if self.state == State::OpenFailed {
+            self.state = State::Ready;
+        }
+        if !self.tree.rows.is_empty() {
+            self.scroll
+                .scroll_to_item(self.tree.cursor, ScrollStrategy::Nearest);
+        }
+        if self.preview_enabled && self.tree.current().is_some() {
+            self.open(Target::Preview, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview_enabled || self.tree.current().is_some() {
+            self.preview_enabled = !self.preview_enabled;
+            self.selection_changed(window, cx);
+        }
+    }
+
+    fn preview_buffer(
+        &mut self,
+        buffer: Entity<Buffer>,
+        range: &Range<text::Point>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = buffer.read(cx);
+        let location = MatchLocation {
+            anchor_range: text.anchor_before(range.start)..text.anchor_after(range.end),
+            range: text.point_to_offset(range.start)..text.point_to_offset(range.end),
+        };
+        let preview = picker_preview::editor_preview(self.project.clone(), window, cx);
+        preview.update(PreviewUpdate::from_buffer(buffer, location), window, cx);
+        self.preview = Preview::Ready(preview);
+        // The editor only knows its visible line count after its first layout.
+        cx.on_next_frame(window, |panel, window, cx| {
+            if let Preview::Ready(preview) = &panel.preview {
+                preview.adjust_to_new_size(window, cx);
+            }
+        });
+    }
+
+    fn open(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        let revision = self.revision;
+        if !self.current(revision, cx) {
+            self.refresh(false, window, cx);
+            return;
+        }
+        let (Some(query), Some(usage)) = (&self.query, self.tree.current().cloned()) else {
+            return;
+        };
+        let symbol = query.symbol.clone();
+        let project = self.project.clone();
+        self.navigation = Some(cx.spawn_in(window, async move |panel, cx| {
+            if target == Target::Preview {
+                // Avoid opening a class file for every row crossed by a held arrow key.
+                cx.background_executor()
+                    .timer(Duration::from_millis(65))
+                    .await;
+            }
+            let result = project
+                .update(cx, |project, cx| {
+                    project.open_java_usage(&symbol, usage.clone(), cx)
+                })
+                .await;
+            cx.update(|window, cx| {
+                let destination = panel
+                    .update(cx, |panel, cx| {
+                        if !panel.current(revision, cx) || panel.tree.current() != Some(&usage) {
+                            return None;
+                        }
+                        panel.navigation = None;
+                        cx.notify();
+                        let Some((buffer, range)) = result.ok().and_then(|buffer| {
+                            let range = checked_range(buffer.read(cx), usage.range)?;
+                            Some((buffer, range))
+                        }) else {
+                            if panel.preview_enabled {
+                                panel.preview = Preview::Failed;
+                            }
+                            if target == Target::Editor {
+                                panel.state = State::OpenFailed;
+                            }
+                            return None;
+                        };
+                        panel.state = State::Ready;
+                        if panel.preview_enabled && !matches!(panel.preview, Preview::Ready(_)) {
+                            panel.preview_buffer(buffer.clone(), &range, window, cx);
+                        }
+                        if target == Target::Preview {
+                            return None;
+                        }
+                        Some((panel.workspace.upgrade()?, buffer, range))
+                    })
+                    .log_err()
+                    .flatten();
+                // Changing the active item can synchronously update dock focus.
+                if let Some((workspace, buffer, range)) = destination {
+                    let editor = workspace.update(cx, |workspace, cx| {
+                        workspace.open_project_item::<Editor>(
+                            None, buffer, true, true, true, true, window, cx,
+                        )
+                    });
+                    editor.update(cx, |editor, cx| {
+                        editor.change_selections(
+                            SelectionEffects::scroll(Autoscroll::center()).unfold(),
+                            window,
+                            cx,
+                            |selections| selections.select_ranges([range]),
+                        );
+                    });
+                }
+            })
+            .log_err();
         }));
         cx.notify();
+    }
+
+    fn activate_row(
+        &mut self,
+        revision: u64,
+        index: usize,
+        row: Row,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A menu may outlive both the query it came from and the visible ordering.
+        if self.revision != revision || self.tree.rows.get(index) != Some(&row) {
+            return;
+        }
+        self.focus.focus(window, cx);
+        if self.tree.cursor != index {
+            self.preview = Preview::Empty;
+        }
+        self.tree.select(index, self.kind);
+        if target == Target::Preview && matches!(row, Row::Hit(..)) {
+            self.preview_enabled = true;
+            self.selection_changed(window, cx);
+        } else {
+            self.confirm(window, cx);
+        }
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Row::Group(scope)) = self.tree.rows.get(self.tree.cursor) {
+            self.tree.toggle(*scope, self.kind);
+            self.selection_changed(window, cx);
+        } else {
+            self.open(Target::Editor, window, cx);
+        }
+    }
+
+    fn rerun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(query) = &self.query {
+            if self.state == State::Blocked(JavaSemanticState::Failed) {
+                self.project.update(cx, |project, cx| {
+                    project.refresh_java_project(query.symbol.worktree_id(), cx)
+                });
+            }
+            self.state = State::Unavailable;
+            self.refresh(false, window, cx);
+        }
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.invalidate(cx);
+        self.state = State::Cancelled;
+    }
+
+    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(PanelEvent::Close);
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            if let Some(workspace) = workspace.upgrade() {
+                workspace.update(cx, |workspace, cx| workspace.focus_center_pane(window, cx));
+            }
+        });
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus.is_focused(window) || event.keystroke.modifiers.modified() {
+        if event.keystroke.modifiers.modified() {
             return;
         }
-        match event.keystroke.key.as_str() {
-            "up" => self.cursor = self.cursor.saturating_sub(1),
-            "down" => self.cursor = (self.cursor + 1).min(self.rows().len().saturating_sub(1)),
-            "home" => self.cursor = 0,
-            "end" => self.cursor = self.rows().len().saturating_sub(1),
-            "enter" => self.open(self.cursor, window, cx),
-            "left" | "right" => self.switch(!self.library, cx),
-            "escape" => cx.emit(PanelEvent::Close),
+        let key = event.keystroke.key.as_str();
+        if !self.focus.is_focused(window) {
+            if key == "escape" {
+                self.focus.focus(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        match key {
+            "up" | "down" | "home" | "end" => {
+                let cursor = match key {
+                    "up" => self.tree.cursor.saturating_sub(1),
+                    "down" => self.tree.cursor + 1,
+                    "home" => 0,
+                    _ => self.tree.rows.len().saturating_sub(1),
+                };
+                self.tree.select(cursor, self.kind);
+                self.selection_changed(window, cx);
+            }
+            "enter" | "f4" => self.confirm(window, cx),
+            "left" | "right" => self.set_scope(self.tree.next_scope(key == "right"), window, cx),
+            "space" => self.toggle_preview(window, cx),
+            "r" => self.set_kind(JavaUsageKind::References, window, cx),
+            "i" => self.set_kind(JavaUsageKind::Implementations, window, cx),
+            "f5" => self.rerun(window, cx),
+            "escape" if self.state == State::Loading => self.cancel(cx),
+            "escape" if self.compact && self.preview_enabled => self.toggle_preview(window, cx),
+            "escape" => self.close(window, cx),
             _ => return,
         }
-        if !self.rows().is_empty() {
-            self.scroll
-                .scroll_to_item(self.cursor, ScrollStrategy::Nearest);
-        }
         cx.stop_propagation();
-        cx.notify();
-    }
-
-    fn switch(&mut self, library: bool, cx: &mut Context<Self>) {
-        self.library = library;
-        self.navigation = None;
-        self.cursor = 0;
-        self.scroll = UniformListScrollHandle::new();
-        if self.state == State::OpenFailed {
-            self.state = State::Ready
-        }
-        cx.notify();
-    }
-
-    fn row(&self, index: usize, cx: &Context<Self>) -> Option<AnyElement> {
-        let item = self.rows().get(index)?;
-        let position = format!(
-            "{}:{}",
-            u64::from(item.range.start.line) + 1,
-            u64::from(item.range.start.character) + 1
-        );
-        let label = format!("{}  {position}", item.label);
-        let (path, file) = item
-            .label
-            .rsplit_once('/')
-            .unwrap_or(("", item.label.as_str()));
-        Some(
-            ListItem::new(("java-usage", index))
-                .height(rems_from_px(28_f32))
-                .aria_role(gpui::Role::Button)
-                .aria_label(label.clone())
-                .toggle_state(self.cursor == index)
-                .tooltip(Tooltip::text(label))
-                .start_slot(
-                    Icon::new(if self.library {
-                        IconName::FileLock
-                    } else {
-                        IconName::File
-                    })
-                    .color(Color::Muted),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .w_full()
-                        .min_w_0()
-                        .child(Label::new(file.to_owned()).size(LabelSize::Small))
-                        .child(
-                            Label::new(position)
-                                .size(LabelSize::Small)
-                                .color(Color::Accent),
-                        )
-                        .when_some(item.module.clone(), |row, module| {
-                            row.child(
-                                Label::new(module)
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            )
-                        })
-                        .child(
-                            Label::new(path.to_owned())
-                                .size(LabelSize::Small)
-                                .color(Color::Muted)
-                                .truncate(),
-                        ),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| this.open(index, window, cx)))
-                .into_any_element(),
-        )
     }
 }
 
-impl Render for JavaUsagesPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = match self.kind {
-            JavaUsageKind::References => ui::t("Java Usages"),
-            JavaUsageKind::Implementations => ui::t("Java Implementations"),
-        };
-        let status = match self.state {
-            State::Unavailable => Some(ui::t(
-                "Select a symbol in a trusted local Java project with JDT LS",
-            )),
-            State::Failed => Some(ui::t(
-                "The Java symbol or server changed, or the query failed. Run the search again.",
-            )),
-            State::Loading => Some(ui::t("Querying JDT LS…")),
-            State::OpenFailed => Some(if self.library {
-                ui::t("Could not open this class. Check its source attachment.")
-            } else {
-                ui::t("Could not open this Java location")
-            }),
-            State::Ready if self.rows().is_empty() => Some(ui::t(
-                "No static matches in this scope. Dynamic uses may be missing.",
-            )),
-            State::Ready => None,
-        };
-        v_flex()
-            .size_full()
-            .track_focus(&self.focus)
-            .key_context("JavaUsagesPanel")
-            .on_key_down(cx.listener(Self::key_down))
-            .child(
-                h_flex()
-                    .px_2()
-                    .py_1()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border)
-                    .child(Label::new(title).weight(gpui::FontWeight::MEDIUM))
-                    .when_some(self.query.as_ref(), |bar, (_, name, _)| {
-                        bar.child(Label::new(name.clone()).truncate().color(Color::Accent))
-                    })
-                    .children(
-                        [
-                            (false, ui::t("Project"), self.usages.project.len()),
-                            (true, ui::t("Libraries"), self.usages.libraries.len()),
-                        ]
-                        .into_iter()
-                        .map(|(library, label, total)| {
-                            Button::new(
-                                ("java-scope", usize::from(library)),
-                                if self.state == State::Loading {
-                                    format!("{label}  …")
-                                } else {
-                                    format!("{label}  {total}")
-                                },
-                            )
-                            .toggle_state(library == self.library)
-                            .tab_index(0_isize)
-                            .label_size(LabelSize::Small)
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.switch(library, cx);
-                                    window.focus(&this.focus, cx);
-                                },
-                            ))
-                        }),
-                    )
-                    .child(div().flex_1())
-                    .when(self.usages.omitted > 0, |bar| {
-                        bar.child(
-                            Label::new(ui::t("Partial results"))
-                                .color(Color::Warning)
-                                .size(LabelSize::Small),
-                        )
-                    })
-                    .child(
-                        Label::new("JDT LS")
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        IconButton::new("refresh-java-usages", IconName::RotateCw)
-                            .aria_label(ui::t("Refresh"))
-                            .tooltip(Tooltip::text(ui::t("Refresh")))
-                            .tab_index(0_isize)
-                            .disabled(self.query.is_none())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.refresh(false, cx);
-                                window.focus(&this.focus, cx);
-                            })),
-                    ),
-            )
-            .when_some(status, |panel, message| {
-                panel.child(
-                    h_flex().px_3().py_2().child(
-                        Label::new(message)
-                            .color(Color::Muted)
-                            .size(LabelSize::Small),
-                    ),
-                )
-            })
-            .child(
-                uniform_list(
-                    "java-usages",
-                    self.rows().len(),
-                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                        range
-                            .filter_map(|index| this.row(index, cx))
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(&self.scroll)
-                .flex_1()
-                .w_full()
-                .min_h_0(),
-            )
-    }
-}
 impl EventEmitter<PanelEvent> for JavaUsagesPanel {}
 impl Focusable for JavaUsagesPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -610,227 +818,13 @@ impl Panel for JavaUsagesPanel {
     fn toggle_action(&self) -> Box<dyn Action> {
         Box::new(ToggleUsages)
     }
-    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.active != active {
             self.active = active;
-            self.refresh(false, cx);
+            self.refresh(false, window, cx);
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use editor::test::editor_lsp_test_context::EditorLspTestContext;
-    use gpui::TestAppContext;
-    use language::{FakeLspAdapter, Language, LanguageConfig, LanguageMatcher};
-    use project::trusted_worktrees::{self, PathTrust};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
-    async fn setup(cx: &mut TestAppContext) -> EditorLspTestContext {
-        cx.update(crate::init);
-        let mut cx = EditorLspTestContext::new_with_adapter(
-            Language::new(
-                LanguageConfig {
-                    name: "Java".into(),
-                    matcher: Arc::new(LanguageMatcher {
-                        path_suffixes: vec!["java".into()],
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                None,
-            ),
-            FakeLspAdapter {
-                name: "jdtls",
-                initializer: Some(Box::new(|server| {
-                    server.set_request_handler::<lsp::request::ExecuteCommand, _, _>(
-                        |_, _| async { Ok(None) },
-                    );
-                })),
-                ..Default::default()
-            },
-            cx,
-        )
-        .await;
-        let workspace = cx.workspace.clone();
-        cx.update(|_, cx| {
-            trusted_worktrees::init(Default::default(), cx);
-            let trust = TrustedWorktrees::try_get_global(cx).expect("trust");
-            let project = workspace.read(cx).project().read(cx);
-            let tree = project
-                .worktrees(cx)
-                .next()
-                .expect("worktree")
-                .read(cx)
-                .id();
-            let store = project.worktree_store();
-            trust.update(cx, |trust, cx| {
-                trust.trust(
-                    &store,
-                    [PathTrust::Worktree(tree)].into_iter().collect(),
-                    cx,
-                )
-            });
-        });
-        cx.set_state("😀 Aˇbc");
-        cx.run_until_parked();
-        cx
-    }
-
-    fn usage_panel(cx: &mut EditorLspTestContext) -> Entity<JavaUsagesPanel> {
-        let workspace = cx.workspace.clone();
-        cx.update(|_, cx| {
-            workspace
-                .read(cx)
-                .panel::<JavaUsagesPanel>(cx)
-                .expect("Java usages")
-        })
-    }
-
-    #[gpui::test]
-    async fn java_usages_deduplicate_and_refresh_after_edits(cx: &mut TestAppContext) {
-        let mut cx = setup(cx).await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let uri = cx.buffer_lsp_url.clone();
-        cx.lsp.set_request_handler::<lsp::request::References,_,_>({
-            let calls = calls.clone();
-            move |params,_| {
-                let call = calls.fetch_add(1,Ordering::SeqCst);
-                assert!(!params.context.include_declaration);
-                assert_eq!(params.text_document_position.text_document.uri,uri);
-                assert_eq!(params.text_document_position.position.character,4);
-                assert_eq!(params.text_document_position.position.line,if call==0 {0} else {2});
-                let range = lsp::Range::new(lsp::Position::new(0,3),lsp::Position::new(0,6));
-                let hit = lsp::Location::new(uri.clone(),range);
-                let class = lsp::Location::new("jdt://contents/classes.jar/org.example/Factory.java?=project/classes.jar%3Corg.example%28Factory.class".parse().expect("class URI"),range);
-                let other = lsp::Location::new("https://example.org/Other.java".parse().expect("URL"),range);
-                async move { Ok(match call {
-                    0 => Some(vec![hit.clone(),hit,class,other]),
-                    1 => None,
-                    _ => Some(vec![hit]),
-                }) }
-            }
-        });
-        cx.dispatch_action(FindUsages);
-        cx.run_until_parked();
-        let panel = usage_panel(&mut cx);
-        cx.update(|_, cx| {
-            let panel = panel.read(cx);
-            assert!(panel.active && panel.state == State::Ready);
-            assert_eq!(panel.usages.project.len(), 1);
-            assert_eq!(panel.usages.libraries.len(), 1);
-            assert_eq!(panel.usages.omitted, 1);
-        });
-        let editor = cx.editor.clone();
-        let buffer = cx.update(|_, cx| {
-            editor
-                .read(cx)
-                .buffer()
-                .read(cx)
-                .as_singleton()
-                .expect("file")
-        });
-        for _ in 0..2 {
-            cx.update(|_, cx| {
-                buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "\n")], None, cx))
-            });
-            cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_millis(100));
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        cx.executor().advance_clock(Duration::from_millis(230));
-        cx.run_until_parked();
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        cx.update(|_, cx| assert!(panel.read(cx).state == State::Loading));
-        cx.executor().advance_clock(Duration::from_millis(190));
-        cx.run_until_parked();
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        cx.update(|_, cx| assert_eq!(panel.read(cx).rows().len(), 1));
-        cx.update(|_, cx| {
-            buffer.update(cx, |buffer, cx| {
-                let end = buffer.len();
-                buffer.edit([(end - 1..end, "x")], None, cx);
-            })
-        });
-        cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(350));
-        cx.run_until_parked();
-        cx.update(|_, cx| {
-            assert!(panel.read(cx).state == State::Failed);
-            assert!(panel.read(cx).rows().is_empty());
-        });
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        cx.update(|_, cx| {
-            let symbol = &panel.read(cx).query.as_ref().expect("symbol").0;
-            let tree = symbol.worktree_id();
-            let store = panel.read(cx).project.read(cx).worktree_store();
-            TrustedWorktrees::try_get_global(cx)
-                .expect("trust")
-                .update(cx, |trust, cx| {
-                    trust.restrict(
-                        store.downgrade(),
-                        [PathTrust::Worktree(tree)].into_iter().collect(),
-                        cx,
-                    )
-                });
-        });
-        cx.run_until_parked();
-        cx.update(|_, cx| {
-            assert!(panel.read(cx).query.is_none());
-            assert!(panel.read(cx).rows().is_empty());
-        });
-    }
-
-    #[gpui::test]
-    async fn java_code_lens_uses_bound_anchor_and_rejects_cross_server_commands(
-        cx: &mut TestAppContext,
-    ) {
-        let mut cx = setup(cx).await;
-        let editor = cx.editor.clone();
-        let (anchor, server_id) = cx.update(|_, cx| {
-            let editor = editor.read(cx);
-            let buffer = editor.buffer().read(cx).as_singleton().expect("file");
-            let anchor = buffer.read(cx).anchor_after("😀 ".len());
-            let project = editor
-                .workspace()
-                .expect("workspace")
-                .read(cx)
-                .project()
-                .clone();
-            let server = project
-                .read(cx)
-                .lsp_store()
-                .read(cx)
-                .relevant_server_ids_for_capability_check(&buffer, cx)
-                .into_iter()
-                .next()
-                .expect("JDT LS");
-            (anchor, server)
-        });
-        let calls = Arc::new(AtomicUsize::new(0));
-        cx.lsp
-            .set_request_handler::<lsp::request::GotoImplementation, _, _>({
-                let calls = calls.clone();
-                move |params, _| {
-                    assert_eq!(params.text_document_position_params.position.character, 3);
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    async { Ok(None) }
-                }
-            });
-        for id in [server_id, lsp::LanguageServerId(9465)] {
-            cx.dispatch_action(OpenJavaLens {
-                anchor,
-                server_id: id,
-                kind: JavaUsageKind::Implementations,
-            });
-            cx.run_until_parked();
-            let panel = usage_panel(&mut cx);
-            cx.update(|_, cx| assert_eq!(panel.read(cx).query.is_some(), id == server_id));
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-}
+mod tests;

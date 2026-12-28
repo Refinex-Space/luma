@@ -9,7 +9,7 @@ use crate::{
 use breadcrumbs::Breadcrumbs;
 use collections::HashMap;
 use db::kvp::KeyValueStore;
-use futures::{channel::oneshot, future::join_all};
+use futures::channel::oneshot;
 use gpui::{
     Action, Anchor, App, AsyncApp, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
     Focusable, IntoElement, ParentElement, Pixels, Render, Styled, Task, TaskExt, WeakEntity,
@@ -20,7 +20,7 @@ use project::{Fs, Project};
 
 use settings::{Settings, TerminalDockPosition};
 use task::{RevealStrategy, RevealTarget, Shell, ShellBuilder, SpawnInTerminal, TaskId};
-use terminal::{Terminal, terminal_settings::TerminalSettings};
+use terminal::{TaskStatus, Terminal, terminal_settings::TerminalSettings};
 use ui::{
     ButtonLike, Clickable, CommonAnimationExt, ContextMenu, FluentBuilder, PopoverMenu,
     SplitButton, Toggleable, Tooltip, prelude::*,
@@ -35,6 +35,7 @@ use workspace::{
     dock::{DockPosition, Panel, PanelEvent, PanelHandle},
     item::SerializableItem,
     move_active_item, pane,
+    tasks::{RunningTaskControl, TaskLaunch},
 };
 
 use anyhow::{Result, anyhow};
@@ -71,6 +72,73 @@ pub fn init(cx: &mut App) {
         },
     )
     .detach();
+}
+
+struct TaskRequest {
+    task: SpawnInTerminal,
+    launch: Option<TaskLaunch>,
+}
+
+impl TaskRequest {
+    fn create(
+        self,
+        project: &mut Project,
+        cx: &mut Context<Project>,
+    ) -> Task<Result<Entity<Terminal>>> {
+        project.create_guarded_terminal_task(
+            self.task,
+            self.launch
+                .as_ref()
+                .map(TaskLaunch::cancellation_flag)
+                .unwrap_or_default(),
+            move |project, cx| {
+                if self
+                    .launch
+                    .as_ref()
+                    .is_some_and(|launch| !launch.permits(project, cx))
+                {
+                    return Err(anyhow!(ui::t(
+                        "Task configuration or workspace access changed"
+                    )));
+                }
+                Ok(())
+            },
+            cx,
+        )
+    }
+}
+
+struct TerminalControl {
+    terminal: WeakEntity<Terminal>,
+    id: TaskId,
+}
+
+impl TerminalControl {
+    fn matches(&self, terminal: &Terminal) -> bool {
+        terminal.task().is_some_and(|state| {
+            state.spawned_task.id == self.id && state.status == TaskStatus::Running
+        })
+    }
+}
+
+impl RunningTaskControl for TerminalControl {
+    fn can_stop(&self, cx: &App) -> bool {
+        self.terminal
+            .upgrade()
+            .is_some_and(|terminal| self.matches(terminal.read(cx)))
+    }
+
+    fn stop(&self, cx: &mut App) -> bool {
+        self.terminal.upgrade().is_some_and(|terminal| {
+            terminal.update(cx, |terminal, _| {
+                if !self.matches(terminal) {
+                    return false;
+                }
+                terminal.kill_active_task();
+                true
+            })
+        })
+    }
 }
 
 pub struct TerminalPanel {
@@ -643,6 +711,16 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
+        self.spawn_task_internal(task, None, window, cx)
+    }
+
+    fn spawn_task_internal(
+        &mut self,
+        task: &SpawnInTerminal,
+        launch: Option<TaskLaunch>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WeakEntity<Terminal>>> {
         let Some(workspace) = self.workspace.upgrade() else {
             return Task::ready(Err(anyhow!("failed to read workspace")));
         };
@@ -673,45 +751,47 @@ impl TerminalPanel {
             prepare_task_for_spawn(task, &shell, is_windows)
         };
 
-        if task.allow_concurrent_runs && task.use_new_terminal {
-            return self.spawn_in_new_terminal(task, window, cx);
+        let request = TaskRequest { task, launch };
+        let task = &request.task;
+        if task.id.0.is_empty() || (task.allow_concurrent_runs && task.use_new_terminal) {
+            return self.spawn_in_new_terminal(request, window, cx);
         }
 
-        let mut terminals_for_task = self.terminals_for_task(&task.full_label, cx);
-        let Some(existing) = terminals_for_task.pop() else {
-            return self.spawn_in_new_terminal(task, window, cx);
+        let terminals = self.terminals_for_task(&task.id, cx);
+        let Some((index, pane, view)) = terminals.last().cloned() else {
+            return self.spawn_in_new_terminal(request, window, cx);
         };
-
-        let (existing_item_index, task_pane, existing_terminal) = existing;
+        let previous = view.read(cx).terminal().downgrade();
+        let pending = terminals
+            .iter()
+            .filter_map(|(_, _, view)| {
+                let terminal = view.read(cx).terminal();
+                terminal
+                    .read(cx)
+                    .task()
+                    .is_some_and(|state| state.status == TaskStatus::Running)
+                    .then(|| terminal.downgrade())
+            })
+            .collect::<Vec<_>>();
         if task.allow_concurrent_runs {
-            return self.replace_terminal(
-                task,
-                task_pane,
-                existing_item_index,
-                existing_terminal,
-                window,
-                cx,
-            );
+            if pending.contains(&previous) {
+                return self.spawn_in_new_terminal(request, window, cx);
+            }
+            return self.replace_terminal(request, pane, index, view, window, cx);
         }
 
         let (tx, rx) = oneshot::channel();
-
         self.deferred_tasks.insert(
             task.id.clone(),
             cx.spawn_in(window, async move |terminal_panel, cx| {
-                wait_for_terminals_tasks(terminals_for_task, cx).await;
+                wait_for_terminals_tasks(pending, cx).await;
                 let task = terminal_panel.update_in(cx, |terminal_panel, window, cx| {
-                    if task.use_new_terminal {
-                        terminal_panel.spawn_in_new_terminal(task, window, cx)
+                    if request.task.use_new_terminal
+                        || view.read(cx).terminal().downgrade() != previous
+                    {
+                        terminal_panel.spawn_in_new_terminal(request, window, cx)
                     } else {
-                        terminal_panel.replace_terminal(
-                            task,
-                            task_pane,
-                            existing_item_index,
-                            existing_terminal,
-                            window,
-                            cx,
-                        )
+                        terminal_panel.replace_terminal(request, pane, index, view, window, cx)
                     }
                 });
                 if let Ok(task) = task {
@@ -725,22 +805,21 @@ impl TerminalPanel {
 
     fn spawn_in_new_terminal(
         &mut self,
-        spawn_task: SpawnInTerminal,
+        request: TaskRequest,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
-        let reveal = spawn_task.reveal;
-        let reveal_target = spawn_task.reveal_target;
-        match reveal_target {
+        let reveal = request.task.reveal;
+        match request.task.reveal_target {
             RevealTarget::Center => self
                 .workspace
                 .update(cx, |workspace, cx| {
                     Self::add_center_terminal(workspace, window, cx, |project, cx| {
-                        project.create_terminal_task(spawn_task, cx)
+                        request.create(project, cx)
                     })
                 })
-                .unwrap_or_else(|e| Task::ready(Err(e))),
-            RevealTarget::Dock => self.add_terminal_task(spawn_task, reveal, window, cx),
+                .unwrap_or_else(|error| Task::ready(Err(error))),
+            RevealTarget::Dock => self.add_task_request(request, reveal, window, cx),
         }
     }
 
@@ -791,7 +870,7 @@ impl TerminalPanel {
 
     fn terminals_for_task(
         &self,
-        label: &str,
+        id: &TaskId,
         cx: &mut App,
     ) -> Vec<(usize, Entity<Pane>, Entity<TerminalView>)> {
         let Some(workspace) = self.workspace.upgrade() else {
@@ -805,7 +884,7 @@ impl TerminalPanel {
                 .filter_map(|(index, item)| Some((index, item.act_as::<TerminalView>(cx)?)))
                 .filter_map(|(index, terminal_view)| {
                     let task_state = terminal_view.read(cx).terminal().read(cx).task()?;
-                    if &task_state.spawned_task.full_label == label {
+                    if &task_state.spawned_task.id == id {
                         Some((index, terminal_view))
                     } else {
                         None
@@ -897,6 +976,21 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
+        self.add_task_request(
+            TaskRequest { task, launch: None },
+            reveal_strategy,
+            window,
+            cx,
+        )
+    }
+
+    fn add_task_request(
+        &mut self,
+        request: TaskRequest,
+        reveal_strategy: RevealStrategy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WeakEntity<Terminal>>> {
         let workspace = self.workspace.clone();
         self.spawn_pending_terminal(window, cx, async move |terminal_panel, cx| {
             if workspace.update(cx, |workspace, cx| !is_enabled_in_workspace(workspace, cx))? {
@@ -904,7 +998,7 @@ impl TerminalPanel {
             }
             let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
             let terminal = project
-                .update(cx, |project, cx| project.create_terminal_task(task, cx))
+                .update(cx, |project, cx| request.create(project, cx))
                 .await?;
             let pane = terminal_panel
                 .read_with(cx, |terminal_panel, _| terminal_panel.active_pane.clone())?;
@@ -1128,14 +1222,15 @@ impl TerminalPanel {
 
     fn replace_terminal(
         &self,
-        spawn_task: SpawnInTerminal,
+        request: TaskRequest,
         task_pane: Entity<Pane>,
         terminal_item_index: usize,
         terminal_to_replace: Entity<TerminalView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
-        let reveal = spawn_task.reveal;
+        let reveal = request.task.reveal;
+        let previous = terminal_to_replace.read(cx).terminal().downgrade();
         let task_workspace = self.workspace.clone();
         cx.spawn_in(window, async move |terminal_panel, cx| {
             let project = terminal_panel.update(cx, |this, cx| {
@@ -1143,13 +1238,16 @@ impl TerminalPanel {
                     .update(cx, |workspace, _| workspace.project().clone())
             })??;
             let new_terminal = project
-                .update(cx, |project, cx| {
-                    project.create_terminal_task(spawn_task, cx)
-                })
+                .update(cx, |project, cx| request.create(project, cx))
                 .await?;
             terminal_to_replace.update_in(cx, |terminal_to_replace, window, cx| {
+                anyhow::ensure!(
+                    terminal_to_replace.terminal().downgrade() == previous,
+                    ui::t("Task configuration or workspace access changed")
+                );
                 terminal_to_replace.set_terminal(new_terminal.clone(), window, cx);
-            })?;
+                anyhow::Ok(())
+            })??;
 
             let reveal_target = terminal_panel.update(cx, |panel, _| {
                 if panel.center.panes().iter().any(|p| **p == task_pane) {
@@ -1409,18 +1507,22 @@ pub fn new_terminal_pane(
     pane
 }
 
-async fn wait_for_terminals_tasks(
-    terminals_for_task: Vec<(usize, Entity<Pane>, Entity<TerminalView>)>,
-    cx: &mut AsyncApp,
-) {
-    let pending_tasks = terminals_for_task.iter().map(|(_, _, terminal)| {
-        terminal.update(cx, |terminal_view, cx| {
-            terminal_view
-                .terminal()
-                .update(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
-        })
-    });
-    join_all(pending_tasks).await;
+async fn wait_for_terminals_tasks(pending: Vec<WeakEntity<Terminal>>, cx: &mut AsyncApp) {
+    // A terminal publishes one exit status. A second receiver here could steal
+    // it from the workspace's completion handler and leave a phantom run.
+    while pending.iter().any(|terminal| {
+        terminal
+            .read_with(cx, |terminal, _| {
+                terminal
+                    .task()
+                    .is_some_and(|state| state.status == TaskStatus::Running)
+            })
+            .unwrap_or(false)
+    }) {
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
+    }
 }
 
 struct FailedToSpawnTerminal {
@@ -1864,16 +1966,50 @@ impl workspace::TerminalProvider for TerminalProvider {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Option<Result<ExitStatus>>> {
+        self.spawn_request(task, None, window, cx)
+    }
+
+    fn spawn_tracked(
+        &self,
+        task: SpawnInTerminal,
+        launch: TaskLaunch,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Option<Result<ExitStatus>>> {
+        self.spawn_request(task, Some(launch), window, cx)
+    }
+}
+
+impl TerminalProvider {
+    fn spawn_request(
+        &self,
+        task: SpawnInTerminal,
+        launch: Option<TaskLaunch>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Option<Result<ExitStatus>>> {
         let terminal_panel = self.0.clone();
         window.spawn(cx, async move |cx| {
             let terminal = terminal_panel
                 .update_in(cx, |terminal_panel, window, cx| {
-                    terminal_panel.spawn_task(&task, window, cx)
+                    terminal_panel.spawn_task_internal(&task, launch.clone(), window, cx)
                 })
                 .ok()?
                 .await;
             match terminal {
                 Ok(terminal) => {
+                    if let Some(launch) = launch {
+                        cx.update(|_, cx| {
+                            launch.started(
+                                TerminalControl {
+                                    terminal: terminal.clone(),
+                                    id: task.id,
+                                },
+                                cx,
+                            )
+                        })
+                        .ok()?;
+                    }
                     let exit_status = terminal
                         .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
                         .ok()?

@@ -5,6 +5,13 @@ description: "Guide for migrating from IntelliJ IDEA to Zed, including settings 
 
 # How to Migrate from IntelliJ IDEA to Zed
 
+> **Using Luma?** The installation and keymap sections below describe upstream Zed. See [Luma workflows](#luma-workflows) for the
+> [declaration index and Search Everywhere](../finding-navigating.md),
+> [Java project model, JDK manager and build tools](../languages/java.md#project-structure),
+> [Java Usages](../languages/java.md#inspect-java-usages),
+> [Spring navigation](../languages/java.md#spring-tools) and
+> [database workbench](../database.md). Use those guides for the Luma workflows.
+
 This guide covers how to set up Zed if you're coming from IntelliJ IDEA, including keybindings, settings, and the differences you should expect.
 
 ## Install Zed
@@ -137,100 +144,33 @@ This opens a list of all available bindings. You can override individual shortcu
 
 Zed also supports key sequences (multi-key shortcuts).
 
-## Differences in User Interfaces
+## Luma workflows for IntelliJ users {#luma-workflows}
 
-### No Indexing
+### Finding files, declarations and usages
 
-If you've used IntelliJ on large projects, you know the wait: "Indexing..." can take anywhere from 30 seconds to 15 minutes depending on project size. IntelliJ builds a comprehensive index of your entire codebase to power its code intelligence, and it re-indexes when dependencies change or after builds.
+Open the repository root. File lookup works while Luma builds a local declaration index. Use Find Class or Find Symbol to locate a declaration. The Java language server resolves type bindings, references and implementations. A dependency change can invalidate those results even when the open document stays unchanged.
 
-Zed doesn't index. You open a folder and start working immediately. File search and navigation work instantly regardless of project size.
+For a Java method, open **Find Java Usages**. Switch between references and implementations, filter production or test sources, and inspect the preview. A partial result may omit callers. After an import finishes, review the refreshed results before changing a public API.
 
-IntelliJ's index powers features like finding all usages across your entire codebase, understanding class hierarchies, and detecting dead code. Zed delegates this work to language servers, which may not analyze at the same depth.
+### Project structure and framework navigation
 
-**How to adapt:**
+Open **Project Structure** to review source roots, module dependencies and JDKs. Use the Maven or Gradle tool window to inspect the imported build. Build scripts can execute project code, so first review the repository and its wrapper. The [Java guide](../languages/java.md) explains runtime selection and import failures.
 
-- For project-wide symbol search, use `Cmd+O` / Go to Symbol (relies on your language server)
-- For finding files by name, use `Cmd+Shift+O` / Go to File
-- For text search across files, use `Cmd+Shift+F`—this is fast even on large codebases
-- If you need deep static analysis for JVM code, consider running IntelliJ's inspections as a separate step or using standalone tools like Checkstyle, PMD, or SpotBugs
+For Spring projects, use **Spring Beans**, **Spring Bean Graph**, **Spring Configuration** and **REST Endpoint Explorer**. **Java Persistence** shows local mappings. Dynamic registrations can require runtime information. A missing static edge cannot rule out a runtime dependency.
 
-### LSP vs. Native Language Intelligence
+### Running a configuration
 
-IntelliJ has its own language analysis engine built from scratch for each supported language. For Java, Kotlin, and other JVM languages, this engine understands your code thoroughly: it resolves types, tracks data flow, knows about framework annotations, and offers dozens of specialized refactorings.
+Use the selector in the classic title bar to pin a task or debug configuration for this workspace. Selecting a row leaves the process stopped. Run or debug starts it. Choose **Current File** to return to context-dependent tasks. A target that changed or became ambiguous must be selected again.
 
-Zed uses the Language Server Protocol (LSP) for code intelligence. Each language has its own server: `jdtls` for Java, `rust-analyzer` for Rust, and so on.
+Define project tasks in `.zed/tasks.json` and debug configurations in `.zed/debug.json`. The task and debugger pickers remain available from the command palette. For a Gradle test, use **Tests** in the Gradle window and review the source set, class or method before running it.
 
-For some languages, the LSP experience is excellent. TypeScript, Rust, and Go have mature language servers that provide fast, accurate completions, diagnostics, and refactorings. For JVM languages, the gap might be more noticeable. The Eclipse-based Java language server is capable, but it won't match IntelliJ's depth for things like:
+### Reviewing and recovering changes
 
-- Spring and Jakarta EE annotation processing
-- Complex refactorings (extract interface, pull members up, change signature with all callers)
-- Framework-aware inspections
-- Automatic import optimization with custom ordering rules
+- **Analyze Impact and Related Tests** follows direct and indirect callers. **Review in Java Tests** checks the selected method against test discovery before you confirm a run.
+- **Local History** lists recorded multi-file replacements, approved Agent edits and Java refactorings in a trusted local worktree. Select an operation, then inspect the highlighted changes. A text restore updates the chosen editors and supports undo. Restoring a Java refactoring also saves the entire file operation, including moves.
+- **Commit Options** in the Git panel includes **Run Commit Checks**. Strict verification requires staging explicitly. An unsaved buffer, a partially staged file, a missing diagnostic report or an unverified line keeps the check incomplete. A static relationship to a passing test gives no guarantee that the test executed every branch.
 
-**How to adapt:**
-
-- Use `Alt+Enter` for available code actions—the list will vary by language server
-- For Java, ensure `jdtls` is properly configured with your JDK path in settings
-
-### No Project Model
-
-IntelliJ manages projects through `.idea` folders containing XML configuration files, `.iml` module definitions, SDK assignments, and run configurations. This model enables IntelliJ to understand multi-module projects, manage dependencies automatically, and persist complex run/debug setups.
-
-Zed has no project model. A project is a folder. There's no wizard, no SDK selection screen, no module configuration.
-
-This means:
-
-- Build commands are manual. Zed doesn't detect Maven or Gradle projects.
-- Run configurations don't exist. You define tasks or use the terminal.
-- SDK management is external. Your language server uses whatever JDK is on your PATH.
-- There are no module boundaries. Zed sees folders, not project structure.
-
-**How to adapt:**
-
-- Create a `.zed/settings.json` in your project root for project-specific settings
-- Define common commands in `tasks.json` (open via Command Palette: {#action zed::OpenTasks}):
-
-```json
-[
-  {
-    "label": "build",
-    "command": "./gradlew build"
-  },
-  {
-    "label": "run",
-    "command": "./gradlew bootRun"
-  },
-  {
-    "label": "test current file",
-    "command": "./gradlew test --tests $ZED_STEM"
-  }
-]
-```
-
-- Use `Ctrl+Alt+R` to run tasks quickly
-- Lean on your terminal (`Alt+F12`) for anything tasks don't cover
-- For multi-module projects, you can open each module as a separate Zed window, or open the root and navigate via file finder
-
-### No Framework Integration
-
-IntelliJ's value for enterprise Java development comes largely from its framework integration. Spring beans are understood and navigable. JPA entities get special treatment. Endpoints are indexed and searchable. Jakarta EE annotations modify how the IDE analyzes your code.
-
-Zed has none of this. The language server sees Java code as Java code, so it doesn't understand that `@Autowired` means something special or that this class is a REST controller.
-
-Similarly for other stacks: no Rails integration, no Django awareness, no Angular/React-specific tooling beyond what the TypeScript language server provides.
-
-**How to adapt:**
-
-- Use grep and file search liberally. `Cmd+Shift+F` with a regex can find endpoint definitions, bean names, or annotation usages.
-- Rely on your language server's "find references" (`Alt+F7`) for navigation—it works, just without framework context
-- For Spring Boot, keep the Actuator endpoints or a separate tool for understanding bean wiring
-- Consider using framework-specific CLI tools (Spring CLI, Rails generators) from Zed's terminal
-
-> **Tip:** For database work, pick up a dedicated tool like DataGrip, DBeaver, or TablePlus. Many developers who switch to Zed keep DataGrip around specifically for SQL—it integrates well with your existing JetBrains license.
-
-If your daily work depends heavily on framework-aware navigation and refactoring, you'll feel the gap. Zed works best when you're comfortable navigating code through search rather than specialized tooling, or when your language has strong LSP support that covers most of what you need.
-
-### Tool Windows vs. Docks
+## Tool windows and docks in upstream Zed
 
 IntelliJ organizes auxiliary views into numbered tool windows (Project = 1, Git = 9, Terminal = Alt+F12, etc.). Zed uses a similar concept called "docks":
 

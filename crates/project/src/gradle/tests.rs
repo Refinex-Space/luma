@@ -67,6 +67,37 @@ fn physical_directory_and_logical_path_are_independent() -> Result<()> {
 }
 
 #[test]
+fn filtered_test_tasks_reject_unbound_or_ambiguous_source_sets() -> Result<()> {
+    let root = std::env::temp_dir().canonicalize()?;
+    let mut data = report(&root);
+    let binding = json!({"task":":assets:bundle","sourceSet":"test"});
+    let parse = |data: &Value| {
+        runner::sample(
+            WorktreeId::from_usize(1),
+            root.clone(),
+            Selection::default(),
+            &serde_json::to_vec(data)?,
+        )
+    };
+    data["testTasks"] = json!([binding]);
+    assert!(parse(&data).is_err(), "the task has no source set");
+    let source = json!({"name":"test","test":true,"java":[root.join("web-ui/spec")],"resources":[],"classes":[root.join("web-ui/build/test")]});
+    data["modules"][0]["sourceSets"] = json!([source]);
+    parse(&data)?;
+    for invalid in [
+        json!([binding, binding]),
+        json!([{"task":":assets:bund","sourceSet":"test"}]),
+        json!([{"task":":assets:bundle","sourceSet":"missing"}]),
+        json!([{"task":":tasks","sourceSet":"test"}]),
+        json!([{"task":":assets:bundle --scan","sourceSet":"test"}]),
+    ] {
+        data["testTasks"] = invalid;
+        assert!(parse(&data).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn unsupported_reports_and_outside_paths_are_rejected() -> Result<()> {
     let root = std::env::temp_dir().canonicalize()?.join("build");
     let parse = |data: Value| Report::parse(&serde_json::to_vec(&data).expect("serialize"), &root);
@@ -224,6 +255,101 @@ async fn confirmation(cx: &mut TestAppContext) -> Result<()> {
     );
     assert!(!root.join("ran").exists());
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+#[ignore = "requires the isolated offline Gradle method selection workspace"]
+async fn real_filtered_gradle_tests(cx: &mut TestAppContext) {
+    use crate::maven::test_run::{TestOutcome, TestStatus};
+    let home =
+        PathBuf::from(std::env::var_os("LUMA_GRADLE_METHOD_HOST").expect("isolated workspace"));
+    assert_eq!(home.parent(), Some(Path::new("/private/tmp")));
+    assert!(
+        home.file_name()
+            .is_some_and(|value| value.to_string_lossy().starts_with("luma-gradle-method-"))
+    );
+    assert_eq!(home.canonicalize().expect("sandbox"), home);
+    assert_eq!(paths::home_dir(), &home.join("home"));
+    assert_eq!(
+        std::env::var_os("GRADLE_USER_HOME"),
+        Some(home.join("cache").into_os_string())
+    );
+    let root = home.join("orders");
+    assert!(!root.join("gradlew").exists());
+    let installation = std::env::var("LUMA_LOCAL_GRADLE").expect("offline distribution");
+    let settings = json!({"maven":{"auto_import":false},"gradle_installations":{(root.to_str().expect("root")):installation}});
+    let (project, _) = local_project(&root, settings, cx).await;
+    let request = project
+        .update(cx, |project, cx| project.prepare_gradle_import(root, cx))
+        .await
+        .expect("review import");
+    let model = project
+        .update(cx, |project, cx| {
+            project.import_prepared_gradle(request, cx)
+        })
+        .await
+        .expect("import");
+    let discover = async |task: &str, cx: &mut TestAppContext| {
+        let task = model
+            .test_tasks
+            .iter()
+            .find(|binding| binding.task == task)
+            .expect("imported test task")
+            .clone();
+        project
+            .update(cx, |project, cx| {
+                project.gradle_test_targets(model.clone(), task, cx)
+            })
+            .await
+            .expect("targets")
+    };
+    let targets = discover(":shop:test", cx).await;
+    let run = async |target: GradleTestTarget, cx: &mut TestAppContext| {
+        project
+            .update(cx, |project, cx| project.run_gradle_test(target, cx))
+            .await
+            .expect("run")
+    };
+    let class = targets
+        .iter()
+        .find(|t| t.selector() == "shop.OrderServiceTest")
+        .expect("class");
+    let report = run(class.clone(), cx).await;
+    assert_eq!(report.outcome, TestOutcome::Failed);
+    assert_eq!(report.cases.len(), 2);
+    let index = report
+        .cases
+        .iter()
+        .position(|case| case.name == "emptyOrder" && case.status == TestStatus::Failed)
+        .expect("failed test");
+    assert_eq!(report.cases.get(index).and_then(|case| case.line), Some(24));
+    let location = project
+        .update(cx, |project, cx| {
+            project.open_gradle_test_case(report.clone(), index, cx)
+        })
+        .await
+        .expect("source");
+    assert!(location.buffer.read_with(cx, |buffer, cx| {
+        buffer
+            .file()
+            .and_then(|file| file.as_local())
+            .is_some_and(|file| file.abs_path(cx) == class.path())
+    }));
+    let retry = report.retry(index).expect("method retry");
+    assert_eq!(retry.selector(), "shop.OrderServiceTest.emptyOrder");
+    let retry = run(retry, cx).await;
+    assert_eq!(retry.outcome, TestOutcome::Failed);
+    assert_eq!(retry.cases.len(), 1);
+    let other = discover(":shop:shopChecks", cx)
+        .await
+        .into_iter()
+        .find(|t| t.method() == Some("regularOrder"))
+        .expect("custom task");
+    let passed = run(other, cx).await;
+    assert_eq!(passed.outcome, TestOutcome::Passed);
+    assert_eq!(passed.cases.len(), 1);
+    assert!(passed.retry(0).is_none());
 }
 
 #[cfg(target_os = "macos")]

@@ -23,7 +23,7 @@ use project::{
 use serde::Deserialize;
 use settings::{CodeQualitySettingsContent as Config, Settings, SettingsLocation, SettingsStore};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -160,6 +160,9 @@ struct QualityService {
     discovery: Option<Task<()>>,
     optional: (bool, bool),
     timers: HashMap<PathBuf, Task<()>>,
+    signatures: HashMap<PathBuf, u64>,
+    signature_checks: HashMap<PathBuf, Task<()>>,
+    active_analysis: Option<PathBuf>,
     task: Option<Task<()>>,
     idle: Option<Task<()>>,
     tracked: HashMap<EntityId, (PathBuf, Subscription)>,
@@ -220,6 +223,9 @@ fn register(workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Con
             discovery: None,
             optional: (false, false),
             timers: HashMap::new(),
+            signatures: HashMap::new(),
+            signature_checks: HashMap::new(),
+            active_analysis: None,
             task: None,
             idle: None,
             tracked: HashMap::new(),
@@ -451,10 +457,12 @@ impl QualityService {
             let subscription = if let Some((previous, subscription)) = self.tracked.remove(&id) {
                 if previous != path {
                     self.invalidate(&previous, cx);
+                    self.compare_java_signature(&buffer, &path, true, cx);
                     self.schedule(path.clone(), cx);
                 }
                 subscription
             } else {
+                self.compare_java_signature(&buffer, &path, true, cx);
                 let provider = Rc::new(fixes::Provider(cx.weak_entity()));
                 editor.update(cx, |editor, _| {
                     editor.register_code_action_provider(provider)
@@ -489,6 +497,9 @@ impl QualityService {
                             if let Some((previous, _)) = service.tracked.get_mut(&id) {
                                 *previous = path.clone();
                             }
+                            if !matches!(event, BufferEvent::Saved) {
+                                service.compare_java_signature(&buffer, &path, false, cx);
+                            }
                             service.schedule(path, cx);
                         }
                     }
@@ -505,6 +516,8 @@ impl QualityService {
         for path in closed {
             if !self.tracked.values().any(|(open, _)| open == &path) {
                 self.timers.remove(&path);
+                self.signature_checks.remove(&path);
+                self.signatures.remove(&path);
                 if self.results.get(&path).is_some_and(|file| file.unsaved) {
                     self.invalidate(&path, cx);
                 }
@@ -534,11 +547,18 @@ impl QualityService {
                     return;
                 };
                 let root = tree.read(cx).abs_path();
+                let mut external = BTreeSet::new();
                 for (relative, _, change) in changes.iter() {
                     if *change == project::PathChange::Loaded {
                         continue;
                     }
                     let path = tree.read(cx).absolutize(relative);
+                    if language_for(&path) == Some("java")
+                        && (*change == project::PathChange::Removed
+                            || !self.tracked.values().any(|(open, _)| open == &path))
+                    {
+                        external.insert(path.clone());
+                    }
                     self.invalidate_review(&path, cx);
                     if self.java.files.contains_key(&path)
                         && (*change == project::PathChange::Removed
@@ -564,10 +584,10 @@ impl QualityService {
                                 | "jsconfig.json"
                                 | "package.json"
                         )
-                    ) && (self.running || !self.results.is_empty())
+                    ) && (self.running || !self.results.is_empty() || !self.tracked.is_empty())
                     {
                         self.reconfigure(cx);
-                        break;
+                        return;
                     }
                     if (self.results.contains_key(&path)
                         || self
@@ -582,12 +602,114 @@ impl QualityService {
                         }
                     }
                 }
+                if !external.is_empty() {
+                    self.recheck_java_consumers(*id, &external, cx);
+                }
             }
             _ => {}
         }
     }
 
+    fn compare_java_signature(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        path: &Path,
+        initial: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if language_for(path) != Some("java") || self.blocked(cx).is_some() {
+            return;
+        }
+        let Some((location, _, config)) = self.config(path, cx) else {
+            return;
+        };
+        if config.automatic == Some(false) || buffer.read(cx).len() > file_limit(&config) {
+            return;
+        }
+        let path = path.to_owned();
+        let snapshot = buffer.read(cx).text_snapshot();
+        let buffer = buffer.downgrade();
+        let delay = config.debounce_ms.unwrap_or(750).clamp(100, 10000);
+        self.signature_checks.insert(
+            path.clone(),
+            cx.spawn(async move |service, cx| {
+                if !initial {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(delay.into()))
+                        .await;
+                }
+                let version = snapshot.version().clone();
+                let fingerprint = cx
+                    .background_spawn(async move {
+                        language::java_declaration_fingerprint(&snapshot.text())
+                    })
+                    .await;
+                service
+                    .update(cx, |service, cx| {
+                        service.signature_checks.remove(&path);
+                        if service.blocked(cx).is_some()
+                            || service.config(&path, cx).is_none()
+                            || !buffer
+                                .upgrade()
+                                .is_some_and(|buffer| buffer.read(cx).version() == version)
+                        {
+                            return;
+                        }
+                        let previous = service.signatures.remove(&path);
+                        if let Some(value) = fingerprint {
+                            service.signatures.insert(path.clone(), value);
+                        }
+                        if !initial && (fingerprint.is_none() || previous != fingerprint) {
+                            service.recheck_java_consumers(
+                                location.worktree_id,
+                                &BTreeSet::from([path]),
+                                cx,
+                            );
+                        }
+                    })
+                    .log_err();
+            }),
+        );
+    }
+
+    fn recheck_java_consumers(
+        &mut self,
+        tree: project::WorktreeId,
+        changed: &BTreeSet<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.blocked(cx).is_some() {
+            return;
+        }
+        let project = self.project.read(cx);
+        let Some(state) = project.java_project(tree) else {
+            return;
+        };
+        let Some(snapshot) = state.snapshot().filter(|_| {
+            matches!(
+                state.status(),
+                project::java_project::JavaImportStatus::Ready
+            )
+        }) else {
+            return;
+        };
+        let candidates = self.tracked.values().map(|(path, _)| path).filter(|path| {
+            language_for(path) == Some("java")
+                && self.config(path, cx).is_some_and(|(location, _, config)| {
+                    location.worktree_id == tree && config.automatic != Some(false)
+                })
+        });
+        let affected = snapshot.affected_java_sources(changed, candidates);
+        for path in affected {
+            self.invalidate(&path, cx);
+            self.schedule(path, cx);
+        }
+    }
+
     fn invalidate(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.active_analysis.as_deref() == Some(path) {
+            self.active_analysis = None;
+        }
         self.timers.remove(path);
         self.pending.retain(|queued| queued != path);
         if let Some(fix) = self.tracked_fix.as_mut().filter(|fix| fix.path == path) {
@@ -674,6 +796,9 @@ impl QualityService {
         self.sequence += 1;
         self.pending.clear();
         self.timers.clear();
+        self.signatures.clear();
+        self.signature_checks.clear();
+        self.active_analysis = None;
         self.task = None;
         self.idle = None;
         if let Some(engine) = self.engine.take() {
@@ -868,6 +993,7 @@ impl QualityService {
             }
             self.idle = None;
             self.running = true;
+            self.active_analysis = Some(path.clone());
 
             let engine = self.engine.take();
             let state = if engine.is_none() {
@@ -953,8 +1079,14 @@ impl QualityService {
                     let checking = this.tracked_fix.as_ref().is_some_and(|fix| {
                         fix.path == path && fix.state == Recheck::Analyzing(stamp)
                     });
+                    let current = this.active_analysis.take().as_ref() == Some(&path);
                     let outcome = result.and_then(|(engine, result, buffer)| {
                         this.engine = engine;
+                        // The local buffer may be unchanged while a dependency
+                        // invalidates the classpath used by this in-flight analysis.
+                        if !current {
+                            return Ok(Recheck::Stale);
+                        }
                         let mut result = result?;
                         result.unsaved = buffer.read(cx).is_dirty();
                         if (result.unsaved && !this.tracked.values().any(|(open, _)| open == &path))

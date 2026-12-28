@@ -1348,6 +1348,18 @@ mod tests {
             )
             .expect("sinks");
             assert!(sinks.steps.iter().any(|step| step.kind == Kind::Return));
+            let pattern = crate::structural::Pattern::compile(java, "amount = $x:identifier$ + 1")
+                .expect("Java assignment");
+            let hits = pattern.matches(&current, 10).expect("assignment search");
+            assert_eq!(hits.len(), 1);
+            let changes = pattern
+                .replacements(&current, &hits, "amount = $x$ + 2")
+                .expect("Java replacement");
+            assert_eq!(
+                changes.first().map(AsRef::as_ref),
+                Some("amount = quantity + 2")
+            );
+
             let source = "class Stock {
                 static int second(int unused, int amount) { return amount; }
                 int run(int left, int right) {

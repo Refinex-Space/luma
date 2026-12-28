@@ -118,6 +118,18 @@ impl MavenAction<'_> {
 }
 
 impl MavenProject {
+    // Starting a test and publishing its report both update the panel status.
+    // Neither changes the imported processor paths or generated source roots.
+    fn processing_inputs(&self) -> (WorktreeId, u64, bool, bool, bool) {
+        (
+            self.worktree,
+            self.revision,
+            self.stale,
+            self.model.is_some(),
+            matches!(self.status, MavenStatus::Restricted),
+        )
+    }
+
     fn new(directory: PathBuf, worktree: WorktreeId, config: &MavenSettingsContent) -> Self {
         Self {
             directory,
@@ -296,17 +308,7 @@ impl Project {
                     let current = store
                         .read(cx)
                         .roots()
-                        .map(|root| {
-                            (
-                                root.directory.clone(),
-                                (
-                                    root.worktree,
-                                    root.revision,
-                                    root.stale,
-                                    std::mem::discriminant(&root.status),
-                                ),
-                            )
-                        })
+                        .map(|root| (root.directory.clone(), root.processing_inputs()))
                         .collect::<BTreeMap<_, _>>();
                     if current == previous {
                         return;

@@ -520,6 +520,7 @@ pub mod search {
         Strings,
         ExceptComments,
         ExceptStrings,
+        Structural,
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Action)]

@@ -7859,34 +7859,49 @@ async fn test_unshare_screen_wayland(
 async fn test_right_click_menu_behind_collab_panel(cx: &mut TestAppContext) {
     let mut server = TestServer::start(cx.executor().clone()).await;
     let client_a = server.create_client(cx, "user_a").await;
-    let (_workspace_a, cx) = client_a.build_test_workspace(cx).await;
+    let (workspace, cx) = client_a.build_test_workspace(cx).await;
 
     cx.simulate_resize(size(px(300.), px(300.)));
 
     cx.simulate_keystrokes("cmd-n cmd-n cmd-n");
     cx.update(|window, _cx| window.refresh());
 
-    let new_tab_button_bounds = cx.debug_bounds("ICON-Plus").unwrap();
+    let right_click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+        let position = cx.debug_bounds(selector).expect("rendered target").center();
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::none());
+        // The deferred menu takes focus two frames after the mouse down.
+        // Escape needs to reach the menu rather than the editor behind it.
+        for _ in 0..2 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+    };
 
-    cx.simulate_event(MouseDownEvent {
-        button: MouseButton::Right,
-        position: new_tab_button_bounds.center(),
-        modifiers: Modifiers::default(),
-        click_count: 1,
-        first_mouse: false,
-    });
-
-    // regression test that the right click menu for tabs does not open.
+    right_click(cx, "ICON-Plus");
     assert!(cx.debug_bounds("MENU_ITEM-Close").is_none());
 
-    let tab_bounds = cx.debug_bounds("TAB-1").unwrap();
-    cx.simulate_event(MouseDownEvent {
-        button: MouseButton::Right,
-        position: tab_bounds.center(),
-        modifiers: Modifiers::default(),
-        click_count: 1,
-        first_mouse: false,
+    // The 300px window can clip the second tab behind the history
+    // controls after the third tab is created. Reveal it before hit testing.
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace
+            .active_pane()
+            .update(cx, |pane, cx| pane.activate_item(1, true, true, window, cx));
     });
+    cx.run_until_parked();
+    right_click(cx, "TAB-1");
+    assert!(cx.debug_bounds("MENU_ITEM-Close").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.simulate_resize(size(px(700.), px(400.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("MENU_ITEM-Close").is_none());
+    right_click(cx, "TAB-2");
     assert!(cx.debug_bounds("MENU_ITEM-Close").is_some());
 }
 

@@ -3422,7 +3422,24 @@ mod tests {
 
     #[gpui::test]
     async fn test_open_paths_action(cx: &mut TestAppContext) {
+        check_open_paths_action(false, cx).await;
+    }
+
+    #[gpui::test]
+    async fn open_paths_respects_right_project_dock(cx: &mut TestAppContext) {
+        check_open_paths_action(true, cx).await;
+    }
+
+    async fn check_open_paths_action(right_dock: bool, cx: &mut TestAppContext) {
         let app_state = init_test(cx);
+        if right_dock {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project_panel.get_or_insert_default().dock =
+                        Some(settings::DockSide::Right);
+                });
+            });
+        }
         app_state
             .fs
             .as_fake()
@@ -3487,7 +3504,17 @@ mod tests {
             .update(cx, |multi_workspace, window, cx| {
                 multi_workspace.workspace().update(cx, |workspace, cx| {
                     assert_eq!(workspace.worktrees(cx).count(), 2);
-                    assert!(workspace.right_dock().read(cx).is_open());
+                    let dock = if right_dock {
+                        workspace.right_dock()
+                    } else {
+                        workspace.left_dock()
+                    };
+                    assert!(dock.read(cx).is_open());
+                    assert!(
+                        dock.read(cx)
+                            .visible_panel()
+                            .is_some_and(|panel| panel.persistent_name() == "Project Panel")
+                    );
                     assert!(
                         workspace
                             .active_pane()
@@ -5401,27 +5428,8 @@ mod tests {
             .unwrap();
         let cx = &mut VisualTestContext::from_window(*window, cx);
 
-        let mouse_position = point(px(250.), px(250.));
-
-        let event_modifiers = {
-            #[cfg(target_os = "macos")]
-            {
-                Modifiers {
-                    platform: true,
-                    ..Modifiers::default()
-                }
-            }
-
-            #[cfg(not(target_os = "macos"))]
-            {
-                Modifiers {
-                    control: true,
-                    ..Modifiers::default()
-                }
-            }
-        };
-
-        workspace
+        let event_modifiers = cx.read(|cx| Modifiers::secondary_key(cx));
+        let editor = workspace
             .update_in(cx, |workspace, window, cx| {
                 workspace.open_abs_path(
                     PathBuf::from(path!("/root/file.txt")),
@@ -5438,6 +5446,11 @@ mod tests {
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
         });
+
+        let mouse_position = editor.read_with(cx, |editor, _| {
+            editor.last_bounds().expect("editor has rendered").center()
+        });
+        cx.simulate_mouse_move(mouse_position, None, Modifiers::none());
 
         // mouse_wheel_zoom is disabled by default — zoom should not work.
         let initial_font_size =
@@ -6510,6 +6523,7 @@ mod tests {
             assert_eq!(actions_without_namespace, Vec::<&str>::new());
 
             let expected_namespaces = vec![
+                "Maven",
                 "action",
                 "activity_indicator",
                 "agent",
@@ -6518,14 +6532,16 @@ mod tests {
                 "assistant",
                 "assistant2",
                 "auto_update",
-                "branch_picker",
                 "bedrock",
+                "branch_picker",
                 "branches",
+                "browser",
                 "buffer_search",
                 "call_hierarchy",
                 "channel_modal",
                 "cli",
                 "client",
+                "code_quality",
                 "collab",
                 "collab_panel",
                 "command_palette",
@@ -6533,6 +6549,7 @@ mod tests {
                 "context_server",
                 "copilot",
                 "copilot_edit_predictions",
+                "database",
                 "debug_panel",
                 "debugger",
                 "dev",
@@ -6544,17 +6561,21 @@ mod tests {
                 "file_finder",
                 "git",
                 "git_graph",
+                "git_log",
                 "git_panel",
                 "git_picker",
                 "go_to_line",
+                "gradle",
                 "highlights_tree_view",
                 "icon_theme_selector",
                 "image_viewer",
+                "java",
+                "jdk",
                 "journal",
+                "jvm",
                 "keymap_editor",
                 "keystroke_input",
                 "language_selector",
-                "welcome",
                 "line_ending_selector",
                 "lsp_command_selector",
                 "lsp_tool",
@@ -6577,10 +6598,12 @@ mod tests {
                 "remote_debug",
                 "repl",
                 "search",
+                "servers",
                 "settings_editor",
                 "settings_profile_selector",
                 "skill_creator",
                 "snippets",
+                "spring",
                 "stash_picker",
                 "svg",
                 "syntax_tree_view",
@@ -6596,6 +6619,7 @@ mod tests {
                 "toolchain",
                 "variable_list",
                 "vim",
+                "welcome",
                 "which_key",
                 "window",
                 "workspace",
@@ -11052,28 +11076,37 @@ mod tests {
     async fn test_startup_file_request_restores_the_window_it_opens_in_last(
         cx: &mut TestAppContext,
     ) {
-        for file in [path!("/other/note.txt"), path!("/project/file.txt")] {
-            let app_state = save_project_and_other_session(cx).await;
-            let restored_roots = Rc::new(RefCell::new(Vec::new()));
-            let _subscription = cx.update(|cx| {
-                let restored_roots = restored_roots.clone();
-                cx.observe_new::<MultiWorkspace>(move |multi_workspace, _, cx| {
-                    let roots = multi_workspace.workspace().read(cx).root_paths(cx);
-                    restored_roots.borrow_mut().push(roots);
-                })
-            });
-            let (request, _cli) = cli_request(&[file], cli::OpenBehavior::Default);
-            open_on_startup(request, &app_state, cx).await;
+        assert_requested_window_restored_last(path!("/other/note.txt"), cx).await;
+    }
 
-            let restored_roots = restored_roots.borrow();
-            assert_eq!(restored_roots.len(), 2);
-            assert!(Path::new(file).starts_with(&restored_roots[1][0]));
-            for window in cx.windows() {
-                cx.update_window(window, |_, window, _| window.remove_window())
-                    .unwrap();
-            }
-            cx.run_until_parked();
+    #[gpui::test]
+    async fn startup_file_request_restores_project_window_last(cx: &mut TestAppContext) {
+        assert_requested_window_restored_last(path!("/project/file.txt"), cx).await;
+    }
+
+    // Each session needs its own App: init_startup_test registers workspace
+    // observers (including tool windows) for the lifetime of that App.
+    async fn assert_requested_window_restored_last(file: &str, cx: &mut TestAppContext) {
+        let app_state = save_project_and_other_session(cx).await;
+        let restored_roots = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let restored_roots = restored_roots.clone();
+            cx.observe_new::<MultiWorkspace>(move |multi_workspace, _, cx| {
+                let roots = multi_workspace.workspace().read(cx).root_paths(cx);
+                restored_roots.borrow_mut().push(roots);
+            })
+        });
+        let (request, _cli) = cli_request(&[file], cli::OpenBehavior::Default);
+        open_on_startup(request, &app_state, cx).await;
+
+        let restored_roots = restored_roots.borrow();
+        assert_eq!(restored_roots.len(), 2);
+        assert!(Path::new(file).starts_with(&restored_roots[1][0]));
+        for window in cx.windows() {
+            cx.update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
         }
+        cx.run_until_parked();
     }
 
     fn has_view_item(cx: &mut App, item_name: &str) -> bool {

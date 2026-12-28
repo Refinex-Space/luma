@@ -5,7 +5,7 @@ pub mod tools;
 
 use crate::{
     Project, WorktreeId,
-    java_project::{JavaImportStatus, JavaModule, JavaProjectSnapshot},
+    java_project::{JavaModule, JavaProjectSnapshot, JavaSemanticState, JavaSemanticVersion},
     java_runtime::{self, JdkRole},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -34,6 +34,7 @@ struct Binding {
     tree: WorktreeId,
     server: Weak<LanguageServer>,
     id: LanguageServerId,
+    version: JavaSemanticVersion,
     jdks: settings::JdkSettingsContent,
     require_tools: bool,
 }
@@ -49,20 +50,20 @@ impl Binding {
         require_tools: bool,
         cx: &mut Context<Project>,
     ) -> Result<Self> {
-        let mut states = project.java_projects_for_worktree(tree);
-        let (id, state) = states
-            .next()
-            .context("Open a Java file and wait for JDT LS to import the project")?;
-        ensure!(
-            states.next().is_none(),
-            "Multiple Java language servers own this worktree"
-        );
-        ensure!(
-            state.status() == &JavaImportStatus::Ready,
-            "Wait for Java project synchronization"
-        );
-        let snapshot = state
-            .snapshot()
+        let version = match project.java_semantic_state(tree, None) {
+            JavaSemanticState::Ready(version) => version,
+            JavaSemanticState::Untracked => {
+                anyhow::bail!("Open a Java file and wait for JDT LS to import the project")
+            }
+            JavaSemanticState::Ambiguous => {
+                anyhow::bail!("Multiple Java language servers own this worktree")
+            }
+            _ => anyhow::bail!("Wait for Java project synchronization"),
+        };
+        let id = version.server;
+        let snapshot = project
+            .java_project(tree)
+            .and_then(|state| state.snapshot())
             .context("No Java project classpath")?
             .clone();
         let server = project
@@ -74,6 +75,7 @@ impl Binding {
             tree,
             server: Arc::downgrade(&server),
             id,
+            version,
             jdks: java_runtime::jdk_settings(cx),
             require_tools,
         };
@@ -90,11 +92,10 @@ impl Binding {
             .java_project(self.tree)
             .context("Java project closed or changed")?;
         ensure!(
-            state.status() == &JavaImportStatus::Ready
+            project.java_semantic_state(self.tree, None) == JavaSemanticState::Ready(self.version)
                 && state
                     .snapshot()
-                    .is_some_and(|snapshot| snapshot.root == self.snapshot.root
-                        && snapshot.revision == self.snapshot.revision)
+                    .is_some_and(|snapshot| snapshot.root == self.snapshot.root)
                 && self.jdks == java_runtime::jdk_settings(cx),
             "Java classpath or JDK changed. Refresh before running"
         );

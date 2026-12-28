@@ -108,6 +108,7 @@ pub enum IconName {
     CursorIBeam,
     Dash,
     Database,
+    DatabasePrimaryKey,
     Debug,
     DebugBreakpoint,
     DebugContinue,

@@ -1,3 +1,5 @@
+pub(super) mod java;
+
 use super::*;
 
 impl Editor {
@@ -630,7 +632,16 @@ impl Editor {
                         .as_ref()
                         .and_then(|(workspace, _)| workspace.upgrade())
                         .map(|workspace| workspace.read(cx).app_state().languages.clone());
-                    let menu = CompletionsMenu::new(
+                    let jdt_server = if sort_completions
+                        && language
+                            .as_ref()
+                            .is_some_and(|name| name.as_ref() == "Java")
+                    {
+                        java::server(editor.project(), &buffer, cx)
+                    } else {
+                        None
+                    };
+                    let mut menu = CompletionsMenu::new(
                         id,
                         requested_source.unwrap_or(if load_provider_completions {
                             CompletionsMenuSource::Normal
@@ -655,6 +666,7 @@ impl Editor {
                         language,
                         cx,
                     );
+                    menu.jdt_server = jdt_server;
 
                     let query = if filter_completions { query } else { None };
                     let matches_task = menu.do_async_filtering(

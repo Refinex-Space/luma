@@ -328,6 +328,221 @@ async fn generated_java_allows_a_handwritten_package_named_generated(cx: &mut Te
 }
 
 #[gpui::test]
+async fn java_refactoring_rejects_changed_generation_without_an_import(cx: &mut TestAppContext) {
+    let fixture = fixture(cx).await;
+    let preview = fixture.preview(rename(), cx).await.expect("preview");
+    let tree = preview.root.id;
+    fixture.project.update(cx, |project, cx| {
+        let before = project
+            .java_project(tree)
+            .expect("import")
+            .snapshot()
+            .cloned();
+        project.java_processing_changed(tree, cx);
+        let after = project
+            .java_project(tree)
+            .expect("import")
+            .snapshot()
+            .cloned();
+        assert_eq!(
+            before.map(|model| model.revision),
+            after.map(|model| model.revision)
+        );
+    });
+    let error = fixture
+        .apply(preview, cx)
+        .await
+        .expect_err("obsolete preview");
+    assert!(error.to_string().contains("project changed"), "{error:?}");
+    fixture.assert_original(cx).await;
+}
+
+#[gpui::test]
+async fn java_usages_reject_late_results_and_stale_navigation(cx: &mut TestAppContext) {
+    let fixture = fixture(cx).await;
+    let caller =
+        lsp::Uri::from_file_path(Path::new(path!("/app/client/Client.java"))).expect("uri");
+    fixture
+        .server
+        .set_request_handler::<lsp::request::References, _, _>(move |_, _| {
+            let caller = caller.clone();
+            async move {
+                Ok(Some(vec![lsp::Location::new(
+                    caller,
+                    lsp::Range::new(lsp::Position::new(0, 15), lsp::Position::new(0, 16)),
+                )]))
+            }
+        });
+    let symbol = fixture.project.update(cx, |project, cx| {
+        let anchor = fixture.buffer.read(cx).anchor_after(6);
+        project
+            .java_symbol(fixture.buffer.clone(), anchor, cx)
+            .expect("class")
+    });
+    let query = |cx: &mut TestAppContext| {
+        fixture.project.update(cx, |project, cx| {
+            project.java_usages(&symbol, crate::java_project::JavaUsageKind::References, cx)
+        })
+    };
+    let usage = query(cx)
+        .await
+        .expect("current")
+        .project
+        .pop()
+        .expect("caller");
+    let snippets = |cx: &mut TestAppContext, rows| {
+        fixture.project.update(cx, |project, cx| {
+            project.java_usage_snippets(&symbol, rows, cx)
+        })
+    };
+    let count = |cx: &mut TestAppContext| {
+        fixture
+            .project
+            .read_with(cx, |project, cx| project.opened_buffers(cx).len())
+    };
+    let opened = count(cx);
+    let page = snippets(cx, vec![usage.clone(), usage.clone()])
+        .await
+        .expect("page");
+    let (text, range) = page.first().and_then(Option::as_ref).expect("source");
+    assert_eq!(text.get(range.clone()), Some("A"));
+    assert_eq!(page.first(), page.last());
+    assert_eq!(opened, count(cx), "preview must not open editor buffers");
+    assert!(snippets(cx, vec![usage.clone(); 33]).await.is_err());
+    let pending = query(cx);
+    fixture.project.update(cx, |project, cx| {
+        project.java_processing_changed(symbol.worktree_id(), cx)
+    });
+    assert!(
+        pending.await.is_err(),
+        "discard response to the old classpath"
+    );
+    assert!(snippets(cx, vec![usage.clone()]).await.is_err());
+    assert!(
+        fixture
+            .project
+            .update(cx, |project, cx| {
+                project.open_java_usage(&symbol, usage, cx)
+            })
+            .await
+            .is_err(),
+        "do not jump using a stale row"
+    );
+    let row = query(cx)
+        .await
+        .expect("requery")
+        .project
+        .pop()
+        .expect("caller");
+    fixture
+        .fs
+        .insert_file(
+            Path::new(path!("/app/client/Client.java")).to_path_buf(),
+            B.replace("A value", "B value").into_bytes(),
+        )
+        .await;
+    cx.run_until_parked();
+    assert!(
+        fixture
+            .project
+            .update(cx, |project, cx| {
+                project.open_java_usage(&symbol, row, cx)
+            })
+            .await
+            .is_err(),
+        "same-length replacement invalidates the location"
+    );
+}
+
+#[gpui::test]
+async fn java_usages_do_not_preview_private_or_aliased_targets(cx: &mut TestAppContext) {
+    let fixture = fixture(cx).await;
+    fixture
+        .fs
+        .insert_symlink(path!("/app/alias"), path!("/app/client").into())
+        .await;
+    cx.run_until_parked();
+    fixture
+        .server
+        .set_request_handler::<lsp::request::References, _, _>(move |_, _| async move {
+            let mut hits = Vec::new();
+            for folder in ["client", "alias"] {
+                let path = Path::new(path!("/app")).join(folder).join("Client.java");
+                hits.push(lsp::Location::new(
+                    lsp::Uri::from_file_path(path).expect("uri"),
+                    lsp::Range::new(lsp::Position::new(0, 15), lsp::Position::new(0, 16)),
+                ));
+            }
+            Ok(Some(hits))
+        });
+    let symbol = fixture.project.update(cx, |project, cx| {
+        let anchor = fixture.buffer.read(cx).anchor_after(6);
+        project
+            .java_symbol(fixture.buffer.clone(), anchor, cx)
+            .expect("class")
+    });
+    let query = |cx: &mut TestAppContext| {
+        fixture.project.update(cx, |project, cx| {
+            project.java_usages(&symbol, crate::java_project::JavaUsageKind::References, cx)
+        })
+    };
+    let results = query(cx).await.expect("references");
+    assert_eq!(results.project.len(), 1);
+    assert!(results.is_partial());
+    let row = results.project.into_iter().next().expect("visible caller");
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |user| {
+            user.project.worktree.private_files =
+                Some(serde_json::from_value(json!(["**/Client.java"])).expect("settings"));
+        })
+    });
+    assert!(
+        fixture
+            .project
+            .update(cx, |project, cx| project.open_java_usage(&symbol, row, cx))
+            .await
+            .is_err()
+    );
+    let hidden = query(cx).await.expect("restricted references");
+    assert!(hidden.project.is_empty() && hidden.is_partial());
+}
+
+#[gpui::test]
+async fn java_refactoring_rejects_a_pending_build_sync_even_with_a_snapshot(
+    cx: &mut TestAppContext,
+) {
+    let fixture = fixture(cx).await;
+    let preview = fixture.preview(rename(), cx).await.expect("preview");
+    let tree = preview.root.id;
+    fixture
+        .fs
+        .insert_file(
+            Path::new(path!("/app/pom.xml")).to_path_buf(),
+            b"<project/>".to_vec(),
+        )
+        .await;
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    fixture.project.read_with(cx, |project, _| {
+        assert!(
+            project
+                .java_project(tree)
+                .expect("stored import")
+                .snapshot()
+                .is_some()
+        );
+        assert_eq!(
+            project.java_semantic_state(tree, None),
+            JavaSemanticState::AwaitingBuildSync
+        );
+    });
+    assert!(fixture.apply(preview, cx).await.is_err());
+    assert!(fixture.preview(rename(), cx).await.is_err());
+    fixture.assert_original(cx).await;
+}
+
+#[gpui::test]
 async fn rename_preview_cancel_then_commit_and_undo(cx: &mut TestAppContext) {
     let fixture = fixture(cx).await;
     let make_preview = |cx: &mut TestAppContext| {
@@ -833,6 +1048,67 @@ async fn check_maven_sources(cx: &mut TestAppContext) -> Result<()> {
         println!("{name} · matched compiled sources and restored original");
     }
     assert_eq!(count, 21);
+    // The application scans a broader package than the library's test entry.
+    // Combining them would hide the service move that broke MyServiceTest.
+    let app = [String::from("com.example.multimodule")];
+    let tests = [String::from("com.example.multimodule.service")];
+    let contexts = [
+        (Path::new("DemoApplication.java"), app.as_slice()),
+        (Path::new("MyServiceTest.java"), tests.as_slice()),
+    ];
+    for (name, expected) in [
+        ("constructor-edit", Some("String")),
+        ("constructor-signature-edit", Some("boolean")),
+        ("move-edit", Some("MyServiceTest.java")),
+        ("move-child", None),
+    ] {
+        let raw = std::fs::read_to_string(data.join(format!("{name}.json")))?;
+        let base = lsp::Uri::from_file_path(&fixture)
+            .ok()
+            .context("Fixture URI")?;
+        let edit = serde_json::from_str(&raw.replace(
+            "file:///fixture/",
+            &format!("{}/", base.as_str().trim_end_matches('/')),
+        ))?;
+        let plan = Plan::parse(&fixture, edit)?;
+        let mut inputs = BTreeMap::new();
+        for path in plan.paths() {
+            if path.is_file() {
+                inputs.insert(
+                    path.to_owned(),
+                    Input {
+                        text: std::fs::read_to_string(path)?,
+                        version: None,
+                    },
+                );
+            }
+        }
+        let changes = plan.build(&inputs)?;
+        let component = changes
+            .iter()
+            .find(|change| {
+                change.old_path.as_deref().is_some_and(|path| {
+                    path.ends_with("MyService.java") || path.ends_with("ServiceProperties.java")
+                })
+            })
+            .context("Expected component edit")?;
+        let risks = impact::bean_risks(component, &contexts);
+        if let Some(expected) = expected {
+            ensure!(
+                risks.iter().any(|risk| risk.contains(expected)),
+                "Missing {name} risk: {risks:?}"
+            );
+            ensure!(
+                !risks
+                    .iter()
+                    .any(|risk| risk.contains("DemoApplication.java")),
+                "Application scan still covers the component"
+            );
+        } else {
+            ensure!(risks.is_empty(), "Moving to a child package is covered");
+        }
+        println!("{name} · checked component impact against recorded edit");
+    }
     Ok(())
 }
 

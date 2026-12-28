@@ -142,7 +142,7 @@ function measure(directory, scenario, log) {
     }
     if (scenario === "ide-420") {
         verifyIdeSession(directory);
-        for (const name of ["unsaved", "tools", "share-edits", "shared", "selection", "definition",
+        for (const name of ["editor-origins", "editor-definition", "editor-impact", "editor-saved", "editor-diff", "unsaved", "tools", "share-edits", "shared", "selection", "definition",
             "definition-source", "references", "callers", "diagnostics", "modules", "unindexed",
             "failure", "failure-source", "decline", "preview", "applied", "saved", "test", "test-result",
             "spring", "recheck", "git", "diff", "unstaged", "conflict", "concurrent", "preserved",

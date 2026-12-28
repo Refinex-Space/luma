@@ -421,6 +421,11 @@ impl Render for TitleBar {
                         .flex_none()
                         .gap_1()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(!agent_mode && !in_call, |row| {
+                            row.children(self.workspace.upgrade().and_then(|workspace| {
+                                workspace.read(cx).debugger_provider()?.run_toolbar()
+                            }))
+                        })
                         .children(self.render_layout_controls(width, cx))
                         .when(agent_mode, |row| {
                             row.child(self.agent_editor_button(editor_open))

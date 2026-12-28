@@ -1,3 +1,5 @@
+mod testing;
+
 pub use editor::actions::ShowGradleProjects;
 use gpui::{
     Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, PromptButton,
@@ -6,7 +8,7 @@ use gpui::{
 };
 use project::{
     Event, Project,
-    gradle::{GradleImport, GradleProject, Module},
+    gradle::{GradleImport, GradleProject, GradleTestReport, GradleTestTarget, Module, TestTask},
     trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
 };
 use std::{
@@ -15,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use testing::TestBrowser;
 use ui::{ContextMenu, ListItem, PopoverMenu, Tooltip, WithScrollbar, prelude::*};
 use ui_input::{ErasedEditorEvent, InputField};
 use util::ResultExt as _;
@@ -66,9 +69,10 @@ enum Section {
     Catalogs,
     Dependencies,
     Tasks,
+    Tests,
 }
 
-const SECTIONS: [Section; 7] = [
+const SECTIONS: [Section; 8] = [
     Section::All,
     Section::Build,
     Section::Modules,
@@ -76,6 +80,7 @@ const SECTIONS: [Section; 7] = [
     Section::Catalogs,
     Section::Dependencies,
     Section::Tasks,
+    Section::Tests,
 ];
 
 impl Section {
@@ -88,6 +93,7 @@ impl Section {
             Self::Catalogs => ui::t("Version catalogs"),
             Self::Dependencies => ui::t("Dependencies"),
             Self::Tasks => ui::t("Tasks"),
+            Self::Tests => ui::t("Gradle tests"),
         }
     }
 
@@ -100,6 +106,7 @@ impl Section {
             Self::Catalogs => IconName::FileCode,
             Self::Dependencies => IconName::Link,
             Self::Tasks => IconName::PlayOutlined,
+            Self::Tests => IconName::Check,
         }
     }
 }
@@ -109,6 +116,9 @@ enum Target {
     Module(usize),
     File(PathBuf),
     Task(String),
+    Suite(usize),
+    Test(usize),
+    Case(usize),
 }
 
 impl Target {
@@ -117,6 +127,9 @@ impl Target {
             Self::Module(_) => ui::t("Show module"),
             Self::File(_) => ui::t("Open file"),
             Self::Task(_) => ui::t("Run task"),
+            Self::Suite(_) => ui::t("Choose tests"),
+            Self::Test(_) => ui::t("Run tests"),
+            Self::Case(_) => ui::t("Open source"),
         }
     }
 
@@ -125,6 +138,9 @@ impl Target {
             Self::Module(_) => IconName::FolderOpen,
             Self::File(_) => IconName::ArrowUpRight,
             Self::Task(_) => IconName::PlayFilled,
+            Self::Suite(_) => IconName::ListTree,
+            Self::Test(_) => IconName::PlayFilled,
+            Self::Case(_) => IconName::ArrowUpRight,
         }
     }
 }
@@ -408,6 +424,24 @@ fn build_rows(model: &GradleProject) -> Vec<Row> {
             });
         }
     }
+    for (index, task) in model.test_tasks.iter().enumerate() {
+        let module = task.module().and_then(|name| module_ids.get(name)).copied();
+        rows.push(Row {
+            section: Section::Tests,
+            module,
+            title: task.task.clone(),
+            subtitle: format!("{} · {}", ui::t("Source sets"), task.source_set).into(),
+            detail: format!(
+                "{} · {}\n{}",
+                ui::t("Gradle task"),
+                task.task,
+                model.root.display()
+            )
+            .into(),
+            target: Some(Target::Suite(index)),
+            warning: false,
+        });
+    }
     rows.sort_by_key(|row| row.section);
     rows
 }
@@ -415,6 +449,7 @@ fn build_rows(model: &GradleProject) -> Vec<Row> {
 enum Approval {
     Import(PathBuf, Arc<GradleImport>),
     Run(Arc<GradleProject>, String),
+    Test(GradleTestTarget),
 }
 
 enum Outcome {
@@ -424,6 +459,7 @@ enum Outcome {
     Loaded(Arc<GradleProject>, Arc<Vec<Row>>),
     Opened(project::Location),
     Finished(String),
+    Tests(Arc<GradleProject>, TestBrowser),
 }
 
 #[derive(Clone, Copy)]
@@ -461,6 +497,7 @@ struct GradleView {
     anchor: Option<PathBuf>,
     model: Option<Arc<GradleProject>>,
     rows: Arc<Vec<Row>>,
+    tests: Option<TestBrowser>,
     section: Section,
     module: Option<usize>,
     counts: BTreeMap<Section, usize>,
@@ -521,6 +558,13 @@ impl GradleView {
                 view.clear();
                 view.anchor = None;
                 cx.notify();
+            } else if view.tests.is_some()
+                && matches!(
+                    event,
+                    Event::BufferEdited { .. } | Event::WorktreeUpdatedEntries(..)
+                )
+            {
+                cx.notify();
             }
         })
         .detach();
@@ -543,6 +587,7 @@ impl GradleView {
             anchor: None,
             model: None,
             rows: Arc::default(),
+            tests: None,
             section: Section::All,
             module: None,
             counts: BTreeMap::new(),
@@ -575,6 +620,7 @@ impl GradleView {
     fn clear(&mut self) {
         self.model = None;
         self.rows = Arc::default();
+        self.tests = None;
         self.section = Section::All;
         self.module = None;
         self.selected = None;
@@ -654,6 +700,17 @@ impl GradleView {
                                 view.prompt_import(anchor, request, window, cx);
                             }
                             Ok(Outcome::Cancelled) => {}
+                            Ok(Outcome::Tests(model, page)) => {
+                                if view
+                                    .current(cx)
+                                    .is_some_and(|current| Arc::ptr_eq(current, &model))
+                                    && view.section == Section::Tests
+                                {
+                                    view.show_tests(page, window, cx);
+                                } else {
+                                    view.invalidate(cx);
+                                }
+                            }
                             Ok(Outcome::Approved(approval)) => view.execute(approval, window, cx),
                             Ok(Outcome::Loaded(model, rows)) => {
                                 if !view.project.read(cx).gradle_is_current(&model, cx) {
@@ -803,6 +860,7 @@ impl GradleView {
 
     fn execute(&mut self, approval: Approval, window: &mut Window, cx: &mut Context<Self>) {
         match approval {
+            Approval::Test(target) => self.execute_test(target, window, cx),
             Approval::Import(anchor, request) if self.anchor.as_ref() == Some(&anchor) => {
                 self.clear();
                 self.clear_search(window, cx);
@@ -860,7 +918,7 @@ impl GradleView {
     }
 
     fn target(&self) -> Option<&Target> {
-        self.rows
+        self.active_rows()
             .get(*self.matches.get(self.selected?)?)?
             .target
             .as_ref()
@@ -874,6 +932,13 @@ impl GradleView {
             return;
         };
         match self.target().cloned() {
+            Some(Target::Suite(index)) => {
+                if let Some(task) = model.test_tasks.get(index) {
+                    self.discover_tests(task.clone(), window, cx);
+                }
+            }
+            Some(Target::Test(_)) => self.confirm_test(window, cx),
+            Some(Target::Case(index)) => self.open_test(index, window, cx),
             Some(Target::Task(task)) => {
                 let detail = format!(
                     "{task}\n{}\n{}\n\n{}",
@@ -925,20 +990,35 @@ impl GradleView {
         if self.current(cx).is_none() {
             return;
         }
-        let rows = self.rows.clone();
+        let base = self.rows.clone();
+        let rows = self.active_rows().clone();
         let section = self.section;
         let module = self.module;
         let query = self.search.read(cx).text(cx).trim().to_lowercase();
         let search = cx.background_spawn(async move {
             let mut counts = BTreeMap::new();
             let mut matches = Vec::new();
-            for (index, row) in rows.iter().enumerate() {
+            for row in base.iter() {
                 if module.is_some() && row.module != module {
                     continue;
                 }
-                *counts.entry(Section::All).or_default() += 1;
+                if row.section != Section::Tests {
+                    *counts.entry(Section::All).or_default() += 1;
+                }
                 *counts.entry(row.section).or_default() += 1;
-                if (section == Section::All || row.section == section) && row.matches(&query) {
+            }
+            let nested = !Arc::ptr_eq(&rows, &base);
+            if nested {
+                counts.insert(Section::Tests, rows.len());
+            }
+            for (index, row) in rows.iter().enumerate() {
+                if !nested && module.is_some() && row.module != module {
+                    continue;
+                }
+                if (row.section == section
+                    || (section == Section::All && row.section != Section::Tests))
+                    && row.matches(&query)
+                {
                     matches.push(index);
                 }
             }
@@ -948,7 +1028,7 @@ impl GradleView {
             let (rows, counts, matches) = search.await;
             view.update(cx, |view, cx| {
                 view.searching = None;
-                if !Arc::ptr_eq(&rows, &view.rows) || view.current(cx).is_none() {
+                if !Arc::ptr_eq(&rows, view.active_rows()) || view.current(cx).is_none() {
                     return;
                 }
                 view.counts = counts;
@@ -956,7 +1036,7 @@ impl GradleView {
                 view.selected = matches
                     .first()
                     .and_then(|index| rows.get(*index))
-                    .filter(|row| row.section != Section::Tasks)
+                    .filter(|row| !matches!(row.section, Section::Tasks | Section::Tests))
                     .map(|_| 0);
                 view.matches = matches;
                 cx.notify();
@@ -977,6 +1057,7 @@ impl GradleView {
 
     fn choose(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+        self.tests = None;
         self.section = section;
         self.filter(cx);
     }
@@ -1016,6 +1097,7 @@ impl GradleView {
             "/" if root => self.search.focus_handle(cx).focus(window, cx),
             "escape" if !self.search.read(cx).text(cx).is_empty() => self.clear_search(window, cx),
             "escape" if !root => self.focus.focus(window, cx),
+            "escape" if self.tests.is_some() => self.tests_back(window, cx),
             "escape" if self.module.is_some() => self.scope(None, window, cx),
             "left" | "right" if root => {
                 let Some(index) = SECTIONS.iter().position(|section| *section == self.section)
@@ -1258,7 +1340,7 @@ impl GradleView {
 impl GradleView {
     fn row(&self, position: usize, window: &Window, cx: &Context<Self>) -> Option<ListItem> {
         let index = *self.matches.get(position)?;
-        let row = self.rows.get(index)?;
+        let row = self.active_rows().get(index)?;
         let selected = self.selected == Some(position);
         let color = if row.warning {
             Color::Warning
@@ -1268,7 +1350,21 @@ impl GradleView {
             Color::Muted
         };
         let summary = format!("{} · {}\n{}", row.section.label(), row.title, row.subtitle);
-        let rows = self.rows.clone();
+        let (icon, color) = row
+            .target
+            .as_ref()
+            .and_then(|target| self.test_icon(target, cx))
+            .unwrap_or_else(|| {
+                (
+                    if row.warning {
+                        IconName::Warning
+                    } else {
+                        row.section.icon()
+                    },
+                    color,
+                )
+            });
+        let rows = self.active_rows().clone();
         Some(
             ListItem::new(("gradle-row", index))
                 .height(rems(3.))
@@ -1281,15 +1377,7 @@ impl GradleView {
                 .when(selected && self.focus.is_focused(window), |item| {
                     item.aria_active_descendant()
                 })
-                .start_slot(
-                    Icon::new(if row.warning {
-                        IconName::Warning
-                    } else {
-                        row.section.icon()
-                    })
-                    .size(IconSize::Small)
-                    .color(color),
-                )
+                .start_slot(Icon::new(icon).size(IconSize::Small).color(color))
                 .child(
                     v_flex()
                         .flex_1()
@@ -1316,13 +1404,13 @@ impl GradleView {
                 )
                 .on_click(
                     cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
-                        if Arc::ptr_eq(&rows, &view.rows)
+                        if Arc::ptr_eq(&rows, view.active_rows())
                             && view.matches.get(position) == Some(&index)
                         {
                             view.focus.focus(window, cx);
                             view.select(position, cx);
                             if event.click_count() == 2
-                                && !matches!(view.target(), Some(Target::Task(_)))
+                                && !matches!(view.target(), Some(Target::Task(_) | Target::Test(_)))
                             {
                                 view.activate(window, cx);
                             }
@@ -1386,12 +1474,15 @@ impl GradleView {
             .min_h_0()
             .h_full()
             .overflow_hidden()
-            .child(self.controls(cx));
+            .child(self.controls(cx))
+            .children(self.test_bar(cx));
         if self.searching.is_some() {
             return pane.child(placeholder(IconName::Clock, ui::t("Searching…")));
         }
         if self.matches.is_empty() {
-            let message = if self.count(self.section) == 0 {
+            let message = if self.section == Section::Tests && self.count(self.section) == 0 {
+                ui::t("No Gradle tests were found in this source set.")
+            } else if self.count(self.section) == 0 {
                 ui::t("No entries in this section.")
             } else {
                 ui::t("No matches")
@@ -1412,7 +1503,7 @@ impl GradleView {
         let selected = self
             .selected
             .and_then(|position| self.matches.get(position))
-            .and_then(|index| self.rows.get(*index));
+            .and_then(|index| self.active_rows().get(*index));
         pane.child(
             div()
                 .flex_1()
@@ -1471,6 +1562,20 @@ impl Render for GradleView {
                 (Operation::Running | Operation::Cancelling, Some(Target::Task(task))) => {
                     format!("{}\n{task}", operation.label())
                 }
+                (
+                    Operation::Running | Operation::Cancelling,
+                    Some(Target::Test(_) | Target::Case(_)),
+                ) => self
+                    .selected_test()
+                    .map(|target| {
+                        format!(
+                            "{}\n{} --tests {}",
+                            operation.label(),
+                            target.task().task,
+                            target.selector()
+                        )
+                    })
+                    .unwrap_or_else(|| operation.label().to_owned()),
                 _ => operation.label().to_owned(),
             };
             return root.child(placeholder(IconName::Clock, label).when(
@@ -1794,6 +1899,70 @@ mod tests {
                 item.update(cx, |view, cx| apply(view, window, cx));
             })
             .expect("workspace update");
+    }
+
+    #[gpui::test]
+    async fn gradle_test_filter_needs_explicit_method_selection_and_consent(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, _fixture, root) = workspace(cx, true).await;
+        let project = handle
+            .read_with(cx, |multi, cx| multi.workspace().read(cx).project().clone())
+            .expect("project");
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        fs.insert_tree(root.join("app/src"),json!({"test":{"java":{"sample":{"app":{
+            "WelcomeTest.java": include_str!("../../project/src/gradle/fixtures/multiproject/app/src/test/java/sample/app/WelcomeTest.java")
+        }}}}})).await;
+        cx.run_until_parked();
+        with_view(handle, cx, |view, window, cx| {
+            let tree = view.current(cx).expect("model").tree;
+            let report = json!({
+                "schema":1,"gradleVersion":"8.5","jvmVersion":17,"jvmHome":root.join("jdk"),"incomplete":false,
+                "testTasks":[{"task":":app:test","sourceSet":"test"}],
+                "modules":[{"path":":","name":"sample","directory":root,"incomplete":false,"sourceSets":[],"catalogs":[],"dependencies":[],"tasks":[]},
+                    {"path":":app","parent":":","name":"app","directory":root.join("app"),"incomplete":false,
+                    "sourceSets":[{"name":"test","test":true,"java":[root.join("app/src/test/java")],"classes":[root.join("app/build/classes/java/test")],"resources":[]}],
+                    "catalogs":[],"dependencies":[],"tasks":[":app:test"]}]
+            });
+            project
+                .update(cx, |project, cx| {
+                    project.set_gradle_project_for_test(
+                        tree,
+                        root.clone(),
+                        &serde_json::to_vec(&report).expect("model"),
+                        cx,
+                    )
+                })
+                .expect("test model");
+            view.show(Some(root.clone()), window, cx);
+        });
+        cx.simulate_window_resize(handle.into(), size(px(360.), px(580.)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(handle.into(), "right right right right right right right");
+        cx.run_until_parked();
+        cx.simulate_keystrokes(handle.into(), "down enter");
+        cx.run_until_parked();
+        with_view(handle, cx, |view, window, cx| {
+            assert!(view.section == Section::Tests && view.selected.is_none() && view.compact);
+            assert_eq!(view.matches.len(), 3);
+            view.search
+                .read(cx)
+                .editor()
+                .clone()
+                .set_text("usesFallbackRecipient", window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(handle.into(), "enter");
+        assert!(!cx.has_pending_prompt());
+        cx.simulate_keystrokes(handle.into(), "down enter");
+        let (_, detail) = cx.pending_prompt().expect("test consent");
+        assert!(detail.contains(":app:test --tests sample.app.WelcomeTest.usesFallbackRecipient"));
+        assert!(detail.contains("--offline") && detail.contains("--rerun-tasks"));
+        cx.simulate_prompt_answer(ui::t("Cancel"));
+        cx.run_until_parked();
+        with_view(handle, cx, |view, _, _| {
+            assert!(view.pending.is_none() && view.message.is_none())
+        });
     }
 
     #[gpui::test]

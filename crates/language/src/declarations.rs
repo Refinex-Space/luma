@@ -7,6 +7,7 @@ use std::{cmp::Reverse, ops::Range, path::Path};
 use streaming_iterator::StreamingIterator as _;
 
 mod java;
+pub use java::{java_annotation_names, java_declaration_fingerprint};
 
 /// A source declaration independent of the buffer and syntax tree it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]

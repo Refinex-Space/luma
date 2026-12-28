@@ -139,6 +139,28 @@ const FILE_LIMIT: usize = 16_384;
 type Files = BTreeMap<PathBuf, (u64, SystemTime)>;
 pub(super) type Cache = BTreeMap<PathBuf, std::sync::Arc<Files>>;
 
+/// If JDT accepted the first batches, their effects must survive until the
+/// next scan. Otherwise a created-then-deleted file is absent from both scans.
+pub(super) fn acknowledge(previous: &mut Cache, proposed: &Cache, delivered: &[FileEvent]) {
+    for event in delivered {
+        let Ok(path) = event.uri.to_file_path() else {
+            continue;
+        };
+        let Some(folder) = path.ancestors().find(|dir| proposed.contains_key(*dir)) else {
+            continue;
+        };
+        let Some(files) = previous.get_mut(folder) else {
+            continue;
+        };
+        let files = std::sync::Arc::make_mut(files);
+        if event.typ == FileChangeType::DELETED {
+            files.remove(&path);
+        } else if let Some(stamp) = proposed.get(folder).and_then(|files| files.get(&path)) {
+            files.insert(path, *stamp);
+        }
+    }
+}
+
 // Missing entries in a bounded traversal may just be beyond the limit.
 // Retain earlier records until a deletion is confirmed, including directory deletes.
 fn merge_truncated(old: &Files, current: Files, deleted: &BTreeSet<PathBuf>) -> Files {
@@ -192,6 +214,7 @@ pub(super) fn watch(
     server: LanguageServerId,
     roots: BTreeSet<PathBuf>,
     mut previous: Cache,
+    mut events: BTreeSet<PathBuf>,
     cx: &mut Context<Project>,
 ) -> Option<Task<()>> {
     if roots.is_empty() || project.fs().is_fake() || project.is_shared() {
@@ -204,7 +227,6 @@ pub(super) fn watch(
         previous.retain(|path, _| roots.contains(path));
         let mut registered = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
         let mut touched = roots.clone();
-        let mut events = BTreeSet::<PathBuf>::new();
 
         loop {
             let Ok(Some(access)) = project.read_with(cx, |project, cx| {
@@ -336,6 +358,41 @@ pub(super) fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn java_project_retry_reconciles_an_acknowledged_creation_deleted_before_rescan() {
+        let root = std::env::temp_dir().join("apt");
+        let new_file = root.join("Added.java");
+        let old_file = root.join("Removed.java");
+        let stamp = (7, SystemTime::UNIX_EPOCH);
+        let before = Files::from([(old_file.clone(), stamp)]);
+        let current = Files::from([(new_file.clone(), stamp)]);
+        let delta = changes(&before, &current, &BTreeSet::new(), true);
+        let mut cache = Cache::from([(root.clone(), before.clone().into())]);
+        acknowledge(
+            &mut cache,
+            &Cache::from([(root.clone(), current.into())]),
+            &delta,
+        );
+        let retry = changes(
+            cache.get(&root).expect("baseline"),
+            &before,
+            &BTreeSet::new(),
+            true,
+        );
+        assert!(
+            retry
+                .iter()
+                .any(|event| event.typ == FileChangeType::DELETED
+                    && event.uri.to_file_path().ok().as_ref() == Some(&new_file))
+        );
+        assert!(
+            retry
+                .iter()
+                .any(|event| event.typ == FileChangeType::CREATED
+                    && event.uri.to_file_path().ok().as_ref() == Some(&old_file))
+        );
+    }
+
     #[test]
     fn annotation_processing_retains_known_outputs_across_partial_scans() {
         let pkg = std::env::temp_dir().join("generated/sample");

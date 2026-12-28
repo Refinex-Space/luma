@@ -41,6 +41,7 @@ pub struct DebugScenarioContext {
 
 /// Inventory tracks available tasks for a given project.
 pub struct Inventory {
+    configuration_revision: u64,
     last_scheduled_tasks: VecDeque<(TaskSourceKind, ResolvedTask)>,
     last_scheduled_task_id: Option<TaskId>,
     last_scheduled_scenarios: VecDeque<(DebugScenario, DebugScenarioContext)>,
@@ -313,12 +314,18 @@ impl TaskSourceKind {
 impl Inventory {
     pub fn new(cx: &mut App) -> Entity<Self> {
         cx.new(|_| Self {
+            configuration_revision: 0,
             last_scheduled_tasks: VecDeque::default(),
             last_scheduled_task_id: None,
             last_scheduled_scenarios: VecDeque::default(),
             templates_from_settings: InventoryFor::default(),
             scenarios_from_settings: InventoryFor::default(),
         })
+    }
+
+    /// A pending selection must expire even if the replacement file fails to parse.
+    pub fn configuration_revision(&self) -> u64 {
+        self.configuration_revision
     }
 
     pub fn scenario_scheduled(
@@ -763,6 +770,7 @@ impl Inventory {
         location: TaskSettingsLocation<'_>,
         raw_tasks_json: Option<&str>,
     ) -> Result<(), InvalidSettingsError> {
+        self.configuration_revision = self.configuration_revision.wrapping_add(1);
         let raw_tasks = match parse_json_with_comments::<Vec<serde_json::Value>>(
             raw_tasks_json.unwrap_or("[]"),
         ) {
@@ -882,6 +890,7 @@ impl Inventory {
         location: TaskSettingsLocation<'_>,
         raw_tasks_json: Option<&str>,
     ) -> Result<(), InvalidSettingsError> {
+        self.configuration_revision = self.configuration_revision.wrapping_add(1);
         let raw_tasks = match parse_json_with_comments::<Vec<serde_json::Value>>(
             raw_tasks_json.unwrap_or("[]"),
         ) {

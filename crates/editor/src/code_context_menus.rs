@@ -248,6 +248,7 @@ pub enum ContextMenuOrigin {
 pub struct CompletionsMenu {
     pub id: CompletionId,
     pub source: CompletionsMenuSource,
+    pub(super) jdt_server: Option<lsp::LanguageServerId>,
     sort_completions: bool,
     pub initial_position: Anchor,
     pub initial_query: Option<Arc<String>>,
@@ -395,6 +396,7 @@ impl CompletionsMenu {
         let completions_menu = Self {
             id,
             source,
+            jdt_server: None,
             sort_completions,
             initial_position,
             initial_query,
@@ -498,6 +500,7 @@ impl CompletionsMenu {
             markdown_cache: RefCell::new(VecDeque::new()).into(),
             language_registry: None,
             language: None,
+            jdt_server: None,
             display_options: CompletionDisplayOptions::default(),
             snippet_sort_order,
         }
@@ -1393,6 +1396,9 @@ impl CompletionsMenu {
         cx: &Context<Editor>,
     ) -> Task<CompletionMatchResults> {
         let buffer_snapshot = buffer.read(cx).snapshot();
+        let java = self
+            .jdt_server
+            .map(|server| (server, buffer_snapshot.clone()));
         let background_executor = cx.background_executor().clone();
         let match_candidates = self.match_candidates.clone();
         let label_match_candidates = self.label_match_state.candidates.clone();
@@ -1529,6 +1535,15 @@ impl CompletionsMenu {
                     snippet_sort_order,
                     &completions_ref,
                 );
+                if let Some((server, snapshot)) = java {
+                    crate::completions::java::rank(
+                        &mut results.filter_matches,
+                        &completions_ref,
+                        &snapshot,
+                        &query_for_start,
+                        server,
+                    );
+                }
             }
 
             // Remove duplicate snippet prefixes (e.g., "cool code" will match

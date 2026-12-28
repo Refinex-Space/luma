@@ -79,6 +79,62 @@ fn location(line: u32) -> Value {
 }
 
 #[test]
+fn simulated_boolean_conditions_keep_candidate_origin_and_default_graph() -> Result<()> {
+    let index = index_from(json!([
+        {"name":"sender","type":"api.Sender","location":location(10),"annotations":[
+            {"annotationType":"org.springframework.boot.autoconfigure.condition.ConditionalOnBooleanProperty",
+              "location":location(9),"attributes":{"name":[{"name":"mailer.on"}]}},
+            {"annotationType":"org.springframework.context.annotation.Conditional","isMetaAnnotation":true,
+              "attributes":{"value":[{"name":"org.springframework.boot.autoconfigure.condition.OnPropertyCondition"}]}}
+        ]},
+        {"name":"consumer","type":"app.Service","location":location(40),"injectionPoints":[
+            {"name":"sender","type":"api.Sender","location":location(42)}
+        ]}
+    ]))?;
+    let (sender, consumer) = (id(&index, "sender"), id(&index, "consumer"));
+    let base = BeanGraph::build(index.clone(), &Scenario::default());
+    for (input, state, confidence) in [
+        ("mailer.on=true", Availability::Included, Confidence::Strong),
+        ("!mailer.on", Availability::Excluded, Confidence::Excluded),
+        (
+            "mailer.on=sampleMarker",
+            Availability::Excluded,
+            Confidence::Excluded,
+        ),
+        ("", Availability::Unknown, Confidence::Possible),
+    ] {
+        let graph = BeanGraph::build(index.clone(), &Scenario::parse("", input)?);
+        let node = graph.nodes.get(sender).context("candidate")?;
+        assert_eq!(node.availability, state);
+        assert_eq!(node.conditions.len(), 1);
+        let condition = node.conditions.first().context("condition")?;
+        assert_eq!(condition.name, "@ConditionalOnBooleanProperty(mailer.on)");
+        assert_eq!(
+            condition
+                .location
+                .as_ref()
+                .context("source")?
+                .range
+                .start
+                .line,
+            9
+        );
+        assert!(!format!("{condition:?}").contains("sampleMarker"));
+        let edge = *graph.outgoing(consumer).first().context("candidate edge")?;
+        assert_eq!(
+            graph.edges.get(edge).context("edge")?.confidence,
+            confidence
+        );
+        assert_eq!(graph.incoming(sender), graph.outgoing(consumer));
+        assert_eq!(
+            base.nodes.get(sender).context("default")?.availability,
+            Availability::Unknown
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn conditional_parent_and_method_have_separate_candidates_and_origins() -> Result<()> {
     let factory = json!({
         "name":"red","type":"api.Client","isConfiguration":false,"location":location(32),

@@ -4759,6 +4759,7 @@ Uncommitted	未提交
 Uncommitted Changes	未提交的更改
 Underline	下划线
 Undo	撤销
+Local History	本地历史记录
 Undo Failed	撤销失败
 Undo style change	撤销样式更改
 Unexpected row count. Check the table before retrying	实际行数与预期不一致，重试前请检查数据表
@@ -6493,6 +6494,17 @@ The JDT compiler's static analysis may miss reflective calls, callbacks or test 
 The JDT compiler checks usage in the method body. Overrides and callbacks may require this parameter.	JDT 编译器检查方法体内的使用情况。重写方法或回调可能需要保留此参数。
 Java Usages	Java 用法
 Java Implementations	Java 实现
+Java project import failed	Java 项目导入失败
+Multiple Java language servers are active	有多个 Java 语言服务器在运行
+Production sources	生产源码
+Unclassified	未分类
+Java project not imported	尚未导入 Java 项目
+No matches in the available results	已有结果中没有匹配项
+Select a usage to preview its source	选择一处用法即可预览源码
+Preview Usages	预览用法
+Hide usage preview	隐藏用法预览
+Cancel search	取消查找
+Search cancelled	查找已取消
 Select a symbol in a trusted local Java project with JDT LS	请在受信任且已启动 JDT LS 的本地 Java 工程中选择符号
 The Java symbol or server changed, or the query failed. Run the search again.	Java 符号或服务已变更，或查询失败。请重新查找。
 Querying JDT LS…	正在查询 JDT LS…
@@ -6653,6 +6665,15 @@ Apply and save	应用并保存
 Undo and save	撤销并保存
 Space to select	按空格键选择
 Check Spring component scanning, constructor injection and configuration binding after this change.	变更后请复核 Spring 组件扫描、构造器注入和配置绑定。
+Some module owners are unknown. Check dependent modules manually.	部分文件的模块归属不明，请手动核对依赖方。
+Some dependent modules are outside the visible scope.	部分依赖模块不在可见范围内。
+The imported classpath is incomplete. Additional callers may exist.	导入的类路径不完整，可能遗漏调用方。
+Spring analysis is incomplete. Verify component scanning and constructor injection.	Spring 分析不完整，请检查组件扫描与构造器注入。
+Cannot verify this bean after the edit. Check its injection points.	无法确认修改后的 Bean，请检查注入点。
+Bean moves outside the known component scan	Bean 将移出已知的组件扫描范围
+Component scan scope unknown. Check the destination package.	组件扫描范围未知，请核对目标包。
+Constructor signature changed. Check Spring injection.	构造器签名已变更，请检查 Spring 注入。
+Check new constructor dependencies	请检查构造器新增的依赖
 Select one editable Java source range	请选择一处可编辑的 Java 源码
 Return type	返回类型
 Parameters in order · #1 Type name, Type newName = value	参数顺序 · #1 类型 参数名, 类型 新参数名 = 默认值
@@ -6695,6 +6716,11 @@ The debugger can inspect and change this JVM. Stopping the session will only dis
 Install Java debug and test tools, then restart JDT LS	请先安装 Java 调试和测试工具，然后重启 JDT LS
 Sync the Maven reactor before running tests	运行测试前请先同步 Maven 工程
 No tests match the selected module, scope and runner	没有匹配所选模块、范围和运行器的测试
+All tests skipped	全部测试均已跳过
+No tests ran	未执行任何测试
+Incomplete test report	测试报告不完整
+Test report truncated	测试报告已截断
+Test results are out of date	测试结果已过期
 Wait for Java project synchronization	请等待 Java 工程同步
 Open a Java file and wait for JDT LS to import the project	请打开 Java 文件并等待 JDT LS 导入工程
 Save changes before running Java tests	请先保存修改，再运行 Java 测试
@@ -6799,7 +6825,7 @@ Alternative candidate	备选项
 Auto-configuration	自动配置
 Building bean graph…	正在构建 Bean 依赖图…
 Candidate limit reached	已达候选数上限
-Check profiles and non-sensitive key=value pairs.	请检查 Profile 和非敏感的 key=value 属性。
+Check profiles and use non-sensitive key=value or !key entries.	请检查 Profile，非敏感属性请使用 key=value 或 !key。
 Choose a worktree to explore Spring beans	请选择工作树以浏览 Spring Bean
 Choose worktree	选择工作树
 Clear filters	清除筛选
@@ -6849,7 +6875,7 @@ Unknown origin	来源未知
 Unresolved	未解析
 Unsupported injection	暂不支持的注入方式
 dev, local	dev, local
-feature.enabled=true	feature.enabled=true
+feature.enabled=true, !legacy.mode	feature.enabled=true, !legacy.mode
 Selection has no unique Spring bean	选区未能唯一定位 Spring Bean
 Configuration class	配置类
 All endpoints	全部端点
@@ -7386,6 +7412,12 @@ Dependency impact	依赖影响
 Call hierarchy	调用层次
 Type hierarchy	类型层次
 Symbol impact	符号影响
+Analyze Impact and Related Tests	分析影响和关联测试
+Related test	关联测试
+Review in Java Tests	在 Java 测试中查看
+Check the exact test before running it	运行前核对测试目标
+Call path	调用路径
+Call depth	调用深度
 Refactoring impact	重构影响
 REST endpoints	REST 端点
 Property usages	属性用法
@@ -8213,6 +8245,95 @@ Use a project-relative file mask	文件掩码请使用项目相对路径
 Indexing symbols…	正在索引符号…
 Indexing symbols {done}/{total}	正在索引符号 {done}/{total}
 Declaration changed. Search again.	声明已变动，请重新搜索。
+Potentially affected modules	可能受影响的模块
+Show impact tree	显示影响树
+Hide impact tree	收起影响树
+Local history requires a trusted, local, unshared worktree	本地历史记录仅适用于受信任且未共享的本地工作树
+Local history changed. Open the preview again	本地历史记录已变化，请重新打开预览
+Could not preview this local history record	无法预览此条本地历史记录
+Could not open the restored files	无法打开已还原的文件
+Could not clear local history	无法清空本地历史记录
+Could not restore these files. Refresh local history to check for conflicts.	无法还原这些文件。请刷新本地历史记录，检查是否存在冲突。
+The file changed after this operation	此文件在该操作后又有修改
+Current → Restored	当前内容 → 还原后
+Clear all local history for this worktree? This cannot be undone. Project files will not change.	清空此工作树的全部本地历史记录？清空后无法恢复，项目文件将保持不变。
+Restore and save this entire Java refactoring? All listed file operations will be applied.	还原整次 Java 重构并保存？将执行下方列出的全部文件操作。
+Restore the selected files to their editors? Review the changes before saving.	将所选文件还原到编辑器？请在保存前检查更改。
+A file has changed. The Java operation cannot be restored.	部分文件已有新修改，无法还原整次 Java 重构。
+Changed files are excluded from restore.	已排除有后续修改的文件。
+Java refactorings are restored and saved as a group.	Java 重构将整组还原并保存。
+Restored files stay unsaved until you save them.	还原后的更改会保留在编辑器中，需手动保存。
+Restore and save	还原并保存
+Gradle tests	Gradle 测试
+Choose tests	选择测试
+Run Gradle tests?	运行 Gradle 测试？
+No Gradle tests were found in this source set.	此源集中未找到 Gradle 测试。
+Gradle test target changed. Refresh and choose it again.	Gradle 测试目标已变更，请刷新后重新选择。
+Gradle test selection is ambiguous or unavailable.	Gradle 测试目标不唯一或不可用。
+Rerun failed test	重跑失败测试
+Test results	测试结果
+Task configuration or workspace access changed	任务配置或工作区访问权限已更改
+Task failed to start	任务启动失败
+Select Run Configuration	选择运行配置
+Select a run or debug configuration	选择运行或调试配置
+Run target unavailable. Select a trusted project file and choose the configuration again.	运行目标不可用，请选择受信任的项目文件并重新选择配置。
+Choose Debug Configuration	选择调试配置
+Stop Debugging	停止调试
+Stop Task	停止任务
+Commit checks found issues	提交检查发现问题
+Could not verify the staged changes	无法验证暂存更改
+No current diagnostic report	缺少当前版本的诊断报告
+No reviewable Java additions	没有可检查的 Java 新增行
+Related tests do not verify all staged additions	关联测试的静态范围未包含所有暂存新增行
+Require Verified Staged Changes	仅提交已验证的暂存更改
+Require clean staged lines, current Java diagnostics and passing related tests.	要求暂存行无格式问题、当前 Java 诊断无新增问题且关联测试通过。
+Resolve issues and verify all staged changes before committing.	请先解决问题并验证所有暂存更改。
+Run Commit Checks	运行提交检查
+Run commit checks before committing.	请先运行提交检查。
+Running commit checks…	正在运行提交检查…
+Stage files before running strict commit checks.	请先暂存文件，再运行严格提交检查。
+Staged changes not fully verified	暂存更改尚未完整验证
+Staged changes verified	暂存更改已验证
+Staged source unavailable	暂存源码不可用
+Static test links	静态关联测试的新增行
+The staged changes or verification inputs changed. Run commit checks again.	暂存内容或验证依据已变更，请重新运行提交检查。
+The working copy differs from the index	工作区内容与暂存区不一致
+Too many staged files for a complete check	暂存文件过多，无法完成全部检查
+{} errors · {} warnings on added lines	新增行中有 {} 个错误和 {} 个警告
+{} unstaged · {} unsaved	{} 个文件未暂存 · {} 个文件未保存
+Unreadable records are included in Clear History	清空历史时将一并移除无法读取的记录
+Only staged Java sources are checked	当前仅检查暂存的 Java 源码
+Could not load step-in targets	无法获取可单步进入的调用目标
+Explore from here	从此位置查找
+Previous query	上一次查询
+Return to original selection	返回原始选区
+Multiple beans match this location.	此位置对应多个 Bean。
+Bean selection depends on runtime conditions.	Bean 的选择取决于运行时条件。
+The active configuration cannot be determined statically.	静态分析无法确定当前生效的配置。
+Multiple configuration sources match.	匹配到多个配置来源。
+The route cannot be determined statically.	静态分析无法确定此路由。
+Multiple handlers match this route.	此路由对应多个处理方法。
+The table cannot be determined statically.	静态分析无法确定此表。
+This table name matches multiple schemas or modules.	多个模式或模块中有同名表。
+Multiple mappings match this location.	此位置对应多个映射。
+Some sources are hidden.	部分来源已隐藏。
+Some framework relationships are unavailable.	部分框架关系不可用。
+Bean definition	Bean 定义
+Injection point	注入点
+REST endpoint	REST 端点
+Property usage	属性引用
+Mapper statement	Mapper 语句
+Mapped table	映射表
+Structural Search	结构化搜索
+Structural Replace	结构化替换
+No language	未识别语言
+Open a trusted source file with a syntax grammar to search its language.	请先打开受信任且支持语法解析的源文件。
+Project or syntax changed. Refresh the search.	项目或语法已更改，请刷新搜索。
+Use a complete code pattern with a fixed name and captures such as $value$.	请输入完整代码模式，保留固定名称，用 $value$ 等占位符捕获代码。
+The replacement has invalid syntax, unknown captures or overlapping matches. No files were changed.	替换语法有误、引用未知捕获或匹配范围重叠，未更改任何文件。
+Code pattern · call($value$)	代码模式 · call($value$)
+Invalid structural replacement	结构化替换无效
+Trace Symbol Origins	追踪符号来源
 Value Sources	值来源
 Value Uses	值去向
 Local binding	局部绑定
@@ -8232,8 +8353,10 @@ Open a trusted local source file to trace a value.	请打开受信任的本地�
 Place the cursor on a local variable or parameter.	请将光标置于局部变量或参数上。
 The value crosses an unresolved boundary.	此值跨越了无法解析的边界。
 No further local values	没有更多局部值
+Filter value flow	筛选数据流
 Value locations changed. Trace the value again.	代码位置已变化，请重新追踪该值。
 Filter by file, method or expression	按文件、方法或表达式筛选
+Some mapping links could not be resolved.	部分映射关系无法解析。
 Symbol locations changed. Trace the symbol again.	符号位置已变化，请重新追踪。
 Symbol tracing requires a visible file in a trusted, unshared worktree.	请选择受信任且未共享工作树中的可见文件。
 Remote symbol versions are unavailable. Use Go to Definition.	无法验证远端符号版本，请使用“转到定义”。
@@ -8241,3 +8364,22 @@ Symbol trace limit reached.	符号追踪已达上限。
 Unverified symbol locations were omitted.	已略过无法验证的符号位置。
 Symbol tracing timed out.	符号追踪超时。
 A symbol provider is unavailable. Use Go to Definition.	符号提供者不可用，请使用“转到定义”。
+Filter symbol origins…	筛选符号来源…
+No symbol origins found	未找到符号来源
+Type definition	类型定义
+Implementation	实现
+Contributed location	扩展提供的位置
+Place the cursor on a symbol to trace its origins.	将光标移至要追踪的符号上。
+Dynamic calls may be missing.	可能遗漏动态调用。
+Some locations are outside this project or unavailable.	部分位置在项目外或不可用。
+A recursive call ends this path.	此路径在递归调用处停止。
+Part of the call hierarchy exceeds the analysis limit.	部分调用链超出分析范围。
+Some sources have no confirmed module or source set.	部分源码的模块或源集无法确定。
+Generated code was excluded.	已排除生成代码。
+Some relationships could not be verified.	部分关系无法验证。
+Call target	调用目标
+Direct caller	直接调用
+Indirect caller	间接调用
+Callee	被调用方法
+Source set	源集
+Test code calls this method. Confirm the test before running.	调用来自测试源码，运行前需确认测试方法。

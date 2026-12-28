@@ -222,3 +222,268 @@ fn tokens(source: &str) -> impl Iterator<Item = Token<'_>> {
         }
     })
 }
+
+impl Declaration {
+    /// Returns the written parameter types, without resolving imports or inferring
+    /// runtime bindings. A stale name range or incomplete header yields no evidence.
+    pub fn java_constructor_parameters(&self, source: &str) -> Option<Vec<String>> {
+        if self.kind != SymbolKind::Constructor || source.get(self.range.clone())? != self.name {
+            return None;
+        }
+        let mut input = tokens(source.get(self.range.end..)?).take(4096).peekable();
+        if input.next()?.text != "(" {
+            return None;
+        }
+        let mut types = Vec::new();
+        let mut parameter: Vec<Token<'_>> = Vec::new();
+        let mut depth = 0usize;
+        while let Some(token) = input.next() {
+            match token.text {
+                "@" => {
+                    input.next_if(|token| token.is_name())?;
+                    while input.next_if(|token| token.text == ".").is_some() {
+                        input.next_if(|token| token.is_name())?;
+                    }
+                    if input.next_if(|token| token.text == "(").is_some() {
+                        skip_group(&mut input, "(", ")");
+                    }
+                    continue;
+                }
+                "final" => continue,
+                "<" => depth = depth.checked_add(1)?,
+                ">" => depth = depth.checked_sub(1)?,
+                ")" if parameter.is_empty() && types.is_empty() => return Some(types),
+                "," | ")" if depth == 0 => {
+                    let name = parameter.iter().rposition(|part| part.is_name())?;
+                    if name == 0
+                        || parameter
+                            .iter()
+                            .skip(name + 1)
+                            .any(|part| !matches!(part.text, "[" | "]"))
+                    {
+                        return None;
+                    }
+                    parameter.remove(name);
+                    types.push(parameter.drain(..).map(|part| part.text).collect());
+                    if token.text == ")" {
+                        return Some(types);
+                    }
+                    continue;
+                }
+                "(" | ")" | ";" | "{" | "}" | "=" => return None,
+                _ => {}
+            }
+            parameter.push(token);
+        }
+        None
+    }
+}
+
+/// Returns explicit annotation names with their argument-list presence. Only
+/// unambiguous single-type imports and qualified names can supply a package.
+/// This is lexical evidence for a preview, never a resolved Java reference.
+pub fn java_annotation_names(source: &str) -> Vec<(String, bool)> {
+    use std::collections::BTreeMap;
+    let mut imports = BTreeMap::<&str, Option<String>>::new();
+    let mut names = Vec::new();
+    let mut input = tokens(source).peekable();
+    while let Some(token) = input.next() {
+        if token.text != "@" && token.text != "import" {
+            continue;
+        }
+        let Some(first) = input.next_if(|next| next.is_name()) else {
+            continue;
+        };
+        let mut name = first.text.to_owned();
+        let mut simple = first.text;
+        while input.next_if(|next| next.text == ".").is_some() {
+            let Some(segment) = input.next_if(|next| next.is_name()) else {
+                break;
+            };
+            simple = segment.text;
+            name.push('.');
+            name.push_str(simple);
+        }
+        if token.text == "import" {
+            if input.peek().is_some_and(|next| next.text == ";") {
+                imports
+                    .entry(simple)
+                    .and_modify(|prior| {
+                        if prior.as_ref() != Some(&name) {
+                            *prior = None;
+                        }
+                    })
+                    .or_insert(Some(name));
+            }
+        } else if let Some(resolved) = if name.contains('.') {
+            Some(name)
+        } else {
+            imports.get(simple).cloned().flatten()
+        } {
+            names.push((resolved, input.peek().is_some_and(|next| next.text == "(")));
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn java_annotations_ignore_comments_and_unresolved_names() {
+        let source = r#"import demo.Config;
+        // @org.other.False
+        @Config(a = "@other.False") @Unknown @demo.Plain class App {}"#;
+        assert_eq!(
+            java_annotation_names(source),
+            [
+                ("demo.Config".to_string(), true),
+                ("demo.Plain".to_string(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn java_constructor_types_preserve_nested_generics_and_skip_literals() {
+        let source = r#"class Billing {
+            // Billing(int ghost) {}
+            String example = "Billing(double ghost)";
+            Billing(@Named(value = "a,b") final Map<String, List<Key>> items, boolean enabled, byte[] data, Name... names) {}
+            Billing() {}
+        }"#;
+        let constructors = fallback(source)
+            .into_iter()
+            .filter(|item| item.kind == SymbolKind::Constructor)
+            .collect::<Vec<_>>();
+        assert_eq!(constructors.len(), 2);
+        assert_eq!(
+            constructors
+                .first()
+                .and_then(|item| item.java_constructor_parameters(source)),
+            Some(vec![
+                "Map<String,List<Key>>".to_string(),
+                "boolean".into(),
+                "byte[]".into(),
+                "Name...".into()
+            ])
+        );
+        assert_eq!(
+            constructors
+                .last()
+                .and_then(|item| item.java_constructor_parameters(source)),
+            Some(vec![])
+        );
+        assert!(
+            constructors
+                .first()
+                .and_then(|item| item.java_constructor_parameters("unrelated"))
+                .is_none()
+        );
+    }
+}
+
+/// An in-memory scheduling hint. Retain the actual declaration text, including
+/// annotations, overload parameters and constant initializers, in the hash input.
+/// Never use it to authorize an edit or to certify a diagnostic.
+pub fn java_declaration_fingerprint(source: &str) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher as _};
+    if source.contains(r"\u") {
+        return None;
+    }
+    let mut hash = DefaultHasher::new();
+    let mut start = 0;
+    let mut header = Vec::new();
+    let mut owners = Vec::new();
+    let mut tokens = tokens(source).peekable();
+    while let Some(token) = tokens.next() {
+        match token.text {
+            "@" if !tokens.peek().is_some_and(|next| next.text == "interface") => {
+                tokens.next_if(|next| next.is_name())?;
+                while tokens.next_if(|next| next.text == ".").is_some() {
+                    tokens.next_if(|next| next.is_name())?;
+                }
+                if tokens.next_if(|next| next.text == "(").is_some() {
+                    skip_group(&mut tokens, "(", ")");
+                }
+            }
+            "(" => {
+                skip_group(&mut tokens, "(", ")");
+                header.push(token);
+            }
+            "{" => {
+                if let Some((name, _)) = type_header(&header) {
+                    owners.push(name.text);
+                } else {
+                    let method = !header.iter().any(|token| token.text == "=")
+                        && member_header(&header, owners.last().copied()?, true).is_some();
+                    let mut depth = 1;
+                    let end = loop {
+                        let next = tokens.next()?;
+                        match next.text {
+                            "{" => depth += 1,
+                            "}" => depth -= 1,
+                            _ => {}
+                        }
+                        if depth == 0 {
+                            break next.start;
+                        }
+                    };
+                    if method {
+                        source.get(start..token.start + 1)?.hash(&mut hash);
+                        start = end;
+                    }
+                }
+                header.clear();
+            }
+            "}" => {
+                owners.pop()?;
+                header.clear();
+            }
+            ";" => header.clear(),
+            _ => header.push(token),
+        }
+    }
+    if !owners.is_empty() || !header.is_empty() {
+        return None;
+    }
+    source.get(start..)?.hash(&mut hash);
+    Some(hash.finish())
+}
+
+#[test]
+fn java_declaration_fingerprint_distinguishes_body_edits_and_changed_contracts() {
+    let source = r#"class A<T> {
+        static final String URL = "/a";
+        @GetMapping("/a") T lookup(int key) {
+            if (key > 0) { return get("}"); }
+            return null;
+        }
+        class Inner { int f() { return 2; } }
+    }"#;
+    let previous = java_declaration_fingerprint(source).expect("balanced source");
+    for (from, to) in [
+        ("get", "getCached"),
+        ("return 2;", "return 3;"),
+        ("key > 0", "key > 1 /* } */"),
+    ] {
+        assert_eq!(
+            java_declaration_fingerprint(&source.replace(from, to)),
+            Some(previous)
+        );
+    }
+    for (from, to) in [
+        ("int key", "long key"),
+        ("T lookup", "List<T> lookup"),
+        ("GetMapping", "PostMapping"),
+        ("URL = \"/a\"", "URL = \"/b\""),
+        ("class A<T>", "class A<U>"),
+    ] {
+        assert_ne!(
+            java_declaration_fingerprint(&source.replace(from, to)),
+            Some(previous)
+        );
+    }
+    assert!(java_declaration_fingerprint("class A { void f() {").is_none());
+    assert!(java_declaration_fingerprint(r"class A { int \u0061; }").is_none());
+}

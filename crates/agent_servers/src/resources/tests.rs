@@ -654,18 +654,19 @@ async fn ssh_resolve_tracks_only_the_new_lease_until_delivery(cx: &mut TestAppCo
             .is_ok()
     );
     manual.revoke();
-    let grants = granted.borrow();
-    grants[0].revoke();
-    assert!(permit.valid_for_code());
-    grants[1].revoke();
-    assert!(!permit.valid_for_code());
-    assert!(
-        !permit
-            .code_result(json!({"version":1,"action":"ssh.resolve","data":second}))
-            .to_string()
-            .contains("recent errors")
-    );
-    drop(grants);
+    {
+        let grants = granted.borrow();
+        grants[0].revoke();
+        assert!(permit.valid_for_code());
+        grants[1].revoke();
+        assert!(!permit.valid_for_code());
+        assert!(
+            !permit
+                .code_result(json!({"version":1,"action":"ssh.resolve","data":second}))
+                .to_string()
+                .contains("recent errors")
+        );
+    }
     let request = parse(&resolve).expect("resolve for delivery");
     let queued = ide::Authority::fixture(Uuid::new_v4())
         .issue()

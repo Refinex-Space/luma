@@ -1,6 +1,12 @@
+mod navigation;
+
 use crate::ShowJavaContext;
 use agent_settings::AgentSettings;
-use editor::{Editor, EditorEvent, SelectionEffects, scroll::Autoscroll};
+use editor::{
+    Editor, EditorEvent, SelectionEffects,
+    actions::{AnalyzeSymbolImpact, ReviewJavaTest},
+    scroll::Autoscroll,
+};
 use gpui::{
     Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, ScrollHandle,
     ScrollStrategy, Task, UniformListScrollHandle, WeakEntity, canvas, uniform_list,
@@ -77,6 +83,18 @@ fn project_only(operation: Operation) -> bool {
     )
 }
 
+fn source_name(source: &str) -> &str {
+    match source {
+        "jdtls" => "JDT LS",
+        "java_orm" => ui::t("Java Persistence"),
+        "project_model" => ui::t("Project Structure"),
+        "maven_dependency_tree" => ui::t("Maven Dependencies"),
+        "spring_tools" => "Spring Tools",
+        "spring_configuration" => ui::t("Spring Configuration"),
+        _ => source,
+    }
+}
+
 fn confidence(value: &str) -> (&'static str, Color) {
     match value {
         "resolved" => (ui::t("Resolved"), Color::Success),
@@ -93,6 +111,24 @@ fn explain(reason: &'static str) -> &'static str {
         "java_project_unavailable" | "java_model_unavailable" | "java_import_not_ready" => {
             ui::t("Open a Java file and wait for JDT LS to import the project")
         }
+        "dynamic_usages_unresolved" => ui::t("Dynamic calls may be missing."),
+        "jdt_nonlocal_or_invalid_uri" => {
+            ui::t("Some locations are outside this project or unavailable.")
+        }
+        "jdt_call_cycle" => ui::t("A recursive call ends this path."),
+        "jdt_impact_call_limit"
+        | "jdt_impact_depth_limit"
+        | "jdt_impact_document_limit"
+        | "jdt_impact_method_limit"
+        | "jdt_impact_site_limit"
+        | "jdt_impact_source_limit"
+        | "jdt_call_path_truncated" => {
+            ui::t("Part of the call hierarchy exceeds the analysis limit.")
+        }
+        "java_source_set_unresolved" | "java_module_unresolved" => {
+            ui::t("Some sources have no confirmed module or source set.")
+        }
+        "java_generated_source_withheld" => ui::t("Generated code was excluded."),
         "jdt_unavailable" => ui::t("JDT LS is not ready for this Java file"),
         "java_identifier_required"
         | "java_identifier_mismatch"
@@ -102,8 +138,34 @@ fn explain(reason: &'static str) -> &'static str {
         "spring_not_configured" => ui::t("Set lsp.spring-boot.settings.server_jar or select a JAR"),
         "spring_index_stale" => ui::t("Spring results are out of date"),
         "spring_index_pending" => ui::t("Indexing Spring beans…"),
+        "spring_unavailable" => ui::t("No Spring modules detected"),
+        "spring_index_unavailable"
+        | "endpoint_index_unavailable"
+        | "configuration_index_unavailable"
+        | "orm_index_unavailable" => ui::t("Some framework relationships are unavailable."),
+        "bean_ambiguous" => ui::t("Multiple beans match this location."),
+        "bean_unresolved" | "bean_condition_unknown" => {
+            ui::t("Bean selection depends on runtime conditions.")
+        }
+        "configuration_uncertain" | "configuration_source_unresolved" => {
+            ui::t("The active configuration cannot be determined statically.")
+        }
+        "configuration_ambiguous" => ui::t("Multiple configuration sources match."),
+        "endpoint_route_filtered" | "endpoint_uncertain" => {
+            ui::t("The route cannot be determined statically.")
+        }
+        "endpoint_ambiguous" => ui::t("Multiple handlers match this route."),
+        "orm_table_unresolved" => ui::t("The table cannot be determined statically."),
+        "orm_table_ambiguous" => ui::t("This table name matches multiple schemas or modules."),
+        "orm_mapping_ambiguous" => ui::t("Multiple mappings match this location."),
+        "orm_mapping_unresolved" => ui::t("Some mapping links could not be resolved."),
+        "framework_source_filtered" | "configuration_key_filtered" => {
+            ui::t("Some sources are hidden.")
+        }
+        "framework_index_stale" => ui::t("Results changed. Run the query again."),
+        "framework_index_incomplete" => ui::t("Some framework relationships are unavailable."),
         "no_semantic_match" => ui::t("No matches for query"),
-        _ => reason,
+        _ => ui::t("Some relationships could not be verified."),
     }
 }
 
@@ -118,7 +180,29 @@ fn kind(value: &str) -> &str {
         "method" => ui::t("Method"),
         "field" => ui::t("Field"),
         "reference" => ui::t("Reference"),
+        "definition" => ui::t("Definition"),
+        "call_root" => ui::t("Call target"),
+        "incoming_call" => ui::t("Direct caller"),
+        "indirect_call" => ui::t("Indirect caller"),
+        "outgoing_call" => ui::t("Callee"),
+        "constructor" => ui::t("Constructor"),
         "implementation" => ui::t("Implementations"),
+        "related_test" => ui::t("Related test"),
+        "bean" => ui::t("Bean definition"),
+        "injection" => ui::t("Injection point"),
+        "endpoint" => ui::t("REST endpoint"),
+        "controller" => ui::t("Controller"),
+        "property" => ui::t("Property"),
+        "property_usage" => ui::t("Property usage"),
+        "mapper_statement" => ui::t("Mapper statement"),
+        "mapped_table" => ui::t("Mapped table"),
+        "statement" => ui::t("Statement"),
+        "mapper" => ui::t("Mapper"),
+        "entity" => ui::t("Entity"),
+        "repository" => ui::t("Repository"),
+        "native_sql" => ui::t("Native SQL"),
+        "derived_query" => ui::t("Derived query"),
+        "result_map" => ui::t("Result map"),
         _ => value,
     }
 }
@@ -138,6 +222,8 @@ fn location(site: &Site) -> String {
 
 #[derive(Clone)]
 struct Cursor {
+    editor: WeakEntity<Editor>,
+    selection: Range<editor::Anchor>,
     buffer: WeakEntity<Buffer>,
     path: ProjectPath,
     position: lsp::Position,
@@ -147,6 +233,7 @@ struct Cursor {
 impl Cursor {
     fn capture(workspace: &Workspace, cx: &App) -> Option<Self> {
         let editor = workspace.active_item_as::<Editor>(cx)?;
+        let owner = editor.downgrade();
         let editor = editor.read(cx);
         let selection = editor.selections.newest_anchor();
         let buffer = editor.buffer().read(cx);
@@ -154,10 +241,16 @@ impl Cursor {
         let (target, _) = buffer.text_anchor_for_position(selection.end, cx)?;
         let text = source.read(cx);
         let path = text.project_path(cx)?;
-        if source != target || !matches!(path.path.extension(), Some("java" | "xml")) {
+        if source != target || navigation::operations(path.path.extension()).is_empty() {
             return None;
         }
         Some(Self {
+            editor: owner,
+            selection: if selection.reversed {
+                selection.end..selection.start
+            } else {
+                selection.range()
+            },
             buffer: source.downgrade(),
             path,
             position: point_to_lsp(start.to_point_utf16(text)),
@@ -189,6 +282,24 @@ pub(super) fn show(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    open_context(workspace, None, window, cx);
+}
+
+pub(super) fn show_impact(
+    workspace: &mut Workspace,
+    _: &AnalyzeSymbolImpact,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    open_context(workspace, Some(Operation::SymbolImpact), window, cx);
+}
+
+fn open_context(
+    workspace: &mut Workspace,
+    operation: Option<Operation>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let cursor = Cursor::capture(workspace, cx);
     let tree = cursor
         .as_ref()
@@ -201,8 +312,8 @@ pub(super) fn show(
         });
     if let Some(view) = workspace.item_of_type::<Preview>(cx) {
         view.update(cx, |view, cx| {
-            if tree.is_some() || view.blocked {
-                view.start(tree, cursor, window, cx);
+            if tree.is_some() || view.blocked || operation.is_some() {
+                view.start(tree, cursor, operation, window, cx);
             } else {
                 view.refresh(window, cx);
             }
@@ -211,9 +322,16 @@ pub(super) fn show(
     } else {
         let owner = cx.weak_entity();
         let project = workspace.project().clone();
-        let item = cx.new(|cx| Preview::new(owner, project, tree, cursor, window, cx));
+        let item = cx.new(|cx| Preview::new(owner, project, tree, cursor, operation, window, cx));
         workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
     }
+}
+
+#[derive(PartialEq, Eq)]
+enum Destination {
+    Source,
+    Related,
+    Test,
 }
 
 struct Preview {
@@ -224,6 +342,9 @@ struct Preview {
     search: Entity<Editor>,
     tree: Option<WorktreeId>,
     cursor: Option<Cursor>,
+    origin: Option<Cursor>,
+    opened: Option<(ProjectPath, lsp::Position, clock::Global)>,
+    trail: Vec<navigation::Step>,
     file: bool,
     operation: Operation,
     name: String,
@@ -246,6 +367,7 @@ impl Preview {
         project: Entity<Project>,
         tree: Option<WorktreeId>,
         cursor: Option<Cursor>,
+        operation: Option<Operation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -314,6 +436,9 @@ impl Preview {
             search,
             tree: None,
             cursor: None,
+            origin: None,
+            opened: None,
+            trail: Vec::new(),
             file: false,
             operation: Operation::Project,
             name: String::new(),
@@ -329,7 +454,7 @@ impl Preview {
             added: false,
             blocked: false,
         };
-        view.start(tree, cursor, window, cx);
+        view.start(tree, cursor, operation, window, cx);
         view
     }
 
@@ -337,6 +462,7 @@ impl Preview {
         &mut self,
         tree: Option<WorktreeId>,
         cursor: Option<Cursor>,
+        operation: Option<Operation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -347,13 +473,38 @@ impl Preview {
                 .next()
                 .map(|tree| tree.read(cx).id())
         });
-        self.file = cursor
-            .as_ref()
-            .is_some_and(|source| source.path.path.extension() == Some("java"));
-        self.operation = if self.file {
-            Operation::Symbols
+        let continued = self.opened.take().zip(cursor.as_ref()).is_some_and(
+            |((path, position, version), current)| {
+                path == current.path && position == current.position && version == current.version
+            },
+        );
+        if !continued || self.origin.is_none() {
+            self.origin = cursor.clone();
+        }
+        self.trail.clear();
+        self.file = cursor.is_some();
+        self.operation = if let Some(operation) = operation {
+            self.file = requires_cursor(operation);
+            operation
         } else {
-            Operation::Project
+            match cursor
+                .as_ref()
+                .and_then(|source| source.path.path.extension())
+            {
+                Some("java") => Operation::Symbols,
+                Some("xml")
+                    if cursor
+                        .as_ref()
+                        .and_then(|source| source.path.path.file_name())
+                        == Some("pom.xml") =>
+                {
+                    self.file = false;
+                    Operation::Project
+                }
+                Some("xml") => Operation::EntityImpact,
+                Some("properties" | "yaml" | "yml") => Operation::Configuration,
+                _ => Operation::Project,
+            }
         };
         self.cursor = cursor;
         self.reset_search(window, cx);
@@ -385,6 +536,9 @@ impl Preview {
     fn path(&self, cx: &App) -> Option<String> {
         let root = self.root(cx)?;
         if self.file {
+            if let Some(step) = self.trail.last() {
+                return Some(step.site.path.clone());
+            }
             let cursor = self.cursor.as_ref()?;
             (Some(cursor.path.worktree_id) == self.tree)
                 .then(|| format!("{root}/{}", cursor.path.path.as_unix_str()))
@@ -395,12 +549,17 @@ impl Preview {
 
     fn current(&self, page: &Page, cx: &mut App) -> bool {
         // A save can clear the dirty bit before an asynchronous query returns.
-        (!self.file
-            || self
-                .cursor
-                .as_ref()
-                .is_some_and(|cursor| cursor.current(cx)))
-            && self.session.current(page, cx)
+        let source_current = match self.trail.last() {
+            Some(step) => step.current(cx),
+            None => {
+                !self.file
+                    || self
+                        .cursor
+                        .as_ref()
+                        .is_some_and(|cursor| cursor.current(cx))
+            }
+        };
+        source_current && self.session.current(page, cx)
     }
 
     fn authorized(&self, cx: &mut App) -> bool {
@@ -417,6 +576,9 @@ impl Preview {
             if !self.blocked || self.pending.is_some() || self.cursor.is_some() {
                 self.clear();
                 self.cursor = None;
+                self.origin = None;
+                self.opened = None;
+                self.trail.clear();
                 self.file = false;
                 self.operation = Operation::Project;
                 self.blocked = true;
@@ -439,14 +601,23 @@ impl Preview {
 
     fn stale(&mut self, cx: &mut Context<Self>) {
         self.clear();
+        self.trail.clear();
+        self.opened = None;
         self.error = Some(ui::t("Results changed. Run the query again."));
         cx.notify();
     }
 
     fn choose(&mut self, operation: Operation, window: &mut Window, cx: &mut Context<Self>) {
+        self.trail.clear();
         self.operation = operation;
         self.file = requires_cursor(operation)
             || operation == Operation::EntityImpact
+            || self.cursor.as_ref().is_some_and(|cursor| {
+                matches!(
+                    cursor.path.path.extension(),
+                    Some("properties" | "yaml" | "yml")
+                ) && navigation::operations(cursor.path.path.extension()).contains(&operation)
+            })
             || (operation == Operation::Symbols
                 && self.cursor.as_ref().is_some_and(|source| {
                     Some(source.path.worktree_id) == self.tree
@@ -465,12 +636,17 @@ impl Preview {
     }
 
     fn load(&mut self, cursor: Option<String>, cx: &mut Context<Self>) {
+        if self.trail.last().is_some_and(|step| !step.current(cx)) {
+            return self.stale(cx);
+        }
         if self.file
+            && self.trail.is_empty()
             && self.cursor.as_ref().is_none_or(|source| {
                 !source.current(cx)
                     || Some(source.path.worktree_id) != self.tree
-                    || (self.operation != Operation::EntityImpact
-                        && source.path.path.extension() != Some("java"))
+                    || !(source.path.path.extension() == Some("java")
+                        || navigation::operations(source.path.path.extension())
+                            .contains(&self.operation))
             })
         {
             self.error = Some(if self.operation == Operation::EntityImpact {
@@ -486,12 +662,9 @@ impl Preview {
         query.limit = Some(PAGE_SIZE);
         query.cursor = cursor;
         query.name = (!self.name.is_empty()).then(|| self.name.clone());
-        if self.file
-            && !matches!(self.operation, Operation::Symbols | Operation::EntityImpact)
-            && let Some(source) = &self.cursor
-        {
-            query.line = Some(source.position.line);
-            query.column = Some(source.position.character);
+        if let Some(position) = self.position() {
+            query.line = Some(position.line);
+            query.column = Some(position.character);
         }
         let result = self.session.query(query.clone(), cx);
         self.error = None;
@@ -640,11 +813,46 @@ impl Preview {
         cx.notify();
     }
 
-    fn open(&mut self, related: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn open(&mut self, destination: Destination, window: &mut Window, cx: &mut Context<Self>) {
         let Some((page, row)) = self.selected(cx) else {
             return;
         };
-        let site = if related { row.related } else { Some(row.site) };
+        let review = if destination == Destination::Test {
+            let Some(tree) = self.tree else { return };
+            let project = self.project.read(cx);
+            let project::java_project::JavaSemanticState::Ready(version) =
+                project.java_semantic_state(tree, None)
+            else {
+                return self.stale(cx);
+            };
+            let (Some(module), Some(class)) = (&row.site.module, row.detail.get("class")) else {
+                return;
+            };
+            if row.kind != "related_test"
+                || row.detail.get("scope").map(String::as_str) != Some("test")
+            {
+                return;
+            }
+            let source_revision = project.java_source_revision(tree);
+            let Some(relation) = self.session.test_relation(&page, &row.id, cx) else {
+                return self.stale(cx);
+            };
+            Some(ReviewJavaTest {
+                relation,
+                module: module.clone(),
+                class: class.clone(),
+                method: row.name.clone(),
+                version,
+                source_revision,
+            })
+        } else {
+            None
+        };
+        let site = if destination == Destination::Related {
+            row.related
+        } else {
+            Some(row.site)
+        };
         let Some(site) = site else { return };
         let Some(range) = site.range else { return };
         let Some((root, relative)) = site.path.split_once('/') else {
@@ -700,6 +908,7 @@ impl Preview {
                         }
                         let points =
                             text.point_utf16_to_point(start.0)..text.point_utf16_to_point(end.0);
+                        this.opened = Some((path, range.start, text.version()));
                         this.error = None;
                         Some((this.workspace.upgrade()?, buffer, points))
                     })
@@ -720,6 +929,9 @@ impl Preview {
                             |selections| selections.select_ranges([points]),
                         );
                     });
+                    if let Some(review) = review {
+                        window.dispatch_action(Box::new(review), cx);
+                    }
                 }
             })
             .log_err();
@@ -735,6 +947,9 @@ impl Preview {
         let input = self.search.focus_handle(cx).contains_focused(window, cx);
         let count = self.current_page().map_or(0, |page| page.records.len());
         match event.keystroke.key.as_str() {
+            "backspace" if root && !self.trail.is_empty() => self.previous(window, cx),
+            "backspace" if root && self.origin.is_some() => self.return_to_origin(window, cx),
+            "r" if root && count > 0 => self.open(Destination::Related, window, cx),
             "escape" if self.pending.is_some() => {
                 self.clear();
                 cx.notify();
@@ -758,7 +973,7 @@ impl Preview {
                 self.select(next, self.details, cx);
             }
             "space" | "right" if root && count > 0 => self.select(self.selected, true, cx),
-            "enter" if root && count > 0 => self.open(false, window, cx),
+            "enter" if root && count > 0 => self.open(Destination::Source, window, cx),
             "pageup" if root => self.page(false, cx),
             "pagedown" if root => self.page(true, cx),
             _ => return,
@@ -900,7 +1115,7 @@ impl Preview {
         if !project_only(self.operation)
             && let Some(cursor) = &self.cursor
             && (cursor.path.path.extension() == Some("java")
-                || self.operation == Operation::EntityImpact)
+                || navigation::operations(cursor.path.path.extension()).contains(&self.operation))
         {
             choices.push((
                 cursor.path.worktree_id,
@@ -931,6 +1146,7 @@ impl Preview {
                                             this.reset_search(window, cx);
                                         }
                                         this.tree = Some(tree);
+                                        this.trail.clear();
                                         this.file = file;
                                         if !file
                                             && (requires_cursor(this.operation)
@@ -1044,14 +1260,11 @@ impl Preview {
             toolbar.child(bar.child(query))
         };
         let mut path = self.path(cx).unwrap_or_default();
-        if self.file
-            && !matches!(self.operation, Operation::Symbols | Operation::EntityImpact)
-            && let Some(cursor) = &self.cursor
-        {
+        if let Some(position) = self.position() {
             path.push_str(&format!(
                 ":{}:{}",
-                cursor.position.line + 1,
-                cursor.position.character + 1
+                position.line + 1,
+                position.character + 1
             ));
         }
         toolbar.child(
@@ -1062,6 +1275,16 @@ impl Preview {
                 .gap_1p5()
                 .px_1()
                 .tooltip(Tooltip::text(path.clone()))
+                .when(!self.trail.is_empty(), |bar| {
+                    bar.child(
+                        icon_button(
+                            "java-previous-query",
+                            IconName::ChevronLeft,
+                            ui::t("Previous query"),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.previous(window, cx))),
+                    )
+                })
                 .child(
                     Icon::new(if self.file {
                         IconName::FileCode
@@ -1071,7 +1294,31 @@ impl Preview {
                     .size(IconSize::Small)
                     .color(Color::Muted),
                 )
-                .child(muted(path).truncate_start().flex_1()),
+                .child(muted(path).truncate_start().flex_1())
+                .when(
+                    self.origin
+                        .as_ref()
+                        .is_some_and(|origin| Some(origin.path.worktree_id) == self.tree),
+                    |bar| {
+                        bar.child(
+                            icon_button(
+                                "java-return-selection",
+                                IconName::ArrowLeft,
+                                ui::t("Return to original selection"),
+                            )
+                            .disabled(
+                                self.origin
+                                    .as_ref()
+                                    .is_none_or(|origin| !origin.current(cx)),
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.return_to_origin(window, cx)
+                                }),
+                            ),
+                        )
+                    },
+                ),
         )
     }
 
@@ -1080,7 +1327,11 @@ impl Preview {
         let record = page.records.get(index)?;
         let (confidence, color) = confidence(record.confidence);
         let path = location(&record.site);
-        let label = format!("{} · {confidence}\n{path}\n{}", record.name, record.source);
+        let label = format!(
+            "{} · {confidence}\n{path}\n{}",
+            record.name,
+            source_name(record.source)
+        );
         let selected = self.selected == index;
         let snapshot = Arc::downgrade(page);
         Some(
@@ -1134,7 +1385,7 @@ impl Preview {
                             this.focus.focus(window, cx);
                             this.select(index, true, cx);
                             if event.click_count() > 1 {
-                                this.open(false, window, cx);
+                                this.open(Destination::Source, window, cx);
                             }
                         }
                     }),
@@ -1212,6 +1463,33 @@ impl Preview {
                 })
                 .child(small(confidence).color(color))
                 .child(div().flex_1())
+                .when(
+                    record.kind == "related_test"
+                        && record.site.module.is_some()
+                        && record.detail.contains_key("class"),
+                    |bar| {
+                        let snapshot = snapshot.clone();
+                        bar.child(
+                            Button::new("java-review-test", ui::t("Review in Java Tests"))
+                                .start_icon(Icon::new(IconName::ArrowUpRight).size(IconSize::Small))
+                                .label_size(LabelSize::Small)
+                                .tab_index(0_isize)
+                                .disabled(self.opening.is_some())
+                                .tooltip(Tooltip::text(ui::t(
+                                    "Check the exact test before running it",
+                                )))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.selected == selected
+                                        && this.current_page().is_some_and(|page| {
+                                            snapshot.ptr_eq(&Arc::downgrade(page))
+                                        })
+                                    {
+                                        this.open(Destination::Test, window, cx);
+                                    }
+                                })),
+                        )
+                    },
+                )
                 .child(
                     Button::new("java-add", ui::t("Add to Agent draft"))
                         .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
@@ -1246,11 +1524,7 @@ impl Preview {
             .child(muted(format!(
                 "{} · {}",
                 kind(record.kind),
-                if record.source == "jdtls" {
-                    "JDT LS"
-                } else {
-                    record.source
-                }
+                source_name(record.source)
             )));
         for (related, site) in std::iter::once((false, &record.site))
             .chain(record.related.as_ref().map(|site| (true, site)))
@@ -1277,36 +1551,47 @@ impl Preview {
             if site.range.is_some() {
                 let snapshot = Arc::downgrade(page);
                 block = block.child(
-                    h_flex().min_w_0().child(
-                        Button::new(
-                            if related {
-                                "java-related"
-                            } else {
-                                "java-source"
-                            },
-                            path.clone(),
-                        )
-                        .start_icon(Icon::new(IconName::FileCode).size(IconSize::Small))
-                        .end_icon(Icon::new(IconName::ArrowUpRight).size(IconSize::XSmall))
-                        .label_size(LabelSize::Small)
-                        .tab_index(0_isize)
-                        .truncate(true)
-                        .color(Color::Accent)
-                        .aria_label(format!("{} · {path}", ui::t("Go to source")))
-                        .tooltip(Tooltip::text(path))
-                        .disabled(self.opening.is_some())
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                if this.selected == selected
-                                    && this
-                                        .current_page()
-                                        .is_some_and(|page| snapshot.ptr_eq(&Arc::downgrade(page)))
-                                {
-                                    this.open(related, window, cx);
-                                }
-                            },
-                        )),
-                    ),
+                    h_flex()
+                        .min_w_0()
+                        .children(self.links(page, site, related, cx))
+                        .child(
+                            Button::new(
+                                if related {
+                                    "java-related"
+                                } else {
+                                    "java-source"
+                                },
+                                path.clone(),
+                            )
+                            .start_icon(Icon::new(IconName::FileCode).size(IconSize::Small))
+                            .end_icon(Icon::new(IconName::ArrowUpRight).size(IconSize::XSmall))
+                            .label_size(LabelSize::Small)
+                            .tab_index(0_isize)
+                            .truncate(true)
+                            .color(Color::Accent)
+                            .aria_label(format!("{} · {path}", ui::t("Go to source")))
+                            .tooltip(Tooltip::text(path))
+                            .disabled(self.opening.is_some())
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    if this.selected == selected
+                                        && this.current_page().is_some_and(|page| {
+                                            snapshot.ptr_eq(&Arc::downgrade(page))
+                                        })
+                                    {
+                                        this.open(
+                                            if related {
+                                                Destination::Related
+                                            } else {
+                                                Destination::Source
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            )),
+                        ),
                 );
             } else {
                 block = block.child(small(path));
@@ -1323,18 +1608,84 @@ impl Preview {
                     .pt_2()
                     .border_t_1()
                     .border_color(cx.theme().colors().border_variant)
-                    .children(record.detail.iter().map(|(&key, value)| {
+                    .children(record.detail.iter().filter_map(|(&key, value)| {
+                        if matches!(key, "origin_start" | "origin_end")
+                            || key == "method"
+                                && (value.starts_with("callHierarchy/")
+                                    || value.starts_with("textDocument/"))
+                        {
+                            return None;
+                        }
+                        if key == "call_path" {
+                            let path = v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(muted(ui::t("Call path")))
+                                .children(value.split(" → ").enumerate().map(|(index, member)| {
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .pl(px(index.min(5) as f32 * 10.))
+                                        .child(
+                                            Icon::new(if index == 0 {
+                                                IconName::Code
+                                            } else {
+                                                IconName::ArrowDownRight
+                                            })
+                                            .size(IconSize::Small)
+                                            .color(Color::Muted),
+                                        )
+                                        .child(
+                                            small(member.to_owned())
+                                                .buffer_font(cx)
+                                                .truncate()
+                                                .flex_1(),
+                                        )
+                                }));
+                            return Some(path.into_any_element());
+                        }
                         let (label, value) = match key {
                             "method" => (ui::t("Method"), value.as_str()),
+                            "class" => (ui::t("Class"), value.as_str()),
+                            "source_set" => (ui::t("Source set"), value.as_str()),
+                            "scope" if value == "production" => {
+                                (ui::t("Scope"), ui::t("Production sources"))
+                            }
+                            "reason" if value == "test_source_caller_requires_discovery" => (
+                                ui::t("Reason"),
+                                ui::t(
+                                    "Test code calls this method. Confirm the test before running.",
+                                ),
+                            ),
+                            "depth" => (ui::t("Call depth"), value.as_str()),
+                            "scope" if value == "test" => (ui::t("Scope"), ui::t("Test sources")),
                             "symbol_kind" => (ui::t("Kind"), kind(value)),
+                            "table" => (ui::t("Mapped table"), value.as_str()),
+                            "route" => (ui::t("Route"), value.as_str()),
+                            "controller" => (ui::t("Controller"), value.as_str()),
+                            "handler" => (ui::t("Method"), value.as_str()),
+                            "type" => (ui::t("Type"), value.as_str()),
+                            "reason" => (ui::t("Reason"), value.as_str()),
+                            "mapping" | "from" => (ui::t("Source"), value.as_str()),
+                            "to" => (ui::t("Target"), value.as_str()),
                             _ => (key, value.as_str()),
                         };
-                        h_flex()
-                            .min_w_0()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(muted(label))
-                            .child(small(value.to_owned()).buffer_font(cx))
+                        Some(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(muted(label))
+                                .child(
+                                    div().min_w_0().flex_1().child(
+                                        small(value.to_owned()).buffer_font(cx).line_clamp(3),
+                                    ),
+                                )
+                                .into_any_element(),
+                        )
                     })),
             );
         }
@@ -1349,6 +1700,8 @@ impl Preview {
                 .iter()
                 .copied()
                 .map(explain)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
                 .collect::<Vec<_>>()
                 .join(" · ");
             let text = format!("{} · {reasons}", ui::t("Evidence gaps"));
@@ -1541,6 +1894,7 @@ pub mod testing {
 
     pub enum Drive {
         Operation(Operation),
+        Follow(Operation),
         Select(usize),
         Add,
         Open,
@@ -1588,9 +1942,10 @@ pub mod testing {
             .context("Inactive Java context")?;
         view.update(cx, |view, cx| match command {
             Drive::Operation(operation) => view.choose(operation, window, cx),
+            Drive::Follow(operation) => view.follow(false, operation, window, cx),
             Drive::Page(forward) => view.page(forward, cx),
             Drive::Select(index) => view.select(index, true, cx),
-            Drive::Open => view.open(false, window, cx),
+            Drive::Open => view.open(Destination::Source, window, cx),
             Drive::Add => view.add(window, cx),
         });
         Ok(())
@@ -1650,8 +2005,17 @@ pub mod testing {
                 server.set_request_handler::<request::ExecuteCommand, _, _>(move |params, _| {
                     let root = project.clone();
                     async move {
-                        let src = root.join("src");
+                        let xml = root.join("mappings");
+                        let xml_uri = lsp::Uri::from_file_path(&xml).ok().context("Invalid module")?;
+                        let has_xml = xml.join("src/OrderMapper.xml").is_file();
+                        let src = if has_xml && params.arguments.first().and_then(serde_json::Value::as_str) == Some(xml_uri.as_str()) {
+                            xml.join("src")
+                        } else {
+                            root.join("src")
+                        };
                         Ok(Some(match params.command.as_str() {
+                            "java.project.getAll" if has_xml => json!([lsp::Uri::from_file_path(root).ok().context("Invalid root")?,xml_uri]),
+                            "java.project.listSourcePaths" if has_xml => json!({"status":true,"data":[{"projectName":"orders","path":src},{"projectName":"mappings","path":xml.join("src")}]}),
                             "java.project.getAll" => json!([lsp::Uri::from_file_path(root).ok().context("Invalid root")?]),
                             "java.project.listSourcePaths" => json!({"status":true,"data":[{"projectName":"orders","path":src}]}),
                             "java.project.getSettings" => json!({
@@ -1716,6 +2080,123 @@ mod tests {
     use serde_json::json;
     use std::{path::Path, time::Duration};
     use workspace::MultiWorkspace;
+
+    #[gpui::test]
+    async fn framework_navigation_restores_the_original_property_selection_and_rejects_edits(
+        cx: &mut TestAppContext,
+    ) {
+        test_support::init_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+            trusted_worktrees::init(Default::default(), cx);
+            cx.observe_new(|workspace: &mut Workspace, _, _| {
+                workspace.register_action(show);
+            })
+            .detach();
+        });
+        let root = Path::new(util::path!("/config"));
+        fs.insert_tree(root, json!({"application.properties":"shop.limit=4\n"}))
+            .await;
+        let project = Project::test_with_worktree_trust(fs, [root], cx).await;
+        let (tree, store, trust) = project.read_with(cx, |project, cx| {
+            (
+                project
+                    .visible_worktrees(cx)
+                    .next()
+                    .expect("tree")
+                    .read(cx)
+                    .id(),
+                project.worktree_store(),
+                TrustedWorktrees::try_get_global(cx).expect("trust"),
+            )
+        });
+        trust.update(cx, |trust, cx| {
+            trust.trust(
+                &store,
+                [PathTrust::Worktree(tree)].into_iter().collect(),
+                cx,
+            )
+        });
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(root.join("application.properties"), cx)
+            })
+            .await
+            .expect("source");
+        let handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = handle
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .expect("workspace");
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        let editor = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let editor = workspace.open_project_item::<Editor>(
+                None,
+                buffer.clone(),
+                true,
+                true,
+                true,
+                true,
+                window,
+                cx,
+            );
+            editor.update(cx, |editor, cx| {
+                editor.change_selections(
+                    SelectionEffects::scroll(Autoscroll::center()),
+                    window,
+                    cx,
+                    |selections| {
+                        selections.select_ranges([
+                            editor::MultiBufferOffset(0)..editor::MultiBufferOffset(10)
+                        ])
+                    },
+                )
+            });
+            editor.focus_handle(cx).focus(window, cx);
+            editor
+        });
+        let original = editor.read_with(&cx, |editor, _| editor.selections.newest_anchor().range());
+        cx.dispatch_action(ShowJavaContext);
+        cx.run_until_parked();
+        let view = workspace.read_with(&cx, |workspace, cx| {
+            workspace.active_item_as::<Preview>(cx).expect("context")
+        });
+        view.read_with(&cx, |view, _| {
+            assert_eq!(view.operation, Operation::Configuration)
+        });
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.change_selections(
+                SelectionEffects::scroll(Autoscroll::center()),
+                window,
+                cx,
+                |selections| {
+                    selections.select_ranges([
+                        editor::MultiBufferOffset(11)..editor::MultiBufferOffset(11)
+                    ])
+                },
+            )
+        });
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        workspace.read_with(&cx, |workspace, cx| {
+            assert_eq!(
+                workspace.active_item_as::<Editor>(cx).as_ref(),
+                Some(&editor)
+            );
+            assert_eq!(editor.read(cx).selections.newest_anchor().range(), original);
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.activate_item(&view, true, true, window, cx)
+        });
+        buffer.update(&mut cx, |buffer, cx| buffer.set_text("shop.limit=7", cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        assert!(workspace.read_with(&cx, |workspace, cx| {
+            workspace.active_item_as::<Preview>(cx).is_some()
+        }));
+    }
 
     #[gpui::test]
     async fn java_context_preview_only_attaches_the_reviewed_record_to_an_external_draft(

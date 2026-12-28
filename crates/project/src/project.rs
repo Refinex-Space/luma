@@ -18,6 +18,7 @@ pub mod java_quality;
 pub mod java_refactoring;
 pub mod java_runtime;
 pub mod jvm;
+pub mod local_history;
 pub mod lsp_command;
 pub mod lsp_store;
 pub mod manifest_tree;
@@ -53,7 +54,6 @@ use crate::{
     bookmark_store::BookmarkStore,
     git_store::GitStore,
     lsp_store::{SymbolLocation, log_store::LogKind},
-    project_search::SearchResultsHandle,
     trusted_worktrees::{PathTrust, TrustedWorktrees},
     worktree_store::WorktreeIdCounter,
 };
@@ -472,6 +472,8 @@ pub enum Event {
         new_abs_path: PathBuf,
     },
     WorkspaceEditApplied(ProjectTransaction),
+    /// Local refactoring and edit history changed for this worktree.
+    LocalHistoryChanged(WorktreeId),
     AgentLocationChanged,
     /// The remote server's `~/.agents/skills` changed.
     GlobalSkillsChanged,
@@ -3019,7 +3021,7 @@ impl Project {
 
         self.orm.clear();
         self.gradle.clear();
-        self.suspend_generated_java();
+        self.suspend_generated_java(cx);
         cx.emit(Event::RemoteIdChanged(Some(project_id)));
         Ok(())
     }
@@ -5150,7 +5152,7 @@ impl Project {
         })
     }
 
-    fn search_impl(&mut self, query: SearchQuery, cx: &mut Context<Self>) -> SearchResultsHandle {
+    fn searcher(&self, query: &SearchQuery, cx: &mut App) -> project_search::Search {
         let client: Option<(AnyProtoClient, _)> = if let Some(ssh_client) = &self.remote_client {
             Some((ssh_client.read(cx).proto_client(), 0))
         } else if let Some(remote_id) = self.remote_id() {
@@ -5160,7 +5162,7 @@ impl Project {
         } else {
             None
         };
-        let searcher = if query.is_opened_only() {
+        if query.is_opened_only() {
             project_search::Search::open_buffers_only(
                 self.buffer_store.clone(),
                 self.worktree_store.clone(),
@@ -5182,8 +5184,21 @@ impl Project {
                     cx,
                 ),
             }
-        };
-        searcher.into_handle(query, cx)
+        }
+    }
+
+    /// Plain text results need editable anchors but no syntax until previewed.
+    /// Shared projects and RPC consumers always receive ordinary buffers.
+    pub fn search_for_text_matches(
+        &mut self,
+        query: SearchQuery,
+        cx: &mut Context<Self>,
+    ) -> SearchResults<SearchResult> {
+        let mut searcher = self.searcher(&query, cx);
+        if self.is_local() && !self.is_shared() {
+            searcher.defer_syntax();
+        }
+        searcher.into_handle(query, cx).results(cx)
     }
 
     pub fn search(
@@ -5191,7 +5206,7 @@ impl Project {
         query: SearchQuery,
         cx: &mut Context<Self>,
     ) -> SearchResults<SearchResult> {
-        self.search_impl(query, cx).results(cx)
+        self.searcher(&query, cx).into_handle(query, cx).results(cx)
     }
 
     pub fn request_lsp<R: LspCommand>(
@@ -6448,7 +6463,9 @@ impl Project {
         let client = this.read_with(&cx, |this, _| this.client());
         let task = cx.spawn(async move |cx| {
             let results = this.update(cx, |this, cx| {
-                this.search_impl(query, cx).matching_buffers(cx)
+                this.searcher(&query, cx)
+                    .into_handle(query, cx)
+                    .matching_buffers(cx)
             });
             let (batcher, batches) = project_search::AdaptiveBatcher::new(cx.background_executor());
             let mut new_matches = Box::pin(results.rx);

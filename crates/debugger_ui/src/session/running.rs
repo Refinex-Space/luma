@@ -67,7 +67,17 @@ use workspace::{
 static PROCESS_ID_PLACEHOLDER: LazyLock<String> =
     LazyLock::new(|| task::VariableName::PickProcessId.template_value());
 
+struct StepMenu {
+    menu: Entity<ui::ContextMenu>,
+    selection: session::StepInSelection,
+    previous: Option<gpui::WeakFocusHandle>,
+    focus: FocusHandle,
+    _dismiss: Subscription,
+}
+
 pub struct RunningState {
+    step_request: Option<Task<()>>,
+    step_menu: Option<StepMenu>,
     session: Entity<Session>,
     thread_id: Option<ThreadId>,
     focus_handle: FocusHandle,
@@ -147,6 +157,21 @@ impl Render for RunningState {
             .key_context("DebugSessionItem")
             .track_focus(&self.focus_handle(cx))
             .child(h_flex().flex_1().child(pane))
+            .when_some(self.step_menu.as_ref(), |outer, picker| {
+                let viewport = window.viewport_size();
+                outer.child(
+                    gpui::deferred(
+                        gpui::anchored()
+                            .position(gpui::point(
+                                viewport.width * 0.5 - px(130.),
+                                viewport.height * 0.32,
+                            ))
+                            .snap_to_window_with_margin(px(8.))
+                            .child(picker.menu.clone()),
+                    )
+                    .with_priority(2),
+                )
+            })
     }
 }
 
@@ -914,6 +939,28 @@ impl RunningState {
                 }
             }),
             cx.observe(&module_list, |_, _, cx| cx.notify()),
+            cx.observe_in(&session, window, |this, _, window, cx| {
+                let session = this.session.read(cx);
+                if (this.step_request.is_some()
+                    && (session.is_terminated()
+                        || session.active_snapshot_index().is_some()
+                        || this.thread_status(cx) != Some(ThreadStatus::Stopped)))
+                    || this
+                        .step_menu
+                        .as_ref()
+                        .is_some_and(|menu| !this.selection_current(&menu.selection, cx))
+                {
+                    this.cancel_step_into(window, cx);
+                }
+            }),
+            cx.subscribe_in(&stack_frame_list, window, |this, _, event, window, cx| {
+                if matches!(
+                    event,
+                    stack_frame_list::StackFrameListEvent::SelectedStackFrameChanged(_)
+                ) {
+                    this.cancel_step_into(window, cx);
+                }
+            }),
             cx.subscribe_in(&session, window, |this, _, event, window, cx| {
                 match event {
                     SessionEvent::Stopped(thread_id) => {
@@ -1029,6 +1076,8 @@ impl RunningState {
             variable_list,
             _subscriptions,
             thread_id: None,
+            step_menu: None,
+            step_request: None,
             _remote_id: None,
             stack_frame_list,
             session_id,
@@ -1798,6 +1847,7 @@ impl RunningState {
             return;
         }
 
+        self.cancel_step_into(window, cx);
         self.thread_id = Some(thread_id);
 
         self.stack_frame_list
@@ -1834,6 +1884,170 @@ impl RunningState {
         self.session().update(cx, |state, cx| {
             state.step_over(thread_id, granularity, cx);
         });
+    }
+
+    fn selection_current(&self, selection: &session::StepInSelection, cx: &Context<Self>) -> bool {
+        selection.is_current(
+            &self.session,
+            self.thread_id,
+            self.selected_stack_frame_id(cx),
+            cx,
+        ) && self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).panel::<crate::DebugPanel>(cx))
+            .and_then(|panel| panel.read(cx).active_session())
+            .is_some_and(|session| session.read(cx).running_state().entity_id() == cx.entity_id())
+    }
+
+    pub(crate) fn cancel_step_into(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_request = None;
+        if let Some(menu) = self.step_menu.take() {
+            if menu.focus.is_focused(window)
+                && let Some(previous) = menu.previous.and_then(|focus| focus.upgrade())
+            {
+                previous.focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    #[cfg(any(test, all(feature = "test-support", target_os = "macos")))]
+    pub(crate) fn step_into_menu(&self) -> Option<Entity<ui::ContextMenu>> {
+        self.step_menu.as_ref().map(|choice| choice.menu.clone())
+    }
+
+    pub(crate) fn step_into(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_step_into(window, cx);
+        let Some(thread) = self.thread_id else { return };
+        if self.session.read(cx).active_snapshot_index().is_some()
+            || self.thread_status(cx) != Some(ThreadStatus::Stopped)
+        {
+            return;
+        }
+        if self.capabilities(cx).supports_step_in_targets_request != Some(true) {
+            self.step_in(cx);
+            return;
+        }
+        let Some(frame) = self.selected_stack_frame_id(cx) else {
+            self.step_in(cx);
+            return;
+        };
+        let Some(request) = self
+            .session
+            .update(cx, |session, cx| session.step_in_targets(thread, frame, cx))
+        else {
+            return;
+        };
+        self.step_request = Some(cx.spawn_in(window, async move |running, cx| {
+            let result = request.await;
+            running
+                .update_in(cx, |this, window, cx| {
+                    this.step_request = None;
+                    let Ok(selection) = result else {
+                        this.workspace
+                            .update(cx, |workspace, cx| {
+                                workspace.show_toast(
+                                    workspace::Toast::new(
+                                        workspace::notifications::NotificationId::unique::<
+                                            session::StepInSelection,
+                                        >(),
+                                        ui::t("Could not load step-in targets"),
+                                    ),
+                                    cx,
+                                );
+                            })
+                            .log_err();
+                        return;
+                    };
+                    if !this.selection_current(&selection, cx) {
+                        return;
+                    }
+                    match selection.targets().len() {
+                        0 => this.step_in(cx),
+                        1 => this.step_to(&selection, 0, cx),
+                        _ => this.choose_call(selection, window, cx),
+                    }
+                })
+                .log_err();
+        }));
+    }
+
+    fn step_to(&self, selection: &session::StepInSelection, index: usize, cx: &mut Context<Self>) {
+        if self.selection_current(selection, cx) {
+            let granularity = DebuggerSettings::get_global(cx).stepping_granularity;
+            self.session.update(cx, |state, cx| {
+                state.step_in_selected(selection, index, granularity, cx)
+            });
+        }
+    }
+
+    fn choose_call(
+        &mut self,
+        selection: session::StepInSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .workspace
+            .update(cx, |workspace, cx| {
+                workspace.open_panel::<crate::DebugPanel>(window, cx);
+            })
+            .is_err()
+        {
+            return;
+        }
+        let running = cx.weak_entity();
+        let previous = window.focused(cx).map(|focus| focus.downgrade());
+        let menu = ui::ContextMenu::build(window, cx, |menu, _, menu_cx| {
+            let id = menu_cx.entity_id();
+            let mut menu = menu.header(ui::t("Step Into"));
+            for (index, target) in selection.targets().iter().enumerate() {
+                let running = running.clone();
+                let label = match (target.line, target.column) {
+                    (Some(line), Some(column)) => format!("{}  ·  {line}:{column}", target.label),
+                    (Some(line), None) => format!("{}  ·  {line}", target.label),
+                    _ => target.label.clone(),
+                };
+                menu = menu.entry(label, None, move |window, cx| {
+                    running
+                        .update(cx, |running, cx| {
+                            if let Some(picker) = &running.step_menu
+                                && picker.menu.entity_id() == id
+                            {
+                                running.step_to(&picker.selection, index, cx);
+                                running.cancel_step_into(window, cx);
+                            }
+                        })
+                        .log_err();
+                });
+            }
+            menu
+        });
+        let focus = menu.focus_handle(cx);
+        let dismiss = cx.subscribe_in(
+            &menu,
+            window,
+            |running, menu, _: &gpui::DismissEvent, window, cx| {
+                if running
+                    .step_menu
+                    .as_ref()
+                    .is_some_and(|picker| &picker.menu == menu)
+                {
+                    running.cancel_step_into(window, cx);
+                }
+            },
+        );
+        menu.update(cx, |menu, cx| menu.select_toggled_or_first(window, cx));
+        focus.focus(window, cx);
+        self.step_menu = Some(StepMenu {
+            menu,
+            selection,
+            previous,
+            focus,
+            _dismiss: dismiss,
+        });
+        cx.notify();
     }
 
     pub(crate) fn step_in(&mut self, cx: &mut Context<Self>) {

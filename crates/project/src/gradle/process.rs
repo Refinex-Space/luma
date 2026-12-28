@@ -25,41 +25,9 @@ pub(super) async fn execute(
     cancelled: Receiver<()>,
     executor: BackgroundExecutor,
 ) -> Result<()> {
-    let start =
-        i18n::t("Could not start Gradle. Check the installation and executable permissions.");
-    let revoked = i18n::t("Gradle operation cancelled.");
-    let timeout =
-        i18n::t("Gradle timed out. Check the Wrapper, available JVMs and offline dependencies.");
-    ensure!(
-        matches!(cancelled.try_recv(), Err(TryRecvError::Empty)),
-        "{revoked}"
-    );
-    // Build scripts can print credentials and arbitrary application data.
-    let child = Child::spawn(command, Stdio::null(), Stdio::null(), Stdio::null())
-        .ok()
-        .context(start)?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let child = sessions::isolate(child).await.ok().context(start)?;
-    let mut launcher = Launcher(child);
-    let child = &mut launcher.0;
-
-    let limit = Duration::from_secs(if importing { 180 } else { 1800 });
-    let result = futures::select_biased! {
-        _ = cancelled.recv().fuse() => Err(revoked),
-        _ = executor.timer(limit).fuse() => Err(timeout),
-        status = child.status().fuse() => status.map_err(|_| start),
-    };
-    let status = match result {
-        Ok(status) => status,
-        Err(message) => {
-            let unconfirmed = i18n::t("Could not confirm cancellation");
-            futures::select_biased! {
-                stopped = terminate(child, &executor).fuse() => stopped.ok().context(unconfirmed)?,
-                _ = executor.timer(Duration::from_secs(5)).fuse() => anyhow::bail!("{unconfirmed}"),
-            }
-            anyhow::bail!("{message}");
-        }
-    };
+    let status = execute_status(command, importing, cancelled, executor)
+        .await?
+        .context(i18n::t("Gradle operation cancelled."))?;
     if !status.success() {
         let failure = if importing {
             i18n::t(
@@ -73,6 +41,51 @@ pub(super) async fn execute(
         anyhow::bail!("{failure} ({status})");
     }
     Ok(())
+}
+
+// A non-zero exit may still have a complete set of failed test events.
+pub(super) async fn execute_status(
+    command: Command,
+    importing: bool,
+    cancelled: Receiver<()>,
+    executor: BackgroundExecutor,
+) -> Result<Option<std::process::ExitStatus>> {
+    let start =
+        i18n::t("Could not start Gradle. Check the installation and executable permissions.");
+    let timeout =
+        i18n::t("Gradle timed out. Check the Wrapper, available JVMs and offline dependencies.");
+    if !matches!(cancelled.try_recv(), Err(TryRecvError::Empty)) {
+        return Ok(None);
+    }
+    // Build scripts can print credentials and arbitrary application data.
+    let child = Child::spawn(command, Stdio::null(), Stdio::null(), Stdio::null())
+        .ok()
+        .context(start)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let child = sessions::isolate(child).await.ok().context(start)?;
+    let mut launcher = Launcher(child);
+    let child = &mut launcher.0;
+
+    let limit = Duration::from_secs(if importing { 180 } else { 1800 });
+    let result = futures::select_biased! {
+        _ = cancelled.recv().fuse() => Err(None),
+        _ = executor.timer(limit).fuse() => Err(Some(timeout)),
+        status = child.status().fuse() => status.map_err(|_| Some(start)),
+    };
+    match result {
+        Ok(status) => Ok(Some(status)),
+        Err(message) => {
+            let unconfirmed = i18n::t("Could not confirm cancellation");
+            futures::select_biased! {
+                stopped = terminate(child, &executor).fuse() => stopped.ok().context(unconfirmed)?,
+                _ = executor.timer(Duration::from_secs(5)).fuse() => anyhow::bail!("{unconfirmed}"),
+            }
+            if let Some(message) = message {
+                anyhow::bail!("{message}");
+            }
+            Ok(None)
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

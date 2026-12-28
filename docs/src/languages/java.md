@@ -111,18 +111,21 @@ See [Finding and navigating](../finding-navigating.md#trace-values-inside-a-meth
 
 ### Inspect usages while editing {#inspect-java-usages}
 
-Choose **Project** for locations inside the current worktree or **Libraries**
-for JDT class locations. The list shows the file, position, path and module
-when ownership is unambiguous. Use the arrow keys to switch scopes or
-select a row. Press Enter or click a row to open it. Luma loads the target
-file on demand.
+In the Java Usages list, press R for references or I for implementations.
+Use Left and Right to switch scope. **Project** groups production, test and
+unclassified sources. If source roots disagree, Luma leaves the scope
+unclassified. **Libraries** lists JDT class locations. Press Enter on a group
+to expand or collapse it. On a result, press Space to preview the source and
+Enter or F4 to open it.
 
-The panel tracks the original symbol position as files change. It groups
-consecutive edits and refreshes while visible. After replacing the symbol
-or restarting JDT LS, place the cursor on the declaration and run the
-search again. **Partial results** means some locations fell outside the
-worktree or could not be validated. An empty list cannot rule out framework
-callbacks, tests, reflection, injection or generated callers.
+The panel tracks the original symbol as files change. It discards outdated
+locations and waits for JDT LS to confirm build changes before querying
+again. Press Escape to cancel a query and F5 to retry. After replacing the
+symbol or restarting JDT LS, run the search again from the declaration.
+**Partial results** can indicate an incomplete classpath, missing project
+metadata or omitted locations. A single partial result still requires
+confirmation in the Code Lens popup. An empty list cannot rule out framework
+callbacks, reflection, injection or generated callers.
 
 ### Navigate library sources {#java-library-sources}
 
@@ -504,9 +507,15 @@ also link to the declaring configuration when Spring Tools reports it.
 
 Choose **Simulate conditions** to try Spring profiles such as `dev,local`
 and simple non-sensitive properties such as `feature.enabled=true`.
-Choose **Apply** to compare the eligible and excluded candidates. Omitted
-inputs remain unknown. **Reset** clears the simulation. This view does not
-read your environment, edit configuration files or change a running service.
+Use `!legacy.mode` to simulate an absent key. An empty assignment such as
+`legacy.mode=` means the key exists. An omitted key stays unknown.
+
+Choose **Apply** to compare the candidates. For a
+[boolean property condition](https://docs.spring.io/spring-boot/api/java/org/springframework/boot/autoconfigure/condition/ConditionalOnBooleanProperty.html),
+each named key must equal the requested boolean, which defaults to true.
+Only an explicitly absent key uses `matchIfMissing`. **Reset** clears the
+simulation. This view does not read your environment, edit configuration
+files or change a running service.
 
 The graph uses the current static Spring Tools index and JDT member ranges.
 It can identify an indexed auto-configuration class or a `FactoryBean`
@@ -1214,6 +1223,16 @@ the JDT project, and confirm the JDWP port on `127.0.0.1`. Check that the port
 belongs to the application you intend to debug. Stopping the session detaches
 from that JVM. Luma terminates its own launches when you stop them.
 
+### Review the impact of a change
+
+Run **Analyze Impact and Related Tests** on a method to follow direct and indirect callers in the imported project. Select a test to see its call path and use **Review in Java Tests** to confirm the module, class and method. A candidate may be a helper in test sources. Luma checks the method against test discovery before offering to run it. Dynamic dispatch and calls outside the project may be missing.
+
+In Java Context, follow a source location to inspect its Spring beans, routes, configuration bindings or persistence mappings. Use `Backspace` to retrace a query or return to your original selection. Table names come from static mappings. Navigation does not open a database connection.
+
+### Run Gradle tests
+
+Open **Gradle Projects**, choose **Tests**, then select a test task, source set and class or method. Check the proposed filter before running it. If a class directory maps to multiple source sets, refresh the build model and resolve the ambiguity. Use the failure location to inspect the source, then return and rerun just the failed method. Results are tied to this invocation.
+
 ### Run and debug Maven tests
 
 [Import the Maven reactor](#maven-projects), then open `java::ShowJavaTests`.
@@ -1228,8 +1247,8 @@ saved Java test you can also use `java::RunJavaTests` or `java::DebugJavaTests`.
 - Luma checks the selected module's test classpath, compiles prerequisites
   with `-am test-compile`, and invokes `surefire:test` or
   `failsafe:integration-test failsafe:verify`. If your build needs additional
-  lifecycle steps, run the full lifecycle in the Maven panel. Gradle test
-  execution isn't available in this view.
+  lifecycle steps, run the full lifecycle in the Maven panel. Use the
+  [Gradle test view](#run-gradle-tests) for Gradle builds.
 - Open **Results** to inspect the latest run, jump to an available source
   location, or **Rerun failed tests**. Check **Maven Console** if the build
   stops before producing results. Cancel an active run before starting another.

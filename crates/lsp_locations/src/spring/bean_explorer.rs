@@ -250,7 +250,7 @@ impl BeanExplorer {
                     .tab_index(0)
             }),
             properties: cx.new(|cx| {
-                InputField::new(window, cx, ui::t("feature.enabled=true"))
+                InputField::new(window, cx, ui::t("feature.enabled=true, !legacy.mode"))
                     .label(ui::t("Non-sensitive properties"))
                     .tab_index(0)
             }),
@@ -1872,10 +1872,12 @@ impl BeanExplorer {
             )
             .when(self.invalid_scenario, |column| {
                 column.child(
-                    Label::new(ui::t("Check profiles and non-sensitive key=value pairs."))
-                        .size(LabelSize::Small)
-                        .color(Color::Error)
-                        .line_clamp(2),
+                    Label::new(ui::t(
+                        "Check profiles and use non-sensitive key=value or !key entries.",
+                    ))
+                    .size(LabelSize::Small)
+                    .color(Color::Error)
+                    .line_clamp(2),
                 )
             })
     }

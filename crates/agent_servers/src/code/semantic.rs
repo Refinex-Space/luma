@@ -14,7 +14,9 @@ use lsp::{
     request::{self, Request as _},
 };
 use project::{
-    Project, ProjectPath, java_project::JavaImportStatus, project_settings::ProjectSettings,
+    Project, ProjectPath,
+    java_project::{JavaSemanticState, JavaSemanticVersion},
+    project_settings::ProjectSettings,
     trusted_worktrees::TrustedWorktrees,
 };
 use serde_json::{Value, json};
@@ -36,19 +38,39 @@ pub(super) struct Semantic {
 }
 
 #[derive(Clone)]
-pub(super) struct Proof {
-    server: Arc<lsp::LanguageServer>,
-    version: i32,
-    java_revision: Option<(u64, u64)>,
+pub(super) enum Proof {
+    LanguageServer(ServerProof),
+    Index(project::java_context::Proof),
+    Test(super::verification::TestTarget),
 }
 
 impl Proof {
     pub(super) fn verify(
         &self,
-        project: &Project,
+        project: &Entity<Project>,
         buffer: &Entity<Buffer>,
-        cx: &App,
+        cx: &mut App,
     ) -> Result<()> {
+        match self {
+            Self::LanguageServer(proof) => proof.verify(project.read(cx), buffer, cx),
+            Self::Test(target) => target.verify(project.read(cx), cx),
+            Self::Index(proof) => {
+                ensure!(proof.current(cx), "stale");
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ServerProof {
+    server: Arc<lsp::LanguageServer>,
+    version: i32,
+    java_version: Option<JavaSemanticVersion>,
+}
+
+impl ServerProof {
+    fn verify(&self, project: &Project, buffer: &Entity<Buffer>, cx: &App) -> Result<()> {
         let store = project.lsp_store().read(cx);
         let id = self.server.server_id();
         ensure!(
@@ -62,19 +84,17 @@ impl Proof {
                 && store.is_current_document_version(buffer.read(cx), id, self.version),
             "stale"
         );
-        if let Some(expected) = self.java_revision {
-            let path =
-                ProjectPath::from_file(buffer.read(cx).file().context("stale")?.as_ref(), cx);
-            let mut imports = project.java_projects_for_worktree(path.worktree_id);
-            let (actual, state) = imports.next().context("stale")?;
+        if let Some(expected) = self.java_version {
+            let tree = buffer.read(cx).file().context("stale")?.worktree_id(cx);
+            let worktree = project.worktree_for_id(tree, cx).context("stale")?;
             ensure!(
-                imports.next().is_none()
-                    && actual == id
-                    && state.status() == &JavaImportStatus::Ready
-                    && (
-                        state.snapshot().context("stale")?.revision,
-                        state.generated_revision()
-                    ) == expected,
+                expected.server == id
+                    && project.java_semantic_state(tree, None)
+                        == JavaSemanticState::Ready(expected)
+                    && project
+                        .java_project(tree)
+                        .and_then(|state| state.snapshot())
+                        .is_some_and(|model| model.root == worktree.read(cx).abs_path()),
                 "stale"
             );
         }
@@ -122,11 +142,7 @@ pub(super) fn query(
                     _ => bail!("unsupported"),
                 };
                 service.check(cx)?;
-                result.proof = Some(Proof {
-                    server: service.server.clone(),
-                    version: service.version,
-                    java_revision: service.java_revision,
-                });
+                result.proof = Some(Proof::LanguageServer(service.proof));
                 result
             }
         };
@@ -367,24 +383,28 @@ impl Selection {
             .opened_buffer_supports(self.buffer.read(cx), id, registration, supports, cx)
     }
 
-    fn java_revision(
+    fn java_version(
         &self,
         project: &Project,
         server: &lsp::LanguageServer,
-    ) -> Result<Option<(u64, u64)>> {
+    ) -> Result<Option<JavaSemanticVersion>> {
         if server.name().0.as_ref() != "jdtls" {
             return Ok(None);
         }
-        let mut imports = project.java_projects_for_worktree(self.path.worktree_id);
-        let (id, state) = imports.next().context("not_ready")?;
-        ensure!(
-            imports.next().is_none() && id == server.server_id(),
-            "ambiguous"
-        );
-        ensure!(state.status() == &JavaImportStatus::Ready, "not_ready");
-        let model = state.snapshot().context("not_ready")?;
+        let tree = self.path.worktree_id;
+        let version = match project.java_semantic_state(tree, None) {
+            JavaSemanticState::Ready(version) => version,
+            JavaSemanticState::Ambiguous => bail!("ambiguous"),
+            JavaSemanticState::Restricted => bail!("restricted"),
+            _ => bail!("not_ready"),
+        };
+        ensure!(version.server == server.server_id(), "ambiguous");
+        let model = project
+            .java_project(tree)
+            .and_then(|state| state.snapshot())
+            .context("not_ready")?;
         ensure!(model.root == *self.files.abs_path(), "restricted");
-        Ok(Some((model.revision, state.generated_revision())))
+        Ok(Some(version))
     }
 
     fn service(&self, action: &str, cx: &AsyncApp) -> Result<Service<'_>> {
@@ -405,7 +425,7 @@ impl Selection {
             if self.path.path.extension() == Some("java") {
                 servers.retain(|(server, _)| server.name().0.as_ref() == "jdtls");
                 let (server, _) = servers.first().context("not_ready")?;
-                self.java_revision(project, server)?;
+                self.java_version(project, server)?;
             }
             servers.sort_by_key(|(server, _)| server.server_id());
             let (server, version) = servers
@@ -450,9 +470,11 @@ impl Selection {
                 .get_request_timeout();
             Ok(Service {
                 selection: self,
-                java_revision: self.java_revision(project, &server)?,
-                server,
-                version,
+                proof: ServerProof {
+                    java_version: self.java_version(project, &server)?,
+                    server,
+                    version,
+                },
                 timeout,
             })
         })
@@ -520,42 +542,22 @@ impl Selection {
 
 struct Service<'a> {
     selection: &'a Selection,
-    server: Arc<lsp::LanguageServer>,
-    java_revision: Option<(u64, u64)>,
-    version: i32,
+    proof: ServerProof,
     timeout: Duration,
 }
 
 impl Service<'_> {
     fn supports(&self, method: &str, cx: &AsyncApp) -> bool {
         self.selection.project.read_with(cx, |_, cx| {
-            self.selection.supports(self.server.server_id(), method, cx)
+            self.selection
+                .supports(self.proof.server.server_id(), method, cx)
         })
     }
 
     fn check(&self, cx: &AsyncApp) -> Result<()> {
         self.selection.check(cx)?;
         self.selection.project.read_with(cx, |project, cx| {
-            let store = project.lsp_store();
-            let store = store.read(cx);
-            let id = self.server.server_id();
-            let buffer = &self.selection.buffer;
-            ensure!(
-                self.selection.java_revision(project, &self.server)? == self.java_revision,
-                "stale"
-            );
-            ensure!(
-                self.server.is_connected()
-                    && store
-                        .language_server_for_id(id)
-                        .is_some_and(|server| Arc::ptr_eq(&server, &self.server))
-                    && store
-                        .relevant_server_ids_for_capability_check(buffer, cx)
-                        .contains(&id)
-                    && store.is_current_document_version(buffer.read(cx), id, self.version),
-                "stale"
-            );
-            Ok(())
+            self.proof.verify(project, &self.selection.buffer, cx)
         })
     }
 
@@ -583,10 +585,11 @@ impl Service<'_> {
                 project
                     .lsp_store()
                     .read(cx)
-                    .prevent_workspace_edits(self.server.server_id())
+                    .prevent_workspace_edits(self.proof.server.server_id())
             })
             .context("stale")?;
         let result = self
+            .proof
             .server
             .request::<R>(params, self.timeout)
             .await

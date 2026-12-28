@@ -32,6 +32,8 @@ use std::{
 use theme::ActiveTheme as _;
 use workspace::{AppState, MultiWorkspace, Workspace};
 
+const MAPPER: &str = "mappings/src/OrderMapper.xml";
+
 pub(super) fn run_isolated(output: &Path) -> Result<()> {
     ensure!(
         output.is_absolute()
@@ -49,6 +51,13 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
     fs::create_dir_all(home.join("bin"))?;
     fs::create_dir_all(root.join("src"))?;
     fs::write(root.join(JAVA), SOURCE)?;
+    fs::create_dir_all(root.join("mappings/src"))?;
+    fs::write(
+        root.join(MAPPER),
+        r#"<mapper namespace="shop.OrderMapper">
+  <select id="findOrders">SELECT id FROM shop.orders</select>
+</mapper>"#,
+    )?;
     fs::create_dir_all(output)?;
     ensure!(
         output.canonicalize()? == output,
@@ -194,7 +203,8 @@ pub(super) fn preview(
                 window,
                 cx,
                 |selections| {
-                    selections.select_ranges([caret..caret]);
+                    selections
+                        .select_ranges([caret..language::Point::new(caret.row, caret.column + 10)]);
                 },
             );
         });
@@ -330,6 +340,25 @@ impl Probe<'_> {
             "Keyboard selection did not move"
         );
         self.capture("04-reference", cx)?;
+        let gap = self
+            .change(Drive::Follow(Operation::BeanGraph), cx)?
+            .page
+            .context("Bean query")?;
+        ensure!(
+            gap.operation == Operation::BeanGraph && !gap.complete && gap.records.is_empty(),
+            "A missing Spring index must not invent a bean"
+        );
+        self.capture("04a-framework-gap", cx)?;
+        cx.simulate_keystrokes(self.handle.into(), "backspace");
+        let restored = self.ready(cx)?;
+        ensure!(
+            restored.selected == 1
+                && restored.details
+                && restored
+                    .page
+                    .is_some_and(|page| page.revision == references.revision),
+            "Lost the selected caller"
+        );
         let location = references
             .records
             .get(1)
@@ -346,6 +375,19 @@ impl Probe<'_> {
             ))
         })?;
         self.capture("05-source", cx)?;
+        cx.dispatch_action(self.handle.into(), ShowJavaContext);
+        self.ready(cx)?;
+        cx.simulate_keystrokes(self.handle.into(), "backspace");
+        wait_for(cx, 10, "original selected method", |cx| {
+            Ok(selected(
+                self.workspace.read(cx),
+                &root.join(JAVA),
+                DECLARATION,
+                "placeOrder",
+                cx,
+            ))
+        })?;
+        self.capture("05a-original-selection", cx)?;
         cx.dispatch_action(self.handle.into(), ShowJavaContext);
         self.ready(cx)?;
         cx.simulate_keystrokes(self.handle.into(), "/");
@@ -434,6 +476,52 @@ impl Probe<'_> {
                 workspace.close_panel::<AgentPanel>(window, cx)
             })
         })?;
+        let path = cx
+            .read(|cx| {
+                self.workspace
+                    .read(cx)
+                    .project()
+                    .read(cx)
+                    .find_project_path(root.join(MAPPER), cx)
+            })
+            .context("Mapper file")?;
+        let open = cx.update_window(self.handle.into(), |_, window, cx| {
+            self.workspace.update(cx, |workspace, cx| {
+                workspace.open_path(path, None, true, window, cx)
+            })
+        })?;
+        cx.background_executor.allow_parking();
+        let opened = cx.foreground_executor.block_test(open);
+        cx.background_executor.forbid_parking();
+        let editor = opened?.downcast::<Editor>().context("Mapper editor")?;
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.change_selections(
+                    SelectionEffects::scroll(Autoscroll::center()),
+                    window,
+                    cx,
+                    |selections| {
+                        selections.select_ranges([
+                            language::Point::new(1, 14)..language::Point::new(1, 24)
+                        ]);
+                    },
+                );
+            });
+            editor.focus_handle(cx).focus(window, cx);
+        })?;
+        cx.dispatch_action(self.handle.into(), ShowJavaContext);
+        let page = self.ready(cx)?.page.context("Mapper query")?;
+        let table = page
+            .records
+            .iter()
+            .position(|record| record.kind == "mapped_table" && record.name == "shop.orders")
+            .with_context(|| format!("Missing static table, gaps {:?}", page.reasons))?;
+        ensure!(
+            !serde_json::to_string(page.as_ref())?.contains("SELECT id"),
+            "SQL body escaped"
+        );
+        self.change(Drive::Select(table), cx)?;
+        self.capture("07a-mapped-table", cx)?;
         Ok(())
     }
 }

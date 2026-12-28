@@ -892,6 +892,26 @@ fn bean_explorer(
         "Expected dev and property candidates"
     );
     capture("09-enabled", cx)?;
+    drive(Drive::Apply("dev".into(), "!probe.enabled".into()), cx)?;
+    ensure!(
+        ready(cx)?
+            .graph
+            .nodes
+            .get(enabled)
+            .is_some_and(|node| node.availability == Availability::Excluded),
+        "Explicit absence must honor matchIfMissing"
+    );
+    capture("09-absent", cx)?;
+    drive(Drive::Apply("dev".into(), String::new()), cx)?;
+    ensure!(
+        ready(cx)?
+            .graph
+            .nodes
+            .get(enabled)
+            .is_some_and(|node| node.availability == Availability::Unknown),
+        "An unprovided property remains unknown"
+    );
+    capture("09-unknown", cx)?;
     drive(
         Drive::Apply("prod".into(), "probe.enabled=false".into()),
         cx,

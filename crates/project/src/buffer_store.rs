@@ -762,6 +762,7 @@ impl LocalBufferStore {
         &self,
         path: Arc<RelPath>,
         worktree: Entity<Worktree>,
+        text_only: bool,
         cx: &mut Context<BufferStore>,
     ) -> Task<Result<Entity<Buffer>>> {
         let load_file = worktree.update(cx, |worktree, cx| worktree.load_file(path.as_ref(), cx));
@@ -790,6 +791,9 @@ impl LocalBufferStore {
                     cx.insert_entity(reservation, |cx| {
                         let mut buffer =
                             Buffer::build(text_buffer, Some(loaded.file), capability, cx);
+                        if text_only {
+                            buffer = buffer.with_deferred_syntax();
+                        }
                         buffer.set_encoding(loaded.encoding);
                         buffer.set_has_bom(loaded.has_bom);
                         buffer
@@ -817,6 +821,9 @@ impl LocalBufferStore {
                 Err(e) => return Err(e),
             };
             let check = this.update(cx, |this, cx| {
+                if text_only && this.downstream_client.is_some() {
+                    Buffer::ensure_syntax(&buffer, cx);
+                }
                 this.add_buffer(buffer.clone(), cx)?;
                 let buffer_id = buffer.read(cx).remote_id();
                 if let Some(file) = File::from_dyn(buffer.read(cx).file()) {
@@ -1007,15 +1014,39 @@ impl BufferStore {
         project_path: ProjectPath,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Buffer>>> {
+        self.load_buffer(project_path, false, cx)
+    }
+
+    pub(crate) fn open_for_text_search(
+        &mut self,
+        project_path: ProjectPath,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Buffer>>> {
+        self.load_buffer(project_path, self.downstream_client.is_none(), cx)
+    }
+
+    fn load_buffer(
+        &mut self,
+        project_path: ProjectPath,
+        text_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Buffer>>> {
         if self.refactoring_paths.contains(&project_path) {
             return Task::ready(Err(anyhow!("Java refactoring is in progress")));
         }
         if let Some(buffer) = self.get_by_path(&project_path) {
+            if !text_only {
+                Buffer::ensure_syntax(&buffer, cx);
+            }
             return Task::ready(Ok(buffer));
         }
 
+        let mut joined = false;
         let task = match self.loading_buffers.entry(project_path.clone()) {
-            hash_map::Entry::Occupied(e) => e.get().clone(),
+            hash_map::Entry::Occupied(e) => {
+                joined = true;
+                e.get().clone()
+            }
             hash_map::Entry::Vacant(entry) => {
                 let path = project_path.path.clone();
                 let Some(worktree) = self
@@ -1026,7 +1057,9 @@ impl BufferStore {
                     return Task::ready(Err(anyhow!("no such worktree")));
                 };
                 let load_buffer = match &self.state {
-                    BufferStoreState::Local(this) => this.open_buffer(path, worktree, cx),
+                    BufferStoreState::Local(this) => {
+                        this.open_buffer(path, worktree, text_only, cx)
+                    }
                     BufferStoreState::Remote(this) => this.open_buffer(path, worktree, cx),
                 };
 
@@ -1048,7 +1081,7 @@ impl BufferStore {
             }
         };
 
-        cx.background_spawn(async move {
+        let result = cx.background_spawn(async move {
             task.await.map_err(|e| {
                 if e.error_code() != ErrorCode::Internal {
                     anyhow!(e.error_code())
@@ -1056,7 +1089,18 @@ impl BufferStore {
                     anyhow!("{e}")
                 }
             })
-        })
+        });
+        // A regular open can join a pending search load. Promote the *same*
+        // entity before returning it, regardless of which waiter ran first.
+        if joined && !text_only {
+            cx.spawn(async move |_, cx| {
+                let buffer = result.await?;
+                cx.update(|cx| Buffer::ensure_syntax(&buffer, cx));
+                Ok(buffer)
+            })
+        } else {
+            result
+        }
     }
 
     pub fn create_buffer(
@@ -1367,8 +1411,11 @@ impl BufferStore {
         }
     }
 
-    pub fn shared(&mut self, remote_id: u64, downstream_client: AnyProtoClient, _cx: &mut App) {
+    pub fn shared(&mut self, remote_id: u64, downstream_client: AnyProtoClient, cx: &mut App) {
         self.downstream_client = Some((downstream_client, remote_id));
+        for buffer in self.buffers() {
+            Buffer::ensure_syntax(&buffer, cx);
+        }
     }
 
     pub fn unshared(&mut self, _cx: &mut Context<Self>) {
@@ -1921,6 +1968,16 @@ impl BufferStore {
 
     pub fn forget_shared_buffers_for(&mut self, peer_id: &proto::PeerId) {
         self.shared_buffers.remove(peer_id);
+    }
+
+    pub(crate) fn buffer_shared_with_peer(
+        &self,
+        peer_id: proto::PeerId,
+        buffer_id: BufferId,
+    ) -> Option<Entity<Buffer>> {
+        let shared = self.shared_buffers.get(&peer_id)?.get(&buffer_id)?;
+        self.get(buffer_id)
+            .filter(|handle| handle == &shared.buffer)
     }
 
     pub fn is_shared(&self, buffer_id: BufferId, cx: &App) -> bool {

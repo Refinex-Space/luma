@@ -430,7 +430,7 @@ impl DatabasePanel {
             .indent_step_size(px(14.))
             .start_slot(
                 (if primary {
-                    Icon::from_path("icons/database_primary_key.svg")
+                    Icon::new(IconName::DatabasePrimaryKey)
                 } else if foreign {
                     Icon::new(IconName::Link)
                 } else {

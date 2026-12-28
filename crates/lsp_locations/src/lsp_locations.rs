@@ -1,5 +1,6 @@
 mod java_usages;
 pub mod spring;
+mod symbol_trace;
 mod value_flow;
 
 use std::any::TypeId;
@@ -93,6 +94,7 @@ fn register(editor: &mut Editor, _window: Option<&mut Window>, cx: &mut Context<
         return;
     }
     java_usages::register_editor(editor);
+    symbol_trace::register(editor, cx);
     editor
         .register_action_renderer(|editor, window, _| {
             if editor.lsp_data_enabled() {
@@ -484,9 +486,20 @@ impl LspLocationsPicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let preview = picker_preview::editor_preview(project.clone(), window, cx);
         let delegate = LspLocationsDelegate::new(kind, matches, project, editor, origin);
-        let picker = cx.new(|cx| Picker::list_with_preview(delegate, preview, window, cx));
+        Self::with_delegate(delegate, window, cx)
+    }
+
+    fn with_delegate(
+        delegate: LspLocationsDelegate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let preview = picker_preview::editor_preview(delegate.project.clone(), window, cx);
+        let reopenable = delegate.trace.is_none();
+        let picker = cx.new(|cx| {
+            Picker::list_with_preview(delegate, preview, window, cx).reopenable(reopenable, cx)
+        });
         let subscription = cx.subscribe(&picker, |_, _, _: &DismissEvent, cx| {
             cx.emit(DismissEvent);
         });
@@ -534,6 +547,7 @@ enum Entry {
 
 struct LspLocationsDelegate {
     kind: LspPickerKind,
+    trace: Option<symbol_trace::Trace>,
     project: Entity<Project>,
     editor: WeakEntity<Editor>,
     origin: Option<NavigationEntry>,
@@ -572,6 +586,7 @@ impl LspLocationsDelegate {
         let matches = (0..all_matches.len()).collect();
         let mut this = Self {
             kind,
+            trace: None,
             project,
             editor,
             origin,
@@ -627,6 +642,11 @@ impl LspLocationsDelegate {
         let Some(location_match) = self.selected_location_match() else {
             return;
         };
+        if let Some(trace) = &self.trace {
+            trace.open(self.editor.clone(), location_match, split, window, cx);
+            cx.emit(DismissEvent);
+            return;
+        }
         let location = Location {
             buffer: location_match.buffer.clone(),
             range: location_match.anchor_range.clone(),
@@ -741,7 +761,14 @@ impl PickerDelegate for LspLocationsDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> std::sync::Arc<str> {
+        if self.trace.is_some() {
+            return ui::t("Filter symbol origins…").into();
+        }
         self.kind.placeholder().into()
+    }
+
+    fn render_header(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
+        self.trace.as_ref().map(|trace| trace.header(cx))
     }
 
     fn match_count(&self) -> usize {
@@ -817,7 +844,10 @@ impl PickerDelegate for LspLocationsDelegate {
         cx.emit(DismissEvent);
     }
 
-    fn try_get_preview_data_for_match(&self, _cx: &App) -> Option<picker::PreviewUpdate> {
+    fn try_get_preview_data_for_match(&self, cx: &App) -> Option<picker::PreviewUpdate> {
+        if !self.trace_current(cx) {
+            return None;
+        }
         let location_match = self.selected_location_match()?;
         Some(picker::PreviewUpdate::from_buffer(
             location_match.buffer.clone(),
@@ -890,6 +920,10 @@ impl PickerDelegate for LspLocationsDelegate {
             }
             Entry::Match(match_index) => {
                 let location_match = self.all_matches.get(*match_index)?;
+                let origin = self
+                    .trace
+                    .as_ref()
+                    .and_then(|trace| trace.labels.get(*match_index));
                 Some(
                     ListItem::new(ix)
                         .spacing(ListItemSpacing::Sparse)
@@ -901,6 +935,13 @@ impl PickerDelegate for LspLocationsDelegate {
                                 .min_w_0()
                                 .gap_2p5()
                                 .text_sm()
+                                .when_some(origin, |row, origin| {
+                                    row.child(
+                                        Label::new(origin.clone())
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                })
                                 .child(
                                     h_flex()
                                         .w(rems(

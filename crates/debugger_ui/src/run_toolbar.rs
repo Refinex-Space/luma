@@ -1,0 +1,817 @@
+use crate::{DebugPanel, NewProcessModal, NewProcessMode};
+use anyhow::{Context as _, Result, ensure};
+use fuzzy::{StringMatch, StringMatchCandidate};
+use gpui::{AppContext as _, DismissEvent, Entity, EntityId, Task, WeakEntity, actions};
+use picker::{Picker, PickerDelegate};
+use project::{
+    ProjectPath, TaskContexts, TaskSourceKind, WorktreeId, task_inventory::Inventory,
+    trusted_worktrees::TrustedWorktrees,
+};
+use std::{path::PathBuf, sync::Arc};
+use task::{DebugScenario, ResolvedTask, TaskId};
+use ui::{ButtonLike, ListItem, ListItemSpacing, Tooltip, prelude::*};
+use util::ResultExt as _;
+use workspace::{Toast, Workspace, notifications::NotificationId};
+
+actions!(
+    debugger,
+    [
+        /// Chooses a task or debug configuration without launching it.
+        SelectRunConfiguration,
+        /// Executes the selected configuration, or chooses a task for the current editor.
+        RunSelectedConfiguration,
+        /// Follows the current editor when choosing what to run.
+        ClearRunConfiguration,
+    ]
+);
+
+#[derive(PartialEq, Eq, Clone)]
+enum Identity {
+    Task(TaskId, Option<PathBuf>),
+    Debug(Arc<DebugScenario>, Option<ProjectPath>),
+}
+
+#[derive(PartialEq, Eq, Clone)]
+struct Pin {
+    tree: WorktreeId,
+    source: TaskSourceKind,
+    identity: Identity,
+    title: SharedString,
+}
+
+impl Pin {
+    fn debug(&self) -> bool {
+        matches!(self.identity, Identity::Debug(..))
+    }
+
+    fn detail(&self) -> SharedString {
+        let mode = if self.debug() {
+            ui::t("Debug")
+        } else {
+            ui::t("Run")
+        };
+        let source = match &self.source {
+            TaskSourceKind::AbsPath { .. } => ui::t("Global").to_owned(),
+            TaskSourceKind::Worktree {
+                directory_in_worktree,
+                ..
+            } => directory_in_worktree.as_unix_str().to_owned(),
+            TaskSourceKind::Language { name } => name.to_string(),
+            TaskSourceKind::Lsp { language_name, .. } => format!("LSP · {language_name}"),
+            TaskSourceKind::UserInput => ui::t("Terminal").to_owned(),
+        };
+        format!("{mode} · {source}").into()
+    }
+}
+
+struct Candidate {
+    pin: Pin,
+    task: Option<ResolvedTask>,
+}
+
+struct Catalog {
+    inventory: Entity<Inventory>,
+    revision: u64,
+    active: Option<EntityId>,
+    path: Option<ProjectPath>,
+    tree: WorktreeId,
+    contexts: TaskContexts,
+    targets: Vec<Candidate>,
+}
+
+fn current_workspace(workspace: &Workspace, owner: &WeakEntity<Workspace>, cx: &App) -> bool {
+    workspace.multi_workspace().is_none_or(|multi| {
+        multi
+            .upgrade()
+            .is_some_and(|multi| multi.read(cx).workspace().downgrade() == *owner)
+    })
+}
+
+fn allowed(workspace: &Workspace, tree: WorktreeId, cx: &mut App) -> bool {
+    let project = workspace.project().read(cx);
+    let store = project.worktree_store();
+    project.is_local()
+        && !project.is_shared()
+        && !project.is_read_only(cx)
+        && project.worktree_for_id(tree, cx).is_some_and(|handle| {
+            let root = handle.read(cx);
+            root.is_visible() && root.is_local() && !root.is_single_file()
+        })
+        && TrustedWorktrees::try_get_global(cx)
+            .is_some_and(|trust| trust.update(cx, |trust, cx| trust.can_trust(&store, tree, cx)))
+}
+
+fn inventory(workspace: &Workspace, cx: &App) -> Option<Entity<Inventory>> {
+    workspace
+        .project()
+        .read(cx)
+        .task_store()
+        .read(cx)
+        .task_inventory()
+        .cloned()
+}
+
+fn unique(targets: Vec<Candidate>, expected: &Pin) -> Option<Candidate> {
+    let mut matches = targets
+        .into_iter()
+        .filter(|candidate| candidate.pin == *expected);
+    let candidate = matches.next()?;
+    matches.next().is_none().then_some(candidate)
+}
+
+impl Catalog {
+    fn load(owner: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) -> Task<Result<Self>> {
+        let initial = owner.update(cx, |workspace, cx| -> Result<_> {
+            let path = workspace.active_project_path(cx);
+            let mut visible = workspace
+                .visible_worktrees(cx)
+                .filter(|tree| !tree.read(cx).is_single_file());
+            let tree = path
+                .as_ref()
+                .map(|path| path.worktree_id)
+                .or_else(|| {
+                    let tree = visible.next()?;
+                    visible.next().is_none().then(|| tree.read(cx).id())
+                })
+                .context("Select a project file")?;
+            drop(visible);
+            ensure!(
+                current_workspace(workspace, &owner, cx) && allowed(workspace, tree, cx),
+                "Restricted project"
+            );
+            let inventory = inventory(workspace, cx).context("No task inventory")?;
+            let revision = inventory.read(cx).configuration_revision();
+            let active = workspace.active_item(cx).map(|item| item.item_id());
+            Ok((
+                inventory,
+                revision,
+                active,
+                path,
+                tree,
+                tasks_ui::task_contexts(workspace, window, cx),
+            ))
+        });
+        window.spawn(cx, async move |cx| {
+            let (inventory, revision, active, path, tree, request) = initial??;
+            let contexts = request.await;
+            ensure!(contexts.worktree() == Some(tree), "Task context changed");
+            let (templates, servers) = owner.update(cx, |workspace, cx| {
+                ensure!(
+                    allowed(workspace, tree, cx)
+                        && contexts.file(cx).is_none_or(|file| !file.is_private()),
+                    "Restricted task source"
+                );
+                let buffer = contexts.location().map(|location| location.buffer.clone());
+                let language = buffer
+                    .as_ref()
+                    .and_then(|buffer| buffer.read(cx).language().cloned());
+                let templates = inventory
+                    .read(cx)
+                    .list_tasks(buffer, language, Some(tree), cx);
+                let servers = editor::lsp_tasks(
+                    workspace.project().clone(),
+                    &contexts.lsp_task_sources,
+                    contexts.latest_selection,
+                    cx,
+                );
+                anyhow::Ok((templates, servers))
+            })??;
+            let tasks: Vec<_> = templates
+                .await
+                .into_iter()
+                .filter_map(|(source, template)| {
+                    // A project-wide configuration should not change identity merely
+                    // because the cursor moved between two unrelated methods.
+                    let task = if matches!(
+                        source,
+                        TaskSourceKind::Worktree { .. } | TaskSourceKind::AbsPath { .. }
+                    ) {
+                        contexts
+                            .task_context_for_worktree_id(tree)
+                            .and_then(|context| {
+                                template.resolve_task(&source.to_id_base(), context)
+                            })
+                    } else {
+                        None
+                    };
+                    let task = task.or_else(|| contexts.resolve_task(&source, &template))?;
+                    Some((source, task))
+                })
+                .collect();
+            let servers: Vec<_> = servers
+                .await
+                .into_iter()
+                .flat_map(|(source, tasks)| {
+                    tasks
+                        .into_iter()
+                        .map(move |(_, task)| (source.clone(), task))
+                })
+                .collect();
+            let scenarios = inventory.update(cx, |inventory, cx| {
+                inventory.list_debug_scenarios(&contexts, servers.clone(), tasks.clone(), true, cx)
+            });
+            let (_, scenarios) = scenarios.await;
+            let mut targets: Vec<_> = servers
+                .into_iter()
+                .chain(tasks)
+                .map(|(source, task)| Candidate {
+                    pin: Pin {
+                        title: task.display_label().to_owned().into(),
+                        identity: Identity::Task(task.id.clone(), task.resolved.cwd.clone()),
+                        tree,
+                        source,
+                    },
+                    task: Some(task),
+                })
+                .collect();
+            targets.extend(scenarios.into_iter().map(|(source, scenario)| Candidate {
+                pin: Pin {
+                    title: scenario.label.clone(),
+                    identity: Identity::Debug(Arc::new(scenario), path.clone()),
+                    tree,
+                    source,
+                },
+                task: None,
+            }));
+            Ok(Self {
+                inventory,
+                revision,
+                tree,
+                path,
+                active,
+                contexts,
+                targets,
+            })
+        })
+    }
+
+    fn current(&self, workspace: &Workspace, owner: &WeakEntity<Workspace>, cx: &mut App) -> bool {
+        current_workspace(workspace, owner, cx)
+            && self.active == workspace.active_item(cx).map(|item| item.item_id())
+            && self.path == workspace.active_project_path(cx)
+            && inventory(workspace, cx).as_ref() == Some(&self.inventory)
+            && self.revision == self.inventory.read(cx).configuration_revision()
+            && self.contexts.file(cx).is_none_or(|file| !file.is_private())
+            && allowed(workspace, self.tree, cx)
+    }
+}
+
+struct Selector {
+    toolbar: WeakEntity<RunToolbar>,
+    entries: Vec<Pin>,
+    matches: Vec<StringMatch>,
+    selected: usize,
+}
+
+impl PickerDelegate for Selector {
+    type ListItem = ListItem;
+    fn name() -> &'static str {
+        "run configuration"
+    }
+    fn match_count(&self) -> usize {
+        self.matches.len()
+    }
+    fn selected_index(&self) -> usize {
+        self.selected
+    }
+    fn set_selected_index(&mut self, index: usize, _: &mut Window, _: &mut Context<Picker<Self>>) {
+        self.selected = index;
+    }
+    fn placeholder_text(&self, _: &mut Window, _: &mut App) -> Arc<str> {
+        ui::t("Select a run or debug configuration").into()
+    }
+    fn update_matches(
+        &mut self,
+        query: String,
+        _: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Task<()> {
+        let mut candidates = vec![StringMatchCandidate::new(0, ui::t("Current File"))];
+        candidates.extend(self.entries.iter().enumerate().map(|(index, pin)| {
+            StringMatchCandidate::new(index + 1, &format!("{} {}", pin.title, pin.detail()))
+        }));
+        cx.spawn(async move |picker, cx| {
+            let matches = fuzzy::match_strings(
+                &candidates,
+                &query,
+                true,
+                true,
+                500,
+                &Default::default(),
+                cx.background_executor().clone(),
+            )
+            .await;
+            picker
+                .update(cx, |picker, cx| {
+                    picker.delegate.matches = matches;
+                    picker.delegate.selected = 0;
+                    cx.notify();
+                })
+                .log_err();
+        })
+    }
+    fn confirm(&mut self, _: bool, _: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let Some(hit) = self.matches.get(self.selected) else {
+            return;
+        };
+        let pin = hit
+            .candidate_id
+            .checked_sub(1)
+            .and_then(|index| self.entries.get(index))
+            .cloned();
+        self.toolbar
+            .update(cx, |bar, cx| bar.select(pin, cx))
+            .log_err();
+        cx.emit(DismissEvent);
+    }
+    fn dismissed(&mut self, _: &mut Window, cx: &mut Context<Picker<Self>>) {
+        cx.emit(DismissEvent);
+    }
+    fn render_match(
+        &self,
+        index: usize,
+        selected: bool,
+        _: &mut Window,
+        _: &mut Context<Picker<Self>>,
+    ) -> Option<ListItem> {
+        let hit = self.matches.get(index)?;
+        let pin = hit
+            .candidate_id
+            .checked_sub(1)
+            .and_then(|index| self.entries.get(index));
+        let (title, icon) = match pin {
+            Some(pin) => (
+                pin.title.clone(),
+                if pin.debug() {
+                    IconName::Debug
+                } else {
+                    IconName::PlayOutlined
+                },
+            ),
+            None => (ui::t("Current File").into(), IconName::File),
+        };
+        Some(
+            ListItem::new(("run-configuration", index))
+                .inset(true)
+                .toggle_state(selected)
+                .spacing(ListItemSpacing::Sparse)
+                .start_slot(Icon::new(icon).color(Color::Muted))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .w_full()
+                        .gap_2()
+                        .justify_between()
+                        .child(Label::new(title).truncate())
+                        .when_some(pin, |row, pin| {
+                            row.child(
+                                Label::new(pin.detail())
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                        }),
+                ),
+        )
+    }
+}
+
+pub(crate) struct RunToolbar {
+    workspace: WeakEntity<Workspace>,
+    debugger: WeakEntity<DebugPanel>,
+    selected: Option<Pin>,
+    pending: Option<Task<()>>,
+}
+
+impl RunToolbar {
+    pub(crate) fn install(
+        workspace: &mut Workspace,
+        panel: &Entity<DebugPanel>,
+        cx: &mut Context<Workspace>,
+    ) -> Entity<Self> {
+        let owner = cx.weak_entity();
+        let debugger = panel.downgrade();
+        let workspace_handle = cx.entity();
+        let toolbar = cx.new(|cx| {
+            cx.observe(&workspace_handle, |_, _, cx| cx.notify())
+                .detach();
+            cx.observe(panel, |_, _, cx| cx.notify()).detach();
+            Self {
+                workspace: owner,
+                debugger,
+                selected: None,
+                pending: None,
+            }
+        });
+        let handle = toolbar.downgrade();
+        workspace.register_action(move |_, _: &SelectRunConfiguration, window, cx| {
+            handle
+                .update(cx, |bar, cx| bar.resolve(None, window, cx))
+                .log_err();
+        });
+        let handle = toolbar.downgrade();
+        workspace.register_action(move |_, _: &RunSelectedConfiguration, window, cx| {
+            let handle = handle.clone();
+            window.defer(cx, move |window, cx| {
+                handle.update(cx, |bar, cx| bar.start(window, cx)).log_err();
+            });
+        });
+        let handle = toolbar.downgrade();
+        workspace.register_action(move |_, _: &ClearRunConfiguration, _, cx| {
+            handle.update(cx, |bar, cx| bar.select(None, cx)).log_err();
+        });
+        toolbar
+    }
+
+    fn select(&mut self, pin: Option<Pin>, cx: &mut Context<Self>) {
+        self.pending = None;
+        self.selected = pin;
+        cx.notify();
+    }
+
+    fn resolve(&mut self, selected: Option<Pin>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            return;
+        }
+        let owner = self.workspace.clone();
+        let handle = cx.weak_entity();
+        self.pending = Some(cx.spawn_in(window, async move |toolbar, cx| {
+            let Ok(request) = cx.update(|window, cx| Catalog::load(owner.clone(), window, cx))
+            else {
+                return;
+            };
+            let catalog = request.await;
+            toolbar
+                .update(cx, |toolbar, cx| {
+                    toolbar.pending = None;
+                    cx.notify();
+                })
+                .log_err();
+            owner
+                .update_in(cx, |workspace, window, cx| {
+                    let Ok(catalog) = catalog else {
+                        Self::unavailable(workspace, cx);
+                        return;
+                    };
+                    if !catalog.current(workspace, &owner, cx)
+                        || workspace.has_active_modal(window, cx)
+                    {
+                        Self::unavailable(workspace, cx);
+                        return;
+                    }
+                    if let Some(pin) = selected {
+                        let Some(target) = unique(catalog.targets, &pin) else {
+                            Self::unavailable(workspace, cx);
+                            return;
+                        };
+                        match (&pin.identity, target.task) {
+                            (Identity::Task(..), Some(task)) => workspace
+                                .schedule_resolved_task(pin.source, task, false, window, cx),
+                            (Identity::Debug(scenario, _), None) => {
+                                let Some(context) = catalog.contexts.active_context() else {
+                                    Self::unavailable(workspace, cx);
+                                    return;
+                                };
+                                let buffer = catalog
+                                    .contexts
+                                    .location()
+                                    .map(|location| location.buffer.clone());
+                                workspace.start_debug_session(
+                                    scenario.as_ref().clone(),
+                                    context.clone().into(),
+                                    buffer,
+                                    Some(pin.tree),
+                                    window,
+                                    cx,
+                                );
+                            }
+                            _ => Self::unavailable(workspace, cx),
+                        }
+                    } else {
+                        let entries = catalog
+                            .targets
+                            .into_iter()
+                            .map(|target| target.pin)
+                            .collect();
+                        workspace.toggle_modal(window, cx, |window, cx| {
+                            Picker::uniform_list(
+                                Selector {
+                                    toolbar: handle,
+                                    entries,
+                                    matches: Vec::new(),
+                                    selected: 0,
+                                },
+                                window,
+                                cx,
+                            )
+                        });
+                    }
+                })
+                .log_err();
+        }));
+        cx.notify();
+    }
+
+    fn unavailable(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+        workspace.show_toast(Toast::new(NotificationId::unique::<Self>(),
+            ui::t("Run target unavailable. Select a trusted project file and choose the configuration again.")), cx);
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pin) = self.selected.clone() {
+            self.resolve(Some(pin), window, cx);
+        } else {
+            self.open(NewProcessMode::Task, window, cx);
+        }
+    }
+
+    fn open(&self, mode: NewProcessMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                if current_workspace(workspace, &self.workspace, cx) {
+                    NewProcessModal::show(workspace, window, mode, None, cx);
+                }
+            })
+            .log_err();
+    }
+}
+
+impl RunToolbar {
+    fn stop(&self, id: u64, restart: Option<Pin>, cx: &mut Context<Self>) {
+        let handle = cx.weak_entity();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                if !current_workspace(workspace, &self.workspace, cx) {
+                    return;
+                }
+                let stopped = if let Some(target) = restart {
+                    workspace.stop_running_task_then(id, cx, move |_, window, cx| {
+                        window.defer(cx, move |window, cx| {
+                            handle
+                                .update(cx, |bar, cx| {
+                                    if bar.selected.as_ref() == Some(&target)
+                                        && bar.pending.is_none()
+                                    {
+                                        bar.start(window, cx);
+                                    }
+                                })
+                                .log_err();
+                        });
+                    })
+                } else {
+                    workspace.stop_running_task(id, cx)
+                };
+                if !stopped {
+                    Self::unavailable(workspace, cx);
+                }
+            })
+            .log_err();
+    }
+}
+
+fn button(id: &'static str, label: &'static str, icon: IconName, color: Color) -> IconButton {
+    IconButton::new(id, icon)
+        .aria_label(label)
+        .tab_index(0isize)
+        .icon_size(IconSize::Small)
+        .icon_color(color)
+        .tooltip(Tooltip::text(label))
+}
+
+impl Render for RunToolbar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return div().into_any_element();
+        };
+        let owner = workspace.read(cx);
+        if !owner.project().read(cx).is_local() || owner.project().read(cx).is_shared() {
+            return div().into_any_element();
+        }
+        let running = owner.running_task(cx);
+        let session = self
+            .debugger
+            .upgrade()
+            .and_then(|panel| panel.read(cx).active_session())
+            .filter(|session| !session.read(cx).session(cx).read(cx).is_terminated());
+        let pinned_debug = self.selected.as_ref().is_some_and(Pin::debug);
+        let selected_task = self.selected.as_ref().and_then(|pin| match &pin.identity {
+            Identity::Task(task, _) => Some(task),
+            _ => None,
+        });
+        let busy = self.pending.is_some();
+        let width = window.viewport_size().width / window.rem_size().max(px(14.));
+        let wide = width >= 78.;
+        let narrow = width < 52.;
+        let label = self
+            .selected
+            .as_ref()
+            .map(|pin| pin.title.clone())
+            .unwrap_or_else(|| ui::t("Current File").into());
+        let running_selected = running
+            .as_ref()
+            .is_some_and(|run| selected_task == Some(&run.id));
+        let trigger = ButtonLike::new("choose-run-configuration")
+            .tab_index(0isize)
+            .aria_label(ui::t("Select Run Configuration"))
+            .disabled(busy)
+            .child(
+                Icon::new(if self.selected.is_some() {
+                    IconName::Pin
+                } else {
+                    IconName::FileTextOutlined
+                })
+                .size(IconSize::Small)
+                .color(Color::Muted),
+            )
+            .when(wide, |button| {
+                button.child(
+                    div()
+                        .max_w(rems(11.))
+                        .min_w_0()
+                        .child(Label::new(label.clone()).size(LabelSize::Small).truncate()),
+                )
+            })
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .tooltip(Tooltip::text(if wide {
+                ui::t("Select Run Configuration").into()
+            } else {
+                label
+            }))
+            .on_click(cx.listener(|bar, _, window, cx| bar.resolve(None, window, cx)));
+        let mut row = h_flex().flex_none().gap_0p5().child(trigger);
+        if !pinned_debug && !running_selected {
+            row = row.child(
+                button(
+                    "launch-configuration",
+                    ui::t("Run"),
+                    IconName::PlayFilled,
+                    Color::Success,
+                )
+                .disabled(busy)
+                .on_click(cx.listener(|bar, _, window, cx| bar.start(window, cx))),
+            );
+        }
+        if session.is_none() && (pinned_debug || !narrow) {
+            row = row.child(
+                button(
+                    "debug-configuration",
+                    if pinned_debug {
+                        ui::t("Debug")
+                    } else {
+                        ui::t("Choose Debug Configuration")
+                    },
+                    IconName::Debug,
+                    Color::Success,
+                )
+                .disabled(busy)
+                .on_click(cx.listener(move |bar, _, window, cx| {
+                    if pinned_debug {
+                        bar.start(window, cx)
+                    } else {
+                        bar.open(NewProcessMode::Debug, window, cx)
+                    }
+                })),
+            );
+        }
+        if let Some(session) = session {
+            let state = session.read(cx).running_state().clone();
+            let attached = state.read(cx).session().read(cx).is_attached();
+            let handle = state.downgrade();
+            if !attached && !narrow {
+                row = row.child(
+                    button(
+                        "restart-debug-session",
+                        ui::t("Restart"),
+                        IconName::RotateCcw,
+                        Color::Success,
+                    )
+                    .on_click(move |_, _, cx| {
+                        handle
+                            .update(cx, |state, cx| {
+                                if !state.session().read(cx).is_terminated() {
+                                    state.restart_session(cx);
+                                }
+                            })
+                            .log_err();
+                    }),
+                );
+            }
+            let handle = state.downgrade();
+            row = row.child(
+                button(
+                    "stop-debug-session",
+                    if attached {
+                        ui::t("Detach")
+                    } else {
+                        ui::t("Stop Debugging")
+                    },
+                    if attached {
+                        IconName::DebugDetach
+                    } else {
+                        IconName::Stop
+                    },
+                    Color::Error,
+                )
+                .on_click(move |_, _, cx| {
+                    handle
+                        .update(cx, |state, cx| {
+                            if state.session().read(cx).is_terminated() {
+                                return;
+                            }
+                            if attached {
+                                state.detach_client(cx);
+                            } else {
+                                state.stop_thread(cx);
+                            }
+                        })
+                        .log_err();
+                }),
+            );
+        }
+        if let Some(run) = running {
+            let id = run.run_id;
+            if let Some(pin) = self.selected.clone().filter(|_| running_selected) {
+                row = row.child(
+                    button(
+                        "restart-task",
+                        ui::t("Restart"),
+                        IconName::RotateCcw,
+                        Color::Success,
+                    )
+                    .disabled(busy || !run.can_stop || run.stopping)
+                    .on_click(
+                        cx.listener(move |bar, _, _, cx| bar.stop(id, Some(pin.clone()), cx)),
+                    ),
+                );
+            }
+            let label = format!("{} · {}", ui::t("Stop Task"), run.label);
+            row = row.child(
+                button(
+                    "stop-task",
+                    ui::t("Stop Task"),
+                    IconName::Stop,
+                    Color::Error,
+                )
+                .disabled(!run.can_stop || run.stopping)
+                .aria_label(label.clone())
+                .tooltip(Tooltip::text(label))
+                .on_click(cx.listener(move |bar, _, _, cx| bar.stop(id, None, cx))),
+            );
+        }
+        row.into_any_element()
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub fn run_configuration_ready(workspace: &Workspace, cx: &App) -> bool {
+    workspace
+        .active_modal::<Picker<Selector>>(cx)
+        .is_some_and(|picker| picker.read(cx).delegate.matches.len() > 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use task::{TaskContext, TaskTemplate};
+    fn task(root: usize, command: &str) -> Candidate {
+        let tree = WorktreeId::from_usize(root);
+        let source = TaskSourceKind::Worktree {
+            id: tree,
+            directory_in_worktree: util::rel_path::RelPath::empty().into(),
+            id_base: "tasks".into(),
+        };
+        let template = TaskTemplate {
+            label: "Shop".into(),
+            command: command.into(),
+            ..Default::default()
+        };
+        let task = template
+            .resolve_task(&source.to_id_base(), &TaskContext::default())
+            .expect("valid command");
+        Candidate {
+            pin: Pin {
+                title: "Shop".into(),
+                tree,
+                source,
+                identity: Identity::Task(task.id.clone(), task.resolved.cwd.clone()),
+            },
+            task: Some(task),
+        }
+    }
+
+    #[test]
+    fn run_toolbar_rejects_ambiguous_moved_and_replaced_targets() {
+        let expected = task(1, "first").pin;
+        assert!(unique(vec![task(2, "first"), task(1, "second")], &expected).is_none());
+        assert!(unique(vec![task(1, "first"), task(1, "first")], &expected).is_none());
+        let resolved =
+            unique(vec![task(2, "first"), task(1, "first")], &expected).expect("matching project");
+        assert_eq!(
+            resolved.task.expect("task").resolved.command.as_deref(),
+            Some("first")
+        );
+    }
+}

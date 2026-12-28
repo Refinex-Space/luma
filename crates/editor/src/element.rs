@@ -787,6 +787,13 @@ impl EditorElement {
             register_action(editor, window, Editor::kill_ring_yank);
             register_action(editor, window, Editor::paste);
             register_action(editor, window, Editor::undo);
+            register_action(
+                editor,
+                window,
+                |editor, _: &crate::actions::ShowLocalHistory, window, cx| {
+                    crate::local_history::show(editor, window, cx);
+                },
+            );
             register_action(editor, window, Editor::redo);
             register_action(editor, window, Editor::toggle_comments);
             register_action(editor, window, Editor::toggle_block_comments);

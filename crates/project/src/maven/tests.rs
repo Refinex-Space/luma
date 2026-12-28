@@ -82,6 +82,29 @@ use gpui::{BorrowAppContext as _, TestAppContext};
 use serde_json::json;
 use settings::SettingsStore;
 
+#[test]
+fn test_run_status_cannot_invalidate_its_own_generated_sources() {
+    let mut root = MavenProject::new(
+        PathBuf::from("orders"),
+        WorktreeId::from_usize(1),
+        &Default::default(),
+    );
+    root.status = MavenStatus::Ready;
+    let ready = root.processing_inputs();
+    root.status = MavenStatus::Running("surefire:test".into());
+    assert_eq!(root.processing_inputs(), ready);
+    root.status = MavenStatus::Succeeded;
+    assert_eq!(root.processing_inputs(), ready);
+    root.stale = true;
+    assert_ne!(root.processing_inputs(), ready);
+    root.stale = false;
+    root.revision += 1;
+    assert_ne!(root.processing_inputs(), ready);
+    let current = root.processing_inputs();
+    root.status = MavenStatus::Restricted;
+    assert_ne!(root.processing_inputs(), current);
+}
+
 async fn workspace(
     root: &Path,
     config: serde_json::Value,

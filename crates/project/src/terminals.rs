@@ -11,7 +11,7 @@ use settings::{Settings, SettingsLocation};
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 use task::{Shell, ShellBuilder, ShellKind, SpawnInTerminal};
@@ -88,9 +88,22 @@ impl Project {
 
     pub fn create_terminal_task(
         &mut self,
-        mut spawn_task: SpawnInTerminal,
+        spawn_task: SpawnInTerminal,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
+        self.create_guarded_terminal_task(spawn_task, Arc::default(), |_, _| Ok(()), cx)
+    }
+
+    pub fn create_guarded_terminal_task(
+        &mut self,
+        mut spawn_task: SpawnInTerminal,
+        revoked: Arc<AtomicBool>,
+        check: impl Fn(&Project, &mut gpui::App) -> Result<()> + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Terminal>>> {
+        if let Err(error) = check(self, cx) {
+            return Task::ready(Err(error));
+        }
         let is_via_remote = self.remote_client.is_some();
         let java_binding = self.java_task_binding(&spawn_task, cx);
 
@@ -118,7 +131,7 @@ impl Project {
         let settings = TerminalSettings::get(settings_location, cx).clone();
         let detect_venv = settings.detect_venv.as_option().is_some();
 
-        let terminal_mode = TerminalMode::task(spawn_task.clone());
+        let terminal_mode = TerminalMode::guarded_task(spawn_task.clone(), revoked);
 
         let local_path = if is_via_remote { None } else { path.clone() };
         let remote_client = self.remote_client.clone();
@@ -215,7 +228,8 @@ impl Project {
                 None
             };
             let builder = project
-                .update(cx, move |project, cx| {
+                .update(cx, |project, cx| {
+                    check(project, cx)?;
                     if let Some((binding, jdk)) = java {
                         project.check_java_binding(&spawn_task, &binding, cx)?;
                         binding.apply(&jdk, &mut spawn_task, &mut env)?;
@@ -321,6 +335,9 @@ impl Project {
                 })??
                 .await?;
             project.update(cx, move |this, cx| {
+                // A rejected builder still owns its new child. Dropping it here
+                // tears down that launch before a terminal is exposed to the UI.
+                check(this, cx)?;
                 let terminal_handle = cx.new(|cx| builder.subscribe(cx));
 
                 this.terminals
@@ -341,8 +358,8 @@ impl Project {
                 })
                 .detach();
 
-                terminal_handle
-            })
+                anyhow::Ok(terminal_handle)
+            })?
         })
     }
 
@@ -813,6 +830,42 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use pretty_assertions::assert_eq;
+
+    #[gpui::test]
+    async fn task_launch_rechecks_access_after_environment_lookup(cx: &mut TestAppContext) {
+        let root = Path::new(util::path!("/guarded-task"));
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(root, serde_json::json!({})).await;
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let project = Project::test(fs, [root], cx).await;
+        let checks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let launch = project.update(cx, |project, cx| {
+            let checks = checks.clone();
+            project.create_guarded_terminal_task(
+                SpawnInTerminal {
+                    command: Some("echo".into()),
+                    cwd: Some(root.to_owned()),
+                    ..Default::default()
+                },
+                Arc::default(),
+                move |_, _| {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 1 {
+                        Ok(())
+                    } else {
+                        anyhow::bail!("launch revoked")
+                    }
+                },
+                cx,
+            )
+        });
+        let error = launch.await.err().expect("must not create a terminal");
+        assert_eq!(error.to_string(), "launch revoked");
+        assert_eq!(checks.get(), 2);
+    }
 
     #[gpui::test]
     async fn java_runtime_tasks_are_scoped_and_recheck_trust(cx: &mut TestAppContext) {

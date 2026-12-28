@@ -1058,6 +1058,7 @@ Trash	移到废纸篓
 TrashUntrackedFiles	将未跟踪文件移到废纸篓
 Uncommit	撤销提交
 Undo	撤销
+ShowLocalHistory	显示本地历史记录
 UndoLastReject	撤销上次拒绝
 UndoSelection	撤销选择
 Unfold	展开
@@ -1178,6 +1179,7 @@ ShowAnnotationProcessing	查看注解处理和生成代码
 ShowPersistence	查看 Java 持久化映射
 GoToPersistenceMapping	跳转到持久化映射
 FindUsages	查找用法
+AnalyzeSymbolImpact	分析影响和关联测试
 ShowSupertypes	查看父类型
 ShowSubtypes	查看子类型
 ToggleUsages	切换用法面板
@@ -1242,5 +1244,11 @@ FindSymbol	查找符号
 FindText	查找文本
 ToggleFindPanel	切换查找工具窗口
 NewReplaceInDirectory	在文件夹中替换
+SelectRunConfiguration	选择运行配置
+RunSelectedConfiguration	运行选定配置
+ClearRunConfiguration	取消固定运行配置
+StructuralSearch	结构化搜索
+StructuralReplace	结构化替换
+TraceSymbolOrigins	追踪符号来源
 ShowValueSources	查看值来源
 ShowValueSinks	查看值去向

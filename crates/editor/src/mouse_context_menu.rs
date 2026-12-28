@@ -366,6 +366,17 @@ impl Editor {
                     .language()
                     .is_some_and(|language| language.name() == "Java")
         });
+        let origins = rendered.is_none()
+            && window.is_action_available(&crate::actions::TraceSymbolOrigins, cx)
+            && singleton
+                .as_ref()
+                .and_then(|buffer| buffer.read(cx).language())
+                .is_some_and(|language| {
+                    matches!(
+                        language.name().as_ref(),
+                        "Rust" | "Java" | "TypeScript" | "TSX" | "JavaScript"
+                    )
+                });
         let value_flow = rendered.is_none()
             && window.is_action_available(&crate::actions::ShowValueSources, cx)
             && singleton
@@ -378,6 +389,9 @@ impl Editor {
                             "Java" | "Rust" | "TypeScript" | "TSX"
                         )
                 });
+        let local_history = window.is_action_available(&crate::actions::ShowLocalHistory, cx);
+        let analyze_impact =
+            is_java && window.is_action_available(&crate::actions::AnalyzeSymbolImpact, cx);
         let gradle_file = rendered.is_none()
             && window.is_action_available(&crate::actions::ShowGradleProjects, cx)
             && singleton.as_ref().is_some_and(|buffer| {
@@ -527,6 +541,14 @@ impl Editor {
                     false,
                 );
             }
+            if origins {
+                menu = source_action(
+                    menu,
+                    ui::t("Trace Symbol Origins"),
+                    Box::new(crate::actions::TraceSymbolOrigins),
+                    false,
+                );
+            }
             if rendered.is_none()
                 && !read_only
                 && let Some(file) = singleton.as_ref().and_then(|buffer| buffer.read(cx).file())
@@ -565,6 +587,14 @@ impl Editor {
             }
             if is_java && rendered.is_none() {
                 menu = action(menu, ui::t("Find Java Usages"), Box::new(FindUsages), false);
+                if analyze_impact {
+                    menu = action(
+                        menu,
+                        ui::t("Analyze Impact and Related Tests"),
+                        Box::new(crate::actions::AnalyzeSymbolImpact),
+                        false,
+                    );
+                }
                 menu = action(
                     menu,
                     ui::t("Java Refactoring"),
@@ -684,6 +714,23 @@ impl Editor {
                 }),
                 false,
             );
+            if rendered.is_none()
+                && !read_only
+                && let Some(file) = singleton.as_ref().and_then(|buffer| buffer.read(cx).file())
+                && file.is_local()
+                && !file.is_private()
+                && let Some(project) = self.project().map(|project| project.read(cx))
+                && project.is_local()
+                && !project.is_shared()
+                && local_history
+            {
+                menu = action(
+                    menu,
+                    ui::t("Local History"),
+                    Box::new(crate::actions::ShowLocalHistory),
+                    false,
+                );
+            }
             if !disable_ai && has_selections {
                 menu = action(
                     menu,

@@ -1,5 +1,6 @@
 use super::*;
 use futures::{AsyncRead, AsyncReadExt as _};
+use project::{java_project::JavaSemanticState, maven::test_run::TestOutcome};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -95,7 +96,7 @@ async fn run(mut owner: Running, limit: usize) -> Result<(Option<i32>, String, S
     ))
 }
 
-fn test_counts(line: &str) -> Option<(String, bool)> {
+fn test_counts(line: &str) -> Option<(String, TestOutcome)> {
     let counts = line.split_once("Tests run: ")?.1;
     let (total, counts) = counts.split_once(", Failures: ")?;
     let (failures, counts) = counts.split_once(", Errors: ")?;
@@ -103,38 +104,87 @@ fn test_counts(line: &str) -> Option<(String, bool)> {
     let total = total.parse::<u32>().ok()?;
     let failures = failures.parse::<u32>().ok()?;
     let errors = errors.parse::<u32>().ok()?;
-    let skipped = skipped
-        .split(|c: char| !c.is_ascii_digit())
-        .next()?
-        .parse::<u32>()
-        .ok()?;
-    let not_run = skipped.checked_add(failures)?.checked_add(errors)?;
-    if total == 0 || skipped == total || not_run > total {
+    let digits = skipped.bytes().take_while(u8::is_ascii_digit).count();
+    let (skipped, tail) = skipped.split_at(digits);
+    if !tail.is_empty() && !tail.starts_with([',', ' ', '\t']) {
         return None;
     }
+    let skipped = skipped.parse::<u32>().ok()?;
+    let not_run = skipped.checked_add(failures)?.checked_add(errors)?;
+    if not_run > total {
+        return None;
+    }
+    let outcome = if failures != 0 || errors != 0 {
+        TestOutcome::Failed
+    } else if total == 0 {
+        TestOutcome::NoTarget
+    } else if skipped == total {
+        TestOutcome::AllSkipped
+    } else {
+        TestOutcome::Passed
+    };
     Some((
         format!("Tests run: {total}, Failures: {failures}, Errors: {errors}, Skipped: {skipped}"),
-        failures == 0 && errors == 0,
+        outcome,
     ))
 }
 
-fn test_report(text: &str, truncated: bool) -> (Option<String>, bool) {
+fn test_report(
+    text: &str,
+    target: &str,
+    exit: Option<i32>,
+    truncated: bool,
+) -> (Option<String>, TestOutcome) {
     let mut summary = None;
-    let mut passed = !truncated;
+    let mut verdict: Option<TestOutcome> = None;
+    let mut matched = false;
+    let mut mismatch = false;
     // Surefire may print both per-class and module totals. Summing them would
     // double count, and a later module cannot clear an earlier failure.
-    for line in text.lines().filter(|line| line.contains("Tests run: ")) {
-        if let Some((counts, success)) = test_counts(line) {
-            if !success || passed || summary.is_none() {
+    for line in text.lines() {
+        let counts = line.contains("Tests run: ");
+        let class = if counts {
+            line.rsplit_once(" - in ")
+                .or_else(|| line.rsplit_once(" -- in "))
+                .map(|(_, class)| class)
+        } else {
+            line.strip_prefix("[INFO] Running ")
+                .or_else(|| line.strip_prefix("Running "))
+        };
+        if let Some(class) = class {
+            let class = class.trim().split('$').next().unwrap_or_default();
+            if class == target {
+                matched = true;
+            } else {
+                mismatch = true;
+            }
+        }
+        if !counts {
+            continue;
+        }
+        let next = if let Some((counts, outcome)) = test_counts(line) {
+            if verdict != Some(TestOutcome::Failed) {
                 summary = Some(counts);
             }
-            passed &= success;
+            outcome
         } else {
-            passed = false;
-        }
+            TestOutcome::MissingReport
+        };
+        verdict = Some(verdict.map_or(next, |previous| previous.merge(next)));
     }
-    passed &= summary.is_some();
-    (summary, passed)
+    let mut outcome = verdict.unwrap_or(TestOutcome::MissingReport);
+    if mismatch || (!matched && outcome == TestOutcome::Passed) {
+        outcome = outcome.merge(TestOutcome::MissingReport);
+    }
+    if truncated {
+        outcome = outcome.merge(TestOutcome::Truncated);
+    }
+    outcome = match exit {
+        Some(0) => outcome,
+        Some(_) => TestOutcome::Failed,
+        None => outcome.merge(TestOutcome::Cancelled),
+    };
+    (summary, outcome)
 }
 
 fn valid_test(name: &str) -> bool {
@@ -155,9 +205,49 @@ pub(super) struct Job {
     args: Vec<String>,
     inputs: Vec<Stamp>,
     action: String,
+    test: Option<TestTarget>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct TestTarget {
+    path: ProjectPath,
+    descriptors: Vec<ProjectPath>,
+    class: String,
+    source_revision: u64,
+    version: JavaSemanticState,
+}
+
+impl TestTarget {
+    pub(super) fn capture(project: &Project, path: ProjectPath, class: String) -> Self {
+        Self {
+            source_revision: project.java_source_revision(path.worktree_id),
+            version: project.java_semantic_state(path.worktree_id, None),
+            descriptors: Vec::new(),
+            path,
+            class,
+        }
+    }
+
+    pub(super) fn verify(&self, project: &Project, cx: &App) -> Result<()> {
+        let tree = self.path.worktree_id;
+        ensure!(
+            project.java_source_revision(tree) == self.source_revision
+                && project.java_semantic_state(tree, None) == self.version,
+            "stale"
+        );
+        check_path(project, &self.path, false, cx)?;
+        for descriptor in &self.descriptors {
+            check_path(project, descriptor, false, cx)?;
+        }
+        Ok(())
+    }
 }
 
 impl Job {
+    pub(super) fn proof(&self) -> Option<semantic::Proof> {
+        self.test.clone().map(semantic::Proof::Test)
+    }
+
     pub(super) fn new(
         project: &Project,
         source: &Document,
@@ -170,6 +260,7 @@ impl Job {
             .context("stale")?;
         let tree = tree.read(cx);
         let mut inputs = Vec::new();
+        let mut test = None;
         let (name, args) = if root.join("pom.xml").is_file() {
             let mut args = vec!["-o".into(), "-B".into(), "-Dstyle.color=never".into()];
             let mut found = 0;
@@ -189,6 +280,7 @@ impl Job {
             } else {
                 "compile".into()
             });
+            let mut descriptors = Vec::new();
             for entry in tree.files(false, 0) {
                 let relative = entry.path.as_unix_str();
                 let candidate = target
@@ -196,6 +288,25 @@ impl Job {
                     .is_some_and(|file| relative.ends_with(file) && relative.contains("src/test/"));
                 if candidate {
                     found += 1;
+                    let selector = request.value.as_deref().context("missing_value")?;
+                    let class = relative
+                        .rsplit_once("src/test/java/")
+                        .and_then(|(_, path)| path.strip_suffix(".java"))
+                        .map(|path| path.replace('/', "."))
+                        .filter(|class| valid_test(class))
+                        .context("ambiguous_target")?;
+                    ensure!(
+                        !selector.contains('.') || selector == class,
+                        "ambiguous_target"
+                    );
+                    test = Some(TestTarget::capture(
+                        project,
+                        ProjectPath {
+                            worktree_id: tree.id(),
+                            path: entry.path.clone(),
+                        },
+                        class,
+                    ));
                 }
                 if candidate || relative == "pom.xml" || relative.ends_with("/pom.xml") {
                     let path = ProjectPath {
@@ -203,11 +314,18 @@ impl Job {
                         path: entry.path.clone(),
                     };
                     check_path(project, &path, false, cx)?;
+                    if !candidate {
+                        descriptors.push(path.clone());
+                    }
                     let absolute = project.absolute_path(&path, cx).context("stale")?;
                     inputs.push(stamp(&absolute)?);
                     ensure!(inputs.len() <= 200, "too_large");
                 }
             }
+            if let Some(target) = &mut test {
+                target.descriptors = descriptors;
+            }
+            ensure!(target.is_none() || found > 0, "no_target");
             ensure!(
                 inputs
                     .iter()
@@ -250,6 +368,7 @@ impl Job {
             args,
             inputs,
             action: request.action.clone(),
+            test,
         })
     }
 
@@ -284,6 +403,7 @@ impl Job {
             self.root == now.root
                 && self.inputs == now.inputs
                 && self.program == now.program
+                && self.test == now.test
                 && self.args == now.args,
             "stale"
         );
@@ -335,11 +455,10 @@ impl Job {
             Err(error) => return Task::ready(Err(error)),
         };
         cx.spawn(async move |_| {
-            let (exit, output, error) = run(task, 256 * 1024).await?;
+            const LIMIT: usize = 256 * 1024;
+            let (exit, output, error) = run(task, LIMIT + 1).await?;
             let text = format!("{output}\n{error}");
-            let truncated = output.len() >= 256 * 1024 || error.len() >= 256 * 1024;
-            let (summary, tests_passed) = test_report(&text, truncated);
-            let passed = self.action != "test" || tests_passed;
+            let truncated = output.len() > LIMIT || error.len() > LIMIT;
             // Only return local stack locations and aggregate counts. Task output
             // may include user code, environment values or the contents of a test.
             let mut sites = BTreeSet::new();
@@ -355,8 +474,20 @@ impl Job {
                     sites.insert((name.to_owned(), row));
                 }
             }
-            Ok(json!({"source":"IDE","savedFilesOnly":true,"exitCode":exit,"success":exit==Some(0) && passed,
-                "tests":summary,"frames":sites,"truncated":truncated}))
+            let mut data = json!({"source":"IDE","savedFilesOnly":true,"exitCode":exit,"success":exit==Some(0),
+                "tests":null,"frames":sites,"truncated":truncated});
+            if let Some(target) = self.test {
+                let (summary, outcome) = test_report(&text, &target.class, exit, truncated);
+                let stale = self.inputs.iter().any(|input| stamp(&input.0).as_ref().ok() != Some(input));
+                data["target"] = json!(target.class);
+                data["sourceRevision"] = json!(target.source_revision);
+                data["projectVersion"] = json!(target.version);
+                data["tests"] = json!(summary);
+                data["outcome"] = json!(outcome);
+                data["stale"] = json!(stale);
+                data["success"] = json!(!stale && outcome == TestOutcome::Passed);
+            }
+            Ok(data)
         })
     }
 }
@@ -427,6 +558,20 @@ pub(super) async fn failure_sites(
             let document = Document::capture(project.read(cx), &buffer, start..start, false, cx)?;
             if document.path == path && document.excerpt(cx).is_ok() {
                 locations.push(document);
+            }
+            Ok(())
+        })?;
+    }
+    if let Some(revision) = data["sourceRevision"].as_u64() {
+        cx.update(|cx| -> Result<()> {
+            let project = session.project(cx)?;
+            let project = project.read(cx);
+            let tree = source.path.worktree_id;
+            if revision != project.java_source_revision(tree)
+                || data["projectVersion"] != json!(project.java_semantic_state(tree, None))
+            {
+                data["stale"] = json!(true);
+                data["success"] = json!(false);
             }
             Ok(())
         })?;
@@ -578,16 +723,27 @@ mod tests {
         let valid = "Tests run: 2, Failures: 0, Errors: 0, Skipped: 0";
         assert_eq!(
             test_counts(&format!("[INFO] {valid}, Time elapsed: sample")),
-            Some((valid.to_string(), true))
+            Some((valid.to_string(), TestOutcome::Passed))
         );
         assert!(matches!(
             test_counts("Tests run: 2, Failures: 1, Errors: 0, Skipped: 0"),
-            Some((_, false))
+            Some((_, TestOutcome::Failed))
         ));
+        for (line, outcome) in [
+            (
+                "Tests run: 0, Failures: 0, Errors: 0, Skipped: 0",
+                TestOutcome::NoTarget,
+            ),
+            (
+                "Tests run: 1, Failures: 0, Errors: 0, Skipped: 1",
+                TestOutcome::AllSkipped,
+            ),
+        ] {
+            assert_eq!(test_counts(line), Some((line.to_owned(), outcome)));
+            assert_eq!(test_report(line, "Demo", Some(0), false).1, outcome);
+        }
         for line in [
             "Tests run: arbitrary content",
-            "Tests run: 0, Failures: 0, Errors: 0, Skipped: 0",
-            "Tests run: 1, Failures: 0, Errors: 0, Skipped: 1",
             "Tests run: 1, Failures: 9, Errors: 0, Skipped: 0",
         ] {
             assert!(test_counts(line).is_none());
@@ -599,12 +755,55 @@ mod tests {
         let success = "Tests run: 1, Failures: 0, Errors: 0, Skipped: 0";
         let mixed = format!("{failed}\n{success}");
         assert_eq!(
-            test_report(&mixed, false),
-            (Some(failed.to_string()), false)
+            test_report(&mixed, "Demo", Some(0), false),
+            (Some(failed.to_string()), TestOutcome::Failed)
         );
-        assert!(!test_report(success, true).1);
-        assert!(!test_report("", false).1);
-        assert!(test_report(success, false).1);
+        assert_eq!(
+            test_report(&mixed, "Demo", None, true).1,
+            TestOutcome::Failed
+        );
+        assert_eq!(
+            test_report("", "Demo", Some(0), false).1,
+            TestOutcome::MissingReport
+        );
+        assert_eq!(
+            test_report(success, "Demo", Some(0), false).1,
+            TestOutcome::MissingReport
+        );
+        let passing = format!(
+            "[INFO] Running Demo\n[INFO] {success}, Time elapsed: 0.1 s -- in Demo\n{success}"
+        );
+        for (exit, truncated, expected) in [
+            (Some(0), false, TestOutcome::Passed),
+            (Some(0), true, TestOutcome::Truncated),
+            (Some(1), false, TestOutcome::Failed),
+            (None, false, TestOutcome::Cancelled),
+        ] {
+            assert_eq!(
+                test_report(&passing, "Demo", exit, truncated),
+                (Some(success.into()), expected)
+            );
+        }
+        assert_eq!(
+            test_report(&passing, "Other", Some(0), false).1,
+            TestOutcome::MissingReport
+        );
+    }
+
+    #[test]
+    fn malformed_count_suffix_cannot_prove_success() {
+        let row = "Tests run: 1, Failures: 0, Errors: 0, Skipped: 0broken";
+        assert!(test_counts(row).is_none());
+        assert_eq!(
+            test_report(
+                &format!("[INFO] Running Demo\n{row}"),
+                "Demo",
+                Some(0),
+                false
+            )
+            .1,
+            TestOutcome::MissingReport
+        );
     }
 
     #[test]

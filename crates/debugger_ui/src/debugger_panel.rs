@@ -58,7 +58,16 @@ register_feature_flag!(DebuggerHistoryFeatureFlag);
 
 const DEBUG_PANEL_KEY: &str = "DebugPanel";
 
+struct DebugLayout {
+    position: DockPosition,
+    visible: bool,
+    panel: Option<String>,
+    focus: Option<gpui::WeakFocusHandle>,
+    _watch: Subscription,
+}
+
 pub struct DebugPanel {
+    layout: Option<DebugLayout>,
     active_session: Option<Entity<DebugSession>>,
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
@@ -101,6 +110,7 @@ impl DebugPanel {
                 });
 
             Self {
+                layout: None,
                 sessions_with_children: Default::default(),
                 active_session: None,
                 focus_handle,
@@ -174,7 +184,9 @@ impl DebugPanel {
                     )
                 });
 
-                workspace.set_debugger_provider(DebuggerProvider(debug_panel.clone()));
+                let toolbar = crate::run_toolbar::RunToolbar::install(workspace, &debug_panel, cx);
+                workspace.set_debugger_provider(DebuggerProvider(debug_panel.clone(), toolbar));
+                cx.notify();
 
                 debug_panel
             })
@@ -474,6 +486,21 @@ impl DebugPanel {
         focus: bool,
         cx: &mut AsyncWindowContext,
     ) -> Result<Entity<DebugSession>> {
+        let prior = this.update_in(cx, |panel, window, cx| {
+            if panel.layout.is_some() || panel.has_live_session(cx) {
+                return None;
+            }
+            let workspace = panel.workspace.upgrade()?;
+            let position = panel.position(window, cx);
+            let dock = workspace.read(cx).dock_at_position(position).clone();
+            let visible = dock.read(cx).is_open();
+            let active = dock
+                .read(cx)
+                .active_panel()
+                .map(|panel| panel.persistent_name().to_owned());
+            let focus = window.focused(cx).map(|focus| focus.downgrade());
+            Some((position, dock, visible, active, focus))
+        })?;
         let debug_session = register_session_inner(&this, session, cx).await?;
 
         let workspace = this.update_in(cx, |this, window, cx| {
@@ -486,7 +513,87 @@ impl DebugPanel {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.focus_panel::<Self>(window, cx);
         })?;
+        if let Some((position, dock, visible, panel, focus)) = prior {
+            this.update_in(cx, |this, window, cx| {
+                let watch = cx.observe(&dock, |this, dock, cx| {
+                    // Once the user changes the destination dock, reopening
+                    // the debugger later must not restore an older layout.
+                    if !dock
+                        .read(cx)
+                        .visible_panel()
+                        .is_some_and(|panel| panel.panel_id() == cx.entity_id())
+                    {
+                        this.layout = None;
+                    }
+                });
+                if this.position(window, cx) == position {
+                    this.layout = Some(DebugLayout {
+                        position,
+                        visible,
+                        panel,
+                        focus,
+                        _watch: watch,
+                    });
+                }
+            })?;
+        }
         Ok(debug_session)
+    }
+
+    fn has_live_session(&self, cx: &App) -> bool {
+        self.sessions_with_children
+            .keys()
+            .any(|session| !session.read(cx).session(cx).read(cx).is_terminated())
+    }
+
+    fn restore_debug_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_live_session(cx) {
+            return;
+        }
+        let Some(layout) = self.layout.take() else {
+            return;
+        };
+        if self.is_zoomed || self.position(window, cx) != layout.position {
+            return;
+        }
+        let panel = cx.weak_entity();
+        // Activating a dock calls back into the currently leased panel.
+        window.defer(cx, move |window, cx| {
+            let Some(panel) = panel.upgrade() else { return };
+            let state = panel.read(cx);
+            if state.has_live_session(cx)
+                || state.is_zoomed
+                || state.position(window, cx) != layout.position
+            {
+                return;
+            }
+            let focus = state.focus_handle.clone();
+            let Some(workspace) = state.workspace.upgrade() else {
+                return;
+            };
+            let dock = workspace.read(cx).dock_at_position(layout.position).clone();
+            if !dock
+                .read(cx)
+                .visible_panel()
+                .is_some_and(|current| current.panel_id() == panel.entity_id())
+            {
+                return;
+            }
+            let restore_focus = focus.contains_focused(window, cx);
+            dock.update(cx, |dock, cx| {
+                if !layout.visible {
+                    dock.set_open(false, window, cx);
+                } else if let Some(name) = layout.panel
+                    && let Some(index) = dock.panel_index_for_persistent_name(&name, cx)
+                {
+                    dock.activate_panel(index, window, cx);
+                }
+            });
+            if restore_focus && let Some(previous) = layout.focus.and_then(|focus| focus.upgrade())
+            {
+                previous.focus(window, cx);
+            }
+        });
     }
 
     pub(crate) fn handle_restart_request(
@@ -499,6 +606,9 @@ impl DebugPanel {
             curr_session = parent_session;
         }
 
+        if !curr_session.update(cx, |session, cx| session.can_restart(cx)) {
+            return;
+        }
         let Some(worktree) = curr_session.read(cx).worktree() else {
             log::error!("Attempted to restart a non-running session");
             return;
@@ -524,6 +634,9 @@ impl DebugPanel {
             });
             cx.spawn_in(window, async move |panel, cx| {
                 stop.await?;
+                if !curr_session.update(cx, |session, cx| session.can_restart(cx)) {
+                    return Ok(());
+                }
                 panel.update_in(cx, |panel, window, cx| {
                     panel.start_session(scenario, context, None, Some(tree), window, cx)
                 })?;
@@ -532,26 +645,33 @@ impl DebugPanel {
             .detach_and_log_err(cx);
             return;
         }
-        let binary = curr_session.read(cx).binary().cloned().unwrap();
+        let Some(binary) = curr_session.read(cx).binary().cloned() else {
+            return;
+        };
         let task_context = curr_session.read(cx).task_context().clone();
 
         let curr_session_id = curr_session.read(cx).session_id();
         self.sessions_with_children
             .retain(|session, _| session.read(cx).session_id(cx) != curr_session_id);
         let task = dap_store_handle.update(cx, |dap_store, cx| {
-            dap_store.shutdown_session(curr_session_id, cx)
+            if dap_store.session_by_id(curr_session_id).is_some() {
+                dap_store.shutdown_session(curr_session_id, cx)
+            } else {
+                Task::ready(Ok(()))
+            }
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            task.await.log_err();
+            task.await?;
+            if !curr_session.update(cx, |session, cx| session.can_restart(cx)) {
+                return Ok(());
+            }
 
-            let (session, task) = dap_store_handle.update(cx, |dap_store, cx| {
-                let session = dap_store.new_session(label, adapter, task_context, None, quirks, cx);
-
-                let task = session.update(cx, |session, cx| {
-                    session.boot(binary, worktree, dap_store_handle.downgrade(), cx)
-                });
-                (session, task)
+            let session = dap_store_handle.update(cx, |dap_store, cx| {
+                dap_store.new_session(label, adapter, task_context, None, quirks, cx)
+            });
+            let task = session.update(cx, |session, cx| {
+                session.boot(binary, worktree, dap_store_handle.downgrade(), cx)
             });
             Self::register_session(this.clone(), session.clone(), true, cx).await?;
 
@@ -600,20 +720,23 @@ impl DebugPanel {
         let task_context = parent_session.read(cx).task_context().clone();
         binary.request_args = request.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (session, task) = dap_store_handle.update(cx, |dap_store, cx| {
-                let session = dap_store.new_session(
+            if !parent_session.update(cx, |session, cx| {
+                !session.is_terminated() && session.can_restart(cx)
+            }) {
+                return Ok(());
+            }
+            let session = dap_store_handle.update(cx, |dap_store, cx| {
+                dap_store.new_session(
                     label,
                     adapter,
                     task_context,
                     Some(parent_session.clone()),
                     quirks,
                     cx,
-                );
-
-                let task = session.update(cx, |session, cx| {
-                    session.boot(binary, worktree, dap_store_handle.downgrade(), cx)
-                });
-                (session, task)
+                )
+            });
+            let task = session.update(cx, |session, cx| {
+                session.boot(binary, worktree, dap_store_handle.downgrade(), cx)
             });
             // Focus child sessions if the parent has never emitted a stopped event;
             // this improves our JavaScript experience, as it always spawns a "main" session that then spawns subsessions.
@@ -960,8 +1083,8 @@ impl DebugPanel {
                                         .icon_size(IconSize::Small)
                                         .on_click(window.listener_for(
                                             running_state,
-                                            |this, _, _window, cx| {
-                                                this.step_in(cx);
+                                            |this, _, window, cx| {
+                                                this.step_into(window, cx);
                                             },
                                         ))
                                         .disabled(thread_status != ThreadStatus::Stopped)
@@ -1217,6 +1340,15 @@ impl DebugPanel {
         cx: &mut Context<Self>,
     ) {
         debug_assert!(self.sessions_with_children.contains_key(&session_item));
+        if let Some(previous) = &self.active_session
+            && previous != &session_item
+        {
+            previous
+                .read(cx)
+                .running_state()
+                .clone()
+                .update(cx, |running, cx| running.cancel_step_into(window, cx));
+        }
         session_item.focus_handle(cx).focus(window, cx);
         session_item.update(cx, |this, cx| {
             this.running_state().update(cx, |this, cx| {
@@ -1595,6 +1727,7 @@ async fn register_session_inner(
             &session,
             window,
             move |this, session, event: &SessionStateEvent, window, cx| match event {
+                SessionStateEvent::Shutdown(_) => this.restore_debug_layout(window, cx),
                 SessionStateEvent::Restart => {
                     this.handle_restart_request(session.clone(), window, cx);
                 }
@@ -1769,6 +1902,9 @@ impl Panel for DebugPanel {
     }
 
     fn set_zoomed(&mut self, zoomed: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_zoomed != zoomed {
+            self.layout = None;
+        }
         self.is_zoomed = zoomed;
         cx.notify();
     }
@@ -2106,9 +2242,13 @@ impl Render for DebugPanel {
     }
 }
 
-struct DebuggerProvider(Entity<DebugPanel>);
+struct DebuggerProvider(Entity<DebugPanel>, Entity<crate::run_toolbar::RunToolbar>);
 
 impl workspace::DebuggerProvider for DebuggerProvider {
+    fn run_toolbar(&self) -> Option<gpui::AnyView> {
+        Some(self.1.clone().into())
+    }
+
     fn start_session(
         &self,
         definition: DebugScenario,

@@ -6,7 +6,9 @@ mod store;
 mod uri;
 pub use uri::parse_java_uri;
 mod usages;
-pub use usages::{JavaSymbol, JavaUsage, JavaUsageKind, JavaUsages};
+pub use usages::{
+    JavaSymbol, JavaUsage, JavaUsageKind, JavaUsageScope, JavaUsageSnippet, JavaUsages,
+};
 
 #[cfg(test)]
 mod tests;
@@ -277,6 +279,48 @@ impl JavaProjectSnapshot {
         self.parents
             .get(directory)
             .map(|(path, origin)| (path.as_path(), *origin))
+    }
+
+    /// Restricts background inspection work to consumers of the changed APIs.
+    /// A partial graph cannot justify excluding any other open source in the tree.
+    pub fn affected_java_sources<'a>(
+        &self,
+        changed: &BTreeSet<PathBuf>,
+        open: impl Iterator<Item = &'a PathBuf>,
+    ) -> BTreeSet<PathBuf> {
+        let mut production = BTreeSet::new();
+        let mut tests = BTreeSet::new();
+        let mut unknown = !self.unresolved.is_empty();
+        for source in changed {
+            match self.source_ownership(source) {
+                Some((module, Some(root))) if root.generated.is_none() => {
+                    if root.test {
+                        tests.insert(module.directory.clone());
+                    } else {
+                        production.insert(module.directory.clone());
+                    }
+                }
+                _ => unknown = true,
+            }
+        }
+        let consumers = self.graph.affected(&production);
+        let test_consumers = self.graph.affected(&tests);
+        open.filter(|path| {
+            if !path.starts_with(self.root.as_ref()) || changed.contains(*path) {
+                return false;
+            }
+            match self.source_ownership(path) {
+                Some((_, Some(root))) if root.generated.is_some() => false,
+                Some((module, Some(root))) => {
+                    unknown
+                        || consumers.contains(&module.directory)
+                        || (root.test && test_consumers.contains(&module.directory))
+                }
+                _ => true,
+            }
+        })
+        .cloned()
+        .collect()
     }
 
     pub fn graph(&self) -> &JavaDependencyGraph {

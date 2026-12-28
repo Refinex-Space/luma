@@ -1,26 +1,27 @@
+mod impact;
+
 use super::{Batch, Fact, Operation, Query, Scope};
+pub(super) use crate::java_project::source::{checked_offset, read_document};
 use crate::{
     Project,
-    java_project::{JavaImportStatus, parse_java_uri},
+    java_project::{JavaSemanticState, parse_java_uri},
     project_settings::ProjectSettings,
 };
 use gpui::{App, AppContext as _, AsyncApp, Context, Task, WeakEntity};
-use language::{point_from_lsp, point_to_lsp};
+use language::point_to_lsp;
 use lsp::{
-    LanguageServer, NumberOrString, OneOf, Position, Range, SymbolKind,
+    LanguageServer, NumberOrString, OneOf, Range, SymbolKind,
     request::{self, Request},
 };
 use serde_json::{Value, json};
 use settings::Settings as _;
 use std::{
-    io::Read as _,
     marker::PhantomData,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
-use text::{Bias, Rope};
-use util::paths::SanitizedPath;
+use text::Rope;
 
 type Outcome<T> = Result<T, &'static str>;
 
@@ -41,19 +42,40 @@ pub(super) fn collect(
         .global_lsp_settings
         .get_request_timeout();
     let fs = project.fs().clone();
+    let impact_revision = matches!(
+        query.operation,
+        Operation::SymbolImpact | Operation::RefactoringImpact
+    )
+    .then(|| project.java_source_revision(scope.tree));
     cx.spawn(async move |project, cx| {
         let session = Session {
             project,
             scope,
+            impact_revision,
             timeout,
             server,
             fs,
         };
-        let result = session.query(&query, cx).await;
+        let mut batch = Batch::default();
+        let result = if impact_revision.is_some() {
+            // Keep confirmed paths even if a later branch exhausts the total budget.
+            let timer = cx.background_executor().timer(Duration::from_secs(8));
+            let result = smol::future::or(session.query(&query, &mut batch, cx), async {
+                timer.await;
+                Err("jdt_impact_timeout")
+            })
+            .await;
+            batch.rows.sort_by_key(|row| row.kind != "related_test");
+            result
+        } else {
+            session.query(&query, &mut batch, cx).await
+        };
         if let Err(reason) = session.current(cx) {
             return Ok(Batch::unavailable(reason));
         }
-        let mut batch = result.unwrap_or_else(Batch::unavailable);
+        if let Err(reason) = result {
+            batch.reasons.insert(reason);
+        }
         if let Some(&reason) = batch.reasons.iter().find(|reason| {
             matches!(
                 **reason,
@@ -73,18 +95,20 @@ fn trusted_server(project: &Project, scope: &Scope, cx: &mut App) -> Outcome<Arc
     if !project.is_local() || project.is_shared() || !scope.allows(&scope.path) {
         return Err("jdt_scope_unavailable");
     }
-    let mut imports = project.java_projects_for_worktree(scope.tree);
-    let (id, state) = imports.next().ok_or("jdt_unavailable")?;
-    if imports.next().is_some() {
-        return Err("jdt_ambiguous");
-    }
-    if state.status() != &JavaImportStatus::Ready
-        || !state
-            .snapshot()
-            .zip(scope.model.as_ref())
-            .is_some_and(|(current, selected)| {
-                Arc::ptr_eq(current, selected) && current.root.as_ref() == scope.root
-            })
+    let version = match project.java_semantic_state(scope.tree, None) {
+        JavaSemanticState::Ready(version) => version,
+        JavaSemanticState::Untracked => return Err("jdt_unavailable"),
+        JavaSemanticState::Ambiguous => return Err("jdt_ambiguous"),
+        _ => return Err("java_import_not_ready"),
+    };
+    let id = version.server;
+    if !project
+        .java_project(scope.tree)
+        .and_then(|state| state.snapshot())
+        .zip(scope.model.as_ref())
+        .is_some_and(|(current, selected)| {
+            Arc::ptr_eq(current, selected) && current.root.as_ref() == scope.root
+        })
     {
         return Err("java_import_not_ready");
     }
@@ -108,6 +132,7 @@ fn trusted_server(project: &Project, scope: &Scope, cx: &mut App) -> Outcome<Arc
 struct Session {
     project: WeakEntity<Project>,
     scope: Scope,
+    impact_revision: Option<u64>,
     server: Arc<LanguageServer>,
     timeout: Duration,
     fs: Arc<dyn fs::Fs>,
@@ -127,6 +152,13 @@ impl Session {
     fn current(&self, cx: &mut AsyncApp) -> Outcome<()> {
         self.project
             .update(cx, |project, cx| {
+                if let Some(revision) = self.impact_revision
+                    && (project.java_source_revision(self.scope.tree) != revision
+                        || !Scope::capture(project, self.scope.files.root_name_str(), cx)
+                            .is_ok_and(|now| now.epoch == self.scope.epoch))
+                {
+                    return Err("jdt_changed");
+                }
                 let current = trusted_server(project, &self.scope, cx)?;
                 if !Arc::ptr_eq(&current, &self.server) {
                     return Err("jdt_changed");
@@ -142,9 +174,11 @@ impl Session {
         cx: &mut AsyncApp,
     ) -> Outcome<Vec<Value>> {
         self.current(cx)?;
-        self.server
-            .request::<Wire<R>>(params, self.timeout)
-            .await
+        let response = self.server.request::<Wire<R>>(params, self.timeout).await;
+        if self.impact_revision.is_some() && matches!(response, util::ConnectionResult::Timeout) {
+            return Err("jdt_impact_timeout");
+        }
+        response
             .into_response()
             .map(Option::unwrap_or_default)
             .map_err(|error| {
@@ -168,6 +202,7 @@ impl Session {
         if !self.scope.allows(path) || !is_java(path) {
             return Err("java_document_unavailable");
         }
+        self.check_impact_path(path, cx)?;
         let snapshot = self
             .project
             .update(cx, |project, cx| {
@@ -204,8 +239,7 @@ impl Session {
             .map_err(|_| "java_document_unavailable")
     }
 
-    async fn query(&self, query: &Query, cx: &mut AsyncApp) -> Outcome<Batch> {
-        let mut batch = Batch::default();
+    async fn query(&self, query: &Query, batch: &mut Batch, cx: &mut AsyncApp) -> Outcome<()> {
         let path = &self.scope.path;
         let capabilities = self.server.capabilities();
         if query.operation == Operation::Symbols {
@@ -233,12 +267,14 @@ impl Session {
             };
             let scope = self.scope.clone();
             let name = name.map(str::to_owned);
-            return Ok(cx
+            *batch = cx
                 .background_spawn(async move {
+                    let mut batch = Batch::default();
                     symbols(&scope, items, method, name.as_deref(), &mut batch);
                     batch
                 })
-                .await);
+                .await;
+            return Ok(());
         }
         if !is_java(path) {
             return Err("java_source_file_required");
@@ -255,10 +291,7 @@ impl Session {
         }
         let mut params = document_params(path)?;
         params["position"] = json!(position);
-        let impact = matches!(
-            query.operation,
-            Operation::SymbolImpact | Operation::RefactoringImpact
-        );
+        let impact = self.impact_revision.is_some();
         let mut definition = None;
         if impact {
             if enabled(capabilities.definition_provider.as_ref()) {
@@ -266,21 +299,27 @@ impl Session {
                     .request::<request::GotoDefinition>(params.clone(), cx)
                     .await;
                 let unique = response.as_ref().is_ok_and(|items| items.len() == 1);
-                let sites = self.sites(response, &mut batch);
-                if unique && let [site] = sites.as_slice() {
-                    definition = Some(site.clone());
-                } else {
-                    batch.reasons.insert("unique_local_definition_unresolved");
-                }
+                let sites = self.sites(response, batch, cx);
                 for site in sites {
+                    if unique {
+                        let document = self.document(&site.path, cx).await?;
+                        if site.identifier(&document).as_deref() != Some(&spelling) {
+                            batch.reasons.insert("jdt_definition_mismatch");
+                            continue;
+                        }
+                        definition = Some(site.clone());
+                    }
                     if !batch.push(site.fact(
                         &self.scope,
                         "definition",
                         &spelling,
                         request::GotoDefinition::METHOD,
                     )) {
-                        return Ok(batch);
+                        return Ok(());
                     }
+                }
+                if definition.is_none() {
+                    batch.reasons.insert("unique_local_definition_unresolved");
                 }
             } else {
                 batch.reasons.insert("jdt_definition_unsupported");
@@ -292,7 +331,7 @@ impl Session {
                 let mut references = params.clone();
                 references["context"] = json!({"includeDeclaration":false});
                 let response = self.request::<request::References>(references, cx).await;
-                for site in self.sites(response, &mut batch) {
+                for site in self.sites(response, batch, cx) {
                     let mut fact = site.fact(
                         &self.scope,
                         "reference",
@@ -301,7 +340,7 @@ impl Session {
                     );
                     fact.related = definition.as_ref().map(Site::location);
                     if !batch.push(fact) {
-                        return Ok(batch);
+                        return Ok(());
                     }
                 }
             } else {
@@ -319,18 +358,18 @@ impl Session {
                 let response = self
                     .request::<request::GotoImplementation>(params.clone(), cx)
                     .await;
-                let sites = self.sites(response, &mut batch);
+                let sites = self.sites(response, batch, cx);
                 if !self
-                    .implementations(sites, &spelling, definition.as_ref(), &mut batch, cx)
+                    .implementations(sites, &spelling, definition.as_ref(), batch, cx)
                     .await
                 {
-                    return Ok(batch);
+                    return Ok(());
                 }
             } else {
                 batch.reasons.insert("jdt_implementations_unsupported");
             }
         }
-        if impact
+        if definition.is_some()
             || matches!(
                 query.operation,
                 Operation::CallHierarchy | Operation::TypeHierarchy
@@ -347,16 +386,19 @@ impl Session {
                 )
             {
                 batch.reasons.insert("jdt_call_hierarchy_unsupported");
-            } else if let Err(reason) = self.hierarchy(params, calls, &mut batch, cx).await {
+            } else if let Err(reason) = self
+                .hierarchy(params, calls, definition.as_ref(), batch, cx)
+                .await
+            {
                 batch.reasons.insert(reason);
             }
         }
         if query.operation == Operation::RefactoringImpact
             && let Some(site) = definition
         {
-            refactoring_steps(&self.scope, &site, &mut batch);
+            refactoring_steps(&self.scope, &site, batch);
         }
-        Ok(batch)
+        Ok(())
     }
 }
 
@@ -372,46 +414,6 @@ fn is_java(path: &Path) -> bool {
 fn document_params(path: &Path) -> Outcome<Value> {
     let uri = lsp::Uri::from_file_path(path).map_err(|_| "invalid_java_uri")?;
     Ok(json!({"textDocument":{"uri":uri}}))
-}
-
-pub(super) async fn read_document(path: &Path, fs: &Arc<dyn fs::Fs>) -> anyhow::Result<Rope> {
-    const LIMIT: u64 = 4 * 1024 * 1024;
-    anyhow::ensure!(SanitizedPath::new(&fs.canonicalize(path).await?).as_path() == path);
-    let mut text = String::new();
-    if fs.is_fake() {
-        fs.open_sync(path)
-            .await?
-            .take(LIMIT + 1)
-            .read_to_string(&mut text)?;
-    } else {
-        anyhow::ensure!(path.symlink_metadata()?.is_file());
-        let mut file = std::fs::File::open(path)?;
-        let metadata = file.metadata()?;
-        let actual = fs::FileHandle::current_path(&file, fs)?;
-        anyhow::ensure!(
-            metadata.is_file()
-                && metadata.len() <= LIMIT
-                && SanitizedPath::new(&actual).as_path() == path
-        );
-        (&mut file).take(LIMIT + 1).read_to_string(&mut text)?;
-        anyhow::ensure!(
-            metadata.len() == text.len() as u64
-                && metadata.modified()? == file.metadata()?.modified()?
-        );
-    }
-    anyhow::ensure!(text.len() as u64 <= LIMIT);
-    let text = text
-        .strip_prefix('\u{feff}')
-        .unwrap_or(&text)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-    Ok(Rope::from(text.as_str()))
-}
-
-pub(super) fn checked_offset(text: &Rope, position: Position) -> Option<usize> {
-    let point = point_from_lsp(position);
-    (text.clip_point_utf16(point, Bias::Left) == point.0)
-        .then(|| text.point_utf16_to_offset(point.0))
 }
 
 fn identifier_part(character: char) -> bool {
@@ -623,7 +625,7 @@ fn symbols(
 }
 
 impl Session {
-    fn sites(&self, response: Outcome<Vec<Value>>, batch: &mut Batch) -> Vec<Site> {
+    fn sites(&self, response: Outcome<Vec<Value>>, batch: &mut Batch, cx: &AsyncApp) -> Vec<Site> {
         let items = match response {
             Ok(items) => items,
             Err(reason) => {
@@ -636,7 +638,10 @@ impl Session {
         }
         let mut sites = Vec::new();
         for item in items.into_iter().take(10_000) {
-            match Site::parse(&self.scope, &item) {
+            match Site::parse(&self.scope, &item).and_then(|site| {
+                self.check_impact_path(&site.path, cx)?;
+                Ok(site)
+            }) {
                 Ok(site) => sites.push(site),
                 Err(reason) => {
                     batch.reasons.insert(reason);
@@ -695,11 +700,16 @@ impl Session {
 
     async fn hierarchy(
         &self,
-        params: Value,
+        mut params: Value,
         calls: bool,
+        definition: Option<&Site>,
         batch: &mut Batch,
         cx: &mut AsyncApp,
     ) -> Outcome<()> {
+        if let Some(definition) = definition {
+            params = document_params(&definition.path)?;
+            params["position"] = json!(definition.range.start);
+        }
         let (roots, method, kind) = if calls {
             (
                 self.request::<request::CallHierarchyPrepare>(params, cx)
@@ -725,20 +735,30 @@ impl Session {
             });
         };
         let root = hierarchy_site(&self.scope, item)?;
-        let text = self.document(&root.path, cx).await?;
-        if checked_offset(&text, root.range.start).is_none()
-            || checked_offset(&text, root.range.end).is_none()
-        {
-            return Err("jdt_invalid_range");
-        }
-        let fact = root
-            .fact(&self.scope, kind, symbol_label(item)?, method)
-            .with("symbol_kind", symbol_kind(item)?);
-        if !batch.push(fact) {
-            return Ok(());
+        if let Some(definition) = definition {
+            if *definition != root {
+                return Err("jdt_call_root_mismatch");
+            }
+            self.impact_callers(&root, item, batch, cx).await?;
+        } else {
+            let text = self.document(&root.path, cx).await?;
+            if checked_offset(&text, root.range.start).is_none()
+                || checked_offset(&text, root.range.end).is_none()
+            {
+                return Err("jdt_invalid_range");
+            }
+            let fact = root
+                .fact(&self.scope, kind, symbol_label(item)?, method)
+                .with("symbol_kind", symbol_kind(item)?);
+            if !batch.push(fact) {
+                return Ok(());
+            }
         }
         let params = json!({"item":item});
         for incoming in [true, false] {
+            if incoming && definition.is_some() {
+                continue;
+            }
             let (response, method, kind) = match (calls, incoming) {
                 (true, true) => (
                     self.request::<request::CallHierarchyIncomingCalls>(params.clone(), cx)
@@ -779,6 +799,10 @@ impl Session {
                     &value
                 };
                 let target = match hierarchy_site(&self.scope, other)
+                    .and_then(|site| {
+                        self.check_impact_path(&site.path, cx)?;
+                        Ok(site)
+                    })
                     .and_then(|site| Ok((site, symbol_label(other)?)))
                 {
                     Ok(target) => target,
@@ -1042,7 +1066,7 @@ mod tests {
     use gpui::{Entity, TestAppContext};
     use language::{Buffer, FakeLspAdapter, Language, LanguageConfig, LanguageMatcher};
     use lsp::{
-        FakeLanguageServer,
+        FakeLanguageServer, Position,
         notification::{DidOpenTextDocument, PublishDiagnostics},
     };
     use settings::SettingsStore;
@@ -1144,6 +1168,10 @@ mod tests {
         version: i32,
     }
 
+    const CHARGES: &str = "package shop;\npublic class Charges {\n  public static int total(int price) { return price; }\n  public static int total(int price, int tax) { return price + tax; }\n}\n";
+    const ORDER: &str = "package shop;\npublic class Order {\n  public int amount() { return true ? Charges.total(1) : amount(); }\n  public int amount(int tax) { return Charges.total(1, tax); }\n}\n";
+    const TESTS: &str = "package shop;\nclass OrderTest {\n  @Test void direct() { Charges.total(1); }\n  @Test void indirect() { new Order().amount(); }\n  @Test void other() { new Order().amount(2); }\n}\n";
+
     async fn fixture(cx: &mut TestAppContext) -> Fixture {
         cx.update(|cx| {
             let settings = SettingsStore::test(cx);
@@ -1155,8 +1183,10 @@ mod tests {
         let root = Path::new(path!("/app"));
         fs.insert_tree(
             root,
-            json!({"src": {
+            json!({"spec": {"OrderTest.java": TESTS}, "generated": {"OrderTest.java": TESTS}, "src": {
                 "Api.java": "class Api {\n  private void work() {}\n  String lure = \"work\";\n}\n",
+                "Charges.java": CHARGES,
+                "Order.java": ORDER,
                 "Client.java": "class Client {\n  void run() { api.work(); }\n}\n",
                 "Worker.java": "class Worker {}\n",
                 "Unrelated.java": "class Unrelated { void work() {} }\n",
@@ -1180,7 +1210,11 @@ mod tests {
                             "java.project.listSourcePaths" => json!({"status":true,"data":[{"projectName":"app","path":path!("/app/src")}]}),
                             "java.project.getSettings" => json!({
                                 "org.eclipse.jdt.ls.core.natureIds":["org.eclipse.jdt.core.javanature"],
-                                "org.eclipse.jdt.ls.core.classpathEntries":[{"kind":3,"path":path!("/app/src")}]
+                                "org.eclipse.jdt.ls.core.classpathEntries":[
+                                    {"kind":3,"path":path!("/app/src")},
+                                    {"kind":3,"path":path!("/app/spec"),"attributes":{"test":"true"}},
+                                    {"kind":3,"path":path!("/app/generated"),"attributes":{"test":"true","generated":"true"}}
+                                ]
                             }),
                             other => panic!("unexpected server command {other}"),
                         };
@@ -1227,7 +1261,7 @@ mod tests {
         project.read_with(cx, |project, _| {
             assert_eq!(
                 project.java_project(tree).expect("import").status(),
-                &JavaImportStatus::Ready
+                &crate::java_project::JavaImportStatus::Ready
             )
         });
         Fixture {
@@ -1252,6 +1286,313 @@ mod tests {
             column: Some(15),
             ..Query::new(operation, "app/src/Api.java".into())
         }
+    }
+
+    fn charge_query() -> Query {
+        Query {
+            line: Some(2),
+            column: Some(20),
+            ..Query::new(Operation::SymbolImpact, "app/src/Charges.java".into())
+        }
+    }
+
+    fn method(file: &str, line: u32, name: &str) -> Value {
+        let source = match file {
+            "src/Charges.java" => CHARGES,
+            "src/Order.java" => ORDER,
+            _ => TESTS,
+        };
+        let row = source.lines().nth(line as usize).expect("fixture line");
+        let start = row.find(name).expect("method") as u32;
+        let uri =
+            lsp::Uri::from_file_path(Path::new(path!("/app")).join(file)).expect("fixture URI");
+        json!({"name":format!("{name}()"), "kind":6, "uri":uri,
+            "range":span(line,2,row.len() as u32),
+            "selectionRange":span(line,start,start+name.len() as u32),
+            "data":{"opaque":"not for export"}})
+    }
+
+    fn incoming(file: &str, line: u32, caller: &str, callee: &str) -> Value {
+        let source = if file == "src/Order.java" {
+            ORDER
+        } else {
+            TESTS
+        };
+        let row = source.lines().nth(line as usize).expect("fixture line");
+        let start = row.rfind(callee).expect("call") as u32;
+        json!({"from":method(file,line,caller), "fromRanges":[span(line,start,start+callee.len() as u32)]})
+    }
+
+    fn impact_server(server: &FakeLanguageServer, delayed: bool) {
+        server.set_request_handler::<Wire<request::GotoDefinition>, _, _>(|_, _| async {
+            Ok(Some(vec![
+                json!({"uri":uri("Charges.java"),"range":span(2,20,25)}),
+            ]))
+        });
+        server.set_request_handler::<Wire<request::References>, _, _>(|_, _| async { Ok(None) });
+        server.set_request_handler::<Wire<request::GotoImplementation>, _, _>(|_, _| async {
+            Ok(None)
+        });
+        server.set_request_handler::<Wire<request::CallHierarchyPrepare>, _, _>(|_, _| async {
+            Ok(Some(vec![method("src/Charges.java", 2, "total")]))
+        });
+        server.set_request_handler::<Wire<request::CallHierarchyOutgoingCalls>, _, _>(
+            |_, _| async { Ok(None) },
+        );
+        server.set_request_handler::<Wire<request::CallHierarchyIncomingCalls>, _, _>(
+            move |params, _| async move {
+                let item = &params["item"];
+                assert_eq!(item["data"]["opaque"], "not for export");
+                if item == &method("src/Charges.java", 2, "total") {
+                    let direct = incoming("spec/OrderTest.java", 2, "direct", "total");
+                    let mut invalid = incoming("spec/OrderTest.java", 4, "other", "amount");
+                    invalid["from"]["selectionRange"] = json!(span(4, 101, 106));
+                    return Ok(Some(vec![
+                        direct.clone(),
+                        direct,
+                        incoming("src/Order.java", 2, "amount", "total"),
+                        incoming("generated/OrderTest.java", 2, "direct", "total"),
+                        incoming("src/.Private.java", 2, "direct", "total"),
+                        invalid,
+                    ]));
+                }
+                if delayed {
+                    return futures::future::pending().await;
+                }
+                if item == &method("src/Order.java", 2, "amount") {
+                    return Ok(Some(vec![
+                        incoming("spec/OrderTest.java", 3, "indirect", "amount"),
+                        incoming("src/Order.java", 2, "amount", "amount"),
+                    ]));
+                }
+                assert_ne!(item, &method("src/Order.java", 3, "amount"));
+                Ok(None)
+            },
+        );
+    }
+
+    #[gpui::test]
+    async fn impact_tracks_direct_and_indirect_test_declarations_without_other_overloads(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = fixture(cx).await;
+        impact_server(&fixture.server, false);
+        let result = page(&fixture.project, charge_query(), cx).await;
+        let candidates = result
+            .records
+            .iter()
+            .filter(|row| row.kind == "related_test")
+            .collect::<Vec<_>>();
+        assert_eq!(candidates.len(), 2, "{result:?}");
+        for (row, (name, depth, line)) in candidates
+            .iter()
+            .zip([("direct", "1", 2), ("indirect", "2", 3)])
+        {
+            assert_eq!(row.name, name);
+            assert_eq!(row.site.path, "app/spec/OrderTest.java");
+            assert_eq!(row.site.module.as_deref(), Some("app"));
+            assert_eq!(row.site.range.map(|range| range.start.line), Some(line));
+            assert_eq!(
+                row.related.as_ref().and_then(|site| site.range),
+                Some(span(2, 20, 25))
+            );
+            assert_eq!(row.confidence, "candidate");
+            assert_eq!(row.detail["class"], "shop.OrderTest");
+            assert_eq!(row.detail["scope"], "test");
+            assert_eq!(row.detail["depth"], depth);
+            assert!(row.detail["call_path"].contains("total"));
+            assert_eq!(row.detail["call_path"].contains("amount"), depth == "2");
+        }
+        assert!(!result.complete);
+        for reason in [
+            "dynamic_usages_unresolved",
+            "jdt_call_cycle",
+            "jdt_location_withheld",
+            "java_generated_source_withheld",
+            "jdt_invalid_range",
+        ] {
+            assert!(result.reasons.contains(reason), "{result:?}");
+        }
+        let payload = serde_json::to_string(&result).expect("payload");
+        for forbidden in [".Private", "generated/OrderTest.java", "not for export"] {
+            assert!(!payload.contains(forbidden));
+        }
+        fixture
+            .server
+            .set_request_handler::<Wire<request::CallHierarchyPrepare>, _, _>(|_, _| async {
+                Ok(Some(vec![method("src/Charges.java", 3, "total")]))
+            });
+        let mismatch = page(&fixture.project, charge_query(), cx).await;
+        assert!(mismatch.reasons.contains("jdt_call_root_mismatch"));
+        assert!(
+            !mismatch
+                .records
+                .iter()
+                .any(|row| row.kind == "related_test")
+        );
+    }
+
+    #[gpui::test]
+    async fn impact_jdt_call_site_selections_resolve_to_the_enclosing_declaration(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = fixture(cx).await;
+        impact_server(&fixture.server, false);
+        fixture
+            .server
+            .set_request_handler::<Wire<request::CallHierarchyIncomingCalls>, _, _>(
+                |params, _| async move {
+                    let item = &params["item"];
+                    let mut call = if item["uri"] == json!(uri("Charges.java")) {
+                        incoming("src/Order.java", 2, "amount", "total")
+                    } else if item["uri"] == json!(uri("Order.java")) {
+                        assert_eq!(item["selectionRange"], json!(span(2, 46, 51)));
+                        incoming("spec/OrderTest.java", 3, "indirect", "amount")
+                    } else {
+                        return Ok(None);
+                    };
+                    call["from"]["selectionRange"] = call["fromRanges"][0].clone();
+                    Ok(Some(vec![call]))
+                },
+            );
+        let result = page(
+            &fixture.project,
+            Query {
+                line: Some(2),
+                column: Some(46),
+                ..Query::new(Operation::SymbolImpact, "app/src/Order.java".into())
+            },
+            cx,
+        )
+        .await;
+        let method = result
+            .records
+            .iter()
+            .find(|row| row.kind == "related_test")
+            .expect("indirect test");
+        assert_eq!(method.name, "indirect");
+        assert_eq!(method.site.range, Some(span(3, 13, 21)));
+        assert_eq!(
+            method.detail["call_path"],
+            "OrderTest.indirect → Order.amount → Charges.total"
+        );
+    }
+
+    #[gpui::test]
+    async fn impact_timeout_keeps_verified_paths(cx: &mut TestAppContext) {
+        let fixture = fixture(cx).await;
+        impact_server(&fixture.server, true);
+        let session = ContextSession::new(&fixture.project);
+        let pending = cx.update(|cx| session.query(charge_query(), cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(30));
+        let partial = pending.await.expect("bounded query");
+        assert!(partial.reasons.contains("jdt_impact_timeout"));
+        assert!(
+            partial
+                .records
+                .iter()
+                .any(|row| row.kind == "related_test" && row.name == "direct")
+        );
+    }
+
+    #[gpui::test]
+    async fn impact_rejects_forged_members_and_generated_references_per_branch(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = fixture(cx).await;
+        impact_server(&fixture.server, false);
+        fixture
+            .server
+            .set_request_handler::<Wire<request::References>, _, _>(|_, _| async {
+                let generated = method("generated/OrderTest.java", 2, "direct");
+                Ok(Some(vec![
+                    json!({"uri":generated["uri"],"range":span(2,32,37)}),
+                ]))
+            });
+        fixture
+            .server
+            .set_request_handler::<Wire<request::CallHierarchyIncomingCalls>, _, _>(
+                |params, _| async move {
+                    if params["item"] != method("src/Charges.java", 2, "total") {
+                        return Ok(None);
+                    }
+                    let direct = incoming("spec/OrderTest.java", 2, "direct", "total");
+                    let mut invalid = direct.clone();
+                    invalid["from"]["name"] = json!("spoofed method title");
+                    let mut fake = direct.clone();
+                    fake["from"]["name"] = json!("wrongMethod()");
+                    let mut outside = direct.clone();
+                    outside["from"]["uri"] = json!("file:///outside/OrderTest.java");
+                    Ok(Some(vec![invalid, fake, outside, direct]))
+                },
+            );
+        let result = page(&fixture.project, charge_query(), cx).await;
+        assert!(
+            result
+                .records
+                .iter()
+                .any(|row| row.kind == "related_test" && row.name == "direct")
+        );
+        assert!(!result.records.iter().any(|row| row.name == "wrongMethod" || row.site.path.starts_with("app/generated/")));
+        for reason in [
+            "jdt_symbol_label_withheld",
+            "jdt_method_mismatch",
+            "jdt_nonlocal_or_invalid_uri",
+            "java_generated_source_withheld",
+        ] {
+            assert!(result.reasons.contains(reason), "{result:?}");
+        }
+    }
+
+    #[gpui::test]
+    async fn impact_bounds_duplicate_call_sites_and_keeps_one_candidate(cx: &mut TestAppContext) {
+        let fixture = fixture(cx).await;
+        impact_server(&fixture.server, false);
+        fixture
+            .server
+            .set_request_handler::<Wire<request::CallHierarchyIncomingCalls>, _, _>(|_, _| async {
+                Ok(Some(vec![
+                    incoming(
+                        "spec/OrderTest.java",
+                        2,
+                        "direct",
+                        "total"
+                    );
+                    513
+                ]))
+            });
+        let result = page(&fixture.project, charge_query(), cx).await;
+        assert!(result.reasons.contains("jdt_impact_call_limit"));
+        assert_eq!(
+            result
+                .records
+                .iter()
+                .filter(|row| row.kind == "related_test")
+                .count(),
+            1
+        );
+    }
+
+    #[gpui::test]
+    async fn impact_revocation_discards_an_inflight_partial_result(cx: &mut TestAppContext) {
+        let fixture = fixture(cx).await;
+        impact_server(&fixture.server, true);
+        let session = ContextSession::new(&fixture.project);
+        let pending = cx.update(|cx| session.query(charge_query(), cx));
+        cx.run_until_parked();
+        let (store, tree, trusted) = fixture.project.read_with(cx, |project, cx| {
+            (
+                project.worktree_store().downgrade(),
+                project.worktrees(cx).next().expect("tree").read(cx).id(),
+                TrustedWorktrees::try_get_global(cx).expect("trust"),
+            )
+        });
+        trusted.update(cx, |trust, cx| {
+            trust.restrict(store, [PathTrust::Worktree(tree)].into_iter().collect(), cx)
+        });
+        cx.executor().advance_clock(Duration::from_secs(30));
+        assert!(pending.await.is_err());
     }
 
     #[gpui::test]
@@ -1392,6 +1733,10 @@ mod tests {
             Ok(Some(vec![json!({"uri":uri("Api.java"),"name":"work() : void","kind":6,"range":span(1,2,24),"selectionRange":span(1,15,19),"data":{"opaque":"local-only"}})]))
         });
         server.set_request_handler::<Wire<request::CallHierarchyIncomingCalls>, _, _>(|params, _| async move {
+            if params["item"]["uri"] == json!(uri("Client.java")) {
+                assert_eq!(params["item"]["selectionRange"], json!(span(1,19,23)));
+                return Ok(None);
+            }
             assert_eq!(params["item"]["data"]["opaque"], "local-only");
             Ok(Some(vec![json!({"from":{"uri":uri("Client.java"),"name":"run() : void","kind":6,"range":span(1,2,28),"selectionRange":span(1,19,23)},"fromRanges":[span(1,19,23),span(2,0,1)]})]))
         });

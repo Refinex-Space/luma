@@ -69,6 +69,106 @@ async fn collect_counts(results: &Receiver<SearchResult>) -> (usize, usize) {
 }
 
 #[gpui::test]
+async fn text_search_open_and_regular_open_share_one_eager_document(cx: &mut TestAppContext) {
+    let (fs, project) = test_project(cx).await;
+    project.read_with(cx, |project, _| {
+        project.languages().add(language::rust_lang())
+    });
+    for (name, search_first) in [("first.rs", true), ("second.rs", false)] {
+        let absolute = Path::new(util::path!("/project")).join(name);
+        fs.insert_file(&absolute, b"fn source() {}".to_vec()).await;
+        cx.run_until_parked();
+        let (store, path) = project.read_with(cx, |project, cx| {
+            (
+                project.buffer_store().clone(),
+                project
+                    .find_project_path(&absolute, cx)
+                    .expect("indexed file"),
+            )
+        });
+        let (first, second) = store.update(cx, |store, cx| {
+            let open =
+                |store: &mut crate::buffer_store::BufferStore,
+                 search,
+                 cx: &mut gpui::Context<crate::buffer_store::BufferStore>| {
+                    if search {
+                        store.open_for_text_search(path.clone(), cx)
+                    } else {
+                        store.open_buffer(path.clone(), cx)
+                    }
+                };
+            (
+                open(store, search_first, cx),
+                open(store, !search_first, cx),
+            )
+        });
+        let first = first.await.expect("first client");
+        let second = second.await.expect("second client");
+        cx.run_until_parked();
+        assert_eq!(first, second);
+        first.read_with(cx, |buffer, _| {
+            assert!(!buffer.is_syntax_deferred());
+            assert!(buffer.snapshot().syntax_layers().next().is_some());
+        });
+    }
+}
+
+#[gpui::test]
+async fn delayed_document_keeps_current_text_and_resumes_on_same_path(cx: &mut TestAppContext) {
+    let (fs, project) = test_project(cx).await;
+    let absolute = Path::new(util::path!("/project/later.rs"));
+    fs.insert_file(absolute, b"fn initial() {}".to_vec()).await;
+    cx.run_until_parked();
+    let (store, path) = project.read_with(cx, |project, cx| {
+        project.languages().add(language::rust_lang());
+        (
+            project.buffer_store().clone(),
+            project
+                .find_project_path(absolute, cx)
+                .expect("indexed file"),
+        )
+    });
+    let buffer = store
+        .update(cx, |store, cx| store.open_for_text_search(path.clone(), cx))
+        .await
+        .expect("search");
+    cx.run_until_parked();
+    buffer.update(cx, |buffer, cx| {
+        assert!(buffer.is_syntax_deferred());
+        assert!(buffer.language().is_some());
+        assert!(buffer.snapshot().syntax_layers().next().is_none());
+        buffer.set_text("fn edited() {}", cx);
+        assert!(!buffer.is_parsing());
+    });
+    let opened = project
+        .update(cx, |project, cx| project.open_buffer(path.clone(), cx))
+        .await
+        .expect("open");
+    cx.run_until_parked();
+    assert_eq!(opened, buffer);
+    opened.read_with(cx, |buffer, _| {
+        let snapshot = buffer.snapshot();
+        assert!(!buffer.is_syntax_deferred());
+        assert!(snapshot.syntax_layers().next().is_some());
+        assert_eq!(
+            snapshot
+                .shared_declarations(Path::new("later.rs"))
+                .expect("lookup")
+                .first()
+                .expect("function")
+                .name,
+            "edited"
+        );
+    });
+    let reused = store
+        .update(cx, |store, cx| store.open_for_text_search(path, cx))
+        .await
+        .expect("search again");
+    assert_eq!(reused, opened);
+    assert!(!reused.read_with(cx, |buffer, _| buffer.is_syntax_deferred()));
+}
+
+#[gpui::test]
 async fn candidate_limit_ends_the_search(cx: &mut TestAppContext) {
     let (fs, project) = test_project(cx).await;
     let results = project.update(cx, |project, cx| {
@@ -166,6 +266,7 @@ async fn missing_file_after_candidate_scan_is_not_a_new_buffer(cx: &mut TestAppC
     drop(paths);
     Search::open_buffers(
         buffer_store,
+        false,
         candidates,
         buffers,
         Vec::new(),

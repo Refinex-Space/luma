@@ -3490,6 +3490,7 @@ impl LocalLspStore {
             version,
             snapshot,
             jdt_tags: None,
+            commit_diagnostics: None,
         }]);
         self.buffers_opened_in_servers
             .entry(buffer_id)
@@ -5237,6 +5238,12 @@ struct SyncedServerCapabilities {
         skip_serializing_if = "Option::is_none"
     )]
     text_document_registrations: Option<dynamic_registration::TextDocumentRegistrations>,
+    #[serde(
+        rename = "lumaSymbolOriginsV1",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    symbol_trace_session: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -5279,6 +5286,8 @@ pub struct LspStore {
     diagnostic_summaries:
         HashMap<WorktreeId, HashMap<Arc<RelPath>, HashMap<LanguageServerId, DiagnosticSummary>>>,
     pub lsp_server_capabilities: HashMap<LanguageServerId, lsp::ServerCapabilities>,
+    pub(crate) symbol_trace_session: Option<u64>,
+    pub(crate) remote_trace_sessions: HashMap<LanguageServerId, u64>,
     lsp_server_initial_capabilities: HashMap<LanguageServerId, lsp::ServerCapabilities>,
     lsp_server_text_document_registrations:
         HashMap<LanguageServerId, dynamic_registration::TextDocumentRegistrations>,
@@ -5697,6 +5706,8 @@ impl LspStore {
             nonce: StdRng::from_os_rng().random(),
             diagnostic_summaries: HashMap::default(),
             lsp_server_capabilities: HashMap::default(),
+            symbol_trace_session: None,
+            remote_trace_sessions: HashMap::default(),
             lsp_server_initial_capabilities: HashMap::default(),
             lsp_server_text_document_registrations: HashMap::default(),
             semantic_token_config: SemanticTokenConfig::new(cx),
@@ -5764,6 +5775,8 @@ impl LspStore {
             nonce: StdRng::from_os_rng().random(),
             diagnostic_summaries: HashMap::default(),
             lsp_server_capabilities: HashMap::default(),
+            symbol_trace_session: None,
+            remote_trace_sessions: HashMap::default(),
             lsp_server_initial_capabilities: HashMap::default(),
             lsp_server_text_document_registrations: HashMap::default(),
             semantic_token_config: SemanticTokenConfig::new(cx),
@@ -6781,6 +6794,7 @@ impl LspStore {
             .unwrap_or_default();
         SyncedServerCapabilities {
             server_capabilities: server.capabilities(),
+            symbol_trace_session: self.symbol_trace_session,
             initial_server_capabilities,
             text_document_registrations,
         }
@@ -6839,9 +6853,13 @@ impl LspStore {
         server_id: LanguageServerId,
         capabilities_json: &str,
     ) {
+        self.remote_trace_sessions.remove(&server_id);
         if let Some(capabilities) =
             serde_json::from_str::<SyncedServerCapabilities>(capabilities_json).log_err()
         {
+            if let Some(session) = capabilities.symbol_trace_session.filter(|id| *id != 0) {
+                self.remote_trace_sessions.insert(server_id, session);
+            }
             self.lsp_server_capabilities
                 .insert(server_id, capabilities.server_capabilities);
             match capabilities.initial_server_capabilities {
@@ -10664,6 +10682,7 @@ impl LspStore {
             };
             let previous_snapshot = buffer_snapshots.last_mut()?;
             previous_snapshot.jdt_tags = None;
+            previous_snapshot.commit_diagnostics = None;
 
             // If the line ending differs from what this server was last sent, the LF-normalized
             // rope is byte-identical so `edits_since` yields no diffs. We must resync the whole
@@ -10730,6 +10749,7 @@ impl LspStore {
                 version: next_version,
                 snapshot: next_snapshot.clone(),
                 jdt_tags: None,
+                commit_diagnostics: None,
             });
 
             language_server
@@ -11098,6 +11118,7 @@ impl LspStore {
         downstream_client: AnyProtoClient,
         _: &mut Context<Self>,
     ) {
+        self.symbol_trace_session = None;
         self.downstream_client = Some((downstream_client.clone(), project_id));
 
         for (server_id, status) in &self.language_server_statuses {
@@ -11125,6 +11146,7 @@ impl LspStore {
     }
 
     pub fn disconnected_from_host(&mut self) {
+        self.symbol_trace_session = None;
         self.downstream_client.take();
     }
 
@@ -14926,6 +14948,7 @@ impl LspStore {
                                 version: 0,
                                 snapshot: buffer.text_snapshot(),
                                 jdt_tags: None,
+                commit_diagnostics: None,
                             }]
                         });
 
@@ -15489,6 +15512,7 @@ impl LspStore {
             self.invalidate_java_classes();
         }
         self.lsp_server_capabilities.remove(&for_server);
+        self.remote_trace_sessions.remove(&for_server);
         self.lsp_server_initial_capabilities.remove(&for_server);
         self.lsp_server_text_document_registrations
             .remove(&for_server);
@@ -15504,6 +15528,7 @@ impl LspStore {
                     .and_then(|versions| versions.last_mut())
                 {
                     latest.jdt_tags = None;
+                    latest.commit_diagnostics = None;
                 }
             }
             local.buffer_pull_diagnostics_result_ids.remove(&for_server);
@@ -17719,6 +17744,7 @@ struct LspBufferSnapshot {
     // Fix data belongs to this exact didOpen/didChange snapshot. Worktree
     // diagnostics may outlive it and remain useful for display only.
     jdt_tags: Option<Arc<java_diagnostic::DiagnosticTags>>,
+    commit_diagnostics: Option<Vec<(u32, u32, bool)>>,
 }
 
 /// A prompt requested by LSP server.
@@ -19158,6 +19184,7 @@ mod tests {
 
         let envelope = serde_json::to_string(&SyncedServerCapabilities {
             server_capabilities: server_capabilities.clone(),
+            symbol_trace_session: Some(73),
             initial_server_capabilities: Some(initial_server_capabilities.clone()),
             text_document_registrations: Some(registrations.clone()),
         })
@@ -19170,6 +19197,7 @@ mod tests {
         );
         let parsed = serde_json::from_str::<SyncedServerCapabilities>(&envelope).unwrap();
         assert_eq!(parsed.server_capabilities, server_capabilities);
+        assert_eq!(parsed.symbol_trace_session, Some(73));
         assert_eq!(
             parsed.initial_server_capabilities,
             Some(initial_server_capabilities)
@@ -19184,6 +19212,7 @@ mod tests {
             "payloads from peers without the extra field should parse as an envelope",
         );
         assert_eq!(parsed_plain.initial_server_capabilities, None);
+        assert_eq!(parsed_plain.symbol_trace_session, None);
         assert_eq!(parsed_plain.text_document_registrations, None);
     }
 

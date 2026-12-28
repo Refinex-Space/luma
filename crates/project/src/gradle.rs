@@ -2,7 +2,9 @@
 //! services can join by project directory, but are not required to run Gradle.
 mod process;
 mod runner;
+mod testing;
 pub use runner::GradleImport;
+pub use testing::{GradleTestReport, GradleTestTarget, TestTask};
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn fixture_directory() -> anyhow::Result<tempfile::TempDir> {
@@ -44,6 +46,7 @@ pub struct GradleProject {
     pub jvm_version: u32,
     pub incomplete: bool,
     pub modules: Vec<Module>,
+    pub test_tasks: Vec<TestTask>,
     origin: runner::Origin,
 }
 
@@ -110,6 +113,8 @@ struct Report {
     jvm_version: u32,
     incomplete: bool,
     modules: Vec<Module>,
+    #[serde(default)]
+    test_tasks: Vec<TestTask>,
 }
 
 fn absolute(path: &Path) -> bool {

@@ -353,6 +353,7 @@ impl Access {
             file: root.clone(),
             language,
             servers: servers.unwrap_or_default(),
+            remote: None,
             java,
             active,
             cancellations: vec![revoked],

@@ -38,6 +38,7 @@ pub mod items;
 pub mod java_refactoring;
 mod jsx_tag_auto_close;
 mod linked_editing_ranges;
+pub mod local_history;
 mod lsp_ext;
 mod mouse_context_menu;
 pub mod movement;
@@ -2079,6 +2080,9 @@ impl Editor {
             "Providing a display map for a new editor is only intended for the minimap and might have unintended side effects otherwise!"
         );
 
+        if let Some(buffer) = multi_buffer.read(cx).as_singleton() {
+            Buffer::ensure_syntax(&buffer, cx);
+        }
         let full_mode = mode.is_full();
         let is_minimap = mode.is_minimap();
         let diagnostics_max_severity = if full_mode {
@@ -11788,16 +11792,17 @@ impl Editor {
     }
 
     fn register_visible_buffers(&mut self, cx: &mut Context<Self>) {
-        if !self.lsp_data_enabled() {
+        let lsp = self.lsp_data_enabled();
+        if !lsp && self.buffer.read(cx).is_singleton() {
             return;
         }
-        let visible_buffers: Vec<_> = self
-            .visible_buffers(cx)
-            .into_iter()
-            .filter(|buffer| self.is_lsp_relevant(buffer.read(cx).file(), cx))
-            .collect();
-        for visible_buffer in visible_buffers {
-            self.register_buffer(visible_buffer.read(cx).remote_id(), cx);
+        for buffer in self.visible_buffers(cx) {
+            // Search excerpts still need highlighting when the language
+            // server is disabled or the file is ineligible for LSP.
+            Buffer::ensure_syntax(&buffer, cx);
+            if lsp && self.is_lsp_relevant(buffer.read(cx).file(), cx) {
+                self.register_buffer(buffer.read(cx).remote_id(), cx);
+            }
         }
     }
 

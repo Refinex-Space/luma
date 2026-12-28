@@ -1294,7 +1294,7 @@ impl Console {
                         .px_1()
                         .when(primary, |header| {
                             header.child(
-                                Icon::from_path("icons/database_primary_key.svg")
+                                Icon::new(IconName::DatabasePrimaryKey)
                                     .size(IconSize::XSmall)
                                     .color(Color::Warning),
                             )

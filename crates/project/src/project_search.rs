@@ -52,6 +52,7 @@ enum SearchKind {
     Local {
         fs: Arc<dyn Fs>,
         worktrees: Vec<Entity<Worktree>>,
+        text_only: bool,
     },
     /// Query remote host for candidates. As of writing, the host runs a local search in "buffers with matches only" mode.
     Remote {
@@ -170,7 +171,11 @@ impl Search {
             .collect::<Vec<_>>();
         worktrees.sort_by_key(|worktree| worktree.read(cx).id());
         Self {
-            kind: SearchKind::Local { fs, worktrees },
+            kind: SearchKind::Local {
+                fs,
+                worktrees,
+                text_only: false,
+            },
             buffer_store,
             worktree_store,
             limit,
@@ -204,6 +209,12 @@ impl Search {
             buffer_store,
             worktree_store,
             limit,
+        }
+    }
+
+    pub(super) fn defer_syntax(&mut self) {
+        if let SearchKind::Local { text_only, .. } = &mut self.kind {
+            *text_only = true;
         }
     }
 
@@ -300,6 +311,7 @@ impl Search {
                     SearchKind::Local {
                         fs,
                         ref mut worktrees,
+                        text_only,
                     } => {
                         let (get_buffer_for_full_scan_tx, get_buffer_for_full_scan_rx) =
                             unbounded();
@@ -320,6 +332,7 @@ impl Search {
                             .boxed_local(),
                             Self::open_buffers(
                                 self.buffer_store,
+                                text_only,
                                 get_buffer_for_full_scan_rx,
                                 grab_buffer_snapshot_tx,
                                 entryless_file_buffers,
@@ -661,6 +674,7 @@ impl Search {
     /// Background workers cannot open buffers by themselves, hence main thread will do it on their behalf.
     async fn open_buffers(
         buffer_store: Entity<BufferStore>,
+        text_only: bool,
         rx: Receiver<(ProjectPath, MatchPositionHint)>,
         find_all_matches_tx: Sender<(Entity<Buffer>, MatchPositionHint)>,
         sorted_entryless_file_buffers: Vec<((u64, Arc<RelPath>), Entity<Buffer>)>,
@@ -681,7 +695,13 @@ impl Search {
                 let mut buffers = buffer_store.update(&mut cx, |this, cx| {
                     requested_paths
                         .into_iter()
-                        .map(|(path, _)| this.open_buffer(path, cx))
+                        .map(|(path, _)| {
+                            if text_only {
+                                this.open_for_text_search(path, cx)
+                            } else {
+                                this.open_buffer(path, cx)
+                            }
+                        })
                         .collect::<FuturesOrdered<_>>()
                 });
                 let mut line_hints = line_hints.into_iter();

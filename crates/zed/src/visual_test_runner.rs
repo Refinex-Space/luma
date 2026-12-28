@@ -58,6 +58,7 @@
 //!   LUMA_JAVA_CONTEXT_VISUAL - Capture Java context and an unsent Agent draft in
 //!   an absolute wide or compact directory using isolated JDT and Agent peers.
 //!   LUMA_JAVA_REFACTOR_VISUAL - Capture Java refactoring in this absolute directory.
+//!   LUMA_JAVA_REFACTOR_FIXTURE - Optional local copy of the original Spring Guides reactor.
 //!   Replays T08 JDT LS responses on a private copy of target/maven-intelligence/fixtures/reactor.
 //!   LUMA_JVM_PROBE - Use prepared offline JVM samples in the Java visual fixture.
 //!   LUMA_APT_PROBE - Inspect the isolated Maven sample, generated sources and
@@ -4890,7 +4891,7 @@ mod java_refactor {
     use anyhow::{Context as _, Result, ensure};
     use editor::{
         Editor, SelectionEffects,
-        actions::{ConfirmRename, Refactor, Rename, UndoRefactoring},
+        actions::{ConfirmRename, Refactor, Rename, ShowLocalHistory, UndoRefactoring},
         java_refactoring::{error, form_ready, menu_ready, preview_ready},
         scroll::Autoscroll,
     };
@@ -4934,8 +4935,9 @@ mod java_refactor {
             "LUMA_JAVA_REFACTOR_VISUAL must be an absolute directory without '..'"
         );
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let fixture = manifest
-            .join(FIXTURE)
+        let fixture = std::env::var_os("LUMA_JAVA_REFACTOR_FIXTURE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| manifest.join(FIXTURE))
             .canonicalize()
             .context("Missing reactor fixture")?;
         let parent = output
@@ -4997,7 +4999,11 @@ mod java_refactor {
             "Expected isolated Java settings and data directories"
         );
         fs::create_dir_all(output)?;
-        ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
+        ui::i18n::init(if output.ends_with("dark") {
+            ui::i18n::Locale::English
+        } else {
+            ui::i18n::Locale::SimplifiedChinese
+        });
         run_visual_tests(root, false)
     }
 
@@ -5401,6 +5407,14 @@ mod java_refactor {
             )?;
             self.rename(false, Some("01-rename-input"), cx)?;
             let first = self.capture("02-preview", cx)?;
+            if self.output.ends_with("compact") {
+                cx.simulate_keystrokes(self.handle.into(), "tab");
+                ensure!(
+                    first != self.capture("02a-impact", cx)?,
+                    "Tab did not open the impact tree"
+                );
+                cx.simulate_keystrokes(self.handle.into(), "tab");
+            }
             cx.simulate_keystrokes(self.handle.into(), "right");
             ensure!(
                 first != self.capture("03-next-file", cx)?,
@@ -5458,6 +5472,93 @@ mod java_refactor {
                 Change::Class,
                 ["12-class-applied", "13-class-undo", "14-class-undone"],
                 cx,
+            )?;
+            self.rename(true, None, cx)?;
+            self.dismiss("cmd-enter", Change::Class, cx)?;
+            cx.dispatch_action(self.handle.into(), ShowLocalHistory);
+            self.wait_for(
+                "Local history preview",
+                |workspace, _, cx| editor::local_history::preview_ready(workspace, cx),
+                cx,
+            )?;
+            self.capture("15-history", cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "tab tab");
+            self.capture("16-history-diff", cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "r");
+            self.wait_for(
+                "Local history confirmation",
+                |workspace, _, cx| editor::local_history::confirmation_ready(workspace, cx),
+                cx,
+            )?;
+            self.check(Change::Class, cx)?;
+            self.capture("17-history-confirm", cx)?;
+            self.dismiss("cmd-enter", Change::Original, cx)?;
+            self.capture("18-history-restored", cx)?;
+            self.run_configuration(cx)
+        }
+
+        fn run_configuration(&self, cx: &mut VisualTestAppContext) -> Result<()> {
+            // Load run controls after the import/rename fixture has settled so
+            // discovering the task configuration cannot invalidate its previews.
+            let workspace = &self.workspace;
+            let handle = self.handle;
+            cx.update(tasks_ui::init);
+            cx.update(debugger_ui::init);
+            cx.update(dap_adapters::init);
+            let mut context = handle.update(cx, |_, window, cx| window.to_async(cx))?;
+            cx.background_executor.allow_parking();
+            let panel = cx.foreground_executor.block_test(
+                debugger_ui::debugger_panel::DebugPanel::load(workspace.downgrade(), &mut context),
+            )?;
+            cx.background_executor.forbid_parking();
+            handle.update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| workspace.add_panel(panel, window, cx));
+            })?;
+            let inventory = cx
+                .read(|cx| {
+                    workspace
+                        .read(cx)
+                        .project()
+                        .read(cx)
+                        .task_store()
+                        .read(cx)
+                        .task_inventory()
+                        .cloned()
+                })
+                .context("No local task inventory")?;
+            inventory
+                .update(cx, |inventory, _| {
+                    inventory.update_file_based_tasks(
+                        project::task_store::TaskSettingsLocation::Global(
+                            &self.root.join("tasks.json"),
+                        ),
+                        Some(r#"[{"label":"Check reactor","command":"echo","args":["reactor"]}]"#),
+                    )
+                })
+                .map_err(|_| anyhow::anyhow!("Failed to load the isolated task"))?;
+            cx.run_until_parked();
+            cx.dispatch_action(self.handle.into(), debugger_ui::SelectRunConfiguration);
+            self.wait_for(
+                "Run configuration list",
+                |workspace, _, cx| Ok(debugger_ui::run_configuration_ready(workspace, cx)),
+                cx,
+            )?;
+            self.capture("19-run-configurations", cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "down");
+            self.dismiss("enter", Change::Original, cx)?;
+            self.capture("20-pinned", cx)?;
+            ensure!(
+                cx.read(|cx| self.workspace.read(cx).running_task(cx).is_none()),
+                "Choosing a configuration must not launch it"
+            );
+            debugger_ui::step_replay::run(
+                &self.workspace,
+                self.handle.into(),
+                &self.root.join(
+                    "library/src/test/java/com/example/multimodule/service/MyServiceTest.java",
+                ),
+                cx,
+                |name, cx| self.capture(name, cx).map(|_| ()),
             )
         }
     }
@@ -5472,12 +5573,30 @@ mod java_refactor {
             .into_iter()
             .map(|name| fs::read_to_string(root.join(name)).map(|text| (name, text)))
             .collect::<std::io::Result<_>>()?;
+        let theme = if output.ends_with("dark") {
+            "Luma Dark"
+        } else {
+            "Luma Light"
+        };
         let settings = json!({
+            "theme": theme,
+            "ui_language": if ui::is_chinese() {"zh-CN"} else {"en"},
             "code_quality": {"automatic": false},
             "maven": {"auto_import": false, "offline": true},
         });
         cx.update_global::<settings::SettingsStore, _>(|store, cx| {
             store.set_user_settings(&settings.to_string(), cx).result()
+        })?;
+        cx.update(|cx| -> Result<()> {
+            use theme::ActiveTheme as _;
+            let registry = theme::ThemeRegistry::global(cx);
+            theme_settings::load_user_theme(
+                &registry,
+                include_bytes!("../../../assets/themes/luma/luma.json"),
+            )?;
+            theme::GlobalTheme::update_theme(cx, registry.get(theme)?);
+            app_state.languages.set_theme(cx.theme().clone());
+            Ok(())
         })?;
         app_state.languages.add(Arc::new(Language::new(
             LanguageConfig {
@@ -5527,7 +5646,11 @@ mod java_refactor {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: point(px(0.), px(0.)),
-                    size: size(px(1280.), px(830.)),
+                    size: if output.ends_with("compact") {
+                        size(px(730.), px(610.))
+                    } else {
+                        size(px(1280.), px(830.))
+                    },
                 })),
                 focus: false,
                 show: false,
@@ -6718,7 +6841,7 @@ fn run_agent_thread_view_test(
     let tool_content = vec![acp_v2::ToolCallContent::Content(Box::new(
         acp_v2::Content::new(acp_v2::ContentBlock::Image(image)),
     ))];
-    let tool_locations = vec![acp_v2::ToolCallLocation::new(image_path.clone())];
+    let tool_locations = vec![acp_v2::ToolCallLocation::new(image_path)];
     let connection = StubAgentConnection::new();
     let tool_call = acp_v2::ToolCallUpdate::new("read_file")
         .title(format!("Read file `{}/test-image.png`", worktree_name))

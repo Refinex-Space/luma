@@ -1025,10 +1025,14 @@ pub(super) mod tests {
         let (console, cx) = sqlite_console(cx, &directory, Grant::Data).await;
         let editor = console.read_with(cx, |view, _| view.editor.clone());
         let open_menu = |selection: &str, cx: &mut VisualTestContext| {
-            let prefix = "SELECT 'private';\n";
+            let prefix = "SELECT 'private_before_selection';\n";
             cx.focus(&editor);
             editor.update_in(cx, |editor, window, cx| {
-                editor.set_text(format!("{prefix}{selection}\nSELECT 'hidden';"), window, cx);
+                editor.set_text(
+                    format!("{prefix}{selection}\nSELECT 'hidden_after_selection';"),
+                    window,
+                    cx,
+                );
                 let start = MultiBufferOffset(prefix.len());
                 let end = MultiBufferOffset(prefix.len() + selection.len());
                 editor.change_selections(Default::default(), window, cx, |selections| {
@@ -1061,7 +1065,21 @@ pub(super) mod tests {
         let (prompt, preview) = cx.pending_prompt().expect("approval preview");
         assert_eq!(prompt, ui::t("Preview context for your model provider"));
         assert!(preview.contains(selection));
-        assert!(!preview.contains("private") && !preview.contains("hidden"));
+        // The local approval header includes SQLite's path, which may start
+        // with /private/tmp. Check the exact model payload independently.
+        let (_, payload) = preview
+            .split_once("\n@database ")
+            .expect("database context");
+        let context: serde_json::Value = serde_json::from_str(payload).expect("JSON preview");
+        assert_eq!(
+            context.get("draft").and_then(|draft| draft.as_str()),
+            Some(selection)
+        );
+        assert!(!payload.contains("private") && !payload.contains("hidden"));
+        assert!(
+            !preview.contains("private_before_selection")
+                && !preview.contains("hidden_after_selection")
+        );
         cx.simulate_prompt_answer(ui::t("Cancel"));
         cx.run_until_parked();
         assert!(!cx.has_pending_prompt());

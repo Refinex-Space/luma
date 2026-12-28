@@ -169,7 +169,7 @@ impl Service<'_> {
             vec![DocumentChange {
                 text_document: Target {
                     uri: selection.document.uri.to_string(),
-                    version: Some(self.version),
+                    version: Some(self.proof.version),
                 },
                 edits,
             }],
@@ -189,13 +189,13 @@ impl Service<'_> {
             let uri = &selection.document.uri;
             for (server, entry) in snapshot.diagnostic_entries_in_range_with_server_id(range, false)
             {
-                if server != self.server.server_id() || !entry.diagnostic.is_primary {
+                if server != self.proof.server.server_id() || !entry.diagnostic.is_primary {
                     continue;
                 }
                 let entry = entry.clone().map_coordinates(|range| {
                     range.start.to_point_utf16(&snapshot)..range.end.to_point_utf16(&snapshot)
                 });
-                let diagnostic = if self.server.name().0.as_ref() == "jdtls" {
+                let diagnostic = if self.proof.server.name().0.as_ref() == "jdtls" {
                     let range =
                         language::range_to_lsp(entry.range).map_err(|_| anyhow!("stale"))?;
                     store
@@ -249,8 +249,11 @@ impl Service<'_> {
         canonical.sort_all_objects();
         let mut hash = Sha256::new();
         hash.update(self.selection.buffer.entity_id().as_u64().to_le_bytes());
-        hash.update(self.server.server_id().0.to_le_bytes());
-        hash.update(self.version.to_le_bytes());
+        hash.update(self.proof.server.server_id().0.to_le_bytes());
+        hash.update(self.proof.version.to_le_bytes());
+        if let Some(version) = self.proof.java_version {
+            hash.update(serde_json::to_vec(&version)?);
+        }
         hash.update(json!(self.selection.range).to_string());
         hash.update(canonical.to_string());
         Ok(Proposal {
@@ -337,7 +340,7 @@ impl Service<'_> {
     fn validate_version(&self, buffer: &Buffer, version: Option<i32>, cx: &App) -> Result<()> {
         let store = self.selection.project.read(cx).lsp_store();
         let store = store.read(cx);
-        let current = store.current_document_version(buffer, self.server.server_id());
+        let current = store.current_document_version(buffer, self.proof.server.server_id());
         if let Some(expected) = version {
             ensure!(current == Some(expected), "stale");
         } else if buffer.is_dirty() {

@@ -1043,7 +1043,36 @@ pub struct TimelineCommit {
     pub subject: SharedString,
 }
 
+/// A raw HEAD-to-index pair. Modes participate in equality even if the object
+/// ID did not change, and the index may contain a link or gitlink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedFile {
+    pub path: RepoPath,
+    before: Option<(Oid, u32)>,
+    after: Option<(Oid, u32)>,
+}
+
+impl StagedFile {
+    pub fn has_text_candidate(&self) -> bool {
+        self.after.is_some()
+            && self.before.map(|(oid, _)| oid) != self.after.map(|(oid, _)| oid)
+            && self
+                .before
+                .iter()
+                .chain(self.after.iter())
+                .all(|(_, mode)| matches!(*mode, 0o100644 | 0o100755))
+    }
+}
+
 pub trait GitRepository: Send + Sync {
+    fn staged_files(&self) -> BoxFuture<'_, Result<Vec<StagedFile>>> {
+        async { bail!("Reading the index requires a local repository") }.boxed()
+    }
+
+    fn staged_text(&self, _file: StagedFile) -> BoxFuture<'_, Result<(Arc<str>, Arc<str>)>> {
+        async { bail!("Reading staged versions requires a local repository") }.boxed()
+    }
+
     fn check_staged_changes(&self) -> BoxFuture<'_, Result<()>> {
         async { bail!("Checking staged changes requires a local repository") }.boxed()
     }
@@ -1740,6 +1769,85 @@ fn parse_remote_urls(stdout: &str) -> HashMap<String, String> {
 }
 
 impl GitRepository for RealGitRepository {
+    fn staged_files(&self) -> BoxFuture<'_, Result<Vec<StagedFile>>> {
+        let git = self.git_binary_in_worktree();
+        let trust = self.is_trusted.clone();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                anyhow::ensure!(
+                    git.is_trusted && trust.load(std::sync::atomic::Ordering::Acquire),
+                    "Untrusted repository"
+                );
+                let output = git
+                    .build_command(&[
+                        "diff",
+                        "--cached",
+                        "--raw",
+                        "--no-abbrev",
+                        "--no-renames",
+                        "-z",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--ignore-submodules=none",
+                        "--",
+                    ])
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success() && trust.load(std::sync::atomic::Ordering::Acquire),
+                    "Cannot read the index"
+                );
+                let object = |value: CommitDiffObject<'_>| {
+                    anyhow::Ok((
+                        value.oid.parse::<Oid>()?,
+                        u32::from_str_radix(value.mode, 8)?,
+                    ))
+                };
+                parse_git_diff_raw(std::str::from_utf8(&output.stdout)?)
+                    .map(|entry| {
+                        let entry = entry?;
+                        Ok(StagedFile {
+                            path: RepoPath::from_rel_path(RelPath::from_unix_str(entry.path)?),
+                            before: entry.old_object.map(object).transpose()?,
+                            after: entry.new_object.map(object).transpose()?,
+                        })
+                    })
+                    .collect()
+            })
+            .boxed()
+    }
+
+    fn staged_text(&self, file: StagedFile) -> BoxFuture<'_, Result<(Arc<str>, Arc<str>)>> {
+        let git = self.git_binary_in_worktree();
+        let trust = self.is_trusted.clone();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                anyhow::ensure!(
+                    git.is_trusted && trust.load(std::sync::atomic::Ordering::Acquire),
+                    "Untrusted repository"
+                );
+                anyhow::ensure!(file.has_text_candidate(), "Unsupported index entry");
+                // Object IDs pin both inputs even if another client stages the same path again.
+                let before = match file.before {
+                    Some((oid, _)) => merge_inputs::read_blob(&git, oid).await?,
+                    None => Arc::from(""),
+                };
+                let (oid, _) = file.after.context("Deleted index entry")?;
+                let after = merge_inputs::read_blob(&git, oid).await?;
+                anyhow::ensure!(
+                    trust.load(std::sync::atomic::Ordering::Acquire),
+                    "Untrusted repository"
+                );
+                Ok((before, after))
+            })
+            .boxed()
+    }
+
     fn check_staged_changes(&self) -> BoxFuture<'_, Result<()>> {
         let git = self.git_binary_in_worktree();
         let trust = self.is_trusted.clone();
@@ -7176,6 +7284,37 @@ mod tests {
                 .iter()
                 .all(|entry| entry.timestamp > 0 && !entry.author.is_empty())
         );
+    }
+
+    #[gpui::test]
+    async fn staged_review_binds_head_index_and_modes_not_working_bytes(cx: &mut TestAppContext) {
+        let (directory, repo, _, _) = branch_operation_repository(cx);
+        let root = directory.path();
+        let path = root.join("common");
+        fs::write(&path, "staged\n").expect("stage candidate");
+        git_command(root, ["add", "--", "common"]);
+        let initial = repo.staged_files().await.expect("raw index");
+        let file = initial.first().expect("modified file").clone();
+        fs::write(&path, "working\n").expect("partial edit");
+        assert_eq!(initial, repo.staged_files().await.expect("same index"));
+        let (old, new) = repo
+            .staged_text(file.clone())
+            .await
+            .expect("source versions");
+        assert_eq!(&*old, "base");
+        assert_eq!(&*new, "staged\n");
+        git_command(root, ["update-index", "--chmod=+x", "common"]);
+        let executable = repo.staged_files().await.expect("mode");
+        assert_ne!(initial, executable);
+        git_command(root, ["add", "--", "common"]);
+        assert_ne!(initial, repo.staged_files().await.expect("restaged"));
+        assert_eq!(
+            &*repo.staged_text(file.clone()).await.expect("pinned").1,
+            "staged\n"
+        );
+        repo.set_trusted(false);
+        assert!(repo.staged_files().await.is_err());
+        assert!(repo.staged_text(file).await.is_err());
     }
 
     #[gpui::test]

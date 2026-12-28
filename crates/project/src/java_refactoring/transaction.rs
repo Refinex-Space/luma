@@ -380,6 +380,127 @@ impl JavaPreview {
 }
 
 impl Project {
+    pub(crate) fn restore_saved_refactoring(
+        &mut self,
+        operation: crate::local_history::HistoryOperation,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let tree = operation.tree;
+        let prepare = (|| {
+            ensure!(
+                self.local_history_current(&operation, cx),
+                "Local history changed"
+            );
+            let semantic_state = self.java_semantic_state(tree, None);
+            let JavaSemanticState::Ready(version) = semantic_state else {
+                anyhow::bail!("Wait for Java project import before refactoring")
+            };
+            let handle = self
+                .worktree_for_id(tree, cx)
+                .context("Missing Java worktree")?;
+            let server = self
+                .lsp_store()
+                .update(cx, |store, cx| store.trusted_jdt(version.server, tree, cx))?;
+            let root = Root {
+                project: cx.weak_entity(),
+                id: tree,
+                path: handle.read(cx).abs_path(),
+                tree: handle,
+                server_id: version.server,
+                server: Arc::downgrade(&server),
+                java: self
+                    .java_project(tree)
+                    .and_then(|state| state.snapshot())
+                    .cloned(),
+                semantic_state,
+            };
+            let mut documents = BTreeMap::new();
+            for change in &operation.changes {
+                for path in change.old_path.iter().chain(change.new_path.iter()) {
+                    let relative = root.relative(self, path, cx)?;
+                    if let Some(buffer) = self.get_open_buffer(
+                        &ProjectPath {
+                            worktree_id: tree,
+                            path: relative,
+                        },
+                        cx,
+                    ) {
+                        ensure!(
+                            change.new_path.as_ref() == Some(path),
+                            "Close the file at the restore destination"
+                        );
+                        let document = Document::capture(self, buffer, version.server, cx);
+                        document.check(self, version.server, cx)?;
+                        documents.insert(path.clone(), document);
+                    }
+                }
+            }
+            anyhow::Ok((root, documents, self.java_refactoring.generation))
+        })();
+        let fs = self.fs().clone();
+        cx.spawn(async move |project, cx| {
+            let (root, documents, generation) = prepare?;
+            let mut changes = Vec::new();
+            let mut identities = Vec::new();
+            for change in &operation.changes {
+                let identity = if let Some(path) = &change.new_path {
+                    let (current, identity) = disk::read(fs.as_ref(), &root.path, path)
+                        .await?
+                        .context("Local history source disappeared")?;
+                    ensure!(
+                        current == change.after,
+                        "File changed since history preview"
+                    );
+                    Some(identity)
+                } else {
+                    None
+                };
+                identities.push(identity);
+                changes.push(Change {
+                    old_path: change.new_path.clone(),
+                    new_path: change.old_path.clone(),
+                    before: change.after.clone(),
+                    after: change.before.clone(),
+                    edit_count: 1,
+                    annotations: Vec::new(),
+                });
+            }
+            let mut preview = JavaPreview::new(
+                root,
+                i18n::t("Local History").to_string(),
+                changes,
+                identities,
+                generation,
+                true,
+                cx,
+            )
+            .await?;
+            preview.documents = documents;
+            // Capture the transaction identities first, then re-open the original
+            // record. Otherwise an identical replacement in between could become
+            // the baseline of the write without matching the reviewed file.
+            project
+                .update(cx, |project, cx| {
+                    project.check_local_history(
+                        &operation,
+                        (0..operation.changes.len()).collect(),
+                        cx,
+                    )
+                })?
+                .await?;
+            project
+                .update(cx, |project, cx| {
+                    ensure!(
+                        project.local_history_current(&operation, cx),
+                        "Local history changed"
+                    );
+                    preview.validate(project, cx)?;
+                    anyhow::Ok(project.apply_java_refactoring(Arc::new(preview), cx))
+                })??
+                .await
+        })
+    }
+
     pub fn apply_java_refactoring(
         &mut self,
         preview: Arc<JavaPreview>,
@@ -390,6 +511,32 @@ impl Project {
         // Once confirmed the project owns the journal, even if the modal or editor is dropped.
         cx.spawn(async move |_, cx| {
             let outcome = preview.commit(&owner, cx).await;
+            if outcome.is_ok()
+                && !preview.undo
+                && !owner.read_with(cx, |project, _| project.fs().is_fake())
+            {
+                let changes = preview
+                    .changes
+                    .iter()
+                    .map(|change| crate::local_history::HistoryChange {
+                        old_path: change.old_path.clone(),
+                        new_path: change.new_path.clone(),
+                        before: change.before.clone(),
+                        after: change.after.clone(),
+                    })
+                    .collect();
+                let recording = owner.update(cx, |project, cx| {
+                    project.record_local_history(
+                        preview.root.id,
+                        crate::local_history::HistorySource::Java,
+                        changes,
+                        cx,
+                    )
+                });
+                if let Err(error) = recording.await {
+                    log::warn!("Could not save Java refactoring history: {error}");
+                }
+            }
             if let Err(Err(error)) = send.send(outcome) {
                 log::error!("Java refactoring ended after its window closed: {error}");
             }

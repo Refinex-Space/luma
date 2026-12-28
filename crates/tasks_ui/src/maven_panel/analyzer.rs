@@ -742,11 +742,15 @@ impl MavenPanel {
                             usage.range.start.character.saturating_add(1)
                         ));
                     }
-                    let title = format!(
+                    let mut title = format!(
                         "{title} · {class} · {} · {skipped} {}",
                         lines.len(),
                         result.omitted
                     );
+                    if result.is_partial() {
+                        title.push_str(" · ");
+                        title.push_str(ui::t("Partial results"));
+                    }
                     Ok(Loaded::Document(Document {
                         title,
                         lines,

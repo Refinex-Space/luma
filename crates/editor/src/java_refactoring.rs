@@ -1,3 +1,5 @@
+mod impact;
+
 use anyhow::Result;
 use gpui::{
     DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, ListAlignment,
@@ -42,6 +44,7 @@ pub(crate) fn show(
                     cursor: 0,
                     rows: ListState::new(0, ListAlignment::Top, px(80.)),
                     blocks: Vec::new(),
+                    impact: impact::Impact::new(cx),
                 };
                 dialog.load(request, window, cx);
                 dialog
@@ -96,6 +99,7 @@ struct Refactoring {
     cursor: usize,
     rows: ListState,
     blocks: Vec<Range<usize>>,
+    impact: impact::Impact,
 }
 
 impl EventEmitter<DismissEvent> for Refactoring {}
@@ -167,6 +171,11 @@ impl Refactoring {
                 self.focus_first_field(window, cx);
             }
             Step::Preview(preview) => {
+                self.impact.reset(
+                    &preview.files,
+                    preview.affected_modules.len(),
+                    &preview.warnings,
+                );
                 self.reset_diff(preview);
             }
         }
@@ -179,7 +188,8 @@ impl Refactoring {
             return;
         };
         self.blocks = diff_blocks(&file.diff);
-        let notices = preview.warnings.len() + file.annotations.len();
+        self.impact.select_file(self.cursor, file);
+        let notices = self.impact.notices.len();
         self.rows.reset_with_uniform_height(
             notices + self.blocks.len().max(1),
             px(if notices > self.blocks.len() {
@@ -225,6 +235,10 @@ impl Refactoring {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending.is_some() || self.saving {
+            return;
+        }
+        if matches!(&self.step, Some(Step::Preview(_))) && self.impact.focus.is_focused(window) {
+            self.confirm_impact(window, cx);
             return;
         }
         let task = match &self.step {
@@ -324,6 +338,9 @@ impl Refactoring {
     }
 
     fn change_file(&mut self, by: isize, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         let Some(Step::Preview(preview)) = &self.step else {
             return;
         };
@@ -351,6 +368,11 @@ impl Refactoring {
                 self.toggle_all(window, cx);
                 cx.stop_propagation();
             }
+            return;
+        }
+        if matches!(&self.step, Some(Step::Preview(_))) && self.impact_key(key, window, cx) {
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         if key == "tab" && !self.fields.is_empty() {
@@ -474,20 +496,13 @@ impl Refactoring {
         let Some(file) = preview.files.get(self.cursor) else {
             return div().into_any_element();
         };
-        if let Some(annotation) = file.annotations.get(index) {
-            return notice(annotation.clone(), Color::Muted)
+        if let Some((message, color)) = self.impact.notices.get(index) {
+            return notice(message.clone(), *color)
                 .px_2()
                 .py_1()
                 .into_any_element();
         }
-        let index = index - file.annotations.len();
-        if let Some(warning) = preview.warnings.get(index) {
-            return notice(warning.clone(), Color::Warning)
-                .px_2()
-                .py_1()
-                .into_any_element();
-        }
-        let index = index - preview.warnings.len();
+        let index = index - self.impact.notices.len();
         let Some(block) = self
             .blocks
             .get(index)
@@ -593,156 +608,253 @@ impl Refactoring {
             .into_any_element()
     }
 
-    fn file_header(&self, preview: &JavaPreview, cx: &Context<Self>) -> Div {
-        let Some(file) = preview.files.get(self.cursor) else {
-            return div();
+    fn preview_toolbar(&self, preview: &JavaPreview, window: &Window, cx: &Context<Self>) -> Div {
+        let compact = impact::compact(window);
+        let shown = self.impact.shown(window);
+        let toggle = if shown {
+            ui::t("Hide impact tree")
+        } else {
+            ui::t("Show impact tree")
         };
-        let (operation, color, path) = file_description(file);
-        let affected = preview
-            .files
-            .iter()
-            .filter_map(|item| item.module.as_deref())
-            .collect::<BTreeSet<_>>()
-            .len();
-        let resources = preview
-            .files
-            .iter()
-            .filter(|item| item.old_path != item.new_path)
-            .count();
-        let paths = preview
-            .files
-            .iter()
-            .map(|file| {
-                let (action, _, path) = file_description(file);
-                format!("{action} · {path}")
-            })
-            .collect::<Vec<_>>();
-        let panel = cx.weak_entity();
+        let owner = cx.weak_entity();
         let file_picker = ui::PopoverMenu::new("java-files")
             .trigger(
                 Button::new(
                     "java-file-picker",
-                    format!("{}  {} / {}", ui::t("File"), self.cursor + 1, paths.len()),
+                    format!(
+                        "{}  {} / {}",
+                        ui::t("File"),
+                        self.cursor + 1,
+                        preview.files.len()
+                    ),
                 )
                 .disabled(self.saving)
+                .tab_index(0_isize)
                 .label_size(LabelSize::Small)
                 .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
             )
             .menu(move |window, cx| {
+                let dialog = owner.upgrade()?;
+                let Some(Step::Preview(preview)) = &dialog.read(cx).step else {
+                    return None;
+                };
+                let preview = preview.clone();
                 Some(ui::ContextMenu::build(window, cx, |mut menu, _, _| {
-                    for (index, path) in paths.iter().enumerate() {
-                        let panel = panel.clone();
-                        menu = menu.entry(path.clone(), None, move |_, cx| {
-                            if let Some(panel) = panel.upgrade() {
-                                panel.update(cx, |dialog, cx| {
-                                    if !dialog.saving {
+                    for (index, file) in preview.files.iter().enumerate() {
+                        let owner = owner.clone();
+                        let (action, _, path) = file_description(file);
+                        menu =
+                            menu.entry(format!("{action} · {path}"), None, move |window, cx| {
+                                owner
+                                    .update(cx, |dialog, cx| {
                                         dialog.change_file(
                                             index as isize - dialog.cursor as isize,
                                             cx,
                                         );
-                                    }
-                                });
-                            }
-                        });
+                                        dialog.show_diff(window, cx);
+                                    })
+                                    .log_err();
+                            });
                     }
                     menu
                 }))
             });
-        v_flex()
+        let mut bar = h_flex()
             .w_full()
-            .gap_1()
+            .min_w_0()
+            .gap_1p5()
+            .flex_none()
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(Label::new(preview.title.clone()).truncate().flex_1())
-                    .when(affected > 0, |row| {
-                        row.child(
-                            Label::new(format!("{} {}", ui::t("Modules"), affected))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        )
-                    })
-                    .when(resources > 0, |row| {
-                        row.child(
-                            Label::new(format!("{} {}", ui::t("File operations"), resources))
-                                .size(LabelSize::Small)
-                                .color(Color::Warning),
-                        )
-                    })
-                    .child(
-                        IconButton::new("java-previous-file", IconName::ChevronLeft)
-                            .disabled(self.saving || self.cursor == 0)
-                            .aria_label(ui::t("Previous file"))
-                            .tooltip(Tooltip::text(ui::t("Previous file")))
-                            .on_click(cx.listener(|this, _, _, cx| this.change_file(-1, cx))),
-                    )
-                    .child(file_picker)
-                    .child(
-                        IconButton::new("java-next-file", IconName::ChevronRight)
-                            .disabled(self.saving || self.cursor + 1 == preview.files.len())
-                            .aria_label(ui::t("Next file"))
-                            .tooltip(Tooltip::text(ui::t("Next file")))
-                            .on_click(cx.listener(|this, _, _, cx| this.change_file(1, cx))),
-                    ),
+                IconButton::new("toggle-java-impact", IconName::ListTree)
+                    .aria_label(toggle)
+                    .aria_expanded(shown)
+                    .tooltip(Tooltip::text(toggle))
+                    .tab_index(0_isize)
+                    .disabled(self.saving)
+                    .toggle_state(shown)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_tree(window, cx))),
+            )
+            .child(
+                div()
+                    .id("java-refactoring-title")
+                    .flex_1()
+                    .min_w_0()
+                    .tooltip(Tooltip::text(preview.title.clone()))
+                    .child(Label::new(preview.title.clone()).truncate()),
+            );
+        if !compact {
+            for (name, count, color) in [
+                (ui::t("Modules"), self.impact.modules, Color::Muted),
+                (
+                    ui::t("File operations"),
+                    self.impact.operations,
+                    Color::Warning,
+                ),
+            ] {
+                if count > 0 {
+                    bar = bar.child(
+                        Label::new(format!("{name}  {count}"))
+                            .size(LabelSize::Small)
+                            .color(color),
+                    );
+                }
+            }
+        }
+        bar.child(
+            IconButton::new("java-previous-file", IconName::ChevronLeft)
+                .tab_index(0_isize)
+                .disabled(self.saving || self.cursor == 0)
+                .aria_label(ui::t("Previous file"))
+                .tooltip(Tooltip::text(ui::t("Previous file")))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.change_file(-1, cx);
+                    this.show_diff(window, cx);
+                })),
+        )
+        .child(file_picker)
+        .child(
+            IconButton::new("java-next-file", IconName::ChevronRight)
+                .tab_index(0_isize)
+                .disabled(self.saving || self.cursor + 1 >= preview.files.len())
+                .aria_label(ui::t("Next file"))
+                .tooltip(Tooltip::text(ui::t("Next file")))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.change_file(1, cx);
+                    this.show_diff(window, cx);
+                })),
+        )
+    }
+
+    fn file_header(&self, preview: &JavaPreview, window: &Window, cx: &Context<Self>) -> Div {
+        let Some(file) = preview.files.get(self.cursor) else {
+            return div();
+        };
+        let (operation, color, path) = file_description(file);
+        let scope = match file.test_source {
+            Some(true) => ui::t("Test sources"),
+            Some(false) => ui::t("Production sources"),
+            None => ui::t("Unclassified"),
+        };
+        let edited = if file.edit_count == 1 {
+            ui::t("1 edit").to_owned()
+        } else {
+            format!("{} {}", file.edit_count, ui::t("edits"))
+        };
+        let compact = impact::compact(window);
+        let path_label = |path: String| {
+            div().min_w_0().flex_1().child(
+                Label::new(path)
+                    .buffer_font(cx)
+                    .size(LabelSize::Small)
+                    .truncate_start(),
+            )
+        };
+        let description = format!("{operation} · {path} · {scope} · {edited}");
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .h_8()
+            .flex_none()
+            .px_2()
+            .gap_1p5()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                Label::new(operation)
+                    .size(LabelSize::Small)
+                    .color(color)
+                    .flex_none(),
             )
             .child(
                 h_flex()
-                    .gap_2()
-                    .child(Label::new(operation).size(LabelSize::Small).color(color))
-                    .child(
-                        div()
-                            .id("java-change-path")
-                            .flex_1()
-                            .min_w_0()
-                            .tooltip(Tooltip::text(path.clone()))
-                            .map(|slot| match (&file.old_path, &file.new_path) {
-                                (Some(old), Some(new)) if old != new => slot.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .w_full()
-                                        .child(
-                                            div().min_w_0().flex_1().child(
-                                                Label::new(old.clone())
-                                                    .buffer_font(cx)
-                                                    .size(LabelSize::Small)
-                                                    .truncate_start(),
-                                            ),
-                                        )
-                                        .child(Label::new("→").color(Color::Muted))
-                                        .child(
-                                            div().min_w_0().flex_1().child(
-                                                Label::new(new.clone())
-                                                    .buffer_font(cx)
-                                                    .size(LabelSize::Small)
-                                                    .truncate_start(),
-                                            ),
-                                        ),
-                                ),
-                                _ => slot.child(
-                                    Label::new(path)
-                                        .buffer_font(cx)
-                                        .size(LabelSize::Small)
-                                        .truncate_start(),
-                                ),
-                            }),
-                    )
-                    .when_some(file.module.as_ref(), |row, module| {
-                        row.child(
-                            Label::new(module.clone())
-                                .size(LabelSize::Small)
-                                .color(Color::Accent),
-                        )
+                    .id("java-change-path")
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .aria_label(description.clone())
+                    .tooltip(Tooltip::text(description))
+                    .map(|slot| match (&file.old_path, &file.new_path) {
+                        (Some(old), Some(new)) if old != new => slot
+                            .child(path_label(old.clone()))
+                            .child(Label::new("→").color(Color::Muted))
+                            .child(path_label(new.clone())),
+                        _ => slot.child(path_label(path)),
                     })
-                    .child(
-                        Label::new(if file.edit_count == 1 {
-                            ui::t("1 edit").to_owned()
-                        } else {
-                            format!("{} {}", file.edit_count, ui::t("edits"))
-                        })
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                    ),
+                    .when_some(file.first_changed_line, |slot, line| {
+                        slot.child(
+                            Label::new(format!(":{line}"))
+                                .size(LabelSize::Small)
+                                .color(Color::Accent)
+                                .flex_none(),
+                        )
+                    }),
             )
+            .when(!compact, |header| {
+                header.child(Label::new(scope).size(LabelSize::Small).color(Color::Muted))
+            })
+            .child(
+                Label::new(edited)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .flex_none(),
+            )
+    }
+
+    fn preview_body(
+        &self,
+        preview: &JavaPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let show_tree = self.impact.shown(window);
+        let compact = impact::compact(window);
+        let pane = h_flex()
+            .w_full()
+            .min_h_0()
+            .flex_1()
+            .overflow_hidden()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().colors().border_variant)
+            .when(show_tree, |pane| pane.child(self.impact_tree(window, cx)))
+            .when(!compact || !show_tree, |pane| {
+                let list = list(
+                    self.rows.clone(),
+                    cx.processor(|this, index, window, cx| this.row(index, window, cx)),
+                );
+                pane.child(
+                    v_flex()
+                        .h_full()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .debug_selector(|| "java-refactoring-diff".into())
+                        .child(self.file_header(preview, window, cx))
+                        .child(
+                            div()
+                                .id("java-refactoring-list")
+                                .relative()
+                                .w_full()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .bg(cx.theme().colors().editor_background)
+                                .vertical_scrollbar_for(&self.rows, window, cx)
+                                .child(list.size_full()),
+                        ),
+                )
+            });
+        v_flex().w_full().flex_1().min_h_0().gap_2()
+            .child(self.preview_toolbar(preview, window, cx))
+            .child(pane)
+            .when(!self.impact.warnings.is_empty(), |body| {
+                body.child(self.impact_warnings(window, cx))
+            })
+            .child(notice(if preview.undo {
+                ui::t("This will undo the entire refactoring and save all affected files.")
+            } else {
+                ui::t("All affected files will be saved. Use java::UndoRefactoring to undo the entire change.")
+            }, Color::Muted))
     }
 
     fn body(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -822,19 +934,11 @@ impl Refactoring {
                 }
             }
             Some(Step::Preview(preview)) => {
-                body = body.child(self.file_header(preview, cx));
-                after = Some(v_flex().gap_1()
-                    .child(notice(ui::t("Unreported Spring, XML and configuration references will not be updated."), Color::Warning))
-                    .child(notice(if preview.undo {
-                        ui::t("This will undo the entire refactoring and save all affected files.")
-                    } else {
-                        ui::t("All affected files will be saved. Use java::UndoRefactoring to undo the entire change.")
-                    }, Color::Muted)));
+                body = body.child(self.preview_body(preview, window, cx));
             }
             None => {}
         }
-        if self.rows.item_count() > 0 {
-            let review = matches!(self.step, Some(Step::Preview(..)));
+        if self.rows.item_count() > 0 && !matches!(self.step, Some(Step::Preview(_))) {
             let rows = list(
                 self.rows.clone(),
                 cx.processor(|this, index, window, cx| this.row(index, window, cx)),
@@ -847,14 +951,7 @@ impl Refactoring {
                     .min_h_0()
                     .flex_1()
                     .overflow_hidden()
-                    .when(review, |panel| {
-                        panel
-                            .rounded_md()
-                            .border_1()
-                            .border_color(cx.theme().colors().border_variant)
-                            .bg(cx.theme().colors().editor_background)
-                    })
-                    .when(!review, |panel| panel.role(Role::ListBox))
+                    .role(Role::ListBox)
                     .vertical_scrollbar_for(&self.rows, window, cx)
                     .child(rows.size_full()),
             );
@@ -928,6 +1025,12 @@ impl Refactoring {
     }
 }
 
+fn dialog_width(window: &Window, review: bool) -> Pixels {
+    // ModalLayer centers its wrapper using the requested width, before max_w
+    // constrains the child. Clamp the width before it participates in layout.
+    px(if review { 1080. } else { 620. }).min(window.viewport_size().width * 0.94)
+}
+
 impl Render for Refactoring {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let review = matches!(self.step, Some(Step::Preview(..)));
@@ -955,12 +1058,12 @@ impl Render for Refactoring {
             });
         v_flex()
             .id("java-refactoring")
+            .debug_selector(|| "java-refactoring-dialog".into())
             .role(Role::Dialog)
             .aria_label(ui::t("Java Refactoring"))
             .key_context("JavaRefactoring")
             .track_focus(&self.focus)
-            .w(px(if review { 920. } else { 620. }))
-            .max_w(window.viewport_size().width * 0.94)
+            .w(dialog_width(window, review))
             .h(px(height))
             .max_h(window.viewport_size().height * 0.76)
             .elevation_3(cx)
@@ -1042,6 +1145,206 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    async fn java_refactoring_keyboard_and_mouse_review_the_same_edits(cx: &mut TestAppContext) {
+        use crate::test::editor_lsp_test_context::EditorLspTestContext;
+        use language::{FakeLspAdapter, Language, LanguageConfig, LanguageMatcher};
+        use project::{
+            java_refactoring::Invocation,
+            trusted_worktrees::{self, PathTrust, TrustedWorktrees},
+        };
+        use serde_json::json;
+        use std::{sync::Arc, time::Duration};
+
+        let root = EditorLspTestContext::root_path();
+        let directory = root.join("dir");
+        let mut cx = EditorLspTestContext::new_with_adapter(
+            Language::new(LanguageConfig {
+                name: "Java".into(),
+                matcher: Arc::new(LanguageMatcher { path_suffixes: vec!["java".into()], ..Default::default() }),
+                ..Default::default()
+            }, None),
+            FakeLspAdapter {
+                name: "jdtls",
+                capabilities: lsp::ServerCapabilities {
+                    text_document_sync: Some(lsp::TextDocumentSyncCapability::Kind(lsp::TextDocumentSyncKind::INCREMENTAL)),
+                    rename_provider: Some(lsp::OneOf::Right(lsp::RenameOptions {
+                        prepare_provider: Some(true),
+                        work_done_progress_options: Default::default(),
+                    })),
+                    ..Default::default()
+                },
+                initializer: Some(Box::new(move |server| {
+                    server.set_request_handler::<lsp::request::ExecuteCommand, _, _>(move |params, _| async move {
+                        let source = root.join("dir");
+                        Ok(match params.command.as_str() {
+                            "java.project.getAll" => Some(json!([lsp::Uri::from_file_path(root).expect("root")])),
+                            "java.project.listSourcePaths" => Some(json!({"status":true,"data":[{"projectName":"orders","path":source}]})),
+                            "java.project.getSettings" => Some(json!({
+                                "org.eclipse.jdt.ls.core.natureIds":["org.eclipse.jdt.core.javanature"],
+                                "org.eclipse.jdt.ls.core.classpathEntries":[{"kind":3,"path":source}]
+                            })),
+                            _ => None,
+                        })
+                    });
+                })),
+                ..Default::default()
+            },
+            cx,
+        ).await;
+        let workspace = cx.workspace.clone();
+        let (project, fs) = cx.update(|_, cx| {
+            trusted_worktrees::init(Default::default(), cx);
+            let project = workspace.read(cx).project().clone();
+            let store = project.read(cx).worktree_store();
+            let tree = project
+                .read(cx)
+                .worktrees(cx)
+                .next()
+                .expect("tree")
+                .read(cx)
+                .id();
+            TrustedWorktrees::try_get_global(cx)
+                .expect("trust")
+                .update(cx, |trust, cx| {
+                    trust.trust(
+                        &store,
+                        [PathTrust::Worktree(tree)].into_iter().collect(),
+                        cx,
+                    )
+                });
+            let fs = project.read(cx).fs().as_fake();
+            (project, fs)
+        });
+        let declaration = "class Order { int total; }";
+        let caller = "class Cart { int value(Order order) { return order.total; } }";
+        fs.insert_tree(
+            &directory,
+            json!({"Order.java":declaration,"Cart.java":caller}),
+        )
+        .await;
+        cx.run_until_parked();
+        let (buffer, _registration) = cx
+            .update(|_, cx| {
+                project.update(cx, |project, cx| {
+                    project.open_local_buffer_with_lsp(directory.join("Order.java"), cx)
+                })
+            })
+            .await
+            .expect("saved source");
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        let range = |text: &str| {
+            let column = text.find("total").expect("identifier") as u32;
+            lsp::Range::new(
+                lsp::Position::new(0, column),
+                lsp::Position::new(0, column + 5),
+            )
+        };
+        cx.lsp
+            .set_request_handler::<lsp::request::PrepareRenameRequest, _, _>(
+                move |_, _| async move {
+                    Ok(Some(lsp::PrepareRenameResponse::Range(range(declaration))))
+                },
+            );
+        cx.lsp
+            .set_request_handler::<lsp::request::Rename, _, _>(move |params, _| {
+                let changes = [("Order.java", declaration), ("Cart.java", caller)]
+                    .into_iter()
+                    .map(|(file, text)| {
+                        let uri = lsp::Uri::from_file_path(directory.join(file)).expect("file");
+                        (
+                            uri,
+                            vec![lsp::TextEdit::new(range(text), params.new_name.clone())],
+                        )
+                    })
+                    .collect();
+                async move {
+                    Ok(Some(lsp::WorkspaceEdit {
+                        changes: Some(changes),
+                        ..Default::default()
+                    }))
+                }
+            });
+        cx.simulate_resize(gpui::size(px(1250.), px(900.)));
+        cx.update(|window, cx| {
+            let anchor = buffer
+                .read(cx)
+                .anchor_after(declaration.find("total").expect("offset"));
+            let request = project.update(cx, |project, cx| {
+                project.java_refactor(
+                    buffer.clone(),
+                    anchor..anchor,
+                    None,
+                    Invocation::Rename("amount".into()),
+                    cx,
+                )
+            });
+            show(workspace.clone(), project, request, window, cx);
+        });
+        cx.run_until_parked();
+        let dialog = cx.update(|_, cx| {
+            let dialog = workspace
+                .read(cx)
+                .active_modal::<Refactoring>(cx)
+                .expect("preview");
+            assert!(dialog.read(cx).can_apply(), "{:?}", dialog.read(cx).error);
+            dialog
+        });
+        let tree = cx.debug_bounds("java-impact-tree").expect("module tree");
+        let diff = cx.debug_bounds("java-refactoring-diff").expect("diff");
+        assert!(tree.right() <= diff.left());
+        cx.simulate_keystrokes("right");
+        cx.update(|_, cx| assert_eq!(dialog.read(cx).cursor, 1));
+        let row = cx.debug_bounds("java-impact-row-1").expect("first file");
+        cx.simulate_click(row.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(dialog.read(cx).cursor, 0));
+        for (width, height) in [(730., 610.), (465., 750.)] {
+            let viewport = gpui::size(px(width), px(height));
+            cx.simulate_resize(viewport);
+            cx.run_until_parked();
+            let assert_visible = |cx: &mut EditorLspTestContext, selector| {
+                let bounds = cx.debug_bounds(selector).expect("visible preview element");
+                assert!(
+                    bounds.left() >= px(0.)
+                        && bounds.right() <= viewport.width
+                        && bounds.top() >= px(0.)
+                        && bounds.bottom() <= viewport.height
+                        && bounds.size.width > px(0.)
+                        && bounds.size.height > px(0.),
+                    "{selector} outside {viewport:?}: {bounds:?}"
+                );
+            };
+            assert_visible(&mut cx, "java-refactoring-dialog");
+            assert_visible(&mut cx, "java-refactoring-diff");
+            assert!(cx.debug_bounds("java-impact-tree").is_none());
+            cx.simulate_keystrokes("tab");
+            assert_visible(&mut cx, "java-refactoring-dialog");
+            assert_visible(&mut cx, "java-impact-tree");
+            assert_visible(&mut cx, "java-impact-row-1");
+            assert!(cx.debug_bounds("java-refactoring-diff").is_none());
+            cx.simulate_keystrokes("tab");
+            assert_visible(&mut cx, "java-refactoring-diff");
+        }
+        cx.simulate_keystrokes("tab down");
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let view = dialog.read(cx);
+            assert_eq!(view.cursor, 1);
+            assert!(view.focus.is_focused(window));
+            assert!(view.can_apply());
+        });
+        assert!(cx.debug_bounds("java-refactoring-diff").is_some());
+        cx.dispatch_action(menu::Cancel);
+        cx.update(|_, cx| {
+            assert!(workspace.read(cx).active_modal::<Refactoring>(cx).is_none());
+            assert_eq!(buffer.read(cx).text(), declaration);
+        });
+    }
+
     #[test]
     fn diff_blocks_preserve_all_lines_and_unterminated_utf8_tails() {
         assert!(diff_blocks("").is_empty());
@@ -1083,6 +1386,9 @@ mod tests {
             diff: String::new(),
             edit_count: 0,
             annotations: Vec::new(),
+            risks: Vec::new(),
+            test_source: None,
+            first_changed_line: None,
         };
         assert_eq!(file_description(&file).0, ui::t("Create"));
         file.old_path = file.new_path.clone();

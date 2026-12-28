@@ -6,13 +6,14 @@ use super::dap_command::{
     EvaluateCommand, Initialize, Launch, LoadedSourcesCommand, LocalDapCommand, LocationsCommand,
     ModulesCommand, NextCommand, PauseCommand, RestartCommand, RestartStackFrameCommand,
     ScopesCommand, SetDataBreakpointsCommand, SetExceptionBreakpoints, SetVariableValueCommand,
-    StackTraceCommand, StepBackCommand, StepCommand, StepInCommand, StepOutCommand,
-    TerminateCommand, TerminateThreadsCommand, ThreadsCommand, VariablesCommand,
+    StackTraceCommand, StepBackCommand, StepCommand, StepInCommand, StepInTargetsCommand,
+    StepOutCommand, TerminateCommand, TerminateThreadsCommand, ThreadsCommand, VariablesCommand,
 };
 use super::dap_store::DapStore;
 use crate::debugger::breakpoint_store::BreakpointSessionState;
 use crate::debugger::dap_command::{DataBreakpointContext, ReadMemory};
 use crate::debugger::memory::{self, Memory, MemoryIterator, MemoryPageBuilder, PageAddress};
+use crate::trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent};
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine;
 use collections::{HashMap, HashSet, IndexMap, TypeIdHashMap};
@@ -695,6 +696,37 @@ pub struct SessionSnapshot {
     loaded_sources: Vec<dap::Source>,
 }
 
+/// Adapter target IDs can be recycled at the next stop, even when the
+/// session, thread and frame IDs all remain equal.
+pub struct StepInSelection {
+    session: gpui::EntityId,
+    generation: u64,
+    thread: ThreadId,
+    frame: StackFrameId,
+    targets: Vec<dap::StepInTarget>,
+}
+
+impl StepInSelection {
+    pub fn targets(&self) -> &[dap::StepInTarget] {
+        &self.targets
+    }
+
+    pub fn is_current(
+        &self,
+        session: &Entity<Session>,
+        thread: Option<ThreadId>,
+        frame: Option<StackFrameId>,
+        cx: &App,
+    ) -> bool {
+        session.entity_id() == self.session
+            && thread == Some(self.thread)
+            && frame == Some(self.frame)
+            && session
+                .read(cx)
+                .step_in_available(self.thread, self.frame, self.generation)
+    }
+}
+
 type IsEnabled = bool;
 
 #[derive(Copy, Clone, Default, Debug, PartialEq, PartialOrd, Eq, Ord)]
@@ -706,6 +738,7 @@ pub struct Session {
     active_snapshot: SessionSnapshot,
     snapshots: VecDeque<SessionSnapshot>,
     selected_snapshot_index: Option<usize>,
+    pause_generation: u64,
     id: SessionId,
     label: Option<SharedString>,
     adapter: DebugAdapterName,
@@ -723,6 +756,9 @@ pub struct Session {
     data_breakpoints: BTreeMap<String, DataBreakpointState>,
     background_tasks: Vec<Task<()>>,
     restart_task: Option<Task<()>>,
+    restart_store: WeakEntity<crate::worktree_store::WorktreeStore>,
+    restart_revoked: bool,
+    restart_subscription: Option<gpui::Subscription>,
     task_context: SharedTaskContext,
     memory: memory::Memory,
     quirks: SessionQuirks,
@@ -847,6 +883,7 @@ impl EventEmitter<SessionStateEvent> for Session {}
 impl Session {
     pub(crate) fn new(
         breakpoint_store: Entity<BreakpointStore>,
+        restart_store: WeakEntity<crate::worktree_store::WorktreeStore>,
         session_id: SessionId,
         parent_session: Option<Entity<Session>>,
         label: Option<SharedString>,
@@ -887,6 +924,7 @@ impl Session {
                 state: SessionState::Booting(None),
                 snapshots: VecDeque::with_capacity(DEBUG_HISTORY_LIMIT),
                 selected_snapshot_index: None,
+                pause_generation: 0,
                 active_snapshot: Default::default(),
                 id: session_id,
                 child_session_ids: HashSet::default(),
@@ -898,6 +936,9 @@ impl Session {
                 requests: Default::default(),
                 background_tasks: Vec::default(),
                 restart_task: None,
+                restart_store,
+                restart_revoked: false,
+                restart_subscription: None,
                 is_session_terminated: false,
                 ignore_breakpoints: false,
                 breakpoint_store,
@@ -934,6 +975,20 @@ impl Session {
         dap_store: WeakEntity<DapStore>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        if let Some(trust) = TrustedWorktrees::try_get_global(cx) {
+            let tree = worktree.read(cx).id();
+            let store = self.restart_store.clone();
+            self.restart_subscription = Some(cx.subscribe(&trust, move |session, _, event, cx| {
+                if let TrustedWorktreesEvent::Restricted(owner, paths) = event
+                    && *owner == store
+                    && (paths.is_empty() || paths.contains(&PathTrust::Worktree(tree)))
+                {
+                    session.restart_revoked = true;
+                    session.restart_task = None;
+                    cx.notify();
+                }
+            }));
+        }
         self.quirks.keep_session_on_last_child_exit = cx
             .try_global::<DapRegistry>()
             .and_then(|registry| registry.adapter(&self.adapter.0))
@@ -1614,6 +1669,7 @@ impl Session {
             return;
         }
 
+        self.invalidate_step_selection(cx);
         self.selected_snapshot_index = ix;
         cx.emit(SessionEvent::HistoricSnapshotSelected);
         cx.notify();
@@ -1680,6 +1736,16 @@ impl Session {
     }
 
     pub(crate) fn handle_dap_event(&mut self, event: Box<Events>, cx: &mut Context<Self>) {
+        if matches!(
+            event.as_ref(),
+            Events::Stopped(_)
+                | Events::Continued(_)
+                | Events::Exited(_)
+                | Events::Thread(_)
+                | Events::Invalidated(_)
+        ) {
+            self.invalidate_step_selection(cx);
+        }
         match *event {
             Events::Initialized(_) => {
                 debug_assert!(
@@ -2278,7 +2344,9 @@ impl Session {
         cx: &mut Context<Self>,
     ) -> Option<()> {
         if res.log_err().is_none() {
-            cx.emit(SessionStateEvent::Restart);
+            if self.can_restart(cx) {
+                cx.emit(SessionStateEvent::Restart);
+            }
             return None;
         }
         Some(())
@@ -2368,6 +2436,7 @@ impl Session {
     }
 
     pub fn restart_stack_frame(&mut self, stack_frame_id: u64, cx: &mut Context<Self>) {
+        self.invalidate_step_selection(cx);
         self.request(
             RestartStackFrameCommand { stack_frame_id },
             Self::empty_response,
@@ -2376,17 +2445,41 @@ impl Session {
         .detach();
     }
 
+    pub fn can_restart(&self, cx: &mut gpui::App) -> bool {
+        if self.restart_revoked || self.as_running().is_none() {
+            return false;
+        }
+        let Some(store) = self.restart_store.upgrade() else {
+            return false;
+        };
+        let Some(worktree) = self.worktree() else {
+            return false;
+        };
+        let tree = worktree.read(cx).id();
+        if store.read(cx).worktree_for_id(tree, cx).as_ref() != Some(&worktree) {
+            return false;
+        }
+        let Some(trust) = TrustedWorktrees::try_get_global(cx) else {
+            return self.restart_subscription.is_none();
+        };
+        trust.update(cx, |trust, cx| trust.can_trust(&store, tree, cx))
+    }
+
     pub fn restart(&mut self, args: Option<Value>, cx: &mut Context<Self>) {
-        if self.restart_task.is_some() || self.as_running().is_none() {
+        if self.restart_task.is_some() || !self.can_restart(cx) {
             return;
         }
 
+        self.invalidate_step_selection(cx);
         let supports_dap_restart = self.java_session.is_none()
             && self.capabilities.supports_restart_request.unwrap_or(false)
             && !self.is_terminated();
 
         self.restart_task = Some(cx.spawn(async move |this, cx| {
             this.update(cx, |session, cx| {
+                if !session.can_restart(cx) {
+                    return Task::ready(None);
+                }
                 if supports_dap_restart {
                     session.request(
                         RestartCommand {
@@ -2423,6 +2516,7 @@ impl Session {
             return Task::ready(());
         }
 
+        self.invalidate_step_selection(cx);
         self.is_session_terminated = true;
         self.active_snapshot.thread_states.exit_all_threads();
         cx.notify();
@@ -2534,6 +2628,7 @@ impl Session {
     ) {
         self.select_historic_snapshot(None, cx);
 
+        self.invalidate_step_selection(cx);
         self.active_snapshot
             .thread_states
             .continue_thread(thread_id);
@@ -2584,6 +2679,7 @@ impl Session {
             },
         };
 
+        self.invalidate_step_selection(cx);
         self.active_snapshot.thread_states.process_step(thread_id);
         self.request(
             command,
@@ -2593,9 +2689,86 @@ impl Session {
         .detach();
     }
 
+    fn invalidate_step_selection(&mut self, cx: &mut Context<Self>) {
+        self.pause_generation = self.pause_generation.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn step_in_available(&self, thread: ThreadId, frame: StackFrameId, generation: u64) -> bool {
+        generation == self.pause_generation
+            && !self.is_session_terminated
+            && self.as_running().is_some()
+            && self.selected_snapshot_index.is_none()
+            && StepInTargetsCommand::is_supported(&self.capabilities)
+            && self.thread_status(thread) == ThreadStatus::Stopped
+            && self
+                .active_snapshot
+                .threads
+                .get(&thread)
+                .is_some_and(|thread| {
+                    thread.stack_frames.iter().any(|candidate| {
+                        candidate.dap.id == frame
+                            && candidate.dap.presentation_hint
+                                != Some(StackFramePresentationHint::Label)
+                    })
+                })
+    }
+
+    pub fn step_in_targets(
+        &self,
+        thread: ThreadId,
+        frame: StackFrameId,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<StepInSelection>>> {
+        let generation = self.pause_generation;
+        if !self.step_in_available(thread, frame, generation) {
+            return None;
+        }
+        let session = cx.entity_id();
+        let request = self
+            .state
+            .request_dap(StepInTargetsCommand { frame_id: frame });
+        Some(cx.background_spawn(async move {
+            Ok(StepInSelection {
+                session,
+                generation,
+                thread,
+                frame,
+                targets: request.await?,
+            })
+        }))
+    }
+
+    pub fn step_in_selected(
+        &mut self,
+        selection: &StepInSelection,
+        index: usize,
+        granularity: SteppingGranularity,
+        cx: &mut Context<Self>,
+    ) {
+        if selection.session != cx.entity_id()
+            || !self.step_in_available(selection.thread, selection.frame, selection.generation)
+        {
+            return;
+        }
+        if let Some(target) = selection.targets.get(index) {
+            self.dispatch_step_in(selection.thread, Some(target.id), granularity, cx);
+        }
+    }
+
     pub fn step_in(
         &mut self,
         thread_id: ThreadId,
+        granularity: SteppingGranularity,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_step_in(thread_id, None, granularity, cx);
+    }
+
+    fn dispatch_step_in(
+        &mut self,
+        thread_id: ThreadId,
+        target_id: Option<u64>,
         granularity: SteppingGranularity,
         cx: &mut Context<Self>,
     ) {
@@ -2609,6 +2782,7 @@ impl Session {
             .unwrap_or_default();
 
         let command = StepInCommand {
+            target_id,
             inner: StepCommand {
                 thread_id: thread_id.0,
                 granularity: supports_stepping_granularity.then(|| granularity),
@@ -2616,6 +2790,7 @@ impl Session {
             },
         };
 
+        self.invalidate_step_selection(cx);
         self.active_snapshot.thread_states.process_step(thread_id);
         self.request(
             command,
@@ -2648,6 +2823,7 @@ impl Session {
             },
         };
 
+        self.invalidate_step_selection(cx);
         self.active_snapshot.thread_states.process_step(thread_id);
         self.request(
             command,
@@ -2680,6 +2856,7 @@ impl Session {
             },
         };
 
+        self.invalidate_step_selection(cx);
         self.active_snapshot.thread_states.process_step(thread_id);
 
         self.request(

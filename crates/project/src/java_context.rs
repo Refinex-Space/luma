@@ -8,7 +8,7 @@ mod tests;
 
 use crate::{
     DisableAiSettings, Project, WorktreeId,
-    java_project::{JavaImportStatus, JavaProjectSnapshot},
+    java_project::{JavaProjectSnapshot, JavaSemanticState},
     maven::{MavenModel, MavenStatus},
     trusted_worktrees::TrustedWorktrees,
 };
@@ -246,7 +246,7 @@ struct Epoch {
     sdk: Option<settings::JdkSettingsContent>,
     tree: WorktreeId,
     scan: usize,
-    servers: Vec<(usize, u64, u64, bool)>,
+    servers: Vec<(usize, JavaSemanticState)>,
     spring: Option<(usize, u64, (u64, u64, bool))>,
     reactors: Vec<(PathBuf, u64)>,
     visibility: Arc<Visibility>,
@@ -358,22 +358,17 @@ impl Scope {
                 })
                 .collect(),
         });
-        let model = project
-            .java_project(tree)
-            .filter(|state| state.status() == &JavaImportStatus::Ready)
-            .and_then(|state| state.snapshot())
-            .filter(|model| model.root.as_ref() == root)
-            .cloned();
+        let model = match project.java_semantic_state(tree, None) {
+            JavaSemanticState::Ready(_) => project
+                .java_project(tree)
+                .and_then(|state| state.snapshot())
+                .filter(|model| model.root.as_ref() == root)
+                .cloned(),
+            _ => None,
+        };
         let servers = project
             .java_projects_for_worktree(tree)
-            .map(|(id, state)| {
-                (
-                    id.0,
-                    state.snapshot().map_or(0, |m| m.revision),
-                    state.generated_revision(),
-                    state.status() == &JavaImportStatus::Ready,
-                )
-            })
+            .map(|(id, state)| (id.0, state.semantic_state(id)))
             .collect();
         let spring = project
             .spring_project(tree)
@@ -909,6 +904,35 @@ pub struct Session {
     history: Arc<Mutex<History>>,
 }
 
+/// Approval and delivery can outlive pagination. Retain only the original query
+/// inputs and their epochs, never the session's cached rows or continuations.
+#[derive(Clone)]
+pub struct Proof {
+    project: WeakEntity<Project>,
+    queries: Arc<[(Query, Epoch)]>,
+}
+
+/// A static caller link to one test method. This is not runtime line coverage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestRelation {
+    pub(crate) source: crate::ProjectPath,
+    pub(crate) lines: std::ops::Range<u32>,
+    pub(crate) selector: String,
+    pub(crate) module: String,
+    pub(crate) version: crate::java_project::JavaSemanticVersion,
+    pub(crate) source_revision: u64,
+}
+
+impl Proof {
+    pub fn current(&self, cx: &mut App) -> bool {
+        self.queries.iter().all(|(query, epoch)| {
+            query
+                .capture(&self.project, cx)
+                .is_ok_and(|scope| scope.epoch == *epoch)
+        })
+    }
+}
+
 impl Session {
     pub fn new(project: &Entity<Project>) -> Self {
         Self {
@@ -926,13 +950,78 @@ impl Session {
         Ok(self.capture(path, cx)?.tree)
     }
 
-    fn capture_query(&self, query: &Query, cx: &mut App) -> Result<Scope> {
-        let mut scope = self.capture(&query.path, cx)?;
-        if query.operation == Operation::Sdk {
+    pub fn test_relation(&self, page: &Page, record: &str, cx: &mut App) -> Option<TestRelation> {
+        if !self.current(page, cx) {
+            return None;
+        }
+        let snapshot = self
+            .history
+            .lock()
+            .snapshots
+            .iter()
+            .find(|entry| entry.revision == page.revision)?
+            .clone();
+        let row = snapshot
+            .records
+            .iter()
+            .find(|row| row.id == record && row.kind == "related_test")?;
+        let origin = row.related.as_ref()?;
+        let tree = self.authorized_tree(&origin.path, cx).ok()?;
+        let (_, relative) = origin.path.split_once('/')?;
+        let lines = row.detail.get("origin_start")?.parse().ok()?
+            ..row.detail.get("origin_end")?.parse().ok()?;
+        if tree != snapshot.epoch.tree || !lines.contains(&origin.range?.start.line) {
+            return None;
+        }
+        let project = self.project.upgrade()?;
+        let project = project.read(cx);
+        let JavaSemanticState::Ready(version) = project.java_semantic_state(tree, None) else {
+            return None;
+        };
+        Some(TestRelation {
+            source: crate::ProjectPath {
+                worktree_id: tree,
+                path: RelPath::from_unix_str(relative).ok()?.into_arc(),
+            },
+            lines,
+            selector: format!("{}#{}", row.detail.get("class")?, row.name),
+            module: row.site.module.clone()?,
+            version,
+            source_revision: project.java_source_revision(tree),
+        })
+    }
+
+    pub fn proof(&self, pages: &[Page]) -> Option<Proof> {
+        if pages.is_empty() {
+            return None;
+        }
+        let history = self.history.lock();
+        let queries = pages
+            .iter()
+            .map(|page| {
+                let snapshot = history
+                    .snapshots
+                    .iter()
+                    .find(|s| s.revision == page.revision)?;
+                Some((snapshot.key.clone(), snapshot.epoch.clone()))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Proof {
+            project: self.project.clone(),
+            queries: queries.into(),
+        })
+    }
+}
+
+impl Query {
+    fn capture(&self, project: &WeakEntity<Project>, cx: &mut App) -> Result<Scope> {
+        let project = project.upgrade().context(DENIED)?;
+        let mut scope =
+            project.update(cx, |project, cx| Scope::capture(project, &self.path, cx))?;
+        if self.operation == Operation::Sdk {
             scope.epoch.sdk = Some(crate::java_runtime::jdk_settings(cx));
         }
-        if matches!(query.operation, Operation::Diagnostics | Operation::Unused) {
-            let project = self.project.upgrade().context(DENIED)?;
+        if matches!(self.operation, Operation::Diagnostics | Operation::Unused) {
             let project = project.read(cx);
             let store = project.lsp_store();
             for handle in project.opened_buffers(cx) {
@@ -957,7 +1046,9 @@ impl Session {
         }
         Ok(scope)
     }
+}
 
+impl Session {
     pub fn current(&self, page: &Page, cx: &mut App) -> bool {
         let snapshot = self
             .history
@@ -967,7 +1058,8 @@ impl Session {
             .find(|s| s.revision == page.revision)
             .cloned();
         snapshot.is_some_and(|s| {
-            self.capture_query(&s.key, cx)
+            s.key
+                .capture(&self.project, cx)
                 .is_ok_and(|scope| s.epoch == scope.epoch)
         })
     }
@@ -990,7 +1082,7 @@ impl Session {
                     | Operation::DependencyImpact
             )
         {
-            return cx.update(|cx| self.capture_query(query, cx));
+            return cx.update(|cx| query.capture(&self.project, cx));
         }
         let name = query.path.split('/').next().context(INVALID)?;
         let mut visited = BTreeSet::new();
@@ -1059,7 +1151,7 @@ impl Session {
             current = cx.update(|cx| self.capture(name, cx))?;
             ensure!(current.tree == tree, "{STALE}");
         }
-        cx.update(|cx| self.capture_query(query, cx))
+        cx.update(|cx| query.capture(&self.project, cx))
     }
 
     pub fn query(&self, query: Query, cx: &mut App) -> Task<Result<Page>> {
@@ -1141,7 +1233,7 @@ impl Session {
                 })
                 .await?;
             ensure!(
-                cx.update(|cx| session.capture_query(&query, cx))?.epoch == epoch,
+                cx.update(|cx| query.capture(&session.project, cx))?.epoch == epoch,
                 "{STALE}"
             );
             let mut history = session.history.lock();

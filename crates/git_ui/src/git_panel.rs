@@ -1,6 +1,7 @@
 mod branch_mode;
 mod changelists;
 mod commit_actions;
+mod commit_checks;
 
 use git_ui_core::askpass_modal::AskPassModal;
 pub(crate) use git_ui_core::notifications::{open_output, show_error_toast};
@@ -1375,6 +1376,7 @@ pub struct GitPanel {
     signoff_enabled: bool,
     skip_hooks_enabled: bool,
     check_staged_changes: bool,
+    commit_checks: commit_checks::Checks,
     pending_serialization: Task<()>,
     pub(crate) project: Entity<Project>,
     scroll_handle: UniformListScrollHandle,
@@ -1694,6 +1696,7 @@ impl GitPanel {
 
             // just to let us render a placeholder editor.
             // Once the active git repo is set, this buffer will be replaced.
+            Self::watch_checks(&project, cx);
             let temporary_buffer = cx.new(|cx| Buffer::local(initial_commit_message, cx));
             let commit_editor = cx.new(|cx| {
                 commit_message_editor(temporary_buffer, None, project.clone(), true, window, cx)
@@ -1725,13 +1728,14 @@ impl GitPanel {
 
             if let Some(trust) = project::trusted_worktrees::TrustedWorktrees::try_get_global(cx) {
                 let store = project.read(cx).worktree_store().downgrade();
-                cx.subscribe(&trust, move |_, _, event, cx| {
+                cx.subscribe(&trust, move |panel, _, event, cx| {
                     use project::trusted_worktrees::TrustedWorktreesEvent;
                     match event {
                         TrustedWorktreesEvent::Restricted(owner, _)
                         | TrustedWorktreesEvent::Trusted(owner, _)
                             if *owner == store =>
                         {
+                            panel.invalidate_checks(cx);
                             cx.notify()
                         }
                         _ => {}
@@ -1752,9 +1756,11 @@ impl GitPanel {
                     | GitStoreEvent::RepositoryAdded
                     | GitStoreEvent::RepositoryRemoved(_)
                     | GitStoreEvent::ActiveRepositoryChanged(_) => {
+                        this.invalidate_checks(cx);
                         this.schedule_update(window, cx);
                     }
                     GitStoreEvent::GlobalConfigurationUpdated => {
+                        this.invalidate_checks(cx);
                         this.reset_git_access();
                         this.schedule_update(window, cx);
                     }
@@ -1852,6 +1858,7 @@ impl GitPanel {
                 signoff_enabled,
                 skip_hooks_enabled: false,
                 check_staged_changes: false,
+                commit_checks: commit_checks::Checks::default(),
                 pending_serialization: Task::ready(()),
                 single_staged_entry: None,
                 single_tracked_entry: None,
@@ -4791,6 +4798,10 @@ impl GitPanel {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
                 this.pending_commit.take();
+                if this.active_repository.as_ref().map(Entity::entity_id) == Some(repository_id) {
+                    this.invalidate_checks(cx);
+                    this.commit_checks.last_commit_ok = result.is_ok();
+                }
                 cx.notify();
 
                 match result {
@@ -6312,6 +6323,7 @@ impl GitPanel {
             self.clear_marks();
             self.set_skip_hooks_enabled(false, cx);
             self.check_staged_changes = false;
+            self.commit_checks.reset();
             if self.amend_pending {
                 // Leaving a repository with a pending amend: undo it so the amend
                 // state doesn't carry over to the newly active repository. The
@@ -6487,6 +6499,7 @@ impl GitPanel {
         if active_repository != self.active_repository {
             self.active_repository = active_repository;
             self.check_staged_changes = false;
+            self.commit_checks.reset();
             self.sync_changelists(cx);
             self.reset_git_access();
             self.clear_marks();
@@ -7528,7 +7541,10 @@ impl GitPanel {
                     .icon_size(IconSize::Small)
                     .icon_color(if self.skip_hooks_enabled {
                         Color::Warning
-                    } else if self.signoff_enabled || self.check_staged_changes {
+                    } else if self.signoff_enabled
+                        || self.check_staged_changes
+                        || self.strict_commit_checks()
+                    {
                         Color::Accent
                     } else {
                         Color::Muted
@@ -7546,6 +7562,7 @@ impl GitPanel {
                 let skip_hooks = self.skip_hooks_enabled;
                 let check_staged = self.check_staged_changes;
                 let can_check = self.can_check_staged_changes(cx);
+                let checks_menu = self.checks_menu(cx);
                 let can_uncommit = !amend
                     && self
                         .active_repository
@@ -7625,6 +7642,7 @@ impl GitPanel {
                                     }
                                 }),
                             )
+                            .map(|menu| checks_menu(menu, git_panel.clone()))
                             .separator()
                             .when(can_uncommit, |menu| {
                                 let git_panel = git_panel.clone();
@@ -8336,6 +8354,7 @@ impl GitPanel {
             .when(self.amend_pending, |footer| {
                 footer.child(self.render_pending_amend(cx))
             })
+            .children(self.render_commit_checks(cx))
             .child(
                 div()
                     .id("commit-footer")

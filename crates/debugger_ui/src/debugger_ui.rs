@@ -24,8 +24,15 @@ pub mod java;
 pub mod jvm;
 mod new_process_modal;
 mod persistence;
+mod run_toolbar;
+#[cfg(feature = "test-support")]
+pub use run_toolbar::run_configuration_ready;
+pub use run_toolbar::{ClearRunConfiguration, RunSelectedConfiguration, SelectRunConfiguration};
 pub(crate) mod session;
 pub mod spring_dashboard;
+#[cfg(all(feature = "test-support", target_os = "macos"))]
+#[path = "session/step_replay.rs"]
+pub mod step_replay;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests;
@@ -231,8 +238,10 @@ pub fn init(cx: &mut App) {
                 .when(status == Some(ThreadStatus::Stopped), |div| {
                     div.on_action({
                         let active_item = active_item.clone();
-                        move |_: &StepInto, _, cx| {
-                            active_item.update(cx, |item, cx| item.step_in(cx)).ok();
+                        move |_: &StepInto, window, cx| {
+                            active_item
+                                .update(cx, |item, cx| item.step_into(window, cx))
+                                .ok();
                         }
                     })
                     .on_action({
