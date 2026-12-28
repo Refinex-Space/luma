@@ -1,9 +1,9 @@
 use super::{
     BufferSnapshot, Dispatch, DispatchOwners,
     calls::{self, Method, token},
-    children, identifier_text,
+    children, hierarchy, identifier_text,
 };
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 use tree_sitter::Node;
 
 #[derive(Clone)]
@@ -11,7 +11,7 @@ pub(super) struct Candidate<'a> {
     pub(super) dispatch: &'a Dispatch,
     pub(super) owners: DispatchOwners,
     pub(super) method: Method<'a>,
-    pub(super) receiver: Cow<'a, str>,
+    pub(super) receiver: Range<usize>,
 }
 
 // Receiver and member are separate from the positional argument list. Restrict
@@ -55,6 +55,7 @@ pub(super) fn instance(call: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
 pub(super) struct Annotation<'a> {
     pub(super) name: Cow<'a, str>,
     pub(super) receiver: bool,
+    pub(super) range: Range<usize>,
 }
 
 pub(super) fn annotation<'a>(source: &'a BufferSnapshot, name: Node<'_>) -> Option<Annotation<'a>> {
@@ -80,6 +81,7 @@ pub(super) fn annotation<'a>(source: &'a BufferSnapshot, name: Node<'_>) -> Opti
     };
     Some(Annotation {
         name: identifier_text(source, name),
+        range: name.byte_range(),
         receiver,
     })
 }
@@ -217,56 +219,16 @@ pub(super) fn implementation(source: &BufferSnapshot, method: Node<'_>) -> bool 
     signature(source, method, false).is_some()
 }
 
-fn overrides(source: &BufferSnapshot, owner: Node<'_>, base: Node<'_>, expected: &str) -> bool {
-    let matches = |node: Node<'_>| {
-        matches!(node.kind(), "type_identifier" | "identifier")
-            && identifier_text(source, node) == expected
-    };
-    match (owner.kind(), base.kind()) {
-        ("impl_item", "trait_item") => owner.child_by_field_name("trait").is_some_and(matches),
-        ("class_declaration" | "abstract_class_declaration", "interface_declaration") => {
-            owner
-                .child_by_field_name("interfaces")
-                .into_iter()
-                .flat_map(children)
-                .filter(|list| list.kind() == "type_list")
-                .flat_map(children)
-                .any(matches)
-                || children(owner)
-                    .filter(|item| item.kind() == "class_heritage")
-                    .flat_map(children)
-                    .filter(|item| item.kind() == "implements_clause")
-                    .flat_map(children)
-                    .any(matches)
-        }
-        (
-            "class_declaration" | "abstract_class_declaration",
-            "class_declaration" | "abstract_class_declaration",
-        ) => {
-            owner
-                .child_by_field_name("superclass")
-                .into_iter()
-                .flat_map(children)
-                .any(matches)
-                || children(owner)
-                    .filter(|item| item.kind() == "class_heritage")
-                    .flat_map(children)
-                    .filter(|item| item.kind() == "extends_clause")
-                    .filter_map(|item| item.child_by_field_name("value"))
-                    .any(matches)
-        }
-        _ => false,
-    }
-}
-
 pub(super) fn resolve<'a>(
-    documents: &'a [BufferSnapshot],
+    proof: &mut hierarchy::Proof<'a>,
     dispatch: &'a Dispatch,
     caller: Node<'a>,
     reference: Node<'a>,
     declaration: Node<'a>,
     implementation: Node<'a>,
-) -> Option<(Method<'a>, Candidate<'a>)> {
+    annotation: impl FnOnce(Node<'a>) -> Option<Node<'a>>,
+) -> Option<Candidate<'a>> {
+    let documents = proof.documents;
     let binding = &dispatch.definition;
     let caller_source = documents.get(binding.caller)?;
     let base_source = documents.get(binding.callee)?;
@@ -277,9 +239,10 @@ pub(super) fn resolve<'a>(
     }
     let base = declaration.parent()?;
     let method = implementation.parent()?;
+    let (object, selector) = instance(call)?;
     if caller.has_error()
         || caller.descendant_count() > calls::MAX_NODES
-        || instance(call)?.1 != reference
+        || selector != reference
         || base.child_by_field_name("name")? != declaration
         || method.child_by_field_name("name")? != implementation
         || identifier_text(caller_source, reference) != identifier_text(base_source, declaration)
@@ -296,33 +259,39 @@ pub(super) fn resolve<'a>(
     let base_owner = base.parent()?.parent()?;
     let owner = method.parent()?.parent()?;
     let declaration_name = base_owner.child_by_field_name("name")?;
-    let receiver = identifier_text(base_source, declaration_name);
+    let receiver = annotation(object)?;
     let owner_name = if owner.kind() == "impl_item" {
         owner.child_by_field_name("type")?
     } else {
         owner.child_by_field_name("name")?
     };
-    if !matches!(owner_name.kind(), "identifier" | "type_identifier")
-        || !overrides(source, owner, base_owner, &receiver)
-    {
+    if !matches!(owner_name.kind(), "identifier" | "type_identifier") {
         return None;
     }
-    Some((
-        Method {
-            document: binding.caller,
-            node: caller,
+    if owner.kind() == "impl_item" {
+        // A supertrait bound alone does not implement its methods for this type.
+        let implemented = owner.child_by_field_name("trait")?;
+        let expected = identifier_text(base_source, declaration_name);
+        if base_owner.kind() != "trait_item"
+            || implemented.kind() != "type_identifier"
+            || identifier_text(source, implemented) != expected
+            || identifier_text(caller_source, receiver) != expected
+        {
+            return None;
+        }
+    } else {
+        proof.verify(dispatch, receiver, base_owner, owner)?;
+    }
+    Some(Candidate {
+        dispatch,
+        owners: DispatchOwners {
+            declaration: declaration_name.byte_range(),
+            implementation: owner_name.byte_range(),
         },
-        Candidate {
-            dispatch,
-            owners: DispatchOwners {
-                declaration: declaration_name.byte_range(),
-                implementation: owner_name.byte_range(),
-            },
-            receiver,
-            method: Method {
-                document: dispatch.implementation,
-                node: method,
-            },
+        receiver: receiver.byte_range(),
+        method: Method {
+            document: dispatch.implementation,
+            node: method,
         },
-    ))
+    })
 }

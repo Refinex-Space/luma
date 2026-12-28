@@ -589,7 +589,7 @@ impl<'a> Flow<'a> {
         self.sites = sites;
     }
 
-    fn evaluate_method(&mut self, method: Node<'_>) {
+    pub(super) fn evaluate_method(&mut self, method: Node<'_>) {
         let Some(body) = method.child_by_field_name("body") else {
             return;
         };
@@ -657,12 +657,14 @@ impl<'a> Flow<'a> {
                 .and_then(|binding| self.annotations.get(&binding))
                 .filter(|annotation| annotation.receiver);
             match (self.calls.branches.get(&key), annotation) {
-                (Some(targets), Some(annotation))
-                    if targets
+                (Some(targets), Some(annotation)) => {
+                    let matched: Vec<_> = targets
                         .iter()
-                        .all(|candidate| candidate.receiver == annotation.name) =>
-                {
-                    branches = Some(targets.clone());
+                        .filter(|candidate| candidate.receiver == annotation.range)
+                        .cloned()
+                        .collect();
+                    self.truncated |= matched.len() != targets.len();
+                    branches = (!matched.is_empty()).then_some(matched);
                 }
                 (Some(_), _) => self.truncated = true,
                 (None, Some(_)) if !self.calls.targets.contains_key(&key) => pending = Some(name),

@@ -38,6 +38,13 @@ struct Endpoint {
     range: Range<usize>,
 }
 
+#[derive(Clone, Copy)]
+enum Edge<'a> {
+    Incoming,
+    Outgoing,
+    Type { caller: &'a ProjectPath },
+}
+
 struct Session<'a> {
     access: &'a mut Access,
     buffers: &'a mut Vec<Entity<Buffer>>,
@@ -52,6 +59,8 @@ struct Scan {
     registrations: Vec<OpenLspBufferHandle>,
     _pending_documents: Vec<Entity<Buffer>>,
     dispatches: Vec<Dispatch>,
+    type_bindings: Vec<Binding>,
+    type_definitions: BTreeMap<(usize, usize, usize), Option<(ProjectPath, wire::Target)>>,
     implementations: BTreeMap<(usize, usize, usize), Vec<(ProjectPath, wire::Target)>>,
     visited: Vec<Query>,
     requests: usize,
@@ -137,7 +146,8 @@ impl Project {
                 let extension = async {
                     let mut pending = queries;
                     for _ in 0..6 {
-                        let before = scan.bindings.len() + scan.dispatches.len();
+                        let before =
+                            scan.bindings.len() + scan.dispatches.len() + scan.type_bindings.len();
                         for query in pending.drain(..) {
                             if !scan.visited.contains(&query) {
                                 scan.visited.push(query.clone());
@@ -157,7 +167,9 @@ impl Project {
                                 break;
                             }
                         }
-                        if scan.bindings.len() + scan.dispatches.len() == before {
+                        if scan.bindings.len() + scan.dispatches.len() + scan.type_bindings.len()
+                            == before
+                        {
                             break;
                         }
                         ensure!(cx.update(|cx| access.current(&project, cx)), "{}", stale());
@@ -169,14 +181,16 @@ impl Project {
                         });
                         let bindings = scan.bindings.clone();
                         let dispatches = scan.dispatches.clone();
+                        let type_bindings = scan.type_bindings.clone();
                         (trace, pending) = cx
                             .background_spawn(async move {
-                                graph::trace_with_dispatch(
+                                graph::trace_with_dispatch_evidence(
                                     &snapshots,
                                     offset,
                                     direction,
                                     &bindings,
                                     &dispatches,
+                                    &type_bindings,
                                 )
                             })
                             .await?;
@@ -329,6 +343,8 @@ impl Access {
                 registrations: Vec::new(),
                 _pending_documents: pending_documents,
                 dispatches: Vec::new(),
+                type_bindings: Vec::new(),
+                type_definitions: BTreeMap::new(),
                 implementations: BTreeMap::new(),
                 visited: Vec::new(),
                 requests: 0,
@@ -513,6 +529,11 @@ impl Scan {
             } => (OriginKind::Reference, document, declaration),
         };
         let incoming = kind == OriginKind::Reference;
+        let edge = if incoming {
+            Edge::Incoming
+        } else {
+            Edge::Outgoing
+        };
         let origin = session.buffers.get(document).cloned().context(stale())?;
         let path = session
             .project
@@ -545,7 +566,7 @@ impl Scan {
                 continue;
             }
             let Some(mut endpoint) = self
-                .endpoint(&anchor, target, selection, incoming, session, cx)
+                .endpoint(&anchor, target, selection, edge, session, cx)
                 .await
             else {
                 self.incomplete = true;
@@ -595,7 +616,7 @@ impl Scan {
                 // only an implementation response can prove the reverse edge.
                 let declaration = if dynamic {
                     let Some(declaration) = self
-                        .endpoint(&endpoint, destination, span, false, session, cx)
+                        .endpoint(&endpoint, destination, span, Edge::Outgoing, session, cx)
                         .await
                     else {
                         self.incomplete = true;
@@ -685,7 +706,7 @@ impl Scan {
                 continue;
             }
             let Some(target) = self
-                .endpoint(caller, path, selection, false, session, cx)
+                .endpoint(caller, path, selection, Edge::Outgoing, session, cx)
                 .await
             else {
                 self.incomplete = true;
@@ -700,6 +721,10 @@ impl Scan {
                 method: target.range,
             };
             if !self.dispatches.contains(&candidate) {
+                if !self.prove_dispatch(caller, &candidate, session, cx).await? {
+                    self.incomplete = true;
+                    continue;
+                }
                 self.dispatches.push(candidate);
             }
             matched = true;
@@ -708,22 +733,136 @@ impl Scan {
         Ok(())
     }
 
+    async fn prove_dispatch(
+        &mut self,
+        caller: &Endpoint,
+        candidate: &Dispatch,
+        session: &mut Session<'_>,
+        cx: &mut AsyncApp,
+    ) -> Result<bool> {
+        // A proof is scoped to this receiver. Two callers may be able to
+        // see the same implementation but different intermediate modules.
+        let mut proof = Vec::new();
+        let mut visited = BTreeSet::new();
+        for _ in 0..=DOCUMENTS {
+            ensure!(
+                cx.update(|cx| session.access.current(session.project, cx)),
+                "{}",
+                stale()
+            );
+            let snapshots = cx.update(|cx| {
+                session
+                    .buffers
+                    .iter()
+                    .map(|buffer| buffer.read(cx).snapshot())
+                    .collect::<Vec<_>>()
+            });
+            let queries = cx
+                .background_spawn({
+                    let candidate = candidate.clone();
+                    let proof = proof.clone();
+                    async move { graph::dispatch_type_queries(&snapshots, &candidate, &proof) }
+                })
+                .await?;
+            if queries.is_empty() {
+                for edge in proof {
+                    if !self.type_bindings.contains(&edge) {
+                        self.type_bindings.push(edge);
+                    }
+                }
+                return Ok(true);
+            }
+            let previous = visited.len();
+            for (document, range) in queries {
+                let key = (document, range.start, range.end);
+                if !visited.insert(key) {
+                    continue;
+                }
+                if visited.len() > REQUESTS {
+                    return Ok(false);
+                }
+                let source = session.buffers.get(document).cloned().context(stale())?;
+                let path = session
+                    .project
+                    .read_with(cx, |project, cx| Document::capture(project, &source, cx))
+                    .context(stale())?
+                    .path;
+                let known = Endpoint {
+                    document,
+                    path,
+                    range,
+                };
+                let binding = if let Some(answer) = self.type_definitions.get(&key) {
+                    answer.clone()
+                } else {
+                    // query rejects ambiguous definitions before path filtering.
+                    let rows = self
+                        .query(
+                            OriginKind::Definition,
+                            &source,
+                            &known.range,
+                            session.access,
+                            session.project,
+                            cx,
+                        )
+                        .await?;
+                    let answer = rows
+                        .first()
+                        .and_then(|row| wire::Target::parse(row, &self.collection.tree));
+                    self.type_definitions.insert(key, answer.clone());
+                    answer
+                };
+                let Some((target, selection)) = binding else {
+                    return Ok(false);
+                };
+                let Some(parent) = self
+                    .endpoint(
+                        &known,
+                        target,
+                        selection,
+                        Edge::Type {
+                            caller: &caller.path,
+                        },
+                        session,
+                        cx,
+                    )
+                    .await
+                else {
+                    return Ok(false);
+                };
+                proof.push(Binding {
+                    caller: document,
+                    reference: known.range,
+                    callee: parent.document,
+                    declaration: parent.range,
+                });
+            }
+            if visited.len() == previous {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
     async fn endpoint(
         &mut self,
         known: &Endpoint,
         target: ProjectPath,
         selection: wire::Target,
-        incoming: bool,
+        edge: Edge<'_>,
         session: &mut Session<'_>,
         cx: &mut AsyncApp,
     ) -> Option<Endpoint> {
-        let (caller, callee) = if incoming {
-            (&target, &known.path)
-        } else {
-            (&known.path, &target)
+        let incoming = matches!(edge, Edge::Incoming);
+        let (caller, callee, observer) = match edge {
+            Edge::Incoming => (&target, &known.path, None),
+            Edge::Outgoing => (&known.path, &target, None),
+            Edge::Type { caller } => (&known.path, &target, Some(caller)),
         };
         if !session.project.read_with(cx, |owner, cx| {
-            owner.value_call_visible(caller, callee, session.access.guard.source.java, cx)
+            let visible =
+                |from| owner.value_call_visible(from, callee, session.access.guard.source.java, cx);
+            visible(caller) && observer.is_none_or(visible)
         }) {
             return None;
         }
@@ -737,7 +876,21 @@ impl Scan {
             }) {
                 return None;
             }
-            self.catalog.permit(caller, callee, session, cx).await?
+            let permit = self.catalog.permit(caller, callee, session, cx).await?;
+            // A package import proving a call does not prove a type import.
+            // Keep type witnesses within the same package until both
+            // the receiver and the child have independent type-level proof.
+            if let Some(observer) = observer
+                && (!matches!(permit, packages::Permit::Local)
+                    || (observer != caller
+                        && !matches!(
+                            self.catalog.permit(observer, callee, session, cx).await?,
+                            packages::Permit::Local
+                        )))
+            {
+                return None;
+            }
+            permit
         } else {
             packages::Permit::Local
         };

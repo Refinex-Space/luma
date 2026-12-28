@@ -938,6 +938,220 @@ async fn value_flow_immediate_requery_keeps_temporary_documents_resolvable(
     }
 }
 
+const NARROW_CALL: &str = "import { Narrow } from './narrow'; export function test(s: Narrow, amount: number) { const total = s.apply(amount); return total; }";
+const STEP_DECL: &str = "export interface Step { apply(x: number): number; }";
+const NARROW_DECL: &str =
+    "import { Step } from './step'; export interface Narrow extends Step { tag: number; }";
+const BASE_DECL: &str = "import { Narrow } from './narrow'; export abstract class Base implements Narrow { tag = 1; abstract apply(x: number): number; }";
+const LEAF_DECL: &str = "import { Base } from './base'; export class Leaf extends Base { apply(x: number): number { return x + 1; } }";
+const PEER_DECL: &str = "import { Step } from './step'; export class Peer implements Step { apply(x: number): number { return x - 1; } }";
+
+#[derive(Clone, Copy)]
+enum ParentAnswer {
+    Unique,
+    Ambiguous,
+    Excluded,
+}
+
+async fn narrow_dispatch(answer: ParentAnswer, cx: &mut TestAppContext) -> Fixture {
+    let fixture = Fixture::with_files(
+        true,
+        true,
+        &[
+            ("app.ts", NARROW_CALL),
+            ("step.ts", STEP_DECL),
+            ("narrow.ts", NARROW_DECL),
+            ("base.ts", BASE_DECL),
+            ("omitted-package/base.ts", BASE_DECL),
+            ("leaf.ts", LEAF_DECL),
+            ("peer.ts", PEER_DECL),
+        ],
+        cx,
+    )
+    .await;
+    let routes = [
+        ("app.ts", NARROW_CALL, "apply", "step.ts", STEP_DECL),
+        ("app.ts", NARROW_CALL, "Narrow", "narrow.ts", NARROW_DECL),
+        ("narrow.ts", NARROW_DECL, "Step", "step.ts", STEP_DECL),
+        ("base.ts", BASE_DECL, "Narrow", "narrow.ts", NARROW_DECL),
+        ("leaf.ts", LEAF_DECL, "Base", "base.ts", BASE_DECL),
+        ("peer.ts", PEER_DECL, "Step", "step.ts", STEP_DECL),
+    ];
+    fixture
+        .server
+        .set_request_handler::<RawDefinition, _, _>(move |params, _| async move {
+            for (file, text, name, target, source) in routes {
+                let origin = function_location(file, text, name);
+                if params["textDocument"]["uri"] == origin.uri.as_str()
+                    && params["position"] == json!(origin.range.start)
+                {
+                    let location = function_location(target, source, name);
+                    if file == "leaf.ts" {
+                        let excluded =
+                            function_location("omitted-package/base.ts", BASE_DECL, "Base");
+                        match answer {
+                            ParentAnswer::Unique => {}
+                            ParentAnswer::Ambiguous => return Ok(json!([location, excluded])),
+                            ParentAnswer::Excluded => return Ok(json!(excluded)),
+                        }
+                    }
+                    return Ok(json!(location));
+                }
+            }
+            Ok(Value::Null)
+        });
+    fixture
+        .server
+        .set_request_handler::<request::GotoImplementation, _, _>(|_, _| async move {
+            Ok(Some(lsp::GotoDefinitionResponse::Array(vec![
+                function_location("peer.ts", PEER_DECL, "apply"),
+                function_location("leaf.ts", LEAF_DECL, "apply"),
+                function_location("leaf.ts", LEAF_DECL, "apply"),
+            ])))
+        });
+    fixture
+        .server
+        .set_request_handler::<request::References, _, _>(|params, _| async move {
+            let origin = params.text_document_position;
+            let implementation = function_location("leaf.ts", LEAF_DECL, "apply");
+            Ok(Some(
+                if origin.text_document.uri == implementation.uri
+                    && origin.position == implementation.range.start
+                {
+                    vec![function_location("app.ts", NARROW_CALL, "apply")]
+                } else {
+                    Vec::new()
+                },
+            ))
+        });
+    fixture
+}
+
+#[gpui::test]
+async fn value_flow_uses_a_narrow_receiver_and_tracks_intermediate_types(cx: &mut TestAppContext) {
+    use language::value_flow::{Direction, Kind};
+    let fixture = narrow_dispatch(ParentAnswer::Unique, cx).await;
+    let trace = fixture
+        .project
+        .update(cx, |owner, cx| {
+            owner.trace_values(
+                fixture.source.clone(),
+                fixture
+                    .source
+                    .read(cx)
+                    .anchor_after(NARROW_CALL.find("amount").expect("parameter")),
+                Direction::Sinks,
+                cx,
+            )
+        })
+        .await
+        .expect("forward");
+    let (leaf, base) = cx.read(|cx| {
+        let (flow, documents) = trace.checked(&fixture.project, cx).expect("current");
+        let branches = flow
+            .steps
+            .iter()
+            .filter(|step| {
+                step.document != 0 && step.kind == Kind::Parameter && step.dispatch.is_some()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(branches.len(), 1, "{flow:?}");
+        let step = branches.first().expect("implementation");
+        let leaf = documents.get(step.document).expect("file").clone();
+        assert_eq!(leaf.read(cx).text(), LEAF_DECL);
+        assert_eq!(LEAF_DECL.get(step.range.clone()), Some("x"));
+        assert!(
+            flow.steps
+                .iter()
+                .all(|step| documents.get(step.document).is_some_and(|doc| {
+                    let text = doc.read(cx).text();
+                    text != BASE_DECL && text != PEER_DECL && text != NARROW_DECL
+                }))
+        );
+        let base = documents
+            .iter()
+            .find(|doc| doc.read(cx).text() == BASE_DECL)
+            .expect("intermediate proof");
+        (leaf, base.clone())
+    });
+    let inverse = fixture
+        .project
+        .update(cx, |owner, cx| {
+            owner.trace_values(
+                leaf.clone(),
+                leaf.read(cx)
+                    .anchor_after(LEAF_DECL.find("x: number").expect("parameter")),
+                Direction::Sources,
+                cx,
+            )
+        })
+        .await
+        .expect("inverse");
+    cx.read(|cx| {
+        let (flow, docs) = inverse.checked(&fixture.project, cx).expect("current");
+        assert!(
+            flow.steps
+                .iter()
+                .any(|step| docs.get(step.document) == Some(&fixture.source)
+                    && step.kind == Kind::Parameter
+                    && NARROW_CALL.get(step.range.clone()) == Some("amount")),
+            "{flow:?}"
+        );
+        assert!(!docs.iter().any(|doc| doc.read(cx).text() == PEER_DECL));
+    });
+    base.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "// changed\n")], None, cx)
+    });
+    cx.read(|cx| {
+        assert!(!trace.current(&fixture.project, cx));
+        assert!(!inverse.current(&fixture.project, cx));
+    });
+}
+
+#[gpui::test]
+async fn value_flow_rejects_ambiguous_intermediate_types_before_filtering(cx: &mut TestAppContext) {
+    assert_inaccessible_parent(ParentAnswer::Ambiguous, cx).await;
+}
+
+#[gpui::test]
+async fn value_flow_never_opens_an_excluded_parent_to_complete_a_dispatch(cx: &mut TestAppContext) {
+    assert_inaccessible_parent(ParentAnswer::Excluded, cx).await;
+}
+
+async fn assert_inaccessible_parent(answer: ParentAnswer, cx: &mut TestAppContext) {
+    use language::value_flow::Direction;
+    let fixture = narrow_dispatch(answer, cx).await;
+    let trace = fixture
+        .project
+        .update(cx, |owner, cx| {
+            owner.trace_values(
+                fixture.source.clone(),
+                fixture
+                    .source
+                    .read(cx)
+                    .anchor_after(NARROW_CALL.find("amount").expect("parameter")),
+                Direction::Sinks,
+                cx,
+            )
+        })
+        .await
+        .expect("partial");
+    cx.read(|cx| {
+        let (flow, docs) = trace.checked(&fixture.project, cx).expect("current");
+        assert!(flow.incomplete);
+        assert!(!flow.steps.iter().any(|step| step.dispatch.is_some()));
+        assert!(!docs.iter().any(|doc| doc.read(cx).text() == BASE_DECL));
+        assert!(
+            !fixture
+                .project
+                .read(cx)
+                .opened_buffers(cx)
+                .into_iter()
+                .any(|doc| doc.read(cx).text() == BASE_DECL)
+        );
+    });
+}
+
 #[gpui::test]
 async fn value_flow_typescript_repeated_dispatch_preserves_each_argument(cx: &mut TestAppContext) {
     use language::value_flow::{Direction, Kind};

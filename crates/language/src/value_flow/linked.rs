@@ -1,7 +1,7 @@
 use super::{
-    Binding, BufferSnapshot, Calls, Direction, Dispatch, Flow, Frame, Query, State, Trace,
+    Binding, BufferSnapshot, Calls, Direction, Dispatch, Flow, Frame, Kind, Query, State, Trace,
     calls::{self, Method, Position},
-    children, dispatch, function, identifier_text, rust_imports, typescript_imports,
+    children, dispatch, function, hierarchy, identifier_text, rust_imports, typescript_imports,
 };
 use crate::HighlightSource;
 use anyhow::{Context as _, Result, ensure};
@@ -148,6 +148,168 @@ fn enclosing_method(mut node: Node<'_>) -> Option<Node<'_>> {
     Some(node)
 }
 
+fn syntax_trees(
+    documents: &[BufferSnapshot],
+    indices: impl Iterator<Item = usize>,
+) -> Result<BTreeMap<usize, Syntax<'_>>> {
+    let source = documents.first().context("Missing data flow document")?;
+    let name = source.language().context("No data flow language")?.name();
+    let typescript = matches!(name.as_ref(), "TypeScript" | "TSX");
+    ensure!(
+        typescript || matches!(name.as_ref(), "Rust" | "Java"),
+        "Unsupported data flow language"
+    );
+    let mut trees = BTreeMap::from([(0, Syntax::from_snapshot(source)?)]);
+    for document in indices {
+        if let std::collections::btree_map::Entry::Vacant(entry) = trees.entry(document)
+            && let Some(snapshot) = documents.get(document)
+            && let Some(language) = snapshot.language()
+            && (language.name() == name
+                || typescript && matches!(language.name().as_ref(), "TypeScript" | "TSX"))
+            && let Ok(tree) = Syntax::from_snapshot(snapshot)
+        {
+            entry.insert(tree);
+        }
+    }
+    Ok(trees)
+}
+
+fn dispatch_documents(candidate: &Dispatch) -> [usize; 3] {
+    [
+        candidate.definition.caller,
+        candidate.definition.callee,
+        candidate.implementation,
+    ]
+}
+
+impl<'a> Flow<'a> {
+    fn new(document: usize, source: &'a BufferSnapshot, calls: Calls<'a>) -> Self {
+        let language = source.language().map(|language| language.name());
+        Self {
+            document,
+            source,
+            queries: BTreeMap::new(),
+            annotations: BTreeMap::new(),
+            rust: language
+                .as_ref()
+                .is_some_and(|name| name.as_ref() == "Rust"),
+            typescript: language
+                .as_ref()
+                .is_some_and(|name| matches!(name.as_ref(), "TypeScript" | "TSX")),
+            state: State::default(),
+            vertices: Vec::new(),
+            edges: 0,
+            owner: None,
+            frame: Frame::default(),
+            calls,
+            sites: Vec::new(),
+            truncated: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Receivers {
+    methods: BTreeMap<Position, BTreeMap<Position, Range<usize>>>,
+}
+
+impl Receivers {
+    fn annotation<'a>(
+        &mut self,
+        source: &BufferSnapshot,
+        method: Method<'a>,
+        receiver: Node<'a>,
+    ) -> Option<Node<'a>> {
+        let document = method.document;
+        let key = Position::new(document, method.node.byte_range());
+        // A reverse lookup starts inside the implementation. Reuse the evaluator
+        // before adding a caller, including its shadowing and method-write rules.
+        let reads = self.methods.entry(key).or_insert_with(|| {
+            if calls::walk(method.node).any(|(_, depth)| depth > 96) {
+                return BTreeMap::new();
+            }
+            let mut calls = Calls::default();
+            calls.dispatch_enabled = true;
+            let mut flow = Flow::new(document, source, calls);
+            flow.evaluate_method(method.node);
+            flow.annotations
+                .into_iter()
+                .filter_map(|(index, annotation)| {
+                    let vertex = flow.vertices.get(index)?;
+                    (vertex.kind == Kind::Read && annotation.receiver).then(|| {
+                        (
+                            Position::new(document, vertex.range.clone()),
+                            annotation.range,
+                        )
+                    })
+                })
+                .collect()
+        });
+        let range = reads.get(&Position::new(document, receiver.byte_range()))?;
+        let node = method
+            .node
+            .named_descendant_for_byte_range(range.start, range.end)?;
+        (node.byte_range() == *range).then_some(node)
+    }
+}
+
+fn resolve_dispatch<'a>(
+    trees: &'a BTreeMap<usize, Syntax<'_>>,
+    candidate: &'a Dispatch,
+    receivers: &mut Receivers,
+    proof: &mut hierarchy::Proof<'a>,
+) -> Option<(Method<'a>, dispatch::Candidate<'a>, bool)> {
+    let binding = &candidate.definition;
+    let reference = trees.get(&binding.caller)?.identifier(&binding.reference)?;
+    let declaration = trees
+        .get(&binding.callee)?
+        .identifier(&binding.declaration)?;
+    let implementation = trees
+        .get(&candidate.implementation)?
+        .identifier(&candidate.method)?;
+    let caller = Method {
+        document: binding.caller,
+        node: enclosing_method(reference)?,
+    };
+    let source = proof.documents.get(binding.caller)?;
+    let target = dispatch::resolve(
+        proof,
+        candidate,
+        caller.node,
+        reference,
+        declaration,
+        implementation,
+        |receiver| receivers.annotation(source, caller, receiver),
+    )?;
+    let has_default = declaration.parent()?.child_by_field_name("body").is_some();
+    Some((caller, target, has_default))
+}
+
+/// Returns the next unresolved type references for this call and implementation.
+/// Each pair selects a type name in the supplied snapshot, never a method call.
+pub fn dispatch_type_queries(
+    documents: &[BufferSnapshot],
+    candidate: &Dispatch,
+    type_bindings: &[Binding],
+) -> Result<Vec<(usize, Range<usize>)>> {
+    if type_bindings.len() > hierarchy::MAX_BINDINGS {
+        return Ok(Vec::new());
+    }
+    let indices = dispatch_documents(candidate)
+        .into_iter()
+        .chain(type_bindings.iter().map(|binding| binding.callee));
+    let trees = syntax_trees(documents, indices)?;
+    let mut proof = hierarchy::Proof::new(
+        documents,
+        trees
+            .iter()
+            .map(|(&document, syntax)| (document, syntax.root())),
+        type_bindings,
+    );
+    resolve_dispatch(&trees, candidate, &mut Receivers::default(), &mut proof);
+    Ok(proof.queries)
+}
+
 /// Document zero owns the selected byte offset. Reuse the document order when
 /// adding resolved calls and deduplicate lookups across rounds in the project.
 pub fn trace_linked(
@@ -156,7 +318,7 @@ pub fn trace_linked(
     direction: Direction,
     bindings: &[Binding],
 ) -> Result<(Trace, Vec<Query>)> {
-    trace_inner(documents, offset, direction, bindings, None)
+    trace_inner(documents, offset, direction, bindings, None, &[])
 }
 
 /// Dispatch candidates must be provided separately from unique direct calls.
@@ -168,7 +330,27 @@ pub fn trace_with_dispatch(
     bindings: &[Binding],
     dispatches: &[Dispatch],
 ) -> Result<(Trace, Vec<Query>)> {
-    trace_inner(documents, offset, direction, bindings, Some(dispatches))
+    trace_with_dispatch_evidence(documents, offset, direction, bindings, dispatches, &[])
+}
+
+/// Type references prove ancestry only. They cannot create calls, return sites
+/// or value-flow vertices in intermediate documents.
+pub fn trace_with_dispatch_evidence(
+    documents: &[BufferSnapshot],
+    offset: usize,
+    direction: Direction,
+    bindings: &[Binding],
+    dispatches: &[Dispatch],
+    type_bindings: &[Binding],
+) -> Result<(Trace, Vec<Query>)> {
+    trace_inner(
+        documents,
+        offset,
+        direction,
+        bindings,
+        Some(dispatches),
+        type_bindings,
+    )
 }
 
 fn trace_inner(
@@ -177,50 +359,33 @@ fn trace_inner(
     direction: Direction,
     bindings: &[Binding],
     dispatches: Option<&[Dispatch]>,
+    type_bindings: &[Binding],
 ) -> Result<(Trace, Vec<Query>)> {
     let source = documents.first().context("Missing data flow document")?;
-    let name = source.language().context("No data flow language")?.name();
-    let typescript = matches!(name.as_ref(), "TypeScript" | "TSX");
-    ensure!(
-        typescript || matches!(name.as_ref(), "Rust" | "Java"),
-        "Unsupported data flow language"
-    );
     ensure!(
         offset <= source.len() && source.clip_offset(offset, text::Bias::Left) == offset,
         "Invalid data flow position"
     );
-    let root = Syntax::from_snapshot(source)?;
-    let mut trees = BTreeMap::new();
     let mut calls = Calls::default();
     calls.dispatch_enabled = dispatches.is_some();
     let dispatches = dispatches.unwrap_or_default();
     // Never infer uniqueness from the first N of a longer list of definitions.
-    if bindings.len().saturating_add(dispatches.len()) <= calls::MAX_SITES {
-        for document in bindings
-            .iter()
-            .flat_map(|binding| [binding.caller, binding.callee])
-            .chain(dispatches.iter().flat_map(|candidate| {
-                [
-                    candidate.definition.caller,
-                    candidate.definition.callee,
-                    candidate.implementation,
-                ]
-            }))
-        {
-            if document != 0
-                && let Some(snapshot) = documents.get(document)
-                && let Some(language) = snapshot.language()
-                && (language.name() == name
-                    || typescript && matches!(language.name().as_ref(), "TypeScript" | "TSX"))
-            {
-                trees
-                    .entry(document)
-                    .or_insert_with(|| Syntax::from_snapshot(snapshot).ok());
-            }
+    calls.truncated = bindings.len().saturating_add(dispatches.len()) > calls::MAX_SITES;
+    let valid_types = type_bindings.len() <= hierarchy::MAX_BINDINGS;
+    let mut indices = Vec::new();
+    if !calls.truncated {
+        indices.extend(
+            bindings
+                .iter()
+                .flat_map(|binding| [binding.caller, binding.callee]),
+        );
+        if valid_types {
+            indices.extend(dispatches.iter().flat_map(dispatch_documents));
+            indices.extend(type_bindings.iter().map(|binding| binding.callee));
         }
-    } else {
-        calls.truncated = true;
     }
+    let trees = syntax_trees(documents, indices.into_iter())?;
+    let root = trees.get(&0).context("Missing data flow syntax")?;
     let method = enclosing_method(
         root.root()
             .named_descendant_for_byte_range(offset, offset)
@@ -241,13 +406,7 @@ fn trace_inner(
                 *candidate = None;
             }
         }
-        let syntax = |document| {
-            if document == 0 {
-                Some(&root)
-            } else {
-                trees.get(&document).and_then(Option::as_ref)
-            }
-        };
+        let mut receivers = Receivers::default();
         let mut branches = BTreeMap::<_, Vec<&Dispatch>>::new();
         for candidate in dispatches {
             let binding = &candidate.definition;
@@ -262,6 +421,7 @@ fn trace_inner(
             // implementation. Filtering invalid results must never remove ambiguity.
             calls.reject(key);
             if unique.remove(&key).is_some()
+                || !valid_types
                 || group
                     .windows(2)
                     .any(|pair| matches!(pair, [a, b] if a.definition != b.definition))
@@ -270,28 +430,19 @@ fn trace_inner(
                 continue;
             }
             for candidate in group {
-                let binding = &candidate.definition;
-                let resolve = || {
-                    let reference = syntax(binding.caller)?.identifier(&binding.reference)?;
-                    let declaration = syntax(binding.callee)?.identifier(&binding.declaration)?;
-                    let implementation =
-                        syntax(candidate.implementation)?.identifier(&candidate.method)?;
-                    let caller = enclosing_method(reference)?;
-                    let (caller, target) = dispatch::resolve(
-                        documents,
-                        candidate,
-                        caller,
-                        reference,
-                        declaration,
-                        implementation,
-                    )?;
-                    let has_default = declaration.parent()?.child_by_field_name("body").is_some();
-                    Some((caller, target, has_default))
-                };
-                if let Some((caller, target, has_default)) = resolve() {
+                let mut proof = hierarchy::Proof::new(
+                    documents,
+                    trees
+                        .iter()
+                        .map(|(&document, syntax)| (document, syntax.root())),
+                    type_bindings,
+                );
+                if let Some((caller, target, has_default)) =
+                    resolve_dispatch(&trees, candidate, &mut receivers, &mut proof)
+                {
                     // Inherited behavior may run without an override. The declaration
                     // is not itself evidence of a returned implementation.
-                    calls.truncated |= has_default;
+                    calls.truncated |= has_default || !proof.queries.is_empty();
                     calls.branch(key, caller, target);
                 } else {
                     calls.truncated = true;
@@ -303,8 +454,8 @@ fn trace_inner(
                 resolve(
                     binding,
                     documents,
-                    syntax(binding.caller)?,
-                    syntax(binding.callee)?,
+                    trees.get(&binding.caller)?,
+                    trees.get(&binding.callee)?,
                     &mut calls,
                 )
             });
@@ -315,22 +466,7 @@ fn trace_inner(
             }
         }
     }
-    let mut flow = Flow {
-        document: 0,
-        source,
-        queries: BTreeMap::new(),
-        annotations: BTreeMap::new(),
-        rust: name.as_ref() == "Rust",
-        typescript,
-        state: State::default(),
-        vertices: Vec::new(),
-        edges: 0,
-        owner: None,
-        frame: Frame::default(),
-        calls,
-        sites: Vec::new(),
-        truncated: false,
-    };
+    let mut flow = Flow::new(0, source, calls);
     flow.build(method, documents);
     if flow.vertices.is_empty() && flow.truncated {
         return Ok((

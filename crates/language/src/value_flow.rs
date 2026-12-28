@@ -1,5 +1,6 @@
 mod calls;
 mod dispatch;
+mod hierarchy;
 mod linked;
 #[cfg(test)]
 mod linked_tests;
@@ -109,7 +110,8 @@ pub enum Query {
 }
 
 pub use linked::{
-    dispatch_reference, rust_call_import, trace_linked, trace_with_dispatch, typescript_call_import,
+    dispatch_reference, dispatch_type_queries, rust_call_import, trace_linked, trace_with_dispatch,
+    trace_with_dispatch_evidence, typescript_call_import,
 };
 
 fn function(node: Node<'_>) -> bool {

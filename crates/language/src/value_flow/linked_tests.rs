@@ -1,7 +1,8 @@
 use super::{
-    Binding, Direction, Dispatch, Kind, Query, Trace, dispatch_reference, rust_call_import,
+    Binding, Direction, Dispatch, Kind, Query, Trace, dispatch_reference, dispatch_type_queries,
+    rust_call_import,
     tests::{document, java, typescript},
-    trace_linked, trace_with_dispatch, typescript_call_import,
+    trace_linked, trace_with_dispatch, trace_with_dispatch_evidence, typescript_call_import,
 };
 use crate::{Language, LanguageConfig, rust_lang};
 use gpui::TestAppContext;
@@ -78,6 +79,474 @@ fn candidate(
         implementation,
         method: identifier(body, &method),
     }
+}
+
+#[gpui::test]
+fn data_flow_dispatch_narrow_receiver_requires_the_whole_inheritance_path(cx: &mut TestAppContext) {
+    let source = "interface Root { transform(input: number): number; }
+        interface Narrow extends Root {}
+        abstract class Base implements Narrow { abstract transform(n: number): number; }
+        class Leaf extends Base { transform(value: number): number { return value; } }
+        class Peer implements Root { transform(other: number): number { return other; } }
+        function run(service: Narrow, amount: number) { return service.transform(amount); }";
+    let documents = [document(typescript(), source, cx)];
+    let [leaf, peer] = ["transform(value", "transform(other"].map(|signature| Dispatch {
+        definition: Binding {
+            caller: 0,
+            reference: identifier(source, "transform(amount"),
+            callee: 0,
+            declaration: identifier(source, "transform(input"),
+        },
+        implementation: 0,
+        method: identifier(source, signature),
+    });
+    for (from, direction, to) in [
+        ("amount:", Direction::Sinks, "value"),
+        ("value:", Direction::Sources, "amount"),
+    ] {
+        for (targets, incomplete) in [
+            (vec![leaf.clone()], false),
+            (vec![peer.clone(), leaf.clone()], true),
+        ] {
+            let (trace, _) = trace_with_dispatch(
+                &documents,
+                source.find(from).expect("parameter"),
+                direction,
+                &[],
+                &targets,
+            )
+            .expect("narrow receiver");
+            assert!(
+                contains(&trace, 0, source, Kind::Parameter, to),
+                "{trace:?}"
+            );
+            assert_eq!(trace.incomplete, incomplete, "{trace:?}");
+            assert!(
+                trace
+                    .steps
+                    .iter()
+                    .all(|step| step.dispatch.as_ref() != Some(&peer))
+            );
+        }
+    }
+}
+
+fn type_binding(
+    (caller, source): (usize, &str),
+    (callee, target): (usize, &str),
+    name: &str,
+) -> Binding {
+    let reference = source.rfind(name).expect("type reference");
+    let declaration = target.find(name).expect("type name");
+    Binding {
+        caller,
+        reference: reference..reference + name.len(),
+        callee,
+        declaration: declaration..declaration + name.len(),
+    }
+}
+
+#[gpui::test]
+fn data_flow_dispatch_verifies_cross_document_ancestry_in_both_directions(cx: &mut TestAppContext) {
+    let mut cases = vec![(
+        typescript(),
+        tsx(),
+        "function run(service: Narrow, amount: number) { return service.transform(amount); }",
+        "export interface Root { transform(input: number): number; }",
+        "export class Leaf extends Base { transform(value: number): number { return value; } }",
+        "export abstract class Base implements Narrow { abstract transform(n: number): number; }",
+        "export interface Narrow extends Root {}",
+    )];
+    if let Some(java) = java() {
+        cases.push((
+            java.clone(), java,
+            "class App { int run(Narrow service, int amount) { return service.transform(amount); } }",
+            "interface Root { int transform(int input); }",
+            "class Leaf extends Base { @Override public int transform(int value) { return value; } }",
+            "abstract class Base implements Narrow {}",
+            "interface Narrow extends Root {}",
+        ));
+    }
+    for (language, implementation_language, caller, root, leaf, base, narrow) in cases {
+        let docs = [
+            document(language.clone(), caller, cx),
+            document(language.clone(), root, cx),
+            document(implementation_language, leaf, cx),
+            document(language.clone(), base, cx),
+            document(language.clone(), narrow, cx),
+            document(language.clone(), narrow, cx),
+        ];
+        for (call, body, source, from, direction, to) in [
+            (0, 2, caller, "amount", Direction::Sinks, "value"),
+            (2, 0, leaf, "value", Direction::Sources, "amount"),
+        ] {
+            let mut documents = docs.clone();
+            documents.swap(0, call);
+            let mut target = candidate(caller, "transform(amount", root, leaf, body);
+            target.definition.caller = call;
+            let evidence = [
+                type_binding((call, caller), (4, narrow), "Narrow"),
+                type_binding((body, leaf), (3, base), "Base"),
+                type_binding((3, base), (4, narrow), "Narrow"),
+                type_binding((4, narrow), (1, root), "Root"),
+            ];
+            let offset = source.find(from).expect("anchor");
+            let check = |bindings: &[Binding], accepted: bool| {
+                let (trace, _) = trace_with_dispatch_evidence(
+                    &documents,
+                    offset,
+                    direction,
+                    &[],
+                    std::slice::from_ref(&target),
+                    bindings,
+                )
+                .expect("cross-document dispatch");
+                assert_eq!(trace.incomplete, !accepted, "{trace:?} {bindings:?}");
+                assert!(
+                    trace
+                        .steps
+                        .iter()
+                        .all(|step| step.document == call || step.document == body)
+                );
+                let parameter = trace
+                    .steps
+                    .iter()
+                    .find(|step| step.document == 2 && step.kind == Kind::Parameter);
+                assert_eq!(parameter.is_some(), accepted, "{trace:?}");
+                if let Some(step) = parameter {
+                    let result = if direction == Direction::Sources {
+                        caller
+                    } else {
+                        leaf
+                    };
+                    assert_eq!(result.get(step.range.clone()), Some(to));
+                    assert_eq!(step.dispatch.as_ref(), Some(&target));
+                }
+            };
+            for (given, wanted) in [(0, 2), (2, 3), (3, 4), (4, 4)] {
+                let proof = &evidence[..given];
+                let requests = dispatch_type_queries(&documents, &target, proof).expect("queries");
+                let expected = evidence[given..wanted]
+                    .iter()
+                    .map(|binding| (binding.caller, binding.reference.clone()))
+                    .collect::<Vec<_>>();
+                assert_eq!(requests, expected);
+                check(proof, given == evidence.len());
+            }
+            let [receiver, _, intermediate, terminal] = &evidence;
+            let mut duplicated = evidence.to_vec();
+            duplicated.push(intermediate.clone());
+            check(&duplicated, true);
+            for invalid in [
+                Binding {
+                    callee: 5,
+                    ..intermediate.clone()
+                },
+                Binding {
+                    callee: 5,
+                    ..receiver.clone()
+                },
+                Binding {
+                    declaration: 0..usize::MAX,
+                    ..terminal.clone()
+                },
+                Binding {
+                    declaration: intermediate.reference.clone(),
+                    callee: 3,
+                    ..intermediate.clone()
+                },
+                Binding {
+                    reference: intermediate.reference.start..intermediate.reference.end - 1,
+                    ..intermediate.clone()
+                },
+                Binding {
+                    declaration: target.definition.declaration.clone(),
+                    ..terminal.clone()
+                },
+            ] {
+                let mut changed = evidence.to_vec();
+                changed.retain(|edge| edge.caller != invalid.caller);
+                changed.push(invalid.clone());
+                check(&changed, false);
+                if evidence.iter().any(|edge| {
+                    edge.caller == invalid.caller && edge.reference == invalid.reference
+                }) {
+                    let mut conflict = evidence.to_vec();
+                    conflict.push(invalid);
+                    check(&conflict, false);
+                    conflict.reverse();
+                    check(&conflict, false);
+                }
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn data_flow_dispatch_diamond_keeps_independent_implementations_and_calls(cx: &mut TestAppContext) {
+    let source = "interface Root { transform(input: number): number; }
+        interface Left extends Root {}
+        interface Right extends Root {}
+        class Both implements Left, Right { transform(value: number): number { return value; } }
+        class Other implements Root { transform(other: number): number { return other; } }
+        function run(service: Root, first: number, next: number) {
+            const a = service.transform(first);
+            const b = service.transform(next);
+            return a + b;
+        }";
+    let documents = [document(typescript(), source, cx)];
+    let mut targets = Vec::new();
+    for call in ["transform(first", "transform(next"] {
+        for implementation in ["transform(value", "transform(other", "transform(value"] {
+            let mut target = candidate(source, call, source, source, 0);
+            target.definition.callee = 0;
+            target.method = identifier(source, implementation);
+            assert!(
+                dispatch_type_queries(&documents, &target, &[])
+                    .expect("local")
+                    .is_empty()
+            );
+            targets.push(target);
+        }
+    }
+    for _ in 0..2 {
+        for (anchor, direction, expected) in [
+            ("first:", Direction::Sinks, ["value", "other"]),
+            ("next:", Direction::Sinks, ["value", "other"]),
+            ("value:", Direction::Sources, ["first", "next"]),
+            ("other:", Direction::Sources, ["first", "next"]),
+        ] {
+            let (trace, _) = trace_with_dispatch(
+                &documents,
+                source.find(anchor).expect("parameter"),
+                direction,
+                &[],
+                &targets,
+            )
+            .expect("diamond dispatch");
+            assert!(!trace.incomplete, "{trace:?}");
+            let parameters = trace
+                .steps
+                .iter()
+                .filter(|step| step.kind == Kind::Parameter && step.dispatch.is_some())
+                .collect::<Vec<_>>();
+            assert_eq!(parameters.len(), 2, "{trace:?}");
+            for name in expected {
+                let step = parameters
+                    .iter()
+                    .find(|step| source.get(step.range.clone()) == Some(name))
+                    .expect("distinct parameter");
+                let target = step.dispatch.as_ref().expect("possible target");
+                let (call, body) = if direction == Direction::Sinks {
+                    (anchor.trim_end_matches(':'), name)
+                } else {
+                    (name, anchor.trim_end_matches(':'))
+                };
+                assert_eq!(
+                    target.definition.reference,
+                    identifier(source, &format!("transform({call}"))
+                );
+                assert_eq!(
+                    target.method,
+                    identifier(source, &format!("transform({body}"))
+                );
+                assert!(step.is_possible());
+            }
+        }
+        targets.reverse();
+    }
+}
+
+#[gpui::test]
+fn data_flow_dispatch_direct_evidence_does_not_hide_invalid_paths(cx: &mut TestAppContext) {
+    for (parents, extra, valid) in [
+        ("Root, Middle", "interface Middle extends Root {}", true),
+        ("Root, Middle", "interface Middle extends Middle {}", false),
+        ("Middle, Root", "interface Middle extends Middle {}", false),
+        (
+            "Root, Middle",
+            "interface Middle {} interface Middle extends Root {}",
+            false,
+        ),
+        ("Root, Middle", "class Middle {}", false),
+        (
+            "Root, Middle",
+            "interface Middle extends Root {} type Middle = Root;",
+            false,
+        ),
+        (
+            "Middle",
+            "interface Middle extends Root {} interface Middle extends Root {}",
+            false,
+        ),
+        (
+            "Middle",
+            "interface Middle extends Other {} interface Other extends Middle, Root {}",
+            false,
+        ),
+    ] {
+        let source = format!("interface Root {{ transform(input: number): number; }}
+            {extra}
+            class Direct implements Root {{ transform(other: number): number {{ return other; }} }}
+            class Leaf implements {parents} {{ transform(value: number): number {{ return value; }} }}
+            function run(service: Root, amount: number) {{ return service.transform(amount); }}");
+        let documents = [document(typescript(), &source, cx)];
+        let targets = ["transform(other", "transform(value"].map(|marker| {
+            let mut target = candidate(&source, "transform(amount", &source, &source, 0);
+            target.definition.callee = 0;
+            target.method = identifier(&source, marker);
+            target
+        });
+        let (trace, _) = trace_with_dispatch(
+            &documents,
+            source.find("amount:").expect("parameter"),
+            Direction::Sinks,
+            &[],
+            &targets,
+        )
+        .expect("independent candidates");
+        assert!(contains(&trace, 0, &source, Kind::Parameter, "other"));
+        assert_eq!(
+            contains(&trace, 0, &source, Kind::Parameter, "value"),
+            valid,
+            "{extra} {trace:?}"
+        );
+        assert_eq!(trace.incomplete, !valid);
+    }
+}
+
+#[gpui::test]
+fn data_flow_dispatch_hierarchy_limits_preserve_short_alternatives(cx: &mut TestAppContext) {
+    let mut check = |declarations: &str, parents: &str, accepted: bool| {
+        let source = format!("interface Root {{ transform(input: number): number; }}
+            {declarations}
+            class Direct implements Root {{ transform(other: number): number {{ return other; }} }}
+            class Leaf implements {parents} {{ transform(value: number): number {{ return value; }} }}
+            function run(service: Root, amount: number) {{ return service.transform(amount); }}");
+        let documents = [document(typescript(), &source, cx)];
+        let targets = ["transform(value", "transform(other"].map(|marker| {
+            let mut target = candidate(&source, "transform(amount", &source, &source, 0);
+            target.definition.callee = 0;
+            target.method = identifier(&source, marker);
+            target
+        });
+        for (from, direction, to) in [
+            ("amount:", Direction::Sinks, "value"),
+            ("value:", Direction::Sources, "amount"),
+        ] {
+            let (trace, _) = trace_with_dispatch(
+                &documents,
+                source.find(from).expect("start"),
+                direction,
+                &[],
+                &targets,
+            )
+            .expect("bounded ancestry");
+            assert_eq!(
+                contains(&trace, 0, &source, Kind::Parameter, to),
+                accepted,
+                "{parents} {trace:?}"
+            );
+            assert_eq!(trace.incomplete, !accepted);
+            if direction == Direction::Sinks {
+                assert!(contains(&trace, 0, &source, Kind::Parameter, "other"));
+            }
+        }
+    };
+    let mut chain = String::new();
+    let mut previous = "Root".to_owned();
+    for level in 1..=12 {
+        let name = format!("Layer{level}");
+        chain.push_str(&format!("interface {name} extends {previous} {{}}\n"));
+        previous = name;
+    }
+    check(&chain, "Layer11", true);
+    check(&chain, "Layer12", false);
+
+    let declarations = (0..31)
+        .map(|index| format!("interface Side{index} extends Root {{}}\n"))
+        .collect::<String>();
+    let sides = |count| {
+        (0..count)
+            .map(|index| format!("Side{index}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    check(&declarations, &sides(30), true);
+    check(&declarations, &sides(31), false);
+
+    for extra in ["", ", Tail"] {
+        let mut declarations = "interface Tail {} ".to_owned();
+        for name in ["A", "B", "C", "D", "E", "F"] {
+            declarations.push_str(&format!("interface {name} {{}}\n"));
+        }
+        for index in 0..8 {
+            let suffix = if index == 0 { extra } else { "" };
+            declarations.push_str(&format!(
+                "interface Side{index} extends Root, A, B, C, D, E, F{suffix} {{}}\n"
+            ));
+        }
+        check(&declarations, &sides(8), extra.is_empty());
+    }
+
+    let mut diamond = String::new();
+    let mut previous = "Root".to_owned();
+    for level in 1..=6 {
+        for side in ["Left", "Right"] {
+            diamond.push_str(&format!(
+                "interface {side}{level} extends {previous} {{}}\n"
+            ));
+        }
+        previous = format!("Left{level}, Right{level}");
+    }
+    check(&diamond, &previous, true);
+    check(&diamond, &format!("{previous}, Root"), false);
+}
+
+#[gpui::test]
+fn data_flow_dispatch_does_not_guess_lexically_hidden_types_or_supertraits(
+    cx: &mut TestAppContext,
+) {
+    let root = "interface Root { transform(input: number): number; }";
+    let leaf = "class Leaf implements Root { transform(value: number): number { return value; } }";
+    for caller in [
+        "function run<Root>(service: Root, amount: number) { return service.transform(amount); }",
+        "function run(amount: number) { type Root = Other; const service: Root = other; return service.transform(amount); }",
+        "import { Other as Root } from './api'; function run(service: Root, amount: number) { return service.transform(amount); }",
+    ] {
+        let documents = [caller, root, leaf].map(|source| document(typescript(), source, cx));
+        let target = candidate(caller, "transform(amount", root, leaf, 2);
+        let (trace, _) = trace_with_dispatch(
+            &documents,
+            caller.find("amount:").expect("parameter"),
+            Direction::Sinks,
+            &[],
+            &[target],
+        )
+        .expect("shadowed type");
+        assert!(
+            trace.incomplete && trace.steps.iter().all(|step| step.document == 0),
+            "{caller} {trace:?}"
+        );
+    }
+    let caller =
+        "trait Child: Price {} fn run(rate: &dyn Child, amount: i32) -> i32 { rate.scale(amount) }";
+    let documents = [caller, PRICE, DOUBLE].map(|source| document(rust_lang(), source, cx));
+    let target = candidate(caller, "scale(amount", PRICE, DOUBLE, 2);
+    assert!(
+        dispatch_type_queries(&documents, &target, &[])
+            .expect("Rust")
+            .is_empty()
+    );
+    let (trace, _) = trace_with_dispatch(
+        &documents,
+        caller.find("amount:").expect("parameter"),
+        Direction::Sinks,
+        &[],
+        &[target],
+    )
+    .expect("unproven supertrait implementation");
+    assert!(trace.incomplete && trace.steps.iter().all(|step| step.document == 0));
 }
 
 #[gpui::test]
