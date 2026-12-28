@@ -1,6 +1,7 @@
 pub(crate) mod generated;
 mod graph;
 mod jdt;
+pub(crate) mod source;
 mod store;
 mod uri;
 pub use uri::parse_java_uri;

@@ -1,0 +1,678 @@
+use super::*;
+use crate::lsp_store::OpenLspBufferHandle;
+use language::{
+    BufferSnapshot, ToOffset as _,
+    value_flow::{self as graph, Binding, Direction, Query, Trace},
+};
+use std::ops::Range;
+use util::ResultExt as _;
+
+const DOCUMENTS: usize = 12;
+const REQUESTS: usize = 24;
+const BYTES: usize = 8 * 1024 * 1024;
+const DEADLINE: Duration = Duration::from_secs(3);
+
+/// A row is meaningful only with the exact set of documents that proved its call path.
+pub struct ValueTrace {
+    trace: Trace,
+    buffers: Vec<Entity<Buffer>>,
+    access: Access,
+}
+
+struct Access {
+    trust: WeakEntity<crate::trusted_worktrees::TrustedWorktreesStore>,
+    guard: SymbolTrace,
+    server: Option<LanguageServerId>,
+    java_revision: Option<u64>,
+    held: Vec<(Entity<Buffer>, i32, OpenLspBufferHandle)>,
+}
+
+struct Scan {
+    server: LanguageServerId,
+    collection: Collection,
+    bindings: Vec<Binding>,
+    visited: Vec<Query>,
+    requests: usize,
+    bytes: usize,
+    incomplete: bool,
+}
+
+impl ValueTrace {
+    pub fn current(&self, project: &Entity<Project>, cx: &App) -> bool {
+        self.access.current(project, cx)
+    }
+
+    pub fn checked<'a>(
+        &'a self,
+        project: &Entity<Project>,
+        cx: &App,
+    ) -> Option<(&'a Trace, &'a [Entity<Buffer>])> {
+        self.current(project, cx)
+            .then_some((&self.trace, &self.buffers))
+    }
+
+    pub fn cancelled(&self) -> LocalBoxFuture<'static, ()> {
+        self.access.guard.cancelled()
+    }
+}
+
+impl Project {
+    /// Resolve only direct calls reached from this value. A missing language
+    /// service must not take away the existing single-document analysis.
+    pub fn trace_values(
+        &self,
+        buffer: Entity<Buffer>,
+        anchor: Anchor,
+        direction: Direction,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ValueTrace>> {
+        let Some(root) = Document::capture(self, &buffer, cx).filter(|_| self.is_local()) else {
+            return Task::ready(Err(anyhow::anyhow!(restricted())));
+        };
+        let snapshot = buffer.read(cx).snapshot();
+        if !anchor.is_valid(&snapshot) {
+            return Task::ready(Err(anyhow::anyhow!(stale())));
+        }
+        let offset = anchor.to_offset(&snapshot);
+        let Some((mut access, routing)) = Access::capture(self, &root, cx) else {
+            return Task::ready(Err(anyhow::anyhow!(restricted())));
+        };
+        cx.spawn(async move |owner, cx| {
+            let project = owner.upgrade().context(stale())?;
+            let linked = routing.is_some();
+            let (mut trace, queries) = cx
+                .background_spawn(async move {
+                    if linked {
+                        graph::trace_linked(&[snapshot], offset, direction, &[])
+                    } else {
+                        graph::trace(&snapshot, offset, direction).map(|trace| (trace, Vec::new()))
+                    }
+                })
+                .await?;
+            let mut buffers = vec![buffer];
+            if let Some(mut scan) = routing
+                && !queries.is_empty()
+            {
+                // Keep the server read-only even between queries while nested
+                // documents are being registered and their versions synchronized.
+                let read_only = cx
+                    .update(|cx| {
+                        project
+                            .read(cx)
+                            .lsp_store()
+                            .read(cx)
+                            .prevent_workspace_edits(scan.server)
+                    })
+                    .context(stale())?;
+                let deadline = cx.background_executor().timer(DEADLINE);
+                let cancelled = access.guard.cancelled();
+                let extension = async {
+                    let mut pending = queries;
+                    for _ in 0..6 {
+                        let before = scan.bindings.len();
+                        for query in pending.drain(..) {
+                            if !scan.visited.contains(&query) {
+                                scan.visited.push(query.clone());
+                                scan.extend(query, &mut access, &mut buffers, &project, cx)
+                                    .await?;
+                            }
+                            if scan.requests >= REQUESTS {
+                                scan.incomplete = true;
+                                break;
+                            }
+                        }
+                        if scan.bindings.len() == before {
+                            break;
+                        }
+                        ensure!(cx.update(|cx| access.current(&project, cx)), "{}", stale());
+                        let snapshots = cx.update(|cx| {
+                            buffers
+                                .iter()
+                                .map(|buffer| buffer.read(cx).snapshot())
+                                .collect::<Vec<BufferSnapshot>>()
+                        });
+                        let bindings = scan.bindings.clone();
+                        (trace, pending) = cx
+                            .background_spawn(async move {
+                                graph::trace_linked(&snapshots, offset, direction, &bindings)
+                            })
+                            .await?;
+                        if pending.is_empty() {
+                            break;
+                        }
+                    }
+                    if pending.iter().any(|query| !scan.visited.contains(query)) {
+                        scan.incomplete = true;
+                    }
+                    anyhow::Ok(())
+                };
+                let timed_out = futures::select_biased! {
+                    _ = cancelled.fuse() => anyhow::bail!(stale()),
+                    _ = deadline.fuse() => true,
+                    result = extension.fuse() => {result?; false},
+                };
+                drop(read_only);
+                trace.incomplete |= timed_out || scan.incomplete;
+            }
+            let result = ValueTrace {
+                trace,
+                buffers,
+                access,
+            };
+            ensure!(cx.update(|cx| result.current(&project, cx)), "{}", stale());
+            Ok(result)
+        })
+    }
+}
+
+impl Access {
+    fn capture(
+        project: &Project,
+        root: &Document,
+        cx: &mut Context<Project>,
+    ) -> Option<(Self, Option<Scan>)> {
+        let tree = root.path.worktree_id;
+        let trust = TrustedWorktrees::try_get_global(cx)?;
+        if !trust.update(cx, |trust, cx| {
+            trust.can_trust(&project.worktree_store(), tree, cx)
+        }) {
+            return None;
+        }
+        let source = root.buffer.read(cx);
+        let language = source.language()?.name();
+        let bytes = source.len();
+        let java = (language.as_ref() == "Java").then(|| project.java_semantic_state(tree, None));
+        let link = project
+            .lsp_store()
+            .update(cx, |store, cx| {
+                let mut servers = Vec::new();
+                let mut selected = None;
+                for id in store.relevant_server_ids_for_capability_check(&root.buffer, cx) {
+                    let server = store.language_server_for_id(id)?;
+                    let version = store.current_document_version(root.buffer.read(cx), id)?;
+                    if java.is_none_or(
+                        |state| matches!(state, JavaSemanticState::Ready(v) if v.server == id),
+                    ) && server.is_connected()
+                        && server
+                            .capabilities()
+                            .position_encoding
+                            .is_none_or(|value| value == lsp::PositionEncodingKind::UTF16)
+                        && store.text_document_capability_matches_for_server(
+                            &root.buffer,
+                            id,
+                            request::GotoDefinition::METHOD,
+                            |caps| accepts(OriginKind::Definition, caps.server_capabilities),
+                            cx,
+                        )
+                    {
+                        if selected.is_some() {
+                            return None;
+                        }
+                        selected = Some(id);
+                    }
+                    servers.push(Server {
+                        id,
+                        instance: Arc::downgrade(&server),
+                        version,
+                    });
+                }
+                Some((selected?, servers))
+            })
+            .filter(|_| bytes <= BYTES);
+        let (server, servers) = link.unzip();
+        let scan = server.and_then(|server| {
+            let snapshot = project.worktree_for_id(tree, cx)?.read(cx).snapshot();
+            let opened = project
+                .opened_buffers(cx)
+                .into_iter()
+                .filter_map(|handle| {
+                    let document = handle.read(cx);
+                    let path = ProjectPath::from_file(document.file()?.as_ref(), cx);
+                    (path.worktree_id == tree)
+                        .then(|| (path, (handle.entity_id(), document.version())))
+                })
+                .collect();
+            Some(Scan {
+                server,
+                collection: Collection {
+                    tree: snapshot,
+                    opened,
+                    visited: BTreeSet::new(),
+                    origins: BTreeMap::new(),
+                },
+                bindings: Vec::new(),
+                visited: Vec::new(),
+                requests: 0,
+                bytes,
+                incomplete: false,
+            })
+        });
+        let (active, revoked) = async_channel::bounded(1);
+        let subscriptions =
+            project.observe_trace_document(root, &trust, server.into_iter().collect(), &active, cx);
+        let source = Source {
+            owner: cx.weak_entity(),
+            file: root.clone(),
+            language,
+            servers: servers.unwrap_or_default(),
+            java,
+            active,
+            cancellations: vec![revoked],
+            _subscriptions: subscriptions,
+        };
+        let guard = SymbolTrace {
+            source,
+            documents: BTreeMap::new(),
+            results: Vec::new(),
+            gaps: BTreeSet::new(),
+        };
+        Some((
+            Self {
+                trust: trust.downgrade(),
+                java_revision: java.map(|_| project.java_source_revision(tree)),
+                guard,
+                server,
+                held: Vec::new(),
+            },
+            scan,
+        ))
+    }
+
+    fn current(&self, project: &Entity<Project>, cx: &App) -> bool {
+        if TrustedWorktrees::try_get_global(cx).is_none_or(|trust| trust.downgrade() != self.trust)
+        {
+            return false;
+        }
+        // Local-only results still carry the revocation subscription, even
+        // when no service can prove a cross-file edge.
+        let Some(server) = self.server else {
+            let source = &self.guard.source;
+            return source.owner == project.downgrade()
+                && !source.active.is_closed()
+                && source.file.current(project.read(cx), cx);
+        };
+        self.guard.current(project, cx)
+            && self.java_revision.is_none_or(|revision| {
+                project
+                    .read(cx)
+                    .java_source_revision(self.guard.source.file.path.worktree_id)
+                    == revision
+            })
+            && self.held.iter().all(|(buffer, version, _)| {
+                let document = buffer.read(cx);
+                document
+                    .language()
+                    .is_some_and(|language| language.name() == self.guard.source.language)
+                    && project
+                        .read(cx)
+                        .lsp_store()
+                        .read(cx)
+                        .is_current_document_version(document, server, *version)
+            })
+    }
+}
+
+impl Scan {
+    async fn query(
+        &mut self,
+        kind: OriginKind,
+        buffer: &Entity<Buffer>,
+        range: &Range<usize>,
+        access: &Access,
+        project: &Entity<Project>,
+        cx: &mut AsyncApp,
+    ) -> Result<Vec<Value>> {
+        if self.requests >= REQUESTS {
+            self.incomplete = true;
+            return Ok(Vec::new());
+        }
+        let Some(request) = cx.update(|cx| {
+            if !access.current(project, cx) {
+                return None;
+            }
+            let owner = project.read(cx);
+            let document = Document::capture(owner, buffer, cx)?;
+            let store = owner.lsp_store();
+            let server = store.read(cx).language_server_for_id(self.server)?;
+            let method = match kind {
+                OriginKind::Definition => request::GotoDefinition::METHOD,
+                OriginKind::Reference => request::References::METHOD,
+                _ => return None,
+            };
+            if !store.update(cx, |store, cx| {
+                store.text_document_capability_matches_for_server(
+                    buffer,
+                    self.server,
+                    method,
+                    |caps| accepts(kind, caps.server_capabilities),
+                    cx,
+                )
+            }) {
+                return None;
+            }
+            let uri =
+                lsp::Uri::from_file_path(self.collection.tree.absolutize(&document.path.path))
+                    .ok()?;
+            let position = point_to_lsp(range.start.to_point_utf16(buffer.read(cx)));
+            Some(wire::query(kind, &server, &uri, position))
+        }) else {
+            self.incomplete = true;
+            return Ok(Vec::new());
+        };
+        self.requests += 1;
+        let reply = request.await;
+        ensure!(cx.update(|cx| access.current(project, cx)), "{}", stale());
+        let Reply::Language(_, Ok(payload)) = reply else {
+            self.incomplete = true;
+            return Ok(Vec::new());
+        };
+        let mut rows = match payload {
+            Value::Null => Vec::new(),
+            Value::Array(rows) => rows,
+            row => vec![row],
+        };
+        // A filtered second location must never turn an ambiguous result into
+        // proof of a single definition.
+        if kind == OriginKind::Definition && rows.len() != 1 {
+            self.incomplete = true;
+            rows.clear();
+        } else if rows.len() > REQUESTS {
+            self.incomplete = true;
+            rows.truncate(REQUESTS);
+        }
+        Ok(rows)
+    }
+
+    async fn extend(
+        &mut self,
+        query: Query,
+        access: &mut Access,
+        buffers: &mut Vec<Entity<Buffer>>,
+        project: &Entity<Project>,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let (kind, original, range) = match query {
+            Query::Definition {
+                document,
+                reference,
+            } => (OriginKind::Definition, document, reference),
+            Query::References {
+                document,
+                declaration,
+            } => (OriginKind::Reference, document, declaration),
+        };
+        let origin = buffers.get(original).cloned().context(stale())?;
+        let path = project
+            .read_with(cx, |owner, cx| Document::capture(owner, &origin, cx))
+            .context(stale())?
+            .path;
+        let targets = self
+            .query(kind, &origin, &range, access, project, cx)
+            .await?;
+        for row in targets {
+            let Some((target, selection)) = wire::Target::parse(&row, &self.collection.tree) else {
+                self.incomplete = true;
+                continue;
+            };
+            if target == path {
+                continue;
+            }
+            let (caller, callee) = if kind == OriginKind::Definition {
+                (&path, &target)
+            } else {
+                (&target, &path)
+            };
+            if !project.read_with(cx, |owner, cx| {
+                owner.value_call_visible(caller, callee, access.guard.source.java, cx)
+            }) {
+                self.incomplete = true;
+                continue;
+            }
+            let Some((index, target_range)) = self
+                .document(&target, selection, access, buffers, project, cx)
+                .await
+            else {
+                self.incomplete = true;
+                continue;
+            };
+            let binding = if kind == OriginKind::Definition {
+                Binding {
+                    caller: original,
+                    reference: range.clone(),
+                    callee: index,
+                    declaration: target_range,
+                }
+            } else {
+                // References include non-call sites and can be ambiguous. Require
+                // the exact inverse definition before offering a link to the AST.
+                let candidate = buffers.get(index).context(stale())?;
+                let rows = self
+                    .query(
+                        OriginKind::Definition,
+                        candidate,
+                        &target_range,
+                        access,
+                        project,
+                        cx,
+                    )
+                    .await?;
+                let Some((destination, span)) = rows
+                    .first()
+                    .and_then(|row| wire::Target::parse(row, &self.collection.tree))
+                else {
+                    self.incomplete = true;
+                    continue;
+                };
+                if destination != path
+                    || origin.read_with(cx, |buffer, _| span.offsets(buffer.as_rope()))
+                        != Some((range.start, range.end))
+                {
+                    self.incomplete = true;
+                    continue;
+                }
+                Binding {
+                    caller: index,
+                    reference: target_range,
+                    callee: original,
+                    declaration: range.clone(),
+                }
+            };
+            if !self.bindings.contains(&binding) {
+                self.bindings.push(binding);
+            }
+        }
+        Ok(())
+    }
+
+    async fn snapshot_for(
+        &self,
+        path: &ProjectPath,
+        access: &Access,
+        project: &Entity<Project>,
+        cx: &mut AsyncApp,
+    ) -> Option<worktree::Snapshot> {
+        let mut snapshot = self.collection.tree.clone();
+        if snapshot.entry_for_path(&path.path).is_some() {
+            return Some(snapshot);
+        }
+        // A second edge may share a directory that the first one just
+        // discovered. Never refresh a previously known file to mask edits.
+        let original = path
+            .path
+            .ancestors()
+            .skip(1)
+            .find_map(|part| snapshot.entry_for_path(part))?;
+        if !original.kind.is_unloaded() {
+            return None;
+        }
+        let directory = original.path.clone();
+        let id = original.id;
+        let mut previous = None;
+        for _ in 0..24 {
+            let tree =
+                project.read_with(cx, |owner, cx| owner.worktree_for_id(path.worktree_id, cx))?;
+            snapshot = tree.read_with(cx, |tree, _| tree.snapshot());
+            if !cx.update(|cx| access.current(project, cx))
+                || snapshot.entry_for_path(&directory)?.id != id
+            {
+                return None;
+            }
+            if snapshot.entry_for_path(&path.path).is_some() {
+                return Some(snapshot);
+            }
+            let next = project.read_with(cx, |owner, cx| {
+                crate::symbol_index::pending_source_directory(owner, path, cx)
+            })?;
+            if previous == Some(next) {
+                return None;
+            }
+            previous = Some(next);
+            tree.update(cx, |tree, cx| tree.expand_entry(next, cx))?
+                .await
+                .log_err()?;
+        }
+        None
+    }
+
+    async fn document(
+        &mut self,
+        path: &ProjectPath,
+        target: wire::Target,
+        access: &mut Access,
+        buffers: &mut Vec<Entity<Buffer>>,
+        project: &Entity<Project>,
+        cx: &mut AsyncApp,
+    ) -> Option<(usize, Range<usize>)> {
+        if !cx.update(|cx| access.current(project, cx)) {
+            return None;
+        }
+        if let Some(doc) = access.guard.documents.get(path).or_else(|| {
+            (access.guard.source.file.path == *path).then_some(&access.guard.source.file)
+        }) {
+            let index = buffers.iter().position(|buffer| buffer == &doc.buffer)?;
+            let (start, end) = doc
+                .buffer
+                .read_with(cx, |buffer, _| target.offsets(buffer.as_rope()))?;
+            return Some((index, start..end));
+        }
+        if self.collection.visited.len() >= DOCUMENTS - 1
+            || !self.collection.visited.insert(path.clone())
+        {
+            return None;
+        }
+        let tree = self.snapshot_for(path, access, project, cx).await?;
+        let size = tree.entry_for_path(&path.path)?.size;
+        if usize::try_from(size).ok()? > BYTES.saturating_sub(self.bytes) {
+            return None;
+        }
+        let (document, locations) = self
+            .collection
+            .resolve(&access.guard, &tree, path, vec![target], cx)
+            .await?;
+        let &(start, end) = locations.first()?;
+        let buffer = &document.buffer;
+        let mut registration = None;
+        // An unopened target becomes eligible for the next definition request
+        // only after the same server knows this exact text version.
+        for attempt in 0..=6 {
+            let ready = cx.update(|cx| {
+                let owner = project.read(cx);
+                if !access.current(project, cx) || !document.current(owner, cx) {
+                    return None;
+                }
+                let source = buffer.read(cx);
+                if source.len() > BYTES.saturating_sub(self.bytes) {
+                    return None;
+                }
+                let Some(language) = source.language() else {
+                    return Some(None);
+                };
+                if language.name() != access.guard.source.language {
+                    return None;
+                }
+                registration.get_or_insert_with(|| {
+                    project.update(cx, |owner, cx| {
+                        owner.register_buffer_with_language_servers(buffer, cx)
+                    })
+                });
+                Some(
+                    project
+                        .read(cx)
+                        .lsp_store()
+                        .read(cx)
+                        .current_document_version(buffer.read(cx), self.server),
+                )
+            })?;
+            if let Some(version) = ready {
+                let trust = cx.update(|cx| TrustedWorktrees::try_get_global(cx))?;
+                let subscriptions = project.update(cx, |owner, cx| {
+                    owner.observe_trace_document(
+                        &document,
+                        &trust,
+                        vec![self.server],
+                        &access.guard.source.active,
+                        cx,
+                    )
+                });
+                access.guard.source._subscriptions.extend(subscriptions);
+                self.bytes += buffer.read_with(cx, |buffer, _| buffer.len());
+                let index = buffers.len();
+                buffers.push(buffer.clone());
+                access.held.push((buffer.clone(), version, registration?));
+                access.guard.documents.insert(path.clone(), document);
+                return Some((index, start..end));
+            }
+            if attempt < 6 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(5 << attempt))
+                    .await;
+            }
+        }
+        None
+    }
+}
+
+impl Project {
+    fn value_call_visible(
+        &self,
+        caller: &ProjectPath,
+        callee: &ProjectPath,
+        java: Option<JavaSemanticState>,
+        cx: &App,
+    ) -> bool {
+        if !self.is_local()
+            || caller.worktree_id != callee.worktree_id
+            || self.is_shared()
+            || self.is_disconnected(cx)
+        {
+            return false;
+        }
+        let extension = caller.path.extension();
+        if extension != callee.path.extension() {
+            return false;
+        }
+        match java {
+            None => matches!(extension, Some("rs" | "ts" | "tsx")),
+            Some(JavaSemanticState::Ready(version))
+                if extension == Some("java")
+                    && self.java_semantic_state(caller.worktree_id, Some(version.server))
+                        == JavaSemanticState::Ready(version) =>
+            {
+                let owner = self
+                    .java_project(caller.worktree_id)
+                    .and_then(|state| state.snapshot());
+                let Some(model) = owner else {
+                    return false;
+                };
+                let Some(from) = self.absolute_path(caller, cx) else {
+                    return false;
+                };
+                let Some(to) = self.absolute_path(callee, cx) else {
+                    return false;
+                };
+                model.permits_value_flow(&from, &to)
+            }
+            _ => false,
+        }
+    }
+}

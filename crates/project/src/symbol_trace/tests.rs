@@ -1,0 +1,1040 @@
+use super::*;
+use crate::{
+    lsp_store::OpenLspBufferHandle,
+    trusted_worktrees::{self, PathTrust},
+};
+use fs::FakeFs;
+use gpui::TestAppContext;
+use language::{FakeLspAdapter, Language, LanguageConfig, LanguageMatcher};
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use util::path;
+
+struct RawDefinition;
+impl request::Request for RawDefinition {
+    type Params = Value;
+    type Result = Value;
+    const METHOD: &'static str = request::GotoDefinition::METHOD;
+}
+
+struct Fixture {
+    project: Entity<Project>,
+    source: Entity<Buffer>,
+    server: lsp::FakeLanguageServer,
+    _registration: OpenLspBufferHandle,
+}
+
+fn uri(file: &str) -> String {
+    lsp::Uri::from_file_path(Path::new(path!("/trace")).join(file))
+        .expect("file URI")
+        .as_str()
+        .to_owned()
+}
+
+fn span(line: u32, start: u32, end: u32) -> lsp::Range {
+    lsp::Range::new(
+        lsp::Position::new(line, start),
+        lsp::Position::new(line, end),
+    )
+}
+
+impl Fixture {
+    async fn new(typescript: bool, cx: &mut TestAppContext) -> Self {
+        Self::setup(typescript, false, cx).await
+    }
+
+    async fn setup(typescript: bool, values: bool, cx: &mut TestAppContext) -> Self {
+        cx.update(|cx| {
+            let mut settings = SettingsStore::test(cx);
+            settings.update_user_settings(cx, |user| {
+                user.project.worktree.private_files =
+                    Some(serde_json::from_value(json!(["**/hidden.rs"])).expect("private file"))
+            });
+            cx.set_global(settings);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        let root = Path::new(path!("/trace"));
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(root,json!({
+            "lib.rs":"trait Cost {}\nstruct Item;\nimpl Cost for Item {}\nmacro_rules! bill { () => { 1 } }\nfn use_it<T: Cost>() { bill!(); }",
+            "hidden.rs":"pub struct Hidden;",
+            "outside.rs":"😀item",
+            "app.ts":"import { charge } from './index';\ncharge();",
+            "index.ts":"export { total as charge } from './policy';",
+            "policy.ts":"export function total() {}"
+        })).await;
+        if values {
+            for (path, contents) in [("lib.rs", QUOTE), ("calc.rs", PRICE), ("math.rs", SCALE)] {
+                fs.insert_file(&root.join(path), contents.as_bytes().to_vec())
+                    .await;
+            }
+        }
+        fs.insert_file(path!("/external.rs"), b"external".to_vec())
+            .await;
+        let project = Project::test_with_worktree_trust(fs, [root], cx).await;
+        let language = if typescript {
+            Arc::new(Language::new(
+                LanguageConfig {
+                    name: "TypeScript".into(),
+                    matcher: Arc::new(LanguageMatcher {
+                        path_suffixes: vec!["ts".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                None,
+            ))
+        } else {
+            language::rust_lang()
+        };
+        let mut servers = project.read_with(cx, |project, cx| {
+            let tree = project
+                .visible_worktrees(cx)
+                .next()
+                .expect("tree")
+                .read(cx)
+                .id();
+            let name = language.name();
+            project.languages().add(language);
+            let servers = project.languages().register_fake_lsp(
+                name,
+                FakeLspAdapter {
+                    name: "origin-server",
+                    capabilities: lsp::ServerCapabilities {
+                        text_document_sync: Some(lsp::TextDocumentSyncCapability::Kind(
+                            lsp::TextDocumentSyncKind::INCREMENTAL,
+                        )),
+                        definition_provider: Some(lsp::OneOf::Left(true)),
+                        references_provider: values.then_some(lsp::OneOf::Left(true)),
+                        implementation_provider: (!typescript)
+                            .then_some(lsp::ImplementationProviderCapability::Simple(true)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            (tree, project.worktree_store(), servers)
+        });
+        cx.update(|cx| {
+            TrustedWorktrees::try_get_global(cx)
+                .expect("trust")
+                .update(cx, |trust, cx| {
+                    trust.trust(
+                        &servers.1,
+                        [PathTrust::Worktree(servers.0)].into_iter().collect(),
+                        cx,
+                    )
+                })
+        });
+        let (source, registration) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(
+                    root.join(if typescript { "app.ts" } else { "lib.rs" }),
+                    cx,
+                )
+            })
+            .await
+            .expect("source");
+        let server = servers.2.next().await.expect("language server");
+        server.set_request_handler::<RawDefinition, _, _>(|_, _| async { Ok(Value::Null) });
+        if !typescript {
+            server.set_request_handler::<request::GotoImplementation, _, _>(|_, _| async {
+                Ok(None)
+            });
+        }
+        cx.run_until_parked();
+        Self {
+            project,
+            source,
+            server,
+            _registration: registration,
+        }
+    }
+
+    fn trace(&self, offset: usize, cx: &mut TestAppContext) -> Task<Result<SymbolTrace>> {
+        self.project.update(cx, |project, cx| {
+            project.trace_symbol_origins(
+                self.source.clone(),
+                self.source.read(cx).anchor_after(offset),
+                cx,
+            )
+        })
+    }
+}
+
+#[gpui::test]
+async fn semantic_rust_impl_and_macro_keep_distinct_origins(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(false, cx).await;
+    fixture
+        .server
+        .set_request_handler::<RawDefinition, _, _>(|params, _| async move {
+            let range = if params["position"]["character"].as_u64().expect("cursor") > 20 {
+                span(3, 13, 17)
+            } else {
+                span(0, 6, 10)
+            };
+            Ok(json!({"uri":uri("lib.rs"),"range":range}))
+        });
+    fixture
+        .server
+        .set_request_handler::<request::GotoImplementation, _, _>(|params, _| async move {
+            Ok(
+                (params.text_document_position_params.position.character < 20).then(|| {
+                    lsp::GotoDefinitionResponse::Scalar(lsp::Location::new(
+                        params.text_document_position_params.text_document.uri,
+                        span(2, 5, 9),
+                    ))
+                }),
+            )
+        });
+    let text = fixture.source.read_with(cx, |buffer, _| buffer.text());
+    let result = fixture
+        .trace(text.rfind("Cost").expect("trait"), cx)
+        .await
+        .expect("trace");
+    let macros = fixture
+        .trace(text.rfind("bill").expect("macro"), cx)
+        .await
+        .expect("trace");
+    cx.read(|cx| {
+        let rows = result.origins(&fixture.project, cx).expect("current");
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|row| row.kinds.contains(&OriginKind::Implementation))
+        );
+        let item = macros
+            .origins(&fixture.project, cx)
+            .expect("macro")
+            .first()
+            .expect("location");
+        assert_eq!(
+            item.location
+                .range
+                .start
+                .to_point_utf16(fixture.source.read(cx))
+                .row,
+            3
+        );
+    });
+}
+
+#[gpui::test]
+async fn semantic_typescript_alias_reexport_expires_after_target_edit(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(true, cx).await;
+    fixture.server.set_request_handler::<RawDefinition,_,_>(|_,_|async{
+        Ok(json!([
+            {"targetUri":uri("index.ts"),"targetRange":span(0,0,42),"targetSelectionRange":span(0,18,24)},
+            {"targetUri":uri("policy.ts"),"targetRange":span(0,0,26),"targetSelectionRange":span(0,16,21)}
+        ]))
+    });
+    let result = fixture.trace(9, cx).await.expect("trace");
+    let target = cx.read(|cx| {
+        let rows = result.origins(&fixture.project, cx).expect("current");
+        let names = rows
+            .iter()
+            .map(|row| {
+                row.location
+                    .buffer
+                    .read(cx)
+                    .text_for_range(row.location.range.clone())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["charge", "total"]);
+        rows.first().expect("barrel").location.buffer.clone()
+    });
+    target.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "// moved\n")], None, cx)
+    });
+    assert!(!cx.read(|cx| result.current(&fixture.project, cx)));
+}
+
+#[gpui::test]
+async fn semantic_private_external_and_invalid_utf16_never_open_buffers(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(false, cx).await;
+    let _watchers = cx.update(|cx| {
+        let store = fixture.project.read(cx).buffer_store().clone();
+        (
+            cx.subscribe(
+                &store,
+                |_, event: &crate::buffer_store::BufferStoreEvent, _| {
+                    assert!(
+                        !matches!(event, crate::buffer_store::BufferStoreEvent::BufferAdded(_)),
+                        "a rejected URI must never open a transient buffer"
+                    );
+                },
+            ),
+            cx.subscribe(&fixture.project, |_, event: &Event, _| {
+                assert!(
+                    !matches!(event, Event::WorktreeAdded(_)),
+                    "a rejected URI must never create an invisible worktree"
+                );
+            }),
+        )
+    });
+    fixture.server.set_request_handler::<RawDefinition,_,_>(|_,_|async{
+        Ok(json!([
+            {"uri":uri("hidden.rs"),"range":span(0,11,17)},
+            {"uri":lsp::Uri::from_file_path(path!("/external.rs")).expect("external URI"),"range":span(0,0,8)},
+            {"uri":uri("outside.rs"),"range":span(0,1,6)},
+            {"uri":uri("outside.rs"),"range":span(0,2,180)},
+            {"uri":uri("outside.rs").replace("outside.rs","%2e%2e/trace/outside.rs"),"range":span(0,2,6)},
+            {"uri":uri("lib.rs"),"range":span(0,6,10)}
+        ]))
+    });
+    let result = fixture.trace(6, cx).await.expect("trace");
+    cx.read(|cx| {
+        assert_eq!(
+            fixture.project.read(cx).worktrees(cx).count(),
+            1,
+            "no implicit external worktree"
+        );
+        assert_eq!(
+            fixture.project.read(cx).opened_buffers(cx).len(),
+            1,
+            "filter before opening"
+        );
+        assert_eq!(
+            result.origins(&fixture.project, cx).expect("current").len(),
+            1
+        );
+        assert!(result.gaps().contains(&TraceGap::Filtered));
+    });
+}
+
+#[gpui::test]
+async fn semantic_repeated_overflow_target_never_enters_the_file_budget(cx: &mut TestAppContext) {
+    fn locations() -> Vec<lsp::Location> {
+        (0..MAX_FILES)
+            .map(|index| format!("{index:03}.rs"))
+            .chain(std::iter::once("lib.rs".to_owned()))
+            .map(|file| lsp::Location::new(uri(&file).parse().expect("URI"), span(0, 6, 10)))
+            .collect()
+    }
+    let fixture = Fixture::new(false, cx).await;
+    fixture
+        .server
+        .set_request_handler::<RawDefinition, _, _>(|_, _| async { Ok(json!(locations())) });
+    fixture
+        .server
+        .set_request_handler::<request::GotoImplementation, _, _>(|_, _| async {
+            Ok(Some(lsp::GotoDefinitionResponse::Array(locations())))
+        });
+    let trace = fixture.trace(6, cx).await.expect("trace");
+    assert!(trace.gaps().contains(&TraceGap::Limit));
+    cx.read(|cx| {
+        assert!(
+            trace
+                .origins(&fixture.project, cx)
+                .expect("current")
+                .is_empty()
+        )
+    });
+}
+
+#[gpui::test]
+async fn semantic_timeout_preserves_checked_results_only(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(false, cx).await;
+    fixture
+        .server
+        .set_request_handler::<RawDefinition, _, _>(|_, _| async {
+            Ok(json!({"uri":uri("lib.rs"),"range":span(0,6,10)}))
+        });
+    fixture
+        .server
+        .set_request_handler::<request::GotoImplementation, _, _>(|_, _| std::future::pending());
+    let pending = fixture.trace(6, cx);
+    cx.run_until_parked();
+    cx.executor().advance_clock(LIMIT + Duration::from_secs(1));
+    let trace = pending.await.expect("partial trace");
+    assert!(trace.gaps().contains(&TraceGap::Timeout));
+    cx.read(|cx| {
+        assert_eq!(
+            trace.origins(&fixture.project, cx).expect("current").len(),
+            1
+        )
+    });
+}
+
+struct ProviderProbe(Arc<AtomicUsize>);
+impl SymbolOriginProvider for ProviderProbe {
+    fn origins(&self, input: &SymbolSnapshot) -> Result<Vec<SymbolContribution>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![
+            SymbolContribution {
+                path: input.path.clone(),
+                version: input.version.clone(),
+                range: span(0, 6, 10),
+            },
+            SymbolContribution {
+                path: input.path.clone(),
+                version: input.version.clone(),
+                range: span(0, 6, 999),
+            },
+            SymbolContribution {
+                path: input.path.clone(),
+                version: clock::Global::new(),
+                range: span(1, 7, 11),
+            },
+        ])
+    }
+}
+
+#[gpui::test]
+async fn semantic_provider_withdrawal_prevents_queued_callbacks(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(false, cx).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let register = |cx: &mut TestAppContext| {
+        fixture.project.update(cx, |project, cx| {
+            project.register_symbol_origin_provider(
+                "Rust".into(),
+                Arc::new(ProviderProbe(calls.clone())),
+                cx,
+            )
+        })
+    };
+    let registration = register(cx);
+    let pending = fixture.trace(6, cx);
+    drop(registration);
+    assert!(pending.await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let registration = register(cx);
+    let result = fixture.trace(6, cx).await.expect("query");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    cx.read(|cx| {
+        let origins = result.origins(&fixture.project, cx).expect("current");
+        assert_eq!(origins.len(), 1);
+        assert!(
+            origins
+                .first()
+                .expect("provider")
+                .kinds
+                .contains(&OriginKind::Contribution)
+        );
+        assert!(result.gaps().contains(&TraceGap::Filtered));
+    });
+    drop(registration);
+    assert!(!cx.read(|cx| result.current(&fixture.project, cx)));
+}
+
+#[gpui::test]
+async fn semantic_late_source_reply_is_not_published(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(false, cx).await;
+    let source = fixture.source.clone();
+    fixture
+        .server
+        .set_request_handler::<RawDefinition, _, _>(move |_, mut cx| {
+            let source = source.clone();
+            async move {
+                source.update(&mut cx, |buffer, cx| {
+                    buffer.edit([(0..0, "// changed\n")], None, cx)
+                });
+                Ok(json!({"uri":uri("lib.rs"),"range":span(0,6,10)}))
+            }
+        });
+    assert!(fixture.trace(6, cx).await.is_err());
+}
+
+#[gpui::test]
+async fn semantic_revocation_before_dispatch_never_exposes_source(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(false, cx).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _registration = fixture.project.update(cx, |project, cx| {
+        project.register_symbol_origin_provider(
+            "Rust".into(),
+            Arc::new(ProviderProbe(calls.clone())),
+            cx,
+        )
+    });
+    let pending = fixture.trace(6, cx);
+    cx.update(|cx| {
+        let project = fixture.project.read(cx);
+        let store = project.worktree_store().downgrade();
+        let tree = project
+            .visible_worktrees(cx)
+            .next()
+            .expect("tree")
+            .read(cx)
+            .id();
+        TrustedWorktrees::try_get_global(cx)
+            .expect("trust")
+            .update(cx, |trust, cx| {
+                trust.restrict(store, [PathTrust::Worktree(tree)].into_iter().collect(), cx);
+            });
+    });
+    assert!(pending.await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[gpui::test]
+async fn semantic_transient_worktree_changes_cancel_queued_callbacks(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(false, cx).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _registration = fixture.project.update(cx, |project, cx| {
+        project.register_symbol_origin_provider(
+            "Rust".into(),
+            Arc::new(ProviderProbe(calls.clone())),
+            cx,
+        )
+    });
+    let pending = fixture.trace(6, cx);
+    fixture.project.update(cx, |_, cx| {
+        let transient = crate::WorktreeId::from_usize(99);
+        cx.emit(Event::WorktreeAdded(transient));
+        cx.emit(Event::WorktreeRemoved(transient));
+    });
+    assert!(pending.await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+const QUOTE: &str = "fn quote(count: i32, other: i32) -> i32 { let cost = calc::price(count); let extra = calc::price(other); cost }";
+const PRICE: &str = "pub fn price(amount: i32) -> i32 { crate::math::scale(amount) }";
+const SCALE: &str = "pub fn scale(rate: i32) -> i32 { rate * 2 }";
+
+fn direct_calls(fixture: &Fixture) {
+    fixture
+        .server
+        .set_request_handler::<RawDefinition, _, _>(|params, _| async move {
+            let from = params["textDocument"]["uri"].as_str().expect("file");
+            if from.ends_with("/lib.rs") {
+                Ok(json!({"uri":uri("calc.rs"),"range":span(0,7,12)}))
+            } else if from.ends_with("/calc.rs") {
+                Ok(json!({"uri":uri("math.rs"),"range":span(0,7,12)}))
+            } else {
+                Ok(Value::Null)
+            }
+        });
+    fixture
+        .server
+        .set_request_handler::<request::References, _, _>(|params, _| async move {
+            let from = params.text_document_position.text_document.uri;
+            let (file, source, name) = if from.as_str().ends_with("/calc.rs") {
+                ("lib.rs", QUOTE, "price")
+            } else if from.as_str().ends_with("/math.rs") {
+                ("calc.rs", PRICE, "scale")
+            } else {
+                return Ok(Some(Vec::new()));
+            };
+            Ok(Some(
+                source
+                    .match_indices(name)
+                    .map(|(start, _)| {
+                        lsp::Location::new(
+                            uri(file).parse().expect("local URI"),
+                            span(0, start as u32, (start + name.len()) as u32),
+                        )
+                    })
+                    .collect(),
+            ))
+        });
+}
+
+#[gpui::test]
+async fn value_flow_opens_two_synchronized_files_and_invalidates_the_chain(
+    cx: &mut TestAppContext,
+) {
+    use language::value_flow::{Direction, Kind};
+    let fixture = Fixture::setup(false, true, cx).await;
+    direct_calls(&fixture);
+    let trace = fixture
+        .project
+        .update(cx, |project, cx| {
+            project.trace_values(
+                fixture.source.clone(),
+                fixture
+                    .source
+                    .read(cx)
+                    .anchor_after(QUOTE.rfind("cost").expect("cost")),
+                Direction::Sources,
+                cx,
+            )
+        })
+        .await
+        .expect("sources");
+    let leaf = cx.read(|cx| {
+        let (flow, documents) = trace.checked(&fixture.project, cx).expect("current");
+        assert_eq!(documents.len(), 3, "{flow:?}");
+        assert!(flow.steps.iter().any(|s| s.document == 2
+            && s.kind == Kind::Parameter
+            && SCALE.get(s.range.clone()) == Some("rate")));
+        assert!(flow.steps.iter().any(|s| s.document == 0
+            && s.kind == Kind::Parameter
+            && QUOTE.get(s.range.clone()) == Some("count")));
+        assert!(
+            !flow
+                .steps
+                .iter()
+                .any(|s| s.document == 0 && QUOTE.get(s.range.clone()) == Some("other"))
+        );
+        documents.last().expect("leaf").clone()
+    });
+    let callers = fixture
+        .project
+        .update(cx, |project, cx| {
+            project.trace_values(
+                leaf.clone(),
+                leaf.read(cx)
+                    .anchor_after(SCALE.find("rate").expect("rate")),
+                Direction::Sources,
+                cx,
+            )
+        })
+        .await
+        .expect("incoming callers");
+    cx.read(|cx| {
+        let (flow, docs) = callers
+            .checked(&fixture.project, cx)
+            .expect("valid callers");
+        for name in ["count", "other"] {
+            assert!(
+                flow.steps.iter().any(|s| s.kind == Kind::Parameter
+                    && docs.get(s.document) == Some(&fixture.source)
+                    && QUOTE.get(s.range.clone()) == Some(name)),
+                "{flow:?}"
+            );
+        }
+    });
+    leaf.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "// changed\n")], None, cx)
+    });
+    cx.read(|cx| {
+        assert!(trace.checked(&fixture.project, cx).is_none());
+        assert!(callers.checked(&fixture.project, cx).is_none());
+    });
+}
+
+#[gpui::test]
+async fn value_flow_rejects_ambiguous_definitions_before_path_filtering(cx: &mut TestAppContext) {
+    let fixture = Fixture::setup(false, true, cx).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    fixture.server.set_request_handler::<RawDefinition, _, _>({
+        let calls = calls.clone();
+        move |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                Ok(json!([
+                    {"uri":uri("calc.rs"),"range":span(0,7,12)},
+                    {"uri":uri("hidden.rs"),"range":span(0,0,3)}
+                ]))
+            }
+        }
+    });
+    let trace = fixture
+        .project
+        .update(cx, |project, cx| {
+            project.trace_values(
+                fixture.source.clone(),
+                fixture
+                    .source
+                    .read(cx)
+                    .anchor_after(QUOTE.rfind("cost").expect("cost")),
+                language::value_flow::Direction::Sources,
+                cx,
+            )
+        })
+        .await
+        .expect("bounded trace");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    cx.read(|cx| {
+        let (flow, docs) = trace.checked(&fixture.project, cx).expect("valid");
+        assert!(flow.incomplete);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(fixture.project.read(cx).opened_buffers(cx).len(), 1);
+    });
+}
+
+#[gpui::test]
+async fn value_flow_revocation_stops_a_queued_lookup(cx: &mut TestAppContext) {
+    let fixture = Fixture::setup(false, true, cx).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    fixture.server.set_request_handler::<RawDefinition, _, _>({
+        let calls = calls.clone();
+        move |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(json!({"uri":uri("calc.rs"),"range":span(0,7,12)})) }
+        }
+    });
+    let trace = fixture.project.update(cx, |project, cx| {
+        project.trace_values(
+            fixture.source.clone(),
+            fixture
+                .source
+                .read(cx)
+                .anchor_after(QUOTE.rfind("cost").expect("cost")),
+            language::value_flow::Direction::Sources,
+            cx,
+        )
+    });
+    cx.update(|cx| {
+        let owner = fixture.project.read(cx);
+        let store = owner.worktree_store().downgrade();
+        let tree = owner
+            .visible_worktrees(cx)
+            .next()
+            .expect("tree")
+            .read(cx)
+            .id();
+        TrustedWorktrees::try_get_global(cx)
+            .expect("trust")
+            .update(cx, |trust, cx| {
+                trust.restrict(store, [PathTrust::Worktree(tree)].into_iter().collect(), cx);
+            });
+    });
+    assert!(trace.await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[gpui::test]
+async fn value_flow_reverse_reference_requires_exact_definition(cx: &mut TestAppContext) {
+    let fixture = Fixture::setup(false, true, cx).await;
+    direct_calls(&fixture);
+    let (price, _registration) = fixture
+        .project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(Path::new(path!("/trace")).join("calc.rs"), cx)
+        })
+        .await
+        .expect("callee");
+    fixture
+        .server
+        .set_request_handler::<RawDefinition, _, _>(|_, _| async {
+            Ok(json!({"uri":uri("math.rs"),"range":span(0,7,12)}))
+        });
+    cx.run_until_parked();
+    let result = fixture
+        .project
+        .update(cx, |project, cx| {
+            project.trace_values(
+                price.clone(),
+                price
+                    .read(cx)
+                    .anchor_after(PRICE.find("amount").expect("amount")),
+                language::value_flow::Direction::Sources,
+                cx,
+            )
+        })
+        .await
+        .expect("reference lookup");
+    cx.read(|cx| {
+        let (flow, _) = result.checked(&fixture.project, cx).expect("valid root");
+        assert!(flow.incomplete);
+        assert!(flow.steps.iter().all(|step| step.document == 0));
+    });
+}
+
+#[cfg(unix)]
+#[gpui::test]
+#[ignore = "requires captured JDT project settings, definition ranges, matching sources and a Java grammar"]
+async fn benchmark_jdt_module_value_flow(cx: &mut TestAppContext) {
+    use fs::Fs as _;
+    use language::value_flow::{Direction, Kind};
+    let path = std::env::var_os("LUMA_REAL_FLOW_FIXTURE").expect("JDT replay");
+    let capture: Value =
+        serde_json::from_slice(&std::fs::read(path).expect("read replay")).expect("replay format");
+    let grammar_path =
+        std::path::PathBuf::from(std::env::var_os("LUMA_JAVA_TEST_GRAMMAR").expect("Java grammar"));
+    let grammar = language::with_parser(|parser| {
+        let mut store = parser.take_wasm_store().expect("WASM enabled");
+        let name = grammar_path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .expect("name");
+        let result = store.load_language(
+            name.trim_start_matches("tree-sitter-"),
+            &std::fs::read(&grammar_path).expect("grammar"),
+        );
+        parser.set_wasm_store(store).expect("restore parser");
+        result.expect("Java parser")
+    });
+    cx.update(|cx| {
+        let settings = SettingsStore::test(cx);
+        cx.set_global(settings);
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+        trusted_worktrees::init(Default::default(), cx);
+    });
+    let root = Path::new("/fixture");
+    let fs = FakeFs::new(cx.executor());
+    let mut urls = Vec::new();
+    let mut entries = serde_json::Map::new();
+    for (index, module) in capture["model"]
+        .as_array()
+        .expect("imports")
+        .iter()
+        .enumerate()
+    {
+        let directory = root.join(
+            module["project"]
+                .as_str()
+                .expect("module path")
+                .trim_matches('/'),
+        );
+        let name = Path::new(capture["files"][index].as_str().expect("path"))
+            .file_name()
+            .expect("file name");
+        let file = directory
+            .join("src/com/intellij/openapi/util/text")
+            .join(name);
+        let contents = capture["texts"][index].as_str().expect("source text");
+        fs.create_dir(file.parent().expect("source root"))
+            .await
+            .expect("parents");
+        fs.insert_file(&file, contents.as_bytes().to_owned()).await;
+        urls.push(
+            lsp::Uri::from_file_path(&file)
+                .expect("file URI")
+                .as_str()
+                .to_owned(),
+        );
+        let uri = url::Url::from_directory_path(directory).expect("module URI");
+        entries.insert(uri.to_string(), module["settings"].clone());
+    }
+    let project = Project::test_with_worktree_trust(fs, [root], cx).await;
+    let roots = capture["roots"].clone();
+    let (store, tree, mut servers) = project.read_with(cx, |project, cx| {
+        project.languages().add(Arc::new(Language::new(
+            LanguageConfig {
+                name: "Java".into(),
+                matcher: Arc::new(LanguageMatcher {
+                    path_suffixes: vec!["java".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Some(grammar),
+        )));
+        let servers = project.languages().register_fake_lsp(
+            "Java",
+            FakeLspAdapter {
+                name: "jdtls",
+                initializer: Some(Box::new(move |server| {
+                    let roots = roots.clone();
+                    let entries = entries.clone();
+                    server.set_request_handler::<request::ExecuteCommand, _, _>(
+                        move |params, _| {
+                            let value = match params.command.as_str() {
+                                "java.project.getAll" => json!(entries.keys().collect::<Vec<_>>()),
+                                "java.project.listSourcePaths" => roots.clone(),
+                                "java.project.getSettings" => entries
+                                    .get(
+                                        params
+                                            .arguments
+                                            .first()
+                                            .and_then(Value::as_str)
+                                            .expect("project"),
+                                    )
+                                    .cloned()
+                                    .expect("settings"),
+                                _ => Value::Null,
+                            };
+                            async move { Ok(Some(value)) }
+                        },
+                    );
+                })),
+                capabilities: lsp::ServerCapabilities {
+                    text_document_sync: Some(lsp::TextDocumentSyncCapability::Kind(
+                        lsp::TextDocumentSyncKind::INCREMENTAL,
+                    )),
+                    definition_provider: Some(lsp::OneOf::Left(true)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        (
+            project.worktree_store(),
+            project
+                .visible_worktrees(cx)
+                .next()
+                .expect("worktree")
+                .read(cx)
+                .id(),
+            servers,
+        )
+    });
+    cx.update(|cx| {
+        TrustedWorktrees::try_get_global(cx)
+            .expect("trust")
+            .update(cx, |trust, cx| {
+                trust.trust(
+                    &store,
+                    [PathTrust::Worktree(tree)].into_iter().collect(),
+                    cx,
+                );
+            })
+    });
+    let first = url::Url::parse(urls.first().expect("source"))
+        .expect("URI")
+        .to_file_path()
+        .expect("local path");
+    let (source, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(first, cx)
+        })
+        .await
+        .expect("open");
+    let mut peer = servers.next().await.expect("JDT");
+    let sources = urls
+        .iter()
+        .map(|raw| {
+            url::Url::parse(raw)
+                .expect("project URI")
+                .to_file_path()
+                .expect("file")
+        })
+        .collect::<Vec<_>>();
+    let bindings = capture["bindings"].clone();
+    peer.set_request_handler::<RawDefinition, _, _>(move |params, _| {
+        let matched = bindings.as_array().expect("bindings").iter().find(|row| {
+            row["position"] == params["position"]
+                && urls
+                    .get(row["caller"].as_u64().expect("caller") as usize)
+                    .map(String::as_str)
+                    == params["textDocument"]["uri"].as_str()
+        });
+        eprintln!(
+            "JDT definition {} known={}",
+            params["position"],
+            matched.is_some()
+        );
+        let target = matched
+            .map(|row| {
+                json!({
+                    "uri":urls.get(row["callee"].as_u64().expect("callee") as usize).expect("URI"),
+                    "range":row["target"]
+                })
+            })
+            .unwrap_or(Value::Null);
+        async move { Ok(target) }
+    });
+    peer.receive_notification::<lsp::notification::DidOpenTextDocument>()
+        .await;
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(project.read_with(cx, |project, _| matches!(
+        project.java_semantic_state(tree, None),
+        JavaSemanticState::Ready(_)
+    )));
+    project.read_with(cx, |project, cx| {
+        let model = project
+            .java_project(tree)
+            .and_then(|state| state.snapshot())
+            .expect("imported model");
+        for pair in sources.windows(2) {
+            let [caller, callee] = pair else {
+                unreachable!()
+            };
+            assert!(
+                model.permits_value_flow(caller, callee),
+                "module visibility {caller:?} → {callee:?}"
+            );
+            let path = project
+                .find_project_path(callee, cx)
+                .expect("relative path");
+            assert!(
+                can_inspect_source(project, &path, false, cx)
+                    || crate::symbol_index::pending_source_directory(project, &path, cx).is_some(),
+                "not visible or discoverable {path:?}"
+            );
+        }
+    });
+    let start = std::time::Instant::now();
+    let trace = project
+        .update(cx, |project, cx| {
+            project.trace_values(
+                source.clone(),
+                source
+                    .read(cx)
+                    .anchor_after(capture["offset"].as_u64().expect("offset") as usize),
+                Direction::Sinks,
+                cx,
+            )
+        })
+        .await
+        .expect("multi-module trace");
+    cx.read(|cx| {
+        let (flow, docs) = trace.checked(&project, cx).expect("valid");
+        assert_eq!(docs.len(), 3, "{flow:?}");
+        let owner = project.read(cx);
+        for source in &sources {
+            let path = owner.find_project_path(source, cx).expect("relative");
+            assert!(owner.entry_for_path(&path, cx).is_some());
+            assert!(can_inspect_source(owner, &path, false, cx));
+        }
+        for document in 0..3 {
+            assert!(
+                flow.steps
+                    .iter()
+                    .any(|item| item.document == document && item.kind == Kind::Parameter)
+            );
+            assert!(
+                flow.steps
+                    .iter()
+                    .any(|item| item.document == document && item.kind == Kind::Return)
+            );
+        }
+        eprintln!(
+            "JDT_REPLAY modules={} steps={} elapsed_us={}",
+            docs.len(),
+            flow.steps.len(),
+            start.elapsed().as_micros()
+        );
+    });
+    project.update(cx, |project, cx| project.refresh_java_project(tree, cx));
+    assert!(!cx.read(|cx| trace.current(&project, cx)));
+}
+
+#[gpui::test]
+async fn value_flow_local_result_stays_expired_after_trust_is_restored(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(false, cx).await;
+    let code = "fn quote() { let units = 7; let price = units; }";
+    fixture
+        .source
+        .update(cx, |buffer, cx| buffer.set_text(code, cx));
+    cx.run_until_parked();
+    let trace = fixture
+        .project
+        .update(cx, |project, cx| {
+            project.trace_values(
+                fixture.source.clone(),
+                fixture
+                    .source
+                    .read(cx)
+                    .anchor_after(code.rfind("units").expect("read")),
+                language::value_flow::Direction::Sources,
+                cx,
+            )
+        })
+        .await
+        .expect("local source");
+    assert!(cx.read(|cx| trace.current(&fixture.project, cx)));
+    cx.update(|cx| {
+        let owner = fixture.project.read(cx);
+        let store = owner.worktree_store();
+        let tree = owner
+            .visible_worktrees(cx)
+            .next()
+            .expect("tree")
+            .read(cx)
+            .id();
+        let trust = TrustedWorktrees::try_get_global(cx).expect("trust");
+        trust.update(cx, |trust, cx| {
+            trust.restrict(
+                store.downgrade(),
+                [PathTrust::Worktree(tree)].into_iter().collect(),
+                cx,
+            );
+            trust.trust(
+                &store,
+                [PathTrust::Worktree(tree)].into_iter().collect(),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| trace.current(&fixture.project, cx)));
+}
