@@ -2245,6 +2245,7 @@ pub fn handle_keymap_file_changes(
     }
 
     load_default_keymap(cx);
+    let mut initial_version = Some(cx.key_bindings().borrow().version());
 
     struct KeymapParseErrorNotification;
     let notification_id = NotificationId::unique::<KeymapParseErrorNotification>();
@@ -2256,11 +2257,13 @@ pub fn handle_keymap_file_changes(
         let mut collaboration_enabled = old_collaboration;
         let mut migrating_in_memory = false;
         loop {
+            let mut received_file = false;
             select_biased! {
                 _ = base_keymap_rx.next() => {},
                 _ = keyboard_layout_rx.next() => {},
                 content = user_keymap_file_rx.next() => {
                     if let Some(content) = content {
+                        received_file = true;
                         if let Ok(Some(migrated_content)) = migrate_keymap(&content) {
                             user_keymap_content = migrated_content;
                             migrating_in_memory = true;
@@ -2268,9 +2271,12 @@ pub fn handle_keymap_file_changes(
                             user_keymap_content = content;
                             migrating_in_memory = false;
                         }
+                    } else {
+                        break;
                     }
                 }
             };
+            let defaults = initial_version.take().filter(|_| received_file);
             cx.update(|cx| {
                 if let Some(notifier) = MigrationNotification::try_global(cx) {
                     notifier.update(cx, |_, cx| {
@@ -2286,8 +2292,18 @@ pub fn handle_keymap_file_changes(
                 let load_result = KeymapFile::load(&user_keymap_content, cx);
                 match load_result {
                     KeymapFileLoadResult::Success { key_bindings } => {
-                        last_valid_bindings = key_bindings.clone();
-                        reload_keymaps(cx, key_bindings);
+                        // Missing user files also deliver one empty update. Retain the
+                        // already installed defaults only on that first delivery, never
+                        // when clearing overrides or changing the base/layout.
+                        if key_bindings.is_empty()
+                            && !collaboration_changed
+                            && defaults == Some(cx.key_bindings().borrow().version())
+                        {
+                            publish_keymap_change(cx);
+                        } else {
+                            last_valid_bindings = key_bindings.clone();
+                            reload_keymaps(cx, key_bindings);
+                        }
                         dismiss_app_notification(&notification_id, cx);
                     }
                     KeymapFileLoadResult::SomeFailedToLoad {
@@ -2400,6 +2416,10 @@ fn reload_keymaps(cx: &mut App, mut user_key_bindings: Vec<KeyBinding>) {
     }
     cx.bind_keys(filter_disabled_bindings(user_key_bindings, cx));
     reload_menus(cx);
+    publish_keymap_change(cx);
+}
+
+fn publish_keymap_change(cx: &mut App) {
     // On Windows, this is set in the `update_jump_list` method of the `HistoryManager`.
     #[cfg(not(target_os = "windows"))]
     cx.set_dock_menu(vec![gpui::MenuItem::action(
@@ -8857,6 +8877,38 @@ mod tests {
         }
 
         window
+    }
+
+    #[gpui::test]
+    fn first_empty_keymap_preserves_defaults_but_clearing_user_bindings_reloads(
+        cx: &mut TestAppContext,
+    ) {
+        let _state = init_keymap_test(cx);
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        let initial = cx.update(|cx| {
+            handle_keymap_file_changes(receiver, Task::ready(()), cx);
+            reload_menus(cx);
+            cx.key_bindings().borrow().version()
+        });
+        sender
+            .unbounded_send(String::new())
+            .expect("watch initial keymap");
+        cx.executor().run_until_parked();
+        cx.update(|cx| {
+            assert!(cx.key_bindings().borrow().version() == initial);
+            assert!(has_view_item(cx, "Diagnostics"));
+        });
+        sender
+            .unbounded_send(r#"[{"bindings":{"ctrl-9":"workspace::NewWindow"}}]"#.to_owned())
+            .expect("install binding");
+        cx.executor().run_until_parked();
+        let custom = cx.update(|cx| cx.key_bindings().borrow().version());
+        assert!(initial != custom);
+        sender
+            .unbounded_send(String::new())
+            .expect("clear bindings");
+        cx.executor().run_until_parked();
+        cx.update(|cx| assert!(cx.key_bindings().borrow().version() != custom));
     }
 
     #[gpui::test]

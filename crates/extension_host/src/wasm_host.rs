@@ -38,14 +38,13 @@ use std::{
 use task::{DebugScenario, SpawnInTerminal, TaskTemplate, ZedDebugConfig};
 use util::paths::SanitizedPath;
 use wasmtime::{
-    CacheStore, Engine, Store,
+    CacheStore, Store,
     component::{Component, ResourceTable},
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wit::Extension;
 
 pub struct WasmHost {
-    engine: Engine,
     release_channel: ReleaseChannel,
     http_client: Arc<dyn HttpClient>,
     managed_resources: Entity<ManagedResourceStore>,
@@ -580,7 +579,6 @@ impl WasmHost {
         let extension_settings = ExtensionSettings::get_global(cx);
 
         Arc::new(Self {
-            engine: wasm_engine(cx.background_executor()),
             fs,
             work_dir,
             http_client,
@@ -607,10 +605,13 @@ impl WasmHost {
         // These are cpu-bound operations that don't require a tokio runtime.
         let compile_task = {
             let manifest_id = manifest.id.clone();
-            let engine = this.engine.clone();
+            let compile_executor = executor.clone();
 
             executor.spawn(async move {
                 let zed_api_version = parse_wasm_extension_version(&manifest_id, &wasm_bytes)?;
+                // Workspaces without Wasm extensions need neither a compiler
+                // cache nor the periodic epoch timer.
+                let engine = wasm_engine(&compile_executor);
                 let component = Component::from_binary(&engine, &wasm_bytes)
                     .map_err(anyhow::Error::from)
                     .context("failed to compile wasm component")?;
@@ -619,10 +620,10 @@ impl WasmHost {
             })
         };
 
-        let load_extension = |zed_api_version: Version, component| async move {
+        let load_extension = |zed_api_version: Version, component: Component| async move {
             let wasi_ctx = this.build_wasi_ctx(&manifest).await?;
             let mut store = wasmtime::Store::new(
-                &this.engine,
+                component.engine(),
                 WasmState {
                     ctx: wasi_ctx,
                     manifest: manifest.clone(),

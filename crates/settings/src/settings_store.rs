@@ -378,10 +378,11 @@ impl SettingsStore {
             .block_on(user_settings_file_rx.next())
             .unwrap();
 
-        let result = self.set_user_settings(&user_content, cx);
-        settings_changed(SettingsFile::User, result, cx);
-        let result = self.set_global_settings(&global_content, cx);
-        settings_changed(SettingsFile::Global, result, cx);
+        let (user, user_result) = self.parse_user_settings(&user_content);
+        let (global, global_result) = self.parse_global_settings(&global_content);
+        self.apply_settings_files(user, global, cx);
+        settings_changed(SettingsFile::User, user_result, cx);
+        settings_changed(SettingsFile::Global, global_result, cx);
 
         self._settings_files_watcher = Some(cx.spawn(async move |cx| {
             let _user_settings_watcher = user_settings_watcher;
@@ -987,24 +988,21 @@ impl SettingsStore {
         user_settings_content: &str,
         cx: &mut App,
     ) -> SettingsParseResult {
+        let (user, result) = self.parse_user_settings(user_settings_content);
+        self.apply_settings_files(user, None, cx);
+        result
+    }
+
+    fn parse_user_settings(
+        &mut self,
+        user_settings_content: &str,
+    ) -> (Option<UserSettingsContent>, SettingsParseResult) {
         if self.last_user_settings_content.as_deref() == Some(user_settings_content) {
-            return SettingsParseResult {
-                parse_status: ParseStatus::Unchanged,
-                migration_status: MigrationStatus::NotNeeded,
-            };
+            return (None, SettingsParseResult::unchanged());
         }
         self.last_user_settings_content = Some(user_settings_content.to_string());
 
-        let (settings, parse_result) = self.parse_and_migrate_zed_settings::<UserSettingsContent>(
-            user_settings_content,
-            SettingsFile::User,
-        );
-
-        if let Some(settings) = settings {
-            self.user_settings = Some(settings);
-            self.recompute_values(None, cx);
-        }
-        return parse_result;
+        self.parse_and_migrate_zed_settings(user_settings_content, SettingsFile::User)
     }
 
     /// Sets the global settings via a JSON string.
@@ -1014,24 +1012,41 @@ impl SettingsStore {
         global_settings_content: &str,
         cx: &mut App,
     ) -> SettingsParseResult {
+        let (global, result) = self.parse_global_settings(global_settings_content);
+        self.apply_settings_files(None, global, cx);
+        result
+    }
+
+    fn parse_global_settings(
+        &mut self,
+        global_settings_content: &str,
+    ) -> (Option<SettingsContent>, SettingsParseResult) {
         if self.last_global_settings_content.as_deref() == Some(global_settings_content) {
-            return SettingsParseResult {
-                parse_status: ParseStatus::Unchanged,
-                migration_status: MigrationStatus::NotNeeded,
-            };
+            return (None, SettingsParseResult::unchanged());
         }
         self.last_global_settings_content = Some(global_settings_content.to_string());
 
-        let (settings, parse_result) = self.parse_and_migrate_zed_settings::<SettingsContent>(
-            global_settings_content,
-            SettingsFile::Global,
-        );
+        self.parse_and_migrate_zed_settings(global_settings_content, SettingsFile::Global)
+    }
 
-        if let Some(settings) = settings {
-            self.global_settings = Some(Box::new(settings));
-            self.recompute_values(None, cx);
+    fn apply_settings_files(
+        &mut self,
+        user: Option<UserSettingsContent>,
+        global: Option<SettingsContent>,
+        cx: &mut App,
+    ) {
+        // A parse error can still yield usable settings. Only missing values keep
+        // the last successful contents, including when a file is unchanged.
+        if user.is_none() && global.is_none() {
+            return;
         }
-        return parse_result;
+        if let Some(settings) = user {
+            self.user_settings = Some(settings);
+        }
+        if let Some(settings) = global {
+            self.global_settings = Some(Box::new(settings));
+        }
+        self.recompute_values(None, cx);
     }
 
     pub fn set_server_settings(
@@ -1545,6 +1560,13 @@ impl Default for SettingsParseResult {
 }
 
 impl SettingsParseResult {
+    fn unchanged() -> Self {
+        Self {
+            parse_status: ParseStatus::Unchanged,
+            migration_status: MigrationStatus::NotNeeded,
+        }
+    }
+
     pub fn unwrap(self) -> bool {
         self.result().unwrap()
     }
@@ -1792,6 +1814,163 @@ mod tests {
                 buffer_font_family: content.buffer_font_family.unwrap(),
                 buffer_font_fallbacks: content.buffer_font_fallbacks.unwrap(),
             }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_watch_settings_files_merges_initial_values_once(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+
+        thread_local! {
+            static CONVERSIONS: Cell<usize> = const { Cell::new(0) };
+        }
+        struct CountedSetting;
+        impl Settings for CountedSetting {
+            fn from_settings(_: &SettingsContent) -> Self {
+                CONVERSIONS.set(CONVERSIONS.get() + 1);
+                Self
+            }
+        }
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.create_dir(paths::config_dir())
+            .await
+            .expect("config directory");
+        for populated in [false, true] {
+            if populated {
+                fs.insert_file(
+                    paths::global_settings_file(),
+                    br#"{"tab_size": 2, "disable_ai": true, "auto_update": false}"#.to_vec(),
+                )
+                .await;
+                let user = serde_json::json!({
+                    "tab_size": 3,
+                    "disable_ai": false,
+                    "preferred_line_length": 80,
+                    (std::env::consts::OS): {"preferred_line_length": 96},
+                    "profiles": {"work": {"settings": {"tab_size": 5}}}
+                });
+                fs.insert_file(paths::settings_file(), user.to_string().into_bytes())
+                    .await;
+            }
+            cx.update(|cx| {
+                cx.set_global(ActiveSettingsProfileName("work".into()));
+                let mut store = SettingsStore::test(cx);
+                store.register_setting::<CountedSetting>();
+                store.register_setting::<DefaultLanguageSettings>();
+                CONVERSIONS.set(0);
+                store.watch_settings_files(fs.clone(), cx, |_, result, _| {
+                    assert_eq!(result, SettingsParseResult::default());
+                });
+                assert_eq!(CONVERSIONS.get(), 1);
+                if populated {
+                    let settings = store.get::<DefaultLanguageSettings>(None);
+                    assert_eq!(settings.tab_size.get(), 5);
+                    assert_eq!(settings.preferred_line_length, 96);
+                    assert_eq!(store.merged_settings().auto_update, Some(false));
+                    assert!(
+                        store
+                            .merged_settings()
+                            .project
+                            .disable_ai
+                            .is_some_and(|value| value.0)
+                    );
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_watch_settings_files_reports_and_reloads_each_file(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let invalid = b"{";
+        let migrated = br#"{"show_inline_completions": true, "tab_size": 6}"#;
+        for (user, global, failed_file, migrated_file) in [
+            (
+                invalid.as_slice(),
+                migrated.as_slice(),
+                SettingsFile::User,
+                SettingsFile::Global,
+            ),
+            (
+                migrated.as_slice(),
+                invalid.as_slice(),
+                SettingsFile::Global,
+                SettingsFile::User,
+            ),
+        ] {
+            let fs = FakeFs::new(cx.background_executor.clone());
+            fs.create_dir(paths::config_dir())
+                .await
+                .expect("config directory");
+            fs.insert_file(paths::settings_file(), user.to_vec()).await;
+            fs.insert_file(paths::global_settings_file(), global.to_vec())
+                .await;
+            let notifications = Rc::new(RefCell::new(Vec::new()));
+            cx.update(|cx| {
+                let mut store = SettingsStore::test(cx);
+                store.register_setting::<DefaultLanguageSettings>();
+                store.watch_settings_files(fs.clone(), cx, {
+                    let notifications = notifications.clone();
+                    move |file, result, _| notifications.borrow_mut().push((file, result))
+                });
+                assert_eq!(store.get::<DefaultLanguageSettings>(None).tab_size.get(), 6);
+                assert!(
+                    store
+                        .error_for_file(failed_file)
+                        .expect("parse error")
+                        .parse_error()
+                        .is_some()
+                );
+                assert_eq!(
+                    store.error_for_file(migrated_file),
+                    Some(SettingsParseResult {
+                        parse_status: ParseStatus::Success,
+                        migration_status: MigrationStatus::Succeeded,
+                    })
+                );
+                assert_eq!(
+                    notifications.take(),
+                    [SettingsFile::User, SettingsFile::Global].map(|file| {
+                        let result = store.error_for_file(file.clone()).expect("file status");
+                        (file, result)
+                    }),
+                );
+                cx.set_global(store);
+            });
+
+            fs.insert_file(paths::settings_file(), br#"{"tab_size": 7}"#.to_vec())
+                .await;
+            cx.run_until_parked();
+            assert_eq!(
+                notifications.take(),
+                [(SettingsFile::User, SettingsParseResult::default())]
+            );
+            cx.update(|cx| {
+                let store = cx.global::<SettingsStore>();
+                assert_eq!(store.get::<DefaultLanguageSettings>(None).tab_size.get(), 7);
+                assert!(store.error_for_file(SettingsFile::User).is_none());
+                assert!(store.error_for_file(SettingsFile::Global).is_some());
+            });
+
+            fs.insert_file(
+                paths::global_settings_file(),
+                br#"{"tab_size": 2, "preferred_line_length": 91}"#.to_vec(),
+            )
+            .await;
+            cx.run_until_parked();
+            assert_eq!(
+                notifications.take(),
+                [(SettingsFile::Global, SettingsParseResult::default())]
+            );
+            cx.update(|cx| {
+                let store = cx.global::<SettingsStore>();
+                let settings = store.get::<DefaultLanguageSettings>(None);
+                assert_eq!(settings.tab_size.get(), 7);
+                assert_eq!(settings.preferred_line_length, 91);
+                assert!(store.error_for_file(SettingsFile::Global).is_none());
+            });
         }
     }
 
