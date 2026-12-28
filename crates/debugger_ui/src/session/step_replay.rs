@@ -225,6 +225,38 @@ pub fn run(
     wait(cx, "stack", |cx| {
         (running.read(cx).selected_stack_frame_id(cx) == Some(44)).then_some(())
     })?;
+    capture("20a-paused", cx)?;
+    let (more, before) = cx.update_window(handle, |_, window, cx| {
+        let viewport = window.viewport_size();
+        (
+            gpui::point(
+                viewport.width - gpui::px(79.),
+                viewport.height - gpui::px(315.),
+            ),
+            window.focused(cx),
+        )
+    })?;
+    cx.simulate_click(handle, more, gpui::Modifiers::none());
+    for _ in 0..3 {
+        cx.update_window(handle, |_, window, cx| window.simulate_next_frame(cx))?;
+        cx.run_until_parked();
+    }
+    capture("20b-debug-actions", cx)?;
+    ensure!(
+        cx.update_window(handle, |_, window, cx| window
+            .focused(cx)
+            .is_some_and(|focus| Some(focus) != before))?,
+        "The debugger menu did not receive focus"
+    );
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    ensure!(
+        cx.read(
+            |cx| running.read(cx).selected_stack_frame_id(cx) == Some(44)
+                && !session.read(cx).is_terminated()
+        ),
+        "Dismissing the toolbar menu must keep the paused session"
+    );
     let show = |cx: &mut VisualTestAppContext| {
         cx.update_window(handle, |_, window, cx| {
             running.update(cx, |state, cx| state.step_into(window, cx));

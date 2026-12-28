@@ -344,10 +344,8 @@ impl QualityPanel {
             .map(|menu| {
                 if compact {
                     menu.trigger_with_tooltip(
-                        IconButton::new("filter", IconName::Filter)
-                            .aria_label(label.clone())
-                            .icon_color(color)
-                            .tab_index(0_isize),
+                        IconButton::toolbar("filter", IconName::Filter, label.clone())
+                            .icon_color(color),
                         Tooltip::text(label),
                     )
                 } else {
@@ -432,172 +430,288 @@ impl QualityPanel {
             })
     }
 
-    fn scan_menu(&self) -> impl IntoElement {
+    fn scan_menu(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
         let service = self.service.clone();
-        PopoverMenu::new("quality-scan")
+        self.analysis_trigger(
+            PopoverMenu::new("quality-scan"),
+            compact,
+            ui::t("Analyze"),
+            self.service.read(cx).blocked(cx),
+        )
+        .menu(move |window, cx| {
+            Some(ContextMenu::build(window, cx, |menu, _, cx| {
+                let directory = service
+                    .read(cx)
+                    .current
+                    .as_deref()
+                    .and_then(|path| path.parent())
+                    .map(|path| path.to_path_buf());
+                let service = service.clone();
+                let picker = service.downgrade();
+                let available = service.read(cx);
+                let current_ready = available
+                    .current
+                    .as_ref()
+                    .is_some_and(|path| available.config(path, cx).is_some());
+                let open_ready = available
+                    .tracked
+                    .values()
+                    .any(|(path, _)| available.config(path, cx).is_some());
+                menu.item(
+                    ui::ContextMenuEntry::for_action(
+                        ui::t("Current File"),
+                        Box::new(super::AnalyzeCurrentFile),
+                    )
+                    .when(!current_ready, |item| {
+                        item.disabled_with_reason(ui::t("No eligible files"))
+                    }),
+                )
+                .item(
+                    ui::ContextMenuEntry::for_action(
+                        ui::t("Open Files"),
+                        Box::new(super::AnalyzeOpenFiles),
+                    )
+                    .when(!open_ready, |item| {
+                        item.disabled_with_reason(ui::t("No eligible files"))
+                    }),
+                )
+                .when_some(directory, |menu, directory| {
+                    menu.entry(ui::t("Current File’s Directory"), None, move |_, cx| {
+                        service.update(cx, |service, cx| {
+                            service.scan(Scope::Directory(directory.clone()), cx)
+                        });
+                    })
+                })
+                .entry(ui::t("Choose File or Folder…"), None, move |_, cx| {
+                    let picker = picker.clone();
+                    let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
+                        files: true,
+                        directories: true,
+                        multiple: false,
+                        prompt: Some(ui::t("Analyze").into()),
+                    });
+                    cx.spawn(async move |cx| {
+                        let selection = selection.await;
+                        if let Some(service) = picker.upgrade() {
+                            service.update(cx, |service, cx| match selection {
+                                Ok(Ok(Some(paths))) => {
+                                    if let Some(path) = paths.into_iter().next() {
+                                        if service
+                                            .project
+                                            .read(cx)
+                                            .project_path_for_absolute_path(&path, cx)
+                                            .is_some()
+                                        {
+                                            service.scan(Scope::Directory(path), cx);
+                                        } else {
+                                            service.status =
+                                                ui::t("Choose a file or directory in this project")
+                                                    .into();
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                                Ok(Ok(None)) => {}
+                                _ => {
+                                    service.status = ui::t("Could not open the file picker").into();
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                })
+                .action(ui::t("Workspace"), Box::new(super::AnalyzeWorkspace))
+                .separator()
+                .action(ui::t("Restart Analyzer"), Box::new(super::RestartEngine))
+            }))
+        })
+    }
+
+    fn scope_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+        let current = self.current_only;
+        let title = if current {
+            ui::t("Current File")
+        } else {
+            ui::t("Analyzed Files")
+        };
+        let panel = cx.weak_entity();
+        PopoverMenu::new("quality-scope")
             .trigger(
-                Button::new("analyze", ui::t("Analyze"))
+                Button::new("scope", title)
                     .tab_index(0_isize)
                     .label_size(LabelSize::Small)
-                    .start_icon(
-                        Icon::new(IconName::PlayFilled)
-                            .size(IconSize::Small)
-                            .color(Color::Accent),
-                    )
                     .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
             )
             .menu(move |window, cx| {
-                Some(ContextMenu::build(window, cx, |menu, _, cx| {
-                    let directory = service
-                        .read(cx)
-                        .current
-                        .as_deref()
-                        .and_then(|path| path.parent())
-                        .map(|path| path.to_path_buf());
-                    let service = service.clone();
-                    let picker=service.downgrade();
-                    menu.action(ui::t("Current File"), Box::new(super::AnalyzeCurrentFile))
-                        .action(ui::t("Open Files"), Box::new(super::AnalyzeOpenFiles))
-                        .when_some(directory, |menu, directory| {
-                            menu.entry(ui::t("Current File’s Directory"), None, move |_, cx| {
-                                service.update(cx, |service, cx| {
-                                    service.scan(Scope::Directory(directory.clone()), cx)
+                let panel = panel.upgrade()?;
+                Some(ContextMenu::build(window, cx, |mut menu, _, cx| {
+                    for (only_current, label) in [
+                        (false, ui::t("Analyzed Files")),
+                        (true, ui::t("Current File")),
+                    ] {
+                        let panel = panel.clone();
+                        menu = menu.toggleable_entry(
+                            label,
+                            current == only_current,
+                            IconPosition::Start,
+                            None,
+                            move |window, cx| {
+                                panel.update(cx, |panel, cx| {
+                                    if panel.current_only != only_current {
+                                        panel.current_only = only_current;
+                                        panel.refilter(cx);
+                                    }
+                                    window.focus(&panel.focus, cx);
                                 });
-                            })
-                        })
-                        .entry(ui::t("Choose File or Folder…"),None,move |_,cx|{
-                            let picker=picker.clone();
-                            let selection=cx.prompt_for_paths(gpui::PathPromptOptions{
-                                files:true,directories:true,multiple:false,prompt:Some(ui::t("Analyze").into())
-                            });
-                            cx.spawn(async move|cx|{
-                                let selection=selection.await;
-                                if let Some(service)=picker.upgrade(){
-                                    service.update(cx,|service,cx|match selection {
-                                        Ok(Ok(Some(paths)))=>{
-                                            if let Some(path)=paths.into_iter().next(){
-                                                if service.project.read(cx).project_path_for_absolute_path(&path,cx).is_some(){
-                                                    service.scan(Scope::Directory(path),cx);
-                                                }else{
-                                                    service.status=ui::t("Choose a file or directory in this project").into();
-                                                    cx.notify();
-                                                }
-                                            }
-                                        }
-                                        Ok(Ok(None))=>{}
-                                        _=>{
-                                            service.status=ui::t("Could not open the file picker").into();
-                                            cx.notify();
-                                        }
-                                    });
-                                }
-                            }).detach();
-                        })
-                        .action(ui::t("Workspace"), Box::new(super::AnalyzeWorkspace))
-                        .separator()
-                        .action(ui::t("Restart Analyzer"), Box::new(super::RestartEngine))
+                            },
+                        );
+                    }
+                    if panel.read(cx).has_java(cx) {
+                        menu = menu.separator().entry(
+                            ui::t("Java Inspections"),
+                            None,
+                            move |window, cx| {
+                                panel.update(cx, |panel, cx| panel.show_java(true, window, cx));
+                            },
+                        );
+                    }
+                    menu
                 }))
             })
     }
 
-    fn toolbar(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
-        let running = self.service.read(cx).activity() == PanelActivity::Running;
-        h_flex()
-            .flex_shrink_0()
-            .w_full()
-            .px_2()
-            .py_1()
-            .gap_1()
-            .when(!compact, |bar| {
-                bar.child(
-                    Label::new(ui::t("Code Quality"))
-                        .weight(gpui::FontWeight::MEDIUM)
-                        .mr_2(),
-                )
-            })
-            .children(
-                [
-                    (
-                        false,
-                        if compact {
-                            ui::t("Analyzed")
-                        } else {
-                            ui::t("Analyzed Files")
-                        },
-                    ),
-                    (true, ui::t("Current File")),
-                ]
-                .into_iter()
-                .map(|(current, title)| {
-                    Button::new(
-                        if current {
-                            "quality-current"
-                        } else {
-                            "quality-analyzed"
-                        },
-                        title,
-                    )
-                    .toggle_state(current == self.current_only)
-                    .tab_index(0_isize)
-                    .label_size(LabelSize::Small)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.current_only = current;
-                        this.refilter(cx);
-                    }))
-                }),
-            )
-            .map(|bar| {
-                if compact {
-                    bar.child(div().flex_1())
+    fn analysis_trigger(
+        &self,
+        menu: PopoverMenu<ContextMenu>,
+        compact: bool,
+        title: &'static str,
+        reason: Option<&'static str>,
+    ) -> PopoverMenu<ContextMenu> {
+        if compact {
+            let button = IconButton::toolbar("inspect", IconName::PlayFilled, title)
+                .icon_color(Color::Accent)
+                .when_some(reason, |button, reason| {
+                    button.disabled(true).aria_description(reason)
+                });
+            menu.trigger_with_tooltip(button, move |_, cx| {
+                if let Some(reason) = reason {
+                    Tooltip::with_meta(title, None, reason, cx)
                 } else {
-                    bar.child(self.filter_bar(false, cx))
+                    Tooltip::simple(title, cx)
                 }
             })
-            .when(self.has_java(cx), |bar| {
-                bar.child(
-                    Button::new("java-inspections", "Java")
-                        .label_size(LabelSize::Small)
-                        .tab_index(0_isize)
-                        .aria_label(ui::t("Java Inspections"))
-                        .tooltip(Tooltip::text(ui::t("Java Inspections")))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.show_java(true, window, cx)),
-                        ),
-                )
-            })
-            .when(!running, |bar| bar.child(self.scan_menu()))
-            .when(running, |bar| {
-                bar.child(
-                    Button::new("cancel", ui::t("Cancel"))
-                        .tab_index(0_isize)
-                        .label_size(LabelSize::Small)
-                        .start_icon(
-                            Icon::new(IconName::Stop)
-                                .size(IconSize::Small)
-                                .color(Color::Error),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.service.update(cx, |service, cx| service.cancel(cx));
-                        })),
-                )
-            })
-            .child(
-                IconButton::new("quality-settings", IconName::Settings)
+        } else {
+            menu.trigger(
+                Button::new("analyze", title)
                     .tab_index(0_isize)
-                    .tooltip(Tooltip::text(ui::t("Code Quality Settings")))
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(
-                            Box::new(zed_actions::OpenSettingsAt {
-                                path: "code_quality.enabled".into(),
-                                target: Some(zed_actions::OpenSettingsAtTarget::User),
-                            }),
-                            cx,
-                        )
-                    }),
+                    .label_size(LabelSize::Small)
+                    .aria_label(title)
+                    .when_some(reason, |button, reason| {
+                        button
+                            .disabled(true)
+                            .aria_description(reason)
+                            .tooltip(move |_, cx| Tooltip::with_meta(title, None, reason, cx))
+                    })
+                    .start_icon(
+                        Icon::new(IconName::PlayFilled)
+                            .size(IconSize::Medium)
+                            .color(Color::Accent),
+                    )
+                    .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
             )
+        }
     }
 
-    fn filter_bar(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
+    fn cancel_analysis(&self, cx: &Context<Self>) -> IconButton {
+        IconButton::toolbar("cancel", IconName::Stop, ui::t("Cancel Analysis"))
+            .icon_color(Color::Error)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.service.update(cx, |service, cx| service.cancel(cx));
+            }))
+    }
+
+    fn hide_button(&self, cx: &Context<Self>) -> IconButton {
+        IconButton::toolbar("quality-hide", IconName::Dash, ui::t("Hide Tool Window"))
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Close)))
+    }
+
+    fn toolbar(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
+        let running = self.service.read(cx).activity() == PanelActivity::Running;
+        ui::tool_window_header(ui::t("Code Quality"), cx)
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .when(compact, |title| title.flex_1())
+                    .child(
+                        Label::new(ui::t("Code Quality"))
+                            .weight(gpui::FontWeight::SEMIBOLD)
+                            .truncate(),
+                    ),
+            )
+            .when(compact, |bar| bar.child(self.scope_menu(cx)))
+            .when(!compact, |bar| {
+                bar.children(
+                    [
+                        (false, ui::t("Analyzed Files")),
+                        (true, ui::t("Current File")),
+                    ]
+                    .into_iter()
+                    .map(|(current, title)| {
+                        Button::new(
+                            if current {
+                                "quality-current"
+                            } else {
+                                "quality-analyzed"
+                            },
+                            title,
+                        )
+                        .toggle_state(current == self.current_only)
+                        .tab_index(0_isize)
+                        .label_size(LabelSize::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.current_only = current;
+                            this.refilter(cx);
+                        }))
+                    }),
+                )
+                .child(self.filter_bar(false, cx))
+                .when(self.has_java(cx), |bar| {
+                    bar.child(
+                        Button::new("java-inspections", "Java")
+                            .label_size(LabelSize::Small)
+                            .tab_index(0_isize)
+                            .aria_label(ui::t("Java Inspections"))
+                            .tooltip(Tooltip::text(ui::t("Java Inspections")))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.show_java(true, window, cx)),
+                            ),
+                    )
+                })
+            })
+            .when(!running, |bar| bar.child(self.scan_menu(compact, cx)))
+            .when(running, |bar| bar.child(self.cancel_analysis(cx)))
+            .child(
+                IconButton::toolbar(
+                    "quality-settings",
+                    IconName::Settings,
+                    ui::t("Code Quality Settings"),
+                )
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(
+                        Box::new(zed_actions::OpenSettingsAt {
+                            path: "code_quality.enabled".into(),
+                            target: Some(zed_actions::OpenSettingsAtTarget::User),
+                        }),
+                        cx,
+                    )
+                }),
+            )
+            .child(self.hide_button(cx))
+    }
+
+    fn filter_bar(&self, compact: bool, cx: &Context<Self>) -> Div {
         h_flex()
             .min_w_0()
             .map(|bar| {
@@ -1226,7 +1340,7 @@ impl QualityPanel {
             .bg(Workspace::agent_surface_background(&service.workspace, cx)
                 .unwrap_or(cx.theme().colors().panel_background))
             .child(self.toolbar(compact, cx))
-            .when(compact, |this| this.child(self.filter_bar(true, cx)))
+            .when(compact, |this| this.child(self.filter_bar(true, cx).mt_1()))
             .children(self.fix_status(cx))
             .child(body.children(details))
             .child(
@@ -1348,7 +1462,7 @@ impl Panel for QualityPanel {
         5
     }
     fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
-        Some(IconName::ListTodo)
+        Some(IconName::CircleAlert)
     }
     fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
         Some(ui::t("Code Quality"))
@@ -1796,6 +1910,79 @@ mod tests {
                 },
                 cx,
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn quality_toolbar_disables_analysis_and_hides_without_discarding_filters(
+        cx: &mut TestAppContext,
+    ) {
+        init_agent(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .project
+                    .code_quality
+                    .get_or_insert_default()
+                    .enabled = Some(false);
+            });
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let window = cx.open_window(gpui::size(px(396.), px(490.)), |window, cx| {
+            MultiWorkspace::test_new(project, window, cx)
+        });
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .expect("window");
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_accessibility_activation();
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace
+                .focus_panel::<QualityPanel>(window, cx)
+                .expect("quality")
+        });
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel
+                .search
+                .as_ref()
+                .expect("filter")
+                .update(cx, |editor, cx| editor.set_text("scope", window, cx));
+        });
+        cx.run_until_parked();
+        let controls = cx.update(|window, _| {
+            let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+            let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+            tree["nodes"].as_object().expect("nodes").clone()
+        });
+        let named = |label: &str| {
+            controls
+                .values()
+                .find(|node| node["aria"]["label"] == label)
+        };
+        assert!(named(ui::t("Code Quality Settings")).is_some());
+        assert_eq!(
+            named(ui::t("Analyze")).expect("analysis")["aria"]["description"],
+            ui::t("Disabled")
+        );
+        assert!(named(ui::t("Hide Tool Window")).is_some());
+        let hide = cx
+            .debug_bounds("ICON-Dash")
+            .expect("hide inspection window");
+        cx.simulate_click(hide.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            assert!(!workspace.bottom_dock().read(cx).is_open());
+            workspace
+                .focus_panel::<QualityPanel>(window, cx)
+                .expect("reopen");
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(
+                panel.search.as_ref().expect("filter").read(cx).text(cx),
+                "scope"
+            );
+            assert_eq!(panel.button_status(cx), PanelStatus::default());
         });
     }
 

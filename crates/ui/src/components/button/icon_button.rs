@@ -31,6 +31,21 @@ pub struct IconButton {
 }
 
 impl IconButton {
+    pub fn toolbar(
+        id: impl Into<ElementId>,
+        icon: IconName,
+        label: impl Into<SharedString>,
+    ) -> Self {
+        let label = label.into();
+        let mut button = Self::new(id, icon)
+            .icon_size(IconSize::Medium)
+            .aria_label(label.clone())
+            .tab_index(0_isize)
+            .tooltip(Tooltip::text(label));
+        button.base.toolbar_icon = true;
+        button
+    }
+
     pub fn new(id: impl Into<ElementId>, icon: IconName) -> Self {
         let mut this = Self {
             base: ButtonLike::new(id),

@@ -5,14 +5,16 @@ use editor::{
 use file_icons::FileIcons;
 use gpui::{
     Action, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle, ScrollStrategy,
-    StyledText, Subscription, UniformListScrollHandle, WeakEntity, uniform_list,
+    StyledText, Subscription, UniformListScrollHandle, WeakEntity, container_query, uniform_list,
 };
 use language::{Buffer, BufferEvent};
 use project::Search;
 use settings::Settings;
 use std::ops::Range;
 use text::{Anchor, Bias, ToOffset};
-use ui::{KeyBinding, KeyBindingStyle, Tooltip, prelude::*};
+use ui::{
+    ContextMenu, KeyBinding, KeyBindingStyle, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*,
+};
 use workspace::{
     HideStatusItem, SplitDirection, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
@@ -22,6 +24,7 @@ use zed_actions::search::{
 };
 
 const MAX_TABS: usize = 3;
+const MAX_TAB_WIDTH: Rems = rems(14.);
 
 type FileResults = (Entity<Buffer>, Vec<Range<Anchor>>);
 
@@ -44,7 +47,10 @@ pub fn add_to_workspace(
         FindPanel {
             workspace: owner.downgrade(),
             focus: cx.focus_handle(),
+            toolbar_focus: cx.focus_handle(),
             tabs: Vec::new(),
+            next_tab_id: 0,
+            results_menu: PopoverMenuHandle::default(),
             active: 0,
             zoomed: false,
         }
@@ -65,10 +71,12 @@ pub fn show_results(
     add_to_workspace(workspace, window, cx);
     if let Some(panel) = workspace.focus_panel::<FindPanel>(window, cx) {
         panel.update(cx, |panel, cx| {
-            let tab = Results::new(query, files, cx);
+            let tab = Results::new(panel.next_tab_id, query, files, cx);
             if tab.files.is_empty() {
                 return;
             }
+            panel.results_menu.hide(cx);
+            panel.next_tab_id += 1;
             panel.tabs.push(tab);
             // Pinned tabs keep unsaved buffers alive. Bound their combined footprint to
             // one project search, dropping entire old tabs rather than partial results.
@@ -90,7 +98,10 @@ pub fn show_results(
 pub struct FindPanel {
     workspace: WeakEntity<Workspace>,
     focus: FocusHandle,
+    toolbar_focus: FocusHandle,
     tabs: Vec<Results>,
+    next_tab_id: usize,
+    results_menu: PopoverMenuHandle<ContextMenu>,
     active: usize,
     zoomed: bool,
 }
@@ -102,13 +113,14 @@ struct FileGroup {
     _subscription: Subscription,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Row {
     file: usize,
     hit: Option<usize>,
 }
 
 struct Results {
+    id: usize,
     query: OpenFindInFiles,
     files: Vec<FileGroup>,
     count: usize,
@@ -118,7 +130,12 @@ struct Results {
 }
 
 impl Results {
-    fn new(query: OpenFindInFiles, files: Vec<FileResults>, cx: &mut Context<FindPanel>) -> Self {
+    fn new(
+        id: usize,
+        query: OpenFindInFiles,
+        files: Vec<FileResults>,
+        cx: &mut Context<FindPanel>,
+    ) -> Self {
         let files: Vec<_> = files
             .into_iter()
             .filter(|(_, ranges)| !ranges.is_empty())
@@ -138,6 +155,7 @@ impl Results {
             .collect();
         let count = files.iter().map(|file| file.ranges.len()).sum();
         let mut tab = Self {
+            id,
             query,
             rows: Vec::with_capacity(files.len() + count),
             files,
@@ -148,6 +166,52 @@ impl Results {
         tab.rebuild(0);
         tab.select(1);
         tab
+    }
+
+    fn title(&self) -> String {
+        self.query.query.replace(['\n', '\r'], " ")
+    }
+
+    fn actions(&self) -> [(IconName, &'static str, ResultAction); 3] {
+        let fold = if self.files.iter().any(|file| file.expanded) {
+            (
+                IconName::FoldVertical,
+                ui::t("Collapse All"),
+                ResultAction::Expand(false),
+            )
+        } else {
+            (
+                IconName::ExpandVertical,
+                ui::t("Expand All"),
+                ResultAction::Expand(true),
+            )
+        };
+        [
+            (
+                IconName::MagnifyingGlass,
+                ui::t("Edit Search"),
+                ResultAction::Edit,
+            ),
+            fold,
+            (
+                IconName::Eraser,
+                ui::t("Clear Search Results"),
+                ResultAction::Close,
+            ),
+        ]
+    }
+
+    fn tab_width(&self, window: &Window, cx: &App) -> Pixels {
+        let rem = window.rem_size();
+        let title = format!("{} {}", self.title(), self.count);
+        let run = window.text_style().to_run(title.len());
+        let text = window.text_system().shape_line(
+            title.into(),
+            TextSize::Small.rems(cx).to_pixels(rem),
+            &[run],
+            None,
+        );
+        (text.width + rems(1.25) * rem).min(MAX_TAB_WIDTH * rem)
     }
 
     fn rebuild(&mut self, selected_file: usize) {
@@ -203,6 +267,14 @@ impl Results {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ResultAction {
+    Select,
+    Edit,
+    Expand(bool),
+    Close,
+}
+
 fn resolve(buffer: &Buffer, anchors: &Range<Anchor>) -> Option<Range<usize>> {
     let snapshot = buffer.as_text_snapshot();
     if buffer
@@ -247,6 +319,10 @@ impl FindPanel {
     }
 
     fn confirm(&mut self, split: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            cx.propagate();
+            return;
+        }
         let Some(tab) = self.tabs.get_mut(self.active) else {
             cx.propagate();
             return;
@@ -303,13 +379,21 @@ impl FindPanel {
 
     fn render_row(&self, index: usize, cx: &Context<Self>) -> Option<AnyElement> {
         let tab = self.tabs.get(self.active)?;
-        let row = tab.rows.get(index)?;
+        let row = *tab.rows.get(index)?;
+        let tab_id = tab.id;
         let file = tab.files.get(row.file)?;
         let buffer = file.buffer.read(cx);
         let colors = cx.theme().colors();
         let selected = index == tab.selected;
         let item = h_flex()
-            .id(("find-panel-row", index))
+            .id(match row.hit {
+                Some(hit) => (
+                    ElementId::from(("find-panel-file", row.file)),
+                    hit.to_string(),
+                )
+                    .into(),
+                None => ElementId::from(("find-panel-file", row.file)),
+            })
             .debug_selector(move || format!("find-panel-row-{index}"))
             .w_full()
             .min_w_0()
@@ -328,6 +412,13 @@ impl FindPanel {
             })
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    if this
+                        .tabs
+                        .get(this.active)
+                        .is_none_or(|tab| tab.id != tab_id || tab.rows.get(index) != Some(&row))
+                    {
+                        return;
+                    }
                     window.focus(&this.focus, cx);
                     this.navigate(|tab| tab.select(index), cx);
                     this.confirm(event.modifiers().alt, window, cx);
@@ -429,15 +520,13 @@ impl FindPanel {
 
     fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
+        let focus = self.focus.clone();
         cx.emit(PanelEvent::Close);
         window.defer(cx, move |window, cx| {
-            if let Some(workspace) = workspace.upgrade() {
-                let state = workspace.read(cx);
-                let focus = state
-                    .active_item(cx)
-                    .map(|item| item.item_focus_handle(cx))
-                    .unwrap_or_else(|| state.active_pane().focus_handle(cx));
-                window.focus(&focus, cx);
+            if focus.contains_focused(window, cx)
+                && let Some(workspace) = workspace.upgrade()
+            {
+                workspace.update(cx, |workspace, cx| workspace.focus_center_pane(window, cx));
             }
         });
     }
@@ -529,137 +618,256 @@ impl FindPanel {
             )
     }
 
-    fn render_header(&self, cx: &Context<Self>) -> Div {
-        let button = |id: &'static str, icon, label: &'static str| {
-            IconButton::new(id, icon)
-                .icon_size(IconSize::Small)
-                .tab_index(0_isize)
-                .aria_label(label)
-                .tooltip(Tooltip::text(label))
+    fn result_action(
+        &mut self,
+        id: usize,
+        action: ResultAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Queries can repeat and indices move when another search is closed or evicted.
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
         };
+        match action {
+            ResultAction::Select => self.active = index,
+            ResultAction::Close => {
+                self.tabs.remove(index);
+                if index < self.active || self.active == self.tabs.len() {
+                    self.active = self.active.saturating_sub(1);
+                }
+            }
+            ResultAction::Edit | ResultAction::Expand(_) if self.active != index => return,
+            ResultAction::Edit => {
+                if let Some(tab) = self.tabs.get(index) {
+                    window.focus(&self.focus, cx);
+                    window.dispatch_action(tab.query.boxed_clone(), cx);
+                }
+                return;
+            }
+            ResultAction::Expand(expand) => self.navigate(|tab| tab.expand_all(expand), cx),
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn render_tab(
+        &self,
+        index: usize,
+        tab: &Results,
+        count_visible: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let id = tab.id;
         let colors = cx.theme().colors();
-        let zoom = if self.zoomed {
-            button("find-panel-zoom", IconName::Minimize, ui::t("Restore"))
-        } else {
-            button(
-                "find-panel-zoom",
-                IconName::Maximize,
-                ui::t("Maximize Panel"),
-            )
-        };
+        let selected = index == self.active;
+        let title = tab.title();
+        let count = ui::t("{count} matches in {files} files")
+            .replace("{count}", &tab.count.to_string())
+            .replace("{files}", &tab.files.len().to_string());
+        let label = format!("{title}  {count}");
         h_flex()
-            .w_full()
-            .flex_none()
-            .h_8()
-            .px_2()
+            .id(("find-panel-tab", id))
+            .debug_selector(move || format!("find-panel-tab-{index}"))
+            .role(gpui::Role::Tab)
+            .tab_index(0_isize)
+            .aria_selected(selected)
+            .aria_label(label.clone())
+            .tooltip(Tooltip::text(label))
+            .min_w_0()
+            .max_w(MAX_TAB_WIDTH)
+            .h(DynamicSpacing::Base24.rems(cx))
             .gap_1()
-            .border_b_1()
-            .border_color(colors.border)
+            .px_1p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(|tab| tab.border_color(colors.border_focused))
+            .when(selected, |tab| tab.bg(colors.element_selected))
+            .when(!selected, |tab| {
+                tab.hover(|tab| tab.bg(colors.element_hover))
+            })
+            .child(Label::new(title).size(LabelSize::Small).truncate_middle())
+            .when(count_visible, |tab_element| {
+                tab_element.child(
+                    Label::new(tab.count.to_string())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .flex_none(),
+                )
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.result_action(id, ResultAction::Select, window, cx);
+            }))
+    }
+
+    fn render_results_menu(
+        &self,
+        id: usize,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> PopoverMenu<ContextMenu> {
+        let panel = cx.weak_entity();
+        let trigger = IconButton::toolbar(
+            ("find-panel-tabs-menu", id),
+            IconName::ChevronDown,
+            ui::t("Show All Tabs"),
+        )
+        .aria_expanded(self.results_menu.is_deployed());
+        PopoverMenu::new(("find-panel-overflow", id))
+            .with_handle(self.results_menu.clone())
+            .trigger(trigger)
+            .anchor(gpui::Anchor::TopRight)
+            .menu(move |window, cx| {
+                let owner = panel.upgrade()?;
+                let state = owner.read(cx);
+                let active = state.tabs.get(state.active)?;
+                if active.id != id {
+                    return None;
+                }
+                let actions = compact.then(|| active.actions());
+                let handler = |target, action| {
+                    let panel = panel.clone();
+                    move |window: &mut Window, cx: &mut App| {
+                        if let Some(owner) = panel.upgrade() {
+                            owner.update(cx, |this, cx| {
+                                if this.tabs.get(this.active).is_some_and(|tab| tab.id == id) {
+                                    this.result_action(target, action, window, cx);
+                                }
+                            });
+                        }
+                    }
+                };
+                Some(ContextMenu::build(window, cx, |menu, window, cx| {
+                    let state = owner.read(cx);
+                    let active_index = state.active;
+                    let mut menu = menu.end_slot_action(Box::new(menu::SecondaryConfirm));
+                    for (index, tab) in state.tabs.iter().enumerate() {
+                        let title = format!("{}. {}", index + 1, tab.title());
+                        let close = format!("{} · {title}", ui::t("Close Tab"));
+                        menu = menu.entry_with_end_slot(
+                            title,
+                            None,
+                            handler(tab.id, ResultAction::Select),
+                            IconName::Close,
+                            close.into(),
+                            handler(tab.id, ResultAction::Close),
+                        );
+                    }
+                    if let Some(actions) = actions {
+                        menu = menu.separator();
+                        for (icon, label, action) in actions {
+                            menu = menu.item(
+                                ui::ContextMenuEntry::new(label)
+                                    .icon(icon)
+                                    .handler(handler(id, action)),
+                            );
+                        }
+                    }
+                    menu.select_first(&menu::SelectFirst, window, cx);
+                    for _ in 0..active_index {
+                        menu.select_next(&menu::SelectNext, window, cx);
+                    }
+                    menu
+                }))
+            })
+    }
+
+    fn render_results_bar(&self, width: Pixels, window: &Window, cx: &Context<Self>) -> Div {
+        let bar = h_flex().size_full().gap_0p5();
+        let Some(active) = self.tabs.get(self.active) else {
+            return bar;
+        };
+        let id = active.id;
+        let actions = active.actions();
+        let rem = window.rem_size();
+        let gap = rems(0.125) * rem;
+        let slot = DynamicSpacing::Base24.rems(cx) * rem + gap;
+        let buttons_width = slot * actions.len() as f32;
+        // The outer header already reserved the Find title, zoom and hide controls.
+        let compact = width < buttons_width + slot + rems(6.) * rem;
+        let all_fit = !compact
+            && self
+                .tabs
+                .iter()
+                .map(|tab| tab.tab_width(window, cx) + gap)
+                .sum::<Pixels>()
+                <= width - buttons_width;
+        let overflow =
+            compact || (!all_fit && self.tabs.len() > 1) || self.results_menu.is_deployed();
+        let tabs_width = width
+            - if compact { px(0.) } else { buttons_width }
+            - if overflow { slot } else { px(0.) };
+        let tabs = h_flex()
+            .id("find-panel-tabs")
+            .role(gpui::Role::TabList)
+            .aria_label(ui::t("Search Results"))
+            .min_w_0()
+            .flex_1()
+            .gap_0p5()
+            .children(
+                self.tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| all_fit || *index == self.active)
+                    .map(|(index, tab)| {
+                        self.render_tab(index, tab, tabs_width >= rems(5.) * rem, cx)
+                    }),
+            );
+        let bar = bar.child(tabs).when(overflow, |bar| {
+            bar.child(self.render_results_menu(id, compact, cx))
+        });
+        if compact {
+            bar
+        } else {
+            bar.children(actions.into_iter().map(|(icon, label, action)| {
+                let button_id: &'static str = icon.into();
+                IconButton::toolbar((button_id, id), icon, label).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.result_action(id, action, window, cx);
+                    },
+                ))
+            }))
+        }
+    }
+
+    fn render_header(&self, cx: &Context<Self>) -> impl IntoElement {
+        let panel = cx.entity();
+        let (zoom, label) = if self.zoomed {
+            (IconName::Minimize, ui::t("Restore"))
+        } else {
+            (IconName::Maximize, ui::t("Maximize Panel"))
+        };
+        ui::tool_window_header(ui::t("Find"), cx)
+            .track_focus(&self.toolbar_focus)
             .child(
                 Label::new(ui::t("Find"))
                     .weight(gpui::FontWeight::SEMIBOLD)
                     .flex_none(),
             )
             .child(
-                h_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .gap_1()
-                    .overflow_hidden()
-                    .children(self.tabs.iter().enumerate().map(|(index, tab)| {
-                        let title = tab.query.query.replace(['\n', '\r'], " ");
-                        let count = ui::t("{count} matches in {files} files")
-                            .replace("{count}", &tab.count.to_string())
-                            .replace("{files}", &tab.files.len().to_string());
-                        let label = format!("{title}  {count}");
-                        h_flex()
-                            .id(("find-panel-tab", index))
-                            .role(gpui::Role::Tab)
-                            .tab_index(0_isize)
-                            .aria_selected(index == self.active)
-                            .aria_label(label.clone())
-                            .tooltip(Tooltip::text(label))
-                            .min_w_0()
-                            .max_w(rems(14.))
-                            .h_6()
-                            .gap_1()
-                            .px_2()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .when(index == self.active, |tab| tab.bg(colors.element_selected))
-                            .when(index != self.active, |tab| {
-                                tab.hover(|tab| tab.bg(colors.element_hover))
-                            })
-                            .child(Label::new(title).size(LabelSize::Small).truncate())
-                            .child(
-                                Label::new(tab.count.to_string())
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                                    .flex_none(),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.active = index;
-                                window.focus(&this.focus, cx);
-                                cx.notify();
-                            }))
-                    })),
+                container_query(move |size, window, cx| {
+                    panel.update(cx, |this, cx| {
+                        this.render_results_bar(size.width, window, cx)
+                    })
+                })
+                .flex_1()
+                .min_w_0(),
             )
-            .when_some(self.tabs.get(self.active), |bar, tab| {
-                let expand = !tab.files.iter().any(|file| file.expanded);
-                let fold = if expand {
-                    button(
-                        "find-panel-fold",
-                        IconName::ExpandVertical,
-                        ui::t("Expand All"),
-                    )
-                } else {
-                    button(
-                        "find-panel-fold",
-                        IconName::FoldVertical,
-                        ui::t("Collapse All"),
-                    )
-                };
-                bar.child(
-                    button(
-                        "find-panel-edit",
-                        IconName::MagnifyingGlass,
-                        ui::t("Edit Search"),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(tab) = this.tabs.get(this.active) {
-                            window.dispatch_action(tab.query.boxed_clone(), cx);
-                        }
-                    })),
-                )
-                .child(fold.on_click(cx.listener(move |this, _, window, cx| {
-                    this.navigate(|tab| tab.expand_all(expand), cx);
-                    window.focus(&this.focus, cx);
-                })))
-                .child(
-                    button(
-                        "find-panel-clear",
-                        IconName::Eraser,
-                        ui::t("Clear Search Results"),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.active < this.tabs.len() {
-                            this.tabs.remove(this.active);
-                            this.active = this.active.min(this.tabs.len().saturating_sub(1));
-                        }
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    })),
-                )
-            })
-            .child(zoom.on_click(cx.listener(|this, _, _, cx| {
-                cx.emit(if this.zoomed {
-                    PanelEvent::ZoomOut
-                } else {
-                    PanelEvent::ZoomIn
-                });
-            })))
             .child(
-                button("find-panel-hide", IconName::Dash, ui::t("Hide"))
+                IconButton::toolbar("find-panel-zoom", zoom, label).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        cx.emit(if this.zoomed {
+                            PanelEvent::ZoomOut
+                        } else {
+                            PanelEvent::ZoomIn
+                        });
+                    },
+                )),
+            )
+            .child(
+                IconButton::toolbar("find-panel-hide", IconName::Dash, ui::t("Hide Tool Window"))
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             )
     }
@@ -667,9 +875,51 @@ impl FindPanel {
 
 impl Render for FindPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The default keymaps bind Tab and Down to SelectNext. Keep Tab available
+        // for controls without swallowing a custom binding or a popup's own keys.
+        let handle = window.window_handle();
+        let keys = cx.listener(move |this, event: &gpui::KeystrokeEvent, window, cx| {
+            let modifiers = event.keystroke.modifiers;
+            if event.keystroke.key != "tab"
+                || modifiers.alt
+                || modifiers.platform
+                || modifiers.control
+                || handle != window.window_handle()
+                || window.has_pending_keystrokes()
+                || !this.focus.contains_focused(window, cx)
+                || this.results_menu.is_deployed()
+            {
+                return;
+            }
+            let (bindings, pending) = cx
+                .key_bindings()
+                .borrow()
+                .bindings_for_input(std::slice::from_ref(&event.keystroke), &event.context_stack);
+            if pending
+                || bindings.first().is_some_and(|binding| {
+                    !binding.action().as_any().is::<menu::SelectNext>()
+                        && !binding.action().as_any().is::<menu::SelectPrevious>()
+                })
+            {
+                return;
+            }
+            if modifiers.shift {
+                window.focus_prev(cx);
+            } else {
+                if this.focus.is_focused(window) {
+                    window.focus(&this.toolbar_focus, cx);
+                }
+                window.focus_next(cx);
+            }
+            cx.stop_propagation();
+        });
+        window.use_keyed_state(("find-panel-keys", cx.entity_id()), cx, |_, cx| {
+            cx.intercept_keystrokes(keys)
+        });
         let panel = v_flex()
             .key_context("FindPanel")
             .track_focus(&self.focus)
+            .tab_group()
             .size_full()
             .overflow_hidden()
             .bg(cx.theme().colors().panel_background)
@@ -696,7 +946,7 @@ impl Render for FindPanel {
         if let Some(tab) = self.tabs.get(self.active) {
             panel.child(
                 uniform_list(
-                    "find-panel-results",
+                    ("find-panel-results", tab.id),
                     tab.rows.len(),
                     cx.processor(|this, range: Range<usize>, _, cx| {
                         range

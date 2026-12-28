@@ -1005,7 +1005,51 @@ impl Dock {
                             .visible_panel()
                             .is_some_and(|p| p.panel_id() == Entity::entity_id(panel))
                         {
+                            let focus = PanelHandle::panel_focus_handle(panel, cx);
+                            let panel = panel.downgrade().into();
+                            let workspace = workspace.clone();
+                            let dock = cx.weak_entity();
                             this.set_open(false, window, cx);
+                            // The workspace may need to read this dock. Let the
+                            // originating control finish before checking focus.
+                            window.defer(cx, move |window, cx| {
+                                let Some(workspace) = workspace.upgrade() else {
+                                    return;
+                                };
+                                if dock.upgrade().is_none_or(|dock| dock.read(cx).is_open()) {
+                                    return;
+                                }
+                                workspace.update(cx, |workspace, cx| {
+                                    if workspace.is_agent_mode() {
+                                        return;
+                                    }
+                                    let was_zoomed = workspace.zoomed.as_ref() == Some(&panel);
+                                    if was_zoomed {
+                                        workspace.zoomed = None;
+                                        workspace.zoomed_position = None;
+                                        cx.emit(Event::ZoomChanged);
+                                        cx.notify();
+                                    }
+                                    if !workspace.owns_window_chrome()
+                                        || !focus.contains_focused(window, cx)
+                                    {
+                                        return;
+                                    }
+                                    if let Some(pane) = workspace.navigation_pane(window, cx) {
+                                        workspace.focus_navigation_pane(&pane, window, cx);
+                                    } else if was_zoomed {
+                                        // The editor subtree is mounted again on the next draw.
+                                        let pane = workspace
+                                            .maximized_pane
+                                            .as_ref()
+                                            .or(workspace.last_active_center_pane.as_ref())
+                                            .and_then(WeakEntity::upgrade)
+                                            .filter(|pane| workspace.panes.contains(pane))
+                                            .unwrap_or_else(|| workspace.active_pane().clone());
+                                        workspace.focus_navigation_pane(&pane, window, cx);
+                                    }
+                                });
+                            });
                         }
                     }
                 }
@@ -2069,7 +2113,13 @@ impl Render for PanelButtons {
                                 (Color::Muted, Color::Accent, colors.ghost_element_selected)
                             };
                             let icon_size = if slot.is_some() {
-                                IconSize::Custom(rems_from_px(17_f32))
+                                if theme::theme_settings(cx).ui_density(cx)
+                                    == theme::UiDensity::Compact
+                                {
+                                    IconSize::Medium
+                                } else {
+                                    IconSize::Custom(rems_from_px(20_f32))
+                                }
                             } else if rail {
                                 IconSize::Custom(rems_from_px(19_f32))
                             } else {
@@ -2114,8 +2164,8 @@ impl Render for PanelButtons {
                                 .render(window, cx)
                                 .when(slot.is_some(), |button| {
                                     button
-                                        .width(crate::workbench::stripe_button_size())
-                                        .height(crate::workbench::stripe_button_size().into())
+                                        .width(crate::workbench::stripe_button_size(cx))
+                                        .height(crate::workbench::stripe_button_size(cx).into())
                                 })
                                 .when(rail && slot.is_none(), |button| {
                                     button
@@ -2269,6 +2319,56 @@ impl StatusItemView for PanelButtons {
 pub mod test {
     use super::*;
     use gpui::{App, Context, Window, actions, div};
+
+    #[cfg(all(test, debug_assertions))]
+    #[gpui::test]
+    async fn panel_toolbar_follows_density_without_moving_the_glyph_on_activation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::tests::init_test(cx);
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| crate::MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(&*cx, |multi, _| multi.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let mut panel = TestPanel::new(DockPosition::Left, 0, cx);
+            panel.status = Some(PanelStatus::default());
+            let panel = cx.new(|_| panel);
+            workspace.add_panel(panel, window, cx);
+        });
+        for (density, button_size) in [
+            (settings::UiDensity::Compact, 24_f32),
+            (settings::UiDensity::Default, 28_f32),
+            (settings::UiDensity::Comfortable, 32_f32),
+        ] {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .update_user_settings(cx, |settings| settings.theme.ui_density = Some(density));
+            });
+            cx.run_until_parked();
+            let extent =
+                cx.update(|window, _| rems_from_px(button_size).to_pixels(window.rem_size()));
+            let bounds = cx
+                .debug_bounds("tool-button-TestPanel")
+                .expect("tool button");
+            assert_eq!(bounds.size, gpui::size(extent, extent));
+            let rail = cx.debug_bounds("left-tool-windows").expect("left sidebar");
+            assert_eq!(bounds.size.width, rail.size.width);
+            for open in [true, false] {
+                workspace.update_in(cx, |workspace, window, cx| {
+                    if open {
+                        workspace
+                            .focus_panel::<TestPanel>(window, cx)
+                            .expect("visible panel");
+                    } else {
+                        workspace.close_panel::<TestPanel>(window, cx);
+                    }
+                });
+                cx.run_until_parked();
+                assert_eq!(cx.debug_bounds("tool-button-TestPanel"), Some(bounds));
+            }
+        }
+    }
 
     #[cfg(all(test, debug_assertions))]
     #[gpui::test]

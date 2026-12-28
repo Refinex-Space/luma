@@ -348,8 +348,8 @@ impl Workspace {
     }
 }
 
-pub(super) fn stripe_button_size() -> Rems {
-    rems_from_px(28_f32)
+pub(super) fn stripe_button_size(cx: &App) -> Rems {
+    DynamicSpacing::Base24.rems(cx) + rems_from_px(4_f32)
 }
 
 pub(super) struct ToolBars {
@@ -375,7 +375,12 @@ impl ToolBars {
         }
     }
 
-    pub fn sidebar(&self, left: bool, navigation: Vec<AnyElement>) -> impl IntoElement + use<> {
+    pub fn sidebar(
+        &self,
+        left: bool,
+        navigation: Vec<AnyElement>,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         let (id, top, bottom) = if left {
             ("left-tool-windows", &self.left_top, &self.left_bottom)
         } else {
@@ -392,7 +397,7 @@ impl ToolBars {
             })
             .tab_group()
             .flex_none()
-            .w(stripe_button_size())
+            .w(stripe_button_size(cx))
             .h_full()
             .py(px(2.))
             .overflow_y_scroll()

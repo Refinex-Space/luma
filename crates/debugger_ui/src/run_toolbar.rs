@@ -1,4 +1,4 @@
-use crate::{DebugPanel, NewProcessModal, NewProcessMode};
+use crate::{DebugPanel, NewProcessModal, NewProcessMode, debugger_panel::DebugTarget};
 use anyhow::{Context as _, Result, ensure};
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{AppContext as _, DismissEvent, Entity, EntityId, Task, WeakEntity, actions};
@@ -568,13 +568,22 @@ impl RunToolbar {
     }
 }
 
-fn button(id: &'static str, label: &'static str, icon: IconName, color: Color) -> IconButton {
-    IconButton::new(id, icon)
-        .aria_label(label)
-        .tab_index(0isize)
-        .icon_size(IconSize::Small)
+fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: IconName,
+    color: Color,
+    disabled: Option<&'static str>,
+) -> IconButton {
+    let label = label.into();
+    IconButton::toolbar(id, icon, label.clone())
         .icon_color(color)
-        .tooltip(Tooltip::text(label))
+        .when_some(disabled, |button, reason| {
+            button
+                .disabled(true)
+                .aria_description(reason)
+                .tooltip(move |_, cx| Tooltip::with_meta(label.clone(), None, reason, cx))
+        })
 }
 
 impl Render for RunToolbar {
@@ -597,10 +606,10 @@ impl Render for RunToolbar {
             Identity::Task(task, _) => Some(task),
             _ => None,
         });
-        let busy = self.pending.is_some();
-        let width = window.viewport_size().width / window.rem_size().max(px(14.));
-        let wide = width >= 78.;
-        let narrow = width < 52.;
+        let busy = self
+            .pending
+            .is_some()
+            .then(|| ui::t("Loading run configurations"));
         let label = self
             .selected
             .as_ref()
@@ -609,53 +618,27 @@ impl Render for RunToolbar {
         let running_selected = running
             .as_ref()
             .is_some_and(|run| selected_task == Some(&run.id));
-        let trigger = ButtonLike::new("choose-run-configuration")
-            .tab_index(0isize)
-            .aria_label(ui::t("Select Run Configuration"))
-            .disabled(busy)
-            .child(
-                Icon::new(if self.selected.is_some() {
-                    IconName::Pin
-                } else {
-                    IconName::FileTextOutlined
-                })
-                .size(IconSize::Small)
-                .color(Color::Muted),
-            )
-            .when(wide, |button| {
-                button.child(
-                    div()
-                        .max_w(rems(11.))
-                        .min_w_0()
-                        .child(Label::new(label.clone()).size(LabelSize::Small).truncate()),
-                )
-            })
-            .child(
-                Icon::new(IconName::ChevronDown)
-                    .size(IconSize::XSmall)
-                    .color(Color::Muted),
-            )
-            .tooltip(Tooltip::text(if wide {
-                ui::t("Select Run Configuration").into()
-            } else {
-                label
-            }))
-            .on_click(cx.listener(|bar, _, window, cx| bar.resolve(None, window, cx)));
-        let mut row = h_flex().flex_none().gap_0p5().child(trigger);
+
+        let mut actions = Vec::new();
         if !pinned_debug && !running_selected {
-            row = row.child(
+            actions.push(
                 button(
                     "launch-configuration",
                     ui::t("Run"),
                     IconName::PlayFilled,
                     Color::Success,
+                    busy,
                 )
-                .disabled(busy)
+                .when_some(
+                    ui::KeyBinding::for_action(&RunSelectedConfiguration, cx)
+                        .keyboard_shortcut_text(window, cx),
+                    |button, shortcut| button.aria_keyshortcuts(shortcut),
+                )
                 .on_click(cx.listener(|bar, _, window, cx| bar.start(window, cx))),
             );
         }
-        if session.is_none() && (pinned_debug || !narrow) {
-            row = row.child(
+        if session.is_none() {
+            actions.push(
                 button(
                     "debug-configuration",
                     if pinned_debug {
@@ -665,8 +648,8 @@ impl Render for RunToolbar {
                     },
                     IconName::Debug,
                     Color::Success,
+                    busy,
                 )
-                .disabled(busy)
                 .on_click(cx.listener(move |bar, _, window, cx| {
                     if pinned_debug {
                         bar.start(window, cx)
@@ -678,90 +661,175 @@ impl Render for RunToolbar {
         }
         if let Some(session) = session {
             let state = session.read(cx).running_state().clone();
+            let target = DebugTarget::new(&state, cx);
             let attached = state.read(cx).session().read(cx).is_attached();
-            let handle = state.downgrade();
-            if !attached && !narrow {
-                row = row.child(
+            let name = state.read(cx).session().read(cx).label();
+            let title = |action: &'static str| -> SharedString {
+                name.as_ref()
+                    .map_or_else(|| action.into(), |name| format!("{action} · {name}").into())
+            };
+            if !attached {
+                let debugger = self.debugger.clone();
+                actions.push(
                     button(
-                        "restart-debug-session",
-                        ui::t("Restart"),
+                        target.button_id("restart-debug-session"),
+                        title(ui::t("Restart")),
                         IconName::RotateCcw,
                         Color::Success,
+                        None,
                     )
                     .on_click(move |_, _, cx| {
-                        handle
-                            .update(cx, |state, cx| {
-                                if !state.session().read(cx).is_terminated() {
-                                    state.restart_session(cx);
-                                }
-                            })
-                            .log_err();
+                        if let Some(state) = target.current(&debugger, cx) {
+                            state.update(cx, |state, cx| state.restart_session(cx));
+                        }
                     }),
                 );
             }
-            let handle = state.downgrade();
-            row = row.child(
+            let debugger = self.debugger.clone();
+            actions.push(
                 button(
-                    "stop-debug-session",
-                    if attached {
+                    target.button_id("stop-debug-session"),
+                    title(if attached {
                         ui::t("Detach")
                     } else {
                         ui::t("Stop Debugging")
-                    },
+                    }),
                     if attached {
                         IconName::DebugDetach
                     } else {
                         IconName::Stop
                     },
                     Color::Error,
+                    None,
                 )
                 .on_click(move |_, _, cx| {
-                    handle
-                        .update(cx, |state, cx| {
-                            if state.session().read(cx).is_terminated() {
-                                return;
-                            }
+                    if let Some(state) = target.current(&debugger, cx) {
+                        state.update(cx, |state, cx| {
                             if attached {
                                 state.detach_client(cx);
                             } else {
                                 state.stop_thread(cx);
                             }
-                        })
-                        .log_err();
+                        });
+                    }
                 }),
             );
         }
         if let Some(run) = running {
             let id = run.run_id;
+            let disabled = if run.stopping {
+                Some(ui::t("Stopping"))
+            } else if !run.can_stop {
+                Some(ui::t("This task cannot be stopped"))
+            } else {
+                None
+            };
             if let Some(pin) = self.selected.clone().filter(|_| running_selected) {
-                row = row.child(
+                actions.push(
                     button(
-                        "restart-task",
-                        ui::t("Restart"),
+                        ("restart-task", id),
+                        format!("{} · {}", ui::t("Restart"), run.label),
                         IconName::RotateCcw,
                         Color::Success,
+                        disabled.or(busy),
                     )
-                    .disabled(busy || !run.can_stop || run.stopping)
                     .on_click(
                         cx.listener(move |bar, _, _, cx| bar.stop(id, Some(pin.clone()), cx)),
                     ),
                 );
             }
-            let label = format!("{} · {}", ui::t("Stop Task"), run.label);
-            row = row.child(
+            actions.push(
                 button(
-                    "stop-task",
-                    ui::t("Stop Task"),
+                    ("stop-task", id),
+                    format!("{} · {}", ui::t("Stop Task"), run.label),
                     IconName::Stop,
                     Color::Error,
+                    disabled,
                 )
-                .disabled(!run.can_stop || run.stopping)
-                .aria_label(label.clone())
-                .tooltip(Tooltip::text(label))
                 .on_click(cx.listener(move |bar, _, _, cx| bar.stop(id, None, cx))),
             );
         }
-        row.into_any_element()
+
+        // The title bar's right cluster has intrinsic width. Let only the configuration
+        // label shrink, even when a task and a debug session run at the same time.
+        let extent = ui::DynamicSpacing::Base24.rems(cx);
+        let minimum = rems(3.) * window.rem_size();
+        let controls = (extent + rems(0.125)) * window.rem_size() * actions.len() as f32;
+        let width = (window.viewport_size().width * 0.25 - controls)
+            .clamp(minimum, rems(13.) * window.rem_size());
+        let select = ui::t("Select Run Configuration");
+        let pinned = self.selected.is_some();
+        let choose = cx.listener(|bar, _, window, cx| bar.resolve(None, window, cx));
+        let trigger = gpui::container_query(move |size, window, cx| {
+            ButtonLike::new("choose-run-configuration")
+                .full_width()
+                .height(extent.into())
+                .tab_index(0isize)
+                .aria_label(select)
+                .aria_value(label.clone())
+                .when_some(
+                    ui::KeyBinding::for_action(&SelectRunConfiguration, cx)
+                        .keyboard_shortcut_text(window, cx),
+                    |button, shortcut| button.aria_keyshortcuts(shortcut),
+                )
+                .when_some(busy, |button, reason| {
+                    button.disabled(true).aria_description(reason)
+                })
+                .child(
+                    Icon::new(if pinned {
+                        IconName::Pin
+                    } else {
+                        IconName::FileTextOutlined
+                    })
+                    .size(IconSize::Medium)
+                    .color(Color::Muted),
+                )
+                .when(size.width > rems(5.) * window.rem_size(), |button| {
+                    button.child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(Label::new(label.clone()).size(LabelSize::Small).truncate()),
+                    )
+                })
+                .child(
+                    Icon::new(IconName::ChevronDown)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .tooltip(move |_, cx| {
+                    Tooltip::with_meta(
+                        select,
+                        Some(&SelectRunConfiguration),
+                        busy.map_or_else(|| label.clone(), SharedString::from),
+                        cx,
+                    )
+                })
+                .on_click(choose)
+        })
+        .w(width)
+        .h(extent)
+        .min_w(minimum);
+        h_flex()
+            .id("run-toolbar")
+            .role(gpui::Role::Toolbar)
+            .aria_label(ui::t("Run and Debug"))
+            .debug_selector(|| "run-toolbar".into())
+            .min_w_0()
+            .gap_0p5()
+            .on_key_down(cx.listener(|bar, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    bar.workspace
+                        .update(cx, |workspace, cx| {
+                            workspace.focus_center_pane(window, cx);
+                        })
+                        .log_err();
+                    cx.stop_propagation();
+                }
+            }))
+            .child(trigger)
+            .children(actions)
+            .into_any_element()
     }
 }
 
@@ -776,6 +844,170 @@ pub fn run_configuration_ready(workspace: &Workspace, cx: &App) -> bool {
 mod tests {
     use super::*;
     use task::{TaskContext, TaskTemplate};
+
+    async fn toolbar_fixture(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<RunToolbar>, gpui::VisualTestContext) {
+        struct Host(Entity<RunToolbar>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                h_flex().w(px(180.)).child(self.0.clone())
+            }
+        }
+        crate::tests::init_test(cx);
+        let project = project::Project::test(project::FakeFs::new(cx.executor()), [], cx).await;
+        let workspace = crate::tests::init_test_workspace(&project, cx).await;
+        let toolbar = workspace
+            .read_with(cx, |multi, cx| {
+                multi
+                    .workspace()
+                    .read(cx)
+                    .debugger_provider()?
+                    .run_toolbar()?
+                    .downcast::<RunToolbar>()
+                    .ok()
+            })
+            .expect("workspace")
+            .expect("run toolbar");
+        let window = cx.open_window(gpui::size(px(480.), px(200.)), |_, _| Host(toolbar.clone()));
+        (
+            toolbar,
+            gpui::VisualTestContext::from_window(window.into(), cx),
+        )
+    }
+
+    #[gpui::test]
+    async fn run_toolbar_keeps_both_launch_modes_and_explains_busy_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (toolbar, mut visual) = toolbar_fixture(cx).await;
+        let cx = &mut visual;
+        cx.simulate_accessibility_activation();
+        for (width, busy) in [(480., false), (1440., false), (480., true)] {
+            cx.simulate_resize(gpui::size(px(width), px(200.)));
+            toolbar.update(cx, |bar, cx| {
+                let mut pin = task(1, "check").pin;
+                pin.title = "检查当前工程的服务集成测试及所有依赖项".into();
+                bar.selected = Some(pin);
+                bar.pending = busy.then(|| Task::ready(()));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let run = cx.debug_bounds("ICON-PlayFilled").expect("run action");
+            let debug = cx.debug_bounds("ICON-Debug").expect("debug action");
+            assert!(run.right() <= debug.left() && debug.right() <= px(180.));
+            cx.update(|window, _| {
+                let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+                let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+                let nodes = tree["nodes"].as_object().expect("toolbar nodes");
+                let trigger = nodes
+                    .values()
+                    .find(|node| node["aria"]["label"] == ui::t("Select Run Configuration"))
+                    .expect("named configuration picker");
+                assert_eq!(
+                    trigger["aria"]["value"],
+                    "检查当前工程的服务集成测试及所有依赖项"
+                );
+                assert_eq!(
+                    trigger["aria"]["description"].as_str(),
+                    busy.then(|| ui::t("Loading run configurations"))
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn run_toolbar_press_cannot_stop_or_restart_a_replacement_run(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::{cell::Cell, process::ExitStatus, rc::Rc};
+        use workspace::{
+            TerminalProvider,
+            tasks::{RunningTaskControl, TaskLaunch},
+        };
+
+        #[derive(Clone, Default)]
+        struct Provider(Rc<Cell<usize>>);
+        impl RunningTaskControl for Provider {
+            fn can_stop(&self, _: &App) -> bool {
+                true
+            }
+            fn stop(&self, _: &mut App) -> bool {
+                self.0.set(self.0.get() + 1);
+                true
+            }
+        }
+        impl TerminalProvider for Provider {
+            fn spawn(
+                &self,
+                _: task::SpawnInTerminal,
+                _: &mut Window,
+                _: &mut App,
+            ) -> Task<Option<Result<ExitStatus>>> {
+                Task::ready(None)
+            }
+            fn spawn_tracked(
+                &self,
+                _: task::SpawnInTerminal,
+                launch: TaskLaunch,
+                _: &mut Window,
+                cx: &mut App,
+            ) -> Task<Option<Result<ExitStatus>>> {
+                launch.started(self.clone(), cx);
+                cx.spawn(async |_| std::future::pending().await)
+            }
+        }
+        let (toolbar, mut visual) = toolbar_fixture(cx).await;
+        let cx = &mut visual;
+        let workspace = toolbar.update(cx, |bar, cx| {
+            bar.select(Some(task(1, "check").pin), cx);
+            bar.workspace.upgrade().expect("workspace")
+        });
+        let provider = Provider::default();
+        workspace.update(cx, |workspace, _| {
+            workspace.set_terminal_provider(provider.clone())
+        });
+        let launch = |cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.schedule_resolved_task(
+                    TaskSourceKind::UserInput,
+                    task(1, "check").task.expect("task"),
+                    true,
+                    window,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.running_task(cx).expect("active task").run_id
+            })
+        };
+        let mut run = launch(cx);
+        for selector in ["ICON-Stop", "ICON-RotateCcw"] {
+            let button = cx
+                .debug_bounds(selector)
+                .expect("active task control")
+                .center();
+            cx.simulate_mouse_down(button, gpui::MouseButton::Left, gpui::Modifiers::none());
+            let replacement = launch(cx);
+            assert_ne!(run, replacement);
+            run = replacement;
+            assert_eq!(
+                button,
+                cx.debug_bounds(selector)
+                    .expect("replacement task")
+                    .center()
+            );
+            cx.simulate_mouse_up(button, gpui::MouseButton::Left, gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(provider.0.get(), 0, "{selector}");
+        }
+        let stop = cx.debug_bounds("ICON-Stop").expect("stop");
+        cx.simulate_click(stop.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(provider.0.get(), 1);
+    }
+
     fn task(root: usize, command: &str) -> Candidate {
         let tree = WorktreeId::from_usize(root);
         let source = TaskSourceKind::Worktree {

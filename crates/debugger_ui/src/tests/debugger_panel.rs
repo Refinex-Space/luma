@@ -39,6 +39,318 @@ use workspace::pane_group::SplitDirection;
 use workspace::{Item, dock::Panel, move_active_item};
 
 #[gpui::test]
+async fn debug_toolbar_hides_only_its_own_panel_and_keeps_the_session(cx: &mut TestAppContext) {
+    use gpui::Focusable as _;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs":""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    cx.simulate_accessibility_activation();
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("session");
+    for dock in [
+        settings::DockPosition::Bottom,
+        settings::DockPosition::Left,
+        settings::DockPosition::Right,
+    ] {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let debugger = settings.debugger.get_or_insert_default();
+                debugger.dock = Some(dock);
+                debugger.default_width = Some(260.0.into());
+            });
+        });
+        cx.run_until_parked();
+        workspace
+            .update(cx, |multi, window, cx| {
+                multi.workspace().update(cx, |workspace, cx| {
+                    workspace.focus_panel::<DebugPanel>(window, cx);
+                });
+            })
+            .expect("focus debug panel");
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+            let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+            let nodes = tree["nodes"].as_object().expect("tree nodes");
+            for (role, label) in [
+                ("Toolbar", ui::t("Debugger")),
+                ("Button", ui::t("Hide Tool Window")),
+                ("Button", ui::t("Terminate All Threads")),
+            ] {
+                assert!(
+                    nodes.values().any(|node| {
+                        node["aria"]["role"] == role && node["aria"]["label"] == label
+                    }),
+                    "missing {role} {label} in {dock:?}"
+                );
+            }
+        });
+        let stop = cx.debug_bounds("ICON-Stop").expect("stop button");
+        let hide = cx.debug_bounds("ICON-Dash").expect("hide button");
+        let header = cx.debug_bounds("debug-toolbar").expect("debug header");
+        assert_eq!(header.intersect(&hide), hide);
+        assert_eq!(header.intersect(&stop), stop);
+        assert_eq!(stop.top(), hide.top());
+        assert!(stop.right() <= hide.left());
+        cx.simulate_click(hide.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        workspace
+            .update(cx, |multi, window, cx| {
+                let workspace = multi.workspace().read(cx);
+                assert!(!workspace.dock_at_position(dock.into()).read(cx).is_open());
+                assert!(!session.read(cx).is_terminated());
+                assert!(
+                    workspace
+                        .active_pane()
+                        .focus_handle(cx)
+                        .contains_focused(window, cx)
+                );
+            })
+            .expect("check hidden panel");
+    }
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+}
+
+#[gpui::test]
+async fn debug_toolbar_keyboard_reaches_overflow_and_restores_focus(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        cx.bind_keys([gpui::KeyBinding::new("escape", menu::Cancel, Some("menu"))]);
+        settings::SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let debugger = settings.debugger.get_or_insert_default();
+                debugger.dock = Some(settings::DockPosition::Right);
+                debugger.default_width = Some(152.0.into());
+            });
+        });
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs":""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    cx.simulate_accessibility_activation();
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("session");
+    cx.run_until_parked();
+    let header = cx.debug_bounds("debug-toolbar").expect("narrow header");
+    assert!(header.size.width <= px(155.), "{header:?}");
+    assert!(cx.debug_bounds("ICON-DebugStepInto").is_none());
+
+    let trigger = cx
+        .update(|window, cx| {
+            let json = window.debug_a11y_tree_json().expect("debug toolbar");
+            let tree: serde_json::Value = serde_json::from_str(&json).expect("valid tree");
+            let count = tree["frame"]["tab_stop_count"].as_u64().expect("tab stops");
+            for _ in 0..=count {
+                window.focus_next(cx);
+                window.draw(cx).clear(cx);
+                let json = window.debug_a11y_tree_json().expect("focused toolbar");
+                let tree: serde_json::Value = serde_json::from_str(&json).expect("valid tree");
+                if let Some(id) = tree["gpui_focus"].as_str()
+                    && tree["nodes"][id]["aria"]["label"] == ui::t("More actions")
+                {
+                    return window.focused(cx);
+                }
+            }
+            None
+        })
+        .expect("keyboard access to overflow");
+    cx.simulate_keystrokes("right");
+    cx.update(|window, _| assert!(!trigger.is_focused(window)));
+    cx.simulate_keystrokes("left");
+    cx.update(|window, _| assert!(trigger.is_focused(window)));
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").expect("Enter"),
+    });
+    cx.run_until_parked();
+    for _ in 0..3 {
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+    for item in [
+        "MENU_ITEM-Step In",
+        "MENU_ITEM-Select a Debug Session",
+        "MENU_ITEM-Edit debug.json",
+        "MENU_ITEM-Open Debug Adapter Logs",
+        "MENU_ITEM-Open Documentation",
+    ] {
+        assert!(cx.debug_bounds(item).is_some(), "{item}");
+    }
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        let json = window.debug_a11y_tree_json().expect("overflow menu");
+        let tree: serde_json::Value = serde_json::from_str(&json).expect("valid tree");
+        let nodes = tree["nodes"].as_object().expect("menu nodes");
+        let menu_nodes = nodes
+            .values()
+            .map(|node| &node["aria"])
+            .filter(|aria| aria["role"] == "MenuItem")
+            .collect::<Vec<_>>();
+        let step = menu_nodes
+            .iter()
+            .find(|aria| aria["label"] == ui::t("Step In"));
+        assert_eq!(
+            step.map(|item| &item["description"]),
+            Some(&json!(ui::t("No paused thread"))),
+            "{menu_nodes:?}"
+        );
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, _| assert!(trigger.is_focused(window)));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, _| assert!(!trigger.is_focused(window)));
+    assert!(!session.read_with(cx, |session, _| session.is_terminated()));
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+}
+
+#[gpui::test]
+async fn debug_toolbar_does_not_transfer_a_press_to_another_thread_or_session(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs":""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        let session = start_debug_session(&workspace, cx, {
+            let resumes = resumes.clone();
+            move |client| {
+                let resumes = resumes.clone();
+                client.on_request::<Continue, _>(move |_, _| {
+                    resumes.fetch_add(1, Ordering::SeqCst);
+                    Ok(dap::ContinueResponse {
+                        all_threads_continued: Some(true),
+                    })
+                });
+                client.on_request::<Threads, _>(|_, _| {
+                    Ok(dap::ThreadsResponse {
+                        threads: (1..=2)
+                            .map(|id| dap::Thread {
+                                id,
+                                name: format!("Thread {id}"),
+                            })
+                            .collect(),
+                    })
+                });
+                client.on_request::<StackTrace, _>(|_, _| {
+                    Ok(dap::StackTraceResponse {
+                        stack_frames: Vec::new(),
+                        total_frames: None,
+                    })
+                });
+            }
+        })
+        .expect("session");
+        let client = session.read_with(cx, |session, _| session.adapter_client().expect("adapter"));
+        client
+            .fake_event(dap::messages::Events::Stopped(dap::StoppedEvent {
+                reason: dap::StoppedEventReason::Pause,
+                description: None,
+                thread_id: Some(1),
+                preserve_focus_hint: None,
+                text: None,
+                all_threads_stopped: Some(true),
+                hit_breakpoint_ids: None,
+            }))
+            .await;
+        cx.run_until_parked();
+        sessions.push((session, active_debug_session_panel(workspace, cx)));
+    }
+    let [(first, first_item), (second, second_item)] = sessions.as_slice() else {
+        panic!("expected two sessions");
+    };
+    let panel = workspace
+        .read_with(cx, |workspace, cx| workspace.panel::<DebugPanel>(cx))
+        .expect("workspace")
+        .expect("panel");
+    let resume = cx
+        .debug_bounds("ICON-DebugContinue")
+        .expect("resume")
+        .center();
+    cx.simulate_mouse_down(resume, gpui::MouseButton::Left, gpui::Modifiers::none());
+    let client = second.read_with(cx, |session, _| session.adapter_client().expect("adapter"));
+    client
+        .fake_event(dap::messages::Events::Stopped(dap::StoppedEvent {
+            reason: dap::StoppedEventReason::Breakpoint,
+            description: None,
+            thread_id: Some(1),
+            preserve_focus_hint: None,
+            text: None,
+            all_threads_stopped: Some(true),
+            hit_breakpoint_ids: None,
+        }))
+        .await;
+    cx.run_until_parked();
+    cx.simulate_mouse_up(resume, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        resumes.load(Ordering::SeqCst),
+        0,
+        "reused thread and frame IDs at another pause"
+    );
+    second.update(cx, |session, cx| {
+        let original = session.active_snapshot_index();
+        session.select_historic_snapshot(Some(session.historic_snapshots().len()), cx);
+        assert_eq!(
+            session.active_snapshot_index(),
+            original,
+            "invalid history selection"
+        );
+    });
+    for switch_session in [false, true] {
+        let resume = cx
+            .debug_bounds("ICON-DebugContinue")
+            .expect("resume")
+            .center();
+        cx.simulate_mouse_down(resume, gpui::MouseButton::Left, gpui::Modifiers::none());
+        panel.update_in(cx, |panel, window, cx| {
+            if switch_session {
+                panel.activate_session(first_item.clone(), window, cx);
+            } else {
+                let state = second_item.read(cx).running_state().clone();
+                state.update(cx, |state, cx| state.select_thread(ThreadId(2), window, cx));
+                cx.notify();
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("ICON-DebugContinue")
+                .expect("resume")
+                .center(),
+            resume
+        );
+        cx.simulate_mouse_up(resume, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            resumes.load(Ordering::SeqCst),
+            0,
+            "switch_session={switch_session}"
+        );
+    }
+    let resume = cx.debug_bounds("ICON-DebugContinue").expect("resume");
+    cx.simulate_click(resume.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(resumes.load(Ordering::SeqCst), 1);
+    for session in [first, second] {
+        session.update(cx, |session, cx| session.shutdown(cx)).await;
+    }
+}
+
+#[gpui::test]
 async fn test_debug_panel_default_size(cx: &mut TestAppContext) {
     init_test(cx);
 

@@ -1656,16 +1656,15 @@ impl Session {
         &self.snapshots
     }
 
-    pub fn select_historic_snapshot(&mut self, ix: Option<usize>, cx: &mut Context<Session>) {
-        if self.selected_snapshot_index == ix {
-            return;
-        }
+    /// Adapter thread and stack frame IDs may be reused at the next stop.
+    pub fn pause_generation(&self) -> u64 {
+        self.pause_generation
+    }
 
-        if self
-            .selected_snapshot_index
-            .is_some_and(|ix| self.snapshots.len() <= ix)
+    pub fn select_historic_snapshot(&mut self, ix: Option<usize>, cx: &mut Context<Session>) {
+        if self.selected_snapshot_index == ix
+            || ix.is_some_and(|index| index >= self.snapshots.len())
         {
-            debug_panic!("Attempted to select a debug session with an out of bounds index");
             return;
         }
 

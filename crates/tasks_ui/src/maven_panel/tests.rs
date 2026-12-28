@@ -289,6 +289,68 @@ async fn pom_reload_button_tracks_discovery_and_exclusions(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+async fn maven_toolbar_exposes_overflow_without_running_a_goal(cx: &mut TestAppContext) {
+    crate::tests::init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        util::path!("/repo"),
+        serde_json::json!({"pom.xml": "<project/>"}),
+    )
+    .await;
+    let project = Project::test(fs, [util::path!("/repo").as_ref()], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi.read_with(&*cx, |multi, _| multi.workspace().clone());
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        workspace
+            .focus_panel::<MavenPanel>(window, cx)
+            .expect("Maven")
+    });
+    let dock = workspace.read_with(&*cx, |workspace, _| workspace.right_dock().clone());
+    for width in [px(222.), px(300.), px(430.)] {
+        dock.update(cx, |dock, cx| {
+            assert!(dock.set_panel_size_state(
+                &panel,
+                workspace::dock::PanelSizeState {
+                    size: Some(width),
+                    flex: None
+                },
+                cx
+            ));
+        });
+        cx.run_until_parked();
+        let rail = cx
+            .debug_bounds("right-tool-windows")
+            .expect("right sidebar");
+        if let Some(collapse) = cx.debug_bounds("ICON-ListCollapse") {
+            assert!(
+                collapse.right() < rail.left(),
+                "clipped at {width:?}, {collapse:?} vs {rail:?}"
+            );
+            assert!(width >= px(300.));
+        } else {
+            let more = cx
+                .debug_bounds("maven-more-actions")
+                .expect("overflow button");
+            assert!(more.right() < rail.left());
+            cx.simulate_click(more.center(), gpui::Modifiers::none());
+            for _ in 0..2 {
+                cx.update(|window, cx| window.simulate_next_frame(cx));
+                cx.run_until_parked();
+            }
+            assert!(cx.debug_bounds("MENU_ITEM-Collapse All").is_some());
+            assert!(cx.debug_bounds("MENU_ITEM-Expand projects").is_some());
+            cx.dispatch_action(menu::Cancel);
+            cx.run_until_parked();
+        }
+        panel.read_with(&*cx, |panel, cx| assert!(!panel.busy(cx)));
+    }
+}
+
+#[gpui::test]
 async fn restoring_selecting_and_filling_a_goal_never_executes_maven(cx: &mut TestAppContext) {
     crate::tests::init_test(cx);
     let fs = FakeFs::new(cx.executor());
@@ -305,6 +367,7 @@ async fn restoring_selecting_and_filling_a_goal_never_executes_maven(cx: &mut Te
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
     let workspace = multi.read_with(&*cx, |multi, _| multi.workspace().clone());
     cx.simulate_resize(gpui::size(px(1440.), px(840.)));
+    cx.simulate_accessibility_activation();
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
@@ -313,12 +376,35 @@ async fn restoring_selecting_and_filling_a_goal_never_executes_maven(cx: &mut Te
     cx.simulate_click(maven, gpui::Modifiers::none());
     cx.run_until_parked();
     assert!(cx.debug_bounds("maven-sidebar-header").is_some());
+    let check_toolbar = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|window, _| {
+            let tree = window
+                .debug_a11y_tree_json()
+                .expect("toolbar accessibility");
+            let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+            let nodes = tree["nodes"].as_object().expect("nodes");
+            for (role, title) in [("Toolbar", "Maven"), ("Button", ui::t("Hide Tool Window"))] {
+                assert_eq!(
+                    nodes
+                        .values()
+                        .filter(|node| {
+                            node["aria"]["role"] == role && node["aria"]["label"] == title
+                        })
+                        .count(),
+                    1,
+                    "{role} {title}"
+                );
+            }
+        });
+    };
+    check_toolbar(cx);
     let lifecycle = cx
         .debug_bounds("ICON-ListTodo")
         .expect("Lifecycle")
         .center();
     cx.simulate_click(lifecycle, gpui::Modifiers::none());
     cx.run_until_parked();
+    check_toolbar(cx);
     workspace.read_with(&*cx, |workspace, cx| {
         let panel = workspace.panel::<MavenPanel>(cx).expect("panel");
         assert!(panel.read(cx).view == View::Lifecycle);

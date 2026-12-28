@@ -88,6 +88,7 @@ pub enum IconName {
     ChevronUp,
     ChevronUpDown,
     Circle,
+    CircleAlert,
     CircleHelp,
     Clock,
     Close,

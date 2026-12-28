@@ -263,6 +263,7 @@ Analysis failed	分析失败
 Analysis paused or file read-only	分析已暂停或文件为只读
 Analysis target is no longer available	分析目标已不存在
 Analyze	分析
+Cancel Analysis	取消分析
 Analyze files automatically. Turn this off to run only manual scans.	自动分析文件。关闭后仅在手动扫描时分析。
 Analyzed	已分析
 Analyzed Files	已分析的文件
@@ -1472,6 +1473,15 @@ Debounce threshold in milliseconds after which changes are reflected in the Git 
 Debug	调试
 Debug Adapters	调试适配器
 Debug Panel	调试面板
+Debug session ended	调试会话已结束
+Close Debug Session	关闭调试会话
+Loading run configurations	正在加载运行配置
+No paused thread	没有已暂停的线程
+Pause the program first	请先暂停程序
+Run and Debug	运行和调试
+Select a Debug Thread	选择调试线程
+Show Session History	显示调试会话历史
+This task cannot be stopped	此任务无法停止
 Debug terminal	调试终端
 Debugger	调试器
 Debugger Button	调试器按钮
@@ -2237,6 +2247,7 @@ Here's what you get:	你可享以下权益：
 Hidden	隐藏
 Hidden Files	隐藏文件
 Hide	隐藏
+Hide Tool Window	隐藏工具窗口
 Hide .gitignore	隐藏 .gitignore 忽略项
 Hide Branches	隐藏分支
 Hide Button	隐藏按钮
@@ -3323,6 +3334,7 @@ Project Diagnostics	项目诊断
 Project Diff	项目差异
 Project Feedback…	项目反馈…
 Project Panel	项目面板
+Finish editing the file name first	请先完成文件名编辑
 Project Panel Button	项目面板按钮
 Project Panel Default Width	项目面板默认宽度
 Project Panel Dock	项目面板停靠位置

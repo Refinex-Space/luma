@@ -60,10 +60,10 @@ use std::{
 use svg_preview::svg_preview_view::SvgPreviewView;
 use theme_settings::ThemeSettings;
 use ui::{
-    ContextMenu, ContextMenuEntry, DecoratedIcon, IconButtonShape, IconDecoration,
-    IconDecorationKind, IndentGuideColors, IndentGuideLayout, Indicator, KeyBinding, ListItem,
-    ListItemSpacing, PopoverMenu, ProjectEmptyState, ScrollAxes, ScrollableHandle, Scrollbars,
-    StickyCandidate, Tooltip, WithScrollbar, prelude::*,
+    ContextMenu, ContextMenuEntry, DecoratedIcon, IconDecoration, IconDecorationKind,
+    IndentGuideColors, IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing,
+    PopoverMenu, ProjectEmptyState, ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate,
+    Tooltip, WithScrollbar, prelude::*,
 };
 use util::{
     ResultExt, TryFutureExt,
@@ -1829,10 +1829,6 @@ impl ProjectPanel {
             match expanded_dir_ids.binary_search(&entry_id) {
                 Ok(ix) if entry.is_dir() => {
                     expanded_dir_ids.remove(ix);
-                    self.selection = Some(SelectedEntry {
-                        worktree_id,
-                        entry_id,
-                    });
                     self.update_visible_entries(
                         Some((worktree_id, entry_id)),
                         false,
@@ -5002,6 +4998,14 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Expanding an unscanned directory can immediately queue another refresh.
+        // Selection belongs to the input event, not to whichever scan finishes last.
+        if let Some((worktree_id, entry_id)) = new_selected_entry {
+            self.selection = Some(SelectedEntry {
+                worktree_id,
+                entry_id,
+            });
+        }
         let now = Instant::now();
         let settings = ProjectPanelSettings::get_global(cx);
         // Renaming and creating entries use the current row's component offsets.
@@ -5308,12 +5312,6 @@ impl ProjectPanel {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                if let Some((worktree_id, entry_id)) = new_selected_entry {
-                    this.selection = Some(SelectedEntry {
-                        worktree_id,
-                        entry_id,
-                    });
-                }
                 if folding_changed {
                     this.remap_directory_selection(&mut new_state);
                 }
@@ -8064,15 +8062,64 @@ fn item_width_estimate(depth: usize, item_text_chars: usize, is_symlink: bool) -
 }
 
 impl ProjectPanel {
-    fn directory_view_menu(&self, button: IconButton) -> impl IntoElement + use<> {
+    fn reveal_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.edit_state.is_none()
+            && let Some(entry) = self.project.read(cx).active_entry()
+        {
+            self.reveal_entry(self.project.clone(), entry, false, window, cx)
+                .log_err();
+        }
+    }
+
+    fn directory_view_menu(
+        &self,
+        button: IconButton,
+        overflow: bool,
+        new_in_menu: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let fs = self.fs.clone();
         let workspace = self.workspace.clone();
+        let panel = cx.weak_entity();
+        let focus = self.focus_handle.clone();
         PopoverMenu::new("project-view-menu")
             .trigger_with_tooltip(button, Tooltip::text(ui::t("View Options")))
             .anchor(Anchor::TopRight)
             .menu(move |window, cx| {
                 let compact = ProjectPanelSettings::get_global(cx).auto_fold_dirs;
-                Some(ContextMenu::build(window, cx, |mut menu, _, _| {
+                let panel = panel.upgrade()?;
+                if panel.read(cx).state.edit_state.is_some() {
+                    return None;
+                }
+                Some(ContextMenu::build(window, cx, |menu, _, cx| {
+                    let mut menu = menu.context(focus.clone());
+                    if overflow {
+                        let project = panel.read(cx).project.read(cx);
+                        let reveal = ContextMenuEntry::new(ui::t("Reveal Active File"))
+                            .icon(IconName::Crosshair)
+                            .when(project.active_entry().is_none(), |entry| {
+                                entry.disabled_with_reason(ui::t("No active file"))
+                            })
+                            .handler({
+                                let panel = panel.downgrade();
+                                move |window, cx| {
+                                    panel
+                                        .update(cx, |panel, cx| {
+                                            panel.reveal_active_file(window, cx)
+                                        })
+                                        .log_err();
+                                }
+                            });
+                        menu = menu.item(reveal).action_with_icon(
+                            ui::t("Collapse All"),
+                            IconName::ListCollapse,
+                            Box::new(CollapseAllEntries),
+                        );
+                        if new_in_menu && !project.is_read_only(cx) {
+                            menu = Self::new_entry_menu(menu.separator());
+                        }
+                        menu = menu.separator();
+                    }
                     for (label, enabled) in [
                         (ui::t("Show Each Directory Level"), false),
                         (ui::t("Compact Empty Middle Directories"), true),
@@ -8108,27 +8155,30 @@ impl ProjectPanel {
             })
     }
 
-    fn render_header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_header(
+        &self,
+        width: Pixels,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let editing = self.state.edit_state.is_some();
-        let active_entry = self.project.read(cx).active_entry();
-        let button = |id: &'static str, icon: IconName, label: &'static str| {
-            IconButton::new(id, icon)
-                .shape(IconButtonShape::Square)
-                .icon_size(IconSize::Small)
+        let project = self.project.read(cx);
+        let writable = !project.is_read_only(cx);
+        let button_width =
+            (DynamicSpacing::Base24.rems(cx) + rems(0.125)).to_pixels(window.rem_size());
+        let title_width = rems(5.5).to_pixels(window.rem_size());
+        let overflow = width < title_width + button_width * if writable { 5. } else { 4. };
+        let new_in_menu = width < title_width + button_width * 3.;
+        let button = |id, icon, label: &'static str| {
+            IconButton::toolbar(id, icon, label)
                 .icon_color(Color::Muted)
-                .aria_label(label)
-                .tab_index(0_isize)
+                .when(editing, |button| {
+                    button
+                        .disabled(true)
+                        .aria_description(ui::t("Finish editing the file name first"))
+                })
         };
-
-        h_flex()
-            .w_full()
-            .h(ui::Tab::container_height(cx))
-            .flex_none()
-            .pl_3()
-            .pr_1p5()
-            .gap_0p5()
-            .border_b_1()
-            .border_color(cx.theme().colors().border_variant)
+        ui::tool_window_header(ui::t("Project"), cx)
             .child(
                 div().flex_1().min_w_0().overflow_hidden().child(
                     Label::new(ui::t("Project"))
@@ -8136,43 +8186,56 @@ impl ProjectPanel {
                         .truncate(),
                 ),
             )
-            .child(
-                button(
-                    "reveal-active-file",
-                    IconName::Crosshair,
-                    ui::t("Reveal Active File"),
-                )
-                .disabled(editing || active_entry.is_none())
-                .tooltip(Tooltip::text(ui::t("Reveal Active File")))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    let entry = this.project.read(cx).active_entry();
-                    if let Some(entry) = entry {
-                        this.reveal_entry(this.project.clone(), entry, false, window, cx)
-                            .log_err();
-                    }
-                })),
-            )
-            .child(
-                button(
-                    "collapse-all",
-                    IconName::ListCollapse,
-                    ui::t("Collapse All"),
-                )
-                .disabled(editing)
-                .tooltip(Tooltip::for_action_title(
-                    ui::t("Collapse All"),
-                    &CollapseAllEntries,
-                ))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.collapse_all_entries(&CollapseAllEntries, window, cx);
-                })),
-            )
-            .when(!self.project.read(cx).is_read_only(cx), |header| {
+            .when(!overflow, |header| {
+                let label = ui::t("Collapse All");
+                let shortcut =
+                    KeyBinding::for_action_in(&CollapseAllEntries, &self.focus_handle, cx)
+                        .keyboard_shortcut_text(window, cx);
+                header
+                    .child(
+                        button(
+                            "reveal-active-file",
+                            IconName::Crosshair,
+                            ui::t("Reveal Active File"),
+                        )
+                        .when(!editing && project.active_entry().is_none(), |button| {
+                            button
+                                .disabled(true)
+                                .aria_description(ui::t("No active file"))
+                                .tooltip(|_, cx| {
+                                    Tooltip::with_meta(
+                                        ui::t("Reveal Active File"),
+                                        None,
+                                        ui::t("No active file"),
+                                        cx,
+                                    )
+                                })
+                        })
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.reveal_active_file(window, cx)),
+                        ),
+                    )
+                    .child(
+                        button("collapse-all", IconName::ListCollapse, label)
+                            .when_some(shortcut, |button, shortcut| {
+                                button.aria_keyshortcuts(shortcut)
+                            })
+                            .tooltip(Tooltip::for_action_title_in(
+                                label,
+                                &CollapseAllEntries,
+                                &self.focus_handle,
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.collapse_all_entries(&CollapseAllEntries, window, cx);
+                            })),
+                    )
+            })
+            .when(writable && !new_in_menu, |header| {
                 let focus = self.focus_handle.clone();
                 header.child(
                     PopoverMenu::new("project-create-menu")
                         .trigger_with_tooltip(
-                            button("new-entry", IconName::Plus, ui::t("New")).disabled(editing),
+                            button("new-entry", IconName::Plus, ui::t("New")),
                             Tooltip::text(ui::t("New")),
                         )
                         .anchor(Anchor::TopRight)
@@ -8183,20 +8246,24 @@ impl ProjectPanel {
                         }),
                 )
             })
-            .child(
-                self.directory_view_menu(
-                    button(
-                        "project-view-options",
-                        IconName::Ellipsis,
-                        ui::t("View Options"),
-                    )
-                    .disabled(editing),
+            .child(self.directory_view_menu(
+                button(
+                    "project-view-options",
+                    IconName::Ellipsis,
+                    ui::t("View Options"),
                 ),
-            )
+                overflow,
+                new_in_menu,
+                cx,
+            ))
             .child(
-                button("close-project-panel", IconName::Dash, ui::t("Close Panel"))
-                    .tooltip(Tooltip::text(ui::t("Close Panel")))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Close))),
+                IconButton::toolbar(
+                    "close-project-panel",
+                    IconName::Dash,
+                    ui::t("Hide Tool Window"),
+                )
+                .icon_color(Color::Muted)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Close))),
             )
     }
 }
@@ -8408,7 +8475,14 @@ impl Render for ProjectPanel {
                         .on_action(cx.listener(Self::download_from_remote))
                 })
                 .track_focus(&self.focus_handle(cx))
-                .child(self.render_header(cx))
+                .child({
+                    let panel = cx.entity();
+                    gpui::container_query(move |size, window, cx| {
+                        panel.update(cx, |panel, cx| panel.render_header(size.width, window, cx))
+                    })
+                    .h(ui::Tab::container_height(cx))
+                    .flex_none()
+                })
                 .child(
                     v_flex()
                         .debug_selector(|| "project-panel-entries".into())

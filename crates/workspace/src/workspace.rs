@@ -11345,9 +11345,9 @@ impl Render for Workspace {
                                         .bg(frame_background)
                                         .px(workbench::TOOL_BAR_INSET)
                                         .pt(dock::SIDE_GAP)
-                                        .child(self.tool_bars.sidebar(true, navigation))
+                                        .child(self.tool_bars.sidebar(true, navigation, cx))
                                         .child(content)
-                                        .child(self.tool_bars.sidebar(false, Vec::new()));
+                                        .child(self.tool_bars.sidebar(false, Vec::new(), cx));
                                 }
                                 h_flex()
                                     .w_full()

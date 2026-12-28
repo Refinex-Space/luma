@@ -4565,6 +4565,39 @@ async fn test_collapse_selected_entry_does_not_scroll_visible_parent(cx: &mut Te
 }
 
 #[gpui::test]
+async fn project_panel_refresh_preserves_the_latest_selection_while_expanding(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({"source": {"lib.rs": ""}, "sibling.rs": ""}),
+        size(px(800.), px(600.)),
+        cx,
+    )
+    .await;
+    let directory = find_project_entry(&panel, "root/source", &mut cx).expect("directory");
+    let sibling = find_project_entry(&panel, "root/sibling.rs", &mut cx).expect("sibling");
+    select_path(&panel, "root/sibling.rs", &mut cx);
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.toggle_expanded(directory, window, cx);
+        panel.update_visible_entries(None, false, false, window, cx);
+    });
+    cx.run_until_parked();
+    panel.read_with(&cx, |panel, _| {
+        assert_eq!(panel.selection.map(|entry| entry.entry_id), Some(directory))
+    });
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.toggle_expanded(directory, window, cx);
+        panel.select_last(&SelectLast, window, cx);
+        assert_eq!(panel.selection.map(|entry| entry.entry_id), Some(sibling));
+    });
+    cx.run_until_parked();
+    panel.read_with(&cx, |panel, _| {
+        assert_eq!(panel.selection.map(|entry| entry.entry_id), Some(sibling))
+    });
+}
+
+#[gpui::test]
 async fn test_collapse_selected_entry_preserves_selection_during_refresh(cx: &mut TestAppContext) {
     init_test(cx);
     let (panel, mut cx) = open_panel_with_tree(
@@ -8932,6 +8965,56 @@ async fn test_compact_directories_live_switch_preserves_selected_component(
             rel_path("com/example")
         );
     });
+}
+
+#[gpui::test]
+async fn project_panel_toolbar_keeps_actions_reachable_in_a_narrow_dock(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({ "src": { "main": { "lib.rs": "" } } }),
+        size(px(900.), px(600.)),
+        cx,
+    )
+    .await;
+    let workspace = panel.read_with(&cx, |panel, _| {
+        panel.workspace.upgrade().expect("workspace")
+    });
+    let dock = workspace.read_with(&cx, |workspace, _| workspace.left_dock().clone());
+    dock.update(&mut cx, |dock, cx| {
+        assert!(dock.set_panel_size_state(
+            &panel,
+            workspace::dock::PanelSizeState {
+                size: Some(px(134.)),
+                flex: None
+            },
+            cx
+        ));
+    });
+    cx.run_until_parked();
+    let options = cx.debug_bounds("ICON-Ellipsis").expect("view menu");
+    let hide = cx.debug_bounds("ICON-Dash").expect("hide tool window");
+    let tree = cx.debug_bounds("project-panel-entries").expect("file list");
+    assert!(tree.size.width < px(180.), "narrow tree {tree:?}");
+    assert!(hide.right() <= tree.right() && options.right() <= hide.left());
+    cx.simulate_click(options.center(), Modifiers::none());
+    for _ in 0..2 {
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+    assert!(cx.debug_bounds("MENU_ITEM-Collapse All").is_some());
+    assert!(
+        cx.debug_bounds("MENU_ITEM-Show Each Directory Level")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("MENU_ITEM-Compact Empty Middle Directories")
+            .is_some()
+    );
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    cx.simulate_click(hide.center(), Modifiers::none());
+    cx.run_until_parked();
+    dock.read_with(&cx, |dock, _| assert!(!dock.is_open()));
 }
 
 #[gpui::test]

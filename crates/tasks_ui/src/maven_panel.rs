@@ -1163,52 +1163,43 @@ impl MavenPanel {
         } else {
             ui::t("Sync Maven projects")
         };
-        let action = |id: &'static str, icon| {
-            IconButton::new(id, icon).when(sidebar, |button| {
-                button
-                    .shape(ui::IconButtonShape::Square)
-                    .icon_size(IconSize::Small)
-                    .icon_color(Color::Muted)
-            })
-        };
-        let controls = h_flex()
-            .flex_shrink_0()
-            .gap_1()
-            .when(sidebar, |bar| {
-                bar.w_full()
-                    .h(ui::Tab::container_height(cx))
-                    .pl_3()
-                    .pr_1p5()
-                    .gap_0p5()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border_variant)
-                    .debug_selector(|| "maven-sidebar-header".into())
-                    .child(
-                        IconButton::new("maven-back", IconName::ArrowLeft)
-                            .aria_label(ui::t("Show Maven projects"))
-                            .tooltip(Tooltip::text(ui::t("Show Maven projects")))
-                            .icon_size(IconSize::Small)
-                            .tab_index(0_isize)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.show(View::Projects, cx);
-                                window.focus(&this.focus, cx);
-                            })),
+        let controls = if sidebar {
+            ui::tool_window_header(ui::t("Maven"), cx)
+                .debug_selector(|| "maven-sidebar-header".into())
+                .child(
+                    IconButton::toolbar(
+                        "maven-back",
+                        IconName::ArrowLeft,
+                        ui::t("Show Maven projects"),
                     )
-                    .child(
-                        Label::new("Maven")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show(View::Projects, cx);
+                        window.focus(&this.focus, cx);
+                    })),
+                )
+                .child(
+                    div().min_w_0().flex_1().overflow_hidden().child(
+                        Label::new(ui::t("Maven"))
                             .weight(gpui::FontWeight::SEMIBOLD)
-                            .flex_1(),
-                    )
-            })
+                            .truncate(),
+                    ),
+                )
+        } else {
+            h_flex()
+                .id("maven-controls")
+                .role(gpui::Role::Toolbar)
+                .aria_label(ui::t("Maven"))
+                .tab_group()
+                .flex_none()
+                .gap_1()
+        };
+        let controls = controls
             .when(!compact && !sidebar, |bar| {
                 bar.child(Label::new("Maven").weight(gpui::FontWeight::MEDIUM).mr_2())
             })
             .child(
-                action("maven-sync", IconName::RotateCw)
-                    .aria_label(sync_label)
-                    .tooltip(Tooltip::text(sync_label))
+                IconButton::toolbar("maven-sync", IconName::RotateCw, sync_label)
                     .disabled(!enabled)
-                    .tab_index(0_isize)
                     .icon_color(if failed {
                         Color::Warning
                     } else if sidebar {
@@ -1219,12 +1210,10 @@ impl MavenPanel {
                     .on_click(cx.listener(|this, _, window, cx| this.sync(window, cx))),
             )
             .child(
-                action("maven-offline", IconName::Disconnected)
-                    .aria_label(ui::t("Offline"))
+                IconButton::toolbar("maven-offline", IconName::Disconnected, ui::t("Offline"))
                     .tooltip(Tooltip::text(ui::t("Toggle Maven offline mode and sync")))
                     .toggle_state(offline)
                     .disabled(!enabled)
-                    .tab_index(0_isize)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.can_execute(cx)
                             && let Some(directory) = &this.directory
@@ -1235,18 +1224,16 @@ impl MavenPanel {
                     })),
             )
             .child(
-                action("maven-settings", IconName::Settings)
-                    .aria_label(ui::t("Maven settings"))
-                    .tooltip(Tooltip::text(ui::t("Maven settings")))
-                    .tab_index(0_isize)
-                    .on_click(|_, window, cx| open_settings(window, cx)),
+                IconButton::toolbar(
+                    "maven-settings",
+                    IconName::Settings,
+                    ui::t("Maven settings"),
+                )
+                .on_click(|_, window, cx| open_settings(window, cx)),
             )
             .when(sidebar, |bar| {
                 bar.child(
-                    action("maven-close", IconName::Dash)
-                        .aria_label(ui::t("Close Panel"))
-                        .tooltip(Tooltip::text(ui::t("Close Panel")))
-                        .tab_index(0_isize)
+                    IconButton::toolbar("maven-close", IconName::Dash, ui::t("Hide Tool Window"))
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Close))),
                 )
             });
@@ -1474,9 +1461,6 @@ impl MavenPanel {
     }
 
     fn content(&self, compact: bool, sidebar: bool, short: bool, cx: &Context<Self>) -> Div {
-        if self.view == View::Projects {
-            return self.tree_view(cx);
-        }
         let border = cx.theme().colors().border_variant;
         let target = self
             .module
@@ -1681,7 +1665,11 @@ impl Render for MavenPanel {
                         && (this.position(window, cx) != DockPosition::Bottom
                             || size.width < rems_from_px(420_f32).to_pixels(window.rem_size()));
                     let short = size.height < rems_from_px(320_f32).to_pixels(window.rem_size());
-                    this.content(compact, sidebar, short, cx)
+                    if this.view == View::Projects {
+                        this.tree_view(size.width, window, cx)
+                    } else {
+                        this.content(compact, sidebar, short, cx)
+                    }
                 })
             }))
     }

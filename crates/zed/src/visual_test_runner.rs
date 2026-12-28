@@ -36,6 +36,7 @@
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
 //!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, compact, or rust directory.
 //!     Use activity/{light,dark,compact} with the packaged Code Quality runtime to exercise analysis.
+//!     Use dense or scaled for narrow toolbars, long result titles and keyboard overflow.
 //!   LUMA_SEARCH_VISUAL - Capture native search interactions in a light, dark or compact directory.
 //!   LUMA_MARKDOWN_VISUAL - Exercise the Markdown document in an absolute light, dark or compact directory.
 //!   LUMA_GIT_VISUAL - Capture the isolated Git workbench in an absolute dark, light, or compact directory.
@@ -3395,10 +3396,19 @@ fn run_tool_window_preview(
     use terminal_view::terminal_panel::TerminalPanel;
     use theme::ActiveTheme as _;
 
-    let compact = output.ends_with("compact");
-    let width = if compact { 760. } else { 1480. };
-    let height = if compact { 476. } else { 866. };
-    let theme_name = if output.ends_with("dark") {
+    let dense = output.ends_with("dense");
+    let scaled = output.ends_with("scaled");
+    let compact = output.ends_with("compact") || dense || scaled;
+    let (width, height) = if scaled {
+        (932., 720.)
+    } else if dense {
+        (692., 530.)
+    } else if compact {
+        (760., 476.)
+    } else {
+        (1480., 866.)
+    };
+    let theme_name = if output.ends_with("dark") || scaled {
         "Luma Dark"
     } else {
         "Luma Light"
@@ -3413,6 +3423,19 @@ fn run_tool_window_preview(
     let activity = output
         .parent()
         .is_some_and(|parent| parent.ends_with("activity"));
+    let queries = [
+        "库存不足时禁止发货并通知当前订单负责人",
+        "跨仓调拨前检查每个批次的剩余可用库存",
+        "取消订单后释放预留库存并重新计算配送时间",
+    ];
+    if dense || scaled {
+        settings["unstable.ui_density"] =
+            serde_json::json!(if dense { "compact" } else { "comfortable" });
+        settings["ui_font_size"] = serde_json::json!(if dense { 14 } else { 18 });
+        settings["project_panel"]["default_width"] =
+            serde_json::json!(if dense { 130 } else { 174 });
+        std::fs::write(root.join("warehouse.txt"), queries.join("\n"))?;
+    }
     if activity {
         settings["code_quality"]["rules"] = serde_json::json!({"python:S139":{"enabled":true}});
         std::fs::write(root.join("clean.py"), "print('in stock')\n")?;
@@ -3561,6 +3584,113 @@ fn run_tool_window_preview(
         }
         Ok(())
     };
+    if dense || scaled {
+        let trigger = if scaled {
+            point(px(160.), px(57.))
+        } else {
+            point(px(124.), px(49.))
+        };
+        open_header_menu(trigger, cx)?;
+        capture("01a-project-actions", cx)?;
+        cx.dispatch_action(handle.into(), menu::Cancel);
+        cx.run_until_parked();
+        cx.update(|cx| -> Result<()> {
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-macos.json",
+                cx,
+            )?;
+            cx.bind_keys(bindings);
+            Ok(())
+        })?;
+        let advance = |cx: &mut VisualTestAppContext| -> Result<()> {
+            for _ in 0..3 {
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.simulate_next_frame(cx)
+                })?;
+                cx.run_until_parked();
+            }
+            Ok(())
+        };
+        let path = spring::wait_for(cx, 10, "search file", |cx| {
+            let project = workspace.read(cx).project().read(cx);
+            Ok(project
+                .find_project_path(root.join("warehouse.txt"), cx)
+                .filter(|path| project.entry_for_path(path, cx).is_some()))
+        })?;
+        let task = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .project()
+                .clone()
+                .update(cx, |project, cx| project.open_buffer(path, cx))
+        });
+        cx.background_executor.allow_parking();
+        let buffer = cx.foreground_executor.block_test(task)?;
+        cx.background_executor.forbid_parking();
+        for query in queries {
+            handle.update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let start = buffer
+                        .read(cx)
+                        .text()
+                        .find(query)
+                        .context("missing search match")?;
+                    let anchors = buffer
+                        .read(cx)
+                        .anchor_range_inside(start..start + query.len());
+                    search::find_panel::show_results(
+                        workspace,
+                        zed_actions::search::OpenFindInFiles {
+                            query: query.to_owned(),
+                            ..Default::default()
+                        },
+                        vec![(buffer.clone(), vec![anchors])],
+                        window,
+                        cx,
+                    );
+                    anyhow::Ok(())
+                })
+            })??;
+            advance(cx)?;
+        }
+        capture("02-results", cx)?;
+        cx.simulate_keystrokes(handle.into(), "tab");
+        capture("03-tab-focus", cx)?;
+        cx.simulate_keystrokes(handle.into(), "tab enter");
+        let keystroke =
+            cx.read(|cx| gpui::Keystroke::parse_with_os("enter", cx.platform_info().os))?;
+        cx.simulate_event(handle.into(), gpui::KeyUpEvent { keystroke });
+        advance(cx)?;
+        capture("04-results-menu", cx)?;
+        cx.dispatch_action(handle.into(), menu::SelectFirst);
+        cx.dispatch_action(handle.into(), menu::Confirm);
+        advance(cx)?;
+        capture("05-first-result", cx)?;
+        cx.dispatch_action(handle.into(), menu::Confirm);
+        spring::wait_for(cx, 10, "first search result in the editor", |cx| {
+            let Some(editor) = workspace.read(cx).active_item_as::<editor::Editor>(cx) else {
+                return Ok(None);
+            };
+            let editor = editor.read(cx);
+            let selection = editor.selections.newest_anchor();
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let text: String = snapshot
+                .text_for_range(selection.start..selection.end)
+                .collect();
+            Ok((editor.active_buffer(cx).as_ref() == Some(&buffer)
+                && Some(text.as_str()) == queries.first().copied())
+            .then_some(()))
+        })?;
+        capture("06-opened", cx)?;
+        let action = cx.read(|cx| cx.build_action("code_quality::ToggleFocus", None))?;
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.dispatch_action(action, cx)
+        })?;
+        capture("07-inspection", cx)?;
+        cx.update_window(handle.into(), |_, window, _| window.remove_window())?;
+        cx.run_until_parked();
+        return Ok(());
+    }
     if !rust {
         use project_panel::project_panel_settings::ProjectPanelSettings;
 

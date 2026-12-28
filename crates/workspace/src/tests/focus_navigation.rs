@@ -98,6 +98,48 @@ async fn direction_focus_skips_temporary_dock_without_changing_intent(cx: &mut T
 }
 
 #[gpui::test]
+async fn toolbar_hide_returns_input_only_when_the_closed_panel_owned_focus(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, cx) = focus_workspace(cx).await;
+    let editor = add_an_item_to_active_pane(cx, &workspace, 1);
+    let (panel, other) = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = cx.new(|cx| TestPanel::new_with_activation_child(DockPosition::Bottom, 0, cx));
+        let other = cx.new(|cx| TestPanel::new(DockPosition::Left, 0, cx));
+        workspace.add_panel(panel.clone(), window, cx);
+        workspace.add_panel(other.clone(), window, cx);
+        (panel, other)
+    });
+    other.update(cx, |_, cx| cx.emit(PanelEvent::Activate));
+    for zoomed in [false, true] {
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::Activate));
+        if zoomed {
+            panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        }
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(panel.focus_handle(cx).contains_focused(window, cx)));
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::Close));
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(!workspace.bottom_dock().read(cx).is_open());
+            assert!(workspace.zoomed.is_none());
+            assert!(
+                editor.focus_handle(cx).is_focused(window),
+                "zoomed={zoomed}"
+            );
+        });
+    }
+    panel.update(cx, |_, cx| cx.emit(PanelEvent::Activate));
+    cx.run_until_parked();
+    panel.update_in(cx, |_, window, cx| {
+        cx.emit(PanelEvent::Close);
+        other.focus_handle(cx).focus(window, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| assert!(other.focus_handle(cx).is_focused(window)));
+}
+
+#[gpui::test]
 async fn deferred_dock_focus_rechecks_panel_and_source(cx: &mut TestAppContext) {
     let (workspace, cx) = focus_workspace(cx).await;
     let editor = add_an_item_to_active_pane(cx, &workspace, 1);

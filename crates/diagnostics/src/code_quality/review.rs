@@ -908,7 +908,7 @@ impl Review {
                 )
                 .child(div().flex_1())
                 .child(
-                    icon_button("quality-inspections", IconName::ListTodo, inspect)
+                    icon_button("quality-inspections", IconName::CircleAlert, inspect)
                         .on_click(inspections),
                 );
         } else {
@@ -928,7 +928,7 @@ impl Review {
                 )
                 .child(div().flex_1())
                 .child(
-                    button("quality-inspections", IconName::ListTodo, inspect)
+                    button("quality-inspections", IconName::CircleAlert, inspect)
                         .on_click(inspections),
                 );
         }
@@ -1639,7 +1639,7 @@ impl Item for Review {
     }
 
     fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::ListTodo))
+        Some(Icon::new(IconName::CircleAlert))
     }
 
     fn show_toolbar(&self) -> bool {

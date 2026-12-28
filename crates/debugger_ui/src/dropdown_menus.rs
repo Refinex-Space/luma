@@ -3,11 +3,14 @@ use std::rc::Rc;
 use collections::HashMap;
 use gpui::{Anchor, Entity, WeakEntity};
 use project::debugger::session::{ThreadId, ThreadStatus};
-use ui::{CommonAnimationExt, ContextMenu, DropdownMenu, Indicator, Tooltip, prelude::*};
+use ui::{
+    CommonAnimationExt, ContextMenu, DropdownMenu, Indicator, PopoverMenu, PopoverMenuHandle,
+    Tooltip, prelude::*,
+};
 use util::{maybe, truncate_and_trailoff};
 
 use crate::{
-    debugger_panel::DebugPanel,
+    debugger_panel::{DebugPanel, DebugTarget},
     session::{DebugSession, running::RunningState},
 };
 
@@ -81,7 +84,27 @@ impl DebugPanel {
     fn dropdown_label(label: impl Into<SharedString>) -> Label {
         const MAX_LABEL_CHARS: usize = 50;
         let label = truncate_and_trailoff(&label.into(), MAX_LABEL_CHARS);
-        Label::new(label).size(LabelSize::Small)
+        Label::new(label).size(LabelSize::Small).truncate()
+    }
+
+    // Keep the picker mounted at the overflow button so its shortcut opens the
+    // same menu even when the header has no room for its usual trigger.
+    fn overflow_picker(
+        id: impl Into<ElementId>,
+        handle: PopoverMenuHandle<ContextMenu>,
+        menu: Entity<ContextMenu>,
+    ) -> AnyElement {
+        div()
+            .absolute()
+            .right_8()
+            .bottom_0()
+            .child(
+                PopoverMenu::new(id)
+                    .anchor(Anchor::TopRight)
+                    .with_handle(handle)
+                    .menu(move |_, _| Some(menu.clone())),
+            )
+            .into_any_element()
     }
 
     pub fn render_session_menu(
@@ -91,6 +114,23 @@ impl DebugPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
+        self.render_session_menu_with_width(
+            active_session,
+            running_state,
+            Some(rems(16.) * window.rem_size()),
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn render_session_menu_with_width(
+        &mut self,
+        active_session: Option<Entity<DebugSession>>,
+        running_state: Option<Entity<RunningState>>,
+        width: Option<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let running_state = running_state?;
 
         let mut session_entries = Vec::with_capacity(self.sessions_with_children.len() * 3);
@@ -135,7 +175,7 @@ impl DebugPanel {
             Icon::new(IconName::LoadCircle)
                 .size(IconSize::Small)
                 .color(Color::Muted)
-                .with_rotate_animation(2)
+                .when(!cx.reduce_motion(), |icon| icon.with_rotate_animation(2))
                 .into_any_element()
         } else {
             match running_state.thread_status(cx).unwrap_or_default() {
@@ -144,77 +184,98 @@ impl DebugPanel {
             }
         };
 
+        let menu = ContextMenu::build(window, cx, move |mut this, _, cx| {
+            let context_menu = cx.weak_entity();
+            let mut session_depths = HashMap::default();
+            for session_entry in session_entries {
+                let session_id = session_entry.leaf.read(cx).session_id(cx);
+                let parent_depth = session_entry
+                    .ancestors
+                    .first()
+                    .unwrap_or(&session_entry.leaf)
+                    .read(cx)
+                    .session(cx)
+                    .read(cx)
+                    .parent_id(cx)
+                    .and_then(|parent_id| session_depths.get(&parent_id).cloned());
+                let self_depth = *session_depths
+                    .entry(session_id)
+                    .or_insert_with(|| parent_depth.map(|depth| depth + 1).unwrap_or(0usize));
+                this = this.custom_entry(
+                    {
+                        let weak = weak.clone();
+                        let context_menu = context_menu.clone();
+                        let ancestors: Rc<[_]> = session_entry
+                            .ancestors
+                            .iter()
+                            .map(|session| session.downgrade())
+                            .collect();
+                        let leaf = session_entry.leaf.downgrade();
+                        move |window, cx| {
+                            Self::render_session_menu_entry(
+                                weak.clone(),
+                                context_menu.clone(),
+                                ancestors.clone(),
+                                leaf.clone(),
+                                self_depth,
+                                window,
+                                cx,
+                            )
+                        }
+                    },
+                    {
+                        let weak = weak.clone();
+                        let leaf = session_entry.leaf.downgrade();
+                        move |window, cx| {
+                            if let Some(panel) = weak.upgrade()
+                                && let Some(leaf) = leaf.upgrade()
+                                && panel.read(cx).sessions_with_children.contains_key(&leaf)
+                            {
+                                panel.update(cx, |panel, cx| {
+                                    panel.activate_session(leaf, window, cx)
+                                });
+                            }
+                        }
+                    },
+                );
+            }
+            this
+        });
+        let handle = self.session_picker_menu_handle.clone();
+        let Some(width) = width else {
+            return Some(Self::overflow_picker("debugger-session-list", handle, menu));
+        };
         let trigger = h_flex()
-            .gap_2()
+            .min_w_0()
+            .overflow_hidden()
+            .gap_1()
             .child(session_state_indicator)
-            .child(
-                DebugPanel::dropdown_label(trigger_label)
-                    .when(is_terminated, |this| this.strikethrough()),
-            )
+            .when(width >= rems(6.) * window.rem_size(), |trigger| {
+                trigger.child(
+                    div().min_w_0().overflow_hidden().child(
+                        DebugPanel::dropdown_label(trigger_label.clone())
+                            .when(is_terminated, |label| label.strikethrough()),
+                    ),
+                )
+            })
             .into_any_element();
-
-        let menu = DropdownMenu::new_with_element(
-            "debugger-session-list",
-            trigger,
-            ContextMenu::build(window, cx, move |mut this, _, cx| {
-                let context_menu = cx.weak_entity();
-                let mut session_depths = HashMap::default();
-                for session_entry in session_entries {
-                    let session_id = session_entry.leaf.read(cx).session_id(cx);
-                    let parent_depth = session_entry
-                        .ancestors
-                        .first()
-                        .unwrap_or(&session_entry.leaf)
-                        .read(cx)
-                        .session(cx)
-                        .read(cx)
-                        .parent_id(cx)
-                        .and_then(|parent_id| session_depths.get(&parent_id).cloned());
-                    let self_depth = *session_depths
-                        .entry(session_id)
-                        .or_insert_with(|| parent_depth.map(|depth| depth + 1).unwrap_or(0usize));
-                    this = this.custom_entry(
-                        {
-                            let weak = weak.clone();
-                            let context_menu = context_menu.clone();
-                            let ancestors: Rc<[_]> = session_entry
-                                .ancestors
-                                .iter()
-                                .map(|session| session.downgrade())
-                                .collect();
-                            let leaf = session_entry.leaf.downgrade();
-                            move |window, cx| {
-                                Self::render_session_menu_entry(
-                                    weak.clone(),
-                                    context_menu.clone(),
-                                    ancestors.clone(),
-                                    leaf.clone(),
-                                    self_depth,
-                                    window,
-                                    cx,
-                                )
-                            }
-                        },
-                        {
-                            let weak = weak.clone();
-                            let leaf = session_entry.leaf;
-                            move |window, cx| {
-                                weak.update(cx, |panel, cx| {
-                                    panel.activate_session(leaf.clone(), window, cx);
-                                })
-                                .ok();
-                            }
-                        },
-                    );
-                }
-                this
-            }),
-        )
-        .attach(Anchor::BottomLeft)
-        .handle(self.session_picker_menu_handle.clone())
-        .trigger_tooltip(Tooltip::text(ui::t("Select a Debug Session")));
-
-        Some(menu)
+        let label = ui::t("Select a Debug Session");
+        let menu = DropdownMenu::new_with_element("debugger-session-list", trigger, menu)
+            .attach(Anchor::BottomLeft)
+            .full_width(true)
+            .tab_index(0)
+            .aria_label(label)
+            .aria_value(trigger_label.clone())
+            .handle(handle)
+            .trigger_tooltip(move |_, cx| {
+                Tooltip::with_meta(
+                    label,
+                    Some(&crate::ToggleSessionPicker),
+                    trigger_label.clone(),
+                    cx,
+                )
+            });
+        Some(div().w(width).flex_none().child(menu).into_any_element())
     }
 
     fn render_session_menu_entry(
@@ -250,20 +311,23 @@ impl DebugPanel {
             .justify_between()
             .child(session_entry.label_element(self_depth, cx))
             .child(
-                IconButton::new("close-debug-session", IconName::Close)
+                IconButton::new(("close-debug-session", session_entity_id), IconName::Close)
+                    .aria_label(ui::t("Close Debug Session"))
+                    .tooltip(Tooltip::text(ui::t("Close Debug Session")))
                     .visible_on_hover(id)
                     .icon_size(IconSize::Small)
                     .on_click({
                         move |_, window, cx| {
-                            weak.update(cx, |panel, cx| {
-                                panel.close_session(session_entity_id, window, cx);
-                            })
-                            .ok();
-                            context_menu
-                                .update(cx, |this, cx| {
+                            if let Some(panel) = weak.upgrade() {
+                                panel.update(cx, |panel, cx| {
+                                    panel.close_session(session_entity_id, window, cx)
+                                });
+                            }
+                            if let Some(menu) = context_menu.upgrade() {
+                                menu.update(cx, |this, cx| {
                                     this.cancel(&Default::default(), window, cx);
-                                })
-                                .ok();
+                                });
+                            }
                         }
                     }),
             )
@@ -274,12 +338,14 @@ impl DebugPanel {
         &self,
         running_state: &Entity<RunningState>,
         threads: Vec<(dap::Thread, ThreadStatus)>,
+        width: Option<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<DropdownMenu> {
+    ) -> Option<AnyElement> {
         const MAX_LABEL_CHARS: usize = 150;
 
-        let running_state = running_state.clone();
+        let target = DebugTarget::new(running_state, cx);
+        let panel = cx.weak_entity();
         let running_state_read = running_state.read(cx);
         let thread_id = running_state_read.thread_id();
         let session = running_state_read.session();
@@ -296,38 +362,71 @@ impl DebugPanel {
                     .unwrap_or_else(|| thread.name.clone())
             });
 
-        if let Some(selected_thread_name) = selected_thread_name {
-            let trigger = DebugPanel::dropdown_label(selected_thread_name).into_any_element();
-            Some(
-                DropdownMenu::new_with_element(
-                    ("thread-list", session_id.0),
-                    trigger,
-                    ContextMenu::build(window, cx, move |mut this, _, _| {
-                        for (thread, _) in threads {
-                            let running_state = running_state.clone();
-                            let thread_id = thread.id;
-                            let entry_name = thread
-                                .name
-                                .is_empty()
-                                .then(|| format!("Tid: {}", thread.id))
-                                .unwrap_or_else(|| thread.name);
-                            let entry_name = truncate_and_trailoff(&entry_name, MAX_LABEL_CHARS);
+        let name: SharedString = selected_thread_name?.into();
+        let menu = ContextMenu::build(window, cx, move |mut this, _, _| {
+            for (thread, _) in threads {
+                let panel = panel.clone();
+                let thread_id = ThreadId(thread.id);
+                let entry_name = thread
+                    .name
+                    .is_empty()
+                    .then(|| format!("Tid: {}", thread.id))
+                    .unwrap_or_else(|| thread.name);
+                let entry_name = truncate_and_trailoff(&entry_name, MAX_LABEL_CHARS);
 
-                            this = this.entry(entry_name, None, move |window, cx| {
-                                running_state.update(cx, |running_state, cx| {
-                                    running_state.select_thread(ThreadId(thread_id), window, cx);
-                                });
-                            });
-                        }
-                        this
-                    }),
-                )
-                .attach(Anchor::BottomLeft)
-                .disabled(session_terminated)
-                .handle(self.thread_picker_menu_handle.clone()),
-            )
+                this = this.entry(entry_name, None, move |window, cx| {
+                    let Some(running_state) = target.current(&panel, cx) else {
+                        return;
+                    };
+                    let session = running_state.read(cx).session().read(cx);
+                    if session.is_terminated()
+                        || matches!(
+                            session.thread_state(thread_id),
+                            Some(ThreadStatus::Exited | ThreadStatus::Ended)
+                        )
+                    {
+                        return;
+                    }
+                    running_state.update(cx, |running_state, cx| {
+                        running_state.select_thread(thread_id, window, cx);
+                    });
+                });
+            }
+            this
+        });
+        let handle = self.thread_picker_menu_handle.clone();
+        let id = ("thread-list", session_id.0);
+        let Some(width) = width else {
+            return Some(Self::overflow_picker(id, handle, menu));
+        };
+        let trigger = if width >= rems(5.) * window.rem_size() {
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .child(DebugPanel::dropdown_label(name.clone()))
+                .into_any_element()
         } else {
-            None
-        }
+            Icon::new(IconName::ListTree)
+                .size(IconSize::Small)
+                .into_any_element()
+        };
+        let label = ui::t("Select a Debug Thread");
+        let menu = DropdownMenu::new_with_element(id, trigger, menu)
+            .attach(Anchor::BottomLeft)
+            .full_width(true)
+            .tab_index(0)
+            .aria_label(label)
+            .aria_value(name.clone())
+            .handle(handle)
+            .trigger_tooltip(move |_, cx| {
+                Tooltip::with_meta(label, Some(&crate::ToggleThreadPicker), name.clone(), cx)
+            })
+            .when(session_terminated, |menu| {
+                let reason = ui::t("Debug session ended");
+                menu.disabled(true)
+                    .aria_description(reason)
+                    .trigger_tooltip(move |_, cx| Tooltip::with_meta(label, None, reason, cx))
+            });
+        Some(div().w(width).flex_none().child(menu).into_any_element())
     }
 }
