@@ -55,6 +55,20 @@ For a release build:
 cargo run --locked --release -p zed --bin zed
 ```
 
+For a smaller local release executable, keep the Cargo build for debugging and stage a separate copy.
+
+```sh
+cargo build --locked --release -p zed --bin zed
+node script/stage-mac-runtime.mjs
+target/luma-runtime/zed
+```
+
+The staging command removes local symbols from the copy, verifies the Mach-O build UUID and checks the linker signature when present. Repeating the command keeps an identical executable in place. It accepts linker output before application signing. Keep the original Cargo output and its object files for debugging. See [Apple’s guide to matching debug symbols to builds](https://developer.apple.com/documentation/xcode/building-your-app-to-include-debugging-information).
+
+The local release install path in `script/bundle-mac -i` also stages the editor before bundle signing. Distribution builds keep their existing debug symbol extraction and signing steps.
+
+To compare first launches, build with `--features startup-probe`, run the staging command again and use `node script/bench-search.mjs --release --mixed --desktop-only --rounds 3 --fresh-executable <commit>` with and without `--local-runtime`. Each run creates a fresh executable outside the writable test profile before starting the clock. The probe draws a hidden workspace and checks editor input. macOS file caches remain enabled.
+
 And to run the tests:
 
 ```sh

@@ -388,7 +388,13 @@ if [[ "$target_dir" == "release" && "$local_install" != true ]]; then
     strip -x "target/${target_triple}/${target_dir}/remote-server"
 fi
 
-cp target/${target_triple}/${target_dir}/zed "${app_path}/Contents/MacOS/zed"
+if [[ "$target_dir" == "release" && "$local_install" == true ]]; then
+    # Keep Cargo's local binary and debug map intact. The staged copy goes
+    # through the same app signing step as every other bundle.
+    node script/stage-mac-runtime.mjs "target/${target_triple}/${target_dir}/zed" "${app_path}/Contents/MacOS/zed"
+else
+    cp "target/${target_triple}/${target_dir}/zed" "${app_path}/Contents/MacOS/zed"
+fi
 cp target/${target_triple}/${target_dir}/cli "${app_path}/Contents/MacOS/cli"
 python3 script/prepare-code-quality --target "$target_triple" --output "$app_path/Contents/Resources/code-quality"
 python3 script/prepare-code-quality --jdtls-jdk --target "$target_triple" --output "$app_path/Contents/Resources/jdtls-jdk"

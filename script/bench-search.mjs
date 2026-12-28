@@ -23,6 +23,8 @@ const { values, positionals } = parseArgs({
         jumps: { type: "string", default: "5" },
         "symbols-only": { type: "boolean" },
         "desktop-only": { type: "boolean" },
+        "local-runtime": { type: "boolean" },
+        "fresh-executable": { type: "boolean" },
         "desktop-file": { type: "string", default: "crates/project/src/project.rs" },
     },
 });
@@ -32,8 +34,9 @@ if (positionals.length > 1 || (positionals.length && !/^[0-9a-f]{7,40}$/i.test(p
     || (values["platform-root"] !== undefined) !== (values["platform-revision"] !== undefined)
     || (values["platform-root"] !== undefined && (!values["platform-root"] || !/^[0-9a-f]{40}$/.test(values["platform-revision"])))
     || (values["symbols-only"] && values["desktop-only"])
+    || ((values["local-runtime"] || values["fresh-executable"]) && !values["desktop-only"])
     || ![rounds, jumps].every(n => Number.isInteger(n) && n >= 1 && n <= 20)) {
-    throw new Error("Usage: node script/bench-search.mjs [--release] [--mixed] [--platform-root DIR --platform-revision HASH] [--rounds N] [--jumps N] [--symbols-only | --desktop-only] [commit-hash]");
+    throw new Error("Usage: node script/bench-search.mjs [--release] [--mixed] [--platform-root DIR --platform-revision HASH] [--rounds N] [--jumps N] [--symbols-only | --desktop-only [--local-runtime] [--fresh-executable]] [commit-hash]");
 }
 const git = (args, input) => execFileSync("git", args, { cwd, input, maxBuffer: 256 * 1024 * 1024 });
 const revision = git(["rev-parse", "--verify", (positionals[0] ?? "HEAD") + "^{commit}"]).toString().trim();
@@ -208,7 +211,11 @@ try {
     console.log(JSON.stringify({ ...corpus, release: !!values.release, mixed: !!values.mixed, rounds, jumps }));
     if (values["desktop-only"]) {
         if (!values.release) throw new Error("Use --release with --desktop-only");
-        execFileSync(process.execPath, [join(cwd, "script/native-startup-probe.mjs"), join(cwd, "target/release/zed"), root, values["desktop-file"], String(rounds)], { cwd, stdio: "inherit" });
+        const binary = values["local-runtime"] ? "target/luma-runtime/zed" : "target/release/zed";
+        const args = [join(cwd, "script/native-startup-probe.mjs"), join(cwd, binary), root,
+            values["desktop-file"], String(rounds)];
+        if (values["fresh-executable"]) args.push("2", "--fresh-executable");
+        execFileSync(process.execPath, args, { cwd, stdio: "inherit" });
     } else {
         for (let round = 0; round < rounds; round++) {
             const cache = join(scratch, "symbols-" + round);

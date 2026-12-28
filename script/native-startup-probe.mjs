@@ -4,12 +4,12 @@
 // node script/bench-search.mjs --release --desktop-only --rounds 3 459f53888d
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
-const [binaryArg, rootArg, sourceArg, roundsArg = "3", settleArg = "2"] = process.argv.slice(2);
+const [binaryArg, rootArg, sourceArg, roundsArg = "3", settleArg = "2", mode] = process.argv.slice(2);
 const rounds = Number(roundsArg);
 const settleMs = Math.round(Number(settleArg) * 1000);
 const phases = ["preflight", "desktop_initialized", "first_scene", "document_opened",
@@ -133,10 +133,11 @@ function summarize(values) {
 }
 
 async function main() {
-    check(binaryArg && rootArg && sourceArg && process.argv.length <= 7
+    check(binaryArg && rootArg && sourceArg && process.argv.length <= 8
+        && (mode === undefined || mode === "--fresh-executable")
         && Number.isInteger(rounds) && rounds > 0 && rounds <= 20
         && Number.isInteger(settleMs) && settleMs >= 0 && settleMs <= 60_000,
-        "Usage: node script/native-startup-probe.mjs <binary> <isolated-root> <relative-source> [rounds=3] [settle-seconds=2]");
+        "Usage: node script/native-startup-probe.mjs <binary> <isolated-root> <relative-source> [rounds=3] [settle-seconds=2] [--fresh-executable]");
     check(process.platform === "darwin", "Native startup measurement requires macOS");
     const binary = realpathSync(binaryArg);
     const root = resolve(rootArg);
@@ -145,13 +146,23 @@ async function main() {
     const runs = [];
     for (let round = 1; round <= rounds; round++) {
         const home = mkdtempSync("/private/tmp/luma-native-");
+        let staging;
         try {
-            const run = await measure(binary, root, sourceArg, home);
+            // The new inode is outside the writable profile. File copying is
+            // complete before the launch clock starts.
+            let executable = binary;
+            if (mode) {
+                staging = mkdtempSync("/private/tmp/luma-executable-");
+                executable = join(staging, "zed");
+                copyFileSync(binary, executable, constants.COPYFILE_EXCL);
+            }
+            const run = await measure(executable, root, sourceArg, home);
             check(run.visible_files === files && run.skipped === 0, "Incomplete source tree or index");
             console.log(JSON.stringify({ group: "native", round, source: sourceArg, files, ...run }));
             runs.push(run);
         } finally {
             rmSync(home, { recursive: true, force: true });
+            if (staging) rmSync(staging, { recursive: true, force: true });
         }
     }
     const summary = {};
@@ -164,7 +175,8 @@ async function main() {
     console.log(JSON.stringify({
         group: "native_summary", rounds, source: sourceArg, settleMs, files,
         profile: "release", channel: "dev", window: "1280x800 hidden", p95: "nearest rank",
-        cache: "fresh process and profile per run, OS cache retained",
+        cache: mode ? "fresh executable, process and profile per run, OS cache retained"
+            : "fresh process and profile per run, OS cache retained",
         timing: "main_ms from Rust main; spawn_ms includes sandbox launch, dynamic loading and pipe delivery",
         first_scene: "GPUI scene drawn, no display presentation",
         editor_ready: "restricted workspace, verified active source, MoveRight and redraw",
