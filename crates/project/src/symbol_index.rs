@@ -2,7 +2,7 @@ mod cache;
 mod names;
 
 use names::Segment;
-pub use names::{IndexedSymbol, SymbolMatch, SymbolQuery, signature};
+pub use names::{IndexedSymbol, PostingStats, SymbolMatch, SymbolQuery, signature};
 
 use crate::{
     Entry, Event, Project, ProjectEntryId, ProjectPath, WorktreeId,

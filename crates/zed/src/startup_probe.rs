@@ -397,10 +397,11 @@ impl Probe {
         });
         ensure!(files > 0, "no project files were scanned");
         let interaction = if verification.is_some() {
-            Some(check_interaction(window, &workspace, index, cx).await?)
+            Some(check_interaction(window, &workspace, index.clone(), cx).await?)
         } else {
             None
         };
+        let storage = index.read_with(cx, |index, _| index.snapshot().posting_stats());
         report(json!({
             "ok": true,
             "window_timing": window_timing,
@@ -408,6 +409,14 @@ impl Probe {
             "interaction": interaction,
             "visible_files": files,
             "indexed_files": progress.parsed + progress.reused,
+            "index_layout": {
+                "names": storage.names,
+                "singletons": storage.singletons,
+                "wide_tables": storage.wide_tables,
+                "postings_bytes": storage.bytes,
+                "previous_bytes": storage.names * size_of::<usize>()
+                    + progress.declarations * size_of::<(u32, u32)>(),
+            },
             "skipped": progress.skipped,
             "declarations": progress.declarations,
             "restricted": true,

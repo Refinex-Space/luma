@@ -175,15 +175,73 @@ impl SymbolQuery<'_> {
 
 struct NameTable {
     candidates: Box<[StringMatchCandidate]>,
-    ends: Box<[usize]>,
-    postings: Box<[(u32, u32)]>,
+    postings: Postings,
 }
 
+// Nucleo uses the opaque candidate id to break ties. Retain the original
+// ordinal in the high word. The low word holds either a single location or
+// the start of a length-prefixed list of locations for repeated names.
+enum Postings {
+    Inline(Box<[u32]>),
+    Wide {
+        ends: Box<[usize]>,
+        locations: Box<[(u32, u32)]>,
+    },
+}
+
+const LIST_FLAG: u32 = 1 << 31;
+const RECORD_BITS: u32 = 24;
+const RECORD_MASK: u32 = (1 << RECORD_BITS) - 1;
+
 impl NameTable {
-    fn occurrences(&self, id: usize) -> Option<&[(u32, u32)]> {
-        let end = *self.ends.get(id)?;
-        let start = if id == 0 { 0 } else { *self.ends.get(id - 1)? };
-        self.postings.get(start..end)
+    fn ordinal(&self, id: usize) -> usize {
+        match self.postings {
+            Postings::Inline(_) => (id as u64 >> 32) as usize,
+            Postings::Wide { .. } => id,
+        }
+    }
+
+    fn occurrences(&self, ordinal: usize) -> Option<impl Iterator<Item = (u32, u32)> + '_> {
+        let mut single = None;
+        let mut compact: &[u32] = &[];
+        let mut wide: &[(u32, u32)] = &[];
+        match &self.postings {
+            Postings::Inline(words) => {
+                let value = self.candidates.get(ordinal)?.id as u32;
+                if value & LIST_FLAG == 0 {
+                    single = Some(value);
+                } else {
+                    let start = (value & !LIST_FLAG) as usize;
+                    let (&count, rest) = words.get(start..)?.split_first()?;
+                    compact = rest.get(..count as usize)?;
+                }
+            }
+            Postings::Wide { ends, locations } => {
+                let end = *ends.get(ordinal)?;
+                let start = if ordinal == 0 {
+                    0
+                } else {
+                    *ends.get(ordinal - 1)?
+                };
+                wide = locations.get(start..end)?;
+            }
+        }
+        Some(
+            single
+                .into_iter()
+                .chain(compact.iter().copied())
+                .map(|value| (value >> RECORD_BITS, value & RECORD_MASK))
+                .chain(wide.iter().copied()),
+        )
+    }
+
+    fn posting_bytes(&self) -> usize {
+        match &self.postings {
+            Postings::Inline(words) => size_of_val(words.as_ref()),
+            Postings::Wide { ends, locations } => {
+                size_of_val(ends.as_ref()) + size_of_val(locations.as_ref())
+            }
+        }
     }
 }
 
@@ -204,25 +262,112 @@ impl NameTableBuilder {
     }
 
     fn finish(mut self) -> NameTable {
-        // Count first, then scatter in source order. Each cursor starts at
-        // its bucket's first slot and ends one past the last occurrence.
+        if usize::BITS < 64
+            || self.pending.len() > LIST_FLAG as usize
+            || self.counts.contains(&0)
+            || self.pending.iter().any(|&(_, (file, record))| {
+                file >= (LIST_FLAG >> RECORD_BITS) || record > RECORD_MASK
+            })
+        {
+            return self.finish_wide();
+        }
+        let words = self
+            .counts
+            .iter()
+            .filter(|&&count| count > 1)
+            .map(|count| count + 1)
+            .sum::<usize>();
+        if words > LIST_FLAG as usize {
+            return self.finish_wide();
+        }
+        let mut lists = Vec::with_capacity(words);
+        for (candidate, count) in self.candidates.iter_mut().zip(&mut self.counts) {
+            // Each name is registered as its first record is visited, so ordinal
+            // and count are bounded by the number of pending records.
+            candidate.id = ((candidate.id as u64) << 32) as usize;
+            if *count > 1 {
+                candidate.id |= LIST_FLAG as usize | lists.len();
+                lists.push(*count as u32);
+                let start = lists.len();
+                lists.resize(start + *count, 0);
+                *count = start;
+            }
+        }
+        for (slot, (file, record)) in self.pending {
+            let location = file << RECORD_BITS | record;
+            let id = &mut self.candidates[slot].id;
+            if *id & LIST_FLAG as usize == 0 {
+                *id |= location as usize;
+            } else {
+                let cursor = &mut self.counts[slot];
+                lists[*cursor] = location;
+                *cursor += 1;
+            }
+        }
+        NameTable {
+            candidates: self.candidates.into_boxed_slice(),
+            postings: Postings::Inline(lists.into_boxed_slice()),
+        }
+    }
+
+    fn finish_wide(mut self) -> NameTable {
         let mut offset = 0;
         for count in &mut self.counts {
             let size = *count;
             *count = offset;
             offset += size;
         }
-        let mut postings = vec![(0, 0); self.pending.len()];
+        let mut locations = vec![(0, 0); self.pending.len()];
         for (id, location) in self.pending {
             let cursor = &mut self.counts[id];
-            postings[*cursor] = location;
+            locations[*cursor] = location;
             *cursor += 1;
         }
         NameTable {
             candidates: self.candidates.into_boxed_slice(),
-            ends: self.counts.into_boxed_slice(),
-            postings: postings.into_boxed_slice(),
+            postings: Postings::Wide {
+                ends: self.counts.into_boxed_slice(),
+                locations: locations.into_boxed_slice(),
+            },
         }
+    }
+}
+
+#[derive(Default)]
+pub struct PostingStats {
+    pub names: usize,
+    pub singletons: usize,
+    pub wide_tables: usize,
+    pub bytes: usize,
+}
+
+impl SymbolSnapshot {
+    pub fn posting_stats(&self) -> PostingStats {
+        let mut stats = PostingStats::default();
+        for segment in &self.segments {
+            for table in [&segment.types, &segment.members] {
+                stats.names += table.candidates.len();
+                stats.bytes += table.posting_bytes();
+                match &table.postings {
+                    Postings::Inline(_) => {
+                        stats.singletons += table
+                            .candidates
+                            .iter()
+                            .filter(|candidate| candidate.id as u32 & LIST_FLAG == 0)
+                            .count();
+                    }
+                    Postings::Wide { ends, .. } => {
+                        stats.wide_tables += 1;
+                        let mut previous = 0;
+                        for &end in ends {
+                            stats.singletons += usize::from(end - previous == 1);
+                            previous = end;
+                        }
+                    }
+                }
+            }
+        }
+        stats
     }
 }
 
@@ -306,7 +451,13 @@ pub(super) fn search(
                         },
                     )
                     .into_iter()
-                    .map(|matched| (matched.candidate_id, matched.score, matched.positions)),
+                    .map(|matched| {
+                        (
+                            table.ordinal(matched.candidate_id),
+                            matched.score,
+                            matched.positions,
+                        )
+                    }),
                 )
             };
             let mut added = 0;
@@ -314,7 +465,7 @@ pub(super) fn search(
                 let Some(postings) = table.occurrences(candidate_id) else {
                     continue;
                 };
-                for &(file_index, record_index) in postings {
+                for (file_index, record_index) in postings {
                     let Some(file) = segment.files.get(file_index as usize) else {
                         continue;
                     };
@@ -382,6 +533,77 @@ pub(super) fn search(
 mod tests {
     use super::*;
 
+    impl NameTable {
+        fn locations(&self, ordinal: usize) -> Vec<(u32, u32)> {
+            self.occurrences(ordinal).expect("candidate").collect()
+        }
+    }
+
+    fn postings_for(locations: &[(u32, u32)]) -> NameTable {
+        let mut builder = NameTableBuilder::default();
+        let slot = builder.add_name(&"item".into());
+        builder.counts[slot] = locations.len();
+        builder
+            .pending
+            .extend(locations.iter().copied().map(|location| (slot, location)));
+        builder.finish()
+    }
+
+    #[test]
+    fn singleton_and_duplicate_positions_have_a_checked_wide_fallback() {
+        let maximum = (127, (1 << 24) - 1);
+        let single = postings_for(&[maximum]);
+        assert_eq!(single.locations(0), vec![maximum]);
+        if usize::BITS == 64 {
+            assert_eq!(single.posting_bytes(), 0);
+        }
+        for locations in [
+            vec![(95, 80_000), maximum],
+            vec![(0, 0), (128, 0)],
+            vec![(95, 1 << 24)],
+            vec![(0, 256), (1, u32::MAX)],
+        ] {
+            let table = postings_for(&locations);
+            assert_eq!(table.locations(0), locations);
+            if locations.last() != Some(&maximum) {
+                assert!(matches!(table.postings, Postings::Wide { .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn inline_identifiers_preserve_nucleo_tie_order() {
+        let mut builder = NameTableBuilder::default();
+        for (name, records) in [("cat", 1), ("car", 4), ("cap", 1), ("can", 2)] {
+            let slot = builder.add_name(&name.into());
+            builder.counts[slot] = records;
+            for ordinal in 0..records {
+                builder
+                    .pending
+                    .push((slot, (95 - slot as u32, ordinal as u32)));
+            }
+        }
+        let original = builder.candidates.clone();
+        let table = builder.finish();
+        assert!(
+            table
+                .candidates
+                .iter()
+                .map(|candidate| candidate.id)
+                .is_sorted()
+        );
+        let order = |candidates: &[StringMatchCandidate]| {
+            match_strings(candidates, "ca", StringMatchOptions::default())
+                .into_iter()
+                .map(|hit| hit.string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&original), order(&table.candidates));
+        if usize::BITS == 64 {
+            assert_eq!(table.posting_bytes(), (4 + 2 + 2) * size_of::<u32>());
+        }
+    }
+
     #[test]
     fn contiguous_occurrences_keep_source_order_and_empty_tables() {
         let empty = NameTableBuilder::default().finish();
@@ -402,15 +624,9 @@ mod tests {
             builder.pending.push((slot, location));
         }
         let table = builder.finish();
-        assert_eq!(
-            table.occurrences(0),
-            Some([(0, 0), (0, 2), (1, 1)].as_slice())
-        );
-        assert_eq!(
-            table.occurrences(1),
-            Some([(0, 1), (95, 80_000)].as_slice())
-        );
-        assert_eq!(table.occurrences(2), Some([(1, 0)].as_slice()));
+        assert_eq!(table.locations(0), vec![(0, 0), (0, 2), (1, 1)]);
+        assert_eq!(table.locations(1), vec![(0, 1), (95, 80_000)]);
+        assert_eq!(table.locations(2), vec![(1, 0)]);
         assert!(table.occurrences(3).is_none());
     }
 }
