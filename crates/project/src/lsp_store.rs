@@ -58,7 +58,7 @@ use crate::{
     prettier_store::{self, PrettierStore, PrettierStoreEvent},
     project_settings::{BinarySettings, LspSettings, ProjectSettings},
     toolchain_store::{LocalToolchainStore, ToolchainStoreEvent},
-    trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent},
+    trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent, WorktreeTrustVersion},
     worktree_store::{WorktreeStore, WorktreeStoreEvent},
     yarn::YarnPathStore,
 };
@@ -5525,6 +5525,15 @@ fn lsp_pull_cancelled_with_retrigger(error: &anyhow::Error) -> bool {
         .is_some_and(|response_error| response_error.should_retrigger())
 }
 
+#[derive(Debug, PartialEq)]
+struct ActionSource {
+    buffer: gpui::EntityId,
+    version: clock::Global,
+    path: Option<ProjectPath>,
+    root: Option<gpui::EntityId>,
+    trust: Option<WorktreeTrustVersion>,
+}
+
 impl LspStore {
     pub fn init(client: &AnyProtoClient) {
         client.add_entity_request_handler(Self::handle_lsp_query);
@@ -7519,6 +7528,38 @@ impl LspStore {
         }
     }
 
+    fn action_source(&self, buffer: &Entity<Buffer>, cx: &App) -> Option<ActionSource> {
+        let path = buffer
+            .read(cx)
+            .file()
+            .map(|file| ProjectPath::from_file(file.as_ref(), cx));
+        let mut root = None;
+        let mut trust = None;
+        if let Some(path) = &path {
+            let tree = path.worktree_id;
+            root = Some(
+                self.worktree_store
+                    .read(cx)
+                    .worktree_for_id(tree, cx)?
+                    .entity_id(),
+            );
+            if let Some(store) = TrustedWorktrees::try_get_global(cx) {
+                trust = Some(store.read(cx).worktree_trust_version(
+                    &self.worktree_store,
+                    tree,
+                    cx,
+                )?);
+            }
+        }
+        Some(ActionSource {
+            buffer: buffer.entity_id(),
+            version: buffer.read(cx).version(),
+            path,
+            root,
+            trust,
+        })
+    }
+
     fn can_resolve_lsp_action_for_buffer(
         &self,
         buffer: &Entity<Buffer>,
@@ -7577,6 +7618,10 @@ impl LspStore {
                     .await
             })
         } else if self.mode.is_local() {
+            let unavailable = i18n::t("This action is no longer available");
+            let Some(source) = self.action_source(&buffer_handle, cx) else {
+                return Task::ready(Err(anyhow::anyhow!(unavailable)));
+            };
             let can_resolve = self.can_resolve_lsp_action_for_buffer(&buffer_handle, &action, cx);
             let Some((_, lang_server, request_timeout)) = buffer_handle.update(cx, |buffer, cx| {
                 let request_timeout = ProjectSettings::get_global(cx)
@@ -7598,6 +7643,19 @@ impl LspStore {
                 )
                 .await
                 .context("resolving a code action")?;
+                // Resolving may round-trip through a language server. A new
+                // document can now occupy the same URI and text coordinates.
+                let current = this.update(cx, |store, cx| {
+                    if store.action_source(&buffer_handle, cx).as_ref() != Some(&source) {
+                        return false;
+                    }
+                    buffer_handle.update(cx, |buffer, cx| {
+                        !buffer.read_only()
+                            && store.language_server_for_local_buffer(buffer, action.server_id, cx)
+                                .is_some_and(|(_, server)| Arc::ptr_eq(server, &lang_server))
+                    })
+                })?;
+                anyhow::ensure!(current, unavailable);
                 buffer_handle.read_with(cx,|buffer,cx|crate::java_refactoring::validate_direct_action(&lang_server,&action,buffer,cx))?;
                 anyhow::ensure!(!crate::java_refactoring::requires_preview(&lang_server,&action),"Resolved Java refactoring requires a local preview");
                 if let Some(edit) = action.lsp_action.edit()

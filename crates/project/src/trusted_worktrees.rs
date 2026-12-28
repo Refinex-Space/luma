@@ -194,7 +194,7 @@ struct StoreData {
 
 /// Identity of an uninterrupted period of access to a specific worktree.
 /// This token is never persisted and is not an authorization by itself.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorktreeTrustVersion {
     last_clear: u64,
     revocations: u64,

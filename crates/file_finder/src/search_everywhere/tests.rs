@@ -12,6 +12,9 @@ async fn setup(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestCo
     cx.update(|cx| {
         init_search_everywhere(cx, |action, _| match action.name() {
             "editor::SelectAll" => Some("编辑器：全选  editor: select all".into()),
+            "editor::ToggleCodeActions" => {
+                Some("编辑器：切换代码操作  editor: toggle code actions".into())
+            }
             "search::FindClass" => Some("搜索：查找类  search: find class".into()),
             "search::FindFile" => Some("搜索：查找文件  search: find file".into()),
             "zed::OpenSettings" => Some("打开设置  open settings".into()),
@@ -281,6 +284,180 @@ fn capture_keybindings(
 }
 
 #[gpui::test]
+async fn edited_source_invalidates_search_action_even_when_editor_is_reachable(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, cx) = setup(cx).await;
+    let requests = capture_keybindings(&workspace, cx);
+    let editor = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_item_as::<Editor>(cx)
+            .expect("source editor")
+    });
+    cx.dispatch_action(search::SearchEverywhere);
+    cx.simulate_input("/全选");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    picker.read_with(cx, |picker, _| {
+        assert_eq!(picker.hits.len(), 1);
+        assert_eq!(
+            picker.hits.first().expect("action").location,
+            "editor::SelectAll"
+        );
+    });
+    let buffer = editor.read_with(cx, |editor, cx| {
+        editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("source buffer")
+    });
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(11..17, "Renamed")], None, cx);
+        assert!(buffer.is_dirty());
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        assert!(window.is_action_available_in(
+            &editor::actions::SelectAll,
+            &editor.focus_handle(cx),
+            cx,
+        ));
+    });
+    let original_selection = selection(&workspace, cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(selection(&workspace, cx), original_selection);
+    assert_eq!(modal(&workspace, cx), picker);
+    cx.simulate_keystrokes("alt-enter");
+    settle(cx);
+    requests.read_with(cx, |requests, _| assert!(requests.is_empty()));
+    assert_eq!(modal(&workspace, cx), picker);
+}
+
+#[gpui::test]
+async fn edits_during_search_dismissal_cancel_both_action_dispatches(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    let requests = capture_keybindings(&workspace, cx);
+    let (focus, buffer) = workspace.read_with(cx, |workspace, cx| {
+        let editor = workspace
+            .active_item_as::<Editor>(cx)
+            .expect("source editor");
+        let buffer = editor
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("source buffer");
+        (editor.focus_handle(cx), buffer)
+    });
+    let original_selection = selection(&workspace, cx);
+    for secondary in [true, false] {
+        cx.dispatch_action(search::FindAction);
+        cx.simulate_input("select all");
+        settle(cx);
+        modal(&workspace, cx).update_in(cx, |picker, window, cx| {
+            picker.confirm(secondary, window, cx);
+            assert!(focus.is_focused(window));
+            buffer.update(cx, |buffer, cx| {
+                let end = buffer.len();
+                buffer.edit([(end..end, "// another edit\n")], None, cx);
+            });
+        });
+        settle(cx);
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<SearchEverywhere>(cx).is_none());
+        });
+        assert_eq!(selection(&workspace, cx), original_selection);
+        requests.read_with(cx, |requests, _| assert!(requests.is_empty()));
+    }
+}
+
+#[gpui::test]
+async fn read_only_search_action_explains_why_it_can_only_be_rebound(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    let requests = capture_keybindings(&workspace, cx);
+    let editor = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_item_as::<Editor>(cx)
+            .expect("source editor")
+    });
+    editor.update(cx, |editor, cx| {
+        editor.set_read_only(true);
+        cx.notify();
+    });
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    let action = editor::actions::ToggleCodeActions::default();
+    let reason = ui::t("This tab is read-only");
+    let disabled = workspace::ActionAvailability::Disabled(reason);
+    let check = cx.update(|window, cx| {
+        let focus = editor.focus_handle(cx);
+        assert!(focus.is_focused(window));
+        assert!(window.is_action_available_in(&action, &focus, cx));
+        let check = editor.read(cx).capture_action_check(editor.downgrade(), cx);
+        assert_eq!(check(&action, cx), disabled, "before opening the search");
+        check
+    });
+    cx.dispatch_action(search::FindAction);
+    cx.simulate_input("toggle code actions");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    cx.update(|window, cx| {
+        let context = &picker.read(cx).action_context;
+        assert!(context.focus == editor.focus_handle(cx));
+        assert!(context.focus.is_rendered(window));
+        assert!(window.is_action_available_in(&action, &context.focus, cx));
+        assert_eq!(editor.read(cx).action_availability(&action, cx), disabled);
+        assert_eq!(
+            check(&action, cx),
+            disabled,
+            "editor check after opening the search"
+        );
+        assert!(context.is_current(&action, window, cx));
+        assert_eq!(
+            context.unavailable_reason(&action, window, cx),
+            Some(reason)
+        );
+        let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+        let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+        let nodes = tree["nodes"].as_object().expect("tree nodes");
+        for (role, label) in [
+            ("ListBoxOption", "editor::ToggleCodeActions"),
+            ("Button", ui::t("Run")),
+        ] {
+            let node = nodes
+                .values()
+                .find(|node| {
+                    node["aria"]["role"] == role
+                        && node["aria"]["label"]
+                            .as_str()
+                            .is_some_and(|name| name.ends_with(label))
+                })
+                .expect("disabled operation");
+            assert_eq!(node["aria"]["description"], reason);
+        }
+    });
+    let row = cx
+        .debug_bounds("search-everywhere-row-0")
+        .expect("code actions");
+    cx.simulate_click(row.center(), Modifiers::none());
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(modal(&workspace, cx), picker);
+    requests.read_with(cx, |requests, _| assert!(requests.is_empty()));
+    cx.simulate_keystrokes("alt-enter");
+    settle(cx);
+    requests.read_with(cx, |requests, _| {
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests.first().expect("shortcut target").action,
+            "editor::ToggleCodeActions"
+        );
+    });
+}
+
+#[gpui::test]
 async fn secondary_confirm_changes_keybinding_without_running_action(cx: &mut TestAppContext) {
     let (workspace, cx) = setup(cx).await;
     let original_selection = selection(&workspace, cx);
@@ -435,7 +612,7 @@ async fn action_dispatch_rechecks_bindings_and_focus_after_dismissal(cx: &mut Te
         settle(cx);
         modal(&workspace, cx).update_in(cx, |picker, window, cx| {
             picker.confirm(secondary, window, cx);
-            assert!(picker.focus.is_focused(window));
+            assert!(picker.action_context.focus.is_focused(window));
             if secondary {
                 cx.clear_key_bindings();
             } else {
@@ -467,7 +644,7 @@ async fn actions_hidden_during_dismissal_are_neither_executed_nor_rebound(cx: &m
             picker.command_name =
                 |action, cx| (!cx.has_global::<Hidden>()).then(|| action.name().into());
             picker.confirm(secondary, window, cx);
-            assert!(picker.focus.is_focused(window));
+            assert!(picker.action_context.focus.is_focused(window));
             cx.set_global(Hidden);
         });
         settle(cx);
@@ -489,7 +666,7 @@ async fn unavailable_keybinding_or_original_focus_keeps_search_open(cx: &mut Tes
     assert_eq!(picker, modal(&workspace, cx));
     picker.update(cx, |picker, cx| {
         assert!(picker.search.unassignable_action.is_some());
-        picker.focus = cx.focus_handle();
+        picker.action_context.focus = cx.focus_handle();
         cx.notify();
     });
     cx.simulate_keystrokes("enter alt-enter");
@@ -497,10 +674,10 @@ async fn unavailable_keybinding_or_original_focus_keeps_search_open(cx: &mut Tes
     assert_eq!(picker, modal(&workspace, cx));
     assert_eq!(selection(&workspace, cx), original_selection);
     picker.update_in(cx, |picker, window, cx| {
-        assert!(!picker.focus.is_rendered(window));
+        assert!(!picker.action_context.focus.is_rendered(window));
         assert!(picker.focus_handle(cx).is_focused(window));
         let index = picker.search.unassignable_action.expect("action");
-        assert!(picker.available_action(index, window, cx).is_none());
+        assert!(picker.current_action(index, window, cx).is_none());
     });
 }
 

@@ -639,6 +639,10 @@ fn deserialize_anchor(anchor: proto::EditorAnchor, buffer: &MultiBufferSnapshot)
 impl Item for Editor {
     type Event = EditorEvent;
 
+    fn action_check(&self, item: WeakEntity<Self>, cx: &App) -> Option<workspace::ItemActionCheck> {
+        Some(self.capture_action_check(item, cx))
+    }
+
     fn act_as_type<'a>(
         &'a self,
         type_id: TypeId,

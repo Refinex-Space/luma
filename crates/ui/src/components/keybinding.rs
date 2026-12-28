@@ -96,7 +96,6 @@ impl KeyBinding {
                 focus_handle: Some(focus),
             } => window
                 .highest_precedence_binding_for_action_in(action.as_ref(), focus)
-                .or_else(|| window.highest_precedence_binding_for_action(action.as_ref()))
                 .is_some(),
             _ => false,
         }
@@ -185,6 +184,22 @@ impl KeyBinding {
         self
     }
 
+    fn resolve_action(
+        action: &dyn Action,
+        focus: Option<&FocusHandle>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<gpui::KeyBinding> {
+        // An unbound editor command must not borrow the active menu's shortcut.
+        if let Some(focus) = focus {
+            return window.highest_precedence_binding_for_action_in(action, focus);
+        }
+        window
+            .focused(cx)
+            .and_then(|focus| window.highest_precedence_binding_for_action_in(action, &focus))
+            .or_else(|| window.highest_precedence_binding_for_action(action))
+    }
+
     /// Resolves this keybinding's keystrokes the same way rendering does
     /// (matching the visible accelerator). Returns `None` when there is no
     /// binding.
@@ -194,13 +209,8 @@ impl KeyBinding {
                 action,
                 focus_handle,
             } => {
-                let binding = focus_handle
-                    .clone()
-                    .or_else(|| window.focused(cx))
-                    .and_then(|focus| {
-                        window.highest_precedence_binding_for_action_in(action.as_ref(), &focus)
-                    })
-                    .or_else(|| window.highest_precedence_binding_for_action(action.as_ref()))?;
+                let binding =
+                    Self::resolve_action(action.as_ref(), focus_handle.as_ref(), window, cx)?;
                 binding.keystrokes().to_vec()
             }
             Source::Keystrokes { keystrokes } => keystrokes.to_vec(),
@@ -301,12 +311,7 @@ impl RenderOnce for KeyBinding {
             Source::Action {
                 action,
                 focus_handle,
-            } => focus_handle
-                .or_else(|| window.focused(cx))
-                .and_then(|focus| {
-                    window.highest_precedence_binding_for_action_in(action.as_ref(), &focus)
-                })
-                .or_else(|| window.highest_precedence_binding_for_action(action.as_ref()))
+            } => Self::resolve_action(action.as_ref(), focus_handle.as_ref(), window, cx)
                 .map(|binding| render_keybinding(binding.keystrokes())),
             Source::Keystrokes { keystrokes } => Some(render_keybinding(keystrokes.as_ref())),
         }
@@ -841,6 +846,49 @@ impl Component for KeyBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn explicit_target_does_not_inherit_a_picker_shortcut(cx: &mut gpui::TestAppContext) {
+        #[derive(Clone, PartialEq, gpui::Action)]
+        #[action(namespace = keybinding_test, no_json, no_register)]
+        struct Inspect;
+
+        struct Surfaces {
+            editor: FocusHandle,
+            picker: FocusHandle,
+        }
+
+        impl gpui::Render for Surfaces {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+                    .child(div().key_context("Editor").track_focus(&self.editor))
+                    .child(div().key_context("Picker").track_focus(&self.picker))
+            }
+        }
+
+        let (surfaces, cx) = cx.add_window_view(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new("ctrl-p", Inspect, Some("Picker"))]);
+            Surfaces {
+                editor: cx.focus_handle(),
+                picker: cx.focus_handle(),
+            }
+        });
+        cx.run_until_parked();
+        surfaces.update_in(cx, |surfaces, window, cx| {
+            surfaces.picker.focus(window, cx);
+            let picker = KeyBinding::for_action_in(&Inspect, &surfaces.picker, cx);
+            assert!(picker.has_binding(window));
+            assert!(picker.keyboard_shortcut_text(window, cx).is_some());
+            let target = KeyBinding::for_action_in(&Inspect, &surfaces.editor, cx);
+            assert!(!target.has_binding(window));
+            assert!(target.keyboard_shortcut_text(window, cx).is_none());
+            assert!(
+                KeyBinding::for_action(&Inspect, cx)
+                    .keyboard_shortcut_text(window, cx)
+                    .is_some()
+            );
+        });
+    }
 
     #[test]
     fn test_backspace_and_delete_have_distinct_icons() {

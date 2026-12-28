@@ -20,8 +20,8 @@ impl SearchEverywhere {
             include_ignored: self.filters.include_external,
             ..Default::default()
         };
-        self.dismiss_and_dispatch(window, cx, move |focus, window, cx| {
-            focus.dispatch_action(&action, window, cx);
+        self.dismiss_and_dispatch(window, cx, move |context, window, cx| {
+            context.focus.dispatch_action(&action, window, cx);
         });
     }
 
@@ -281,9 +281,26 @@ impl SearchEverywhere {
             })
     }
 
-    fn row(&self, index: usize, compact: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn row(
+        &self,
+        index: usize,
+        compact: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let hit = self.hits.get(index)?;
         let selected = self.selected == index;
+        let unavailable = match hit.target {
+            // During list prepaint GPUI may already have moved the previous frame's listeners.
+            Target::Action(index) => match self.visible_action(index, cx) {
+                Some(action) => self.action_context.presentation_reason(action, window, cx),
+                None => Some(ui::t("This action is no longer available")),
+            },
+            _ => None,
+        };
+        let detail = unavailable
+            .map(SharedString::from)
+            .unwrap_or_else(|| hit.detail.clone());
         let colors = cx.theme().colors();
         let icon = match hit.tab {
             Tab::Files => FileIcons::get_icon(Path::new(&*hit.title), cx)
@@ -314,6 +331,11 @@ impl SearchEverywhere {
                 .rounded_sm()
                 .px_2()
                 .cursor_pointer()
+                .when_some(unavailable, |row, reason| {
+                    row.cursor_not_allowed()
+                        .aria_description(reason)
+                        .tooltip(Tooltip::text(reason))
+                })
                 .when(selected, |this| this.bg(colors.element_selected))
                 .when(!selected, |this| {
                     this.hover(|style| style.bg(colors.element_hover))
@@ -337,7 +359,11 @@ impl SearchEverywhere {
                         }
                     }),
                 )
-                .child(icon.size(IconSize::Small).color(Color::Accent))
+                .child(icon.size(IconSize::Small).color(if unavailable.is_some() {
+                    Color::Disabled
+                } else {
+                    Color::Accent
+                }))
                 .child(
                     h_flex()
                         .flex_1()
@@ -346,17 +372,23 @@ impl SearchEverywhere {
                         .overflow_hidden()
                         .child(
                             div()
-                                .max_w(relative(if hit.detail.is_empty() { 1. } else { 0.64 }))
+                                .max_w(relative(if detail.is_empty() { 1. } else { 0.64 }))
                                 .min_w_0()
                                 .truncate()
                                 .child(
                                     HighlightedLabel::new(hit.title.clone(), hit.positions.clone())
+                                        .when(unavailable.is_some(), |title| {
+                                            title.color(Color::Disabled)
+                                        })
                                         .truncate_middle(),
                                 ),
                         )
-                        .when(!hit.detail.is_empty(), |this| {
+                        .when(!detail.is_empty(), |this| {
                             this.child(
-                                Label::new(hit.detail.clone())
+                                Label::new(detail)
+                                    .when(unavailable.is_some(), |label| {
+                                        label.size(LabelSize::Small)
+                                    })
                                     .color(if selected {
                                         Color::Default
                                     } else {
@@ -394,14 +426,17 @@ impl SearchEverywhere {
                         row.when_some(
                             ChangeKeybinding::effective_binding(
                                 &*command.action,
-                                &self.original_contexts,
+                                &self.action_context.key_contexts,
                                 cx,
                             ),
                             |row, binding| {
-                                row.child(KeyBinding::from_keystrokes(
-                                    binding.keystrokes().into(),
-                                    KeyBinding::is_vim_mode(cx),
-                                ))
+                                row.child(
+                                    KeyBinding::from_keystrokes(
+                                        binding.keystrokes().into(),
+                                        KeyBinding::is_vim_mode(cx),
+                                    )
+                                    .disabled(unavailable.is_some()),
+                                )
                             },
                         )
                     }),
@@ -439,6 +474,7 @@ impl SearchEverywhere {
         hit: &Hit,
         button: Button,
         secondary: bool,
+        unavailable: Option<&'static str>,
         cx: &mut Context<Self>,
     ) -> Button {
         let action: &dyn gpui::Action = if secondary {
@@ -451,7 +487,17 @@ impl SearchEverywhere {
         let key = hit.key();
         button
             .label_size(LabelSize::Small)
-            .key_binding(KeyBinding::for_action_in(action, &focus, cx).size(rems_from_px(12_f32)))
+            .key_binding(
+                KeyBinding::for_action_in(action, &focus, cx)
+                    .size(rems_from_px(12_f32))
+                    .disabled(unavailable.is_some()),
+            )
+            .when_some(unavailable, |button, reason| {
+                button
+                    .disabled(true)
+                    .aria_description(reason)
+                    .tooltip(Tooltip::text(reason))
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 if Arc::ptr_eq(&session, &this.search.cancelled)
                     && this
@@ -466,12 +512,21 @@ impl SearchEverywhere {
 
     fn footer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selection = self.hits.get(self.selected);
-        let action = selection.and_then(|hit| match hit.target {
-            Target::Action(index) => self.available_action(index, window, cx),
+        let action_index = selection.and_then(|hit| match hit.target {
+            Target::Action(index) => Some(index),
             _ => None,
         });
-        let request = action.and_then(|action| {
-            ChangeKeybinding::for_action(action, &self.focus, &self.original_contexts, window, cx)
+        let unavailable =
+            action_index.and_then(|index| self.action_unavailable_reason(index, window, cx));
+        let request = action_index.and_then(|index| {
+            let action = self.current_action(index, window, cx)?;
+            ChangeKeybinding::for_action(
+                action,
+                &self.action_context.focus,
+                &self.action_context.key_contexts,
+                window,
+                cx,
+            )
         });
         let progress = self.index.read(cx).progress();
         let indexing = self.search.index_pending && progress.building;
@@ -481,27 +536,28 @@ impl SearchEverywhere {
             .px_3()
             .gap_2()
             .when_some(selection, |footer, hit| {
-                let error: Option<SharedString> = match hit.target {
-                    Target::Action(_) if action.is_none() => {
-                        Some(ui::t("This action is no longer available").into())
-                    }
-                    Target::Action(index)
-                        if request.is_none() && self.search.unassignable_action == Some(index) =>
-                    {
-                        Some(ui::t("This action cannot be assigned a shortcut.").into())
-                    }
-                    _ => None,
-                };
+                let message = unavailable.or_else(|| {
+                    (request.is_none()
+                        && action_index.is_some()
+                        && self.search.unassignable_action == action_index)
+                        .then(|| ui::t("This action cannot be assigned a shortcut."))
+                });
                 footer.child(
                     div().min_w_0().flex_1().overflow_hidden().child(
-                        Label::new(error.as_ref().unwrap_or(&hit.location).clone())
-                            .truncate_start()
-                            .size(LabelSize::Small)
-                            .color(if error.is_some() {
+                        Label::new(
+                            message
+                                .map(SharedString::from)
+                                .unwrap_or_else(|| hit.location.clone()),
+                        )
+                        .truncate_start()
+                        .size(LabelSize::Small)
+                        .color(
+                            if message.is_some() && unavailable.is_none() {
                                 Color::Error
                             } else {
                                 Color::Muted
-                            }),
+                            },
+                        ),
                     ),
                 )
             })
@@ -550,6 +606,7 @@ impl SearchEverywhere {
                             &self.focus_handle(cx),
                         )),
                     true,
+                    None,
                     cx,
                 ),
             );
@@ -567,26 +624,26 @@ impl SearchEverywhere {
                         Button::new("everywhere-keybinding", label)
                             .start_icon(Icon::new(IconName::Keyboard).size(IconSize::Small)),
                         true,
+                        None,
                         cx,
                     ),
                 )
             })
-            .when(action.is_some(), |footer| {
-                footer.child(
-                    self.confirm_button(
-                        hit,
-                        Button::new("everywhere-run", ui::t("Run"))
-                            .start_icon(
-                                Icon::new(IconName::PlayFilled)
-                                    .size(IconSize::Small)
-                                    .color(Color::Accent),
-                            )
-                            .color(Color::Accent),
-                        false,
-                        cx,
-                    ),
-                )
-            })
+            .child(
+                self.confirm_button(
+                    hit,
+                    Button::new("everywhere-run", ui::t("Run"))
+                        .start_icon(
+                            Icon::new(IconName::PlayFilled)
+                                .size(IconSize::Small)
+                                .color(Color::Accent),
+                        )
+                        .color(Color::Accent),
+                    false,
+                    unavailable,
+                    cx,
+                ),
+            )
     }
 }
 
@@ -697,9 +754,9 @@ impl Render for SearchEverywhere {
                             uniform_list(
                                 "everywhere-results",
                                 count,
-                                cx.processor(move |this, range: Range<usize>, _, cx| {
+                                cx.processor(move |this, range: Range<usize>, window, cx| {
                                     range
-                                        .filter_map(|index| this.row(index, compact, cx))
+                                        .filter_map(|index| this.row(index, compact, window, cx))
                                         .collect::<Vec<_>>()
                                 }),
                             )

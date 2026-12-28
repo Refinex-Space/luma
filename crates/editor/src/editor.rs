@@ -2176,7 +2176,15 @@ impl Editor {
                         // once it becomes (re)shared.
                         editor.republish_active_selections(window, cx);
                     }
-                    project::Event::RefreshCodeLens { .. } => {
+                    project::Event::RefreshCodeLens { server_id } => {
+                        if EditorSettings::get_global(cx).code_lens.show_in_menu() {
+                            if let Some(server) = server_id {
+                                editor.code_action_server_removed(*server, cx);
+                            } else {
+                                editor.invalidate_code_actions();
+                                cx.notify();
+                            }
+                        }
                         editor.refresh_code_lenses(None, window, cx);
                     }
                     project::Event::RefreshDocumentColors { .. } => {
@@ -3877,8 +3885,14 @@ impl Editor {
                 && !workspace.has_active_modal(window, cx)
                 && Workspace::for_window(window, cx)
                     .is_none_or(|active| active.entity_id() == cx.entity_id());
-            let editor =
-                cx.new(|cx| Editor::for_multibuffer(excerpt_buffer, Some(project), window, cx));
+            let transaction = excerpt_buffer.read(cx).last_transaction_id(cx);
+            let editor = cx.new(|cx| {
+                let mut result = Editor::for_multibuffer(excerpt_buffer, Some(project), window, cx);
+                if let Some(transaction) = transaction {
+                    result.record_initial_transaction(transaction);
+                }
+                result
+            });
             Self::insert_after_request(&destination, editor.clone(), false, focus, window, cx);
             editor.update(cx, |editor, cx| {
                 editor.highlight_background(

@@ -170,6 +170,11 @@ pub enum ItemBufferKind {
 pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     type Event;
 
+    /// Capture document-specific eligibility before a command UI takes focus.
+    fn action_check(&self, _item: WeakEntity<Self>, _cx: &App) -> Option<crate::ItemActionCheck> {
+        None
+    }
+
     /// Returns the tab contents.
     ///
     /// By default this returns a [`Label`] that displays that text from
@@ -487,6 +492,7 @@ where
 
 pub trait ItemHandle: 'static + Send {
     fn item_focus_handle(&self, cx: &App) -> FocusHandle;
+    fn item_action_check(&self, cx: &App) -> Option<crate::ItemActionCheck>;
     fn subscribe_to_item_events(
         &self,
         window: &mut Window,
@@ -645,6 +651,10 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn item_focus_handle(&self, cx: &App) -> FocusHandle {
         self.read(cx).focus_handle(cx)
+    }
+
+    fn item_action_check(&self, cx: &App) -> Option<crate::ItemActionCheck> {
+        self.read(cx).action_check(self.downgrade(), cx)
     }
 
     fn telemetry_event_text(&self, cx: &App) -> Option<&'static str> {

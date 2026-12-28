@@ -2019,6 +2019,7 @@ fn preselected_candidate<'query>(
 
 #[derive(Clone)]
 pub struct AvailableCodeAction {
+    pub(crate) lens: Option<project::lsp_store::code_lens::CodeLensActionId>,
     pub action: CodeAction,
     pub provider: Rc<dyn CodeActionProvider>,
 }
@@ -2071,6 +2072,7 @@ impl CodeActionContents {
             })
             .chain(self.actions.iter().flat_map(|actions| {
                 actions.iter().map(|available| CodeActionsItem::CodeAction {
+                    lens: available.lens,
                     action: available.action.clone(),
                     provider: available.provider.clone(),
                 })
@@ -2094,6 +2096,7 @@ impl CodeActionContents {
         if let Some(actions) = &self.actions {
             if let Some(available) = actions.get(index) {
                 return Some(CodeActionsItem::CodeAction {
+                    lens: available.lens,
                     action: available.action.clone(),
                     provider: available.provider.clone(),
                 });
@@ -2113,6 +2116,7 @@ impl CodeActionContents {
 pub enum CodeActionsItem {
     Task(TaskSourceKind, ResolvedTask),
     CodeAction {
+        lens: Option<project::lsp_store::code_lens::CodeLensActionId>,
         action: CodeAction,
         provider: Rc<dyn CodeActionProvider>,
     },

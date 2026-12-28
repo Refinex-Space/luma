@@ -4,7 +4,7 @@ use collections::{HashMap, HashSet};
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use gpui::{Entity, MouseButton, SharedString, Task, TaskExt, WeakEntity};
 use itertools::Itertools;
-use language::{BufferId, ClientCommand};
+use language::{Buffer, BufferId, ClientCommand};
 use multi_buffer::{Anchor, BufferOffset, MultiBufferRow, MultiBufferSnapshot, ToPoint as _};
 use project::{
     CodeAction, TaskSourceKind,
@@ -39,6 +39,7 @@ struct CodeLensLine {
 
 #[derive(Clone, Debug)]
 struct CodeLensItem {
+    click_id: Option<CodeLensActionId>,
     title: Option<SharedString>,
     action: CodeAction,
 }
@@ -104,6 +105,7 @@ fn usage_label(count: usize) -> SharedString {
 
 pub(super) fn try_handle_client_command(
     action: &CodeAction,
+    lens_id: Option<CodeLensActionId>,
     editor: &mut Editor,
     workspace: &gpui::Entity<workspace::Workspace>,
     window: &mut Window,
@@ -155,9 +157,15 @@ pub(super) fn try_handle_client_command(
         });
 
     match client_command {
-        Some(ClientCommand::ScheduleTask(task_template)) => {
-            schedule_task(task_template, action, editor, workspace, window, cx)
-        }
+        Some(ClientCommand::ScheduleTask(task_template)) => schedule_task(
+            task_template,
+            action,
+            lens_id,
+            editor,
+            workspace,
+            window,
+            cx,
+        ),
         Some(ClientCommand::ShowLocations) => {
             try_show_references(arguments, action, editor, window, cx)
         }
@@ -177,6 +185,7 @@ fn java_lens_kind(command: &str) -> Option<project::java_project::JavaUsageKind>
 pub(super) fn schedule_task(
     task_template: task::TaskTemplate,
     action: &CodeAction,
+    lens_id: Option<CodeLensActionId>,
     editor: &mut Editor,
     workspace: &gpui::Entity<workspace::Workspace>,
     window: &mut Window,
@@ -195,6 +204,10 @@ pub(super) fn schedule_task(
     };
     let Some(target) = CodeActionTarget::capture(editor, &buffer, cx) else {
         return true;
+    };
+    let target = match lens_id {
+        Some(id) => target.with_lens(id, action),
+        None => target,
     };
     if workspace
         .read(cx)
@@ -274,6 +287,93 @@ fn try_show_references(
 }
 
 impl Editor {
+    pub(super) fn is_code_lens_current(
+        &self,
+        buffer: &Entity<Buffer>,
+        id: CodeLensActionId,
+        cx: &ui::App,
+    ) -> bool {
+        let buffer_id = buffer.read(cx).remote_id();
+        let Some(action) = self
+            .code_lens
+            .as_ref()
+            .and_then(|state| state.actions.get(&buffer_id))
+            .and_then(|actions| actions.get(&id))
+        else {
+            return false;
+        };
+        let Some(project) = self.project.as_ref().map(|project| project.read(cx)) else {
+            return false;
+        };
+        self.lsp_data_enabled()
+            && !project.is_disconnected(cx)
+            && action.resolved
+            && action.lsp_action.command().is_some()
+            && self.buffer.read(cx).buffer(buffer_id).as_ref() == Some(buffer)
+            && project
+                .lsp_store()
+                .read(cx)
+                .is_code_lens_current(buffer, id, action, cx)
+    }
+
+    fn code_lens_for_click(
+        &self,
+        buffer_id: BufferId,
+        id: CodeLensActionId,
+        window: &Window,
+        cx: &ui::App,
+    ) -> Option<(Entity<Buffer>, CodeAction, Anchor)> {
+        let buffer = self.buffer.read(cx).buffer(buffer_id)?;
+        if !self.focus_handle.is_rendered(window)
+            || !self.is_code_lens_current(&buffer, id, cx)
+            || self.workspace().is_some_and(|owner| {
+                workspace::Workspace::for_window(window, cx).is_some_and(|current| current != owner)
+            })
+        {
+            return None;
+        }
+        let action = self.code_lens.as_ref()?.actions.get(&buffer_id)?.get(&id)?;
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let position = snapshot.anchor_in_excerpt(action.range.start)?;
+        if !position.is_valid(&snapshot) {
+            return None;
+        }
+        Some((buffer, action.clone(), position))
+    }
+
+    fn activate_code_lens(
+        &mut self,
+        buffer_id: BufferId,
+        id: CodeLensActionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((buffer, action, position)) = self.code_lens_for_click(buffer_id, id, window, cx)
+        else {
+            return;
+        };
+        let Some(workspace) = self.workspace() else {
+            return;
+        };
+        let project = workspace.read(cx).project().clone();
+        if self.project.as_ref() != Some(&project)
+            || self.read_only(cx)
+            || buffer.read(cx).read_only()
+        {
+            return;
+        }
+        self.change_selections(SelectionEffects::default(), window, cx, |selections| {
+            selections.select_anchor_ranges([position..position]);
+        });
+        if !try_handle_client_command(&action, Some(id), self, &workspace, window, cx) {
+            project
+                .update(cx, |project, cx| {
+                    project.apply_code_action(buffer, action, true, cx)
+                })
+                .detach_and_log_err(cx);
+        }
+    }
+
     pub(super) fn usage_popup(&self) -> Option<AnyElement> {
         let popup = self.code_lens.as_ref()?.popup.clone()?;
         Some(gpui::deferred(popup).with_priority(1).into_any_element())
@@ -344,7 +444,7 @@ impl Editor {
                 }
                 line = line.child(
                     div()
-                        .id(index)
+                        .id(id)
                         .cursor_pointer()
                         .role(gpui::Role::Button)
                         .aria_label(label.clone())
@@ -355,12 +455,8 @@ impl Editor {
                             cx.stop_propagation();
                             if let Some(editor) = editor.upgrade() {
                                 editor.update(cx, |editor, cx| {
-                                    let Some(action) = editor
-                                        .code_lens
-                                        .as_ref()
-                                        .and_then(|state| state.actions.get(&buffer_id))
-                                        .and_then(|actions| actions.get(&id))
-                                        .cloned()
+                                    let Some((_, action, _)) =
+                                        editor.code_lens_for_click(buffer_id, id, window, cx)
                                     else {
                                         return;
                                     };
@@ -488,6 +584,7 @@ impl Editor {
                 all_lenses.push((
                     position,
                     CodeLensItem {
+                        click_id: (action.resolved && title.is_some()).then_some(id),
                         title,
                         action: action.clone(),
                     },
@@ -516,7 +613,7 @@ impl Editor {
 
         for old in old_blocks {
             let row = MultiBufferRow(old.anchor.to_point(snapshot).row);
-            let Some(new_line) = new_lines_by_row.remove(&row) else {
+            let Some(mut new_line) = new_lines_by_row.remove(&row) else {
                 blocks_to_remove.insert(old.block_id);
                 continue;
             };
@@ -538,8 +635,12 @@ impl Editor {
                     .iter()
                     .any(|item| java_lens_action(item).is_some())
             {
-                kept_blocks.push(old);
-                continue;
+                // Keep the previous text while resolving, without keeping its
+                // button or letting it consume a click meant for another lens.
+                new_line.items = old.line.items.clone();
+                for item in &mut new_line.items {
+                    item.click_id = None;
+                }
             }
             if rendered_text_matches(&old.line, &new_line) {
                 kept_blocks.push(old);
@@ -704,6 +805,17 @@ impl Editor {
                 };
                 editor
                     .update(cx, |editor, cx| {
+                        let Some(buffer) = editor.buffer().read(cx).buffer(buffer_id) else {
+                            return;
+                        };
+                        if !lsp_store.read(cx).is_code_lens_current(
+                            &buffer,
+                            resolved_id,
+                            &resolved,
+                            cx,
+                        ) {
+                            return;
+                        }
                         let snapshot = editor.buffer().read(cx).snapshot(cx);
                         let Some(state) = editor.code_lens.as_mut() else {
                             return;
@@ -819,20 +931,9 @@ fn java_lens_action(item: &CodeLensItem) -> Option<project::java_project::JavaUs
 }
 
 fn same_lens_item(previous: &CodeLensItem, current: &CodeLensItem) -> bool {
-    if displayed_title(previous) != displayed_title(current) {
-        return false;
-    }
-    // JDT can replace a declaration without changing its reference count.
-    // A reused renderer would still dispatch its old anchor and server ID.
-    match (java_lens_action(previous), java_lens_action(current)) {
-        (None, None) => true,
-        (old, new) => {
-            old == new
-                && previous.action.server_id == current.action.server_id
-                && previous.action.range == current.action.range
-                && previous.title.is_some() == current.title.is_some()
-        }
-    }
+    previous.click_id == current.click_id
+        && previous.title == current.title
+        && previous.action == current.action
 }
 
 fn rendered_text_matches(a: &CodeLensLine, b: &CodeLensLine) -> bool {
@@ -883,8 +984,7 @@ fn build_code_lens_renderer(line: CodeLensLine, editor: WeakEntity<Editor>) -> R
             .iter()
             .filter_map(|item| {
                 let title = displayed_title(item)?;
-                let action = item.title.is_some().then(|| item.action.clone());
-                Some((title, action))
+                Some((title, item.action.range.start.buffer_id, item.click_id))
             })
             .collect::<Vec<_>>();
         let mut children = Vec::with_capacity((2 * resolved_items.len()).saturating_sub(1));
@@ -896,7 +996,7 @@ fn build_code_lens_renderer(line: CodeLensLine, editor: WeakEntity<Editor>) -> R
             .editor_code_lens_foreground
             .unwrap_or(colors.text_muted);
 
-        for (i, (title, action)) in resolved_items.into_iter().enumerate() {
+        for (i, (title, buffer_id, click_id)) in resolved_items.into_iter().enumerate() {
             if i > 0 {
                 children.push(
                     div()
@@ -910,62 +1010,25 @@ fn build_code_lens_renderer(line: CodeLensLine, editor: WeakEntity<Editor>) -> R
 
             children.push(
                 div()
-                    .id(ElementId::from(i))
+                    .id(click_id.map_or_else(|| ElementId::from(i), ElementId::from))
+                    .debug_selector(move || format!("code-lens-{i}"))
                     .font(font.clone())
                     .text_size(font_size)
                     .text_color(code_lens_color)
                     .child(title.clone())
-                    .when_some(action, |code_lens_div, action| {
-                        let position = line.position;
-                        let editor_handle = editor.clone();
-
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .when_some(click_id, |code_lens_div, id| {
+                        let editor = editor.clone();
                         code_lens_div
                             .cursor_pointer()
                             .hover(|style| style.text_color(cx.app.theme().colors().text))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
-                            })
-                            .on_mouse_down(MouseButton::Right, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click({
-                                move |_event, window, cx| {
-                                    if let Some(editor) = editor_handle.upgrade() {
-                                        editor.update(cx, |editor, cx| {
-                                            editor.change_selections(
-                                                SelectionEffects::default(),
-                                                window,
-                                                cx,
-                                                |s| {
-                                                    s.select_anchor_ranges([position..position]);
-                                                },
-                                            );
-
-                                            let action = action.clone();
-                                            if let Some(workspace) = editor.workspace() {
-                                                if try_handle_client_command(
-                                                    &action, editor, &workspace, window, cx,
-                                                ) {
-                                                    return;
-                                                }
-
-                                                let project = workspace.read(cx).project().clone();
-                                                if let Some(buffer) = editor
-                                                    .buffer()
-                                                    .read(cx)
-                                                    .buffer(action.range.start.buffer_id)
-                                                {
-                                                    project
-                                                        .update(cx, |project, cx| {
-                                                            project.apply_code_action(
-                                                                buffer, action, true, cx,
-                                                            )
-                                                        })
-                                                        .detach_and_log_err(cx);
-                                                }
-                                            }
-                                        });
-                                    }
+                                if let Some(editor) = editor.upgrade() {
+                                    editor.update(cx, |editor, cx| {
+                                        editor.activate_code_lens(buffer_id, id, window, cx);
+                                    });
                                 }
                             })
                     })
@@ -994,7 +1057,7 @@ mod tests {
 
     use collections::HashSet;
     use futures::{FutureExt as _, StreamExt, channel::oneshot};
-    use gpui::{AppContext as _, TestAppContext};
+    use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext};
     use indoc::indoc;
     use language::{Capability, FakeLspAdapter, rust_lang};
     use settings::CodeLens;
@@ -1016,6 +1079,7 @@ mod tests {
     fn java_lens_equal_counts_cannot_reuse_a_different_click_target() {
         let buffer_id = text::BufferId::new(10).expect("buffer id");
         let item = super::CodeLensItem {
+            click_id: None,
             title: Some("3 references".into()),
             action: project::CodeAction {
                 server_id: lsp::LanguageServerId(1),
@@ -1038,6 +1102,45 @@ mod tests {
     }
 
     #[test]
+    fn same_title_cannot_reuse_a_different_lens_command() {
+        let buffer_id = text::BufferId::new(10).expect("buffer id");
+        let item = super::CodeLensItem {
+            click_id: None,
+            title: Some("Run".into()),
+            action: project::CodeAction {
+                server_id: lsp::LanguageServerId(1),
+                range: text::Anchor::min_min_range_for_buffer(buffer_id),
+                resolved: true,
+                lsp_action: project::LspAction::CodeLens(lsp::CodeLens {
+                    range: Default::default(),
+                    command: Some(lsp::Command {
+                        title: "Run".into(),
+                        command: "run".into(),
+                        arguments: Some(vec![serde_json::json!({"target": 1})]),
+                    }),
+                    data: None,
+                }),
+            },
+        };
+        assert!(super::same_lens_item(&item, &item));
+        for change in ["arguments", "command", "server", "range", "resolved"] {
+            let mut next = item.clone();
+            let project::LspAction::CodeLens(lens) = &mut next.action.lsp_action else {
+                unreachable!()
+            };
+            let command = lens.command.as_mut().expect("command");
+            match change {
+                "arguments" => command.arguments = Some(vec![serde_json::json!({"target": 2})]),
+                "command" => command.command = "debug".into(),
+                "server" => next.action.server_id = lsp::LanguageServerId(2),
+                "range" => next.action.range = text::Anchor::min_max_range_for_buffer(buffer_id),
+                _ => next.action.resolved = false,
+            }
+            assert!(!super::same_lens_item(&item, &next), "{change}");
+        }
+    }
+
+    #[test]
     fn java_lens_commands_match_jdt_protocol_only() {
         use project::java_project::JavaUsageKind;
         assert_eq!(
@@ -1053,6 +1156,341 @@ mod tests {
             super::java_lens_kind("java.project.resolveSourceAttachment"),
             None
         );
+    }
+
+    fn run_lens(column: u32, target: &str) -> lsp::CodeLens {
+        lsp::CodeLens {
+            range: lsp::Range::new(lsp::Position::new(0, column), lsp::Position::new(0, 19)),
+            command: Some(lsp::Command {
+                title: "Run".into(),
+                command: "run".into(),
+                arguments: Some(vec![serde_json::json!(target)]),
+            }),
+            data: None,
+        }
+    }
+
+    async fn refresh_lenses(cx: &mut EditorLspTestContext) {
+        cx.lsp
+            .request::<lsp::request::CodeLensRefresh>((), lsp::DEFAULT_LSP_REQUEST_TIMEOUT)
+            .await
+            .into_response()
+            .expect("refresh lenses");
+        cx.executor()
+            .advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT * 2);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn same_title_click_uses_only_the_live_lens_at_its_own_anchor(cx: &mut TestAppContext) {
+        use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+        init_test(cx, |_| {});
+        update_test_editor_settings(cx, &|settings| settings.code_lens = Some(CodeLens::On));
+        let mut cx = EditorLspTestContext::new_typescript(
+            lsp::ServerCapabilities {
+                code_lens_provider: Some(lsp::CodeLensOptions {
+                    resolve_provider: Some(true),
+                }),
+                execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                    commands: vec!["run".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        let (store, tree, trust) = cx.editor(|editor, _, cx| {
+            trusted_worktrees::init(Default::default(), cx);
+            let store = editor.project().expect("project").read(cx).worktree_store();
+            let tree = editor.code_action_worktree(cx).expect("tree");
+            let trust = TrustedWorktrees::try_get_global(cx).expect("trust");
+            trust.update(cx, |trust, cx| {
+                trust.trust(
+                    &store,
+                    [PathTrust::Worktree(tree)].into_iter().collect(),
+                    cx,
+                );
+            });
+            (store, tree, trust)
+        });
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        cx.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+            let commands = commands.clone();
+            move |_, params, _| {
+                commands.lock().expect("commands").push(params.arguments);
+                async { Ok(None) }
+            }
+        });
+        let lenses = Arc::new(Mutex::new(vec![run_lens(0, "first"), run_lens(9, "old")]));
+        let mut requests = cx.set_request_handler::<lsp::request::CodeLensRequest, _, _>({
+            let lenses = lenses.clone();
+            move |_, _, _| {
+                let response = lenses.lock().expect("lenses").clone();
+                async move { Ok(Some(response)) }
+            }
+        });
+        let (finish, pending) = oneshot::channel();
+        let pending = pending.shared();
+        cx.set_request_handler::<lsp::request::CodeLensResolve, _, _>(move |_, lens, _| {
+            let pending = pending.clone();
+            async move {
+                pending.await.expect("resolve lens");
+                Ok(lsp::CodeLens {
+                    command: run_lens(9, "resolved").command,
+                    ..lens
+                })
+            }
+        });
+        let initial = "function hello() {}\nˇfunction world() {}";
+        cx.set_state(initial);
+        assert!(requests.next().await.is_some());
+        cx.run_until_parked();
+        let second = cx
+            .debug_bounds("code-lens-1")
+            .expect("second lens")
+            .center();
+        cx.simulate_mouse_down(second, MouseButton::Left, Modifiers::none());
+        *lenses.lock().expect("lenses") = vec![run_lens(0, "first"), run_lens(9, "new")];
+        refresh_lenses(&mut cx).await;
+        cx.simulate_mouse_up(second, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.assert_editor_state(initial);
+        assert!(commands.lock().expect("commands").is_empty());
+
+        cx.simulate_click(second, Modifiers::none());
+        cx.run_until_parked();
+        cx.assert_editor_state("function ˇhello() {}\nfunction world() {}");
+        assert_eq!(
+            *commands.lock().expect("commands"),
+            [vec![serde_json::json!("new")]]
+        );
+
+        let elsewhere = "function hello() {}\nfunction ˇworld() {}";
+        cx.update_editor(|editor, window, cx| {
+            editor.move_down(&zed_actions::editor::MoveDown, window, cx)
+        });
+        cx.assert_editor_state(elsewhere);
+        let mut pending = run_lens(9, "pending");
+        pending.command = None;
+        *lenses.lock().expect("lenses") = vec![pending];
+        refresh_lenses(&mut cx).await;
+        let placeholder = cx
+            .debug_bounds("code-lens-0")
+            .expect("retained title")
+            .center();
+        cx.editor(|editor, _, cx| {
+            assert!(code_lens_assertion_text(editor, cx).contains("Run | Run"));
+            let state = editor.code_lens.as_ref().expect("state");
+            assert!(
+                state
+                    .blocks
+                    .values()
+                    .flatten()
+                    .flat_map(|block| &block.line.items)
+                    .all(|item| item.click_id.is_none())
+            );
+        });
+        cx.simulate_click(placeholder, Modifiers::none());
+        cx.run_until_parked();
+        cx.assert_editor_state(elsewhere);
+        assert_eq!(commands.lock().expect("commands").len(), 1);
+        finish.send(()).expect("resolve");
+        cx.run_until_parked();
+        cx.simulate_click(placeholder, Modifiers::none());
+        cx.run_until_parked();
+        cx.assert_editor_state("function ˇhello() {}\nfunction world() {}");
+        assert_eq!(
+            *commands.lock().expect("commands"),
+            [
+                vec![serde_json::json!("new")],
+                vec![serde_json::json!("resolved")]
+            ]
+        );
+
+        cx.update_editor(|editor, window, cx| {
+            editor.move_down(&zed_actions::editor::MoveDown, window, cx)
+        });
+        cx.assert_editor_state(elsewhere);
+        cx.update_editor(|editor, window, cx| {
+            let buffer = editor.buffer().read(cx).as_singleton().expect("buffer");
+            let buffer_id = buffer.read(cx).remote_id();
+            let id = *editor
+                .code_lens
+                .as_ref()
+                .expect("state")
+                .actions
+                .get(&buffer_id)
+                .expect("lenses")
+                .keys()
+                .next()
+                .expect("action");
+            assert!(editor.is_code_lens_current(&buffer, id, cx));
+            trust.update(cx, |trust, cx| {
+                let paths = || [PathTrust::Worktree(tree)].into_iter().collect();
+                trust.restrict(store.downgrade(), paths(), cx);
+                trust.trust(&store, paths(), cx);
+            });
+            editor.activate_code_lens(buffer_id, id, window, cx);
+        });
+        cx.run_until_parked();
+        cx.assert_editor_state(elsewhere);
+        assert_eq!(commands.lock().expect("commands").len(), 2);
+    }
+
+    #[gpui::test]
+    async fn late_resolve_cannot_write_the_next_document_versions_cache(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        update_test_editor_settings(cx, &|settings| settings.code_lens = Some(CodeLens::On));
+        let mut cx = EditorLspTestContext::new_typescript(
+            lsp::ServerCapabilities {
+                code_lens_provider: Some(lsp::CodeLensOptions {
+                    resolve_provider: Some(true),
+                }),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        let mut requests =
+            cx.set_request_handler::<lsp::request::CodeLensRequest, _, _>(|_, _, _| async {
+                Ok(Some(vec![lsp::CodeLens {
+                    command: None,
+                    ..run_lens(0, "pending")
+                }]))
+            });
+        let (finish_old, old) = oneshot::channel();
+        let (finish_new, new) = oneshot::channel();
+        let mut waits = [("old", old), ("new", new)].into_iter();
+        cx.set_request_handler::<lsp::request::CodeLensResolve, _, _>(move |_, lens, _| {
+            let (target, ready) = waits.next().expect("one resolve per version");
+            async move {
+                ready.await.expect("resolve");
+                Ok(lsp::CodeLens {
+                    command: run_lens(0, target).command,
+                    ..lens
+                })
+            }
+        });
+        cx.set_state("function hello() {}ˇ");
+        assert!(requests.next().await.is_some());
+        cx.run_until_parked();
+        let retained_resolve = cx.editor(|editor, _, cx| {
+            let buffer = editor.buffer().read(cx).as_singleton().expect("buffer");
+            let actions = editor
+                .code_lens
+                .as_ref()
+                .expect("state")
+                .actions
+                .get(&buffer.read(cx).remote_id())
+                .expect("lenses");
+            let (&id, action) = actions.iter().next().expect("action");
+            editor
+                .project()
+                .expect("project")
+                .read(cx)
+                .lsp_store()
+                .update(cx, |store, cx| {
+                    store.resolve_code_lens(&buffer, action.server_id, id, cx)
+                })
+        });
+        cx.update_editor(|editor, window, cx| editor.handle_input(" ", window, cx));
+        cx.executor()
+            .advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT * 2);
+        assert!(requests.next().await.is_some());
+        cx.run_until_parked();
+        finish_old.send(()).expect("old resolve");
+        assert!(retained_resolve.await.is_none());
+        finish_new.send(()).expect("current resolve");
+        cx.run_until_parked();
+        cx.editor(|editor, _, _| {
+            let action = editor
+                .code_lens
+                .as_ref()
+                .expect("state")
+                .actions
+                .values()
+                .flat_map(|actions| actions.values())
+                .next()
+                .expect("new lens");
+            assert_eq!(
+                action.lsp_action.command(),
+                run_lens(0, "new").command.as_ref()
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn restarted_lens_server_invalidates_a_retained_click_before_refetch(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, |_| {});
+        update_test_editor_settings(cx, &|settings| settings.code_lens = Some(CodeLens::On));
+        let mut cx = EditorLspTestContext::new_typescript(
+            lsp::ServerCapabilities {
+                code_lens_provider: Some(lsp::CodeLensOptions {
+                    resolve_provider: None,
+                }),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        let mut requests =
+            cx.set_request_handler::<lsp::request::CodeLensRequest, _, _>(|_, _, _| async {
+                Ok(Some(vec![run_lens(9, "old")]))
+            });
+        let initial = "function hello() {}\nˇfunction world() {}";
+        cx.set_state(initial);
+        assert!(requests.next().await.is_some());
+        cx.run_until_parked();
+        let (buffer, id, server, mut replacements) = cx.editor(|editor, _, cx| {
+            let buffer = editor.buffer().read(cx).as_singleton().expect("buffer");
+            let actions = editor
+                .code_lens
+                .as_ref()
+                .expect("state")
+                .actions
+                .get(&buffer.read(cx).remote_id())
+                .expect("lenses");
+            let (&id, action) = actions.iter().next().expect("lens");
+            assert!(editor.is_code_lens_current(&buffer, id, cx));
+            let replacements = editor
+                .project()
+                .expect("project")
+                .update(cx, |project, cx| {
+                    let server = project
+                        .lsp_store()
+                        .read(cx)
+                        .language_server_for_id(action.server_id)
+                        .expect("server");
+                    let replacements = project.languages().register_fake_lsp_server(
+                        server.name(),
+                        server.capabilities(),
+                        None,
+                    );
+                    project.restart_language_servers_for_buffers(
+                        vec![buffer.clone()],
+                        Default::default(),
+                        cx,
+                    );
+                    replacements
+                });
+            (buffer, id, action.server_id, replacements)
+        });
+        cx.run_until_parked();
+        cx.lsp = replacements
+            .next()
+            .now_or_never()
+            .flatten()
+            .expect("new server");
+        assert_ne!(cx.lsp.server.server_id(), server);
+        cx.update_editor(|editor, window, cx| {
+            assert!(!editor.is_code_lens_current(&buffer, id, cx));
+            editor.activate_code_lens(buffer.read(cx).remote_id(), id, window, cx);
+        });
+        cx.run_until_parked();
+        cx.assert_editor_state(initial);
     }
 
     #[gpui::test]
@@ -1339,7 +1777,7 @@ mod tests {
         );
         cx.run_until_parked();
 
-        let initial_block_ids = cx.editor(|editor, _, cx| {
+        let (initial_block_ids, initial_action_id) = cx.editor(|editor, _, cx| {
             assert_eq!(
                 code_lens_assertion_text(editor, cx),
                 indoc! {r#"
@@ -1348,7 +1786,16 @@ mod tests {
                 "#},
                 "initial fetch should render the server title"
             );
-            editor
+            let action_id = *editor
+                .code_lens
+                .as_ref()
+                .expect("code lens")
+                .actions
+                .values()
+                .flat_map(|actions| actions.keys())
+                .next()
+                .expect("initial action");
+            let block_ids = editor
                 .code_lens
                 .as_ref()
                 .map(|s| {
@@ -1358,7 +1805,8 @@ mod tests {
                         .map(|b| b.block_id)
                         .collect::<HashSet<_>>()
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            (block_ids, action_id)
         });
 
         cx.update_editor(|editor, window, cx| {
@@ -1374,6 +1822,16 @@ mod tests {
         cx.run_until_parked();
 
         let refreshed_block_ids = cx.editor(|editor, _, cx| {
+            assert!(
+                editor
+                    .code_lens
+                    .as_ref()
+                    .expect("code lens")
+                    .actions
+                    .values()
+                    .all(|actions| !actions.contains_key(&initial_action_id)),
+                "Refreshing a changed document must not reuse an old resolve or click ID"
+            );
             assert_eq!(
                 code_lens_assertion_text(editor, cx),
                 indoc! {r#"

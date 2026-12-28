@@ -30,7 +30,7 @@ use ui::{
     ButtonLike, HighlightedLabel, KeyBinding, ListItem, ListItemSpacing, Tooltip, prelude::*,
 };
 use util::ResultExt;
-use workspace::{ModalView, Workspace, WorkspaceSettings};
+use workspace::{ActionContext, ModalView, Workspace, WorkspaceSettings};
 use zed_actions::{ChangeKeybinding, OpenZedUrl, command_palette::Toggle};
 
 actions!(command_palette, [RemoveSelected]);
@@ -100,18 +100,19 @@ impl CommandPalette {
             return;
         }
 
-        let Some(previous_focus_handle) = window.focused(cx) else {
+        let Some(focus) = window.focused(cx) else {
             return;
         };
 
+        let action_context = workspace.capture_action_context(&focus, window, cx);
         let entity = cx.weak_entity();
         workspace.toggle_modal(window, cx, move |window, cx| {
-            CommandPalette::new(previous_focus_handle, query, entity, window, cx)
+            CommandPalette::new(action_context, query, entity, window, cx)
         });
     }
 
     fn new(
-        previous_focus_handle: FocusHandle,
+        action_context: ActionContext,
         query: &str,
         entity: WeakEntity<Workspace>,
         window: &mut Window,
@@ -148,13 +149,8 @@ impl CommandPalette {
             })
             .collect();
 
-        let delegate = CommandPaletteDelegate::new(
-            cx.entity().downgrade(),
-            entity,
-            commands,
-            previous_focus_handle,
-            window.context_stack(),
-        );
+        let delegate =
+            CommandPaletteDelegate::new(cx.entity().downgrade(), entity, commands, action_context);
 
         let picker = cx.new(|cx| {
             // One-shot action; there's nothing to reopen.
@@ -217,8 +213,7 @@ pub struct CommandPaletteDelegate {
     commands: Vec<Command>,
     matches: Vec<StringMatch>,
     selected_ix: usize,
-    previous_focus_handle: FocusHandle,
-    original_contexts: Vec<gpui::KeyContext>,
+    action_context: ActionContext,
     picker_focus: Option<FocusHandle>,
     match_generation: usize,
     pending_confirmation: Option<usize>,
@@ -272,9 +267,40 @@ struct Command {
 }
 
 impl Command {
-    fn is_available(&self, focus: &FocusHandle, window: &Window, cx: &App) -> bool {
+    fn is_current(&self, context: &ActionContext, window: &Window, cx: &App) -> bool {
         action_visible(&*self.action, self.allow_hidden, cx)
-            && window.is_action_available_in(&*self.action, focus, cx)
+            && context.is_current(&*self.action, window, cx)
+    }
+
+    fn unavailable_reason(
+        &self,
+        context: &ActionContext,
+        window: &Window,
+        cx: &App,
+    ) -> Option<&'static str> {
+        if !action_visible(&*self.action, self.allow_hidden, cx) {
+            return Some(ui::t("This action is no longer available"));
+        }
+        context.unavailable_reason(&*self.action, window, cx)
+    }
+
+    fn keybinding_request(
+        &self,
+        context: &ActionContext,
+        window: &Window,
+        cx: &App,
+    ) -> Option<ChangeKeybinding> {
+        // A read-only editor can still identify a shortcut even if it cannot run the action.
+        if !self.is_current(context, window, cx) {
+            return None;
+        }
+        ChangeKeybinding::for_action(
+            &*self.action,
+            &context.focus,
+            &context.key_contexts,
+            window,
+            cx,
+        )
     }
 }
 
@@ -300,15 +326,6 @@ impl QueryHistory {
                 .into_iter()
                 .collect()
         })
-    }
-
-    fn add(&mut self, query: String, cx: &App) {
-        if let Some(pos) = self.history(cx).iter().position(|h| h == &query) {
-            self.history(cx).remove(pos);
-        }
-        self.history(cx).push_back(query);
-        self.cursor = None;
-        self.prefix = None;
     }
 
     fn validate_cursor(&mut self, current_query: &str, cx: &App) -> Option<usize> {
@@ -386,8 +403,7 @@ impl CommandPaletteDelegate {
         command_palette: WeakEntity<CommandPalette>,
         workspace: WeakEntity<Workspace>,
         commands: Vec<Command>,
-        previous_focus_handle: FocusHandle,
-        original_contexts: Vec<gpui::KeyContext>,
+        action_context: ActionContext,
     ) -> Self {
         Self {
             command_palette,
@@ -396,8 +412,7 @@ impl CommandPaletteDelegate {
             matches: Vec::new(),
             commands,
             selected_ix: 0,
-            previous_focus_handle,
-            original_contexts,
+            action_context,
             picker_focus: None,
             match_generation: 0,
             pending_confirmation: None,
@@ -820,46 +835,42 @@ impl PickerDelegate for CommandPaletteDelegate {
             }
             return;
         };
-        let focus = self.previous_focus_handle.clone();
-        if !command.is_available(&focus, window, cx) {
-            cx.notify();
-            return;
-        }
+        let context = &self.action_context;
         let request = if secondary {
-            let Some(request) = ChangeKeybinding::for_action(
-                &*command.action,
-                &focus,
-                &self.original_contexts,
-                window,
-                cx,
-            ) else {
+            let Some(request) = command.keybinding_request(context, window, cx) else {
                 self.show_keybinding_error = true;
                 cx.notify();
                 return;
             };
             Some(request)
         } else {
+            if command.unavailable_reason(context, window, cx).is_some() {
+                cx.notify();
+                return;
+            }
             None
         };
+        let context = context.clone();
         let command = command.clone();
         self.matches.clear();
         self.commands.clear();
         let latest_query = std::mem::take(&mut self.latest_query);
-        if !secondary && !latest_query.is_empty() {
-            self.query_history.add(latest_query.clone(), cx);
-            self.query_history.reset_cursor();
-        }
 
-        focus.focus(window, cx);
+        context.focus.focus(window, cx);
         self.dismissed(window, cx);
         // Wait for dismissal before opening another modal. Dispatching on the handle avoids
         // falling back to the window root if the original editor has since disappeared.
         window.defer(cx, move |window, cx| {
-            if !focus.is_focused(window) || !command.is_available(&focus, window, cx) {
+            if !context.focus.is_focused(window) {
                 return;
             }
             if let Some(request) = request {
-                request.dispatch_if_current(&*command.action, &focus, window, cx);
+                if command.is_current(&context, window, cx) {
+                    request.dispatch_if_current(&*command.action, &context.focus, window, cx);
+                }
+                return;
+            }
+            if command.unavailable_reason(&context, window, cx).is_some() {
                 return;
             }
             telemetry::event!(
@@ -873,7 +884,7 @@ impl PickerDelegate for CommandPaletteDelegate {
                     .await
             })
             .detach_and_log_err(cx);
-            focus.dispatch_action(&*command.action, window, cx);
+            context.focus.dispatch_action(&*command.action, window, cx);
         });
     }
 
@@ -881,28 +892,47 @@ impl PickerDelegate for CommandPaletteDelegate {
         &self,
         ix: usize,
         selected: bool,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
         let matching_command = self.matches.get(ix)?;
         let command = self.commands.get(matching_command.candidate_id)?;
-        // KeyBinding::for_action_in falls back to the palette's own bindings.
+        // UniformList renders rows in prepaint, when GPUI may have moved the
+        // cached editor's listeners out of the previous dispatch tree.
+        let reason = if action_visible(&*command.action, command.allow_hidden, cx) {
+            self.action_context
+                .presentation_reason(&*command.action, window, cx)
+        } else {
+            Some(ui::t("This action is no longer available"))
+        };
         let binding = ChangeKeybinding::effective_binding(
             &*command.action,
-            &self.original_contexts,
+            &self.action_context.key_contexts,
             cx,
         )
         .map(|binding| {
             KeyBinding::from_keystrokes(binding.keystrokes().into(), KeyBinding::is_vim_mode(cx))
+                .disabled(reason.is_some())
         });
+        let shortcut = binding
+            .as_ref()
+            .and_then(|binding| binding.keyboard_shortcut_text(window, cx));
 
         Some(
             ListItem::new(ix)
                 .inset(true)
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)
+                .when_some(reason, |item, reason| item.tooltip(Tooltip::text(reason)))
                 .child(
                     h_flex()
+                        .id(("command-palette-row", ix))
+                        .role(gpui::Role::ListBoxOption)
+                        .aria_label(matching_command.string.clone())
+                        .aria_selected(selected)
+                        .when(selected, |row| row.aria_active_descendant())
+                        .when_some(reason, |row, reason| row.aria_description(reason))
+                        .when_some(shortcut, |row, shortcut| row.aria_keyshortcuts(shortcut))
                         .w_full()
                         .py_px()
                         .justify_between()
@@ -912,8 +942,26 @@ impl PickerDelegate for CommandPaletteDelegate {
                                 matching_command.string.clone(),
                                 matching_command.positions.clone(),
                             )
+                            .when(reason.is_some(), |label| label.color(Color::Disabled))
+                            .flex_1()
                             .truncate(),
                         )
+                        .when_some(reason, |row, reason| {
+                            row.child(
+                                div()
+                                    .debug_selector(move || {
+                                        format!("command-palette-unavailable-{ix}")
+                                    })
+                                    .min_w_0()
+                                    .max_w(relative(0.45))
+                                    .child(
+                                        Label::new(reason)
+                                            .color(Color::Muted)
+                                            .size(LabelSize::Small)
+                                            .truncate(),
+                                    ),
+                            )
+                        })
                         .child(h_flex().flex_shrink_0().gap_2().children(binding).when(
                             command.usage.is_some(),
                             |this| {
@@ -935,39 +983,37 @@ impl PickerDelegate for CommandPaletteDelegate {
     ) -> Option<AnyElement> {
         let command = self.selected_command()?;
         let picker_focus = self.picker_focus.as_ref()?;
-        let footer = h_flex()
-            .w_full()
-            .p_1p5()
-            .gap_1()
-            .justify_end()
-            .border_t_1()
-            .border_color(cx.theme().colors().border_variant);
-        if !command.is_available(&self.previous_focus_handle, window, cx) {
-            return Some(
-                footer
-                    .child(
-                        Label::new(ui::t("This action is no longer available")).color(Color::Muted),
-                    )
-                    .into_any(),
-            );
-        }
-        let request = ChangeKeybinding::for_action(
-            &*command.action,
-            &self.previous_focus_handle,
-            &self.original_contexts,
-            window,
-            cx,
-        );
+        let reason = command.unavailable_reason(&self.action_context, window, cx);
+        let request = command.keybinding_request(&self.action_context, window, cx);
+        let message = reason.or_else(|| {
+            (self.show_keybinding_error && request.is_none())
+                .then(|| ui::t("This action cannot be assigned a shortcut."))
+        });
         let shortcut = |action: &dyn Action| {
             KeyBinding::for_action_in(action, picker_focus, cx).size(rems_from_px(12_f32))
         };
         Some(
-            footer
-                .when(self.show_keybinding_error && request.is_none(), |footer| {
+            h_flex()
+                .w_full()
+                .p_1p5()
+                .gap_1()
+                .justify_end()
+                .border_t_1()
+                .border_color(cx.theme().colors().border_variant)
+                .when_some(message, |footer, message| {
                     footer.child(
-                        Label::new(ui::t("This action cannot be assigned a shortcut."))
-                            .color(Color::Muted)
-                            .size(LabelSize::Small),
+                        div()
+                            .id("command-palette-reason")
+                            .debug_selector(|| "command-palette-reason".to_owned())
+                            .min_w_0()
+                            .flex_1()
+                            .tooltip(Tooltip::text(message))
+                            .child(
+                                Label::new(message)
+                                    .color(Color::Muted)
+                                    .size(LabelSize::Small)
+                                    .truncate(),
+                            ),
                     )
                 })
                 .when_some(request, |footer, request| {
@@ -988,7 +1034,9 @@ impl PickerDelegate for CommandPaletteDelegate {
                 .child(
                     Button::new("run-action", ui::t("Run"))
                         .start_icon(Icon::new(IconName::PlayFilled).size(IconSize::Small))
-                        .key_binding(shortcut(&menu::Confirm))
+                        .key_binding(shortcut(&menu::Confirm).disabled(reason.is_some()))
+                        .disabled(reason.is_some())
+                        .when_some(reason, |button, reason| button.aria_description(reason))
                         .on_click(cx.listener(|picker, _, window, cx| {
                             picker.delegate.confirm(false, window, cx);
                         })),
@@ -1758,6 +1806,29 @@ mod tests {
         cx.simulate_click(button.center(), gpui::Modifiers::none());
         executions.read_with(cx, |executions, _| assert_eq!(*executions, 1));
         requests.read_with(cx, |requests, _| assert_eq!(requests.len(), 2));
+        assert_eq!(
+            db.list_recent_queries().expect("persistent history"),
+            ["luma: open settings"]
+        );
+        // The old Run button now sits over a result in the taller unfiltered list.
+        // Moving off the list keeps Up at its history boundary.
+        cx.simulate_mouse_move(gpui::point(px(0.), px(0.)), None, gpui::Modifiers::none());
+        cx.dispatch_action(Toggle);
+        let reopened = workspace.read_with(cx, |workspace, cx| {
+            let palette = workspace
+                .active_modal::<CommandPalette>(cx)
+                .expect("reopened palette");
+            palette.read(cx).picker.clone()
+        });
+        reopened.read_with(cx, |picker, cx| {
+            assert_eq!(picker.delegate.selected_index(), 0);
+            assert!(picker.query(cx).is_empty());
+        });
+        cx.dispatch_action(menu::SelectPrevious);
+        reopened.read_with(cx, |picker, cx| {
+            assert_eq!(picker.query(cx), "luma: open settings");
+        });
+        cx.dispatch_action(menu::Cancel);
 
         for secondary in [false, true] {
             let picker = open_palette_with_history(&workspace, &[], cx);
@@ -1774,6 +1845,228 @@ mod tests {
             });
             cx.update(|_, cx| CommandPaletteFilter::global_mut(cx).show_namespace("zed"));
         }
+    }
+
+    async fn setup_command_editor(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, Entity<Editor>, &mut VisualTestContext) {
+        let app_state = init_test(cx);
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            cx.bind_keys([gpui::KeyBinding::new(
+                "f9",
+                menu::SecondaryConfirm,
+                Some("CommandPalette > Picker > Editor"),
+            )]);
+        });
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+        cx.simulate_keystrokes("cmd-n");
+        cx.simulate_input("before");
+        let editor = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item_as::<Editor>(cx)
+                .expect("original editor")
+        });
+        (workspace, editor, cx)
+    }
+
+    #[gpui::test]
+    async fn test_command_palette_rejects_replaced_text_under_the_same_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, editor, cx) = setup_command_editor(cx).await;
+        let requests = capture_keybindings(&workspace, cx);
+        let focus = cx.update(|window, cx| window.focused(cx).expect("original focus"));
+        cx.simulate_keystrokes("cmd-shift-p");
+        cx.simulate_input("editor: select all");
+        let picker = workspace.read_with(cx, |workspace, cx| {
+            let palette = workspace
+                .active_modal::<CommandPalette>(cx)
+                .expect("palette");
+            palette.read(cx).picker.clone()
+        });
+        picker.read_with(cx, |picker, _| {
+            let command = picker.delegate.selected_command().expect("select all");
+            assert_eq!(command.action.name(), "editor::SelectAll");
+        });
+        assert!(cx.debug_bounds("command-palette-unavailable-0").is_none());
+        assert!(cx.debug_bounds("command-palette-reason").is_none());
+        assert!(cx.debug_bounds("KEY_BINDING-f9").is_some());
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("replacement", window, cx);
+        });
+        cx.run_until_parked();
+        let selection = editor.update_in(cx, |editor, window, cx| {
+            assert_eq!(editor.focus_handle(cx), focus);
+            assert!(window.is_action_available_in(&editor::actions::SelectAll, &focus, cx));
+            editor
+                .selections
+                .last::<Point>(&editor.display_snapshot(cx))
+                .range()
+        });
+        assert!(selection.is_empty());
+        assert!(cx.debug_bounds("command-palette-unavailable-0").is_some());
+        assert!(cx.debug_bounds("command-palette-reason").is_some());
+        assert!(cx.debug_bounds("KEY_BINDING-f9").is_none());
+        cx.simulate_keystrokes("enter");
+        editor.update(cx, |editor, cx| {
+            assert_eq!(
+                editor
+                    .selections
+                    .last::<Point>(&editor.display_snapshot(cx))
+                    .range(),
+                selection,
+                "an old command must not select the replacement text"
+            );
+        });
+        cx.simulate_keystrokes("f9");
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<CommandPalette>(cx).is_some());
+            assert!(requests.read(cx).is_empty());
+            assert!(
+                CommandPaletteDB::global(cx)
+                    .list_commands_used()
+                    .expect("history")
+                    .is_empty()
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_command_palette_rechecks_editor_before_deferred_dispatch(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, editor, cx) = setup_command_editor(cx).await;
+        let requests = capture_keybindings(&workspace, cx);
+        for (secondary, text) in [(false, "changed"), (true, "changed again")] {
+            let picker = open_palette_with_history(&workspace, &[], cx);
+            cx.simulate_input("editor: select all");
+            picker.update_in(cx, |picker, window, cx| {
+                picker.delegate.confirm(secondary, window, cx);
+                assert!(editor.focus_handle(cx).is_focused(window));
+                editor.update(cx, |editor, cx| editor.set_text(text, window, cx));
+            });
+            cx.run_until_parked();
+            editor.update(cx, |editor, cx| {
+                assert!(
+                    editor
+                        .selections
+                        .last::<Point>(&editor.display_snapshot(cx))
+                        .range()
+                        .is_empty()
+                );
+            });
+            workspace.read_with(cx, |workspace, cx| {
+                assert!(workspace.active_modal::<CommandPalette>(cx).is_none());
+                assert!(requests.read(cx).is_empty());
+                assert!(
+                    picker
+                        .read(cx)
+                        .delegate
+                        .query_history
+                        .history
+                        .as_ref()
+                        .is_some_and(VecDeque::is_empty)
+                );
+                assert!(
+                    CommandPaletteDB::global(cx)
+                        .list_commands_used()
+                        .expect("history")
+                        .is_empty()
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_command_palette_read_only_action_keeps_its_shortcut(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_command_editor(cx).await;
+        let requests = capture_keybindings(&workspace, cx);
+        editor.update(cx, |editor, cx| {
+            editor.set_read_only(true);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "f11",
+                editor::actions::ToggleCodeActions::default(),
+                Some("Editor"),
+            )]);
+            cx.notify();
+        });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-shift-p");
+        cx.simulate_input("editor: toggle code actions");
+        let row = cx
+            .debug_bounds("command-palette-unavailable-0")
+            .expect("disabled action");
+        assert!(cx.debug_bounds("command-palette-reason").is_some());
+        assert!(cx.debug_bounds("KEY_BINDING-f11").is_some());
+        assert!(cx.debug_bounds("KEY_BINDING-f9").is_some());
+        cx.update(|window, cx| {
+            #[derive(serde::Deserialize)]
+            struct Tree {
+                nodes: HashMap<String, Node>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Node {
+                aria: Attributes,
+            }
+            #[derive(serde::Deserialize)]
+            struct Attributes {
+                role: String,
+                label: Option<String>,
+                description: Option<String>,
+            }
+            let reason = ui::t("This tab is read-only");
+            let palette = workspace
+                .read(cx)
+                .active_modal::<CommandPalette>(cx)
+                .expect("palette");
+            let delegate = &palette.read(cx).picker.read(cx).delegate;
+            let command = delegate.selected_command().expect("code actions");
+            assert_eq!(command.action.name(), "editor::ToggleCodeActions");
+            assert_eq!(
+                command.unavailable_reason(&delegate.action_context, window, cx),
+                Some(reason)
+            );
+            let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+            let tree: Tree = settings::parse_json_with_comments(&tree).expect("valid tree");
+            for (role, label) in [
+                ("ListBoxOption", command.display_name.as_ref()),
+                ("Button", ui::t("Run")),
+            ] {
+                let node = tree
+                    .nodes
+                    .values()
+                    .find(|node| {
+                        node.aria.role == role && node.aria.label.as_deref() == Some(label)
+                    })
+                    .expect("action row and Run button");
+                assert_eq!(node.aria.description.as_deref(), Some(reason), "{role}");
+            }
+        });
+        cx.simulate_click(row.center(), gpui::Modifiers::none());
+        cx.simulate_keystrokes("enter");
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<CommandPalette>(cx).is_some());
+            assert!(requests.read(cx).is_empty());
+        });
+        cx.simulate_keystrokes("f9");
+        requests.read_with(cx, |requests, cx| {
+            assert_eq!(requests.len(), 1);
+            let request = requests.first().expect("rebind disabled action");
+            assert_eq!(request.action, "editor::ToggleCodeActions");
+            let binding = request.binding.as_ref().expect("original editor shortcut");
+            assert_eq!(binding.context.as_deref(), Some("Editor"));
+            assert!(
+                CommandPaletteDB::global(cx)
+                    .list_commands_used()
+                    .expect("history")
+                    .is_empty()
+            );
+        });
     }
 
     #[gpui::test]
@@ -1829,7 +2122,7 @@ mod tests {
             delegate.confirm(true, window, cx);
             delegate.confirm(false, window, cx);
             delegate.selected_ix = 0;
-            delegate.previous_focus_handle = cx.focus_handle();
+            delegate.action_context.focus = cx.focus_handle();
             delegate.confirm(true, window, cx);
             delegate.confirm(false, window, cx);
         });

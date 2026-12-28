@@ -784,6 +784,7 @@ async fn code_action_lens_task_without_cwd_uses_the_document_owner(cx: &mut Test
         assert!(crate::code_lens::schedule_task(
             menu_task(),
             &action,
+            None,
             editor,
             &workspace,
             window,
@@ -850,4 +851,341 @@ async fn code_action_queued_task_rechecks_its_origin_even_without_cwd(cx: &mut T
         cx.run_until_parked();
         assert_eq!(launches.get(), usize::from(!revoke_target));
     }
+}
+
+#[gpui::test]
+async fn code_action_menu_obeys_lens_refresh_from_the_serving_language_server(
+    cx: &mut TestAppContext,
+) {
+    let (mut cx, provider) = controlled_editor(cx).await;
+    crate::editor_tests::update_test_editor_settings(&mut cx, &|settings| {
+        settings.code_lens = Some(settings::CodeLens::Menu);
+    });
+    show_actions(&mut cx, &provider);
+    for server in [LanguageServerId(999), provider.server] {
+        cx.update_editor(|editor, _, cx| {
+            editor.project().expect("project").update(cx, |_, cx| {
+                cx.emit(project::Event::RefreshCodeLens {
+                    server_id: Some(server),
+                });
+            });
+        });
+        cx.run_until_parked();
+        if server != provider.server {
+            assert_eq!(menu_action(&mut cx).as_deref(), Some("left"));
+        }
+    }
+    cx.dispatch_action(ConfirmCodeAction { item_ix: Some(0) });
+    cx.run_until_parked();
+    assert!(provider.applied.borrow().is_empty());
+    assert_eq!(menu_action(&mut cx), None);
+}
+
+#[gpui::test]
+async fn code_action_provider_failure_is_not_a_cached_empty_reply(cx: &mut TestAppContext) {
+    let (mut cx, provider) = controlled_editor(cx).await;
+    drop(take_request(&mut cx, &provider));
+    cx.run_until_parked();
+    cx.dispatch_action(ToggleCodeActions::default());
+    take_request(&mut cx, &provider)
+        .send("after retry")
+        .expect("retry");
+    cx.run_until_parked();
+    assert_eq!(menu_action(&mut cx).as_deref(), Some("after retry"));
+}
+
+#[gpui::test]
+async fn code_action_menu_rejects_a_lens_evicted_before_confirm(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    crate::editor_tests::update_test_editor_settings(cx, &|settings| {
+        settings.code_lens = Some(settings::CodeLens::Menu);
+    });
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            code_lens_provider: Some(lsp::CodeLensOptions {
+                resolve_provider: Some(false),
+            }),
+            execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                commands: vec!["run".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_request_handler::<lsp::request::CodeLensRequest, _, _>(|_, _, _| async {
+        Ok(Some(vec![lsp::CodeLens {
+            range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 4)),
+            command: Some(lsp::Command {
+                title: "Run selected".into(),
+                command: "run".into(),
+                arguments: None,
+            }),
+            data: None,
+        }]))
+    });
+    cx.set_state("leˇft");
+    cx.dispatch_action(ToggleCodeActions::default());
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
+    cx.run_until_parked();
+    assert_eq!(menu_action(&mut cx).as_deref(), Some("Run selected"));
+    cx.update_editor(|editor, window, cx| {
+        let document = editor.buffer.read(cx).as_singleton().expect("source");
+        let id = document.read(cx).remote_id();
+        editor
+            .project()
+            .expect("local project")
+            .read(cx)
+            .lsp_store()
+            .update(cx, |store, _| drop(store.forget_code_lens_task(id)));
+        assert!(
+            editor
+                .confirm_code_action(&ConfirmCodeAction { item_ix: Some(0) }, window, cx)
+                .is_none()
+        );
+    });
+}
+
+#[gpui::test]
+async fn code_action_lens_resolution_failure_can_retry_at_the_same_caret(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    init_test(cx, |_| {});
+    crate::editor_tests::update_test_editor_settings(cx, &|settings| {
+        settings.code_lens = Some(settings::CodeLens::Menu);
+    });
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            code_lens_provider: Some(lsp::CodeLensOptions {
+                resolve_provider: Some(true),
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_request_handler::<lsp::request::CodeLensRequest, _, _>(|_, _, _| async {
+        Ok(Some(vec![lsp::CodeLens {
+            range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 4)),
+            command: None,
+            data: Some(serde_json::json!({"index": 1})),
+        }]))
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    cx.set_request_handler::<lsp::request::CodeLensResolve, _, _>({
+        let calls = calls.clone();
+        move |_, mut lens, _| {
+            let attempt = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    anyhow::bail!("temporary fixture failure");
+                }
+                lens.command = Some(lsp::Command {
+                    title: "Run after retry".into(),
+                    command: "run".into(),
+                    arguments: None,
+                });
+                Ok(lens)
+            }
+        }
+    });
+    cx.set_state("leˇft");
+    for attempt in 1..=2 {
+        cx.dispatch_action(ToggleCodeActions::default());
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), attempt);
+        assert_eq!(
+            menu_action(&mut cx).as_deref(),
+            (attempt == 2).then_some("Run after retry")
+        );
+    }
+}
+
+#[gpui::test]
+async fn code_action_undo_and_redo_restore_the_invocation_selection(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_request_handler::<lsp::request::CodeActionRequest, _, _>(|uri, _, _| async move {
+        Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
+            lsp::CodeAction {
+                title: "Public".into(),
+                edit: Some(lsp::WorkspaceEdit {
+                    changes: Some(
+                        [(
+                            uri,
+                            vec![lsp::TextEdit {
+                                range: lsp::Range::default(),
+                                new_text: "pub ".into(),
+                            }],
+                        )]
+                        .into_iter()
+                        .collect(),
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )]))
+    });
+    cx.set_state("fn «leftˇ»() {}");
+    cx.dispatch_action(ToggleCodeActions::default());
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
+    cx.run_until_parked();
+    assert_eq!(menu_action(&mut cx).as_deref(), Some("Public"));
+    cx.dispatch_action(ConfirmCodeAction { item_ix: Some(0) });
+    cx.run_until_parked();
+    cx.assert_editor_state("pub fn «leftˇ»() {}");
+    cx.set_selections_state("pub fn left() {}ˇ");
+    cx.dispatch_action(Undo);
+    cx.run_until_parked();
+    cx.assert_editor_state("fn «leftˇ»() {}");
+    cx.set_selections_state("ˇfn left() {}");
+    cx.dispatch_action(Redo);
+    cx.run_until_parked();
+    cx.assert_editor_state("pub fn «leftˇ»() {}");
+}
+
+#[gpui::test]
+async fn code_action_late_lsp_resolve_cannot_edit_a_newer_document(cx: &mut TestAppContext) {
+    verify_interrupted_resolve(false, cx).await;
+}
+
+#[gpui::test]
+async fn code_action_late_lsp_resolve_cannot_reuse_restored_trust(cx: &mut TestAppContext) {
+    verify_interrupted_resolve(true, cx).await;
+}
+
+async fn verify_interrupted_resolve(revoke: bool, cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            code_action_provider: Some(lsp::CodeActionProviderCapability::Options(
+                lsp::CodeActionOptions {
+                    resolve_provider: Some(true),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("leˇft");
+    let (trust, store, tree) = cx.editor(|editor, _, cx| {
+        project::trusted_worktrees::init(Default::default(), cx);
+        let store = editor.project().expect("project").read(cx).worktree_store();
+        let tree = editor.code_action_worktree(cx).expect("tree");
+        let trust = TrustedWorktrees::try_get_global(cx).expect("trust");
+        trust.update(cx, |trust, cx| {
+            trust.trust(
+                &store,
+                [PathTrust::Worktree(tree)].into_iter().collect(),
+                cx,
+            );
+            assert!(trust.worktree_trust_version(&store, tree, cx).is_some());
+        });
+        (trust, store, tree)
+    });
+    cx.run_until_parked();
+    let (send, receive) = oneshot::channel();
+    let mut receive = Some(receive);
+    cx.set_request_handler::<lsp::request::CodeActionResolveRequest, _, _>(
+        move |uri, mut action, _| {
+            let receive = receive.take().expect("one resolve");
+            async move {
+                receive.await.expect("complete resolve");
+                action.edit = Some(lsp::WorkspaceEdit {
+                    changes: Some(
+                        [(
+                            uri,
+                            vec![lsp::TextEdit {
+                                range: lsp::Range::new(
+                                    lsp::Position::new(0, 0),
+                                    lsp::Position::new(0, 4),
+                                ),
+                                new_text: "stale".into(),
+                            }],
+                        )]
+                        .into_iter()
+                        .collect(),
+                    ),
+                    ..Default::default()
+                });
+                Ok(action)
+            }
+        },
+    );
+    let server_id = cx.lsp.server.server_id();
+    let pending = cx.update_editor(|editor, _, cx| {
+        let source = editor.buffer.read(cx).as_singleton().expect("source");
+        let action = CodeAction {
+            server_id,
+            range: source.read(cx).anchor_before(0)..source.read(cx).anchor_after(4),
+            lsp_action: LspAction::Action(Box::new(lsp::CodeAction {
+                title: "Old action".into(),
+                data: Some(serde_json::json!({ "id": 1 })),
+                ..Default::default()
+            })),
+            resolved: false,
+        };
+        editor
+            .project()
+            .expect("local project")
+            .update(cx, |project, cx| {
+                project.apply_code_action(source, action, true, cx)
+            })
+    });
+    cx.run_until_parked();
+    let expected = if revoke {
+        trust.update(&mut cx.cx.cx, |trust, cx| {
+            let scope = || [PathTrust::Worktree(tree)].into_iter().collect();
+            trust.restrict(store.downgrade(), scope(), cx);
+            trust.trust(&store, scope(), cx);
+            assert!(trust.worktree_trust_version(&store, tree, cx).is_some());
+        });
+        "leˇft"
+    } else {
+        cx.set_state("newerˇ");
+        "newerˇ"
+    };
+    send.send(()).expect("resolve is pending");
+    let result = pending.await;
+    cx.run_until_parked();
+    cx.assert_editor_state(expected);
+    assert_eq!(
+        result.expect_err("reject stale edit").to_string(),
+        ui::t("This action is no longer available")
+    );
+}
+
+#[gpui::test]
+async fn code_action_shortcut_before_mouse_menu_focus_displays_one_popup(cx: &mut TestAppContext) {
+    let (mut cx, provider) = controlled_editor(cx).await;
+    // Keep the original selection so opening the mouse menu does not
+    // legitimately start a replacement action request at another caret.
+    cx.set_selections_state("«leftˇ» + right");
+    take_request(&mut cx, &provider)
+        .send("left")
+        .expect("action");
+    cx.run_until_parked();
+    cx.dispatch_action(OpenContextMenu);
+    assert!(cx.editor(|editor, _, _| editor.has_mouse_context_menu()));
+    cx.dispatch_action(ToggleCodeActions::default());
+    cx.run_until_parked();
+    assert_eq!(menu_action(&mut cx).as_deref(), Some("left"));
+    assert!(!cx.editor(|editor, _, _| editor.has_mouse_context_menu()));
 }

@@ -28,7 +28,7 @@ use project::{
 use settings::Settings;
 use util::ResultExt;
 use workspace::{
-    DismissDecision, MAX_RECENT_SELECTIONS, ModalView, SplitDirection, Workspace,
+    ActionContext, DismissDecision, MAX_RECENT_SELECTIONS, ModalView, SplitDirection, Workspace,
     item::PreviewTabsSettings, notifications::NotifyResultExt,
 };
 use zed_actions::{ChangeKeybinding, search};
@@ -84,7 +84,6 @@ fn register<A: Action>(
             return;
         }
 
-        let original_contexts = window.context_stack();
         let focus = window
             .focused(cx)
             .unwrap_or_else(|| workspace.focus_handle(cx));
@@ -116,6 +115,7 @@ fn register<A: Action>(
             .filter(|buffer| seen.insert(buffer.entity_id()))
             .collect();
 
+        let action_context = workspace.capture_action_context(&focus, window, cx);
         workspace.toggle_modal::<SearchEverywhere, _>(window, cx, move |window, cx| {
             // Capture the actions before focus moves to the query editor. Its own bindings
             // must never replace those of the original pane (including terminal panes).
@@ -206,8 +206,7 @@ fn register<A: Action>(
                 workspace: handle,
                 history,
                 project,
-                focus,
-                original_contexts,
+                action_context,
                 input,
                 active_path,
                 recent,
@@ -371,8 +370,7 @@ struct SearchEverywhere {
     workspace: WeakEntity<Workspace>,
     history: Entity<History>,
     project: Entity<Project>,
-    focus: FocusHandle,
-    original_contexts: Vec<gpui::KeyContext>,
+    action_context: ActionContext,
     input: Entity<Editor>,
     active_path: Option<ProjectPath>,
     recent: Vec<ProjectPath>,
@@ -666,28 +664,45 @@ impl SearchEverywhere {
         cx.notify();
     }
 
-    fn available_action(&self, index: usize, window: &Window, cx: &App) -> Option<&dyn Action> {
+    fn visible_action(&self, index: usize, cx: &App) -> Option<&dyn Action> {
         let action = self.commands.get(index)?.action.as_ref();
         (self.command_name)(action, cx)?;
-        window
-            .is_action_available_in(action, &self.focus, cx)
+        Some(action)
+    }
+
+    fn current_action(&self, index: usize, window: &Window, cx: &App) -> Option<&dyn Action> {
+        let action = self.visible_action(index, cx)?;
+        self.action_context
+            .is_current(action, window, cx)
             .then_some(action)
+    }
+
+    fn action_unavailable_reason(
+        &self,
+        index: usize,
+        window: &Window,
+        cx: &App,
+    ) -> Option<&'static str> {
+        let Some(action) = self.visible_action(index, cx) else {
+            return Some(ui::t("This action is no longer available"));
+        };
+        self.action_context.unavailable_reason(action, window, cx)
     }
 
     fn dismiss_and_dispatch(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        dispatch: impl FnOnce(&FocusHandle, &mut Window, &mut App) + 'static,
+        dispatch: impl FnOnce(&ActionContext, &mut Window, &mut App) + 'static,
     ) {
-        window.focus(&self.focus, cx);
+        let context = self.action_context.clone();
+        window.focus(&context.focus, cx);
         cx.emit(DismissEvent);
-        let focus = self.focus.clone();
         // Let the modal close before opening another one. Window::dispatch_action can fall back
         // to the root node if the original editor disappears while dismissal is pending.
         window.defer(cx, move |window, cx| {
-            if focus.is_focused(window) {
-                dispatch(&focus, window, cx);
+            if context.focus.is_focused(window) {
+                dispatch(&context, window, cx);
             }
         });
     }
@@ -702,15 +717,15 @@ impl SearchEverywhere {
         if !self.focus_handle(cx).is_focused(window) {
             return;
         }
-        let Some(action) = self.available_action(index, window, cx) else {
+        let Some(action) = self.current_action(index, window, cx) else {
             cx.notify();
             return;
         };
         let request = if secondary {
             let Some(request) = ChangeKeybinding::for_action(
                 action,
-                &self.focus,
-                &self.original_contexts,
+                &self.action_context.focus,
+                &self.action_context.key_contexts,
                 window,
                 cx,
             ) else {
@@ -720,19 +735,29 @@ impl SearchEverywhere {
             };
             Some(request)
         } else {
+            if self
+                .action_context
+                .unavailable_reason(action, window, cx)
+                .is_some()
+            {
+                cx.notify();
+                return;
+            }
             None
         };
         let command_name = self.command_name;
         let action = action.boxed_clone();
-        self.dismiss_and_dispatch(window, cx, move |focus, window, cx| {
+        self.dismiss_and_dispatch(window, cx, move |context, window, cx| {
             let action = action.as_ref();
             if command_name(action, cx).is_none() {
                 return;
             }
             if let Some(request) = request {
-                request.dispatch_if_current(action, focus, window, cx);
-            } else if window.is_action_available_in(action, focus, cx) {
-                focus.dispatch_action(action, window, cx);
+                if context.is_current(action, window, cx) {
+                    request.dispatch_if_current(action, &context.focus, window, cx);
+                }
+            } else if context.unavailable_reason(action, window, cx).is_none() {
+                context.focus.dispatch_action(action, window, cx);
             }
         });
     }

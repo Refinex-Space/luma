@@ -1,5 +1,6 @@
 use super::*;
 use project::trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent};
+use workspace::ActionAvailability;
 
 #[cfg(test)]
 mod tests;
@@ -7,6 +8,8 @@ mod tests;
 #[derive(Clone, PartialEq)]
 pub(crate) struct CodeActionTarget {
     generation: u64,
+    read_only: bool,
+    restricted: bool,
     buffer: EntityId,
     version: clock::Global,
     selection: Selection<Anchor>,
@@ -14,22 +17,30 @@ pub(crate) struct CodeActionTarget {
     root: Option<EntityId>,
     trust: Option<project::trusted_worktrees::WorktreeTrustVersion>,
     servers: HashSet<LanguageServerId>,
+    lens: Option<(
+        project::lsp_store::code_lens::CodeLensActionId,
+        Arc<CodeAction>,
+    )>,
 }
 
 impl CodeActionTarget {
     pub(super) fn capture(editor: &Editor, buffer: &Entity<Buffer>, cx: &App) -> Option<Self> {
+        Self::snapshot(editor, buffer, cx).filter(|target| !target.read_only && !target.restricted)
+    }
+
+    fn snapshot(editor: &Editor, buffer: &Entity<Buffer>, cx: &App) -> Option<Self> {
         let document = buffer.read(cx);
-        if editor.read_only(cx)
-            || document.read_only()
-            || editor
-                .buffer()
-                .read(cx)
-                .buffer(document.remote_id())
-                .as_ref()
-                != Some(buffer)
+        if editor
+            .buffer()
+            .read(cx)
+            .buffer(document.remote_id())
+            .as_ref()
+            != Some(buffer)
         {
             return None;
         }
+        let read_only = editor.read_only(cx) || document.read_only();
+        let mut restricted = false;
         let path = document
             .file()
             .map(|file| ProjectPath::from_file(file.as_ref(), cx));
@@ -41,11 +52,11 @@ impl CodeActionTarget {
             if let Some(path) = &path {
                 let tree = path.worktree_id;
                 if let Some(store) = TrustedWorktrees::try_get_global(cx) {
-                    trust = Some(store.read(cx).worktree_trust_version(
-                        &project.worktree_store(),
-                        tree,
-                        cx,
-                    )?);
+                    trust =
+                        store
+                            .read(cx)
+                            .worktree_trust_version(&project.worktree_store(), tree, cx);
+                    restricted = trust.is_none();
                 }
                 root = Some(project.worktree_for_id(tree, cx)?.entity_id());
             }
@@ -59,6 +70,8 @@ impl CodeActionTarget {
         }
         Some(Self {
             generation: editor.code_action_generation,
+            read_only,
+            restricted,
             buffer: buffer.entity_id(),
             version: document.version(),
             selection: *editor.selections.newest_anchor(),
@@ -66,12 +79,33 @@ impl CodeActionTarget {
             root,
             trust,
             servers,
+            lens: None,
         })
     }
 
+    pub(super) fn with_lens(
+        mut self,
+        lens: project::lsp_store::code_lens::CodeLensActionId,
+        action: &CodeAction,
+    ) -> Self {
+        self.lens = Some((lens, Arc::new(action.clone())));
+        self
+    }
+
     fn current(&self, editor: &Editor, buffer: &Entity<Buffer>, cx: &App) -> bool {
-        self.generation == editor.code_action_generation
-            && Self::capture(editor, buffer, cx).as_ref() == Some(self)
+        if self.generation != editor.code_action_generation {
+            return false;
+        }
+        let Some(mut current) = Self::capture(editor, buffer, cx) else {
+            return false;
+        };
+        if let Some((lens, action)) = &self.lens {
+            if !editor.current_lens_command(buffer, *lens, action, cx) {
+                return false;
+            }
+            current.lens.clone_from(&self.lens);
+        }
+        current == *self
     }
 
     fn can_present(
@@ -91,6 +125,142 @@ impl CodeActionTarget {
 }
 
 impl Editor {
+    fn current_lens_command(
+        &self,
+        buffer: &Entity<Buffer>,
+        lens: project::lsp_store::code_lens::CodeLensActionId,
+        action: &CodeAction,
+        cx: &App,
+    ) -> bool {
+        if !EditorSettings::get_global(cx).code_lens.show_in_menu() {
+            return self.is_code_lens_current(buffer, lens, cx);
+        }
+        self.lsp_data_enabled()
+            && self.project().is_some_and(|owner| {
+                let project = owner.read(cx);
+                !project.is_disconnected(cx)
+                    && project
+                        .lsp_store()
+                        .read(cx)
+                        .is_code_lens_current(buffer, lens, action, cx)
+            })
+    }
+
+    fn command_buffer(&self, cx: &App) -> Option<Entity<Buffer>> {
+        let buffers = self.buffer.read(cx);
+        buffers.as_singleton().or_else(|| {
+            buffers
+                .text_anchor_for_position(self.selections.newest_anchor().head(), cx)
+                .map(|(buffer, _)| buffer)
+        })
+    }
+
+    /// The check is per invocation. A selection can move, or a document can
+    /// be replaced, without changing the editor's GPUI focus handle.
+    pub fn capture_action_check(
+        &self,
+        owner: WeakEntity<Self>,
+        cx: &App,
+    ) -> workspace::ItemActionCheck {
+        let generation = self.code_action_generation;
+        let selection = *self.selections.newest_anchor();
+        let target = self
+            .command_buffer(cx)
+            .and_then(|buffer| CodeActionTarget::snapshot(self, &buffer, cx));
+        Rc::new(move |action, cx| {
+            let Some(owner) = owner.upgrade() else {
+                return ActionAvailability::Stale;
+            };
+            let editor = owner.read(cx);
+            if generation != editor.code_action_generation
+                || &selection != editor.selections.newest_anchor()
+                || target
+                    != editor
+                        .command_buffer(cx)
+                        .and_then(|buffer| CodeActionTarget::snapshot(editor, &buffer, cx))
+            {
+                return ActionAvailability::Stale;
+            }
+            editor.action_availability(action, cx)
+        })
+    }
+
+    pub fn dispatch_checked_action(
+        check: &workspace::ItemActionCheck,
+        focus: &FocusHandle,
+        action: &dyn Action,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if check(action, cx) != ActionAvailability::Available
+            || !window.is_action_available_in(action, focus, cx)
+        {
+            return;
+        }
+        window.focus(focus, cx);
+        let focus = focus.clone();
+        let check = check.clone();
+        let action = action.boxed_clone();
+        window.defer(cx, move |window, cx| {
+            if focus.is_focused(window)
+                && window.is_action_available_in(&*action, &focus, cx)
+                && check(&*action, cx) == ActionAvailability::Available
+            {
+                focus.dispatch_action(&*action, window, cx);
+            }
+        });
+    }
+
+    pub fn action_availability(&self, action: &dyn Action, cx: &App) -> ActionAvailability {
+        let kind = action.as_any();
+        let code_actions = kind.is::<ToggleCodeActions>();
+        let changes_text = code_actions
+            || kind.is::<Rename>()
+            || kind.is::<Format>()
+            || kind.is::<FormatSelections>()
+            || kind.is::<Cut>()
+            || kind.is::<Paste>();
+        if changes_text && self.read_only(cx) {
+            return ActionAvailability::Disabled(ui::t("This tab is read-only"));
+        }
+        if code_actions {
+            let Some(buffer) = self.command_buffer(cx) else {
+                return ActionAvailability::Disabled(ui::t("No Code Actions Available"));
+            };
+            if buffer.read(cx).read_only() {
+                return ActionAvailability::Disabled(ui::t("This tab is read-only"));
+            }
+            if CodeActionTarget::capture(self, &buffer, cx).is_none() {
+                return ActionAvailability::Disabled(ui::t(
+                    "Restricted Mode · Trust the project to analyze",
+                ));
+            }
+            if !self.has_available_code_actions_for_selection()
+                && self.code_action_providers.len() <= 1
+                && (self.code_action_providers.is_empty()
+                    || matches!(
+                        self.code_actions_for_selection,
+                        CodeActionsForSelection::Ready(_)
+                    ))
+            {
+                let document = buffer.read(cx);
+                let source = self.buffer.read(cx);
+                let has_task = source
+                    .text_anchor_for_position(self.selections.newest_anchor().head(), cx)
+                    .is_some_and(|(_, anchor)| {
+                        let row = anchor.to_point(&document.snapshot()).row;
+                        self.runnables
+                            .current_row((document.remote_id(), row), &document.version())
+                            .is_some_and(|tasks| !tasks.templates.is_empty())
+                    });
+                if !has_task {
+                    return ActionAvailability::Disabled(ui::t("No Code Actions Available"));
+                }
+            }
+        }
+        ActionAvailability::Available
+    }
+
     pub(super) fn code_action_worktree(&self, cx: &App) -> Option<project::WorktreeId> {
         // Gutter actions in an excerpted document can belong to a different
         // project root than the caret.
@@ -180,6 +350,13 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A shortcut can reach the editor in the two frames before the mouse
+        // menu obtains focus. Don't leave that menu over the action picker.
+        if self.mouse_context_menu.is_some() && self.focus_handle.contains_focused(window, cx) {
+            self.mouse_context_menu = None;
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
         let quick_launch = action.quick_launch;
         let mut context_menu = self.context_menu.borrow_mut();
         if let Some(CodeContextMenu::CodeActions(code_actions)) = context_menu.as_ref() {
@@ -195,6 +372,21 @@ impl Editor {
             }
         }
         drop(context_menu);
+        if matches!(
+            action.deployed_from,
+            None | Some(CodeActionSource::QuickActionBar)
+        ) && let Some(reason) = self.action_availability(action, cx).reason()
+        {
+            if let Some(workspace) = self.workspace() {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.show_toast(
+                        Toast::new(NotificationId::unique::<ToggleCodeActions>(), reason),
+                        cx,
+                    );
+                });
+            }
+            return;
+        }
         // Diagnostic providers may have finished since the last selection change.
         if !matches!(action.deployed_from, Some(CodeActionSource::RunMenu(_)))
             && (self.code_action_providers.len() > 1
@@ -438,8 +630,18 @@ impl Editor {
                 window,
                 cx,
             )),
-            CodeActionsItem::CodeAction { action, provider } => {
-                if code_lens::try_handle_client_command(&action, self, &workspace, window, cx) {
+            CodeActionsItem::CodeAction {
+                action,
+                provider,
+                lens,
+            } => {
+                if let Some(id) = lens
+                    && !self.current_lens_command(&buffer, id, &action, cx)
+                {
+                    return None;
+                }
+                if code_lens::try_handle_client_command(&action, lens, self, &workspace, window, cx)
+                {
                     return Some(Task::ready(Ok(())));
                 }
 
@@ -467,11 +669,37 @@ impl Editor {
                     java_refactoring::show(workspace, project, request, window, cx);
                     return Some(Task::ready(Ok(())));
                 }
+                let selections = self.selections.all_anchors(&self.display_snapshot(cx));
+                let add_selections = self.add_selections_state.clone();
                 let apply_code_action =
-                    provider.apply_code_action(buffer, action, true, window, cx);
+                    provider.apply_code_action(buffer.clone(), action, true, window, cx);
                 let workspace = workspace.downgrade();
                 Some(cx.spawn_in(window, async move |editor, cx| {
                     let project_transaction = apply_code_action.await?;
+                    if let Some(transaction) = project_transaction.0.get(&buffer) {
+                        editor.update(cx, |editor, cx| {
+                            // The user may have moved on before the reply. Use the
+                            // provider's transaction ID, never the current undo head.
+                            if editor.buffer.read(cx).as_singleton().as_ref() == Some(&buffer)
+                                && editor
+                                    .selection_history
+                                    .transaction(transaction.id)
+                                    .is_none()
+                            {
+                                editor.selection_history.insert_transaction(
+                                    transaction.id,
+                                    selections.clone(),
+                                    add_selections.clone(),
+                                );
+                                if let Some(entry) =
+                                    editor.selection_history.transaction_mut(transaction.id)
+                                {
+                                    entry.redo = Some(selections);
+                                    entry.redo_add_selections_state = add_selections;
+                                }
+                            }
+                        })?;
+                    }
                     Self::open_project_transaction(
                         &editor,
                         workspace,
@@ -717,7 +945,7 @@ impl Editor {
         generation: u64,
         cx: &mut AsyncWindowContext,
     ) -> Option<ActionFetchReady> {
-        let (start_buffer, start, end, target, providers, tasks) = editor
+        let (location, target, providers, tasks) = editor
             .update_in(cx, |editor, window, cx| {
                 if editor.code_action_generation != generation
                     || editor
@@ -752,36 +980,56 @@ impl Editor {
                 let providers = editor.code_action_providers.clone();
                 let tasks = providers
                     .iter()
-                    .map(|provider| provider.code_actions(&start_buffer, start..end, window, cx))
+                    .map(|provider| {
+                        provider.code_action_entries(&start_buffer, start..end, window, cx)
+                    })
                     .collect::<Vec<_>>();
-                Some((start_buffer, start, end, target, providers, tasks))
+                Some((
+                    Location {
+                        buffer: start_buffer,
+                        range: start..end,
+                    },
+                    target,
+                    providers,
+                    tasks,
+                ))
             })
             .ok()??;
 
         let mut actions = Vec::new();
-        for (provider, provider_actions) in providers.into_iter().zip(future::join_all(tasks).await)
-        {
-            if let Some(provider_actions) = provider_actions.log_err() {
-                actions.extend(
-                    provider_actions
-                        .into_iter()
-                        .map(|action| AvailableCodeAction {
-                            action,
-                            provider: provider.clone(),
-                        }),
-                );
+        let mut failed = false;
+        for (provider, result) in providers.into_iter().zip(future::join_all(tasks).await) {
+            let Some(candidates) = result.log_err() else {
+                failed = true;
+                continue;
+            };
+            for (lens, action) in candidates {
+                if lens.is_some() {
+                    // A failed resolve leaves the original placeholder in the
+                    // cache. It isn't an authoritative answer for this caret.
+                    if !action.resolved {
+                        failed = true;
+                        continue;
+                    }
+                    if action.lsp_action.command().is_none() {
+                        continue;
+                    }
+                }
+                actions.push(AvailableCodeAction {
+                    action,
+                    provider: provider.clone(),
+                    lens,
+                });
             }
         }
-
-        if actions.is_empty() {
+        // Only an authoritative empty response should disable the action.
+        // A transient provider failure must still permit a retry at the same caret.
+        if failed && actions.is_empty() {
             return None;
         }
         Some(ActionFetchReady {
             target,
-            location: Location {
-                buffer: start_buffer,
-                range: start..end,
-            },
+            location,
             actions: Rc::from(actions),
         })
     }
@@ -828,6 +1076,11 @@ impl Editor {
     }
 }
 
+type ActionEntry = (
+    Option<project::lsp_store::code_lens::CodeLensActionId>,
+    CodeAction,
+);
+
 pub trait CodeActionProvider {
     fn id(&self) -> Arc<str>;
 
@@ -838,6 +1091,25 @@ pub trait CodeActionProvider {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<CodeAction>>>;
+
+    /// Project lenses need a cache identity. Other providers keep their own
+    /// validation and do not have to implement the menu-specific protocol.
+    fn code_action_entries(
+        &self,
+        buffer: &Entity<Buffer>,
+        range: Range<text::Anchor>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<ActionEntry>>> {
+        let actions = self.code_actions(buffer, range, window, cx);
+        cx.background_spawn(async move {
+            Ok(actions
+                .await?
+                .into_iter()
+                .map(|action| (None, action))
+                .collect())
+        })
+    }
 
     fn apply_code_action(
         &self,
@@ -858,26 +1130,43 @@ impl CodeActionProvider for Entity<Project> {
         &self,
         buffer: &Entity<Buffer>,
         range: Range<text::Anchor>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<CodeAction>>> {
+        let entries = self.code_action_entries(buffer, range, window, cx);
+        cx.background_spawn(async move {
+            Ok(entries
+                .await?
+                .into_iter()
+                .map(|(_, action)| action)
+                .collect())
+        })
+    }
+
+    fn code_action_entries(
+        &self,
+        buffer: &Entity<Buffer>,
+        range: Range<text::Anchor>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<ActionEntry>>> {
         self.update(cx, |project, cx| {
-            let code_lens_actions = if EditorSettings::get_global(cx).code_lens.show_in_menu() {
-                Some(project.code_lens_actions(buffer, range.clone(), cx))
-            } else {
-                None
-            };
-            let code_actions = project.code_actions(buffer, range, None, cx);
+            let lenses = EditorSettings::get_global(cx)
+                .code_lens
+                .show_in_menu()
+                .then(|| project.code_lens_entries(buffer, range.clone(), cx));
+            let actions = project.code_actions(buffer, range, None, cx);
             cx.background_spawn(async move {
-                let code_lens_actions = match code_lens_actions {
-                    Some(task) => task.await.context("code lens fetch")?.unwrap_or_default(),
-                    None => Vec::new(),
-                };
-                let code_actions = code_actions
-                    .await
-                    .context("code action fetch")?
-                    .unwrap_or_default();
-                Ok(code_lens_actions.into_iter().chain(code_actions).collect())
+                let mut entries = Vec::new();
+                if let Some(lenses) = lenses
+                    && let Some(lenses) = lenses.await.context("code lens fetch")?
+                {
+                    entries.extend(lenses.into_iter().map(|(id, action)| (Some(id), action)));
+                }
+                if let Some(actions) = actions.await.context("code action fetch")? {
+                    entries.extend(actions.into_iter().map(|action| (None, action)));
+                }
+                Ok(entries)
             })
         })
     }

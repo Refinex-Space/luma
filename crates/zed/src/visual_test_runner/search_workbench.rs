@@ -255,6 +255,8 @@ pub(super) fn preview(
     let settings = json!({
         "theme": theme, "ui_language": if ui::is_chinese() {"zh-CN"} else {"en"},
         "git": {"auto_fetch":{"enabled":false}},
+        "toolbar": {"quick_actions": true, "code_actions": true},
+        "jupyter": {"enabled": false},
         "project_panel":{"default_width":228, "auto_reveal_entries":false},
         "maven":{"auto_import":false,"offline":true},
         "title_bar":{"show_sign_in":false}, "code_quality":{"automatic":false}
@@ -276,6 +278,7 @@ pub(super) fn preview(
                 definition_provider: Some(lsp::OneOf::Left(true)),
                 implementation_provider: Some(lsp::ImplementationProviderCapability::Simple(true)),
                 references_provider: Some(lsp::OneOf::Left(true)),
+                code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
                 ..Default::default()
             },
             ..Default::default()
@@ -353,7 +356,17 @@ pub(super) fn preview(
                 )
             });
             let toolbar = workspace.active_pane().read(cx).toolbar().clone();
-            toolbar.update(cx, |toolbar, cx| toolbar.add_item(bar.clone(), window, cx));
+            toolbar.update(cx, |toolbar, cx| {
+                toolbar.add_item(bar.clone(), window, cx);
+                let actions = cx.new(|cx| {
+                    super::editor_controls::quick_action_bar::QuickActionBar::new(
+                        bar.clone(),
+                        workspace,
+                        cx,
+                    )
+                });
+                toolbar.add_item(actions, window, cx);
+            });
             search::find_panel::add_to_workspace(workspace, window, cx);
             workspace.add_panel(panel, window, cx);
             if !compact {
@@ -435,6 +448,44 @@ pub(super) fn preview(
         Ok(servers.try_recv().ok())
     })?;
     pricing_links(root, &server)?;
+    let action_title = if ui::is_chinese() {
+        "将 reserved 字段设为公开"
+    } else {
+        "Make reserved public"
+    };
+    let inventory_uri = lsp::Uri::from_file_path(root.join(INVENTORY_PATH))
+        .ok()
+        .context("inventory path")?;
+    server.set_request_handler::<lsp::request::CodeActionRequest, _, _>(move |params, _| {
+        let source = inventory_uri.clone();
+        async move {
+            if params.text_document.uri != source || params.range.start.line != 2 {
+                return Ok(None);
+            }
+            let start = lsp::Position::new(2, 4);
+            Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
+                lsp::CodeAction {
+                    title: action_title.to_string(),
+                    kind: Some(lsp::CodeActionKind::QUICKFIX),
+                    edit: Some(lsp::WorkspaceEdit {
+                        changes: Some(
+                            [(
+                                source,
+                                vec![lsp::TextEdit {
+                                    range: lsp::Range::new(start, start),
+                                    new_text: "pub ".to_owned(),
+                                }],
+                            )]
+                            .into_iter()
+                            .collect(),
+                        ),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )]))
+        }
+    });
     let wait_for_sync = |file: &str, cx: &VisualTestAppContext| {
         let path = root.join(file);
         spring::wait_for(cx, 5, &format!("synchronization of {file}"), |cx| {
@@ -826,6 +877,138 @@ pub(super) fn preview(
         "Expected the exact occurrence in the source editor"
     );
     shot("14-jump", cx)?;
+    let document = workspace
+        .read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+        .context("source editor for actions")?;
+    let code_action = |cx: &VisualTestAppContext| {
+        document.read_with(cx, |editor, _| {
+            let menu = editor.context_menu().borrow();
+            let editor::code_context_menus::CodeContextMenu::CodeActions(actions) =
+                menu.as_ref()?
+            else {
+                return None;
+            };
+            Some(actions.actions.get(0)?.menu_label())
+        })
+    };
+    press("cmd-.", cx);
+    shot("14b-action-keyboard", cx)?;
+    ensure!(
+        code_action(cx).as_deref() == Some(action_title),
+        "Keyboard action did not match the field"
+    );
+    press("escape", cx);
+    let field = point(px(415.), px(174.));
+    cx.simulate_mouse_down(
+        handle.into(),
+        field,
+        gpui::MouseButton::Right,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        handle.into(),
+        field,
+        gpui::MouseButton::Right,
+        Modifiers::none(),
+    );
+    shot("14c-editor-menu", cx)?;
+    ensure!(
+        document.read_with(cx, |editor, _| editor.has_mouse_context_menu()),
+        "No editor menu"
+    );
+    press("cmd-.", cx);
+    shot("14c-menu-action", cx)?;
+    ensure!(
+        code_action(cx).as_deref() == Some(action_title)
+            && !document.read_with(cx, |editor, _| editor.has_mouse_context_menu()),
+        "Editor menu did not use the same field"
+    );
+    press("escape", cx);
+    cx.simulate_mouse_down(
+        handle.into(),
+        field,
+        gpui::MouseButton::Right,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        handle.into(),
+        field,
+        gpui::MouseButton::Right,
+        Modifiers::none(),
+    );
+    settle(cx);
+    ensure!(
+        document.read_with(cx, |editor, _| editor.has_mouse_context_menu()),
+        "Second context menu did not open"
+    );
+    // The compact window has less room below the field, so the menu shifts up.
+    let entry = point(px(475.), px(if compact { 550. } else { 587. }));
+    cx.simulate_click(handle.into(), entry, Modifiers::none());
+    shot("14c-menu-click", cx)?;
+    ensure!(
+        code_action(cx).as_deref() == Some(action_title)
+            && !document.read_with(cx, |editor, _| editor.has_mouse_context_menu()),
+        "Clicking Show Code Actions did not replace the editor menu"
+    );
+    press("escape", cx);
+    for (palette, frame) in [(false, "14d-action-search"), (true, "14e-action-palette")] {
+        if palette {
+            cx.dispatch_action(handle.into(), zed_actions::command_palette::Toggle);
+        } else {
+            cx.dispatch_action(handle.into(), zed_actions::search::FindAction);
+        }
+        input("editor: toggle code actions", cx);
+        shot(frame, cx)?;
+        press("enter", cx);
+        ensure!(
+            code_action(cx).as_deref() == Some(action_title),
+            "Different action after {frame}"
+        );
+        press("escape", cx);
+    }
+    document.update(cx, |editor, cx| {
+        editor.set_read_only(true);
+        cx.notify();
+    });
+    cx.dispatch_action(handle.into(), zed_actions::search::FindAction);
+    input("editor: toggle code actions", cx);
+    shot("14f-read-only", cx)?;
+    press("enter", cx);
+    ensure!(
+        modal(cx)? && code_action(cx).is_none(),
+        "Read-only action was not blocked"
+    );
+    press("escape", cx);
+    document.update(cx, |editor, cx| {
+        editor.set_read_only(false);
+        cx.notify();
+    });
+    settle(cx);
+    let before = document.read_with(cx, |editor, cx| editor.text(cx));
+    let expected = before.replacen("    reserved: u32", "    pub reserved: u32", 1);
+    ensure!(expected != before, "The original field must be private");
+    cx.simulate_click(handle.into(), point(px(307.), px(91.)), Modifiers::none());
+    shot("14g-toolbar-action", cx)?;
+    ensure!(
+        code_action(cx).as_deref() == Some(action_title)
+            && document.read_with(cx, |editor, _| matches!(
+                editor.context_menu_origin(),
+                Some(editor::code_context_menus::ContextMenuOrigin::QuickActionBar)
+            )),
+        "Toolbar action did not address the selected field"
+    );
+    press("enter", cx);
+    shot("14h-action-applied", cx)?;
+    ensure!(
+        document.read_with(cx, |editor, cx| editor.text(cx)) == expected,
+        "The quick fix must edit only the selected field"
+    );
+    press("cmd-z", cx);
+    shot("14i-action-undo", cx)?;
+    ensure!(
+        document.read_with(cx, |editor, cx| editor.text(cx)) == before,
+        "Undo must restore the original document in one step"
+    );
     let (original, original_count, empty) = handle.update(cx, |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
             let original = workspace.active_pane().clone();

@@ -94,6 +94,12 @@ mod git_workbench;
 mod search_workbench;
 
 #[cfg(target_os = "macos")]
+#[path = "zed"]
+mod editor_controls {
+    pub(super) mod quick_action_bar;
+}
+
+#[cfg(target_os = "macos")]
 #[path = "visual_test_runner/markdown_document.rs"]
 mod markdown_document;
 

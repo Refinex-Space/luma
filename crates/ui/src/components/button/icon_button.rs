@@ -64,6 +64,16 @@ impl IconButton {
         self
     }
 
+    pub fn aria_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.base = self.base.aria_description(description);
+        self
+    }
+
+    pub fn aria_keyshortcuts(mut self, shortcut: impl Into<SharedString>) -> Self {
+        self.base = self.base.aria_keyshortcuts(shortcut);
+        self
+    }
+
     /// Sets the expanded state reported to assistive technology, for buttons
     /// that control a popup (e.g. dropdown or disclosure triggers).
     pub fn aria_expanded(mut self, expanded: bool) -> Self {

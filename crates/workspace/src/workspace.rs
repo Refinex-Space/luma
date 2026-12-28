@@ -1,3 +1,4 @@
+mod action_context;
 pub mod active_file_name;
 mod agent_workspace;
 pub mod dock;
@@ -45,6 +46,7 @@ pub use path_list::{PathList, SerializedPathList};
 pub use remote::RemoteConnectionIdentity;
 pub use toast_layer::{ToastAction, ToastLayer, ToastView};
 
+pub use action_context::{ActionAvailability, ActionContext, ItemActionCheck};
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
 use client::{

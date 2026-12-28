@@ -102,6 +102,7 @@ pub struct ContextMenuEntry {
     shortcut_target: ShortcutTarget,
     destructive: bool,
     disabled: bool,
+    disabled_reason: Option<SharedString>,
     documentation_aside: Option<DocumentationAside>,
     end_slot_icon: Option<IconName>,
     end_slot_title: Option<SharedString>,
@@ -126,6 +127,7 @@ impl ContextMenuEntry {
             shortcut_target: ShortcutTarget::PreviousFocus,
             destructive: false,
             disabled: false,
+            disabled_reason: None,
             documentation_aside: None,
             end_slot_icon: None,
             end_slot_title: None,
@@ -243,6 +245,15 @@ impl ContextMenuEntry {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        if !disabled {
+            self.disabled_reason = None;
+        }
+        self
+    }
+
+    pub fn disabled_with_reason(mut self, reason: impl Into<SharedString>) -> Self {
+        self.disabled = true;
+        self.disabled_reason = Some(reason.into());
         self
     }
 
@@ -2024,6 +2035,10 @@ impl ContextMenu {
                     .when_some(*toggle, |item, (_, checked)| item.aria_checked(checked))
                     .when(is_active_descendant, |item| item.aria_active_descendant())
                     .aria_label(label.clone())
+                    .when_some(entry.disabled_reason.clone(), |item, reason| {
+                        item.aria_description(reason.clone())
+                            .tooltip(Tooltip::text(reason))
+                    })
                     .when_some(binding.as_ref(), |item, (_, shortcut)| {
                         item.aria_keyshortcuts(shortcut.clone())
                     })

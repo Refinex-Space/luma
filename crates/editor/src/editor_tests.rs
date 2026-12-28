@@ -7503,26 +7503,57 @@ async fn test_large_input_preserves_multibyte_text_and_selection_on_undo(cx: &mu
         cx.assert_editor_state(&original);
 
         let selected = format!("fn f() {{\n    call!(\"界«a\nbˇ»后\");\n{suffix}}}");
-        cx.set_state(&selected);
-        cx.update_editor(|editor, window, cx| {
-            editor.handle_input("甲\n乙", window, cx);
-            editor.handle_input("字", window, cx);
+        // A late autoindent is a distinct undo step. Exercise both orders
+        // explicitly instead of relying on the host's ten millisecond parse budget.
+        let synchronous = Some(Duration::from_secs(2));
+        for deferred in [false, true] {
+            cx.update_buffer(|buffer, _| buffer.set_sync_parse_timeout(synchronous));
+            cx.set_state(&selected);
+            cx.update_buffer(|buffer, _| buffer.parsing_idle()).await;
+            if deferred {
+                cx.update_buffer(|buffer, _| buffer.set_sync_parse_timeout(None));
+            }
+            cx.update_editor(|editor, window, cx| {
+                editor.handle_input("甲\n乙", window, cx);
+                editor.handle_input("字", window, cx);
+                let buffer = editor.buffer.read(cx).as_singleton().expect("singleton");
+                assert_eq!(buffer.read(cx).is_parsing(), deferred);
+                let insertion = if deferred {
+                    "甲\n乙字"
+                } else {
+                    "甲\n        乙字"
+                };
+                assert_eq!(
+                    editor.text(cx),
+                    format!("fn f() {{\n    call!(\"界{insertion}后\");\n{suffix}}}")
+                );
+            });
+            cx.wait_for_autoindent_applied().await;
+            cx.assert_editor_state(&format!(
+                "fn f() {{\n    call!(\"界甲\n        乙字ˇ后\");\n{suffix}}}"
+            ));
+            cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+            if deferred {
+                cx.assert_editor_state(&format!(
+                    "fn f() {{\n    call!(\"界甲\n乙字ˇ后\");\n{suffix}}}"
+                ));
+            } else {
+                cx.assert_editor_state(&format!(
+                    "fn f() {{\n    call!(\"界甲\n        乙ˇ后\");\n{suffix}}}"
+                ));
+            }
+            // The test buffer does not time-group autoindent with text input.
+            cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+            cx.assert_editor_state(&format!(
+                "fn f() {{\n    call!(\"界甲\n乙ˇ后\");\n{suffix}}}"
+            ));
+            cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+            cx.assert_editor_state(&selected);
+            cx.run_until_parked();
+        }
+        cx.update_buffer(|buffer, _| {
+            buffer.set_sync_parse_timeout(Some(Duration::from_millis(10)))
         });
-        cx.wait_for_autoindent_applied().await;
-        cx.assert_editor_state(&format!(
-            "fn f() {{\n    call!(\"界甲\n        乙字ˇ后\");\n{suffix}}}"
-        ));
-        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
-        cx.assert_editor_state(&format!(
-            "fn f() {{\n    call!(\"界甲\n        乙ˇ后\");\n{suffix}}}"
-        ));
-        // The test buffer does not time-group autoindent with text input.
-        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
-        cx.assert_editor_state(&format!(
-            "fn f() {{\n    call!(\"界甲\n乙ˇ后\");\n{suffix}}}"
-        ));
-        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
-        cx.assert_editor_state(&selected);
     }
 }
 
