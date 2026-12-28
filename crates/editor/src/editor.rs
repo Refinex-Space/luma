@@ -3066,18 +3066,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        Self::new_in_workspace(workspace, window, cx).detach_and_prompt_err(
-            ui::t("Failed to create buffer"),
-            window,
-            cx,
-            |e, _, _| match e.error_code() {
-                ErrorCode::RemoteUpgradeRequired => Some(format!(
-                "The remote instance of Luma does not support this yet. It must be upgraded to {}",
-                e.error_tag("required").unwrap_or("the latest version")
-            )),
-                _ => None,
-            },
-        );
+        Self::request_new_file(workspace, None, window, cx);
     }
 
     pub fn new_in_workspace(
@@ -3085,7 +3074,18 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Task<Result<Entity<Editor>>> {
+        Self::create_in_pane(workspace, None, window, cx)
+    }
+
+    fn create_in_pane(
+        workspace: &mut Workspace,
+        split: Option<SplitDirection>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Task<Result<Entity<Editor>>> {
         let project = workspace.project().clone();
+        let source = workspace.active_pane().downgrade();
+        let focus = window.focused(cx);
         let create = project.update(cx, |project, cx| project.create_buffer(None, true, cx));
 
         cx.spawn_in(window, async move |workspace, cx| {
@@ -3094,11 +3094,48 @@ impl Editor {
                 buffer.set_content_language_detection_enabled(true);
             });
             workspace.update_in(cx, |workspace, window, cx| {
-                let editor =
-                    cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
-                workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
-                editor
-            })
+                // A joined pane can still be alive through a tab, picker or drag.
+                let source = source
+                    .upgrade()
+                    .filter(|pane| workspace.panes().contains(pane))
+                    .context(ui::t("The target pane was closed."))?;
+                let focus_item = workspace.active_pane() == &source
+                    && window.focused(cx) == focus
+                    && !workspace.has_active_modal(window, cx)
+                    && Workspace::for_window(window, cx)
+                        .is_none_or(|current| current.entity_id() == cx.entity_id());
+                let target = match split {
+                    Some(direction) => {
+                        workspace.split_pane_without_focus(source, direction, window, cx)
+                    }
+                    None => source,
+                };
+                let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
+                target.update(cx, |pane, cx| {
+                    if focus_item || pane.items_len() == 0 {
+                        pane.add_item(
+                            Box::new(editor.clone()),
+                            split.is_some() && focus_item,
+                            focus_item,
+                            None,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        // Keep a tab selected by the user while the buffer was created.
+                        pane.add_item_inner(
+                            Box::new(editor.clone()),
+                            false,
+                            false,
+                            false,
+                            Some(pane.items_len()),
+                            window,
+                            cx,
+                        );
+                    }
+                });
+                anyhow::Ok(editor)
+            })?
         })
     }
 
@@ -3108,7 +3145,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        Self::new_file_in_direction(workspace, SplitDirection::vertical(cx), window, cx)
+        Self::request_new_file(workspace, Some(SplitDirection::vertical(cx)), window, cx)
     }
 
     fn new_file_horizontal(
@@ -3117,7 +3154,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        Self::new_file_in_direction(workspace, SplitDirection::horizontal(cx), window, cx)
+        Self::request_new_file(workspace, Some(SplitDirection::horizontal(cx)), window, cx)
     }
 
     fn new_file_split(
@@ -3126,41 +3163,22 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        Self::new_file_in_direction(workspace, action.0, window, cx)
+        Self::request_new_file(workspace, Some(action.0), window, cx)
     }
 
-    fn new_file_in_direction(
+    fn request_new_file(
         workspace: &mut Workspace,
-        direction: SplitDirection,
+        split: Option<SplitDirection>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        let project = workspace.project().clone();
-        let create = project.update(cx, |project, cx| project.create_buffer(None, true, cx));
-
-        cx.spawn_in(window, async move |workspace, cx| {
-            let buffer = create.await?;
-            buffer.update(cx, |buffer, _| {
-                buffer.set_content_language_detection_enabled(true);
-            });
-            workspace.update_in(cx, move |workspace, window, cx| {
-                workspace.split_item(
-                    direction,
-                    Box::new(
-                        cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx)),
-                    ),
-                    window,
-                    cx,
-                )
-            })?;
-            anyhow::Ok(())
-        })
-        .detach_and_prompt_err(ui::t("Failed to create buffer"), window, cx, |e, _, _| {
-            match e.error_code() {
+        let create = Self::create_in_pane(workspace, split, window, cx);
+        create.detach_and_prompt_err(ui::t("Failed to create buffer"), window, cx, |error, _, _| {
+            match error.error_code() {
                 ErrorCode::RemoteUpgradeRequired => Some(format!(
-                "The remote instance of Luma does not support this yet. It must be upgraded to {}",
-                e.error_tag("required").unwrap_or("the latest version")
-            )),
+                    "The remote instance of Luma does not support this yet. It must be upgraded to {}",
+                    error.error_tag("required").unwrap_or("the latest version")
+                )),
                 _ => None,
             }
         });

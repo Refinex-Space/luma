@@ -687,37 +687,42 @@ impl Pane {
             toolbar.focus_changed(true, window, cx);
         });
 
-        if let Some(active_item) = self.active_item() {
-            if self.focus_handle.is_focused(window) {
-                // Schedule a redraw next frame, so that the focus changes below take effect
-                cx.on_next_frame(window, |_, _, cx| {
-                    cx.notify();
-                });
-
-                // Pane was focused directly. We need to either focus a view inside the active item,
-                // or focus the active item itself
-                if let Some(weak_last_focus_handle) =
-                    self.last_focus_handle_by_item.get(&active_item.item_id())
-                    && let Some(focus_handle) = weak_last_focus_handle.upgrade()
-                {
-                    focus_handle.focus(window, cx);
-                    return;
-                }
-
-                active_item.item_focus_handle(cx).focus(window, cx);
-            } else if let Some(focused) = window.focused(cx)
-                && !self.context_menu_focused(window, cx)
-            {
-                self.last_focus_handle_by_item
-                    .insert(active_item.item_id(), focused.downgrade());
+        if self.focus_handle.is_focused(window) {
+            let target = self.preferred_focus_handle(window, cx);
+            if target != self.focus_handle {
+                // The focus event runs inside draw, so invalidate on the next frame.
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
+                target.focus(window, cx);
             }
-        } else if self.should_display_welcome_page
-            && let Some(welcome_page) = self.welcome_page.as_ref()
+        } else if let Some(active_item) = self.active_item()
+            && let Some(focused) = window.focused(cx)
+            && !self.context_menu_focused(window, cx)
         {
-            if self.focus_handle.is_focused(window) {
-                welcome_page.read(cx).focus_handle(cx).focus(window, cx);
-            }
+            self.last_focus_handle_by_item
+                .insert(active_item.item_id(), focused.downgrade());
         }
+    }
+
+    pub(super) fn preferred_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
+        if let Some(item) = self.active_item() {
+            // A modal can keep a detached field alive after the item replaces it.
+            if let Some(handle) = self
+                .last_focus_handle_by_item
+                .get(&item.item_id())
+                .and_then(|handle| handle.upgrade())
+                .filter(|handle| self.focus_handle.contains(handle, window))
+            {
+                return handle;
+            }
+            return item.item_focus_handle(cx);
+        }
+        if self.should_display_welcome_page
+            && let Some(page) = &self.welcome_page
+            && page.focus_handle(cx).is_rendered(window)
+        {
+            return page.focus_handle(cx);
+        }
+        self.focus_handle.clone()
     }
 
     pub fn context_menu_focused(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1275,7 +1280,9 @@ impl Pane {
         let mut replaces_existing_item_in_pane = false;
 
         if !item_already_exists && item.downcast::<AgentToolTab>().is_none() {
-            self.close_items_on_item_open(window, cx);
+            // A background tab must not evict the item that still owns input.
+            let target = self.max_tabs.map(|limit| limit.get());
+            self.close_items_to_target_count(target, !activate, window, cx);
         }
 
         if item.buffer_kind(cx) == ItemBufferKind::Singleton
@@ -1868,12 +1875,6 @@ impl Pane {
             action.save_intent.unwrap_or(SaveIntent::Close),
             &|item_id| action.close_pinned || !pinned_item_ids.contains(&item_id),
         )
-    }
-
-    fn close_items_on_item_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.max_tabs.map(|m| m.get());
-        let protect_active_item = false;
-        self.close_items_to_target_count(target, protect_active_item, window, cx);
     }
 
     fn close_items_on_settings_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -263,7 +263,10 @@ impl Workspace {
             let visible = keep.is_none_or(|position| state.position() == position);
             if state.is_open() && state.is_visible() != visible {
                 dock.update(cx, |dock, cx| dock.set_hidden_for_width(!visible, cx));
-                cx.notify();
+                // Bounds can arrive during prepaint, after the dock children
+                // were chosen. GPUI does not schedule a frame for a notify
+                // during drawing. Rebuild the focus tree after that frame.
+                cx.defer_in(window, |_, _, cx| cx.notify());
             }
         }
     }

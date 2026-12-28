@@ -1912,6 +1912,7 @@ Failed to connect to WSL	无法连接到 WSL
 Failed to connect to mock server	无法连接到模拟服务器
 Failed to create branch	无法创建分支
 Failed to create buffer	创建缓冲区失败
+The target pane was closed.	目标窗格已关闭。
 Failed to create channel	无法创建频道
 Failed to create remote	无法创建远程仓库
 Failed to create tag	创建标签失败

@@ -1673,7 +1673,12 @@ impl MultiWorkspace {
     }
 
     pub fn focus_active_workspace(&self, window: &mut Window, cx: &mut App) {
-        let focus_handle = self.workspace().read(cx).fallback_focus_handle(window, cx);
+        let workspace = self.workspace().read(cx);
+        let focus_handle = workspace
+            .modal_layer
+            .read(cx)
+            .active_focus_handle(cx)
+            .unwrap_or_else(|| workspace.fallback_focus_handle(window, cx));
         window.focus(&focus_handle, cx);
     }
 

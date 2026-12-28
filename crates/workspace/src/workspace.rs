@@ -2061,6 +2061,9 @@ impl Workspace {
         }
 
         cx.on_focus_lost(window, |this, window, cx| {
+            if !this.owns_window_chrome() {
+                return;
+            }
             let focus_handle = window
                 .focus_lost_restore_target(cx)
                 .unwrap_or_else(|| this.fallback_focus_handle(window, cx));
@@ -2129,7 +2132,7 @@ impl Workspace {
         });
 
         cx.emit(Event::WorkspaceCreated(weak_handle.clone()));
-        let modal_layer = cx.new(|_| ModalLayer::new());
+        let modal_layer = cx.new(|_| ModalLayer::for_workspace(weak_handle.clone()));
         let toast_layer = cx.new(|_| ToastLayer::new());
         cx.subscribe(
             &modal_layer,
@@ -2749,7 +2752,8 @@ impl Workspace {
         ]
         .into_iter()
         .find(|(_, dock)| {
-            dock.read(cx).is_open() && dock.focus_handle(cx).contains_focused(window, cx)
+            dock.read(cx).visible_panel().is_some()
+                && dock.focus_handle(cx).contains_focused(window, cx)
         })
         .map(|(position, _)| position)
     }
@@ -5176,10 +5180,14 @@ impl Workspace {
     }
 
     pub fn focus_center_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(item) = self.active_item(cx) {
-            item.item_focus_handle(cx).focus(window, cx);
-        } else {
-            log::error!("Could not find a focus target when switching focus to the center panes",);
+        if !self.owns_window_chrome() {
+            return;
+        }
+        if self.zoomed_position.is_some() {
+            self.dismiss_zoomed_items_to_reveal(None, window, cx);
+        }
+        if let Some(pane) = self.navigation_pane(window, cx) {
+            self.focus_navigation_pane(&pane, window, cx);
         }
     }
 
@@ -5360,11 +5368,7 @@ impl Workspace {
         self.all_docks()
             .into_iter()
             .find_map(|dock| {
-                let dock = dock.read(cx);
-                if !dock.is_open() {
-                    return None;
-                }
-                let panel = dock.active_panel()?;
+                let panel = dock.read(cx).visible_panel()?;
                 if panel.is_zoomed(window, cx) {
                     Some(panel.activation_focus_handle(cx))
                 } else {
@@ -5416,6 +5420,12 @@ impl Workspace {
     }
 
     fn add_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Pane> {
+        let pane = self.create_pane(window, cx);
+        window.focus(&pane.focus_handle(cx), cx);
+        pane
+    }
+
+    fn create_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Pane> {
         let pane = cx.new(|cx| {
             let mut pane = Pane::new(
                 self.weak_handle(),
@@ -5434,8 +5444,6 @@ impl Workspace {
         cx.subscribe_in(&pane, window, Self::handle_pane_event)
             .detach();
         self.panes.push(pane.clone());
-
-        window.focus(&pane.focus_handle(cx), cx);
 
         cx.emit(Event::PaneAdded(pane.clone()));
         pane
@@ -6297,11 +6305,128 @@ impl Workspace {
         window.focus(&last_pane.focus_handle(cx), cx);
     }
 
+    // The renderer keeps the areas underneath a zoomed view mounted. A live
+    // focus handle alone therefore says nothing about whether the user sees it.
+    fn pane_is_visible(&self, pane: &Entity<Pane>, window: &Window, cx: &App) -> bool {
+        if let Some(zoomed) = &self.zoomed {
+            if zoomed != &pane.downgrade().into() {
+                return false;
+            }
+        } else if self
+            .maximized_pane
+            .as_ref()
+            .is_some_and(|maximized| maximized.entity_id() != pane.entity_id())
+            || (self.is_agent_mode() && !self.agent_editor_open())
+        {
+            return false;
+        }
+        self.panes.contains(pane) && pane.focus_handle(cx).is_rendered(window)
+    }
+
+    fn navigation_pane(&self, window: &Window, cx: &App) -> Option<Entity<Pane>> {
+        self.last_active_center_pane
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .filter(|pane| self.pane_is_visible(pane, window, cx))
+            .or_else(|| {
+                std::iter::once(&self.active_pane)
+                    .chain(&self.panes)
+                    .find(|pane| self.pane_is_visible(pane, window, cx))
+                    .cloned()
+            })
+    }
+
+    fn navigation_panel(&self, dock: &Entity<Dock>, cx: &App) -> Option<Arc<dyn PanelHandle>> {
+        // Agent mode moves tools into tabs, while their classic docks keep their state.
+        if self.is_agent_mode() {
+            return None;
+        }
+        let panel = dock.read(cx).visible_panel()?;
+        if let Some(zoomed) = &self.zoomed
+            && zoomed != &panel.to_any().downgrade()
+        {
+            return None;
+        }
+        Some(panel.clone())
+    }
+
+    fn mounted_panel_focus(
+        panel: &dyn PanelHandle,
+        window: &Window,
+        cx: &App,
+    ) -> Option<FocusHandle> {
+        if !panel.enabled(cx) {
+            return None;
+        }
+        let root = panel.panel_focus_handle(cx);
+        let preferred = panel.activation_focus_handle(cx);
+        if preferred.is_rendered(window) {
+            Some(preferred)
+        } else {
+            root.is_rendered(window).then_some(root)
+        }
+    }
+
+    fn focus_owner(&self, handle: &FocusHandle, window: &Window, cx: &App) -> Option<EntityId> {
+        if !handle.is_rendered(window) {
+            return None;
+        }
+        for pane in &self.panes {
+            if pane.focus_handle(cx).contains(handle, window) {
+                if !self.pane_is_visible(pane, window, cx) {
+                    return None;
+                }
+                return Some(
+                    pane.read(cx)
+                        .active_item()
+                        .filter(|item| item.item_focus_handle(cx).contains(handle, window))
+                        .map_or_else(|| pane.entity_id(), |item| item.item_id()),
+                );
+            }
+        }
+        for dock in self.all_docks() {
+            let position = dock.read(cx).position();
+            let wrapper = self.region_focus_handles.dock(position);
+            if dock.focus_handle(cx).contains(handle, window)
+                || handle == wrapper
+                || self.zoomed_position == Some(position)
+                    && dock
+                        .read(cx)
+                        .active_panel()
+                        .is_some_and(|panel| panel.panel_focus_handle(cx).contains(handle, window))
+            {
+                let panel = self.navigation_panel(dock, cx)?;
+                return (panel.enabled(cx)
+                    && (handle == wrapper
+                        || dock.focus_handle(cx) == *handle
+                        || panel.panel_focus_handle(cx).contains(handle, window)))
+                .then(|| panel.panel_id());
+            }
+        }
+        Some(self.weak_self.entity_id())
+    }
+
+    fn focus_navigation_pane(
+        &mut self,
+        pane: &Entity<Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = pane.read(cx).preferred_focus_handle(window, cx);
+        target.focus(window, cx);
+        // GPUI delivers FocusIn after drawing. An immediate next command (such as
+        // NewFile) must already see the pane that accepted the keystroke.
+        if target.is_focused(window) && self.active_pane != *pane {
+            self.set_active_pane(pane, window, cx);
+            cx.notify();
+        }
+    }
+
     pub fn activate_pane_in_direction(
         &mut self,
         direction: SplitDirection,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) {
         use ActivateInDirectionTarget as Target;
         enum Origin {
@@ -6312,10 +6437,13 @@ impl Workspace {
             Center,
         }
 
+        if !self.owns_window_chrome() || self.modal_layer.read(cx).has_active_modal() {
+            return;
+        }
         let standalone_sidebar = self
             .sidebar_focus_handle
             .as_ref()
-            .filter(|_| !self.agent_mode_available(cx));
+            .filter(|handle| handle.is_rendered(window) && !self.agent_mode_available(cx));
         let origin: Origin = if standalone_sidebar.is_some_and(|h| h.contains_focused(window, cx)) {
             Origin::Sidebar
         } else {
@@ -6326,7 +6454,9 @@ impl Workspace {
             ]
             .into_iter()
             .find_map(|(dock, origin)| {
-                if dock.focus_handle(cx).contains_focused(window, cx) && dock.read(cx).is_open() {
+                if dock.focus_handle(cx).contains_focused(window, cx)
+                    && self.navigation_panel(dock, cx).is_some()
+                {
                     Some(origin)
                 } else {
                     None
@@ -6335,22 +6465,11 @@ impl Workspace {
             .unwrap_or(Origin::Center)
         };
 
-        let get_last_active_pane = || {
-            let pane = self
-                .last_active_center_pane
-                .clone()
-                .unwrap_or_else(|| {
-                    self.panes
-                        .first()
-                        .expect("There must be an active pane")
-                        .downgrade()
-                })
-                .upgrade()?;
-            (pane.read(cx).items_len() != 0).then_some(pane)
+        let get_last_active_pane = || self.navigation_pane(window, cx);
+        let try_dock = |dock: &Entity<Dock>| {
+            self.navigation_panel(dock, cx)
+                .map(|panel| Target::Dock(dock.clone(), panel.panel_id()))
         };
-
-        let try_dock =
-            |dock: &Entity<Dock>| dock.read(cx).is_open().then(|| Target::Dock(dock.clone()));
 
         let sidebar_target = standalone_sidebar.map(|h| Target::Sidebar(h.clone()));
 
@@ -6385,8 +6504,12 @@ impl Workspace {
             // We're in the center, so we first try to go to a different pane,
             // otherwise try to go to a dock.
             (Origin::Center, direction) => {
-                if let Some(pane) = self.find_pane_in_direction(direction, cx) {
-                    Some(Target::Pane(pane))
+                if let Some(pane) =
+                    self.center
+                        .find_pane_in_direction(&self.active_pane, direction, cx)
+                    && self.pane_is_visible(pane, window, cx)
+                {
+                    Some(Target::Pane(pane.clone()))
                 } else {
                     match direction {
                         SplitDirection::Up => None,
@@ -6468,28 +6591,35 @@ impl Workspace {
         };
 
         match target {
-            Some(ActivateInDirectionTarget::Pane(pane)) => {
-                let pane = pane.read(cx);
-                if let Some(item) = pane.active_item() {
-                    item.item_focus_handle(cx).focus(window, cx);
-                } else {
-                    log::error!(
-                        "Could not find a focus target when in switching focus in {direction} direction for a pane",
-                    );
-                }
-            }
-            Some(ActivateInDirectionTarget::Dock(dock)) => {
-                // Defer this to avoid a panic when the dock's active panel is already on the stack.
+            Some(Target::Pane(pane)) => self.focus_navigation_pane(&pane, window, cx),
+            Some(Target::Dock(dock, panel_id)) => {
+                let workspace = self.weak_handle();
+                let source = window.focused(cx);
+                // A terminal or debugger panel may still be borrowed by its own
+                // action handler. Resolve the actual child only after it returns.
                 window.defer(cx, move |window, cx| {
-                    let dock = dock.read(cx);
-                    if let Some(panel) = dock.active_panel() {
-                        panel.activation_focus_handle(cx).focus(window, cx);
-                    } else {
-                        log::error!("Could not find a focus target when in switching focus in {direction} direction for a {:?} dock", dock.position());
+                    let Some(workspace) = workspace.upgrade() else {
+                        return;
+                    };
+                    let workspace = workspace.read(cx);
+                    if !workspace.owns_window_chrome()
+                        || workspace.modal_layer.read(cx).has_active_modal()
+                        || window.focused(cx) != source
+                        || source.as_ref().is_some_and(|handle| {
+                            workspace.focus_owner(handle, window, cx).is_none()
+                        })
+                    {
+                        return;
                     }
-                })
+                    if let Some(panel) = workspace.navigation_panel(&dock, cx)
+                        && panel.panel_id() == panel_id
+                        && let Some(target) = Self::mounted_panel_focus(panel.as_ref(), window, cx)
+                    {
+                        target.focus(window, cx);
+                    }
+                });
             }
-            Some(ActivateInDirectionTarget::Sidebar(focus_handle)) => {
+            Some(Target::Sidebar(focus_handle)) => {
                 focus_handle.focus(window, cx);
             }
             None => {}
@@ -6548,7 +6678,7 @@ impl Workspace {
     }
 
     pub fn find_pane_in_direction(
-        &mut self,
+        &self,
         direction: SplitDirection,
         cx: &App,
     ) -> Option<Entity<Pane>> {
@@ -6874,7 +7004,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Pane> {
-        let new_pane = self.add_pane(window, cx);
+        let new_pane = self.split_pane_without_focus(pane_to_split, split_direction, window, cx);
+        window.focus(&new_pane.focus_handle(cx), cx);
+        new_pane
+    }
+
+    /// An asynchronous open may finish after the user has moved to another window or tab.
+    pub fn split_pane_without_focus(
+        &mut self,
+        pane_to_split: Entity<Pane>,
+        split_direction: SplitDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Pane> {
+        let new_pane = self.create_pane(window, cx);
         self.center
             .split(&pane_to_split, &new_pane, split_direction);
         cx.notify();
@@ -9333,8 +9476,9 @@ impl Workspace {
     }
 
     pub fn hide_modal(&mut self, window: &mut Window, cx: &mut App) -> bool {
-        self.modal_layer
-            .update(cx, |modal_layer, cx| modal_layer.hide_modal(window, cx))
+        self.modal_layer.update(cx, |modal_layer, cx| {
+            modal_layer.dismiss(Some(self), window, cx)
+        })
     }
 
     fn reopen_last_picker(
@@ -9461,22 +9605,18 @@ impl Workspace {
         // focusing it announces the region instead of falling back to the whole
         // window. We only make it focusable in that case so it never adds a
         // hitbox or intercepts mouse focus for other users.
-        let (dock_element_id, dock_label) = match position {
-            DockPosition::Left => ("left-dock", ui::t("Left dock")),
-            DockPosition::Right => ("right-dock", ui::t("Right dock")),
-            DockPosition::Bottom => ("bottom-dock", ui::t("Bottom dock")),
+        let dock_element_id = match position {
+            DockPosition::Left => "left-dock",
+            DockPosition::Right => "right-dock",
+            DockPosition::Bottom => "bottom-dock",
         };
         let dock_is_open = dock.read(cx).is_visible();
-        let a11y_active = window.is_a11y_active();
 
         let mut container = div()
             .id(dock_element_id)
-            .when(dock_is_open, |this| {
-                this.role(gpui::Role::Complementary)
-                    .aria_label(dock_label)
-                    .when(a11y_active, |this| {
-                        this.track_focus(self.region_focus_handles.dock(position))
-                    })
+            .when(dock_is_open && self.zoomed.is_none(), |this| {
+                self.region_focus_handles
+                    .landmark(this, Some(position), window)
             })
             .flex()
             .overflow_hidden()
@@ -9554,57 +9694,41 @@ impl Workspace {
     /// status bar. Closed docks are skipped. Used by
     /// [`FocusNextPart`]/[`FocusPreviousPart`] so keyboard and screen-reader
     /// users can move between regions without a mouse.
-    fn focusable_parts(&self, cx: &App) -> Vec<FocusablePart> {
-        // The interactive focus target inside an open dock: the active panel, or
-        // the dock itself as a fallback. This is what region navigation focuses
-        // when no screen reader is active (preserving the previous behavior).
-        fn dock_content_handle(dock: &Entity<Dock>, cx: &App) -> FocusHandle {
-            let dock = dock.read(cx);
-            dock.active_panel()
-                .map(|panel| panel.activation_focus_handle(cx))
-                .unwrap_or_else(|| dock.focus_handle(cx))
-        }
-
-        let dock_part = |dock: &Entity<Dock>, wrapper: &FocusHandle| {
-            dock.read(cx)
-                .is_visible()
-                .then(|| FocusablePart::landmark(wrapper.clone(), dock_content_handle(dock, cx)))
+    fn focusable_parts(&self, window: &Window, cx: &App) -> Vec<FocusablePart> {
+        let dock_part = |dock: &Entity<Dock>| {
+            let panel = self.navigation_panel(dock, cx)?;
+            let content = Self::mounted_panel_focus(panel.as_ref(), window, cx)?;
+            let wrapper = self.region_focus_handles.dock(dock.read(cx).position());
+            Some(FocusablePart::landmark(wrapper.clone(), content))
         };
 
         let mut parts = Vec::new();
-        if self.titlebar_item.is_some() {
-            // The title bar is an ARIA toolbar, so region navigation lands on
-            // its first control rather than the toolbar container.
+        if self.titlebar_item.is_some() && self.titlebar_focus_handle.is_rendered(window) {
             parts.push(FocusablePart::toolbar(self.titlebar_focus_handle.clone()));
         }
-        parts.extend(dock_part(
-            &self.left_dock,
-            &self.region_focus_handles.left_dock,
-        ));
-
-        let center_pane = self
-            .last_active_center_pane
-            .as_ref()
-            .and_then(|pane| pane.upgrade())
-            .unwrap_or_else(|| self.center.first_pane());
-        parts.push(FocusablePart::landmark(
-            self.region_focus_handles.editor.clone(),
-            center_pane.read(cx).focus_handle(cx),
-        ));
-
-        parts.extend(dock_part(
-            &self.right_dock,
-            &self.region_focus_handles.right_dock,
-        ));
-        parts.extend(dock_part(
-            &self.bottom_dock,
-            &self.region_focus_handles.bottom_dock,
-        ));
-        if self.status_bar_visible(cx) {
-            // Region navigation should never focus an unmounted toolbar.
-            parts.push(FocusablePart::toolbar(
-                self.status_bar.read(cx).focus_handle(cx),
+        parts.extend(dock_part(&self.left_dock));
+        if self.agent_conversation_visible()
+            && let Some(panel) = self.agent_panel(cx)
+            && let Some(content) = Self::mounted_panel_focus(panel.as_ref(), window, cx)
+        {
+            parts.push(FocusablePart::landmark(
+                panel.panel_focus_handle(cx),
+                content,
             ));
+        }
+        if let Some(pane) = self.navigation_pane(window, cx) {
+            parts.push(FocusablePart::landmark(
+                self.region_focus_handles.editor.clone(),
+                pane.focus_handle(cx),
+            ));
+        }
+        parts.extend(dock_part(&self.right_dock));
+        parts.extend(dock_part(&self.bottom_dock));
+        if self.status_bar_visible(cx) {
+            let status_bar = self.status_bar.read(cx).focus_handle(cx);
+            if status_bar.is_rendered(window) {
+                parts.push(FocusablePart::toolbar(status_bar));
+            }
         }
         parts
     }
@@ -9612,7 +9736,10 @@ impl Workspace {
     /// Moves focus to the next (or previous) visible window region. See
     /// [`FocusNextPart`].
     fn move_part_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let parts = self.focusable_parts(cx);
+        if !self.owns_window_chrome() || self.modal_layer.read(cx).has_active_modal() {
+            return;
+        }
+        let parts = self.focusable_parts(window, cx);
         if parts.is_empty() {
             return;
         }
@@ -9648,7 +9775,7 @@ impl Workspace {
                 // Without a screen reader, focus the interactive content so
                 // sighted keyboard users land somewhere usable, unchanged from
                 // before this feature existed.
-                if window.is_a11y_active() {
+                if window.is_a11y_active() && part.container.is_rendered(window) {
                     window.focus(&part.container, cx);
                 } else {
                     window.focus(content, cx);
@@ -9700,10 +9827,8 @@ impl Workspace {
     ) -> impl IntoElement {
         div()
             .id("editor-region")
-            .role(gpui::Role::Main)
-            .aria_label(ui::t("Editor"))
-            .when(window.is_a11y_active(), |this| {
-                this.track_focus(&self.region_focus_handles.editor)
+            .when(self.zoomed.is_none(), |this| {
+                self.region_focus_handles.landmark(this, None, window)
             })
             .size_full()
             .relative()
@@ -10451,7 +10576,7 @@ fn finish_opening_items(
 #[derive(Clone)]
 enum ActivateInDirectionTarget {
     Pane(Entity<Pane>),
-    Dock(Entity<Dock>),
+    Dock(Entity<Dock>, EntityId),
     Sidebar(FocusHandle),
 }
 
@@ -10538,6 +10663,31 @@ impl RegionFocusHandles {
             DockPosition::Right => &self.right_dock,
             DockPosition::Bottom => &self.bottom_dock,
         }
+    }
+
+    fn landmark(
+        &self,
+        element: Stateful<Div>,
+        position: Option<DockPosition>,
+        window: &Window,
+    ) -> Stateful<Div> {
+        let (role, label, handle) = match position {
+            Some(position) => {
+                let label = match position {
+                    DockPosition::Left => ui::t("Left dock"),
+                    DockPosition::Right => ui::t("Right dock"),
+                    DockPosition::Bottom => ui::t("Bottom dock"),
+                };
+                (gpui::Role::Complementary, label, self.dock(position))
+            }
+            None => (gpui::Role::Main, ui::t("Editor"), &self.editor),
+        };
+        element
+            .role(role)
+            .aria_label(label)
+            .when(window.is_a11y_active(), |element| {
+                element.track_focus(handle)
+            })
     }
 }
 
@@ -11152,7 +11302,13 @@ impl Render for Workspace {
                                         })
                                         .into_any_element(),
                                 };
-                                let overlay = div()
+                                let overlay = self
+                                    .region_focus_handles
+                                    .landmark(
+                                        div().id("zoomed-region"),
+                                        self.zoomed_position,
+                                        window,
+                                    )
                                     .occlude()
                                     .absolute()
                                     .overflow_hidden()
@@ -13798,6 +13954,8 @@ fn load_legacy_panel_size(
 
 #[cfg(test)]
 mod tests {
+    mod focus_navigation;
+
     use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
     use super::*;
@@ -21448,12 +21606,12 @@ mod tests {
             });
             cx.run_until_parked();
             assert_eq!(cx.debug_bounds("workspace-status-bar").is_some(), !enabled);
-            workspace.read_with(cx, |workspace, cx| {
+            workspace.update_in(cx, |workspace, window, cx| {
                 assert_eq!(workspace.status_bar_visible(cx), !enabled);
                 let status_bar = workspace.status_bar().read(cx).focus_handle(cx);
                 assert_eq!(
                     workspace
-                        .focusable_parts(cx)
+                        .focusable_parts(window, cx)
                         .iter()
                         .any(|part| part.container == status_bar),
                     !enabled

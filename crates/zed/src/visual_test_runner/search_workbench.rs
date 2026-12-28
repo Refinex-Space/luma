@@ -826,6 +826,88 @@ pub(super) fn preview(
         "Expected the exact occurrence in the source editor"
     );
     shot("14-jump", cx)?;
+    let (original, original_count, empty) = handle.update(cx, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let original = workspace.active_pane().clone();
+            let count = original.read(cx).items_len();
+            let editor = workspace
+                .active_item_as::<Editor>(cx)
+                .context("jump editor")?;
+            let empty = workspace.split_pane(
+                original.clone(),
+                workspace::SplitDirection::Right,
+                window,
+                cx,
+            );
+            editor.focus_handle(cx).focus(window, cx);
+            anyhow::Ok((original, count, empty))
+        })
+    })??;
+    shot("14a-split-layout", cx)?;
+    handle.update(cx, |_, window, cx| {
+        let workspace = workspace.read(cx);
+        ensure!(
+            workspace.active_pane() == &original,
+            "Original pane did not regain focus"
+        );
+        ensure!(
+            original.read(cx).has_focus(window, cx),
+            "No input in the original pane"
+        );
+        ensure!(
+            empty.focus_handle(cx).is_rendered(window),
+            "Empty pane was never mounted"
+        );
+        ensure!(
+            workspace
+                .find_pane_in_direction(workspace::SplitDirection::Right, cx)
+                .as_ref()
+                == Some(&empty),
+            "No right pane at the current cursor"
+        );
+        ensure!(
+            window.is_action_available(&workspace::ActivatePaneRight, cx),
+            "No right navigation handler"
+        );
+        anyhow::Ok(())
+    })??;
+    press("cmd-k cmd-right", cx);
+    shot("15-empty-split", cx)?;
+    ensure!(
+        handle.update(cx, |_, window, cx| {
+            workspace.read(cx).active_pane() == &empty
+                && empty.focus_handle(cx).is_focused(window)
+                && empty.read(cx).items_len() == 0
+        })?,
+        "Directional navigation did not activate the empty split"
+    );
+    press("shift shift", cx);
+    ensure!(modal(cx)?, "Search did not open from the empty split");
+    press("escape", cx);
+    ensure!(
+        handle.update(cx, |_, window, cx| empty
+            .focus_handle(cx)
+            .is_focused(window))?,
+        "Dismissing search did not restore the empty split"
+    );
+    press("cmd-n", cx);
+    input("let ready = true;", cx);
+    ensure!(
+        handle.update(cx, |_, window, cx| {
+            workspace.read(cx).active_pane() == &empty
+                && original.read(cx).items_len() == original_count
+                && empty.read(cx).items_len() == 1
+                && workspace
+                    .read(cx)
+                    .active_item_as::<Editor>(cx)
+                    .is_some_and(|editor| {
+                        editor.focus_handle(cx).is_focused(window)
+                            && editor.read(cx).text(cx) == "let ready = true;"
+                    })
+        })?,
+        "New file and first input must belong to the selected split"
+    );
+    shot("16-split-input", cx)?;
     cx.background_executor.forbid_parking();
     Ok(())
 }

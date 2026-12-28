@@ -1201,6 +1201,162 @@ fn test_toggle_breadcrumb_does_not_change_settings(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn new_file_stays_in_the_requested_empty_split_after_focus_moves(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let (original, first, second) = workspace.update_in(cx, |workspace, window, cx| {
+        let buffer = cx.new(|cx| language::Buffer::local("opened first", cx));
+        let original = cx.new(|cx| Editor::for_buffer(buffer, None, window, cx));
+        workspace.add_item_to_active_pane(Box::new(original.clone()), None, true, window, cx);
+        let first = workspace.active_pane().clone();
+        let second = workspace.split_pane(first.clone(), SplitDirection::Right, window, cx);
+        (original, first, second)
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(workspace::ActivatePaneRight);
+    cx.run_until_parked();
+    let creating = workspace.update_in(cx, |workspace, window, cx| {
+        assert_eq!(workspace.active_pane(), &second);
+        let creating = Editor::new_in_workspace(workspace, window, cx);
+        original.focus_handle(cx).focus(window, cx);
+        creating
+    });
+    let created = creating.await.expect("a local untitled editor");
+    cx.run_until_parked();
+    workspace.update_in(cx, |workspace, window, cx| {
+        assert_eq!(first.read(cx).items_len(), 1);
+        assert_eq!(second.read(cx).items_len(), 1);
+        assert_eq!(
+            second.read(cx).active_item().map(|item| item.item_id()),
+            Some(created.entity_id())
+        );
+        assert_eq!(workspace.active_pane(), &first);
+        assert!(original.focus_handle(cx).is_focused(window));
+    });
+}
+
+#[gpui::test]
+async fn new_file_stays_in_the_background_when_the_user_selects_another_tab(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    cx.update_global(|store: &mut SettingsStore, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.workspace.max_tabs = std::num::NonZero::new(1);
+        });
+    });
+    let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let (creating, selected) = workspace.update_in(cx, |workspace, window, cx| {
+        let creating = Editor::new_in_workspace(workspace, window, cx);
+        let buffer = cx.new(|cx| language::Buffer::local("opened later", cx));
+        let selected = cx.new(|cx| Editor::for_buffer(buffer, None, window, cx));
+        workspace.add_item_to_active_pane(Box::new(selected.clone()), None, true, window, cx);
+        (creating, selected)
+    });
+    let created = creating.await.expect("a local untitled editor");
+    cx.run_until_parked();
+    workspace.update_in(cx, |workspace, window, cx| {
+        let pane = workspace.active_pane().read(cx);
+        assert_eq!(pane.items_len(), 2);
+        assert!(
+            pane.items()
+                .any(|item| item.item_id() == created.entity_id())
+        );
+        assert_eq!(
+            workspace.active_item_as::<Editor>(cx),
+            Some(selected.clone())
+        );
+        assert!(selected.focus_handle(cx).is_focused(window));
+    });
+    cx.simulate_input("!");
+    assert_eq!(
+        selected.read_with(cx, |editor, cx| editor.text(cx)),
+        "!opened later"
+    );
+    assert!(
+        created
+            .read_with(cx, |editor, cx| editor.text(cx))
+            .is_empty()
+    );
+}
+
+#[gpui::test]
+async fn new_file_stays_in_the_source_workspace_after_switching_projects(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let other = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    cx.run_until_parked();
+    let (creating, current) = multi.update_in(cx, |multi, window, cx| {
+        multi.retain_active_workspace(cx);
+        let creating = workspace.update(cx, |workspace, cx| {
+            Editor::create_in_pane(workspace, Some(SplitDirection::Right), window, cx)
+        });
+        let current = multi.test_add_workspace(other, window, cx);
+        (creating, current)
+    });
+    let created = creating
+        .await
+        .expect("create the split in the retained project");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert_eq!(multi.read(cx).workspace(), &current);
+        assert_eq!(workspace.read(cx).panes().len(), 2);
+        assert!(
+            workspace
+                .read(cx)
+                .items(cx)
+                .any(|item| item.item_id() == created.entity_id())
+        );
+        assert!(current.read(cx).items(cx).next().is_none());
+        assert!(current.focus_handle(cx).contains_focused(window, cx));
+    });
+}
+
+#[gpui::test]
+async fn new_file_stays_out_of_a_removed_pane_and_its_neighbor(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let (first, second) = workspace.update_in(cx, |workspace, window, cx| {
+        let first = workspace.active_pane().clone();
+        let second = workspace.split_pane(first.clone(), SplitDirection::Right, window, cx);
+        (first, second)
+    });
+    cx.run_until_parked();
+    cx.focus(&second);
+    cx.run_until_parked();
+    let creating = workspace.update_in(cx, |workspace, window, cx| {
+        assert_eq!(workspace.active_pane(), &second);
+        let creating = Editor::create_in_pane(workspace, Some(SplitDirection::Down), window, cx);
+        second.update(cx, |_, cx| {
+            cx.emit(workspace::pane::Event::Remove {
+                focus_on_pane: None,
+            })
+        });
+        creating
+    });
+    let error = creating.await.expect_err("the original split was closed");
+    assert_eq!(error.to_string(), ui::t("The target pane was closed."));
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.panes(), std::slice::from_ref(&first));
+        assert_eq!(first.read(cx).items_len(), 0);
+        assert_eq!(second.read(cx).items_len(), 0);
+    });
+}
+
+#[gpui::test]
 async fn test_minimap_defaults_to_workspace_editors(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
