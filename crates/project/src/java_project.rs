@@ -21,7 +21,7 @@ pub use graph::JavaDependencyGraph;
 pub(crate) use jdt::{default_sdk, source_attachment};
 use serde::Deserialize;
 pub(crate) use store::JavaProjects;
-pub use store::{JavaImportStatus, JavaProjectState};
+pub use store::{JavaImportStatus, JavaProjectState, JavaSemanticState, JavaSemanticVersion};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JavaProjectKind {
@@ -298,6 +298,105 @@ impl JavaProjectSnapshot {
                     .or_else(|| self.paths.get(ancestor))
             })
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// Duplicate declarations of a source root can disagree on the source set.
+    /// Retain a known module without inferring a test scope from its directory name.
+    pub fn source_ownership(&self, path: &Path) -> Option<(&JavaModule, Option<&JavaSourceRoot>)> {
+        let owners = self.owners(path);
+        let owner = owners.first()?;
+        if owners.iter().any(|other| other.module != owner.module) {
+            return None;
+        }
+        let module = self.module(&owner.module)?;
+        if owners.iter().any(|other| {
+            !matches!(
+                other.kind,
+                JavaPathKind::Root(JavaRootKind::Source) | JavaPathKind::Content
+            )
+        }) {
+            return Some((module, None));
+        }
+        let matching = module
+            .roots
+            .iter()
+            .filter(|root| path.starts_with(&root.path));
+        let root = matching
+            .clone()
+            .max_by_key(|root| root.path.components().count());
+        let root = root.filter(|root| {
+            root.kind == JavaRootKind::Source
+                && root.kind_origin != JavaOrigin::Unknown
+                && matching
+                    .filter(|other| other.path == root.path)
+                    .all(|other| {
+                        other.kind == root.kind
+                            && other.kind_origin != JavaOrigin::Unknown
+                            && other.test == root.test
+                            && other.source_set == root.source_set
+                            && other.generated == root.generated
+                    })
+        });
+        Some((module, root))
+    }
+
+    /// Check a single invocation in caller-to-callee order, even for backward traces.
+    pub(crate) fn permits_value_flow(&self, caller: &Path, callee: &Path) -> bool {
+        let source = |path: &Path| {
+            let (module, root) = self.source_ownership(path)?;
+            let root = root?;
+            if path.extension()? != "java"
+                || path == root.path
+                || module.kind == JavaProjectKind::Container
+                || !module.directory.starts_with(&self.root)
+                || !root.path.starts_with(&module.directory)
+                || root.generated.is_some()
+                || !matches!(
+                    (root.source_set.as_deref(), root.test),
+                    (None, _) | (Some("main"), false) | (Some("test"), true)
+                )
+            {
+                return None;
+            }
+            Some((module, root.test))
+        };
+        let (Some((caller, caller_test)), Some((callee, callee_test))) =
+            (source(caller), source(callee))
+        else {
+            return false;
+        };
+        if callee_test && !caller_test {
+            return false;
+        }
+        if caller.directory == callee.directory {
+            return true;
+        }
+
+        // The graph resolves unique JDT names but collapses duplicate classpath entries
+        // and drops their scopes. Require the original reference as well.
+        if !self
+            .graph()
+            .dependencies(&caller.directory)
+            .is_some_and(|dependencies| dependencies.contains(&callee.directory))
+        {
+            return false;
+        }
+        let mut references = caller
+            .dependencies
+            .iter()
+            .filter(|reference| Some(&reference.project) == callee.name.as_ref());
+        let (Some(reference), None) = (references.next(), references.next()) else {
+            return false;
+        };
+        if (reference.test && !caller_test) || (reference.without_test_code && callee_test) {
+            return false;
+        }
+        // Eclipse CPE_PROJECT entries can carry no Maven or Gradle scope at all.
+        match reference.scope.as_deref() {
+            None | Some("compile" | "provided" | "main") => true,
+            Some("test" | "testCompile") => caller_test,
+            _ => false,
+        }
     }
 
     fn cache_attachment(

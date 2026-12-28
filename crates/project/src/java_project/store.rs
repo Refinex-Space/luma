@@ -26,8 +26,47 @@ pub enum JavaImportStatus {
     Restricted,
 }
 
+/// Generated sources may change without a classpath import. Compare the whole
+/// version before consuming a result, even when the source buffer is untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JavaSemanticVersion {
+    pub tree: WorktreeId,
+    pub server: LanguageServerId,
+    session: u64,
+    pub import: u64,
+    pub generated: u64,
+}
+
+impl serde::Serialize for JavaSemanticVersion {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(
+            &(
+                self.tree,
+                self.server.0,
+                self.session,
+                self.import,
+                self.generated,
+            ),
+            serializer,
+        )
+    }
+}
+
+/// A failed import can retain a snapshot for inspection. It cannot certify a new query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum JavaSemanticState {
+    Untracked,
+    Loading,
+    AwaitingBuildSync,
+    Restricted,
+    Ambiguous,
+    Failed,
+    Ready(JavaSemanticVersion),
+}
+
 pub struct JavaProjectState {
     tree: WorktreeId,
+    session: u64,
     status: JavaImportStatus,
     snapshot: Option<Arc<JavaProjectSnapshot>>,
     // Retain JDT's inputs separately. A clean build or a new profile must
@@ -51,6 +90,27 @@ pub struct JavaProjectState {
 }
 
 impl JavaProjectState {
+    pub(crate) fn semantic_state(&self, server: LanguageServerId) -> JavaSemanticState {
+        match self.status() {
+            JavaImportStatus::Loading => JavaSemanticState::Loading,
+            JavaImportStatus::AwaitingBuildSync => JavaSemanticState::AwaitingBuildSync,
+            JavaImportStatus::Restricted => JavaSemanticState::Restricted,
+            JavaImportStatus::Failed(_) => JavaSemanticState::Failed,
+            JavaImportStatus::Ready => {
+                let Some(snapshot) = self.snapshot() else {
+                    return JavaSemanticState::Failed;
+                };
+                JavaSemanticState::Ready(JavaSemanticVersion {
+                    tree: self.tree,
+                    server,
+                    session: self.session,
+                    import: snapshot.revision,
+                    generated: self.generated_revision,
+                })
+            }
+        }
+    }
+
     pub fn generated_revision(&self) -> u64 {
         self.generated_revision
     }
@@ -88,13 +148,36 @@ impl JavaProjectState {
 
 #[derive(Default)]
 pub(crate) struct JavaProjects {
-    servers: BTreeMap<LanguageServerId, JavaProjectState>,
+    next_session: u64,
+    source_revisions: BTreeMap<WorktreeId, u64>,
+    pub(super) servers: BTreeMap<LanguageServerId, JavaProjectState>,
     protected: BTreeMap<WorktreeId, BTreeSet<PathBuf>>,
     markers: BTreeMap<WorktreeId, BTreeSet<Arc<RelPath>>>,
 }
 
 impl JavaProjects {
+    pub(crate) fn is_source_input(path: &RelPath) -> bool {
+        path.extension() == Some("java")
+            || path.file_name() == Some("pom.xml")
+            || matches!(
+                path.as_unix_str(),
+                ".mvn/extensions.xml" | ".mvn/maven.config" | ".mvn/jvm.config"
+            )
+    }
+
+    pub(crate) fn source_changed(&mut self, tree: WorktreeId) {
+        *self.source_revisions.entry(tree).or_default() += 1;
+    }
+
+    pub(super) fn source_revision(&self, tree: WorktreeId) -> u64 {
+        self.source_revisions
+            .get(&tree)
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub(crate) fn remove_worktree(&mut self, id: WorktreeId) {
+        self.source_revisions.remove(&id);
         self.servers.retain(|_, state| state.tree != id);
         self.markers.remove(&id);
     }
@@ -371,6 +454,36 @@ impl Project {
             .collect()
     }
 
+    /// In-memory and disk edits advance independently of the JDT import.
+    pub fn java_source_revision(&self, tree: WorktreeId) -> u64 {
+        self.java_projects.source_revision(tree)
+    }
+
+    /// A document-bound navigation may select one JDT instance. Callers that
+    /// apply changes or execute code require a unique import and pass None.
+    pub fn java_semantic_state(
+        &self,
+        tree: WorktreeId,
+        server: Option<LanguageServerId>,
+    ) -> JavaSemanticState {
+        if !self.is_local() || self.is_shared() {
+            return JavaSemanticState::Restricted;
+        }
+        let mut imports = self.java_projects_for_worktree(tree);
+        let Some((first, state)) = imports.next() else {
+            return JavaSemanticState::Untracked;
+        };
+        match server {
+            Some(id) if id != first => imports
+                .find(|(candidate, _)| *candidate == id)
+                .map_or(JavaSemanticState::Ambiguous, |(_, state)| {
+                    state.semantic_state(id)
+                }),
+            None if imports.next().is_some() => JavaSemanticState::Ambiguous,
+            _ => state.semantic_state(first),
+        }
+    }
+
     /// Returns the unambiguous import. Different JDT toolchains may share a worktree.
     pub fn java_project(&self, worktree: WorktreeId) -> Option<&JavaProjectState> {
         let mut states = self.java_projects_for_worktree(worktree);
@@ -581,10 +694,12 @@ impl Project {
                 });
             }
         });
+        self.java_projects.next_session += 1;
         self.java_projects.servers.insert(
             id,
             JavaProjectState {
                 tree,
+                session: self.java_projects.next_session,
                 status: if trusted {
                     JavaImportStatus::Loading
                 } else {
@@ -618,6 +733,11 @@ impl Project {
         changes: &UpdatedEntriesSet,
         cx: &mut Context<Self>,
     ) {
+        if changes.iter().any(|(path, _, change)| {
+            *change != PathChange::Loaded && JavaProjects::is_source_input(path)
+        }) {
+            self.java_projects.source_changed(tree);
+        }
         // Keep menu opening independent of the number of files in a non-Java worktree.
         for (path, _, change) in changes.iter() {
             if is_project_marker(path) {

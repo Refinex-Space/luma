@@ -4270,6 +4270,11 @@ impl Project {
         }
         if matches!(event, BufferEvent::Edited { .. } | BufferEvent::Reloaded) {
             if let Some(file) = File::from_dyn(buffer.read(cx).file())
+                && java_project::JavaProjects::is_source_input(&file.path)
+            {
+                self.java_projects.source_changed(file.worktree_id(cx));
+            }
+            if let Some(file) = File::from_dyn(buffer.read(cx).file())
                 && gradle::is_control(Path::new(file.path.as_unix_str()))
                 && self.gradle.remove(file.worktree_id(cx))
             {

@@ -440,6 +440,207 @@ fn captured() -> Value {
 }
 
 #[gpui::test]
+async fn java_project_value_flow_follows_one_eclipse_project_reference(cx: &mut TestAppContext) {
+    init(cx);
+    let root = Path::new(util::path!("/project"));
+    let directories = ["util", "util/base", "util-rt"].map(|path| root.join(path));
+    let projects = directories.each_ref().map(|path| uri(path));
+    let mut sources = Vec::new();
+    let mut settings = json!({});
+    // Eclipse uses workspace names, including when the project is in a nested directory.
+    for ((directory, name), dependency) in directories
+        .iter()
+        .zip(["util", "util-base", "util-rt"])
+        .zip([Some("/util-base"), Some("/util-rt"), None])
+    {
+        let source = directory.join("src");
+        sources.push(json!({"path": source, "projectName": name}));
+        let mut entries = vec![json!({"kind":3,"path":source})];
+        if let Some(path) = dependency {
+            entries.push(json!({"kind":2, "path":path, "attributes":{}}));
+        }
+        settings[uri(directory)] = json!({
+            "org.eclipse.jdt.ls.core.natureIds": ["org.eclipse.jdt.core.javanature"],
+            "org.eclipse.jdt.ls.core.classpathEntries": entries
+        });
+    }
+    let data = json!({
+        "projects": projects, "all": projects,
+        "sourcePaths": {"status": true, "data": sources}, "entries": settings
+    });
+    let server = server(data, 1, cx);
+    let [util, base, runtime] = directories
+        .each_ref()
+        .map(|path| path.join("src/Util.java"));
+    let snapshot = read(&server, root).await.expect("Eclipse import");
+    assert!(snapshot.permits_value_flow(&util, &base));
+    assert!(snapshot.permits_value_flow(&base, &runtime));
+    assert!(!snapshot.permits_value_flow(&util, &runtime));
+    assert!(!snapshot.permits_value_flow(&base, &util));
+    assert!(!snapshot.permits_value_flow(&runtime, &base));
+
+    server.data.lock()["sourcePaths"]["data"][2]["projectName"] = json!("util-base");
+    let duplicate = read(&server, root).await.expect("ambiguous project name");
+    assert!(!duplicate.permits_value_flow(&util, &base));
+    assert!(!duplicate.permits_value_flow(&util, &runtime));
+    assert!(!duplicate.permits_value_flow(&base, &runtime));
+
+    server.data.lock()["sourcePaths"]["data"][2]["projectName"] = json!("renamed");
+    let renamed = read(&server, root).await.expect("unresolved dependency");
+    assert!(renamed.permits_value_flow(&util, &base));
+    assert!(!renamed.permits_value_flow(&base, &runtime));
+}
+
+#[gpui::test]
+async fn java_project_value_flow_checks_classpath_scope_and_test_visibility(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    let root = Path::new(util::path!("/project"));
+    let app = root.join("application");
+    let main = app.join("src/main/java/Main.java");
+    let test = app.join("src/test/java/Check.java");
+    let library = root.join("library/src/main/java/Library.java");
+    let helper = root.join("library/src/test/java/Helper.java");
+    let server = server(captured()["maven"].clone(), 1, cx);
+    let snapshot = read(&server, root).await.expect("Maven import");
+    assert!(snapshot.permits_value_flow(&main, &library));
+    assert!(snapshot.permits_value_flow(&test, &main));
+    assert!(!snapshot.permits_value_flow(&main, &test));
+    assert!(snapshot.permits_value_flow(&test, &library));
+    assert!(!snapshot.permits_value_flow(&test, &helper));
+
+    let key = "org.eclipse.jdt.ls.core.classpathEntries";
+    for (attributes, allow_main, allow_test) in [
+        (json!({}), true, true),
+        (json!({"maven.scope":"compile"}), true, true),
+        (json!({"maven.scope":"provided"}), true, true),
+        (json!({"gradle_scope":"main"}), true, true),
+        (json!({"gradle_scope":"test"}), false, true),
+        (json!({"gradle_scope":"testCompile"}), false, true),
+        (json!({"gradle_scope":"testRuntime"}), false, false),
+        (json!({"maven.scope":"test"}), false, true),
+        (json!({"test":"true"}), false, true),
+        (json!({"maven.scope":"runtime"}), false, false),
+        (json!({"gradle_scope":"unknown"}), false, false),
+    ] {
+        {
+            let mut data = server.data.lock();
+            let reference = data["entries"]
+                .as_object_mut()
+                .expect("project settings")
+                .values_mut()
+                .filter_map(|settings| settings[key].as_array_mut())
+                .flatten()
+                .find(|entry| entry["kind"] == 2)
+                .expect("reference");
+            reference["attributes"] = attributes.clone();
+        }
+        let snapshot = read(&server, root)
+            .await
+            .expect("import dependency attributes");
+        assert_eq!(
+            snapshot.permits_value_flow(&main, &library),
+            allow_main,
+            "{attributes}"
+        );
+        assert_eq!(
+            snapshot.permits_value_flow(&test, &library),
+            allow_test,
+            "{attributes}"
+        );
+        assert_eq!(
+            snapshot.permits_value_flow(&test, &helper),
+            allow_test,
+            "{attributes}"
+        );
+        assert!(!snapshot.permits_value_flow(&main, &helper), "{attributes}");
+    }
+
+    let mut inconsistent = snapshot;
+    let module = Arc::make_mut(inconsistent.modules.get_mut(&app).expect("app"));
+    let mut reference = module
+        .dependencies
+        .first()
+        .expect("project reference")
+        .clone();
+    reference.without_test_code = false;
+    module.dependencies.push(reference);
+    assert!(!inconsistent.permits_value_flow(&main, &library));
+    assert!(!inconsistent.permits_value_flow(&test, &helper));
+    Arc::make_mut(inconsistent.modules.get_mut(&app).expect("app"))
+        .dependencies
+        .clear();
+    assert!(!inconsistent.permits_value_flow(&main, &library));
+}
+
+#[gpui::test]
+async fn java_project_value_flow_requires_unambiguous_handwritten_java(cx: &mut TestAppContext) {
+    init(cx);
+    let root = Path::new(util::path!("/project"));
+    let cases = captured();
+    let server = server(cases["gradle"].clone(), 1, cx);
+    let app = root.join("app");
+    let main = app.join("src/main/java/Main.java");
+    let test = app.join("code/tests/Check.java");
+    let library = root.join("library/src/main/java/Library.java");
+    let imported = read(&server, root).await.expect("Gradle import");
+    assert!(!imported.permits_value_flow(&test, &library));
+    let snapshot = imported
+        .with_gradle_source_sets(
+            &serde_json::to_vec(&cases["gradle"]["sourceSets"]).expect("source sets"),
+        )
+        .expect("Gradle source sets");
+    assert!(snapshot.permits_value_flow(&main, &library));
+    assert!(snapshot.permits_value_flow(&test, &library));
+    assert!(snapshot.permits_value_flow(&test, &app.join("src/test/java/Extra.java")));
+    assert!(!snapshot.permits_value_flow(&main, &test));
+    for path in [
+        app.join("src/main/java/Main.class"),
+        app.join("src/main/java/../Other.java"),
+        app.join("build/generated/sources/demo/main/Generated.java"),
+        app.join("src/main/resources/Resource.java"),
+        app.join("assets/extra/Extra.java"),
+        app.join("bin/main/Out.java"),
+        app.join("Unknown.java"),
+        PathBuf::from("app/src/main/java/Main.java"),
+    ] {
+        assert!(!snapshot.permits_value_flow(&main, &path), "{path:?}");
+        assert!(!snapshot.permits_value_flow(&path, &main), "{path:?}");
+    }
+    let mut shared = snapshot.modules.clone();
+    let mut duplicate = snapshot
+        .module(&app)
+        .expect("app")
+        .roots
+        .iter()
+        .find(|source| main.starts_with(&source.path))
+        .expect("main root")
+        .clone();
+    Arc::make_mut(shared.get_mut(&root.join("library")).expect("library"))
+        .roots
+        .push(duplicate.clone());
+    let ambiguous = JavaProjectSnapshot::index(2, root.into(), None, shared);
+    assert!(!ambiguous.permits_value_flow(&main, &library));
+    assert!(!ambiguous.permits_value_flow(&test, &main));
+
+    let mut conflicting = snapshot;
+    Arc::make_mut(conflicting.modules.get_mut(&app).expect("app"))
+        .roots
+        .iter_mut()
+        .find(|source| test.starts_with(&source.path))
+        .expect("test root")
+        .source_set = Some("custom".into());
+    assert!(!conflicting.permits_value_flow(&test, &library));
+    duplicate.test = true;
+    Arc::make_mut(conflicting.modules.get_mut(&app).expect("app"))
+        .roots
+        .push(duplicate);
+    assert!(!conflicting.permits_value_flow(&main, &library));
+    assert!(!conflicting.permits_value_flow(&app.join("src/test/java/Test.java"), &main));
+}
+
+#[gpui::test]
 async fn java_project_replays_plain_and_maven(cx: &mut TestAppContext) {
     init(cx);
     let cases = captured();
