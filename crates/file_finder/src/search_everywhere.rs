@@ -729,11 +729,16 @@ impl SearchEverywhere {
                     }
                     Target::Indexed(symbol) => {
                         #[cfg(test)]
-                        tests::jump_step("dispatch");
+                        {
+                            tests::jump_step("dispatch");
+                            tests::before_jump_phase(tests::JumpPhase::Opening).await;
+                        }
                         let project =
                             workspace.read_with(cx, |workspace, _| workspace.project().clone());
                         let target =
                             resolve_indexed(&project, &index, symbol, include_ignored, cx).await?;
+                        #[cfg(test)]
+                        tests::before_jump_phase(tests::JumpPhase::Selecting).await;
                         workspace.update_in(cx, |workspace, window, cx| {
                             let range = target.current_range(cx).ok_or_else(|| {
                                 anyhow::anyhow!(ui::t("Declaration changed. Search again."))

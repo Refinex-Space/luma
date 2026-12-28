@@ -581,6 +581,161 @@ async fn unopened_declarations_are_searchable_without_a_server(cx: &mut TestAppC
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JumpPhase {
+    Opening,
+    Selecting,
+}
+
+thread_local! {
+    static PAUSED_JUMP: std::cell::RefCell<Option<(JumpPhase, futures::channel::oneshot::Receiver<()>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) async fn before_jump_phase(phase: JumpPhase) {
+    let pause = PAUSED_JUMP.with_borrow_mut(|slot| slot.take_if(|(waiting, _)| *waiting == phase));
+    if let Some((_, resume)) = pause {
+        resume.await.expect("release paused navigation");
+    }
+}
+
+#[gpui::test]
+async fn indexed_jump_rechecks_identity_before_open_and_before_selection(cx: &mut TestAppContext) {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Change {
+        Reload,
+        LineEnding,
+        UnsavedRename,
+        Language,
+        Worktree,
+    }
+
+    let (workspace, cx) = setup(cx).await;
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+    let directory = std::path::Path::new(path!("/second"));
+    let original = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_item_as::<Editor>(cx)
+            .expect("initial editor")
+    });
+    let initial_selection = selection(&workspace, cx);
+    for phase in [JumpPhase::Opening, JumpPhase::Selecting] {
+        for change in [
+            Change::Reload,
+            Change::LineEnding,
+            Change::UnsavedRename,
+            Change::Language,
+            Change::Worktree,
+        ] {
+            fs.insert_tree(directory, json!({"other.rs": "pub struct Shipment;\n"}))
+                .await;
+            let tree = project
+                .update(cx, |project, cx| {
+                    project.create_worktree(directory, true, cx)
+                })
+                .await
+                .expect("second root");
+            let root = tree.read_with(cx, |tree, _| tree.id());
+            let path = ProjectPath {
+                worktree_id: root,
+                path: rel_path("other.rs").into(),
+            };
+            settle(cx);
+            cx.dispatch_action(search::FindClass);
+            cx.simulate_input("Shipment");
+            settle(cx);
+            modal(&workspace,cx).update(cx,|picker,_|{
+                assert!(picker.hits.iter().filter(|hit|hit.title=="Shipment").count() >= 2, "same name in both roots");
+                picker.selected = picker.hits.iter().position(|hit|matches!(&hit.target,Target::Indexed(symbol) if symbol.path==path && symbol.name=="Shipment")).expect("indexed target");
+            });
+            let (release, gate) = futures::channel::oneshot::channel();
+            PAUSED_JUMP.with_borrow_mut(|slot| assert!(slot.replace((phase, gate)).is_none()));
+            cx.dispatch_action(menu::Confirm);
+            cx.run_until_parked();
+            assert!(
+                PAUSED_JUMP.with_borrow(|slot| slot.is_none()),
+                "jump must reach {phase:?}"
+            );
+            assert_eq!(
+                project.read_with(cx, |project, cx| project
+                    .get_open_buffer(&path, cx)
+                    .is_some()),
+                phase == JumpPhase::Selecting
+            );
+
+            let mut current_root = root;
+            let buffer = project
+                .update(cx, |project, cx| project.open_buffer(path.clone(), cx))
+                .await
+                .expect("target buffer");
+            match change {
+                Change::Reload => {
+                    fs.insert_file(
+                        &directory.join("other.rs"),
+                        b"// moved\npub struct Shipment;\n".to_vec(),
+                    )
+                    .await;
+                    settle(cx);
+                    assert!(
+                        buffer.read_with(cx, |buffer, _| buffer.text().starts_with("// moved")
+                            && !buffer.is_dirty())
+                    );
+                }
+                Change::LineEnding => buffer.update(cx, |buffer, cx| {
+                    buffer.set_line_ending(language::LineEnding::Windows, cx)
+                }),
+                Change::UnsavedRename => buffer.update(cx, |buffer, cx| {
+                    buffer.edit([(11..19, "Renamed")], None, cx);
+                    assert!(buffer.is_dirty());
+                }),
+                Change::Language => buffer.update(cx, |buffer, cx| buffer.set_language(None, cx)),
+                Change::Worktree => {
+                    project.update(cx, |project, cx| project.remove_worktree(root, cx));
+                    let replacement = project
+                        .update(cx, |project, cx| {
+                            project.create_worktree(directory, true, cx)
+                        })
+                        .await
+                        .expect("replacement");
+                    current_root = replacement.read_with(cx, |tree, _| tree.id());
+                    assert_ne!(current_root, root);
+                }
+            }
+            release.send(()).expect("waiting request");
+            settle(cx);
+            let selected = workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_item_as::<Editor>(cx)
+                    .expect("active editor")
+            });
+            if selected == original {
+                assert_eq!(selection(&workspace, cx), initial_selection);
+            } else {
+                assert_eq!(phase, JumpPhase::Opening);
+                assert!(
+                    matches!(change, Change::Reload | Change::LineEnding),
+                    "{change:?}"
+                );
+                assert_eq!(
+                    workspace.read_with(cx, |workspace, cx| workspace.active_project_path(cx)),
+                    Some(path)
+                );
+                let row = u32::from(change == Change::Reload);
+                assert_eq!(
+                    selection(&workspace, cx),
+                    Point::new(row, 11)..Point::new(row, 19)
+                );
+                workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.activate_item(&original, true, true, window, cx)
+                });
+            }
+            project.update(cx, |project, cx| project.remove_worktree(current_root, cx));
+            settle(cx);
+        }
+    }
+}
+
 thread_local! {
     static JUMP: std::cell::RefCell<Option<Jump>> = const { std::cell::RefCell::new(None) };
 }
@@ -603,7 +758,8 @@ pub(super) fn jump_step(phase: &'static str) {
 #[gpui::test]
 #[ignore = "requires an isolated Luma source snapshot"]
 async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
-    use std::{path::PathBuf, time::Instant};
+    use language::{Language, LanguageConfig, LanguageMatcher, tree_sitter_typescript};
+    use std::{path::PathBuf, sync::Arc, time::Instant};
     let root = PathBuf::from(
         std::env::var_os("LUMA_SYMBOL_BENCH_ROOT").expect("set LUMA_SYMBOL_BENCH_ROOT"),
     );
@@ -641,6 +797,37 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
     let project = Project::test(fs, [root.as_path()], cx).await;
     project.read_with(cx, |project, cx| {
         project.languages().add(language::rust_lang());
+        // The native probe also indexes .ts and .tsx files in the mixed snapshot.
+        for (name, suffix, grammar, outline) in [
+            (
+                "TypeScript",
+                "ts",
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+                include_str!("../../../grammars/src/typescript/outline.scm"),
+            ),
+            (
+                "TSX",
+                "tsx",
+                tree_sitter_typescript::LANGUAGE_TSX,
+                include_str!("../../../grammars/src/tsx/outline.scm"),
+            ),
+        ] {
+            project.languages().add(Arc::new(
+                Language::new(
+                    LanguageConfig {
+                        name: name.into(),
+                        matcher: Arc::new(LanguageMatcher {
+                            path_suffixes: vec![suffix.into()],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    Some(grammar.into()),
+                )
+                .with_outline_query(outline)
+                .expect("symbol outline query"),
+            ));
+        }
         let count: usize = project
             .visible_worktrees(cx)
             .map(|tree| tree.read(cx).snapshot().files(false, 0).count())
@@ -754,6 +941,14 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
             "intellij-community/platform/core-api/src/com/intellij/psi/PsiElement.java",
         ));
     }
+    // Navigation starts with the last query. Both entry points must open
+    // ProjectPanel before a previous jump can populate the buffer store.
+    queries.push((
+        Tab::Classes,
+        "ProjectPanel",
+        "ProjectPanel",
+        "crates/project_panel/src/project_panel.rs",
+    ));
     for &(tab, query, expected, path) in &queries {
         for round in 0..3 {
             let tick = Instant::now();
@@ -836,6 +1031,8 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
         cx.dispatch_action(menu::Confirm);
         settle(cx);
         jump_step("drain");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        jump_step("draw");
         let stages = JUMP.take().expect("collect navigation stages");
         let editor = workspace.read_with(cx, |workspace, cx| {
             let selected = workspace.active_project_path(cx).expect("selected file");
@@ -844,13 +1041,18 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
                 .active_item_as::<Editor>(cx)
                 .expect("opened declaration")
         });
-        editor.read_with(cx, |editor, cx| {
+        let range = editor.update(cx, |editor, cx| {
+            use editor::MultiBufferOffset;
             let selection = editor.selections.newest_anchor();
             let snapshot = editor.buffer().read(cx).snapshot(cx);
             let selected: String = snapshot
                 .text_for_range(selection.start..selection.end)
                 .collect();
             assert_eq!(selected, expected);
+            let selection = editor
+                .selections
+                .newest::<MultiBufferOffset>(&editor.display_snapshot(cx));
+            selection.start.0..selection.end.0
         });
         let elapsed = jump.elapsed().as_secs_f64() * 1000.;
         let stages = stages
@@ -863,8 +1065,20 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
             stages.contains("select_ms="),
             "expected an indexed jump: {stages}"
         );
+        if ordinal == 0 {
+            assert!(!resident && !existing);
+            let source = std::fs::read_to_string(root.join(path)).expect("reference source");
+            let start = source
+                .find("pub struct ProjectPanel {")
+                .expect("type definition")
+                + "pub struct ".len();
+            assert_eq!(range, start..start + expected.len());
+            if progress.parsed == 0 {
+                assert!(stages.contains("resolve_ms="), "{stages}");
+            }
+        }
         eprintln!(
-            "SYMBOL jump_ms={elapsed:.3} query={query} path={path} round={} resident={resident} editor={existing} bytes={bytes} prepare_ms={preparing_ms:.3} {stages}",
+            "SYMBOL jump_ms={elapsed:.3} query={query} path={path} round={} resident={resident} editor={existing} bytes={bytes} prepare_ms={preparing_ms:.3} {stages} selected={range:?}",
             ordinal / queries.len()
         );
     }
