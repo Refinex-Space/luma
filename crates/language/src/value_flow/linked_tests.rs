@@ -52,6 +52,441 @@ fn data_flow_dispatch_only_queries_the_selected_typed_call(cx: &mut TestAppConte
     assert!(queries.is_empty());
 }
 
+fn local_dispatch(source: &str, call: &str, declaration: &str, implementation: &str) -> Dispatch {
+    Dispatch {
+        definition: Binding {
+            caller: 0,
+            reference: identifier(source, call),
+            callee: 0,
+            declaration: identifier(source, declaration),
+        },
+        implementation: 0,
+        method: identifier(source, implementation),
+    }
+}
+
+#[gpui::test]
+fn data_flow_generic_rejects_conflicting_paths_slots_and_raw_types(cx: &mut TestAppContext) {
+    for (parents, result, accepted) in [
+        ("Left<number>, Right<number>", "number", true),
+        ("Left<number>, Right<string>", "number", false),
+        ("Right<string>, Left<number>", "number", false),
+        ("Step<number>, Right<string>", "number", false),
+        ("Right<string>, Step<number>", "number", false),
+        ("Left, Right<number>", "number", false),
+        ("Left<number, string>", "number", false),
+        ("Step<any>", "number", false),
+        ("Step<number>", "string", false),
+    ] {
+        let source = format!("interface Step<T> {{ apply(input: number): number; }}
+            interface Left<T> extends Step<T> {{}}
+            interface Right<S> extends Step<S> {{}}
+            class Candidate implements {parents} {{ apply(value: number): {result} {{ return value; }} }}
+            function run(service: Step<number>, amount: number) {{ return service.apply(amount); }}");
+        let docs = [document(typescript(), &source, cx)];
+        let target = local_dispatch(&source, "apply(amount", "apply(input", "apply(value");
+        for (anchor, direction, expected) in [
+            ("amount:", Direction::Sinks, "value"),
+            ("value:", Direction::Sources, "amount"),
+        ] {
+            let (trace, _) = trace_with_dispatch(
+                &docs,
+                source.find(anchor).expect("parameter"),
+                direction,
+                &[],
+                std::slice::from_ref(&target),
+            )
+            .expect("check all paths");
+            assert_eq!(trace.incomplete, !accepted, "{source} {trace:?}");
+            assert_eq!(
+                contains(&trace, 0, &source, Kind::Parameter, expected),
+                accepted
+            );
+        }
+    }
+    for (receiver, accepted) in [("number, number", true), ("number, string", false)] {
+        let source = format!("interface Pair<A, B> {{ apply(input: A): A; }}
+            class Same<X> implements Pair<X, X> {{ apply(value: X): X {{ return value; }} }}
+            function run(service: Pair<{receiver}>, amount: number) {{ return service.apply(amount); }}");
+        let docs = [document(typescript(), &source, cx)];
+        let target = local_dispatch(&source, "apply(amount", "apply(input", "apply(value");
+        let (trace, _) = trace_with_dispatch(
+            &docs,
+            source.find("amount:").expect("start"),
+            Direction::Sinks,
+            &[],
+            &[target],
+        )
+        .expect("repeated variable");
+        assert_eq!(
+            contains(&trace, 0, &source, Kind::Parameter, "value"),
+            accepted
+        );
+    }
+}
+
+#[gpui::test]
+fn data_flow_generic_rejects_unknown_or_shadowed_type_variables(cx: &mut TestAppContext) {
+    let mut cases = vec![
+        (typescript(), "class Item {}
+            interface Step { apply(input: Item): Item; }
+            class Unknown<Item> implements Step { apply(value: Item): Item { return value; } }
+            function run(service: Step, amount: Item) { return service.apply(amount); }"),
+        (typescript(), "interface Step<T> { apply(input: T): T; }
+            class Bound<T extends number> implements Step<T> { apply(value: T): T { return value; } }
+            function run(service: Step<number>, amount: number) { return service.apply(amount); }"),
+        (typescript(), "interface Step<T> { apply(input: T): T; }
+            class Hidden implements Step<number> { apply<T>(value: T): T { return value; } }
+            function run(service: Step<number>, amount: number) { return service.apply(amount); }"),
+    ];
+    if let Some(java) = java() {
+        cases.push((java, "import java.util.List;
+            interface Step<T> { T apply(T input); }
+            class Raw implements Step<List> { public List apply(List value) { return value; } }
+            class App { List run(Step<List> service, List amount) { return service.apply(amount); } }"));
+    }
+    for (language, source) in cases {
+        let docs = [document(language, source, cx)];
+        let [declaration, implementation, reference] = source
+            .match_indices("apply")
+            .map(|(offset, _)| offset..offset + "apply".len())
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("three selectors");
+        let target = Dispatch {
+            definition: Binding {
+                caller: 0,
+                reference,
+                callee: 0,
+                declaration,
+            },
+            implementation: 0,
+            method: implementation,
+        };
+        let (trace, _) = trace_with_dispatch(
+            &docs,
+            source.find("amount").expect("parameter"),
+            Direction::Sinks,
+            &[],
+            &[target],
+        )
+        .expect("unprovable variable");
+        assert!(
+            trace.incomplete && trace.steps.iter().all(|step| step.dispatch.is_none()),
+            "{source} {trace:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn data_flow_generic_rust_requires_the_exact_direct_trait_instance(cx: &mut TestAppContext) {
+    let source = "trait Price<T> { fn apply(&self, input: T) -> T; }
+        struct Double; struct Half;
+        impl Price<i32> for Double { fn apply(&self, value: i32) -> i32 { value } }
+        impl Price<u64> for Half { fn apply(&self, other: u64) -> u64 { other } }
+        fn run(service: &dyn Price<i32>, amount: i32) -> i32 { service.apply(amount) }";
+    let docs = [document(rust_lang(), source, cx)];
+    let targets = ["apply(&self, other", "apply(&self, value"]
+        .map(|marker| local_dispatch(source, "apply(amount", "apply(&self, input", marker));
+    for (anchor, direction, to) in [
+        ("amount:", Direction::Sinks, "value"),
+        ("value:", Direction::Sources, "amount"),
+    ] {
+        let (trace, _) = trace_with_dispatch(
+            &docs,
+            source.find(anchor).expect("parameter"),
+            direction,
+            &[],
+            &targets,
+        )
+        .expect("direct trait");
+        assert!(
+            contains(&trace, 0, source, Kind::Parameter, to),
+            "{trace:?}"
+        );
+        assert!(!contains(&trace, 0, source, Kind::Parameter, "other"));
+    }
+}
+
+#[gpui::test]
+fn data_flow_generic_nominal_arguments_require_the_same_document_and_name(cx: &mut TestAppContext) {
+    let caller =
+        "function run(service: Step<Item>, amount: Item) { return service.apply(amount); }";
+    let root = "export interface Step<T> { apply(input: T): T; }";
+    let leaf =
+        "export class Leaf implements Step<Item> { apply(value: Item): Item { return value; } }";
+    let item = "export class Item {}";
+    let documents = [caller, root, leaf, item, item].map(|text| document(typescript(), text, cx));
+    let target = candidate(caller, "apply(amount", root, leaf, 2);
+    let mut evidence = vec![
+        type_binding((0, caller), (1, root), "Step"),
+        type_binding((2, leaf), (1, root), "Step"),
+    ];
+    let mut missing = Vec::new();
+    for (document, source) in [(0, caller), (2, leaf)] {
+        for (offset, name) in source.match_indices("Item") {
+            let mut binding = type_binding((document, source), (3, item), "Item");
+            binding.reference = offset..offset + name.len();
+            missing.push(binding);
+        }
+    }
+    while !missing.is_empty() {
+        let queries = dispatch_type_queries(&documents, &target, &evidence).expect("queries");
+        assert!(!queries.is_empty(), "missing {missing:?}");
+        for (document, range) in queries {
+            let index = missing
+                .iter()
+                .position(|binding| binding.caller == document && binding.reference == range)
+                .expect("only unresolved nominal references");
+            evidence.push(missing.swap_remove(index));
+        }
+    }
+    assert!(
+        dispatch_type_queries(&documents, &target, &evidence)
+            .expect("resolved")
+            .is_empty()
+    );
+    let check = |bindings: &[Binding], accepted: bool| {
+        let (trace, _) = trace_with_dispatch_evidence(
+            &documents,
+            caller.find("amount:").expect("parameter"),
+            Direction::Sinks,
+            &[],
+            std::slice::from_ref(&target),
+            bindings,
+        )
+        .expect("nominal identity");
+        assert_eq!(
+            contains(&trace, 2, leaf, Kind::Parameter, "value"),
+            accepted,
+            "{trace:?}"
+        );
+        assert!(
+            trace
+                .steps
+                .iter()
+                .all(|step| matches!(step.document, 0 | 2))
+        );
+        assert_eq!(trace.incomplete, !accepted);
+    };
+    check(&evidence, true);
+    for (index, binding) in evidence
+        .iter()
+        .enumerate()
+        .filter(|(_, edge)| edge.callee == 3)
+    {
+        let mut changed = evidence.clone();
+        changed.get_mut(index).expect("existing edge").callee = 4;
+        check(&changed, false);
+        changed.push(binding.clone());
+        check(&changed, false);
+    }
+}
+
+#[gpui::test]
+fn data_flow_generic_expansion_is_bounded_independently_of_inheritance_depth(
+    cx: &mut TestAppContext,
+) {
+    let mut layers = String::new();
+    let mut previous = "Root".to_owned();
+    let mut nested = "number".to_owned();
+    for level in 1..=8 {
+        layers.push_str(&format!(
+            "interface Level{level}<X> extends {previous}<Pair<X, X>> {{}}\n"
+        ));
+        previous = format!("Level{level}");
+        nested = format!("Pair<{nested}, {nested}>");
+        if !matches!(level, 3 | 8) {
+            continue;
+        }
+        let source = format!("class Pair<A, B> {{}}
+            interface Root<T> {{ apply(input: number): number; }}
+            {layers}
+            class Leaf implements {previous}<number> {{ apply(value: number): number {{ return value; }} }}
+            function run(service: Root<{nested}>, amount: number) {{ return service.apply(amount); }}");
+        let docs = [document(typescript(), &source, cx)];
+        let target = local_dispatch(&source, "apply(amount", "apply(input", "apply(value");
+        let (trace, _) = trace_with_dispatch(
+            &docs,
+            source.find("amount:").expect("start"),
+            Direction::Sinks,
+            &[],
+            &[target],
+        )
+        .expect("bounded type expansion");
+        assert_eq!(
+            contains(&trace, 0, &source, Kind::Parameter, "value"),
+            level == 3,
+            "{trace:?}"
+        );
+        assert_eq!(trace.incomplete, level == 8);
+    }
+}
+
+#[gpui::test]
+fn data_flow_generic_projects_nested_and_reordered_parameters(cx: &mut TestAppContext) {
+    let typescript = "class Item {}
+        class Box<X> {}
+        interface Converter<A, B> { convert(input: A, other: B): A; }
+        interface Intermediate<Y, X> extends Converter<Box<X>, Y> {}
+        abstract class Base<P, Q> implements Intermediate<Q, P> {
+            convert(kept: Box<P>, unused: Q): Box<P> { return kept; }
+        }
+        class Leaf extends Base<Item, number> {
+            convert(special: Box<Item>, ignored: number): Box<Item> { return special; }
+        }
+        function run(service: Converter<Box<Item>, number>, amount: Box<Item>, count: number) {
+            const result = service.convert(amount, count); return result;
+        }";
+    let mut cases = vec![
+        (
+            super::tests::typescript(),
+            typescript,
+            "convert(input",
+            "convert(kept",
+            "convert(special",
+        ),
+        (
+            tsx(),
+            typescript,
+            "convert(input",
+            "convert(kept",
+            "convert(special",
+        ),
+    ];
+    if let Some(java) = java() {
+        cases.push((java, "import java.util.List;
+            class Item {}
+            interface Converter<A, B> { A convert(A input, B other); }
+            interface Intermediate<Y, X> extends Converter<List<X>, Y> {}
+            abstract class Base<P, Q> implements Intermediate<Q, P> {
+                public List<P> convert(List<P> kept, Q unused) { return kept; }
+            }
+            class Leaf extends Base<Item, Integer> {
+                public List<Item> convert(List<Item> special, Integer ignored) { return special; }
+            }
+            class App {
+                List<Item> run(Converter<List<Item>, Integer> service, List<Item> amount, Integer count) {
+                    List<Item> result = service.convert(amount, count); return result;
+                }
+            }", "convert(A input", "convert(List<P> kept", "convert(List<Item> special"));
+    }
+    for (language, source, declaration, base, leaf) in cases {
+        let docs = [document(language, source, cx)];
+        let targets = [base, leaf]
+            .map(|signature| local_dispatch(source, "convert(amount", declaration, signature));
+        let input = source.find("amount").expect("parameter");
+        let (_, pending) =
+            trace_with_dispatch(&docs, input, Direction::Sinks, &[], &[]).expect("query");
+        assert_eq!(
+            pending,
+            [Query::Dispatch {
+                document: 0,
+                reference: identifier(source, "convert(amount")
+            }]
+        );
+        for (from, direction, expected) in [
+            ("amount", Direction::Sinks, "result"),
+            ("result;", Direction::Sources, "amount"),
+        ] {
+            let (trace, _) = trace_with_dispatch(
+                &docs,
+                source.find(from).expect("anchor"),
+                direction,
+                &[],
+                &targets,
+            )
+            .expect("nested dispatch");
+            assert!(!trace.incomplete, "{trace:?}");
+            for target in &targets {
+                assert!(
+                    trace
+                        .steps
+                        .iter()
+                        .any(|step| step.dispatch.as_ref() == Some(target)
+                            && source.get(step.range.clone()) == Some(expected)),
+                    "{trace:?}"
+                );
+            }
+            assert!(!contains(&trace, 0, source, Kind::Parameter, "count"));
+        }
+        for (index, from) in ["kept", "special"].into_iter().enumerate() {
+            let (trace, _) = trace_with_dispatch(
+                &docs,
+                source.find(from).expect("parameter"),
+                Direction::Sources,
+                &[],
+                &targets,
+            )
+            .expect("reverse dispatch");
+            assert!(
+                trace.steps.iter().any(|step| step.kind == Kind::Parameter
+                    && step.dispatch.as_ref() == targets.get(index)
+                    && source.get(step.range.clone()) == Some("amount")),
+                "{trace:?}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn data_flow_generic_specialization_is_per_call_and_checks_return_types(cx: &mut TestAppContext) {
+    let source = "interface Step<T> { apply(input: T): T; }
+        class Generic<U> implements Step<U> { apply(shared: U): U { return shared; } }
+        class NumberStep implements Step<number> { apply(amount: number): number { return amount; } }
+        class StringStep implements Step<string> { apply(name: string): string { return name; } }
+        class WrongReturn implements Step<number> { apply(bad: number): string { return 'x'; } }
+        class WrongSlot implements Step<string> { apply(wrong: number): string { return 'x'; } }
+        function run(a: Step<number>, b: Step<string>, price: number, label: string) {
+            const first = a.apply(price);
+            const second = b.apply(label);
+            const invalid = a.apply(label);
+            return first + second + invalid;
+        }";
+    let docs = [document(typescript(), source, cx)];
+    let mut targets = Vec::new();
+    for reference in source.match_indices(".apply(").map(|(start, _)| start + 1) {
+        for implementation in [
+            "apply(bad",
+            "apply(wrong",
+            "apply(shared",
+            "apply(amount",
+            "apply(name",
+        ] {
+            let mut target = local_dispatch(source, "apply(price", "apply(input", implementation);
+            target.definition.reference = reference..reference + "apply".len();
+            targets.push(target);
+        }
+    }
+    for (from, direction, expected) in [
+        ("price:", Direction::Sinks, vec!["amount", "shared"]),
+        ("label:", Direction::Sinks, vec!["name", "shared"]),
+        ("shared:", Direction::Sources, vec!["label", "price"]),
+        ("amount:", Direction::Sources, vec!["price"]),
+        ("name:", Direction::Sources, vec!["label"]),
+        ("bad:", Direction::Sources, vec![]),
+        ("wrong:", Direction::Sources, vec![]),
+    ] {
+        let (trace, _) = trace_with_dispatch(
+            &docs,
+            source.find(from).expect("anchor"),
+            direction,
+            &[],
+            &targets,
+        )
+        .expect("receiver-specific filtering");
+        assert!(trace.incomplete);
+        let mut matched = trace
+            .steps
+            .iter()
+            .filter(|step| step.kind == Kind::Parameter && step.dispatch.is_some())
+            .map(|step| source.get(step.range.clone()).expect("identifier"))
+            .collect::<Vec<_>>();
+        matched.sort_unstable();
+        assert_eq!(matched, expected, "{trace:?}");
+    }
+}
+
 const PRICE: &str = "trait Price { fn scale(&self, input: i32) -> i32; }";
 const RATE: &str = "fn calculate(rate: &dyn Price, amount: i32, other: i32) -> i32 {
     let value = rate.scale(amount);

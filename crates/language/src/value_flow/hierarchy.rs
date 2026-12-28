@@ -2,6 +2,7 @@ use super::{
     Binding, BufferSnapshot, Dispatch,
     calls::{self, Position},
     children, identifier_text,
+    substitution::{Environment, Reference, Substitution, Type, parameters},
 };
 use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 use tree_sitter::Node;
@@ -16,6 +17,7 @@ const MAX_PATHS: usize = 64;
 enum Kind {
     Class,
     Interface,
+    Trait,
 }
 
 #[derive(Clone, Copy)]
@@ -32,6 +34,7 @@ impl<'a> Declaration<'a> {
         let kind = match node.kind() {
             "class_declaration" | "abstract_class_declaration" => Kind::Class,
             "interface_declaration" => Kind::Interface,
+            "trait_item" => Kind::Trait,
             _ => return None,
         };
         if !matches!(name.kind(), "identifier" | "type_identifier") || name.is_missing() {
@@ -80,9 +83,7 @@ impl<'a> Declaration<'a> {
                 "class_heritage" if self.kind == Kind::Class => {
                     for item in children(clause) {
                         match item.kind() {
-                            "extends_clause" if children(item).count() == 1 => {
-                                parents.push((Kind::Class, item.child_by_field_name("value")?));
-                            }
+                            "extends_clause" => parents.push((Kind::Class, item)),
                             "implements_clause" => {
                                 parents.extend(children(item).map(|name| (Kind::Interface, name)));
                             }
@@ -111,6 +112,11 @@ fn type_declaration(node: Node<'_>) -> bool {
             | "record_declaration"
             | "annotation_type_declaration"
             | "internal_module"
+            | "trait_item"
+            | "struct_item"
+            | "enum_item"
+            | "type_item"
+            | "union_item"
     )
 }
 
@@ -118,7 +124,7 @@ fn unshadowed(source: &BufferSnapshot, reference: Node<'_>, spelling: &str) -> O
     let mut current = reference;
     for _ in 0..=96 {
         current = current.parent()?;
-        if current.kind() == "program" {
+        if matches!(current.kind(), "program" | "source_file") {
             return Some(());
         }
         if let Some(parameters) = current.child_by_field_name("type_parameters") {
@@ -152,6 +158,7 @@ fn unshadowed(source: &BufferSnapshot, reference: Node<'_>, spelling: &str) -> O
 enum Symbol<'a> {
     Declared(Declaration<'a>),
     Imported,
+    JavaImport(Node<'a>),
     Ambiguous,
 }
 
@@ -159,7 +166,7 @@ impl<'a> Symbol<'a> {
     fn declaration(self) -> Option<Declaration<'a>> {
         match self {
             Self::Declared(declaration) => Some(declaration),
-            Self::Imported | Self::Ambiguous => None,
+            Self::Imported | Self::JavaImport(_) | Self::Ambiguous => None,
         }
     }
 }
@@ -178,6 +185,14 @@ fn scope<'a>(source: &'a BufferSnapshot, document: usize, root: Node<'a>) -> Opt
             .or_insert(symbol);
     };
     for item in children(root) {
+        if item.kind() == "import_declaration"
+            && !calls::token(item, "static")
+            && !calls::token(item, "asterisk")
+            && let Some(path) = children(item).find(|part| part.kind() == "scoped_identifier")
+        {
+            register(path.child_by_field_name("name")?, Symbol::JavaImport(path));
+            continue;
+        }
         if item.kind() == "import_statement" {
             if item.descendant_count() > calls::MAX_NODES {
                 return None;
@@ -247,7 +262,8 @@ pub(super) struct Proof<'a> {
     pub(super) queries: Vec<(usize, Range<usize>)>,
     // A vacant result marks an ancestor of the active path. Completed entries
     // can be shared by both sides of a diamond without revisiting their parents.
-    paths: BTreeMap<Position, Option<Paths>>,
+    paths: BTreeMap<Position, Option<(Paths, Vec<Type>)>>,
+    substitution: Substitution,
     edges: usize,
 }
 
@@ -272,6 +288,7 @@ impl<'a> Proof<'a> {
             bindings,
             queries: Vec::new(),
             paths: BTreeMap::new(),
+            substitution: Substitution::default(),
             edges: 0,
         }
     }
@@ -329,12 +346,241 @@ impl<'a> Proof<'a> {
         Some(target)
     }
 
+    fn platform(&mut self, document: usize, name: Node<'a>) -> Option<Option<String>> {
+        let source = self.documents.get(document)?;
+        if source.language()?.name().as_ref() != "Java"
+            || self
+                .bindings
+                .contains_key(&Position::new(document, name.byte_range()))
+        {
+            return Some(None);
+        }
+        let spelling = identifier_text(source, name);
+        unshadowed(source, name, &spelling)?;
+        let platform = match self.local(document, &spelling)? {
+            Symbol::JavaImport(path) => {
+                let path = identifier_text(source, path);
+                path.starts_with("java.").then(|| path.into_owned())
+            }
+            Symbol::Imported
+                if matches!(
+                    spelling.as_ref(),
+                    "String"
+                        | "Integer"
+                        | "Long"
+                        | "Short"
+                        | "Byte"
+                        | "Character"
+                        | "Boolean"
+                        | "Double"
+                        | "Float"
+                        | "Object"
+                        | "Number"
+                        | "Void"
+                ) =>
+            {
+                if children(*self.roots.get(&document)?).any(|item| {
+                    item.kind() == "import_declaration" && calls::token(item, "asterisk")
+                }) {
+                    return None;
+                }
+                Some(format!("java.lang.{spelling}"))
+            }
+            _ => None,
+        };
+        Some(platform)
+    }
+
+    fn arguments(
+        &mut self,
+        document: usize,
+        reference: Reference<'a>,
+        environment: &Environment,
+        concrete: bool,
+        depth: usize,
+    ) -> Option<Vec<Type>> {
+        reference
+            .arguments
+            .into_iter()
+            .flat_map(children)
+            .map(|node| self.term(document, node, environment, concrete, depth + 1))
+            .collect()
+    }
+
+    fn term(
+        &mut self,
+        document: usize,
+        node: Node<'a>,
+        environment: &Environment,
+        concrete: bool,
+        depth: usize,
+    ) -> Option<Type> {
+        self.substitution.charge(depth)?;
+        let source = self.documents.get(document)?;
+        if matches!(
+            node.kind(),
+            "primitive_type"
+                | "unit_type"
+                | "integral_type"
+                | "floating_point_type"
+                | "boolean_type"
+                | "void_type"
+                | "predefined_type"
+        ) {
+            let name = identifier_text(source, node);
+            if node.kind() == "predefined_type"
+                && !matches!(
+                    name.as_ref(),
+                    "number" | "bigint" | "boolean" | "string" | "void"
+                )
+            {
+                return None;
+            }
+            return Some(Type::Builtin(name.into_owned(), Vec::new()));
+        }
+        let reference = Reference::parse(node)?;
+        let name = identifier_text(source, reference.name);
+        if let Some(variable) = environment.get(name.as_ref()) {
+            if reference.arguments.is_some() {
+                return None;
+            }
+            return self.substitution.expand(variable, depth, concrete);
+        }
+        if source.language()?.name().as_ref() == "Rust" {
+            return None;
+        }
+        let arguments = self.arguments(document, reference, environment, concrete, depth)?;
+        if let Some(platform) = self.platform(document, reference.name)? {
+            let arity = match platform.as_str() {
+                "java.util.Map" | "java.util.HashMap" | "java.util.TreeMap" => 2,
+                "java.util.List"
+                | "java.util.Set"
+                | "java.util.HashSet"
+                | "java.util.ArrayList"
+                | "java.util.Optional"
+                | "java.util.Collection"
+                | "java.util.Iterator"
+                | "java.lang.Iterable"
+                | "java.lang.Class"
+                | "java.lang.Comparable" => 1,
+                "java.lang.String"
+                | "java.lang.Integer"
+                | "java.lang.Long"
+                | "java.lang.Short"
+                | "java.lang.Byte"
+                | "java.lang.Character"
+                | "java.lang.Boolean"
+                | "java.lang.Double"
+                | "java.lang.Float"
+                | "java.lang.Object"
+                | "java.lang.Number"
+                | "java.lang.Void" => 0,
+                _ => return None,
+            };
+            return (arguments.len() == arity).then_some(Type::Builtin(platform, arguments));
+        }
+        let Some(declaration) = self.resolve(document, reference.name, None)? else {
+            self.queries.push((document, reference.name.byte_range()));
+            return None;
+        };
+        let parameters = parameters(
+            self.documents.get(declaration.document)?,
+            declaration.document,
+            declaration.node,
+        )?;
+        (parameters.len() == arguments.len()).then(|| Type::Nominal(declaration.key(), arguments))
+    }
+
+    pub(super) fn project(
+        &mut self,
+        document: usize,
+        node: Node<'a>,
+        environment: &Environment,
+    ) -> Option<Type> {
+        self.term(document, node, environment, true, 0)
+    }
+
+    pub(super) fn environment(&self, document: usize, owner: Node<'a>) -> Option<Environment> {
+        let key = Position::new(document, owner.child_by_field_name("name")?.byte_range());
+        let (_, arguments) = self.paths.get(&key)?.as_ref()?;
+        let parameters = parameters(self.documents.get(document)?, document, owner)?;
+        if parameters.len() != arguments.len() {
+            return None;
+        }
+        Some(
+            parameters
+                .into_iter()
+                .map(|(name, _)| name)
+                .zip(arguments.iter().cloned())
+                .collect(),
+        )
+    }
+
+    pub(super) fn verify_trait(
+        &mut self,
+        dispatch: &Dispatch,
+        annotation: Node<'a>,
+        base: Node<'a>,
+        owner: Node<'a>,
+    ) -> Option<Environment> {
+        let binding = &dispatch.definition;
+        let declaration = Declaration::new(binding.callee, base)?;
+        if declaration.kind != Kind::Trait
+            || base.child_by_field_name("bounds").is_some()
+            || [base, owner].into_iter().any(|node| {
+                node.prev_named_sibling()
+                    .is_some_and(|item| item.kind() == "attribute_item")
+                    || children(node).any(|item| item.kind() == "where_clause")
+            })
+        {
+            return None;
+        }
+        let receiver = Reference::parse(annotation)?;
+        let implemented = Reference::parse(owner.child_by_field_name("trait")?)?;
+        for (document, reference) in [
+            (binding.caller, receiver),
+            (dispatch.implementation, implemented),
+        ] {
+            match self.resolve(document, reference.name, None)? {
+                Some(target) if target.key() == declaration.key() => {}
+                Some(_) => return None,
+                None => self.queries.push((document, reference.name.byte_range())),
+            }
+        }
+        if !self.queries.is_empty() {
+            return None;
+        }
+        let arguments = self.arguments(binding.caller, receiver, &Environment::new(), true, 0)?;
+        let parameters = parameters(self.documents.get(binding.callee)?, binding.callee, base)?;
+        if arguments.is_empty()
+            || parameters.len() != arguments.len()
+            || arguments
+                != self.arguments(
+                    dispatch.implementation,
+                    implemented,
+                    &Environment::new(),
+                    true,
+                    0,
+                )?
+        {
+            return None;
+        }
+        Some(
+            parameters
+                .into_iter()
+                .map(|(name, _)| name)
+                .zip(arguments)
+                .collect(),
+        )
+    }
+
     pub(super) fn verify(
         &mut self,
         dispatch: &Dispatch,
         annotation: Node<'a>,
         base: Node<'a>,
         owner: Node<'a>,
+        specialized: bool,
     ) -> Option<()> {
         let binding = &dispatch.definition;
         let declaration = Declaration::new(binding.callee, base)?;
@@ -349,36 +595,57 @@ impl<'a> Proof<'a> {
                 .declaration()?
                 .key()
                 != implementation.key()
-            || base.child_by_field_name("type_parameters").is_some()
         {
             return None;
         }
+        let annotation = Reference::parse(annotation)?;
         // A direct declaration + implementation pair already identifies the
         // immediate parent. Keep checking available parallel paths for conflicts.
-        let direct = if identifier_text(self.documents.get(binding.caller)?, annotation) == name {
+        let direct = if !specialized
+            && identifier_text(self.documents.get(binding.caller)?, annotation.name) == name
+        {
             implementation
                 .parents()?
                 .into_iter()
                 .find_map(|(kind, parent)| {
+                    let parent = Reference::parse(parent)?;
                     (kind == declaration.kind
-                        && matches!(parent.kind(), "identifier" | "type_identifier")
-                        && identifier_text(source, parent) == name)
-                        .then(|| Position::new(implementation.document, parent.byte_range()))
+                        && parent.arguments.is_none()
+                        && identifier_text(source, parent.name) == name)
+                        .then(|| Position::new(implementation.document, parent.name.byte_range()))
                 })
         } else {
             None
         };
-        let receiver = self.resolve(binding.caller, annotation, direct.map(|_| declaration))?;
+        let receiver =
+            self.resolve(binding.caller, annotation.name, direct.map(|_| declaration))?;
         if receiver.is_none() {
-            self.queries.push((binding.caller, annotation.byte_range()));
+            self.queries
+                .push((binding.caller, annotation.name.byte_range()));
         }
         let route = Route {
             declaration,
             receiver: receiver.map(Declaration::key),
             direct,
         };
-        let paths = self.visit(implementation, route, 0, direct.is_some())?;
-        paths.through_receiver.then_some(())
+        let arguments = parameters(source, implementation.document, owner)?
+            .into_iter()
+            .map(|(_, slot)| Type::Variable(slot))
+            .collect();
+        let paths = self.visit(implementation, route, 0, direct.is_some(), arguments)?;
+        if !paths.through_receiver {
+            return None;
+        }
+        if specialized {
+            if !self.queries.is_empty() {
+                return None;
+            }
+            let actual =
+                self.arguments(binding.caller, annotation, &Environment::new(), true, 0)?;
+            let (_, formal) = self.paths.get(&route.receiver?)?.as_ref()?;
+            self.substitution.unify(formal, &actual)?;
+        }
+        Some(())
     }
 
     fn visit(
@@ -387,22 +654,29 @@ impl<'a> Proof<'a> {
         route: Route<'a>,
         depth: usize,
         known_only: bool,
+        arguments: Vec<Type>,
     ) -> Option<Paths> {
         let key = current.key();
         if let Some(paths) = self.paths.get(&key) {
-            let paths = (*paths)?;
-            return (depth + paths.depth <= MAX_DEPTH).then_some(paths);
+            let (paths, previous) = paths.as_ref()?;
+            return (depth + paths.depth <= MAX_DEPTH && *previous == arguments).then_some(*paths);
         }
-        if depth > MAX_DEPTH
-            || self.paths.len() >= MAX_DECLARATIONS
-            || (depth != 0 || route.direct.is_none())
-                && current
-                    .node
-                    .child_by_field_name("type_parameters")
-                    .is_some()
-        {
+        if depth > MAX_DEPTH || self.paths.len() >= MAX_DECLARATIONS {
             return None;
         }
+        let parameters = parameters(
+            self.documents.get(current.document)?,
+            current.document,
+            current.node,
+        )?;
+        if parameters.len() != arguments.len() {
+            return None;
+        }
+        let environment = parameters
+            .into_iter()
+            .map(|(name, _)| name)
+            .zip(arguments.iter().cloned())
+            .collect();
         self.paths.insert(key, None);
         let mut paths = Paths {
             reaches_declaration: key == route.declaration.key(),
@@ -414,33 +688,30 @@ impl<'a> Proof<'a> {
         if self.edges > MAX_EDGES || depth == MAX_DEPTH && !parents.is_empty() {
             return None;
         }
-        for (kind, reference) in parents {
+        for (kind, parent) in parents {
+            let reference = Reference::parse(parent)?;
             let direct =
-                route.direct == Some(Position::new(current.document, reference.byte_range()));
-            // An unrelated generic superclass may coexist with a directly
-            // implemented non-generic interface. It cannot prove an edge.
-            let generic = reference.kind() == "generic_type";
-            let reference = if generic && known_only {
-                children(reference).next()?
-            } else {
-                reference
-            };
+                route.direct == Some(Position::new(current.document, reference.name.byte_range()));
+            if self.platform(current.document, reference.name)?.is_some() {
+                continue;
+            }
             let Some(parent) = self.resolve(
                 current.document,
-                reference,
+                reference.name,
                 direct.then_some(route.declaration),
             )?
             else {
                 if !known_only {
                     self.queries
-                        .push((current.document, reference.byte_range()));
+                        .push((current.document, reference.name.byte_range()));
                 }
                 continue;
             };
-            if parent.kind != kind || generic {
+            if parent.kind != kind {
                 return None;
             }
-            let branch = self.visit(parent, route, depth + 1, known_only)?;
+            let projected = self.arguments(current.document, reference, &environment, false, 0)?;
+            let branch = self.visit(parent, route, depth + 1, known_only, projected)?;
             paths.reaches_declaration |= branch.reaches_declaration;
             paths.through_receiver |= branch.through_receiver;
             paths.depth = paths.depth.max(branch.depth + 1);
@@ -451,7 +722,7 @@ impl<'a> Proof<'a> {
         }
         paths.through_receiver |= route.receiver == Some(key) && paths.reaches_declaration;
         paths.count = paths.count.max(1);
-        self.paths.insert(key, Some(paths));
+        self.paths.insert(key, Some((paths, arguments)));
         Some(paths)
     }
 }

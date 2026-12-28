@@ -5,6 +5,7 @@ mod linked;
 #[cfg(test)]
 mod linked_tests;
 mod rust_imports;
+mod substitution;
 mod typescript_imports;
 
 use crate::BufferSnapshot;

@@ -209,16 +209,17 @@ impl<'a> Flow<'a> {
 }
 
 #[derive(Default)]
-struct Receivers {
-    methods: BTreeMap<Position, BTreeMap<Position, Range<usize>>>,
+struct ReadAnnotations {
+    methods: BTreeMap<Position, BTreeMap<Position, (Range<usize>, bool)>>,
 }
 
-impl Receivers {
+impl ReadAnnotations {
     fn annotation<'a>(
         &mut self,
         source: &BufferSnapshot,
         method: Method<'a>,
-        receiver: Node<'a>,
+        read: Node<'a>,
+        receiver: bool,
     ) -> Option<Node<'a>> {
         let document = method.document;
         let key = Position::new(document, method.node.byte_range());
@@ -236,16 +237,19 @@ impl Receivers {
                 .into_iter()
                 .filter_map(|(index, annotation)| {
                     let vertex = flow.vertices.get(index)?;
-                    (vertex.kind == Kind::Read && annotation.receiver).then(|| {
+                    (vertex.kind == Kind::Read).then(|| {
                         (
                             Position::new(document, vertex.range.clone()),
-                            annotation.range,
+                            (annotation.range, annotation.receiver),
                         )
                     })
                 })
                 .collect()
         });
-        let range = reads.get(&Position::new(document, receiver.byte_range()))?;
+        let (range, valid_receiver) = reads.get(&Position::new(document, read.byte_range()))?;
+        if receiver && !valid_receiver {
+            return None;
+        }
         let node = method
             .node
             .named_descendant_for_byte_range(range.start, range.end)?;
@@ -256,7 +260,7 @@ impl Receivers {
 fn resolve_dispatch<'a>(
     trees: &'a BTreeMap<usize, Syntax<'_>>,
     candidate: &'a Dispatch,
-    receivers: &mut Receivers,
+    annotations: &mut ReadAnnotations,
     proof: &mut hierarchy::Proof<'a>,
 ) -> Option<(Method<'a>, dispatch::Candidate<'a>, bool)> {
     let binding = &candidate.definition;
@@ -279,7 +283,7 @@ fn resolve_dispatch<'a>(
         reference,
         declaration,
         implementation,
-        |receiver| receivers.annotation(source, caller, receiver),
+        |read, receiver| annotations.annotation(source, caller, read, receiver),
     )?;
     let has_default = declaration.parent()?.child_by_field_name("body").is_some();
     Some((caller, target, has_default))
@@ -306,7 +310,12 @@ pub fn dispatch_type_queries(
             .map(|(&document, syntax)| (document, syntax.root())),
         type_bindings,
     );
-    resolve_dispatch(&trees, candidate, &mut Receivers::default(), &mut proof);
+    resolve_dispatch(
+        &trees,
+        candidate,
+        &mut ReadAnnotations::default(),
+        &mut proof,
+    );
     Ok(proof.queries)
 }
 
@@ -406,7 +415,7 @@ fn trace_inner(
                 *candidate = None;
             }
         }
-        let mut receivers = Receivers::default();
+        let mut annotations = ReadAnnotations::default();
         let mut branches = BTreeMap::<_, Vec<&Dispatch>>::new();
         for candidate in dispatches {
             let binding = &candidate.definition;
@@ -438,7 +447,7 @@ fn trace_inner(
                     type_bindings,
                 );
                 if let Some((caller, target, has_default)) =
-                    resolve_dispatch(&trees, candidate, &mut receivers, &mut proof)
+                    resolve_dispatch(&trees, candidate, &mut annotations, &mut proof)
                 {
                     // Inherited behavior may run without an override. The declaration
                     // is not itself evidence of a returned implementation.

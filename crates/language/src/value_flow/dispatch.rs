@@ -2,6 +2,7 @@ use super::{
     BufferSnapshot, Dispatch, DispatchOwners,
     calls::{self, Method, token},
     children, hierarchy, identifier_text,
+    substitution::{Environment, Type, parameters},
 };
 use std::{borrow::Cow, ops::Range};
 use tree_sitter::Node;
@@ -12,6 +13,7 @@ pub(super) struct Candidate<'a> {
     pub(super) owners: DispatchOwners,
     pub(super) method: Method<'a>,
     pub(super) receiver: Range<usize>,
+    pub(super) projected_arguments: Option<Vec<Range<usize>>>,
 }
 
 // Receiver and member are separate from the positional argument list. Restrict
@@ -74,10 +76,16 @@ pub(super) fn annotation<'a>(source: &'a BufferSnapshot, name: Node<'_>) -> Opti
             return None;
         }
         let name = object.child_by_field_name("trait")?;
-        (name, name.kind() == "type_identifier")
+        (
+            name,
+            matches!(name.kind(), "type_identifier" | "generic_type"),
+        )
     } else {
         let name = simple_type(annotation)?;
-        (name, !rust && name.kind() == "type_identifier")
+        (
+            name,
+            !rust && matches!(name.kind(), "type_identifier" | "generic_type"),
+        )
     };
     Some(Annotation {
         name: identifier_text(source, name),
@@ -97,6 +105,7 @@ fn simple_type(node: Node<'_>) -> Option<Node<'_>> {
         "primitive_type"
             | "unit_type"
             | "type_identifier"
+            | "generic_type"
             | "scoped_type_identifier"
             | "predefined_type"
             | "integral_type"
@@ -121,17 +130,29 @@ fn modifier(node: Node<'_>, kind: &str) -> bool {
         })
 }
 
-#[derive(PartialEq)]
 struct Signature<'a> {
-    parameters: Vec<Cow<'a, str>>,
-    result: Cow<'a, str>,
+    parameters: Vec<Node<'a>>,
+    result: Option<Node<'a>>,
 }
 
-fn signature<'a>(
-    source: &'a BufferSnapshot,
-    method: Node<'_>,
-    base: bool,
-) -> Option<Signature<'a>> {
+impl<'a> Signature<'a> {
+    fn types(&self) -> impl Iterator<Item = Node<'a>> + '_ {
+        self.parameters.iter().copied().chain(self.result)
+    }
+
+    fn project(
+        &self,
+        proof: &mut hierarchy::Proof<'a>,
+        document: usize,
+        environment: &Environment,
+    ) -> Option<Vec<Type>> {
+        self.types()
+            .map(|node| proof.project(document, node, environment))
+            .collect()
+    }
+}
+
+fn signature(method: Node<'_>, base: bool) -> Option<Signature<'_>> {
     if method.has_error()
         || method.descendant_count() > calls::MAX_NODES
         || method.child_by_field_name("type_parameters").is_some()
@@ -148,8 +169,9 @@ fn signature<'a>(
             if receiver.kind() != "self_parameter"
                 || !token(receiver, "&")
                 || token(receiver, "mutable_specifier")
-                || owner.child_by_field_name("type_parameters").is_some()
-                || (!base && owner.child_by_field_name("trait").is_none())
+                || (!base
+                    && (owner.child_by_field_name("type_parameters").is_some()
+                        || owner.child_by_field_name("trait").is_none()))
                 || children(method)
                     .any(|child| matches!(child.kind(), "function_modifiers" | "where_clause"))
                 || method
@@ -158,7 +180,9 @@ fn signature<'a>(
             {
                 return None;
             }
-            method.child_by_field_name("return_type")
+            method
+                .child_by_field_name("return_type")
+                .filter(|result| result.kind() != "unit_type")
         }
         ("method_declaration", "interface_declaration", true)
         | ("method_declaration", "class_declaration", _) => {
@@ -201,22 +225,19 @@ fn signature<'a>(
         {
             return None;
         }
-        types.push(identifier_text(
-            source,
-            simple_type(parameter.child_by_field_name("type")?)?,
-        ));
+        types.push(simple_type(parameter.child_by_field_name("type")?)?);
     }
     Some(Signature {
         parameters: types,
         result: match result {
-            Some(result) => identifier_text(source, simple_type(result)?),
-            None => Cow::Borrowed("()"),
+            Some(result) => Some(simple_type(result)?),
+            None => None,
         },
     })
 }
 
-pub(super) fn implementation(source: &BufferSnapshot, method: Node<'_>) -> bool {
-    signature(source, method, false).is_some()
+pub(super) fn implementation(method: Node<'_>) -> bool {
+    signature(method, false).is_some()
 }
 
 pub(super) fn resolve<'a>(
@@ -226,7 +247,7 @@ pub(super) fn resolve<'a>(
     reference: Node<'a>,
     declaration: Node<'a>,
     implementation: Node<'a>,
-    annotation: impl FnOnce(Node<'a>) -> Option<Node<'a>>,
+    mut annotation: impl FnMut(Node<'a>, bool) -> Option<Node<'a>>,
 ) -> Option<Candidate<'a>> {
     let documents = proof.documents;
     let binding = &dispatch.definition;
@@ -250,16 +271,19 @@ pub(super) fn resolve<'a>(
     {
         return None;
     }
-    let expected = signature(base_source, base, true)?;
-    if expected.parameters.len() != children(call.child_by_field_name("arguments")?).count()
-        || expected != signature(source, method, false)?
+    let expected = signature(base, true)?;
+    let actual = signature(method, false)?;
+    let arguments = call.child_by_field_name("arguments")?;
+    if expected.parameters.len() != children(arguments).count()
+        || expected.parameters.len() != actual.parameters.len()
+        || expected.result.is_some() != actual.result.is_some()
     {
         return None;
     }
     let base_owner = base.parent()?.parent()?;
     let owner = method.parent()?.parent()?;
     let declaration_name = base_owner.child_by_field_name("name")?;
-    let receiver = annotation(object)?;
+    let receiver = annotation(object, true)?;
     let owner_name = if owner.kind() == "impl_item" {
         owner.child_by_field_name("type")?
     } else {
@@ -268,20 +292,67 @@ pub(super) fn resolve<'a>(
     if !matches!(owner_name.kind(), "identifier" | "type_identifier") {
         return None;
     }
-    if owner.kind() == "impl_item" {
+    let variables = parameters(source, dispatch.implementation, owner)?;
+    let specialized = receiver.kind() == "generic_type"
+        || base_owner.child_by_field_name("type_parameters").is_some()
+        || expected
+            .types()
+            .chain(actual.types())
+            .any(|node| node.kind() == "generic_type")
+        || actual.types().any(|node| {
+            node.kind() == "type_identifier"
+                && variables
+                    .iter()
+                    .any(|(name, _)| *name == identifier_text(source, node))
+        });
+    let rust = owner.kind() == "impl_item";
+    if !rust {
+        proof.verify(dispatch, receiver, base_owner, owner, specialized)?;
+    } else if !specialized {
         // A supertrait bound alone does not implement its methods for this type.
         let implemented = owner.child_by_field_name("trait")?;
         let expected = identifier_text(base_source, declaration_name);
-        if base_owner.kind() != "trait_item"
-            || implemented.kind() != "type_identifier"
+        if implemented.kind() != "type_identifier"
             || identifier_text(source, implemented) != expected
             || identifier_text(caller_source, receiver) != expected
         {
             return None;
         }
-    } else {
-        proof.verify(dispatch, receiver, base_owner, owner)?;
     }
+    let projected_arguments = if specialized {
+        let (declaration, implementation) = if rust {
+            (
+                proof.verify_trait(dispatch, receiver, base_owner, owner)?,
+                Environment::new(),
+            )
+        } else {
+            (
+                proof.environment(binding.callee, base_owner)?,
+                proof.environment(dispatch.implementation, owner)?,
+            )
+        };
+        let formal = expected.project(proof, binding.callee, &declaration)?;
+        let concrete = actual.project(proof, dispatch.implementation, &implementation)?;
+        if formal != concrete {
+            return None;
+        }
+        let mut annotations = Vec::new();
+        for (argument, parameter) in children(arguments).zip(&formal) {
+            let node = annotation(argument, false)?;
+            if proof.project(binding.caller, node, &Environment::new())? != *parameter {
+                return None;
+            }
+            annotations.push(node.byte_range());
+        }
+        Some(annotations)
+    } else {
+        if !expected.types().zip(actual.types()).all(|(left, right)| {
+            identifier_text(base_source, left) == identifier_text(source, right)
+        }) {
+            return None;
+        }
+        None
+    };
     Some(Candidate {
         dispatch,
         owners: DispatchOwners {
@@ -289,6 +360,7 @@ pub(super) fn resolve<'a>(
             implementation: owner_name.byte_range(),
         },
         receiver: receiver.byte_range(),
+        projected_arguments,
         method: Method {
             document: dispatch.implementation,
             node: method,

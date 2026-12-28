@@ -1,3 +1,5 @@
+mod hierarchy_replay;
+
 use super::*;
 use crate::{
     lsp_store::OpenLspBufferHandle,
@@ -1150,6 +1152,151 @@ async fn assert_inaccessible_parent(answer: ParentAnswer, cx: &mut TestAppContex
                 .any(|doc| doc.read(cx).text() == BASE_DECL)
         );
     });
+}
+
+#[gpui::test]
+async fn value_flow_specializes_shared_generic_declarations_per_receiver(cx: &mut TestAppContext) {
+    use language::value_flow::{Direction, Kind};
+
+    const CALLS: &str = "import { Step } from './step'; export function test(a: Step<number>, b: Step<string>, price: number, name: string) { const left = a.apply(price); const right = b.apply(name); return left + right; }";
+    const STEP: &str = "export interface Step<T> { apply(item: T): T; }";
+    const PRICE: &str = "import { Step } from './step'; export class Price implements Step<number> { apply(item: number): number { return item + 1; } }";
+    const NAME: &str = "import { Step } from './step'; export class Name implements Step<string> { apply(item: string): string { return item; } }";
+    const INVALID: &str = "import { Step } from './step'; export class Invalid implements Step<number> { apply(item: number): string { return 'wrong'; } }";
+    let fixture = Fixture::with_files(
+        true,
+        true,
+        &[
+            ("app.ts", CALLS),
+            ("step.ts", STEP),
+            ("price.ts", PRICE),
+            ("name.ts", NAME),
+            ("invalid.ts", INVALID),
+        ],
+        cx,
+    )
+    .await;
+    fixture
+        .server
+        .set_request_handler::<RawDefinition, _, _>(|params, _| async move {
+            let file = params["textDocument"]["uri"]
+                .as_str()
+                .expect("request document");
+            for (path, source) in [
+                ("app.ts", CALLS),
+                ("price.ts", PRICE),
+                ("name.ts", NAME),
+                ("invalid.ts", INVALID),
+            ] {
+                if file != uri(path) {
+                    continue;
+                }
+                let at = params["position"]["character"]
+                    .as_u64()
+                    .expect("type reference") as usize;
+                let suffix = source.get(at..).expect("valid position");
+                if suffix.starts_with("apply(") {
+                    return Ok(json!(function_location("step.ts", STEP, "apply")));
+                }
+                if suffix.starts_with("Step<") {
+                    return Ok(json!(function_location("step.ts", STEP, "Step")));
+                }
+            }
+            Ok(Value::Null)
+        });
+    fixture
+        .server
+        .set_request_handler::<request::GotoImplementation, _, _>(|_, _| async {
+            Ok(Some(lsp::GotoDefinitionResponse::Array(vec![
+                function_location("invalid.ts", INVALID, "apply"),
+                function_location("name.ts", NAME, "apply"),
+                function_location("price.ts", PRICE, "apply"),
+            ])))
+        });
+    fixture
+        .server
+        .set_request_handler::<request::References, _, _>(|_, _| async {
+            Ok(Some(
+                CALLS
+                    .match_indices("apply(")
+                    .map(|(at, _)| {
+                        lsp::Location::new(
+                            uri("app.ts").parse().expect("call URI"),
+                            span(0, at as u32, at as u32 + 5),
+                        )
+                    })
+                    .collect(),
+            ))
+        });
+    for (variable, call, valid) in [
+        ("price", "apply(price)", PRICE),
+        ("name", "apply(name)", NAME),
+    ] {
+        let forward = fixture
+            .project
+            .update(cx, |project, cx| {
+                project.trace_values(
+                    fixture.source.clone(),
+                    fixture
+                        .source
+                        .read(cx)
+                        .anchor_after(CALLS.find(variable).expect("parameter")),
+                    Direction::Sinks,
+                    cx,
+                )
+            })
+            .await
+            .expect("generic dispatch");
+        let target = cx.read(|cx| {
+            let (flow, documents) = forward.checked(&fixture.project, cx).expect("current");
+            let mut matches = flow
+                .steps
+                .iter()
+                .filter(|step| step.kind == Kind::Parameter && step.document != 0);
+            let first = matches
+                .next()
+                .unwrap_or_else(|| panic!("no compatible implementation for {variable}: {flow:?}"));
+            assert!(
+                matches.next().is_none(),
+                "unrelated specialization {flow:?}"
+            );
+            let branch = first.dispatch.as_ref().expect("dynamic branch");
+            assert_eq!(
+                branch.definition.reference.start,
+                CALLS.find(call).expect("selector")
+            );
+            let target = documents.get(first.document).expect("body").clone();
+            assert_eq!(target.read(cx).text(), valid);
+            target
+        });
+        let reverse = fixture
+            .project
+            .update(cx, |project, cx| {
+                project.trace_values(
+                    target.clone(),
+                    target
+                        .read(cx)
+                        .anchor_after(valid.find("item:").expect("parameter")),
+                    Direction::Sources,
+                    cx,
+                )
+            })
+            .await
+            .expect("reverse specialization");
+        cx.read(|cx| {
+            let (flow, documents) = reverse.checked(&fixture.project, cx).expect("current");
+            let inputs = flow
+                .steps
+                .iter()
+                .filter(|step| {
+                    step.kind == Kind::Parameter
+                        && documents.get(step.document) == Some(&fixture.source)
+                })
+                .map(|step| CALLS.get(step.range.clone()).expect("exact input"))
+                .collect::<Vec<_>>();
+            assert_eq!(inputs, vec![variable], "{flow:?}");
+        });
+    }
 }
 
 #[gpui::test]

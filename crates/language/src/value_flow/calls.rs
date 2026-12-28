@@ -442,8 +442,22 @@ pub(super) struct CallSite<'a> {
 }
 
 impl<'a> Flow<'a> {
-    fn compatible(&self, argument: usize, parameter: usize, dispatch: bool) -> bool {
-        if dispatch
+    fn compatible(
+        &self,
+        argument: usize,
+        parameter: usize,
+        dispatch: Option<&dispatch::Candidate<'_>>,
+        slot: usize,
+    ) -> bool {
+        // A generic implementation shares its frame with other instantiations.
+        // Check the call-site evidence instead of comparing its raw slot name.
+        if let Some(types) = dispatch.and_then(|candidate| candidate.projected_arguments.as_ref()) {
+            return self
+                .annotations
+                .get(&argument)
+                .is_some_and(|actual| types.get(slot) == Some(&actual.range));
+        }
+        if dispatch.is_some()
             && let Some(actual) = self.annotations.get(&argument)
             && let Some(expected) = self.annotations.get(&parameter)
             && actual.name != expected.name
@@ -493,9 +507,7 @@ impl<'a> Flow<'a> {
                         document: method.document,
                         declaration: name.byte_range(),
                     })
-                } else if self.calls.dispatch_enabled
-                    && dispatch::implementation(source, method.node)
-                {
+                } else if self.calls.dispatch_enabled && dispatch::implementation(method.node) {
                     Some(Query::DispatchReferences {
                         document: method.document,
                         declaration: name.byte_range(),
@@ -530,11 +542,14 @@ impl<'a> Flow<'a> {
             let Some(frame) = frames.get(&site.target.key()).filter(|frame| {
                 (frame.direct || site.dispatch.is_some())
                     && frame.parameters.len() == site.arguments.len()
-                    && site.arguments.iter().zip(&frame.parameters).all(
-                        |(&argument, &parameter)| {
-                            self.compatible(argument, parameter, site.dispatch.is_some())
-                        },
-                    )
+                    && site
+                        .arguments
+                        .iter()
+                        .zip(&frame.parameters)
+                        .enumerate()
+                        .all(|(slot, (&argument, &parameter))| {
+                            self.compatible(argument, parameter, site.dispatch.as_ref(), slot)
+                        })
                     && !site.recursive(&sites)
             }) else {
                 self.truncated |= site.dispatch.is_some();
