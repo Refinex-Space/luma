@@ -1039,6 +1039,10 @@ actions!(
         ToggleSoftWrap,
         /// Toggles the tab bar display.
         ToggleTabBar,
+        /// Traces assignments, parameters and direct calls that supply the selected value.
+        ShowValueSources,
+        /// Traces reads, arguments and returns reached by the selected value.
+        ShowValueSinks,
         /// Transposes characters around cursor.
         Transpose,
         /// Undoes the last edit.

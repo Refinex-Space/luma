@@ -1242,3 +1242,5 @@ FindSymbol	查找符号
 FindText	查找文本
 ToggleFindPanel	切换查找工具窗口
 NewReplaceInDirectory	在文件夹中替换
+ShowValueSources	查看值来源
+ShowValueSinks	查看值去向

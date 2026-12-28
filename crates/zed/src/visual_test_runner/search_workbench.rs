@@ -6,6 +6,9 @@ use serde_json::json;
 use std::{env, fs};
 use theme::ActiveTheme as _;
 
+const INVENTORY_PATH: &str = "src/inventory.rs";
+const PRICING_PATH: &str = "src/pricing.rs";
+
 const LIBRARY: &str = r#"pub struct Inventory {
     available: u32,
     reserved: u32,
@@ -26,6 +29,26 @@ impl Inventory {
         self.reserved -= quantity;
     }
 }
+
+fn subtotal(units: u32, rate: u32) -> u32 {
+    units * rate
+}
+
+fn quote(count: u32) -> u32 {
+    let cost = subtotal(count, 15);
+    cost
+}
+
+fn shipment(boxes: u32) -> u32 {
+    let postage = crate::pricing::shipping_fee(boxes);
+    postage
+}
+"#;
+
+const PRICING: &str = r#"pub fn shipping_fee(packages: u32) -> u32 {
+    let handling = 250;
+    handling + packages * 35
+}
 "#;
 
 pub(super) fn run_isolated(output: &Path) -> Result<()> {
@@ -42,7 +65,8 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
     let root = home.join("warehouse");
     fs::create_dir_all(root.join("src"))?;
     fs::create_dir_all(root.join("tests"))?;
-    fs::write(root.join("src/inventory.rs"), LIBRARY)?;
+    fs::write(root.join(INVENTORY_PATH), LIBRARY)?;
+    fs::write(root.join(PRICING_PATH), PRICING)?;
     fs::write(
         root.join("tests/inventory_test.rs"),
         "use warehouse::Inventory;\n\nfn check(stock: Inventory) {\n    assert!(stock.available > 0);\n}\n",
@@ -74,6 +98,52 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
         ui::i18n::Locale::SimplifiedChinese
     });
     run_visual_tests(root, false)
+}
+
+fn fixture_range(source: &str, symbol: &str) -> Result<lsp::Range> {
+    let (row, prefix) = source
+        .lines()
+        .enumerate()
+        .find_map(|(row, line)| line.split_once(symbol).map(|(prefix, _)| (row, prefix)))
+        .with_context(|| format!("Missing warehouse fixture symbol {symbol}"))?;
+    let row = u32::try_from(row)?;
+    let column = prefix.encode_utf16().count();
+    Ok(lsp::Range::new(
+        lsp::Position::new(row, column.try_into()?),
+        lsp::Position::new(row, (column + symbol.encode_utf16().count()).try_into()?),
+    ))
+}
+
+fn pricing_links(root: &Path, server: &lsp::FakeLanguageServer) -> Result<()> {
+    let location = |path: &str, source: &str| -> Result<_> {
+        Ok(lsp::Location::new(
+            lsp::Uri::from_file_path(root.join(path))
+                .ok()
+                .context("Invalid warehouse fixture path")?,
+            fixture_range(source, "shipping_fee")?,
+        ))
+    };
+    let call = location(INVENTORY_PATH, LIBRARY)?;
+    let definition = location(PRICING_PATH, PRICING)?;
+    server.set_request_handler::<lsp::request::GotoDefinition, _, _>({
+        let call = call.clone();
+        let definition = definition.clone();
+        move |params, _| {
+            let target = params.text_document_position_params;
+            let reply = (target.text_document.uri == call.uri
+                && target.position == call.range.start)
+                .then(|| lsp::GotoDefinitionResponse::Scalar(definition.clone()));
+            async move { Ok(reply) }
+        }
+    });
+    server.set_request_handler::<lsp::request::References, _, _>(move |params, _| {
+        let target = params.text_document_position;
+        let reply = (target.text_document.uri == definition.uri
+            && target.position == definition.range.start)
+            .then(|| vec![call.clone()]);
+        async move { Ok(reply) }
+    });
+    Ok(())
 }
 
 fn settle(cx: &mut VisualTestAppContext) {
@@ -108,6 +178,21 @@ pub(super) fn preview(
         store.set_user_settings(&settings.to_string(), cx).result()
     })?;
     app_state.languages.add(language::rust_lang());
+    let mut servers = app_state.languages.register_fake_lsp(
+        "Rust",
+        language::FakeLspAdapter {
+            name: "warehouse-pricing",
+            capabilities: lsp::ServerCapabilities {
+                text_document_sync: Some(lsp::TextDocumentSyncCapability::Kind(
+                    lsp::TextDocumentSyncKind::INCREMENTAL,
+                )),
+                definition_provider: Some(lsp::OneOf::Left(true)),
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
     app_state.languages.add(Arc::new(language::Language::new(
         language::LanguageConfig {
             name: "regex".into(),
@@ -130,13 +215,17 @@ pub(super) fn preview(
             "keymaps/default-macos.json",
             cx,
         )?);
+        cx.bind_keys(settings::KeymapFile::load_asset_allow_partial_failure(
+            "keymaps/specific-overrides-macos.json",
+            cx,
+        )?);
         Ok(())
     })?;
     let project = create_project_with_worktree(root, &app_state, cx)?;
     let path = spring::wait_for(cx, 10, "search fixture", |cx| {
         let project = project.read(cx);
         Ok(project
-            .find_project_path(root.join("src/inventory.rs"), cx)
+            .find_project_path(root.join(INVENTORY_PATH), cx)
             .filter(|path| project.entry_for_path(path, cx).is_some()))
     })?;
     let handle = open_visual_window(
@@ -208,6 +297,133 @@ pub(super) fn preview(
         })
     };
     shot("01-editor", cx)?;
+    let store = workspace.read_with(cx, |workspace, cx| {
+        workspace.project().read(cx).worktree_store()
+    });
+    let tree = workspace
+        .read_with(cx, |workspace, cx| workspace.active_project_path(cx))
+        .context("No active Rust file")?
+        .worktree_id;
+    cx.update(|cx| -> Result<()> {
+        let trust =
+            trusted_worktrees::TrustedWorktrees::try_get_global(cx).context("No worktree trust")?;
+        trust.update(cx, |trust, cx| {
+            trust.trust(
+                &store,
+                [trusted_worktrees::PathTrust::Worktree(tree)]
+                    .into_iter()
+                    .collect(),
+                cx,
+            )
+        });
+        Ok(())
+    })?;
+    settle(cx);
+    let source = workspace
+        .read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+        .context("Missing editor")?;
+    let server = spring::wait_for(cx, 5, "warehouse language server", |_| {
+        Ok(servers.try_recv().ok())
+    })?;
+    pricing_links(root, &server)?;
+    let wait_for_sync = |file: &str, cx: &VisualTestAppContext| {
+        let path = root.join(file);
+        spring::wait_for(cx, 5, &format!("synchronization of {file}"), |cx| {
+            let project = workspace.read(cx).project().read(cx);
+            let buffer = project
+                .find_project_path(&path, cx)
+                .and_then(|path| project.get_open_buffer(&path, cx));
+            Ok(buffer.and_then(|buffer| {
+                project
+                    .lsp_store()
+                    .read(cx)
+                    .current_document_version(buffer.read(cx), server.server.server_id())
+            }))
+        })
+    };
+    wait_for_sync(INVENTORY_PATH, cx)?;
+    let select = |offset: usize, cx: &mut VisualTestAppContext| {
+        let offset = editor::MultiBufferOffset(offset);
+        handle.update(cx, |_, window, cx| {
+            source.update(cx, |editor, cx| {
+                editor.change_selections(
+                    editor::SelectionEffects::scroll(editor::scroll::Autoscroll::center()),
+                    window,
+                    cx,
+                    |selections| selections.select_ranges([offset..offset]),
+                );
+                window.focus(&editor.focus_handle(cx), cx);
+            });
+        })
+    };
+    let offset = LIBRARY
+        .find("< quantity")
+        .context("Missing parameter read")?
+        + 2;
+    select(offset, cx)?;
+    cx.dispatch_action(handle.into(), editor::actions::ShowValueSources);
+    shot("01-value-sources", cx)?;
+    ensure!(modal(cx)?, "No local source picker");
+    press("escape", cx);
+    cx.dispatch_action(handle.into(), editor::actions::ShowValueSinks);
+    shot("01-value-uses", cx)?;
+    ensure!(modal(cx)?, "No local uses picker");
+    press("escape", cx);
+    select(LIBRARY.rfind("cost").context("Missing call result")?, cx)?;
+    cx.dispatch_action(handle.into(), editor::actions::ShowValueSources);
+    shot("01-call-sources", cx)?;
+    ensure!(modal(cx)?, "No call source picker");
+    input("subtotal", cx);
+    shot("01-call-filtered", cx)?;
+    press("down down cmd-alt-p", cx);
+    shot("01-call-preview", cx)?;
+    press("cmd-alt-p escape", cx);
+    select(
+        LIBRARY
+            .rfind("postage")
+            .context("Missing shipping fee result")?,
+        cx,
+    )?;
+    cx.dispatch_action(handle.into(), editor::actions::ShowValueSources);
+    wait_for_sync(PRICING_PATH, cx)?;
+    shot("01-cross-sources", cx)?;
+    ensure!(modal(cx)?, "No cross-file source picker");
+    input(PRICING_PATH, cx);
+    shot("01-cross-filtered", cx)?;
+    press("cmd-alt-p", cx);
+    shot("01-cross-preview", cx)?;
+    ensure!(
+        modal(cx)?
+            && workspace.read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+                == Some(source.clone()),
+        "Preview navigated away from inventory"
+    );
+    press("enter", cx);
+    ensure!(!modal(cx)?, "Cross-file source picker did not close");
+    let expression = "handling + packages * 35";
+    let start = fixture_range(PRICING, expression)?.start;
+    let pricing = root.join(PRICING_PATH);
+    spring::wait_for(
+        cx,
+        5,
+        "the shipping fee expression in src/pricing.rs",
+        |cx| {
+            Ok(spring::selected(
+                workspace.read(cx),
+                &pricing,
+                start,
+                expression,
+                cx,
+            ))
+        },
+    )?;
+    shot("01-cross-jump", cx)?;
+    press("cmd-w", cx);
+    ensure!(
+        workspace.read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+            == Some(source.clone()),
+        "Closing pricing did not restore the inventory editor"
+    );
     press("cmd-t", cx);
     ensure!(
         modal(cx)?,

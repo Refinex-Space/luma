@@ -300,6 +300,14 @@ impl EditorPreview {
         });
         self.refresh_single_row_highlight(cx);
         self.scroll_to_focus_match(window, cx);
+        if self.preview_editor.read(cx).visible_line_count().is_none() {
+            // The first selection can arrive before the preview has a viewport.
+            // Resolve the current highlight again after layout, including edits
+            // and selection changes that happened while the view was hidden.
+            cx.on_next_frame(window, |preview, window, cx| {
+                preview.scroll_to_focus_match(window, cx);
+            });
+        }
     }
 
     fn refresh_single_row_highlight(&self, cx: &mut Context<Self>) {
@@ -354,11 +362,11 @@ impl EditorPreview {
             };
 
             let target_row = range.start.row().0 as f64;
-            let centered_y = editor
-                .visible_line_count()
-                .map_or(target_row, |visible_lines| {
-                    (target_row - (visible_lines - 1.) / 2.).max(0.)
-                });
+            // Reserve two lines of context on either side until the first layout.
+            let visible = editor.visible_line_count().unwrap_or(5.).max(1.);
+            let last_row = display_snapshot.max_point().row().0 as f64;
+            let last_top = (last_row + 1. - visible).max(0.);
+            let centered_y = (target_row - (visible - 1.) / 2.).clamp(0., last_top);
 
             let start_column = range.start.column() as f64;
             let end_column = range.end.column() as f64;
@@ -513,6 +521,19 @@ mod tests {
                 .into_keys()
                 .collect()
         })
+    }
+
+    #[gpui::test]
+    async fn initial_source_preview_keeps_the_enclosing_function_visible(cx: &mut TestAppContext) {
+        let (preview, buffer, cx) = init_preview(cx).await;
+        append_text(&buffer, "let fee = 250;\nfee + count\n}\n", cx);
+        show_match(&preview, &buffer, Point::new(2, 0)..Point::new(2, 11), cx);
+        let editor = preview.read_with(cx, |preview, _| preview.preview_editor.clone());
+        editor.update(cx, |editor, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            assert_eq!(editor.scroll_manager.scroll_position(&snapshot, cx).y, 0.);
+        });
+        assert_eq!(highlighted_rows(&preview, cx), vec![DisplayRow(2)]);
     }
 
     #[gpui::test]

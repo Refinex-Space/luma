@@ -670,6 +670,20 @@ impl<D: PickerDelegate> Picker<D> {
         }
     }
 
+    /// Sets the minimum readable sizes for a preview picker. These also
+    /// determine when a side-by-side preview must move below the results.
+    pub fn preview_minimums(
+        mut self,
+        results: gpui::Size<Rems>,
+        preview: gpui::Size<Rems>,
+    ) -> Self {
+        if self.preview.is_some() {
+            self.size_bounds.min_results = results;
+            self.size_bounds.min_preview = preview;
+        }
+        self
+    }
+
     /// Overrides the width the picker opens at (and resets to). Plain pickers
     /// default to [`DEFAULT_MODAL_WIDTH`]; only call this for pickers that need a
     /// different width (e.g. narrow popover selectors).
@@ -1639,6 +1653,17 @@ impl<D: PickerDelegate> Picker<D> {
             });
         self.delegate
             .preview_layout_changed(matches!(layout, preview::Layout::Right));
+        if self.preview_layout_rendered(window) == Some(preview::Layout::Below) {
+            // The list's current height still covers the old viewport. Wait
+            // for the preview to take its space before revealing the selection.
+            cx.on_next_frame(window, |this, _, cx| {
+                let selected = this.delegate.selected_index();
+                if selected < this.delegate.match_count() {
+                    this.scroll_to_item_index(selected);
+                    cx.notify();
+                }
+            });
+        }
         cx.notify();
     }
 }
@@ -1935,6 +1960,43 @@ mod tests {
                 picker.delegate.selected_index(),
                 0,
                 "select_previous should skip non-selectable item at index 1"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn narrow_source_preview_moves_below_without_changing_preference(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (picker, cx) = cx.add_window_view(|window, cx| {
+            Picker::list_with_preview(
+                TestDelegate::new(vec![true, true]),
+                Arc::new(TestPreview(Arc::new(Mutex::new(Vec::new())))),
+                window,
+                cx,
+            )
+            .preview_minimums(
+                gpui::size(rems(20.), rems(18.)),
+                gpui::size(rems(18.), rems(8.)),
+            )
+        });
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_preview_layout(preview::Layout::Right, window, cx);
+            picker
+                .shape
+                .set_initial_width(RelativeWidth::rems(rems(26.)));
+            assert_eq!(
+                picker.preview_layout_rendered(window),
+                Some(preview::Layout::Below)
+            );
+            assert_eq!(picker.preview_layout(), Some(preview::Layout::Right));
+            picker
+                .shape
+                .set_initial_width(RelativeWidth::rems(rems(50.)));
+            assert_eq!(
+                picker.preview_layout_rendered(window),
+                Some(preview::Layout::Right)
             );
         });
     }

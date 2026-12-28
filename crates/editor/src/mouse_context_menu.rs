@@ -366,6 +366,18 @@ impl Editor {
                     .language()
                     .is_some_and(|language| language.name() == "Java")
         });
+        let value_flow = rendered.is_none()
+            && window.is_action_available(&crate::actions::ShowValueSources, cx)
+            && singleton
+                .as_ref()
+                .and_then(|buffer| buffer.read(cx).language())
+                .is_some_and(|language| {
+                    language.grammar().is_some()
+                        && matches!(
+                            language.name().as_ref(),
+                            "Java" | "Rust" | "TypeScript" | "TSX"
+                        )
+                });
         let gradle_file = rendered.is_none()
             && window.is_action_available(&crate::actions::ShowGradleProjects, cx)
             && singleton.as_ref().is_some_and(|buffer| {
@@ -501,6 +513,20 @@ impl Editor {
                 Box::new(FindAllReferences::default()),
                 false,
             );
+            if value_flow {
+                menu = source_action(
+                    menu,
+                    ui::t("Value Sources"),
+                    Box::new(crate::actions::ShowValueSources),
+                    false,
+                );
+                menu = source_action(
+                    menu,
+                    ui::t("Value Uses"),
+                    Box::new(crate::actions::ShowValueSinks),
+                    false,
+                );
+            }
             if rendered.is_none()
                 && !read_only
                 && let Some(file) = singleton.as_ref().and_then(|buffer| buffer.read(cx).file())

@@ -8212,3 +8212,27 @@ Use a project-relative file mask	文件掩码请使用项目相对路径
 Indexing symbols…	正在索引符号…
 Indexing symbols {done}/{total}	正在索引符号 {done}/{total}
 Declaration changed. Search again.	声明已变动，请重新搜索。
+Value Sources	值来源
+Value Uses	值去向
+Local binding	局部绑定
+Assignment	赋值
+Expression	表达式
+Return value	返回值
+Call result	调用结果
+Call boundary	调用边界
+Field boundary	字段边界
+Loop boundary	循环边界
+Unresolved value	无法解析的值
+Open a trusted local source file to trace a value.	请打开受信任的本地源文件以追踪值。
+Place the cursor on a local variable or parameter.	请将光标置于局部变量或参数上。
+The value crosses an unresolved boundary.	此值跨越了无法解析的边界。
+No further local values	没有更多局部值
+Value locations changed. Trace the value again.	代码位置已变化，请重新追踪该值。
+Filter by file, method or expression	按文件、方法或表达式筛选
+Symbol locations changed. Trace the symbol again.	符号位置已变化，请重新追踪。
+Symbol tracing requires a visible file in a trusted, unshared worktree.	请选择受信任且未共享工作树中的可见文件。
+Remote symbol versions are unavailable. Use Go to Definition.	无法验证远端符号版本，请使用“转到定义”。
+Symbol trace limit reached.	符号追踪已达上限。
+Unverified symbol locations were omitted.	已略过无法验证的符号位置。
+Symbol tracing timed out.	符号追踪超时。
+A symbol provider is unavailable. Use Go to Definition.	符号提供者不可用，请使用“转到定义”。

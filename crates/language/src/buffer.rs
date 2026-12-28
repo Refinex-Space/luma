@@ -121,6 +121,7 @@ pub struct Buffer {
     autoindent_requests: Vec<Arc<AutoindentRequest>>,
     wait_for_autoindent_txs: Vec<oneshot::Sender<Option<clock::Lamport>>>,
     pending_autoindent: Option<Task<()>>,
+    syntax_deferred: bool,
     sync_parse_timeout: Option<Duration>,
     syntax_map: Mutex<SyntaxMap>,
     reparse: Option<Task<()>>,
@@ -1156,6 +1157,7 @@ impl Buffer {
             syntax_map,
             reparse: None,
             non_text_state_update_count: 0,
+            syntax_deferred: false,
             sync_parse_timeout: if cfg!(any(test, feature = "test-support")) {
                 Some(Duration::from_millis(10))
             } else {
@@ -1488,6 +1490,28 @@ impl Buffer {
     /// Assign a language to the buffer.
     pub fn set_language_async(&mut self, language: Option<Arc<Language>>, cx: &mut Context<Self>) {
         self.set_language_(language, cfg!(any(test, feature = "test-support")), cx);
+    }
+
+    /// Only newly loaded text-search results can opt out of building a tree.
+    /// A later search cannot put an already-open editor back into this state.
+    pub fn with_deferred_syntax(mut self) -> Self {
+        self.syntax_deferred = self.language.is_none() && self.reparse.is_none();
+        self
+    }
+
+    pub fn is_syntax_deferred(&self) -> bool {
+        self.syntax_deferred
+    }
+
+    /// A regular consumer may arrive before language detection finishes.
+    /// In that case setting the language later starts the first parse.
+    pub fn ensure_syntax(buffer: &Entity<Self>, cx: &mut App) {
+        if buffer.read(cx).syntax_deferred {
+            buffer.update(cx, |buffer, cx| {
+                buffer.syntax_deferred = false;
+                buffer.reparse(cx, false);
+            });
+        }
     }
 
     /// Assign a language to the buffer, blocking for up to 1ms to reparse the buffer.
@@ -1869,7 +1893,7 @@ impl Buffer {
         if self.text.version() != *self.tree_sitter_data.version() {
             Self::invalidate_tree_sitter_data(&mut self.tree_sitter_data, self.text.snapshot());
         }
-        if self.reparse.is_some() {
+        if self.reparse.is_some() || self.syntax_deferred {
             return;
         }
         let language = if let Some(language) = self.language.clone() {

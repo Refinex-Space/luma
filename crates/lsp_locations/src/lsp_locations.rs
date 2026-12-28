@@ -1,5 +1,6 @@
 mod java_usages;
 pub mod spring;
+mod value_flow;
 
 use std::any::TypeId;
 use std::ops::Range;
@@ -34,6 +35,7 @@ use workspace::{ModalView, Toast, Workspace};
 
 pub fn init(cx: &mut App) {
     spring::init(cx);
+    value_flow::init(cx);
     cx.observe_new(|workspace:&mut Workspace,_,cx|{
         if !workspace.project().read(cx).is_local() {return;}
         workspace.register_action(|workspace,_:&editor::actions::RestartSpringLanguageServer,_,cx|{
@@ -931,6 +933,20 @@ impl PickerDelegate for LspLocationsDelegate {
 /// ids against the current theme and overlaying the match with a highlighted
 /// background and bold weight.
 fn render_matched_line(location_match: &LocationMatch, cx: &App) -> StyledText {
+    render_source_match(
+        location_match.display_text.clone().into(),
+        location_match.match_range.clone(),
+        &location_match.syntax_highlights,
+        cx,
+    )
+}
+
+fn render_source_match(
+    text: SharedString,
+    range: Range<usize>,
+    syntax: &[(Range<usize>, HighlightId)],
+    cx: &App,
+) -> StyledText {
     let settings = ThemeSettings::get_global(cx);
     let text_style = TextStyle {
         color: cx.theme().colors().text,
@@ -944,8 +960,7 @@ fn render_matched_line(location_match: &LocationMatch, cx: &App) -> StyledText {
     };
 
     let syntax_theme = cx.theme().syntax();
-    let syntax_highlights = location_match
-        .syntax_highlights
+    let syntax_highlights = syntax
         .iter()
         .filter_map(|(range, id)| Some((range.clone(), syntax_theme.get(*id).copied()?)))
         .collect::<Vec<_>>();
@@ -955,11 +970,10 @@ fn render_matched_line(location_match: &LocationMatch, cx: &App) -> StyledText {
         font_weight: Some(gpui::FontWeight::BOLD),
         ..Default::default()
     };
-    let match_highlight = (location_match.match_range.clone(), match_style);
+    let match_highlight = (range, match_style);
 
     let highlights = gpui::combine_highlights(syntax_highlights, [match_highlight]);
-    StyledText::new(location_match.display_text.clone())
-        .with_default_highlights(&text_style, highlights)
+    StyledText::new(text).with_default_highlights(&text_style, highlights)
 }
 
 #[cfg(test)]
