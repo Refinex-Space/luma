@@ -247,6 +247,16 @@ impl Probe {
 
         // open_paths also activates its returned window. Add with no target
         // constructs the same local project without ever ordering the window front.
+        let verification = env::var("LUMA_VERIFY_STARTUP").ok();
+        // The dev channel normally enables the profiler. Exercise both initial
+        // states explicitly in the isolated process, then restore the channel setting.
+        let reset = match verification.as_deref() {
+            Some("plain") => gpui::profiler::set_trace_enabled(false).then_some(true),
+            Some("traced") => gpui::profiler::set_trace_enabled(true).then_some(false),
+            Some(_) => anyhow::bail!("Invalid profiler verification mode"),
+            None => None,
+        };
+        let prior = gpui::profiler::trace_enabled();
         let first_draw = cx.update(FirstDraw::start);
         let opened = cx
             .update(|cx| {
@@ -268,6 +278,13 @@ impl Probe {
             "mismatched initial window"
         );
         let window_timing = first_draw.finish(id, observed_at)?;
+        ensure!(
+            gpui::profiler::trace_enabled() == prior,
+            "Profiler setting changed"
+        );
+        if let Some(enabled) = reset {
+            gpui::profiler::set_trace_enabled(enabled);
+        }
         for item in opened.opened_items.into_iter().flatten() {
             item.context("could not open the requested document")?;
         }
@@ -379,10 +396,166 @@ impl Probe {
                 .sum::<usize>()
         });
         ensure!(files > 0, "no project files were scanned");
-        report(
-            json!({"ok": true, "window_timing":window_timing,"visible_files": files, "indexed_files": progress.parsed + progress.reused, "skipped":progress.skipped, "declarations":progress.declarations, "restricted": true, "hidden": true}),
-        )
+        let interaction = if verification.is_some() {
+            Some(check_interaction(window, &workspace, index, cx).await?)
+        } else {
+            None
+        };
+        report(json!({
+            "ok": true,
+            "window_timing": window_timing,
+            "trace_initially_enabled": prior,
+            "interaction": interaction,
+            "visible_files": files,
+            "indexed_files": progress.parsed + progress.reused,
+            "skipped": progress.skipped,
+            "declarations": progress.declarations,
+            "restricted": true,
+            "hidden": true,
+        }))
     }
+}
+
+// Keep editing, navigation and the extra frames after the settled sample. The
+// disabled-by-default probe never writes changes to its read-only source tree.
+async fn check_interaction(
+    window: gpui::AnyWindowHandle,
+    workspace: &gpui::Entity<Workspace>,
+    index: gpui::Entity<SymbolIndex>,
+    cx: &mut AsyncApp,
+) -> Result<Value> {
+    use project::symbol_index::{SymbolQuery, can_navigate};
+    use std::{sync::atomic::AtomicBool, time::Instant};
+
+    let input_ms = cx.update_window(window, |_, window, cx| -> Result<f64> {
+        let editor = workspace
+            .read(cx)
+            .active_item_as::<Editor>(cx)
+            .context("Expected the original editor")?;
+        let before = editor.read(cx).text(cx);
+        let offset = editor.update(cx, |editor, cx| {
+            editor
+                .selections
+                .newest::<MultiBufferOffset>(&editor.display_snapshot(cx))
+                .head()
+                .0
+        });
+        let started = Instant::now();
+        editor.update(cx, |editor, cx| editor.handle_input("x", window, cx));
+        window.draw(cx).clear(cx);
+        let elapsed = started.elapsed().as_secs_f64() * 1000.;
+        let changed = editor.read(cx).text(cx);
+        ensure!(
+            changed.len() == before.len() + 1 && changed.get(offset..offset + 1) == Some("x"),
+            "Text input failed"
+        );
+        editor
+            .focus_handle(cx)
+            .dispatch_action(&editor::actions::Undo, window, cx);
+        window.draw(cx).clear(cx);
+        ensure!(
+            editor.read(cx).text(cx) == before,
+            "Undo changed the source"
+        );
+        Ok(elapsed)
+    })??;
+    cx.update(check_hidden)?;
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let started = Instant::now();
+    let snapshot = index.read_with(cx, |index, _| index.snapshot());
+    let symbol = cx
+        .background_spawn(async move {
+            snapshot
+                .search(
+                    SymbolQuery {
+                        text: "ProjectPanel",
+                        types: true,
+                        members: false,
+                        include_ignored: false,
+                        limit: 5,
+                        excluded: &Default::default(),
+                    },
+                    &AtomicBool::new(false),
+                )
+                .into_iter()
+                .next()
+                .map(|item| item.symbol)
+        })
+        .await
+        .context("Missing indexed class")?;
+    let query_ms = started.elapsed().as_secs_f64() * 1000.;
+    ensure!(
+        symbol.name.as_str() == "ProjectPanel"
+            && symbol.path.path.as_unix_str() == "crates/project_panel/src/project_panel.rs",
+        "Unexpected first symbol result"
+    );
+    let path = symbol.path.clone();
+    let buffer = project
+        .update(cx, |owner, cx| {
+            ensure!(
+                can_navigate(owner, &path, false, cx) && owner.get_open_buffer(&path, cx).is_none(),
+                "Expected an unopened navigable file"
+            );
+            anyhow::Ok(owner.open_buffer(path.clone(), cx))
+        })?
+        .await?;
+    cx.update(|cx| language::Buffer::ensure_syntax(&buffer, cx));
+    buffer
+        .read_with(cx, |buffer, _| buffer.parsing_idle())
+        .await;
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let version = snapshot.version().clone();
+    let range = cx
+        .background_spawn(async move { symbol.resolve(&snapshot) })
+        .await?
+        .context("Stale symbol")?;
+    cx.update_window(window, |_, window, cx| -> Result<()> {
+        ensure!(
+            can_navigate(project.read(cx), &path, false, cx)
+                && buffer.read(cx).version() == version,
+            "Target changed"
+        );
+        let snapshot = buffer.read(cx).as_text_snapshot();
+        let points = snapshot.offset_to_point(range.start)..snapshot.offset_to_point(range.end);
+        let editor = workspace.update(cx, |workspace, cx| {
+            workspace.open_project_item::<Editor>(
+                None,
+                buffer.clone(),
+                true,
+                true,
+                true,
+                false,
+                window,
+                cx,
+            )
+        });
+        editor.update(cx, |editor, cx| {
+            editor.go_to_singleton_buffer_range(points, window, cx)
+        });
+        window.draw(cx).clear(cx);
+        let selection = editor.update(cx, |editor, cx| {
+            editor
+                .selections
+                .newest::<MultiBufferOffset>(&editor.display_snapshot(cx))
+        });
+        ensure!(
+            workspace.read(cx).active_item_as::<Editor>(cx) == Some(editor.clone())
+                && selection.start.0 == range.start
+                && selection.end.0 == range.end
+                && editor.read(cx).text(cx).get(range.clone()) == Some("ProjectPanel"),
+            "Wrong jump location"
+        );
+        Ok(())
+    })??;
+    let jump_ms = started.elapsed().as_secs_f64() * 1000.;
+    cx.update(check_hidden)?;
+    Ok(json!({
+        "input_draw_ms": input_ms,
+        "undo": true,
+        "unopened_top_result": true,
+        "lookup_ms": query_ms,
+        "lookup_to_draw_ms": jump_ms,
+    }))
 }
 
 pub(super) fn check_paths() -> Result<()> {

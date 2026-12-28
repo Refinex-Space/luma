@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 
 // cargo build --locked --release -p zed --bin zed --features startup-probe
-// node script/bench-search.mjs --release --desktop-only --rounds 3 459f53888d
+// LUMA_VERIFY_STARTUP=1 node script/bench-search.mjs --release --desktop-only --rounds 3 459f53888d
+// Extra checks run after the settled sample on Luma snapshots with ProjectPanel.
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
@@ -51,7 +52,7 @@ function validateFixture(root, source) {
     return count;
 }
 
-async function measure(binary, root, source, home) {
+async function measure(binary, root, source, home, verification) {
     const data = join(home, "data");
     const temporary = join(home, "tmp");
     mkdirSync(data);
@@ -64,6 +65,7 @@ async function measure(binary, root, source, home) {
         GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
         ZED_WINDOW_POSITION: "0,0", ZED_WINDOW_SIZE: "1280,800",
     };
+    if (verification) env.LUMA_VERIFY_STARTUP = verification;
     const quote = JSON.stringify;
     // sandbox-exec replaces itself with this binary. No shell or other helper
     // may start, including a project-configured tool discovered during scanning.
@@ -156,7 +158,15 @@ async function main() {
                 executable = join(staging, "zed");
                 copyFileSync(binary, executable, constants.COPYFILE_EXCL);
             }
-            const run = await measure(executable, root, sourceArg, home);
+            const verification = process.env.LUMA_VERIFY_STARTUP === "1" ? (round % 2 ? "plain" : "traced") : null;
+            const run = await measure(executable, root, sourceArg, home, verification);
+            if (verification) {
+                check(run.trace_initially_enabled === (verification === "traced")
+                    && run.interaction?.undo && run.interaction?.unopened_top_result
+                    && run.interaction.input_draw_ms > 0
+                    && run.interaction.lookup_to_draw_ms >= run.interaction.lookup_ms,
+                    "Missing editing or navigation checks");
+            }
             check(run.visible_files === files && run.skipped === 0, "Incomplete source tree or index");
             console.log(JSON.stringify({ group: "native", round, source: sourceArg, files, ...run }));
             runs.push(run);
