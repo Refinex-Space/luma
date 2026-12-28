@@ -54,3 +54,40 @@ test("an explicitly signed executable cannot accidentally enter the pre-signing 
         assert.deepEqual(readFileSync(source), before);
         execFileSync("/usr/bin/codesign", ["--verify", "--strict", source]);
     });
+
+test("local release recipe fixes the desktop target, lockfile and bundle settings", async () => {
+    const { releaseArgs } = await import("./stage-mac-runtime.mjs");
+    const common = ["--config", ".cargo/bundle-config.toml", "rustc", "--locked", "--release",
+        "-p", "zed", "--bin", "zed", "--message-format=json-render-diagnostics"];
+    const link = ["--", "-C", "link-arg=-Wl,-unexported_symbol,__R*"];
+    assert.deepEqual(releaseArgs(false), [...common, ...link]);
+    assert.deepEqual(releaseArgs(true), [...common, "--features", "startup-probe", ...link]);
+});
+
+test("local release rejects stray build options before invoking Cargo or touching the output", () => {
+    const entry = join(import.meta.dirname, "stage-mac-runtime.mjs");
+    for (const flags of [["--startup-probe"], ["--build", "--target"], ["--build", "output"]]) {
+        assert.throws(() => execFileSync(process.execPath, [entry, ...flags], { stdio: "pipe" }),
+            error => /Usage:/.test(error.stderr.toString()));
+    }
+});
+
+test("staging takes one optimized desktop executable from Cargo, including custom target directories", async () => {
+    const { releaseExecutable } = await import("./stage-mac-runtime.mjs");
+    const binary = {
+        reason: "compiler-artifact", executable: join(tmpdir(), "custom/release/zed"),
+        target: { name: "zed", kind: ["bin"] }, profile: { test: false, opt_level: "z" },
+    };
+    const messages = (...items) => [...items, { reason: "build-finished", success: true }]
+        .map(item => JSON.stringify(item)).join("\n") + "\n";
+    const unrelated = [
+        { ...binary, target: { name: "zed", kind: ["lib"] } },
+        { ...binary, target: { name: "other", kind: ["bin"] } },
+        { ...binary, profile: { test: true, opt_level: "z" } },
+        { ...binary, profile: { test: false, opt_level: "0" } },
+        { ...binary, executable: "relative/zed" },
+    ];
+    assert.equal(releaseExecutable(messages(...unrelated, binary)), binary.executable);
+    assert.throws(() => releaseExecutable(messages(...unrelated)), /one desktop/);
+    assert.throws(() => releaseExecutable(messages(binary, binary)), /one desktop/);
+});

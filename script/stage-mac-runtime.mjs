@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync, spawnSync } from "node:child_process";
 import { lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 function uuids(file) {
@@ -57,9 +57,40 @@ export function stageRuntime(sourcePath, outputPath) {
     }
 }
 
+export function releaseArgs(probe) {
+    return [
+        "--config", ".cargo/bundle-config.toml", "rustc", "--locked", "--release",
+        "-p", "zed", "--bin", "zed", "--message-format=json-render-diagnostics",
+        ...(probe ? ["--features", "startup-probe"] : []),
+        "--", "-C", "link-arg=-Wl,-unexported_symbol,__R*",
+    ];
+}
+
+export function releaseExecutable(messages) {
+    const binaries = messages.trim().split("\n").map(line => JSON.parse(line)).filter(item =>
+        item.reason === "compiler-artifact" && item.target.name === "zed" && item.target.kind.includes("bin")
+        && item.profile.test === false && item.profile.opt_level === "z"
+        && typeof item.executable === "string" && isAbsolute(item.executable));
+    if (binaries.length !== 1) throw new Error("Expected exactly one desktop release executable from Cargo");
+    return binaries[0].executable;
+}
+
+function runtimePaths(args) {
+    if (args[0] === "--build" && (args.length === 1 || (args.length === 2 && args[1] === "--startup-probe"))) {
+        if (process.platform !== "darwin") throw new Error("Requires macOS and Xcode command line tools");
+        // Custom target directories and target triples can relocate the binary.
+        const source = releaseExecutable(execFileSync("cargo", releaseArgs(args.length === 2), {
+            cwd: resolve(import.meta.dirname, ".."), encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
+            maxBuffer: 64 * 1024 * 1024,
+        }));
+        return [source, join(dirname(dirname(source)), "luma-runtime", "zed")];
+    }
+    if (!args.length) return ["target/release/zed", "target/luma-runtime/zed"];
+    if (args.length === 2 && args.every(value => !value.startsWith("-"))) return args;
+    throw new Error("Usage: node script/stage-mac-runtime.mjs [input output | --build [--startup-probe]]");
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-    const paths = process.argv.slice(2);
-    if (![0, 2].includes(paths.length)) throw new Error("Usage: node script/stage-mac-runtime.mjs [input output]");
-    const [source = "target/release/zed", output = "target/luma-runtime/zed"] = paths;
+    const [source, output] = runtimePaths(process.argv.slice(2));
     console.log(stageRuntime(source, output), output);
 }
