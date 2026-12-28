@@ -86,6 +86,7 @@ fn path(raw: &str, tree: &worktree::Snapshot) -> Option<ProjectPath> {
     })
 }
 
+#[derive(Clone)]
 pub(super) struct Target {
     pub selection: lsp::Range,
     pub extent: lsp::Range,

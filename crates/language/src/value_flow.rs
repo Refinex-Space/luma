@@ -1,4 +1,5 @@
 mod calls;
+mod dispatch;
 mod linked;
 #[cfg(test)]
 mod linked_tests;
@@ -42,6 +43,17 @@ pub struct Step {
     pub depth: usize,
     pub kind: Kind,
     pub conditional: bool,
+    /// Even a single implementation reported by the service is only a possibility.
+    pub dispatch: Option<Dispatch>,
+    pub dispatch_owners: Option<DispatchOwners>,
+}
+
+impl Step {
+    /// A step can depend on control flow, the runtime receiver, or both.
+    /// `conditional` describes only control flow, even with a single candidate.
+    pub fn is_possible(&self) -> bool {
+        self.conditional || self.dispatch.is_some()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -61,6 +73,20 @@ pub struct Binding {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Dispatch {
+    pub definition: Binding,
+    pub implementation: usize,
+    pub method: Range<usize>,
+}
+
+/// Type names in the declaration and implementation documents of the same dispatch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DispatchOwners {
+    pub declaration: Range<usize>,
+    pub implementation: Range<usize>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Query {
     Definition {
         document: usize,
@@ -70,9 +96,17 @@ pub enum Query {
         document: usize,
         declaration: Range<usize>,
     },
+    Dispatch {
+        document: usize,
+        reference: Range<usize>,
+    },
+    DispatchReferences {
+        document: usize,
+        declaration: Range<usize>,
+    },
 }
 
-pub use linked::trace_linked;
+pub use linked::{dispatch_reference, trace_linked, trace_with_dispatch};
 
 fn function(node: Node<'_>) -> bool {
     matches!(
@@ -197,6 +231,7 @@ struct Flow<'a> {
     document: usize,
     source: &'a BufferSnapshot,
     queries: BTreeMap<usize, Query>,
+    annotations: BTreeMap<usize, dispatch::Annotation<'a>>,
     rust: bool,
     typescript: bool,
     state: State<'a>,
@@ -277,15 +312,20 @@ impl<'a> Flow<'a> {
         let mut steps = Vec::new();
         let mut queries = Vec::new();
         let mut incomplete = self.truncated;
-        let mut seen = BTreeSet::from([(start, Vec::new())]);
-        let mut queue = VecDeque::from([(start, Vec::new(), 0, false)]);
-        while let Some((index, stack, depth, conditional)) = queue.pop_front() {
+        let mut seen = BTreeSet::from([(start, Vec::new(), Vec::new())]);
+        let mut queue = VecDeque::from([(start, Vec::new(), Vec::new(), 0, false)]);
+        while let Some((index, stack, branches, depth, conditional)) = queue.pop_front() {
             if depth > 32 {
                 incomplete = true;
                 break;
             }
             let vertex = self.vertices.get(index).context("Invalid data flow edge")?;
             let conditional = conditional || vertex.conditional;
+            let dispatch = stack
+                .iter()
+                .rev()
+                .chain(branches.iter().rev())
+                .find_map(|&site: &usize| self.sites.get(site)?.dispatch.as_ref());
             steps.push(Step {
                 document: vertex.document,
                 range: vertex.range.clone(),
@@ -293,6 +333,8 @@ impl<'a> Flow<'a> {
                 depth,
                 kind: vertex.kind,
                 conditional,
+                dispatch: dispatch.map(|candidate| candidate.dispatch.clone()),
+                dispatch_owners: dispatch.map(|candidate| candidate.owners.clone()),
             });
             if let Some(query) = self.queries.get(&index)
                 && (vertex.kind == Kind::Call
@@ -323,6 +365,7 @@ impl<'a> Flow<'a> {
             };
             for &edge in links {
                 let mut path = stack.clone();
+                let mut branches = branches.clone();
                 let next = match edge {
                     Edge::Local(next) => next,
                     Edge::Enter { site, target } => {
@@ -342,10 +385,22 @@ impl<'a> Flow<'a> {
                         target
                     }
                 };
+                // The call stack pairs returns, but it is empty again after a call.
+                // Keep the crossed alternatives in the visited key so two results
+                // reaching the same local still carry their own candidate history.
+                if let Edge::Enter { site, .. } | Edge::Leave { site, .. } = edge
+                    && self
+                        .sites
+                        .get(site)
+                        .is_some_and(|site| site.dispatch.is_some())
+                    && branches.last() != Some(&site)
+                {
+                    branches.push(site);
+                }
                 if seen.len() >= MAX_STEPS {
-                    incomplete |= !seen.contains(&(next, path));
-                } else if seen.insert((next, path.clone())) {
-                    queue.push_back((next, path, depth + 1, conditional));
+                    incomplete |= !seen.contains(&(next, path, branches));
+                } else if seen.insert((next, path.clone(), branches.clone())) {
+                    queue.push_back((next, path, branches, depth + 1, conditional));
                 }
             }
         }
@@ -363,6 +418,11 @@ impl<'a> Flow<'a> {
         }
         let word = self.text(name);
         let id = self.vertex(name, kind, input);
+        if self.calls.dispatch_enabled
+            && let Some(annotation) = dispatch::annotation(self.source, name)
+        {
+            self.annotations.insert(id, annotation);
+        }
         if let Some(scope) = self.state.scopes.last_mut()
             && let Some(Some(old)) = scope.insert(word, Some(id))
         {
@@ -398,6 +458,9 @@ impl<'a> Flow<'a> {
             .unwrap_or_default();
         let conditional = sources.len() > 1;
         let id = self.vertex(node, Kind::Read, sources);
+        if let Some(annotation) = self.annotations.get(&binding).cloned() {
+            self.annotations.insert(id, annotation);
+        }
         let primitive = self.vertices.get(binding).and_then(|value| value.primitive);
         if let Some(vertex) = self.vertices.get_mut(id) {
             vertex.conditional |= conditional;
@@ -470,6 +533,17 @@ impl<'a> Flow<'a> {
         let binding = (left.kind() == "identifier")
             .then(|| self.state.binding(&self.text(left)))
             .flatten();
+        // TypeScript permits replacing an instance method at runtime. After a
+        // visible write, an implements clause no longer describes that object.
+        let receiver = left.child_by_field_name("object").unwrap_or(left);
+        if self.typescript
+            && self.calls.dispatch_enabled
+            && receiver.kind() == "identifier"
+            && let Some(binding) = self.state.binding(&self.text(receiver))
+            && let Some(annotation) = self.annotations.get_mut(&binding)
+        {
+            annotation.receiver = false;
+        }
         let compound = node.kind() != "assignment_expression"
             || node
                 .child_by_field_name("operator")

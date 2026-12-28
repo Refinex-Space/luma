@@ -1,4 +1,6 @@
-use super::{BufferSnapshot, Edge, Flow, Kind, Query, State, children, function, identifier_text};
+use super::{
+    BufferSnapshot, Edge, Flow, Kind, Query, State, children, dispatch, function, identifier_text,
+};
 use std::{
     borrow::Cow,
     cell::OnceCell,
@@ -35,7 +37,7 @@ pub(super) fn walk(node: Node<'_>) -> impl Iterator<Item = (Node<'_>, usize)> {
     })
 }
 
-fn token(node: Node<'_>, kind: &str) -> bool {
+pub(super) fn token(node: Node<'_>, kind: &str) -> bool {
     let mut cursor = node.walk();
     node.children(&mut cursor).any(|child| child.kind() == kind)
 }
@@ -211,6 +213,8 @@ impl Method<'_> {
 #[derive(Default)]
 pub(super) struct Calls<'a> {
     targets: BTreeMap<Position, Option<Method<'a>>>,
+    branches: BTreeMap<Position, Vec<dispatch::Candidate<'a>>>,
+    pub(super) dispatch_enabled: bool,
     callers: BTreeMap<Position, Vec<Method<'a>>>,
     scopes: BTreeSet<Position>,
     indexed_nodes: usize,
@@ -229,6 +233,20 @@ impl<'a> Calls<'a> {
             return;
         }
         self.targets.insert(reference, Some(target));
+        self.add_caller(caller, target);
+    }
+
+    pub(super) fn branch(
+        &mut self,
+        reference: Position,
+        caller: Method<'a>,
+        target: dispatch::Candidate<'a>,
+    ) {
+        self.add_caller(caller, target.method);
+        self.branches.entry(reference).or_default().push(target);
+    }
+
+    fn add_caller(&mut self, caller: Method<'a>, target: Method<'a>) {
         let callers = self.callers.entry(target.key()).or_default();
         if callers.last().is_none_or(|last| last.key() != caller.key()) {
             callers.push(caller);
@@ -433,10 +451,18 @@ pub(super) struct CallSite<'a> {
     target: Method<'a>,
     arguments: Vec<usize>,
     result: usize,
+    pub(super) dispatch: Option<dispatch::Candidate<'a>>,
 }
 
 impl<'a> Flow<'a> {
-    fn compatible(&self, argument: usize, parameter: usize) -> bool {
+    fn compatible(&self, argument: usize, parameter: usize, dispatch: bool) -> bool {
+        if dispatch
+            && let Some(actual) = self.annotations.get(&argument)
+            && let Some(expected) = self.annotations.get(&parameter)
+            && actual.name != expected.name
+        {
+            return false;
+        }
         let primitive = |index: usize| self.vertices.get(index).and_then(|value| value.primitive);
         match (primitive(argument), primitive(parameter)) {
             (Some(Primitive::Character), Some(Primitive::Number)) => !self.rust,
@@ -473,15 +499,25 @@ impl<'a> Flow<'a> {
             let start = self.sites.len();
             self.frame.method = method.key();
             self.evaluate_method(method.node);
-            if let Some(name) = method.node.child_by_field_name("name")
-                && direct_arity(method.node).is_some()
-                && self.stable_name(name)
-            {
-                self.frame.direct = true;
-                let query = Query::References {
-                    document: method.document,
-                    declaration: name.byte_range(),
-                };
+            let query = method.node.child_by_field_name("name").and_then(|name| {
+                if direct_arity(method.node).is_some() && self.stable_name(name) {
+                    self.frame.direct = true;
+                    Some(Query::References {
+                        document: method.document,
+                        declaration: name.byte_range(),
+                    })
+                } else if self.calls.dispatch_enabled
+                    && dispatch::implementation(source, method.node)
+                {
+                    Some(Query::DispatchReferences {
+                        document: method.document,
+                        declaration: name.byte_range(),
+                    })
+                } else {
+                    None
+                }
+            });
+            if let Some(query) = query {
                 for &index in self.frame.parameters.iter().chain(&self.frame.returns) {
                     self.queries.insert(index, query.clone());
                 }
@@ -502,20 +538,20 @@ impl<'a> Flow<'a> {
             }
         }
         let sites = std::mem::take(&mut self.sites);
-        for site in &sites {
+        let mut failed = BTreeMap::new();
+        for (site_id, site) in sites.iter().enumerate() {
             let Some(frame) = frames.get(&site.target.key()).filter(|frame| {
-                frame.direct
+                (frame.direct || site.dispatch.is_some())
                     && frame.parameters.len() == site.arguments.len()
-                    && site
-                        .arguments
-                        .iter()
-                        .zip(&frame.parameters)
-                        .all(|(&argument, &parameter)| self.compatible(argument, parameter))
+                    && site.arguments.iter().zip(&frame.parameters).all(
+                        |(&argument, &parameter)| {
+                            self.compatible(argument, parameter, site.dispatch.is_some())
+                        },
+                    )
                     && !site.recursive(&sites)
             }) else {
-                for argument in &site.arguments {
-                    self.connect(*argument, site.result);
-                }
+                self.truncated |= site.dispatch.is_some();
+                failed.insert(site.result, &site.arguments);
                 continue;
             };
             if let Some(result) = self.vertices.get_mut(site.result) {
@@ -526,11 +562,11 @@ impl<'a> Flow<'a> {
                     argument,
                     parameter,
                     Edge::Enter {
-                        site: site.result,
+                        site: site_id,
                         target: parameter,
                     },
                     Edge::Leave {
-                        site: site.result,
+                        site: site_id,
                         target: argument,
                     },
                 );
@@ -540,16 +576,30 @@ impl<'a> Flow<'a> {
                     returned,
                     site.result,
                     Edge::Leave {
-                        site: site.result,
+                        site: site_id,
                         target: site.result,
                     },
                     Edge::Enter {
-                        site: site.result,
+                        site: site_id,
                         target: returned,
                     },
                 );
             }
         }
+        // A rejected alternative must not bypass the returns of a valid one by
+        // connecting all arguments to the shared result.
+        for (result, arguments) in failed {
+            if self
+                .vertices
+                .get(result)
+                .is_some_and(|vertex| vertex.kind == Kind::Call)
+            {
+                for argument in arguments {
+                    self.connect(*argument, result);
+                }
+            }
+        }
+        self.sites = sites;
     }
 
     fn evaluate_method(&mut self, method: Node<'_>) {
@@ -608,6 +658,30 @@ impl<'a> Flow<'a> {
     }
 
     pub(super) fn call(&mut self, node: Node<'_>) -> usize {
+        let mut branches = None;
+        let mut pending = None;
+        if self.calls.dispatch_enabled
+            && let Some((receiver, name)) = dispatch::instance(node)
+        {
+            let key = Position::new(self.document, name.byte_range());
+            let annotation = self
+                .state
+                .binding(&self.text(receiver))
+                .and_then(|binding| self.annotations.get(&binding))
+                .filter(|annotation| annotation.receiver);
+            match (self.calls.branches.get(&key), annotation) {
+                (Some(targets), Some(annotation))
+                    if targets
+                        .iter()
+                        .all(|candidate| candidate.receiver == annotation.name) =>
+                {
+                    branches = Some(targets.clone());
+                }
+                (Some(_), _) => self.truncated = true,
+                (None, Some(_)) if !self.calls.targets.contains_key(&key) => pending = Some(name),
+                _ => {}
+            }
+        }
         let receiver = node
             .child_by_field_name("object")
             .or_else(|| node.child_by_field_name("function"));
@@ -654,17 +728,35 @@ impl<'a> Flow<'a> {
             }
             arguments.push(self.eval(argument));
         }
-        if let Some(target) = target
-            && arguments.iter().all(Option::is_some)
-        {
-            if self.sites.len() < MAX_SITES {
+        let complete = arguments.iter().all(Option::is_some);
+        self.truncated |= branches.is_some() && !complete;
+        if (target.is_some() || branches.is_some()) && complete {
+            if self.sites.len() + branches.as_ref().map_or(1, Vec::len) <= MAX_SITES {
                 let result = self.vertex(node, Kind::Call, []);
-                self.sites.push(CallSite {
-                    caller: self.frame.method,
-                    target,
-                    arguments: arguments.into_iter().flatten().collect(),
-                    result,
-                });
+                let arguments = arguments.into_iter().flatten().collect::<Vec<_>>();
+                if let Some(target) = target {
+                    self.sites.push(CallSite {
+                        caller: self.frame.method,
+                        target,
+                        arguments,
+                        result,
+                        dispatch: None,
+                    });
+                } else if let Some(branches) = branches {
+                    if let Some(receiver) = receiver {
+                        // The receiver is not an argument to the implementation.
+                        self.vertex(node, Kind::Call, [receiver]);
+                    }
+                    for branch in branches {
+                        self.sites.push(CallSite {
+                            caller: self.frame.method,
+                            target: branch.method,
+                            arguments: arguments.clone(),
+                            result,
+                            dispatch: Some(branch),
+                        });
+                    }
+                }
                 return result;
             }
             self.truncated = true;
@@ -674,7 +766,15 @@ impl<'a> Flow<'a> {
             Kind::Call,
             receiver.into_iter().chain(arguments.into_iter().flatten()),
         );
-        if let Some(name) = reference
+        if let Some(name) = pending {
+            self.queries.insert(
+                boundary,
+                Query::Dispatch {
+                    document: self.document,
+                    reference: name.byte_range(),
+                },
+            );
+        } else if let Some(name) = reference
             && resolved.is_none()
         {
             self.queries.insert(

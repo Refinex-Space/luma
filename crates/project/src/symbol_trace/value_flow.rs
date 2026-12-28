@@ -2,7 +2,7 @@ use super::*;
 use crate::lsp_store::OpenLspBufferHandle;
 use language::{
     BufferSnapshot, ToOffset as _,
-    value_flow::{self as graph, Binding, Direction, Query, Trace},
+    value_flow::{self as graph, Binding, Direction, Dispatch, Query, Trace},
 };
 use std::ops::Range;
 use util::ResultExt as _;
@@ -17,6 +17,7 @@ pub struct ValueTrace {
     trace: Trace,
     buffers: Vec<Entity<Buffer>>,
     access: Access,
+    _registrations: Option<Task<()>>,
 }
 
 struct Access {
@@ -24,13 +25,29 @@ struct Access {
     guard: SymbolTrace,
     server: Option<LanguageServerId>,
     java_revision: Option<u64>,
-    held: Vec<(Entity<Buffer>, i32, OpenLspBufferHandle)>,
+    versions: Vec<(Entity<Buffer>, i32)>,
+}
+
+#[derive(Clone)]
+struct Endpoint {
+    path: ProjectPath,
+    document: usize,
+    range: Range<usize>,
+}
+
+struct Session<'a> {
+    access: &'a mut Access,
+    buffers: &'a mut Vec<Entity<Buffer>>,
+    project: &'a Entity<Project>,
 }
 
 struct Scan {
     server: LanguageServerId,
     collection: Collection,
     bindings: Vec<Binding>,
+    registrations: Vec<OpenLspBufferHandle>,
+    dispatches: Vec<Dispatch>,
+    implementations: BTreeMap<(usize, usize, usize), Vec<(ProjectPath, wire::Target)>>,
     visited: Vec<Query>,
     requests: usize,
     bytes: usize,
@@ -57,7 +74,7 @@ impl ValueTrace {
 }
 
 impl Project {
-    /// Resolve only direct calls reached from this value. A missing language
+    /// Resolve only calls reached from this value. A missing language
     /// service must not take away the existing single-document analysis.
     pub fn trace_values(
         &self,
@@ -83,13 +100,14 @@ impl Project {
             let (mut trace, queries) = cx
                 .background_spawn(async move {
                     if linked {
-                        graph::trace_linked(&[snapshot], offset, direction, &[])
+                        graph::trace_with_dispatch(&[snapshot], offset, direction, &[], &[])
                     } else {
                         graph::trace(&snapshot, offset, direction).map(|trace| (trace, Vec::new()))
                     }
                 })
                 .await?;
             let mut buffers = vec![buffer];
+            let mut registrations = None;
             if let Some(mut scan) = routing
                 && !queries.is_empty()
             {
@@ -109,19 +127,27 @@ impl Project {
                 let extension = async {
                     let mut pending = queries;
                     for _ in 0..6 {
-                        let before = scan.bindings.len();
+                        let before = scan.bindings.len() + scan.dispatches.len();
                         for query in pending.drain(..) {
                             if !scan.visited.contains(&query) {
                                 scan.visited.push(query.clone());
-                                scan.extend(query, &mut access, &mut buffers, &project, cx)
-                                    .await?;
+                                scan.extend(
+                                    query,
+                                    &mut Session {
+                                        access: &mut access,
+                                        buffers: &mut buffers,
+                                        project: &project,
+                                    },
+                                    cx,
+                                )
+                                .await?;
                             }
                             if scan.requests >= REQUESTS {
                                 scan.incomplete = true;
                                 break;
                             }
                         }
-                        if scan.bindings.len() == before {
+                        if scan.bindings.len() + scan.dispatches.len() == before {
                             break;
                         }
                         ensure!(cx.update(|cx| access.current(&project, cx)), "{}", stale());
@@ -132,9 +158,16 @@ impl Project {
                                 .collect::<Vec<BufferSnapshot>>()
                         });
                         let bindings = scan.bindings.clone();
+                        let dispatches = scan.dispatches.clone();
                         (trace, pending) = cx
                             .background_spawn(async move {
-                                graph::trace_linked(&snapshots, offset, direction, &bindings)
+                                graph::trace_with_dispatch(
+                                    &snapshots,
+                                    offset,
+                                    direction,
+                                    &bindings,
+                                    &dispatches,
+                                )
                             })
                             .await?;
                         if pending.is_empty() {
@@ -153,11 +186,23 @@ impl Project {
                 };
                 drop(read_only);
                 trace.incomplete |= timed_out || scan.incomplete;
+                if !scan.registrations.is_empty() {
+                    // A caller may keep a stale trace for display. Release just
+                    // this scan's leases as soon as any input becomes invalid,
+                    // even if the picker has not dropped the result yet.
+                    let cancelled = access.guard.cancelled();
+                    let handles = scan.registrations;
+                    registrations = Some(cx.foreground_executor().spawn(async move {
+                        cancelled.await;
+                        drop(handles);
+                    }));
+                }
             }
             let result = ValueTrace {
                 trace,
                 buffers,
                 access,
+                _registrations: registrations,
             };
             ensure!(cx.update(|cx| result.current(&project, cx)), "{}", stale());
             Ok(result)
@@ -241,6 +286,9 @@ impl Access {
                     origins: BTreeMap::new(),
                 },
                 bindings: Vec::new(),
+                registrations: Vec::new(),
+                dispatches: Vec::new(),
+                implementations: BTreeMap::new(),
                 visited: Vec::new(),
                 requests: 0,
                 bytes,
@@ -272,7 +320,7 @@ impl Access {
                 java_revision: java.map(|_| project.java_source_revision(tree)),
                 guard,
                 server,
-                held: Vec::new(),
+                versions: Vec::new(),
             },
             scan,
         ))
@@ -298,7 +346,7 @@ impl Access {
                     .java_source_revision(self.guard.source.file.path.worktree_id)
                     == revision
             })
-            && self.held.iter().all(|(buffer, version, _)| {
+            && self.versions.iter().all(|(buffer, version)| {
                 let document = buffer.read(cx);
                 document
                     .language()
@@ -337,6 +385,7 @@ impl Scan {
             let method = match kind {
                 OriginKind::Definition => request::GotoDefinition::METHOD,
                 OriginKind::Reference => request::References::METHOD,
+                OriginKind::Implementation => request::GotoImplementation::METHOD,
                 _ => return None,
             };
             if !store.update(cx, |store, cx| {
@@ -386,73 +435,99 @@ impl Scan {
     async fn extend(
         &mut self,
         query: Query,
-        access: &mut Access,
-        buffers: &mut Vec<Entity<Buffer>>,
-        project: &Entity<Project>,
+        session: &mut Session<'_>,
         cx: &mut AsyncApp,
     ) -> Result<()> {
-        let (kind, original, range) = match query {
+        let dynamic = matches!(
+            query,
+            Query::Dispatch { .. } | Query::DispatchReferences { .. }
+        );
+        let (kind, document, range) = match query {
             Query::Definition {
+                document,
+                reference,
+            }
+            | Query::Dispatch {
                 document,
                 reference,
             } => (OriginKind::Definition, document, reference),
             Query::References {
                 document,
                 declaration,
+            }
+            | Query::DispatchReferences {
+                document,
+                declaration,
             } => (OriginKind::Reference, document, declaration),
         };
-        let origin = buffers.get(original).cloned().context(stale())?;
-        let path = project
+        let incoming = kind == OriginKind::Reference;
+        let origin = session.buffers.get(document).cloned().context(stale())?;
+        let path = session
+            .project
             .read_with(cx, |owner, cx| Document::capture(owner, &origin, cx))
             .context(stale())?
             .path;
+        let anchor = Endpoint {
+            path,
+            document,
+            range,
+        };
         let targets = self
-            .query(kind, &origin, &range, access, project, cx)
+            .query(
+                kind,
+                &origin,
+                &anchor.range,
+                session.access,
+                session.project,
+                cx,
+            )
             .await?;
         for row in targets {
             let Some((target, selection)) = wire::Target::parse(&row, &self.collection.tree) else {
                 self.incomplete = true;
                 continue;
             };
-            if target == path {
+            // Static calls in the current document already use the local index.
+            // A virtual call still needs the server's declaration and implementations.
+            if target == anchor.path && !dynamic {
                 continue;
             }
-            let (caller, callee) = if kind == OriginKind::Definition {
-                (&path, &target)
-            } else {
-                (&target, &path)
-            };
-            if !project.read_with(cx, |owner, cx| {
-                owner.value_call_visible(caller, callee, access.guard.source.java, cx)
-            }) {
-                self.incomplete = true;
-                continue;
-            }
-            let Some((index, target_range)) = self
-                .document(&target, selection, access, buffers, project, cx)
+            let Some(mut endpoint) = self
+                .endpoint(&anchor.path, target, selection, incoming, session, cx)
                 .await
             else {
                 self.incomplete = true;
                 continue;
             };
-            let binding = if kind == OriginKind::Definition {
-                Binding {
-                    caller: original,
-                    reference: range.clone(),
-                    callee: index,
-                    declaration: target_range,
+            let (caller, declaration) = if incoming {
+                let buffer = session
+                    .buffers
+                    .get(endpoint.document)
+                    .cloned()
+                    .context(stale())?;
+                if dynamic && session.access.guard.source.java.is_some() {
+                    // JDT may return the identifier plus the argument list.
+                    // Only the syntax tree can narrow it to an exact selector.
+                    let snapshot = buffer.read_with(cx, |source, _| source.snapshot());
+                    let selection = endpoint.range;
+                    let Some(reference) = cx
+                        .background_spawn(
+                            async move { graph::dispatch_reference(&snapshot, selection) },
+                        )
+                        .await
+                    else {
+                        self.incomplete = true;
+                        continue;
+                    };
+                    endpoint.range = reference;
                 }
-            } else {
-                // References include non-call sites and can be ambiguous. Require
-                // the exact inverse definition before offering a link to the AST.
-                let candidate = buffers.get(index).context(stale())?;
                 let rows = self
                     .query(
                         OriginKind::Definition,
-                        candidate,
-                        &target_range,
-                        access,
-                        project,
+                        &buffer,
+                        &endpoint.range,
+                        session.access,
+                        session.project,
                         cx,
                     )
                     .await?;
@@ -463,25 +538,158 @@ impl Scan {
                     self.incomplete = true;
                     continue;
                 };
-                if destination != path
-                    || origin.read_with(cx, |buffer, _| span.offsets(buffer.as_rope()))
-                        != Some((range.start, range.end))
+                // A static reference must resolve to the exact starting method.
+                // A virtual one may resolve to an interface instead. In that case
+                // only an implementation response can prove the reverse edge.
+                let declaration = if dynamic {
+                    let Some(declaration) = self
+                        .endpoint(&endpoint.path, destination, span, false, session, cx)
+                        .await
+                    else {
+                        self.incomplete = true;
+                        continue;
+                    };
+                    declaration
+                } else if destination == anchor.path
+                    && origin.read_with(cx, |buffer, _| span.offsets(buffer.as_rope()))
+                        == Some((anchor.range.start, anchor.range.end))
                 {
+                    anchor.clone()
+                } else {
                     self.incomplete = true;
                     continue;
-                }
-                Binding {
-                    caller: index,
-                    reference: target_range,
-                    callee: original,
-                    declaration: range.clone(),
-                }
+                };
+                (endpoint, declaration)
+            } else {
+                (anchor.clone(), endpoint)
             };
-            if !self.bindings.contains(&binding) {
+            let binding = Binding {
+                caller: caller.document,
+                reference: caller.range,
+                callee: declaration.document,
+                declaration: declaration.range,
+            };
+            if dynamic {
+                self.link_implementations(
+                    &caller.path,
+                    binding,
+                    incoming.then_some(&anchor),
+                    session,
+                    cx,
+                )
+                .await?;
+            } else if !self.bindings.contains(&binding) {
                 self.bindings.push(binding);
             }
         }
         Ok(())
+    }
+
+    async fn link_implementations(
+        &mut self,
+        caller: &ProjectPath,
+        definition: Binding,
+        required: Option<&Endpoint>,
+        session: &mut Session<'_>,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        // A single declaration can be reached through multiple receivers.
+        // Reuse the reply only for this scan, then authorize each caller's edge
+        // separately and retain its distinct argument and return slots.
+        let key = (
+            definition.callee,
+            definition.declaration.start,
+            definition.declaration.end,
+        );
+        let targets = if let Some(known) = self.implementations.get(&key) {
+            known.clone()
+        } else {
+            let buffer = session.buffers.get(definition.callee).context(stale())?;
+            let rows = self
+                .query(
+                    OriginKind::Implementation,
+                    buffer,
+                    &definition.declaration,
+                    session.access,
+                    session.project,
+                    cx,
+                )
+                .await?;
+            let mut targets = Vec::new();
+            for row in rows {
+                if let Some(target) = wire::Target::parse(&row, &self.collection.tree) {
+                    targets.push(target);
+                } else {
+                    self.incomplete = true;
+                }
+            }
+            self.implementations.insert(key, targets.clone());
+            targets
+        };
+        let mut matched = false;
+        for (path, selection) in targets {
+            // An incoming query must not open the other implementations.
+            if required.is_some_and(|required| required.path != path) {
+                continue;
+            }
+            let Some(target) = self
+                .endpoint(caller, path, selection, false, session, cx)
+                .await
+            else {
+                self.incomplete = true;
+                continue;
+            };
+            if required.is_some_and(|required| required.range != target.range) {
+                continue;
+            }
+            let candidate = Dispatch {
+                definition: definition.clone(),
+                implementation: target.document,
+                method: target.range,
+            };
+            if !self.dispatches.contains(&candidate) {
+                self.dispatches.push(candidate);
+            }
+            matched = true;
+        }
+        self.incomplete |= !matched;
+        Ok(())
+    }
+
+    async fn endpoint(
+        &mut self,
+        known: &ProjectPath,
+        target: ProjectPath,
+        selection: wire::Target,
+        incoming: bool,
+        session: &mut Session<'_>,
+        cx: &mut AsyncApp,
+    ) -> Option<Endpoint> {
+        let (caller, callee) = if incoming {
+            (&target, known)
+        } else {
+            (known, &target)
+        };
+        if !session.project.read_with(cx, |owner, cx| {
+            owner.value_call_visible(caller, callee, session.access.guard.source.java, cx)
+        }) {
+            return None;
+        }
+        let (document, range) = self
+            .document(
+                &target,
+                selection,
+                session.access,
+                session.buffers,
+                session.project,
+                cx,
+            )
+            .await?;
+        Some(Endpoint {
+            path: target,
+            document,
+            range,
+        })
     }
 
     async fn snapshot_for(
@@ -590,11 +798,11 @@ impl Scan {
                 if language.name() != access.guard.source.language {
                     return None;
                 }
-                registration.get_or_insert_with(|| {
-                    project.update(cx, |owner, cx| {
-                        owner.register_buffer_with_language_servers(buffer, cx)
-                    })
-                });
+                if registration.is_none() {
+                    registration = Some(owner.lsp_store().update(cx, |store, cx| {
+                        store.register_value_trace_buffer(buffer, self.server, cx)
+                    })?);
+                }
                 Some(
                     project
                         .read(cx)
@@ -618,7 +826,8 @@ impl Scan {
                 self.bytes += buffer.read_with(cx, |buffer, _| buffer.len());
                 let index = buffers.len();
                 buffers.push(buffer.clone());
-                access.held.push((buffer.clone(), version, registration?));
+                self.registrations.push(registration?);
+                access.versions.push((buffer.clone(), version));
                 access.guard.documents.insert(path.clone(), document);
                 return Some((index, start..end));
             }

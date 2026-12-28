@@ -1,7 +1,7 @@
 use super::{
-    Binding, Direction, Kind, Query, Trace,
+    Binding, Direction, Dispatch, Kind, Query, Trace, dispatch_reference,
     tests::{document, java, typescript},
-    trace_linked,
+    trace_linked, trace_with_dispatch,
 };
 use crate::rust_lang;
 use gpui::TestAppContext;
@@ -19,6 +19,660 @@ fn contains(trace: &Trace, document: usize, source: &str, kind: Kind, spelling: 
             && step.kind == kind
             && source.get(step.range.clone()) == Some(spelling)
     })
+}
+
+#[gpui::test]
+fn data_flow_dispatch_only_queries_the_selected_typed_call(cx: &mut TestAppContext) {
+    let documents = [document(rust_lang(), RATE, cx)];
+    let offset = RATE.find("amount:").expect("parameter");
+    let (trace, queries) = trace_with_dispatch(&documents, offset, Direction::Sinks, &[], &[])
+        .expect("pending dispatch");
+    assert!(trace.incomplete);
+    assert!(contains(&trace, 0, RATE, Kind::Call, "rate.scale(amount)"));
+    assert_eq!(
+        queries,
+        [Query::Dispatch {
+            document: 0,
+            reference: identifier(RATE, "scale(amount")
+        }]
+    );
+    let (_, queries) =
+        trace_linked(&documents, offset, Direction::Sinks, &[]).expect("static only");
+    assert!(queries.is_empty());
+}
+
+const PRICE: &str = "trait Price { fn scale(&self, input: i32) -> i32; }";
+const RATE: &str = "fn calculate(rate: &dyn Price, amount: i32, other: i32) -> i32 {
+    let value = rate.scale(amount);
+    let ignored = rate.scale(other);
+    value + ignored
+}";
+const DOUBLE: &str = "impl Price for Double { fn scale(&self, input: i32) -> i32 { input + 1 } }";
+const HALF: &str = "impl Price for Half { fn scale(&self, value: i32) -> i32 { value / 2 } }";
+
+fn candidate(
+    caller: &str,
+    reference: &str,
+    base: &str,
+    body: &str,
+    implementation: usize,
+) -> Dispatch {
+    let method = reference.split_once('(').expect("call").0.to_owned() + "(";
+    Dispatch {
+        definition: Binding {
+            caller: 0,
+            reference: identifier(caller, reference),
+            callee: 1,
+            declaration: identifier(base, &method),
+        },
+        implementation,
+        method: identifier(body, &method),
+    }
+}
+
+#[gpui::test]
+fn data_flow_dispatch_repeated_calls_keep_each_return_on_its_own_path(cx: &mut TestAppContext) {
+    let documents = [RATE, PRICE, DOUBLE, HALF].map(|source| document(rust_lang(), source, cx));
+    let candidates = ["scale(amount", "scale(other"]
+        .into_iter()
+        .flat_map(|call| {
+            [
+                candidate(RATE, call, PRICE, DOUBLE, 2),
+                candidate(RATE, call, PRICE, HALF, 3),
+            ]
+        })
+        .collect::<Vec<_>>();
+    for (marker, direction) in [
+        ("value +", Direction::Sources),
+        ("amount:", Direction::Sinks),
+    ] {
+        let offset = RATE.find(marker).expect("anchor");
+        let (trace, queries) = trace_with_dispatch(&documents, offset, direction, &[], &candidates)
+            .expect("two candidates");
+        assert!(
+            !trace.incomplete && queries.is_empty(),
+            "{trace:?}, {queries:?}"
+        );
+        assert!(!contains(&trace, 0, RATE, Kind::Binding, "ignored"));
+        assert!(!contains(&trace, 0, RATE, Kind::Parameter, "other"));
+        assert!(!contains(&trace, 0, RATE, Kind::Parameter, "rate"));
+        assert!(trace.steps.iter().all(|step| step.document != 1));
+        for target in candidates.iter().take(2) {
+            for kind in [Kind::Parameter, Kind::Return] {
+                assert!(
+                    trace
+                        .steps
+                        .iter()
+                        .any(|step| step.document == target.implementation
+                            && step.kind == kind
+                            && step.dispatch.as_ref() == Some(target)
+                            && step.owner.as_ref() == Some(&target.method)),
+                    "{trace:?}"
+                );
+            }
+            assert!(
+                trace.steps.iter().any(|step| step.document == 0
+                    && step.kind
+                        == if direction == Direction::Sources {
+                            Kind::Parameter
+                        } else {
+                            Kind::Binding
+                        }
+                    && step.dispatch.as_ref() == Some(target)),
+                "{trace:?}"
+            );
+        }
+    }
+    let reverse = candidates
+        .into_iter()
+        .map(|target| Dispatch {
+            definition: Binding {
+                caller: 2,
+                ..target.definition
+            },
+            implementation: if target.implementation == 2 { 0 } else { 3 },
+            ..target
+        })
+        .collect::<Vec<_>>();
+    let [caller, base, first, second] = documents;
+    let documents = [first, base, caller, second];
+    for direction in [Direction::Sources, Direction::Sinks] {
+        let offset = DOUBLE.find("input:").expect("parameter");
+        let (trace, queries) = trace_with_dispatch(&documents, offset, direction, &[], &reverse)
+            .expect("from one implementation");
+        assert!(
+            queries.contains(&Query::DispatchReferences {
+                document: 0,
+                declaration: identifier(DOUBLE, "scale("),
+            }),
+            "{trace:?} {queries:?}"
+        );
+        assert!(
+            trace
+                .steps
+                .iter()
+                .all(|step| step.document == 0 || step.document == 2)
+        );
+        for target in reverse.iter().filter(|target| target.implementation == 0) {
+            assert!(
+                trace.steps.iter().any(|step| step.document == 2
+                    && step.dispatch.as_ref() == Some(target)
+                    && step.kind
+                        == if direction == Direction::Sources {
+                            Kind::Parameter
+                        } else {
+                            Kind::Binding
+                        }),
+                "{trace:?}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn data_flow_dispatch_keeps_partial_candidates_possible_and_conflicts_closed(
+    cx: &mut TestAppContext,
+) {
+    let wrong = "impl Price for Half { fn scale(&self, value: bool) -> i32 { 0 } }";
+    let documents =
+        [RATE, PRICE, DOUBLE, wrong, PRICE].map(|source| document(rust_lang(), source, cx));
+    let offset = RATE.find("value +").expect("result");
+    let valid = candidate(RATE, "scale(amount", PRICE, DOUBLE, 2);
+    let rejected = candidate(RATE, "scale(amount", PRICE, wrong, 3);
+    let conflicting = Dispatch {
+        definition: Binding {
+            callee: 4,
+            ..valid.definition.clone()
+        },
+        ..valid.clone()
+    };
+    for (bindings, targets) in [
+        (vec![], vec![]),
+        (vec![], vec![rejected.clone()]),
+        (vec![], vec![valid.clone(), conflicting]),
+        (vec![valid.definition.clone()], vec![valid.clone()]),
+        (
+            vec![],
+            vec![Dispatch {
+                method: 1..usize::MAX,
+                ..valid.clone()
+            }],
+        ),
+        (vec![], vec![valid.clone(); super::calls::MAX_SITES + 1]),
+    ] {
+        let (trace, _) =
+            trace_with_dispatch(&documents, offset, Direction::Sources, &bindings, &targets)
+                .expect("unresolved dispatch");
+        assert!(
+            trace.incomplete
+                && trace
+                    .steps
+                    .iter()
+                    .all(|step| step.document == 0 && step.dispatch.is_none()),
+            "{trace:?}"
+        );
+        assert!(contains(&trace, 0, RATE, Kind::Call, "rate.scale(amount)"));
+    }
+    for (targets, incomplete) in [
+        (vec![valid.clone()], false),
+        (vec![valid.clone(), valid.clone()], false),
+        (vec![valid.clone(), rejected], true),
+    ] {
+        let (trace, _) = trace_with_dispatch(&documents, offset, Direction::Sources, &[], &targets)
+            .expect("one verified implementation");
+        assert_eq!(trace.incomplete, incomplete, "{trace:?}");
+        let returned = trace
+            .steps
+            .iter()
+            .filter(|step| step.kind == Kind::Return)
+            .collect::<Vec<_>>();
+        assert_eq!(returned.len(), 1);
+        assert!(
+            returned
+                .iter()
+                .all(|step| step.is_possible() && !step.conditional)
+        );
+        assert_eq!(
+            returned.first().and_then(|step| step.dispatch.as_ref()),
+            Some(&valid)
+        );
+    }
+}
+
+#[gpui::test]
+fn data_flow_dispatch_default_body_keeps_implementation_set_open(cx: &mut TestAppContext) {
+    let default = "trait Price { fn scale(&self, input: i32) -> i32 { input } }";
+    let documents = [RATE, default, DOUBLE].map(|source| document(rust_lang(), source, cx));
+    let target = candidate(RATE, "scale(amount", default, DOUBLE, 2);
+    let (trace, _) = trace_with_dispatch(
+        &documents,
+        RATE.find("value +").expect("result"),
+        Direction::Sources,
+        &[],
+        std::slice::from_ref(&target),
+    )
+    .expect("default implementation");
+    assert!(
+        trace.incomplete && trace.steps.iter().all(|step| step.document != 1),
+        "{trace:?}"
+    );
+    assert!(
+        trace
+            .steps
+            .iter()
+            .any(|step| step.kind == Kind::Return && step.dispatch.as_ref() == Some(&target))
+    );
+}
+
+#[gpui::test]
+fn data_flow_dispatch_java_local_receiver_and_jdt_ranges(cx: &mut TestAppContext) {
+    let Some(java) = java() else {
+        return;
+    };
+    let caller = "final class Filter extends CharFilter {
+        public @Nullable Result acceptChar(char c, int prefixLength, @NotNull Lookup lookup) {
+            TextCompletionProvider provider = TextCompletionUtil.getProvider(lookup);
+            if (provider != null) return provider.acceptChar(c);
+            return null;
+        }
+    }";
+    let base =
+        "interface TextCompletionProvider { @Nullable CharFilter.Result acceptChar(char c); }";
+    let implementation = "public abstract class Provider<T> extends Parent<T>
+        implements TextCompletionProvider, PossiblyDumbAware {
+            @Override public @Nullable CharFilter.Result acceptChar(char value) { return null; }
+        }";
+    let target = candidate(caller, "acceptChar(c)", base, implementation, 2);
+    let docs = [caller, base, implementation].map(|source| document(java.clone(), source, cx));
+    let selection = target.definition.reference.clone();
+    let call = selection.start..selection.end + "(c)".len();
+    let root = docs.first().expect("caller");
+    for range in [selection.clone(), call.clone()] {
+        assert_eq!(dispatch_reference(root, range), Some(selection.clone()));
+    }
+    for range in [
+        call.start..call.start,
+        call.start + 1..call.end,
+        call.start..call.end - 1,
+        call.start..call.end + 1,
+        call.start..usize::MAX,
+        caller.find("provider.").expect("qualifier")..call.end,
+        identifier(caller, "acceptChar(char"),
+        identifier(caller, "getProvider(").end..call.end,
+    ] {
+        assert_eq!(dispatch_reference(root, range.clone()), None, "{range:?}");
+    }
+    let start = caller.find("c, int").expect("parameter");
+    let (_, queries) =
+        trace_with_dispatch(&docs, start, Direction::Sinks, &[], &[]).expect("pending");
+    assert_eq!(
+        queries,
+        [Query::Dispatch {
+            document: 0,
+            reference: selection
+        }]
+    );
+    let (trace, _) = trace_with_dispatch(
+        &docs,
+        start,
+        Direction::Sinks,
+        &[],
+        std::slice::from_ref(&target),
+    )
+    .expect("concrete body");
+    assert!(!trace.incomplete, "{trace:?}");
+    let parameter = trace
+        .steps
+        .iter()
+        .find(|step| step.document == 2 && step.kind == Kind::Parameter)
+        .expect("candidate parameter");
+    assert!(parameter.conditional && parameter.is_possible());
+    assert_eq!(parameter.dispatch.as_ref(), Some(&target));
+    let owners = parameter.dispatch_owners.as_ref().expect("type names");
+    assert_eq!(
+        base.get(owners.declaration.clone()),
+        Some("TextCompletionProvider")
+    );
+    assert_eq!(
+        implementation.get(owners.implementation.clone()),
+        Some("Provider")
+    );
+    assert!(!trace.steps.iter().any(|step| step.kind == Kind::Invocation));
+}
+
+#[gpui::test]
+fn data_flow_dispatch_java_override_and_typescript_interface_match_argument_slots(
+    cx: &mut TestAppContext,
+) {
+    let mut cases = vec![(
+        typescript(),
+        "function run(rate: Price, left: number, right: number) { const result = rate.scale(left, right); return result; }",
+        "export interface Price { scale(x: number, y: number): number; }",
+        "export class Double implements Price { scale(keep: number, unused: number): number { return keep; } }",
+    )];
+    if let Some(java) = java() {
+        cases.push((
+            java,
+            "class App { int run(Price rate, int left, int right) { int result = rate.scale(left, right); return result; } }",
+            "abstract class Price { abstract int scale(int x, int y); }",
+            "class Double extends Price { @Override int scale(int keep, int unused) { return keep; } }",
+        ));
+    }
+    for (language, caller, base, body) in cases {
+        let documents = [caller, base, body].map(|source| document(language.clone(), source, cx));
+        let target = candidate(caller, "scale(left", base, body, 2);
+        let offset = caller.find("result;").expect("return");
+        let (trace, _) =
+            trace_with_dispatch(&documents, offset, Direction::Sources, &[], &[target])
+                .expect("argument slots");
+        assert!(!trace.incomplete, "{trace:?} {body}");
+        assert!(contains(&trace, 2, body, Kind::Parameter, "keep"));
+        assert!(!contains(&trace, 2, body, Kind::Parameter, "unused"));
+        assert!(contains(&trace, 0, caller, Kind::Parameter, "left"));
+        assert!(!contains(&trace, 0, caller, Kind::Parameter, "right"));
+    }
+}
+
+#[gpui::test]
+fn data_flow_dispatch_rejects_wrong_receiver_static_members_and_signatures(
+    cx: &mut TestAppContext,
+) {
+    let mut cases = vec![
+        (
+            rust_lang(),
+            RATE,
+            PRICE,
+            "impl Other for Double { fn scale(&self, input: i32) -> i32 { input } }",
+        ),
+        (
+            rust_lang(),
+            RATE,
+            PRICE,
+            "impl Price for Double { fn scale(input: i32) -> i32 { input } }",
+        ),
+        (
+            rust_lang(),
+            RATE,
+            PRICE,
+            "impl Price for Double { fn scale(&mut self, input: i32) -> i32 { input } }",
+        ),
+        (
+            rust_lang(),
+            RATE,
+            PRICE,
+            "impl Price for Double { fn scale(&self, input: i32) -> u32 { 1 } }",
+        ),
+        (
+            rust_lang(),
+            RATE,
+            PRICE,
+            "impl Price for Double { fn scale(&self, input: i32, other: i32) -> i32 { input } }",
+        ),
+        (
+            rust_lang(),
+            "fn run(rate: &dyn Other, amount: i32) { let value = rate.scale(amount); value + 1 }",
+            PRICE,
+            DOUBLE,
+        ),
+        (
+            rust_lang(),
+            "fn run(rate: Price, amount: i32) { let value = rate.scale(amount); value + 1 }",
+            PRICE,
+            DOUBLE,
+        ),
+        (
+            rust_lang(),
+            "fn run(rate: &dyn Price, amount: bool) { let value = rate.scale(amount); value + 1 }",
+            PRICE,
+            DOUBLE,
+        ),
+        (
+            rust_lang(),
+            "fn run(rate: &dyn Price, amount: u64) { let value = rate.scale(amount); value + 1 }",
+            PRICE,
+            DOUBLE,
+        ),
+    ];
+    let caller = "function run(rate: Price, amount: number) { const value = rate.scale(amount); return value + 1; }";
+    let base = "interface Price { scale(input: number): number; }";
+    let body = "class Double implements Price { scale(input: number): number { return input; } }";
+    cases.extend([
+        (typescript(), caller, base, "class Double implements Price { static scale(input: number): number { return input; } }"),
+        (typescript(), caller, base, "class Double implements Price { scale(...input: number[]): number { return 0; } }"),
+        (typescript(), caller, base, "class Double { scale(input: number): number { return input; } }"),
+        (typescript(), "function run(rate: Price, amount: number) { { const rate = other; const value = rate.scale(amount); return value + 1; } }", base, body),
+        (typescript(), "function run(rate: Price, amount: number) { const value = rate?.scale(amount); return value + 1; }", base, body),
+        (typescript(), "function run(rate: Price, amount: number) { rate.scale = replacement; const value = rate.scale(amount); return value + 1; }", base, body),
+    ]);
+    if let Some(java) = java() {
+        let caller = "class App { int run(Price rate, int amount) { int value = rate.scale(amount); return value + 1; } }";
+        let base = "interface Price { int scale(int x); }";
+        for body in [
+            "class Double implements Price { static int scale(int input) { return input; } }",
+            "class Double implements Price { private int scale(int input) { return input; } }",
+            "class Double implements Price { int scale(long input) { return 0; } }",
+            "class Double implements Price { int scale(int... input) { return 0; } }",
+            "abstract class Double implements Price { abstract int scale(int input); }",
+            "class Double extends Price { int scale(int input) { return input; } }",
+        ] {
+            cases.push((java.clone(), caller, base, body));
+        }
+    }
+    let mut accepted = Vec::new();
+    for (language, caller, base, body) in cases {
+        let documents = [caller, base, body].map(|source| document(language.clone(), source, cx));
+        let target = candidate(caller, "scale(amount", base, body, 2);
+        let offset = caller.find("value +").expect("return");
+        let (trace, _) =
+            trace_with_dispatch(&documents, offset, Direction::Sources, &[], &[target])
+                .expect("unsupported dispatch");
+        if !trace.incomplete
+            || trace
+                .steps
+                .iter()
+                .any(|step| step.document != 0 || step.dispatch.is_some())
+        {
+            accepted.push((caller, body));
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:?}");
+}
+
+#[gpui::test]
+fn data_flow_dispatch_same_file_methods_keep_conditions_and_loops(cx: &mut TestAppContext) {
+    let source = "trait Price { fn scale(&self, input: i32) -> i32; }
+        impl Price for Constant { fn scale(&self, ignored: i32) -> i32 { 5 } }
+        impl Price for Changing { fn scale(&self, mut value: i32) -> i32 {
+            while value < 10 { value += 1; }
+            value
+        } }
+        fn run(rate: &dyn Price, amount: i32) -> i32 {
+            let result = rate.scale(amount);
+            result
+        }";
+    let targets = ["scale(&self, ignored", "scale(&self, mut value"].map(|signature| Dispatch {
+        definition: Binding {
+            caller: 0,
+            reference: identifier(source, "scale(amount"),
+            callee: 0,
+            declaration: identifier(source, "scale(&self, input"),
+        },
+        implementation: 0,
+        method: identifier(source, signature),
+    });
+    let documents = [document(rust_lang(), source, cx)];
+    let (trace, _) = trace_with_dispatch(
+        &documents,
+        source.rfind("result").expect("return"),
+        Direction::Sources,
+        &[],
+        &targets,
+    )
+    .expect("same file");
+    let [constant, changing] = &targets;
+    assert!(trace.incomplete, "{trace:?}");
+    assert!(trace.steps.iter().any(|step| step.kind == Kind::Loop
+        && step.conditional
+        && step.dispatch.as_ref() == Some(changing)));
+    assert!(trace.steps.iter().any(|step| step.kind == Kind::Expression
+        && source.get(step.range.clone()) == Some("5")
+        && step.dispatch.as_ref() == Some(constant)));
+    let (sinks, _) = trace_with_dispatch(
+        &documents,
+        source.find("amount:").expect("argument"),
+        Direction::Sinks,
+        &[],
+        &targets,
+    )
+    .expect("only changing returns its argument");
+    assert!(
+        sinks
+            .steps
+            .iter()
+            .any(|step| step.kind == Kind::Binding && step.dispatch.as_ref() == Some(changing))
+    );
+    assert!(
+        !sinks
+            .steps
+            .iter()
+            .any(|step| step.kind == Kind::Invocation && step.dispatch.as_ref() == Some(constant))
+    );
+}
+
+#[gpui::test]
+fn data_flow_dispatch_reverse_rechecks_lexical_receiver(cx: &mut TestAppContext) {
+    let caller = "fn run(rate: &dyn Price, amount: i32) -> i32 {
+        let rate = other;
+        rate.scale(amount)
+    }";
+    let documents = [DOUBLE, PRICE, caller].map(|source| document(rust_lang(), source, cx));
+    let mut target = candidate(caller, "scale(amount", PRICE, DOUBLE, 0);
+    target.definition.caller = 2;
+    let (trace, _) = trace_with_dispatch(
+        &documents,
+        DOUBLE.find("input:").expect("parameter"),
+        Direction::Sources,
+        &[],
+        &[target],
+    )
+    .expect("unverified incoming edge");
+    assert!(
+        trace.incomplete && trace.steps.iter().all(|step| step.document == 0),
+        "{trace:?}"
+    );
+}
+
+#[gpui::test]
+fn data_flow_dispatch_rust_sink_has_no_synthetic_return(cx: &mut TestAppContext) {
+    let caller = "fn run(out: &dyn Sink, amount: i32) { out.send(amount); }";
+    let base = "trait Sink { fn send(&self, input: i32); }";
+    let body = "impl Sink for Filter { fn send(&self, value: i32) { let checked = value > 0; } }";
+    let documents = [caller, base, body].map(|source| document(rust_lang(), source, cx));
+    let target = candidate(caller, "send(amount", base, body, 2);
+    let (trace, _) = trace_with_dispatch(
+        &documents,
+        caller.find("amount:").expect("argument"),
+        Direction::Sinks,
+        &[],
+        &[target],
+    )
+    .expect("sink without a return value");
+    assert!(
+        !trace.incomplete && contains(&trace, 2, body, Kind::Binding, "checked"),
+        "{trace:?}"
+    );
+    assert!(
+        !trace
+            .steps
+            .iter()
+            .any(|step| matches!(step.kind, Kind::Return | Kind::Invocation))
+    );
+}
+
+#[gpui::test]
+fn data_flow_dispatch_nested_calls_restore_outer_branch(cx: &mut TestAppContext) {
+    let caller = "function run(price: Price, input: number) {
+        const value = price.scale(input);
+        return value;
+    }";
+    let base = "interface Price { scale(x: number): number; }
+        interface Tax { apply(y: number): number; }";
+    let outer = "class Total implements Price { scale(cost: number): number {
+        const tax: Tax = current;
+        return tax.apply(cost);
+    } }";
+    let inner =
+        "class Flat implements Tax { apply(amount: number): number { return amount + 1; } }";
+    let language = typescript();
+    let documents =
+        [caller, base, outer, inner].map(|source| document(language.clone(), source, cx));
+    let first = candidate(caller, "scale(input", base, outer, 2);
+    let mut second = candidate(outer, "apply(cost", base, inner, 3);
+    second.definition.caller = 2;
+    let targets = [first, second];
+    for (marker, direction, kind) in [
+        ("input:", Direction::Sinks, Kind::Binding),
+        ("value;", Direction::Sources, Kind::Parameter),
+    ] {
+        let (trace, _) = trace_with_dispatch(
+            &documents,
+            caller.find(marker).expect("anchor"),
+            direction,
+            &[],
+            &targets,
+        )
+        .expect("nested dispatch");
+        assert!(!trace.incomplete, "{trace:?}");
+        assert!(
+            trace.steps.iter().any(|step| step.document == 3
+                && step.kind == Kind::Parameter
+                && step.dispatch.as_ref() == targets.last()),
+            "{trace:?}"
+        );
+        assert!(
+            trace.steps.iter().any(|step| step.document == 0
+                && step.kind == kind
+                && step.dispatch.as_ref() == targets.first()),
+            "{trace:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn data_flow_dispatch_recursion_stops_at_the_inner_call(cx: &mut TestAppContext) {
+    let caller = "function run(rate: Price, amount: number) { const value = rate.scale(amount); return value; }";
+    let base = "interface Price { scale(x: number): number; }";
+    let body = "class Recursive implements Price { scale(input: number): number {
+        const again: Price = this;
+        return again.scale(input);
+    } }";
+    let language = typescript();
+    let documents = [caller, base, body].map(|source| document(language.clone(), source, cx));
+    let first = candidate(caller, "scale(amount", base, body, 2);
+    let second = Dispatch {
+        definition: Binding {
+            caller: 2,
+            reference: identifier(body, "scale(input)"),
+            ..first.definition.clone()
+        },
+        ..first.clone()
+    };
+    let (trace, queries) = trace_with_dispatch(
+        &documents,
+        caller.find("value;").expect("return"),
+        Direction::Sources,
+        &[],
+        &[first.clone(), second],
+    )
+    .expect("recursive body");
+    assert!(
+        trace.incomplete && queries.is_empty(),
+        "{trace:?} {queries:?}"
+    );
+    assert!(trace.steps.iter().any(|step| step.document == 2
+        && step.kind == Kind::Call
+        && step.dispatch.as_ref() == Some(&first)));
+    assert!(!contains(&trace, 0, caller, Kind::Parameter, "amount"));
 }
 
 #[gpui::test]

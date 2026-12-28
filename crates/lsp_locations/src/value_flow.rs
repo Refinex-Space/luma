@@ -14,9 +14,9 @@ use project::{
     trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
 };
 use settings::SettingsStore;
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc, sync::Arc};
 use text::{Anchor, ToOffset as _};
-use ui::{ListItem, ListItemSpacing, prelude::*};
+use ui::{ListItem, ListItemSpacing, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{Toast, Workspace, notifications::NotificationId};
 
@@ -236,13 +236,169 @@ fn show(
     })
 }
 
+struct Candidate {
+    name: SharedString,
+    declaration: SharedString,
+    call_site: SharedString,
+    details: SharedString,
+}
+
+impl Candidate {
+    fn new(step: &Step, buffers: &[Entity<Buffer>], cx: &App) -> Option<Self> {
+        let dispatch = step.dispatch.as_ref()?;
+        let owners = step.dispatch_owners.as_ref()?;
+        let definition = &dispatch.definition;
+        let caller = buffers.get(definition.caller)?.read(cx);
+        let base = buffers.get(definition.callee)?.read(cx);
+        let implementation = buffers.get(dispatch.implementation)?.read(cx);
+        let location = |buffer: &Buffer, offset| {
+            let point = buffer.as_text_snapshot().offset_to_point_utf16(offset);
+            Some(format!(
+                "{}:{}:{}",
+                buffer.file()?.path().as_unix_str(),
+                point.row + 1,
+                point.column + 1
+            ))
+        };
+        let method = |buffer: &Buffer, owner: &Range<usize>, method: &Range<usize>| {
+            let name = |range: &Range<usize>| {
+                buffer
+                    .as_text_snapshot()
+                    .text_for_range(range.clone())
+                    .flat_map(str::chars)
+                    .take(100)
+                    .collect::<String>()
+            };
+            format!("{}.{}", name(owner), name(method))
+        };
+        let name = method(implementation, &owners.implementation, &dispatch.method);
+        let declaration = method(base, &owners.declaration, &definition.declaration);
+        let call_site = location(caller, definition.reference.start)?;
+        let details = format!(
+            "{}  {name}  {}\n{}  {declaration}  {}\n{}  {call_site}",
+            ui::t("Possible implementation"),
+            location(implementation, dispatch.method.start)?,
+            ui::t("Declaration"),
+            location(base, definition.declaration.start)?,
+            ui::t("Call site"),
+        );
+        Some(Self {
+            name: name.into(),
+            declaration: declaration.into(),
+            call_site: call_site.into(),
+            details: details.into(),
+        })
+    }
+}
+
 struct Row {
     step: Step,
     path: SharedString,
     text: SharedString,
-    highlight: std::ops::Range<usize>,
+    highlight: Range<usize>,
     owner: Option<SharedString>,
     line: u32,
+    column: u32,
+    candidate: Option<Rc<Candidate>>,
+}
+
+impl Row {
+    fn is_named_implementation(&self, query: &str) -> bool {
+        let (Some(candidate), Some(dispatch)) = (&self.candidate, &self.step.dispatch) else {
+            return false;
+        };
+        if self.step.document != dispatch.implementation
+            || self.step.owner.as_ref() != Some(&dispatch.method)
+        {
+            return false;
+        }
+        let name = candidate.name.to_lowercase();
+        name == query
+            || name
+                .rsplit_once('.')
+                .is_some_and(|(owner, _)| owner == query)
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        let matches_step = |part: &str| {
+            self.path.to_lowercase().contains(part)
+                || self.text.to_lowercase().contains(part)
+                || self
+                    .owner
+                    .as_ref()
+                    .is_some_and(|name| name.to_lowercase().contains(part))
+                || label(self.step.kind).to_lowercase().contains(part)
+        };
+        if query.is_empty() || matches_step(query) {
+            return true;
+        }
+        // A method can occur twice on the same source line. Allow a candidate
+        // name and a call location to narrow the trace together.
+        self.candidate.as_ref().is_some_and(|candidate| {
+            let details = candidate.details.to_lowercase();
+            query
+                .split_whitespace()
+                .all(|part| details.contains(part) || matches_step(part))
+        })
+    }
+
+    fn description(&self, multiple_files: bool, cx: &App) -> Div {
+        let kind = Label::new(label(self.step.kind))
+            .size(LabelSize::Small)
+            .color(Color::Muted)
+            .truncate();
+        let line = h_flex().gap_2().min_w_0();
+        let line = if let Some(candidate) = &self.candidate {
+            line.child(
+                Label::new(ui::t("Possible"))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .flex_shrink_0(),
+            )
+            .child(
+                Label::new(candidate.name.clone())
+                    .size(LabelSize::Small)
+                    .color(Color::Accent)
+                    .truncate_middle(),
+            )
+            .child(kind)
+        } else {
+            line.child(kind)
+                .when_some(self.owner.clone(), |line, owner| {
+                    line.child(
+                        Label::new(owner)
+                            .size(LabelSize::Small)
+                            .buffer_font(cx)
+                            .color(Color::Muted)
+                            .truncate(),
+                    )
+                })
+                .when(multiple_files, |line| {
+                    line.child(
+                        Label::new(self.file_name().to_owned())
+                            .truncate()
+                            .size(LabelSize::Small)
+                            .color(if self.step.document == 0 {
+                                Color::Muted
+                            } else {
+                                Color::Accent
+                            }),
+                    )
+                })
+        };
+        line.when(self.step.conditional, |line| {
+            line.child(
+                Label::new(ui::t("Conditional"))
+                    .color(Color::Accent)
+                    .size(LabelSize::Small)
+                    .truncate(),
+            )
+        })
+    }
+
+    fn file_name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or_default()
+    }
 }
 
 struct Flow {
@@ -252,6 +408,7 @@ struct Flow {
     _cancellation: Task<()>,
     direction: Direction,
     incomplete: bool,
+    implementations: Option<SharedString>,
     rows: Vec<Row>,
     visible: Vec<usize>,
     selected: usize,
@@ -323,69 +480,101 @@ impl Flow {
             }
         })
         .detach();
-        let mut rows = trace
-            .steps
-            .iter()
-            .cloned()
-            .filter_map(|step| {
-                let buffer = buffers.get(step.document)?.read(cx);
-                let path = ProjectPath::from_file(buffer.file()?.as_ref(), cx);
-                let snapshot = buffer.as_text_snapshot();
-                let line = snapshot.offset_to_point(step.range.start).row;
-                let line_start = snapshot.point_to_offset(text::Point::new(line, 0));
-                // On a long line, preserve the selected expression and its left
-                // context rather than showing the same prefix for every step.
-                let start = snapshot.clip_offset(
-                    line_start.max(step.range.start.saturating_sub(40)),
-                    text::Bias::Right,
+        let mut candidates = BTreeMap::new();
+        let entries = trace.steps.iter().cloned().filter_map(|step| {
+            let candidate = if let Some(dispatch) = &step.dispatch {
+                let key = (
+                    dispatch.definition.caller,
+                    dispatch.definition.reference.start,
+                    dispatch.implementation,
+                    dispatch.method.start,
                 );
-                let excerpt: String = snapshot
-                    .text_for_range(start..snapshot.len())
-                    .flat_map(str::chars)
-                    .take_while(|ch| *ch != '\n')
-                    .take(200)
-                    .collect();
-                let text = excerpt.trim();
-                let offset = start + excerpt.len() - excerpt.trim_start().len();
-                let highlight = step.range.start.saturating_sub(offset).min(text.len())
-                    ..step.range.end.saturating_sub(offset).min(text.len());
-                let owner = step.owner.as_ref().map(|name| {
-                    snapshot
-                        .text_for_range(name.clone())
-                        .flat_map(str::chars)
-                        .take(100)
-                        .collect::<String>()
-                        .into()
-                });
-                Some(Row {
-                    step,
-                    path: path.path.as_unix_str().to_owned().into(),
-                    text: text.into(),
-                    highlight,
-                    owner,
-                    line: line + 1,
-                })
-            })
-            .collect::<Vec<_>>();
-        // Rust's implicit return often occupies the exact same range as
-        // the tail expression. Keep one jump for that pair, but keep the
-        // individual operands even if they share a source line.
-        rows.dedup_by(|later, earlier| {
-            if later.step.document == earlier.step.document
-                && later.step.range == earlier.step.range
-                && later.step.owner == earlier.step.owner
-                && later.step.conditional == earlier.step.conditional
-                && matches!(
-                    (earlier.step.kind, later.step.kind),
-                    (Kind::Return, Kind::Expression) | (Kind::Expression, Kind::Return)
+                Some(
+                    candidates
+                        .entry(key)
+                        .or_insert_with(|| Candidate::new(&step, buffers, cx).map(Rc::new))
+                        .clone()?,
                 )
+            } else {
+                None
+            };
+            let buffer = buffers.get(step.document)?.read(cx);
+            let path = ProjectPath::from_file(buffer.file()?.as_ref(), cx);
+            let snapshot = buffer.as_text_snapshot();
+            let point = snapshot.offset_to_point_utf16(step.range.start);
+            let line_start = snapshot.point_to_offset(text::Point::new(point.row, 0));
+            // On a long line, preserve the selected expression and its left
+            // context rather than showing the same prefix for every step.
+            let start = snapshot.clip_offset(
+                line_start.max(step.range.start.saturating_sub(40)),
+                text::Bias::Right,
+            );
+            let excerpt: String = snapshot
+                .text_for_range(start..snapshot.len())
+                .flat_map(str::chars)
+                .take_while(|ch| *ch != '\n')
+                .take(200)
+                .collect();
+            let text = excerpt.trim();
+            let offset = start + excerpt.len() - excerpt.trim_start().len();
+            let highlight = step.range.start.saturating_sub(offset).min(text.len())
+                ..step.range.end.saturating_sub(offset).min(text.len());
+            let owner = step.owner.as_ref().map(|name| {
+                snapshot
+                    .text_for_range(name.clone())
+                    .flat_map(str::chars)
+                    .take(100)
+                    .collect::<String>()
+                    .into()
+            });
+            Some(Row {
+                step,
+                path: path.path.as_unix_str().to_owned().into(),
+                text: text.into(),
+                highlight,
+                owner,
+                line: point.row + 1,
+                column: point.column + 1,
+                candidate,
+            })
+        });
+        let mut rows: Vec<Row> = Vec::with_capacity(trace.steps.len());
+        for row in entries {
+            // Rust's implicit return and tail expression share a range. A
+            // breadth-first trace can put other implementations between
+            // them. Only pair them within the same call and implementation.
+            let step = &row.step;
+            let look_back = if step.dispatch.is_some() {
+                rows.len()
+            } else {
+                1
+            };
+            if matches!(step.kind, Kind::Return | Kind::Expression)
+                && let Some(earlier) = rows.iter_mut().rev().take(look_back).find(|earlier| {
+                    let other = &earlier.step;
+                    matches!(
+                        (step.kind, other.kind),
+                        (Kind::Return, Kind::Expression) | (Kind::Expression, Kind::Return)
+                    ) && step.document == other.document
+                        && step.range == other.range
+                        && step.owner == other.owner
+                        && step.conditional == other.conditional
+                        && step.dispatch == other.dispatch
+                })
             {
                 earlier.step.kind = Kind::Return;
-                true
-            } else {
-                false
+                continue;
             }
-        });
+            rows.push(row);
+        }
+        let mut names = candidates
+            .values()
+            .flatten()
+            .map(|candidate| candidate.name.as_str())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names.dedup();
+        let implementations = (!names.is_empty()).then(|| names.join("  ·  ").into());
         let visible = (0..rows.len()).collect();
         Picker::list_with_preview(
             Self {
@@ -393,6 +582,7 @@ impl Flow {
                 direction,
                 result,
                 incomplete,
+                implementations,
                 multiple_files,
                 _cancellation: cancellation,
                 rows,
@@ -432,7 +622,12 @@ impl PickerDelegate for Flow {
         self.selected = index;
     }
     fn placeholder_text(&self, _: &mut Window, _: &mut App) -> Arc<str> {
-        ui::t("Filter by file, method or expression").into()
+        if self.implementations.is_some() {
+            ui::t("Filter by implementation, call site or expression")
+        } else {
+            ui::t("Filter by file, method or expression")
+        }
+        .into()
     }
     fn update_matches(
         &mut self,
@@ -445,24 +640,27 @@ impl PickerDelegate for Flow {
             .rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| {
-                needle.is_empty()
-                    || row.path.to_lowercase().contains(&needle)
-                    || row.text.to_lowercase().contains(&needle)
-                    || row
-                        .owner
-                        .as_ref()
-                        .is_some_and(|name| name.to_lowercase().contains(&needle))
-                    || label(row.step.kind).to_lowercase().contains(&needle)
-            })
+            .filter(|(_, row)| row.matches(&needle))
             .map(|(index, _)| index)
             .collect();
-        self.selected = 0;
+        // Keep the trace in traversal order, but don't jump to a matching
+        // caller variable when the query names an implementation exactly.
+        self.selected = self
+            .visible
+            .iter()
+            .position(|&index| {
+                self.rows
+                    .get(index)
+                    .is_some_and(|row| row.is_named_implementation(&needle))
+            })
+            .unwrap_or_default();
         Task::ready(())
     }
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        if let Some(row) = self.active()
-            && self.current(cx)
+        let Some(row) = self.active() else {
+            return;
+        };
+        if self.current(cx)
             && let Some(workspace) = self
                 .origin
                 .editor
@@ -539,37 +737,60 @@ impl PickerDelegate for Flow {
         if !self.current(cx) {
             return None;
         }
-        Some(
-            h_flex()
-                .px_3()
-                .py_1()
-                .gap_2()
-                .min_w_0()
-                .child(
-                    Icon::new(if self.direction == Direction::Sources {
-                        IconName::ArrowUp
-                    } else {
-                        IconName::ArrowDown
-                    })
-                    .color(Color::Muted),
-                )
-                .child(Label::new(title(self.direction)).weight(gpui::FontWeight::SEMIBOLD))
-                .child(
-                    Label::new(
-                        self.active()
-                            .map(|row| row.path.clone())
-                            .unwrap_or_default(),
-                    )
-                    .truncate()
-                    .color(Color::Muted),
-                )
-                .when(self.incomplete, |row| {
-                    row.child(
-                        Label::new(ui::t("Partial results"))
-                            .color(Color::Warning)
-                            .size(LabelSize::Small),
-                    )
+        let selected = self.active()?;
+        let location = if selected.candidate.is_some() {
+            format!("{}:{}:{}", selected.path, selected.line, selected.column).into()
+        } else {
+            selected.path.clone()
+        };
+        let heading = h_flex()
+            .px_3()
+            .py_1()
+            .gap_2()
+            .min_w_0()
+            .child(
+                Icon::new(if self.direction == Direction::Sources {
+                    IconName::ArrowUp
+                } else {
+                    IconName::ArrowDown
                 })
+                .color(Color::Muted),
+            )
+            .child(Label::new(title(self.direction)).weight(gpui::FontWeight::SEMIBOLD))
+            .child(Label::new(location).truncate_start().color(Color::Muted))
+            .when(self.incomplete, |row| {
+                row.child(
+                    Label::new(ui::t("Partial results"))
+                        .color(Color::Warning)
+                        .size(LabelSize::Small),
+                )
+            });
+        let Some(implementations) = &self.implementations else {
+            return Some(heading.into_any_element());
+        };
+        let context = if let Some(candidate) = &selected.candidate {
+            format!(
+                "{}  {}   ·   {}  {}",
+                ui::t("Declaration"),
+                candidate.declaration,
+                ui::t("Call site"),
+                candidate.call_site,
+            )
+        } else {
+            format!("{}  {implementations}", ui::t("Possible implementations"))
+        };
+        Some(
+            v_flex()
+                .min_w_0()
+                .child(heading)
+                .child(
+                    div().px_3().pb_1().min_w_0().child(
+                        Label::new(context)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate_middle(),
+                    ),
+                )
                 .into_any_element(),
         )
     }
@@ -590,18 +811,36 @@ impl PickerDelegate for Flow {
         );
         let icon = if boundary {
             IconName::Warning
-        } else if row.step.kind == Kind::Invocation {
-            IconName::ArrowUpRight
         } else if row.step.conditional {
             IconName::GitBranch
+        } else if row.candidate.is_some() {
+            IconName::GitGraph
+        } else if row.step.kind == Kind::Invocation {
+            IconName::ArrowUpRight
         } else {
             IconName::ArrowDownRight
+        };
+        let position = if row.candidate.is_some() {
+            format!("{}:{}", row.file_name(), row.line)
+        } else {
+            row.line.to_string()
         };
         Some(
             ListItem::new(("value-flow", index))
                 .inset(true)
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)
+                .when_some(row.candidate.as_ref(), |item, candidate| {
+                    item.aria_label(format!(
+                        "{}  {}  {}:{}\n{}",
+                        label(row.step.kind),
+                        row.text,
+                        row.path,
+                        row.line,
+                        candidate.details
+                    ))
+                    .tooltip(Tooltip::text(candidate.details.clone()))
+                })
                 .child(
                     h_flex()
                         .min_w_0()
@@ -610,6 +849,8 @@ impl PickerDelegate for Flow {
                         .pl(px(row.step.depth.min(6) as f32 * 10.))
                         .child(Icon::new(icon).size(IconSize::Small).color(if boundary {
                             Color::Warning
+                        } else if row.candidate.is_some() {
+                            Color::Accent
                         } else {
                             Color::Muted
                         }))
@@ -625,55 +866,28 @@ impl PickerDelegate for Flow {
                                         cx,
                                     ),
                                 ))
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(
-                                            Label::new(label(row.step.kind))
-                                                .size(LabelSize::Small)
-                                                .color(Color::Muted),
-                                        )
-                                        .min_w_0()
-                                        .when_some(row.owner.clone(), |line, owner| {
-                                            line.child(
-                                                Label::new(owner)
-                                                    .size(LabelSize::Small)
-                                                    .buffer_font(cx)
-                                                    .color(Color::Muted)
-                                                    .truncate(),
-                                            )
-                                        })
-                                        .when(self.multiple_files, |line| {
-                                            line.child(
-                                                Label::new(
-                                                    row.path
-                                                        .rsplit('/')
-                                                        .next()
-                                                        .unwrap_or_default()
-                                                        .to_owned(),
-                                                )
-                                                .truncate()
-                                                .size(LabelSize::Small)
-                                                .color(if row.step.document == 0 {
-                                                    Color::Muted
-                                                } else {
-                                                    Color::Accent
-                                                }),
-                                            )
-                                        })
-                                        .when(row.step.conditional, |line| {
-                                            line.child(
-                                                Label::new(ui::t("Conditional"))
-                                                    .color(Color::Accent)
-                                                    .size(LabelSize::Small),
-                                            )
-                                        }),
-                                ),
+                                .child(row.description(self.multiple_files, cx)),
                         )
                         .child(
-                            Label::new(row.line.to_string())
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
+                            v_flex()
+                                .items_end()
+                                .max_w(rems(7.))
+                                .child(
+                                    Label::new(position)
+                                        .size(LabelSize::Small)
+                                        .truncate_start()
+                                        .color(Color::Muted),
+                                )
+                                .when_some(row.candidate.as_ref(), |column, candidate| {
+                                    let position =
+                                        candidate.call_site.rsplit('/').next().unwrap_or_default();
+                                    column.child(
+                                        Label::new(position.to_owned())
+                                            .size(LabelSize::Small)
+                                            .truncate_start()
+                                            .color(Color::Muted),
+                                    )
+                                }),
                         ),
                 ),
         )
@@ -795,6 +1009,342 @@ mod tests {
                 .update_workspace(|workspace, _, cx| workspace.active_modal::<Picker<Flow>>(cx))
                 .is_none()
         );
+    }
+
+    const CALCULATE: &str = "fn calculate(rate: &dyn Price, amount: i32) -> i32 {\n    let value = rate.scale(amount);\n    valˇue\n}";
+    const PRICE: &str = "trait Price { fn scale(&self, input: i32) -> i32; }";
+    const DOUBLE: &str =
+        "impl Price for Double { fn scale(&self, input: i32) -> i32 { input * 2 } }";
+    const ADD: &str = "impl Price for Add { fn scale(&self, input: i32) -> i32 { input + 1 } }";
+
+    async fn dynamic_trace(
+        source: &str,
+        direction: Direction,
+        implementations: &[(&str, &str)],
+        cx: &mut TestAppContext,
+    ) -> (EditorLspTestContext, Entity<Picker<Flow>>) {
+        let mut context = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                text_document_sync: Some(lsp::TextDocumentSyncCapability::Kind(
+                    lsp::TextDocumentSyncKind::INCREMENTAL,
+                )),
+                definition_provider: Some(lsp::OneOf::Left(true)),
+                implementation_provider: Some(lsp::ImplementationProviderCapability::Simple(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        trust_project(&mut context);
+        let fs = context
+            .update_workspace(|workspace, _, cx| workspace.project().read(cx).fs().as_fake());
+        let root = EditorLspTestContext::root_path().join("dir");
+        let location = |path: &str, text: &str| {
+            let start = text.find("scale").expect("method name") as u32;
+            lsp::Location::new(
+                lsp::Uri::from_file_path(root.join(path)).expect("URI"),
+                lsp::Range::new(
+                    lsp::Position::new(0, start),
+                    lsp::Position::new(0, start + 5),
+                ),
+            )
+        };
+        fs.insert_file(&root.join("price.rs"), PRICE.as_bytes().to_vec())
+            .await;
+        let declaration = location("price.rs", PRICE);
+        let mut targets = Vec::new();
+        for &(path, text) in implementations {
+            fs.insert_file(&root.join(path), text.as_bytes().to_vec())
+                .await;
+            targets.push(location(path, text));
+        }
+        // Repeated server answers should not multiply a candidate's paths.
+        if let Some(first) = targets.first().cloned() {
+            targets.push(first);
+        }
+        let caller = context.buffer_lsp_url.clone();
+        let calls = source
+            .replace('ˇ', "")
+            .lines()
+            .enumerate()
+            .flat_map(|(line, text)| {
+                text.match_indices("scale(")
+                    .map(move |(column, _)| lsp::Position::new(line as u32, column as u32))
+            })
+            .collect::<Vec<_>>();
+        context
+            .lsp
+            .set_request_handler::<lsp::request::GotoDefinition, _, _>({
+                let declaration = declaration.clone();
+                move |params, _| {
+                    let target = params.text_document_position_params;
+                    let reply = (target.text_document.uri == caller
+                        && calls.contains(&target.position))
+                    .then(|| lsp::GotoDefinitionResponse::Scalar(declaration.clone()));
+                    async move { Ok(reply) }
+                }
+            });
+        context
+            .lsp
+            .set_request_handler::<lsp::request::GotoImplementation, _, _>(move |params, _| {
+                let target = params.text_document_position_params;
+                let reply = (target.text_document.uri == declaration.uri
+                    && target.position == declaration.range.start)
+                    .then(|| lsp::GotoDefinitionResponse::Array(targets.clone()));
+                async move { Ok(reply) }
+            });
+        context.set_state(source);
+        context.run_until_parked();
+        context.update_workspace(|workspace, window, cx| {
+            show(workspace, direction, window, cx).detach()
+        });
+        context.run_until_parked();
+        let picker = context
+            .update_workspace(|workspace, _, cx| workspace.active_modal::<Picker<Flow>>(cx))
+            .expect("dynamic trace");
+        (context, picker)
+    }
+
+    #[gpui::test]
+    async fn data_flow_dispatch_filter_preview_and_jump_select_the_same_implementation(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut context, picker) = dynamic_trace(
+            CALCULATE,
+            Direction::Sources,
+            &[("extra.rs", ADD), ("pair.rs", DOUBLE)],
+            cx,
+        )
+        .await;
+        let expected = DOUBLE.find("input * 2").expect("return");
+        let range = expected..expected + "input * 2".len();
+        context.update(|window, cx| {
+            picker.update(cx, |picker, cx| {
+                let flow = &mut picker.delegate;
+                let all = flow.match_count();
+                for (query, path) in [("Double", "dir/pair.rs"), ("add.scale", "dir/extra.rs")] {
+                    flow.update_matches(query.into(), window, cx).detach();
+                    let selected = flow.active().expect("candidate selected by its type");
+                    assert_eq!(selected.path.as_str(), path);
+                    assert_eq!(selected.step.kind, Kind::Return);
+                    let matches = || {
+                        flow.visible
+                            .iter()
+                            .filter_map(|index| flow.rows.get(*index))
+                            .filter(|row| row.path == selected.path)
+                    };
+                    assert_eq!(
+                        matches()
+                            .filter(|row| row.step.range == selected.step.range)
+                            .count(),
+                        1,
+                        "the implicit return and its expression should share one jump"
+                    );
+                    assert!(
+                        matches().any(|row| {
+                            row.step.kind == Kind::Read
+                                && row.text.get(row.highlight.clone()) == Some("input")
+                        }),
+                        "retain the individual operands"
+                    );
+                    let preview = flow.try_get_preview_data_for_match(cx).expect("preview");
+                    let picker::PreviewSource::Buffer(buffer) = preview.source else {
+                        panic!("expected an existing implementation buffer");
+                    };
+                    assert_eq!(
+                        buffer.read(cx).file().expect("file").path().as_unix_str(),
+                        path
+                    );
+                    assert_eq!(
+                        preview.match_location.expect("range").range,
+                        selected.step.range
+                    );
+                }
+                flow.update_matches(String::new(), window, cx).detach();
+                assert_eq!(flow.match_count(), all);
+                flow.update_matches("absent method".into(), window, cx)
+                    .detach();
+                assert!(flow.active().is_none());
+                assert!(flow.try_get_preview_data_for_match(cx).is_none());
+                flow.confirm(false, window, cx);
+            });
+        });
+        context.run_until_parked();
+        context.assert_editor_state(CALCULATE);
+        context.update_workspace(|workspace, window, cx| {
+            let active = workspace
+                .active_modal::<Picker<Flow>>(cx)
+                .expect("empty filter remains editable");
+            active.update(cx, |picker, cx| {
+                let flow = &mut picker.delegate;
+                flow.update_matches("dOuBle".into(), window, cx).detach();
+                assert_eq!(flow.active().expect("restored candidate").step.range, range);
+                flow.confirm(false, window, cx);
+            });
+        });
+        context.run_until_parked();
+        context.update_workspace(|workspace, _, cx| {
+            assert_eq!(
+                workspace
+                    .active_project_path(cx)
+                    .expect("target")
+                    .path
+                    .as_unix_str(),
+                "dir/pair.rs"
+            );
+            let editor = workspace.active_item_as::<Editor>(cx).expect("editor");
+            let selection = editor.read(cx).selections.newest_anchor();
+            let document = editor.read(cx).buffer().read(cx);
+            let (buffer, start) = document
+                .text_anchor_for_position(selection.start, cx)
+                .expect("start");
+            let (_, end) = document
+                .text_anchor_for_position(selection.end, cx)
+                .expect("end");
+            let snapshot = buffer.read(cx).as_text_snapshot();
+            assert_eq!(start.to_offset(snapshot)..end.to_offset(snapshot), range);
+        });
+    }
+
+    #[gpui::test]
+    async fn data_flow_dispatch_without_a_target_stops_at_the_call(cx: &mut TestAppContext) {
+        let (mut context, picker) = dynamic_trace(CALCULATE, Direction::Sources, &[], cx).await;
+        context.update(|_, cx| {
+            let flow = &picker.read(cx).delegate;
+            assert!(flow.incomplete);
+            assert!(flow.implementations.is_none());
+            assert!(
+                flow.rows
+                    .iter()
+                    .all(|row| row.path.as_str() == "dir/file.rs")
+            );
+            assert!(flow.rows.iter().any(|row| {
+                row.step.kind == Kind::Call
+                    && row.text.get(row.highlight.clone()) == Some("rate.scale(amount)")
+            }));
+        });
+    }
+
+    #[gpui::test]
+    async fn data_flow_dispatch_type_filter_prefers_the_target_over_matching_local_text(
+        cx: &mut TestAppContext,
+    ) {
+        let source = "fn calculate(rate: &dyn Price, amount: i32) -> i32 { let double_cost = rate.scale(amount); double_coˇst }";
+        let (mut context, picker) =
+            dynamic_trace(source, Direction::Sources, &[("pair.rs", DOUBLE)], cx).await;
+        context.update(|window, cx| {
+            picker.update(cx, |picker, cx| {
+                let flow = &mut picker.delegate;
+                flow.update_matches("Double".into(), window, cx).detach();
+                let selected = flow.active().expect("selected implementation");
+                assert_eq!(selected.path.as_str(), "dir/pair.rs");
+                assert_eq!(selected.step.kind, Kind::Return);
+                assert!(flow.visible.iter().any(|&index| {
+                    flow.rows
+                        .get(index)
+                        .is_some_and(|row| row.path.as_str() == "dir/file.rs")
+                }));
+                flow.update_matches("double_cost".into(), window, cx)
+                    .detach();
+                assert_eq!(
+                    flow.active().expect("local binding").path.as_str(),
+                    "dir/file.rs"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn data_flow_dispatch_declaration_edits_retire_an_implementation_preview(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut context, picker) =
+            dynamic_trace(CALCULATE, Direction::Sources, &[("pair.rs", DOUBLE)], cx).await;
+        context.update(|window, cx| {
+            let declaration = picker.update(cx, |picker, cx| {
+                let flow = &mut picker.delegate;
+                flow.update_matches("Double".into(), window, cx).detach();
+                let candidate = flow
+                    .active()
+                    .and_then(|row| row.candidate.as_ref())
+                    .expect("possible target");
+                assert_eq!(candidate.name.as_str(), "Double.scale");
+                assert_eq!(candidate.declaration.as_str(), "Price.scale");
+                assert_eq!(candidate.call_site.as_str(), "dir/file.rs:2:22");
+                assert!(candidate.details.contains(ui::t("Possible implementation")));
+                assert!(flow.try_get_preview_data_for_match(cx).is_some());
+                let (_, documents) = flow
+                    .result
+                    .checked(&flow.origin.project, cx)
+                    .expect("trace");
+                documents
+                    .iter()
+                    .find(|document| {
+                        document
+                            .read(cx)
+                            .file()
+                            .is_some_and(|file| file.path().as_unix_str() == "dir/price.rs")
+                    })
+                    .expect("interface document")
+                    .clone()
+            });
+            declaration.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, "// changed contract\n")], None, cx);
+            });
+            picker.update(cx, |picker, cx| {
+                assert!(picker.delegate.try_get_preview_data_for_match(cx).is_none());
+                picker.delegate.confirm(false, window, cx);
+            });
+        });
+        context.run_until_parked();
+        context.assert_editor_state(CALCULATE);
+        context.update_workspace(|workspace, _, cx| {
+            assert!(workspace.active_modal::<Picker<Flow>>(cx).is_none());
+            assert_eq!(
+                workspace
+                    .active_project_path(cx)
+                    .expect("source")
+                    .path
+                    .as_unix_str(),
+                "dir/file.rs"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn data_flow_dispatch_distinguishes_repeated_calls_on_the_same_line(
+        cx: &mut TestAppContext,
+    ) {
+        let source = "fn calculate(rate: &dyn Price, amoˇunt: i32) -> i32 {\n    rate.scale(amount) + rate.scale(amount)\n}";
+        let (mut context, picker) =
+            dynamic_trace(source, Direction::Sinks, &[("pair.rs", DOUBLE)], cx).await;
+        context.update(|window, cx| {
+            picker.update(cx, |picker, cx| {
+                let flow = &mut picker.delegate;
+                for (filter, count) in [
+                    ("Price.scale", 2),
+                    ("Double file.rs:2:10", 1),
+                    ("Double file.rs:2:31", 1),
+                    ("Double file.rs:2:29", 0),
+                ] {
+                    flow.update_matches(filter.into(), window, cx).detach();
+                    for (kind, text) in [(Kind::Parameter, "input"), (Kind::Return, "input * 2")] {
+                        let rows = flow
+                            .visible
+                            .iter()
+                            .filter_map(|index| flow.rows.get(*index))
+                            .filter(|row| {
+                                row.step.kind == kind && row.path.as_str() == "dir/pair.rs"
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(rows.len(), count, "{filter} {kind:?}");
+                        for row in rows {
+                            assert_eq!(row.text.get(row.highlight.clone()), Some(text));
+                        }
+                    }
+                }
+            });
+        });
     }
 
     const TARGET: &str = "pub fn price(amount: i32) -> i32 { amount * 2 }";

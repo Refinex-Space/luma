@@ -8,6 +8,9 @@ use theme::ActiveTheme as _;
 
 const INVENTORY_PATH: &str = "src/inventory.rs";
 const PRICING_PATH: &str = "src/pricing.rs";
+const PRICE_PATH: &str = "src/price.rs";
+const DOUBLE_PATH: &str = "src/peak.rs";
+const ADD_PATH: &str = "src/standard.rs";
 
 const LIBRARY: &str = r#"pub struct Inventory {
     available: u32,
@@ -43,11 +46,45 @@ fn shipment(boxes: u32) -> u32 {
     let postage = crate::pricing::shipping_fee(boxes);
     postage
 }
+
+use crate::price::Price;
+
+fn calculate(rate: &dyn Price, amount: i32) -> i32 {
+    let value = rate.scale(amount);
+    value
+}
 "#;
 
 const PRICING: &str = r#"pub fn shipping_fee(packages: u32) -> u32 {
     let handling = 250;
     handling + packages * 35
+}
+"#;
+
+const PRICE: &str = r#"pub trait Price {
+    fn scale(&self, input: i32) -> i32;
+}
+"#;
+
+const DOUBLE: &str = r#"use crate::price::Price;
+
+pub struct Double;
+
+impl Price for Double {
+    fn scale(&self, input: i32) -> i32 {
+        input * 2
+    }
+}
+"#;
+
+const ADD: &str = r#"use crate::price::Price;
+
+pub struct Add;
+
+impl Price for Add {
+    fn scale(&self, input: i32) -> i32 {
+        input + 1
+    }
 }
 "#;
 
@@ -67,6 +104,9 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
     fs::create_dir_all(root.join("tests"))?;
     fs::write(root.join(INVENTORY_PATH), LIBRARY)?;
     fs::write(root.join(PRICING_PATH), PRICING)?;
+    fs::write(root.join(PRICE_PATH), PRICE)?;
+    fs::write(root.join(DOUBLE_PATH), DOUBLE)?;
+    fs::write(root.join(ADD_PATH), ADD)?;
     fs::write(
         root.join("tests/inventory_test.rs"),
         "use warehouse::Inventory;\n\nfn check(stock: Inventory) {\n    assert!(stock.available > 0);\n}\n",
@@ -115,32 +155,60 @@ fn fixture_range(source: &str, symbol: &str) -> Result<lsp::Range> {
 }
 
 fn pricing_links(root: &Path, server: &lsp::FakeLanguageServer) -> Result<()> {
-    let location = |path: &str, source: &str| -> Result<_> {
+    let location = |path: &str, source: &str, symbol: &str| -> Result<_> {
         Ok(lsp::Location::new(
             lsp::Uri::from_file_path(root.join(path))
                 .ok()
                 .context("Invalid warehouse fixture path")?,
-            fixture_range(source, "shipping_fee")?,
+            fixture_range(source, symbol)?,
         ))
     };
-    let call = location(INVENTORY_PATH, LIBRARY)?;
-    let definition = location(PRICING_PATH, PRICING)?;
+    let call = location(INVENTORY_PATH, LIBRARY, "shipping_fee")?;
+    let definition = location(PRICING_PATH, PRICING, "shipping_fee")?;
+    let dynamic_call = location(INVENTORY_PATH, LIBRARY, "scale")?;
+    let declaration = location(PRICE_PATH, PRICE, "scale")?;
+    let implementations = [
+        location(ADD_PATH, ADD, "scale")?,
+        location(DOUBLE_PATH, DOUBLE, "scale")?,
+    ];
     server.set_request_handler::<lsp::request::GotoDefinition, _, _>({
         let call = call.clone();
         let definition = definition.clone();
+        let dynamic_call = dynamic_call.clone();
+        let declaration = declaration.clone();
         move |params, _| {
             let target = params.text_document_position_params;
-            let reply = (target.text_document.uri == call.uri
-                && target.position == call.range.start)
-                .then(|| lsp::GotoDefinitionResponse::Scalar(definition.clone()));
+            let reply = [(&call, &definition), (&dynamic_call, &declaration)]
+                .into_iter()
+                .find(|(site, _)| {
+                    target.text_document.uri == site.uri && target.position == site.range.start
+                })
+                .map(|(_, destination)| lsp::GotoDefinitionResponse::Scalar(destination.clone()));
+            async move { Ok(reply) }
+        }
+    });
+    server.set_request_handler::<lsp::request::GotoImplementation, _, _>({
+        let implementations = implementations.clone();
+        move |params, _| {
+            let target = params.text_document_position_params;
+            let reply = (target.text_document.uri == declaration.uri
+                && target.position == declaration.range.start)
+                .then(|| lsp::GotoDefinitionResponse::Array(implementations.to_vec()));
             async move { Ok(reply) }
         }
     });
     server.set_request_handler::<lsp::request::References, _, _>(move |params, _| {
         let target = params.text_document_position;
-        let reply = (target.text_document.uri == definition.uri
-            && target.position == definition.range.start)
-            .then(|| vec![call.clone()]);
+        let matches = |site: &lsp::Location| {
+            target.text_document.uri == site.uri && target.position == site.range.start
+        };
+        let reply = if matches(&definition) {
+            Some(vec![call.clone()])
+        } else if implementations.iter().any(matches) {
+            Some(vec![dynamic_call.clone()])
+        } else {
+            None
+        };
         async move { Ok(reply) }
     });
     Ok(())
@@ -187,6 +255,7 @@ pub(super) fn preview(
                     lsp::TextDocumentSyncKind::INCREMENTAL,
                 )),
                 definition_provider: Some(lsp::OneOf::Left(true)),
+                implementation_provider: Some(lsp::ImplementationProviderCapability::Simple(true)),
                 references_provider: Some(lsp::OneOf::Left(true)),
                 ..Default::default()
             },
@@ -424,6 +493,77 @@ pub(super) fn preview(
             == Some(source.clone()),
         "Closing pricing did not restore the inventory editor"
     );
+    for (name, path, document, expression, preview, jump) in [
+        (
+            "Double",
+            DOUBLE_PATH,
+            DOUBLE,
+            "input * 2",
+            "01-dispatch-preview",
+            "01-dispatch-jump",
+        ),
+        (
+            "Add",
+            ADD_PATH,
+            ADD,
+            "input + 1",
+            "01-dispatch-alternate",
+            "01-dispatch-alternate-jump",
+        ),
+    ] {
+        select(LIBRARY.rfind("value").context("Missing price result")?, cx)?;
+        cx.dispatch_action(handle.into(), editor::actions::ShowValueSources);
+        wait_for_sync(DOUBLE_PATH, cx)?;
+        wait_for_sync(ADD_PATH, cx)?;
+        settle(cx);
+        ensure!(modal(cx)?, "No implementation picker");
+        if name == "Double" {
+            cx.dispatch_action(handle.into(), picker::SetPreviewHidden);
+            press("down down down", cx);
+            shot("01-dispatch-sources", cx)?;
+            input(name, cx);
+            shot("01-dispatch-filtered", cx)?;
+            press("cmd-alt-p", cx);
+        } else {
+            cx.dispatch_action(handle.into(), picker::SetPreviewRight);
+            input(name, cx);
+            press("cmd-a backspace", cx);
+            input("missing-implementation", cx);
+            press("enter", cx);
+            ensure!(modal(cx)?, "An empty result confirmed a stale candidate");
+            shot("01-dispatch-empty", cx)?;
+            press("cmd-a", cx);
+            input(name, cx);
+        }
+        press("down up", cx);
+        shot(preview, cx)?;
+        ensure!(
+            modal(cx)?
+                && workspace.read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+                    == Some(source.clone()),
+            "Candidate preview changed the active editor"
+        );
+        press("enter", cx);
+        ensure!(!modal(cx)?, "Candidate picker did not close");
+        let start = fixture_range(document, expression)?.start;
+        let target = root.join(path);
+        spring::wait_for(cx, 5, path, |cx| {
+            Ok(spring::selected(
+                workspace.read(cx),
+                &target,
+                start,
+                expression,
+                cx,
+            ))
+        })?;
+        shot(jump, cx)?;
+        press("cmd-w", cx);
+        ensure!(
+            workspace.read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+                == Some(source.clone()),
+            "Closing {name} did not restore the inventory editor"
+        );
+    }
     press("cmd-t", cx);
     ensure!(
         modal(cx)?,

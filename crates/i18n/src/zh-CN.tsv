@@ -2895,6 +2895,7 @@ No remote configured for repository	仓库未配置远程地址
 No repositories available to this account.	此账户暂无可访问的仓库。
 No repository found	未找到仓库
 No results found in this project for the provided query	未在此项目中找到匹配的结果
+No results to preview	没有可预览的结果
 No retrieval runs yet	暂无检索记录
 No rows	无数据行
 No schema differences	未发现结构差异
@@ -8220,6 +8221,10 @@ Expression	表达式
 Return value	返回值
 Call result	调用结果
 Call boundary	调用边界
+Call site	调用位置
+Possible implementation	可能的实现
+Possible implementations	可能的实现
+Filter by implementation, call site or expression	按实现、调用位置或表达式筛选
 Field boundary	字段边界
 Loop boundary	循环边界
 Unresolved value	无法解析的值

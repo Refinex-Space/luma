@@ -1,7 +1,7 @@
 use super::{
-    Binding, BufferSnapshot, Calls, Direction, Flow, Frame, Query, State, Trace,
+    Binding, BufferSnapshot, Calls, Direction, Dispatch, Flow, Frame, Query, State, Trace,
     calls::{self, Method, Position},
-    children, function, identifier_text,
+    children, dispatch, function, identifier_text,
 };
 use crate::HighlightSource;
 use anyhow::{Context as _, Result, ensure};
@@ -42,8 +42,40 @@ impl<'a> Syntax<'a> {
             return None;
         }
         let node = root.named_descendant_for_byte_range(range.start, range.end)?;
-        (node.kind() == "identifier" && node.byte_range() == *range).then_some(node)
+        (matches!(
+            node.kind(),
+            "identifier" | "field_identifier" | "property_identifier"
+        ) && node.byte_range() == *range)
+            .then_some(node)
     }
+}
+
+/// JDT may return a reference spanning the method name and its argument list.
+/// Never shorten a selection belonging to a qualifier, another call or a partial token.
+pub fn dispatch_reference(
+    snapshot: &BufferSnapshot,
+    selection: Range<usize>,
+) -> Option<Range<usize>> {
+    if snapshot.language()?.name().as_ref() != "Java"
+        || selection.is_empty()
+        || selection.end > snapshot.len()
+    {
+        return None;
+    }
+    let tree = Syntax::from_snapshot(snapshot).ok()?;
+    let name = tree
+        .root()
+        .named_descendant_for_byte_range(selection.start, selection.start + 1)?;
+    let call = name.parent()?;
+    if call.has_error()
+        || call.descendant_count() > calls::MAX_NODES
+        || dispatch::instance(call)?.1 != name
+        || name.start_byte() != selection.start
+        || (name.end_byte() != selection.end && call.end_byte() != selection.end)
+    {
+        return None;
+    }
+    Some(name.byte_range())
 }
 
 fn enclosing_method(mut node: Node<'_>) -> Option<Node<'_>> {
@@ -61,6 +93,28 @@ pub fn trace_linked(
     direction: Direction,
     bindings: &[Binding],
 ) -> Result<(Trace, Vec<Query>)> {
+    trace_inner(documents, offset, direction, bindings, None)
+}
+
+/// Dispatch candidates must be provided separately from unique direct calls.
+/// Pass an empty candidate slice on the first round to discover instance calls.
+pub fn trace_with_dispatch(
+    documents: &[BufferSnapshot],
+    offset: usize,
+    direction: Direction,
+    bindings: &[Binding],
+    dispatches: &[Dispatch],
+) -> Result<(Trace, Vec<Query>)> {
+    trace_inner(documents, offset, direction, bindings, Some(dispatches))
+}
+
+fn trace_inner(
+    documents: &[BufferSnapshot],
+    offset: usize,
+    direction: Direction,
+    bindings: &[Binding],
+    dispatches: Option<&[Dispatch]>,
+) -> Result<(Trace, Vec<Query>)> {
     let source = documents.first().context("Missing data flow document")?;
     let name = source.language().context("No data flow language")?.name();
     let typescript = matches!(name.as_ref(), "TypeScript" | "TSX");
@@ -75,11 +129,20 @@ pub fn trace_linked(
     let root = Syntax::from_snapshot(source)?;
     let mut trees = BTreeMap::new();
     let mut calls = Calls::default();
+    calls.dispatch_enabled = dispatches.is_some();
+    let dispatches = dispatches.unwrap_or_default();
     // Never infer uniqueness from the first N of a longer list of definitions.
-    if bindings.len() <= calls::MAX_SITES {
+    if bindings.len().saturating_add(dispatches.len()) <= calls::MAX_SITES {
         for document in bindings
             .iter()
             .flat_map(|binding| [binding.caller, binding.callee])
+            .chain(dispatches.iter().flat_map(|candidate| {
+                [
+                    candidate.definition.caller,
+                    candidate.definition.callee,
+                    candidate.implementation,
+                ]
+            }))
         {
             if document != 0
                 && let Some(snapshot) = documents.get(document)
@@ -122,6 +185,56 @@ pub fn trace_linked(
                 trees.get(&document).and_then(Option::as_ref)
             }
         };
+        let mut branches = BTreeMap::<_, Vec<&Dispatch>>::new();
+        for candidate in dispatches {
+            let binding = &candidate.definition;
+            let key = Position::new(binding.caller, binding.reference.clone());
+            let group = branches.entry(key).or_default();
+            if !group.contains(&candidate) {
+                group.push(candidate);
+            }
+        }
+        for (key, group) in branches {
+            // Validate the entire declaration set before looking at any individual
+            // implementation. Filtering invalid results must never remove ambiguity.
+            calls.reject(key);
+            if unique.remove(&key).is_some()
+                || group
+                    .windows(2)
+                    .any(|pair| matches!(pair, [a, b] if a.definition != b.definition))
+            {
+                calls.truncated = true;
+                continue;
+            }
+            for candidate in group {
+                let binding = &candidate.definition;
+                let resolve = || {
+                    let reference = syntax(binding.caller)?.identifier(&binding.reference)?;
+                    let declaration = syntax(binding.callee)?.identifier(&binding.declaration)?;
+                    let implementation =
+                        syntax(candidate.implementation)?.identifier(&candidate.method)?;
+                    let caller = enclosing_method(reference)?;
+                    let (caller, target) = dispatch::resolve(
+                        documents,
+                        candidate,
+                        caller,
+                        reference,
+                        declaration,
+                        implementation,
+                    )?;
+                    let has_default = declaration.parent()?.child_by_field_name("body").is_some();
+                    Some((caller, target, has_default))
+                };
+                if let Some((caller, target, has_default)) = resolve() {
+                    // Inherited behavior may run without an override. The declaration
+                    // is not itself evidence of a returned implementation.
+                    calls.truncated |= has_default;
+                    calls.branch(key, caller, target);
+                } else {
+                    calls.truncated = true;
+                }
+            }
+        }
         for (key, candidate) in unique {
             let pair = candidate.and_then(|binding| {
                 resolve(
@@ -142,6 +255,7 @@ pub fn trace_linked(
         document: 0,
         source,
         queries: BTreeMap::new(),
+        annotations: BTreeMap::new(),
         rust: name.as_ref() == "Rust",
         typescript,
         state: State::default(),

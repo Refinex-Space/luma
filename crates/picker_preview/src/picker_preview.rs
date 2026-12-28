@@ -125,7 +125,7 @@ impl EditorPreview {
         self.single_row_highlight_anchor = None;
         self._worktree = None;
         let mut message = HighlightedTextBuilder::default();
-        message.push_plain("No results to preview");
+        message.push_plain(ui::t("No results to preview"));
         self.message = Some(message.build());
     }
 

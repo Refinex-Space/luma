@@ -47,6 +47,15 @@ impl Fixture {
     }
 
     async fn setup(typescript: bool, values: bool, cx: &mut TestAppContext) -> Self {
+        Self::with_files(typescript, values, &[], cx).await
+    }
+
+    async fn with_files(
+        typescript: bool,
+        values: bool,
+        files: &[(&str, &str)],
+        cx: &mut TestAppContext,
+    ) -> Self {
         cx.update(|cx| {
             let mut settings = SettingsStore::test(cx);
             settings.update_user_settings(cx, |user| {
@@ -71,6 +80,10 @@ impl Fixture {
                 fs.insert_file(&root.join(path), contents.as_bytes().to_vec())
                     .await;
             }
+        }
+        for (path, contents) in files {
+            fs.insert_file(&root.join(path), contents.as_bytes().to_vec())
+                .await;
         }
         fs.insert_file(path!("/external.rs"), b"external".to_vec())
             .await;
@@ -533,6 +546,357 @@ fn direct_calls(fixture: &Fixture) {
         });
 }
 
+const DYNAMIC_CALLS: &str = "fn calculate(rate: &dyn Price, amount: i32, other: i32) -> i32 { let value = rate.scale(amount); let unused = rate.scale(other); value }";
+const PRICE_TRAIT: &str = "pub trait Price { fn scale(&self, input: i32) -> i32; }";
+const DOUBLE: &str =
+    "struct Double; impl Price for Double { fn scale(&self, input: i32) -> i32 { input * 2 } }";
+const SINGLE: &str =
+    "struct Single; impl Price for Single { fn scale(&self, input: i32) -> i32 { input } }";
+
+fn price_location(path: &str, source: &str) -> lsp::Location {
+    let offset = source.find("scale").expect("scale") as u32;
+    lsp::Location::new(uri(path).parse().expect("URI"), span(0, offset, offset + 5))
+}
+
+async fn dispatch_fixture(cx: &mut TestAppContext) -> Fixture {
+    let fixture = Fixture::with_files(
+        false,
+        true,
+        &[
+            ("lib.rs", DYNAMIC_CALLS),
+            ("price.rs", PRICE_TRAIT),
+            ("double.rs", DOUBLE),
+            ("single.rs", SINGLE),
+        ],
+        cx,
+    )
+    .await;
+    fixture
+        .server
+        .set_request_handler::<RawDefinition, _, _>(|params, _| async move {
+            assert_eq!(params["textDocument"]["uri"], uri("lib.rs"));
+            Ok(json!(price_location("price.rs", PRICE_TRAIT)))
+        });
+    fixture
+        .server
+        .set_request_handler::<request::GotoImplementation, _, _>(|params, _| async move {
+            let position = params.text_document_position_params;
+            let expected = price_location("price.rs", PRICE_TRAIT);
+            assert_eq!(position.text_document.uri, expected.uri);
+            assert_eq!(position.position, expected.range.start);
+            Ok(Some(lsp::GotoDefinitionResponse::Array(vec![
+                price_location("double.rs", DOUBLE),
+                price_location("single.rs", SINGLE),
+                price_location("double.rs", DOUBLE),
+            ])))
+        });
+    fixture
+        .server
+        .set_request_handler::<request::References, _, _>(|params, _| async move {
+            Ok(Some(
+                if params
+                    .text_document_position
+                    .text_document
+                    .uri
+                    .as_str()
+                    .ends_with("/double.rs")
+                {
+                    vec![price_location("lib.rs", DYNAMIC_CALLS)]
+                } else {
+                    Vec::new()
+                },
+            ))
+        });
+    fixture
+}
+
+#[gpui::test]
+async fn value_flow_dispatch_keeps_alternatives_and_rechecks_inverse(cx: &mut TestAppContext) {
+    use language::value_flow::{Direction, Kind};
+    let fixture = dispatch_fixture(cx).await;
+    let result = fixture
+        .project
+        .update(cx, |project, cx| {
+            project.trace_values(
+                fixture.source.clone(),
+                fixture
+                    .source
+                    .read(cx)
+                    .anchor_after(DYNAMIC_CALLS.rfind("value").expect("selected")),
+                Direction::Sources,
+                cx,
+            )
+        })
+        .await
+        .expect("dispatch from use");
+    let leaf = cx.read(|cx| {
+        let (trace, buffers) = result.checked(&fixture.project, cx).expect("current");
+        assert_eq!(buffers.len(), 4, "{trace:?}");
+        let parameters = trace
+            .steps
+            .iter()
+            .filter(|s| s.dispatch.is_some() && s.kind == Kind::Parameter && s.document != 0)
+            .collect::<Vec<_>>();
+        assert_eq!(parameters.len(), 2, "{trace:?}");
+        for step in &parameters {
+            let path = step.dispatch.as_ref().expect("candidate");
+            assert!(step.is_possible());
+            assert!(
+                !step.conditional,
+                "unconditional code with multiple runtime targets"
+            );
+            let owners = step.dispatch_owners.as_ref().expect("dispatch owners");
+            assert_eq!(PRICE_TRAIT.get(owners.declaration.clone()), Some("Price"));
+            let text = buffers
+                .get(step.document)
+                .expect("implementation")
+                .read(cx)
+                .text();
+            assert!(matches!(
+                text.get(owners.implementation.clone()),
+                Some("Double" | "Single")
+            ));
+            assert_eq!(path.definition.caller, 0);
+            assert_eq!(path.definition.callee, 1);
+            assert_eq!(
+                path.definition.reference.start,
+                DYNAMIC_CALLS.find("scale").expect("first")
+            );
+            assert_eq!(path.implementation, step.document);
+        }
+        assert!(trace.steps.iter().any(|s| s.document == 0
+            && s.kind == Kind::Parameter
+            && DYNAMIC_CALLS.get(s.range.clone()) == Some("amount")));
+        assert!(
+            !trace
+                .steps
+                .iter()
+                .any(|s| s.document == 0 && DYNAMIC_CALLS.get(s.range.clone()) == Some("other"))
+        );
+        buffers
+            .iter()
+            .find(|buffer| buffer.read(cx).text() == DOUBLE)
+            .expect("double")
+            .clone()
+    });
+    let inverse = fixture
+        .project
+        .update(cx, |project, cx| {
+            project.trace_values(
+                leaf.clone(),
+                leaf.read(cx)
+                    .anchor_after(DOUBLE.find("input").expect("parameter")),
+                Direction::Sources,
+                cx,
+            )
+        })
+        .await
+        .expect("inverse");
+    cx.read(|cx| {
+        let (trace, buffers) = inverse.checked(&fixture.project, cx).expect("current");
+        assert!(
+            trace
+                .steps
+                .iter()
+                .any(|step| buffers.get(step.document) == Some(&fixture.source)
+                    && step.is_possible()
+                    && step.dispatch.is_some()
+                    && step.dispatch_owners.is_some()
+                    && DYNAMIC_CALLS.get(step.range.clone()) == Some("amount")),
+            "{trace:?}"
+        );
+        assert!(
+            !buffers
+                .iter()
+                .any(|buffer| buffer.read(cx).text() == SINGLE)
+        );
+    });
+    leaf.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "// edited\n")], None, cx)
+    });
+    cx.read(|cx| {
+        assert!(!result.current(&fixture.project, cx));
+        assert!(!inverse.current(&fixture.project, cx));
+    });
+}
+
+#[gpui::test]
+async fn value_flow_dispatch_reuses_declaration_without_collapsing_calls(cx: &mut TestAppContext) {
+    use language::value_flow::{Direction, Kind};
+    let fixture = dispatch_fixture(cx).await;
+    let both = "fn calculate(rate: &dyn Price, amount: i32) -> i32 { rate.scale(amount) + rate.scale(amount) }";
+    fixture.source.update(cx, |buffer, cx| {
+        buffer.edit([(0..buffer.len(), both)], None, cx);
+    });
+    let count = Arc::new(AtomicUsize::new(0));
+    fixture
+        .server
+        .set_request_handler::<request::GotoImplementation, _, _>({
+            let count = count.clone();
+            move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok(Some(lsp::GotoDefinitionResponse::Scalar(price_location(
+                        "double.rs",
+                        DOUBLE,
+                    ))))
+                }
+            }
+        });
+    cx.run_until_parked();
+    let result = fixture
+        .project
+        .update(cx, |owner, cx| {
+            let anchor = fixture
+                .source
+                .read(cx)
+                .anchor_after(both.find("amount").expect("input"));
+            owner.trace_values(fixture.source.clone(), anchor, Direction::Sinks, cx)
+        })
+        .await
+        .expect("trace two calls");
+    cx.read(|cx| {
+        let (trace, _) = result.checked(&fixture.project, cx).expect("live");
+        let starts = trace
+            .steps
+            .iter()
+            .filter(|item| item.kind == Kind::Parameter && item.document != 0)
+            .map(|item| {
+                assert!(item.is_possible());
+                assert!(!item.conditional);
+                assert!(item.dispatch_owners.is_some());
+                item.dispatch
+                    .as_ref()
+                    .expect("possible target")
+                    .definition
+                    .reference
+                    .start
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            starts,
+            both.match_indices("scale")
+                .map(|(index, _)| index)
+                .collect(),
+            "{trace:?}"
+        );
+    });
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+async fn value_flow_releases_analysis_documents_while_stale_result_is_retained(
+    cx: &mut TestAppContext,
+) {
+    let fixture = dispatch_fixture(cx).await;
+    let result = fixture
+        .project
+        .update(cx, |owner, cx| {
+            let anchor = fixture
+                .source
+                .read(cx)
+                .anchor_after(DYNAMIC_CALLS.rfind("value").expect("use"));
+            owner.trace_values(
+                fixture.source.clone(),
+                anchor,
+                language::value_flow::Direction::Sources,
+                cx,
+            )
+        })
+        .await
+        .expect("live trace");
+    let target = cx.read(|cx| {
+        result
+            .checked(&fixture.project, cx)
+            .expect("live")
+            .1
+            .get(1)
+            .expect("unopened declaration")
+            .clone()
+    });
+    let registered = |buffer: &Entity<Buffer>, cx: &App| {
+        fixture
+            .project
+            .read(cx)
+            .lsp_store()
+            .read(cx)
+            .current_document_version(buffer.read(cx), fixture.server.server.server_id())
+            .is_some()
+    };
+    assert!(cx.read(|cx| registered(&target, cx)));
+    fixture.source.update(cx, |source, cx| {
+        source.edit([(0..0, "// changed\n")], None, cx)
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert!(!result.current(&fixture.project, cx));
+        assert!(
+            !registered(&target, cx),
+            "expired trace leaked a language-server document"
+        );
+        assert!(
+            registered(&fixture.source, cx),
+            "lost the editor's own registration"
+        );
+    });
+}
+
+#[gpui::test]
+async fn value_flow_dispatch_requires_unique_declaration_and_visible_implementations(
+    cx: &mut TestAppContext,
+) {
+    use language::value_flow::Direction;
+    let fixture = dispatch_fixture(cx).await;
+    for ambiguous in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        if ambiguous {
+            fixture
+                .server
+                .set_request_handler::<RawDefinition, _, _>(|_, _| async {
+                    Ok(json!([
+                        price_location("price.rs", PRICE_TRAIT),
+                        price_location("hidden.rs", PRICE_TRAIT)
+                    ]))
+                });
+        }
+        fixture
+            .server
+            .set_request_handler::<request::GotoImplementation, _, _>({
+                let calls = calls.clone();
+                move |_, _| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        Ok(Some(lsp::GotoDefinitionResponse::Array(vec![
+                            price_location("hidden.rs", DOUBLE),
+                        ])))
+                    }
+                }
+            });
+        let result = fixture
+            .project
+            .update(cx, |project, cx| {
+                project.trace_values(
+                    fixture.source.clone(),
+                    fixture
+                        .source
+                        .read(cx)
+                        .anchor_after(DYNAMIC_CALLS.rfind("value").expect("selected")),
+                    Direction::Sources,
+                    cx,
+                )
+            })
+            .await
+            .expect("partial");
+        cx.read(|cx| {
+            let (trace, buffers) = result.checked(&fixture.project, cx).expect("current");
+            assert!(trace.incomplete);
+            assert!(trace.steps.iter().all(|step| step.dispatch.is_none()));
+            assert_eq!(buffers.len(), if ambiguous { 1 } else { 2 });
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), usize::from(!ambiguous));
+    }
+}
+
 #[gpui::test]
 async fn value_flow_opens_two_synchronized_files_and_invalidates_the_chain(
     cx: &mut TestAppContext,
@@ -727,14 +1091,51 @@ async fn value_flow_reverse_reference_requires_exact_definition(cx: &mut TestApp
 }
 
 #[cfg(unix)]
-#[gpui::test]
-#[ignore = "requires captured JDT project settings, definition ranges, matching sources and a Java grammar"]
-async fn benchmark_jdt_module_value_flow(cx: &mut TestAppContext) {
+async fn add_replay_corpus(fs: &FakeFs, root: &Path) {
+    let Some(corpus) = std::env::var_os("LUMA_VALUE_FLOW_CORPUS") else {
+        return;
+    };
+    let corpus = Path::new(&corpus);
+    assert!(corpus.is_absolute() && corpus.ends_with("luma-native-fixtures/corpus"));
+    assert_eq!(
+        corpus.canonicalize().expect("isolated source snapshot"),
+        corpus
+    );
+    assert!(corpus.join("crates/editor/src/editor_tests.rs").is_file());
+    assert!(
+        corpus
+            .join("intellij-community/platform/core-api/src/com/intellij/psi/PsiElement.java")
+            .is_file()
+    );
+    fs.insert_tree_from_real_fs(root.join("background"), corpus)
+        .await;
+}
+
+#[cfg(unix)]
+fn check_replay_corpus(project: &Entity<Project>, cx: &mut TestAppContext) {
+    if std::env::var_os("LUMA_VALUE_FLOW_CORPUS").is_none() {
+        return;
+    }
+    cx.run_until_parked();
+    let files = project.read_with(cx, |owner, cx| {
+        owner
+            .visible_worktrees(cx)
+            .next()
+            .expect("visible corpus")
+            .read(cx)
+            .snapshot()
+            .visible_file_count()
+    });
+    assert!(files >= 16212, "incomplete corpus: {files}");
+    eprintln!("VALUE_FLOW_CORPUS visible={files}");
+}
+
+#[cfg(unix)]
+async fn jdt_fixture(
+    capture: &Value,
+    cx: &mut TestAppContext,
+) -> (Fixture, worktree::WorktreeId, Vec<String>) {
     use fs::Fs as _;
-    use language::value_flow::{Direction, Kind};
-    let path = std::env::var_os("LUMA_REAL_FLOW_FIXTURE").expect("JDT replay");
-    let capture: Value =
-        serde_json::from_slice(&std::fs::read(path).expect("read replay")).expect("replay format");
     let grammar_path =
         std::path::PathBuf::from(std::env::var_os("LUMA_JAVA_TEST_GRAMMAR").expect("Java grammar"));
     let grammar = language::with_parser(|parser| {
@@ -751,33 +1152,47 @@ async fn benchmark_jdt_module_value_flow(cx: &mut TestAppContext) {
         result.expect("Java parser")
     });
     cx.update(|cx| {
-        let settings = SettingsStore::test(cx);
+        let mut settings = SettingsStore::test(cx);
+        settings.update_user_settings(cx, |user| user.project.worktree.file_scan_depth = Some(0));
         cx.set_global(settings);
         release_channel::init(semver::Version::new(0, 0, 0), cx);
         trusted_worktrees::init(Default::default(), cx);
     });
     let root = Path::new("/fixture");
     let fs = FakeFs::new(cx.executor());
+    if capture.get("implementations").is_some() {
+        add_replay_corpus(&fs, root).await;
+    }
     let mut urls = Vec::new();
     let mut entries = serde_json::Map::new();
-    for (index, module) in capture["model"]
-        .as_array()
-        .expect("imports")
-        .iter()
-        .enumerate()
-    {
+    let modules = capture["model"].as_array().expect("imports");
+    for module in modules {
         let directory = root.join(
             module["project"]
                 .as_str()
                 .expect("module path")
                 .trim_matches('/'),
         );
-        let name = Path::new(capture["files"][index].as_str().expect("path"))
-            .file_name()
-            .expect("file name");
-        let file = directory
-            .join("src/com/intellij/openapi/util/text")
-            .join(name);
+        let uri = url::Url::from_directory_path(directory).expect("module URI");
+        entries.insert(uri.to_string(), module["settings"].clone());
+    }
+    for (index, relative) in capture["files"]
+        .as_array()
+        .expect("sources")
+        .iter()
+        .enumerate()
+    {
+        let relative = Path::new(relative.as_str().expect("path"));
+        let file = if capture.get("implementations").is_some() {
+            root.join(relative)
+        } else {
+            let unit = modules.get(index).expect("module")["project"]
+                .as_str()
+                .expect("module path");
+            root.join(unit.trim_matches('/'))
+                .join("src/com/intellij/openapi/util/text")
+                .join(relative.file_name().expect("file name"))
+        };
         let contents = capture["texts"][index].as_str().expect("source text");
         fs.create_dir(file.parent().expect("source root"))
             .await
@@ -789,8 +1204,6 @@ async fn benchmark_jdt_module_value_flow(cx: &mut TestAppContext) {
                 .as_str()
                 .to_owned(),
         );
-        let uri = url::Url::from_directory_path(directory).expect("module URI");
-        entries.insert(uri.to_string(), module["settings"].clone());
     }
     let project = Project::test_with_worktree_trust(fs, [root], cx).await;
     let roots = capture["roots"].clone();
@@ -839,6 +1252,10 @@ async fn benchmark_jdt_module_value_flow(cx: &mut TestAppContext) {
                         lsp::TextDocumentSyncKind::INCREMENTAL,
                     )),
                     definition_provider: Some(lsp::OneOf::Left(true)),
+                    implementation_provider: capture
+                        .get("implementations")
+                        .map(|_| lsp::ImplementationProviderCapability::Simple(true)),
+                    references_provider: capture.get("reverse").map(|_| lsp::OneOf::Left(true)),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -876,7 +1293,43 @@ async fn benchmark_jdt_module_value_flow(cx: &mut TestAppContext) {
         })
         .await
         .expect("open");
-    let mut peer = servers.next().await.expect("JDT");
+    let peer = servers.next().await.expect("JDT");
+    (
+        Fixture {
+            project,
+            source,
+            server: peer,
+            _registration: _handle,
+        },
+        tree,
+        urls,
+    )
+}
+
+#[cfg(unix)]
+async fn start_jdt(fixture: &mut Fixture, tree: worktree::WorktreeId, cx: &mut TestAppContext) {
+    fixture
+        .server
+        .receive_notification::<lsp::notification::DidOpenTextDocument>()
+        .await;
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(fixture.project.read_with(cx, |project, _| matches!(
+        project.java_semantic_state(tree, None),
+        JavaSemanticState::Ready(_)
+    )));
+}
+
+#[cfg(unix)]
+#[gpui::test]
+#[ignore = "requires captured JDT project settings, definition ranges, matching sources and a Java grammar"]
+async fn benchmark_jdt_module_value_flow(cx: &mut TestAppContext) {
+    use language::value_flow::{Direction, Kind};
+    let path = std::env::var_os("LUMA_REAL_FLOW_FIXTURE").expect("JDT replay");
+    let capture: Value =
+        serde_json::from_slice(&std::fs::read(path).expect("read replay")).expect("replay format");
+    let (mut fixture, tree, urls) = jdt_fixture(&capture, cx).await;
     let sources = urls
         .iter()
         .map(|raw| {
@@ -887,20 +1340,22 @@ async fn benchmark_jdt_module_value_flow(cx: &mut TestAppContext) {
         })
         .collect::<Vec<_>>();
     let bindings = capture["bindings"].clone();
-    peer.set_request_handler::<RawDefinition, _, _>(move |params, _| {
-        let matched = bindings.as_array().expect("bindings").iter().find(|row| {
-            row["position"] == params["position"]
-                && urls
-                    .get(row["caller"].as_u64().expect("caller") as usize)
-                    .map(String::as_str)
-                    == params["textDocument"]["uri"].as_str()
-        });
-        eprintln!(
-            "JDT definition {} known={}",
-            params["position"],
-            matched.is_some()
-        );
-        let target = matched
+    fixture
+        .server
+        .set_request_handler::<RawDefinition, _, _>(move |params, _| {
+            let matched = bindings.as_array().expect("bindings").iter().find(|row| {
+                row["position"] == params["position"]
+                    && urls
+                        .get(row["caller"].as_u64().expect("caller") as usize)
+                        .map(String::as_str)
+                        == params["textDocument"]["uri"].as_str()
+            });
+            eprintln!(
+                "JDT definition {} known={}",
+                params["position"],
+                matched.is_some()
+            );
+            let target = matched
             .map(|row| {
                 json!({
                     "uri":urls.get(row["callee"].as_u64().expect("callee") as usize).expect("URI"),
@@ -908,17 +1363,15 @@ async fn benchmark_jdt_module_value_flow(cx: &mut TestAppContext) {
                 })
             })
             .unwrap_or(Value::Null);
-        async move { Ok(target) }
-    });
-    peer.receive_notification::<lsp::notification::DidOpenTextDocument>()
-        .await;
-    cx.run_until_parked();
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.run_until_parked();
-    assert!(project.read_with(cx, |project, _| matches!(
-        project.java_semantic_state(tree, None),
-        JavaSemanticState::Ready(_)
-    )));
+            async move { Ok(target) }
+        });
+    start_jdt(&mut fixture, tree, cx).await;
+    let Fixture {
+        project,
+        source,
+        _registration,
+        ..
+    } = fixture;
     project.read_with(cx, |project, cx| {
         let model = project
             .java_project(tree)
@@ -986,6 +1439,162 @@ async fn benchmark_jdt_module_value_flow(cx: &mut TestAppContext) {
     });
     project.update(cx, |project, cx| project.refresh_java_project(tree, cx));
     assert!(!cx.read(|cx| trace.current(&project, cx)));
+}
+
+#[cfg(unix)]
+#[gpui::test]
+#[ignore = "requires IntelliJ sources, captured JDT implementation responses and a Java grammar"]
+async fn benchmark_jdt_dispatch_value_flow(cx: &mut TestAppContext) {
+    use language::value_flow::{Direction, Kind};
+    let path = std::env::var_os("LUMA_DISPATCH_FIXTURE").expect("JDT implementation replay");
+    let capture: Value =
+        serde_json::from_slice(&std::fs::read(path).expect("read replay")).expect("replay format");
+    let (mut fixture, tree, urls) = jdt_fixture(&capture, cx).await;
+    let location = |row: &Value| {
+        let document = row["document"].as_u64().expect("source") as usize;
+        let range = serde_json::from_value(row["range"].clone()).expect("JDT range");
+        lsp::Location::new(
+            urls.get(document)
+                .expect("URI")
+                .parse()
+                .expect("source URI"),
+            range,
+        )
+    };
+    let declaration = location(&capture["definition"][0]);
+    let caller = urls.first().expect("caller").clone();
+    let position = capture["position"].clone();
+    let target = json!(declaration);
+    fixture
+        .server
+        .set_request_handler::<RawDefinition, _, _>(move |params, _| {
+            let at_call = params["textDocument"]["uri"] == caller && params["position"] == position;
+            let target = if at_call { target.clone() } else { Value::Null };
+            async move { Ok(target) }
+        });
+    let implementations = capture["implementations"]
+        .as_array()
+        .expect("implementations")
+        .iter()
+        .map(location)
+        .collect::<Vec<_>>();
+    assert_eq!(implementations.len(), 3);
+    let incoming = implementations
+        .iter()
+        .zip(capture["reverse"].as_array().expect("uses"))
+        .map(|(origin, refs)| {
+            (
+                origin.clone(),
+                refs.as_array()
+                    .expect("references")
+                    .iter()
+                    .map(location)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect::<Vec<_>>();
+    fixture
+        .server
+        .set_request_handler::<request::GotoImplementation, _, _>(move |params, _| {
+            let position = params.text_document_position_params;
+            assert_eq!(position.text_document.uri, declaration.uri);
+            assert_eq!(position.position, declaration.range.start);
+            let rows = implementations.clone();
+            async move { Ok(Some(lsp::GotoDefinitionResponse::Array(rows))) }
+        });
+    fixture
+        .server
+        .set_request_handler::<request::References, _, _>(move |params, _| {
+            let position = params.text_document_position;
+            let rows = incoming
+                .iter()
+                .find(|(origin, _)| {
+                    position.text_document.uri == origin.uri
+                        && position.position == origin.range.start
+                })
+                .map(|(_, rows)| rows.clone())
+                .unwrap_or_default();
+            async move { Ok(Some(rows)) }
+        });
+    start_jdt(&mut fixture, tree, cx).await;
+    check_replay_corpus(&fixture.project, cx);
+    let start = std::time::Instant::now();
+    let trace = fixture
+        .project
+        .update(cx, |owner, cx| {
+            let offset = fixture
+                .source
+                .read(cx)
+                .text()
+                .find("char c,")
+                .expect("parameter")
+                + 5;
+            owner.trace_values(
+                fixture.source.clone(),
+                fixture.source.read(cx).anchor_after(offset),
+                Direction::Sinks,
+                cx,
+            )
+        })
+        .await
+        .expect("trace");
+    let candidates = cx.read(|cx| {
+        let (flow, docs) = trace.checked(&fixture.project, cx).expect("valid dispatch");
+        let implementations = flow
+            .steps
+            .iter()
+            .filter(|step| step.kind == Kind::Parameter && step.dispatch.is_some())
+            .map(|step| {
+                let edge = step.dispatch.as_ref().expect("implementation");
+                assert_eq!(step.document, edge.implementation);
+                assert!(step.conditional);
+                let buffer = docs.get(step.document).expect("implementation");
+                assert_eq!(buffer.read(cx).text().get(step.range.clone()), Some("c"));
+                (buffer.clone(), step.range.start)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(docs.len(), 5, "{flow:?}");
+        assert_eq!(implementations.len(), 3, "{flow:?}");
+        eprintln!(
+            "JDT_DISPATCH docs={} steps={} branches={} elapsed_us={}",
+            docs.len(),
+            flow.steps.len(),
+            implementations.len(),
+            start.elapsed().as_micros()
+        );
+        implementations
+    });
+    for (candidate, offset) in candidates {
+        let reverse = fixture
+            .project
+            .update(cx, |owner, cx| {
+                owner.trace_values(
+                    candidate.clone(),
+                    candidate.read(cx).anchor_after(offset),
+                    Direction::Sources,
+                    cx,
+                )
+            })
+            .await
+            .expect("reverse");
+        cx.read(|cx| {
+            let (flow, docs) = reverse
+                .checked(&fixture.project, cx)
+                .expect("reverse current");
+            assert!(
+                flow.steps
+                    .iter()
+                    .any(|step| docs.get(step.document) == Some(&fixture.source)
+                        && step.dispatch.is_some()
+                        && step.kind == Kind::Parameter),
+                "{flow:?}"
+            );
+        });
+    }
+    fixture
+        .project
+        .update(cx, |owner, cx| owner.refresh_java_project(tree, cx));
+    assert!(!cx.read(|cx| trace.current(&fixture.project, cx)));
 }
 
 #[gpui::test]
