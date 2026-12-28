@@ -48,7 +48,7 @@ pub(crate) struct Queue {
     handle: WeakEntity<Self>,
     endpoints: HashMap<String, Endpoint>,
     jobs: Vec<Job>,
-    directory: PathBuf,
+    directory: Option<PathBuf>,
     workers: Arc<tokio::sync::Semaphore>,
     revision: u64,
     expanded: bool,
@@ -258,6 +258,11 @@ impl Job {
 
 impl Queue {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+        // An in-memory workspace must not read or write the user's local journal.
+        // Its deterministic test scheduler also cannot be woken by a Tokio worker.
+        if workspace::AppState::try_global(cx).is_some_and(|state| state.fs.is_fake()) {
+            return Self::empty(None, cx);
+        }
         Self::new_at(paths::data_dir().join("servers/transfers"), cx)
     }
 
@@ -284,6 +289,10 @@ impl Queue {
                 .log_err();
         })
         .detach();
+        Self::empty(Some(directory), cx)
+    }
+
+    fn empty(directory: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let local = Endpoint::local();
         Self {
             handle: cx.weak_entity(),
@@ -649,7 +658,7 @@ impl Queue {
             .confirmed
             .store(job.summary.bytes, Ordering::Relaxed);
         let workers = self.workers.clone();
-        let directory = job.recovery.then(|| self.directory.clone());
+        let directory = self.directory.as_ref().filter(|_| job.recovery).cloned();
         let task = Tokio::spawn(cx, async move {
             let result = async {
                 let _permit = tokio::select! {

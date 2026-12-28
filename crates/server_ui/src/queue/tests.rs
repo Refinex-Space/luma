@@ -1,6 +1,24 @@
 use super::*;
 
 #[gpui::test]
+fn fake_startup_keeps_the_local_queue_in_memory(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        let state = workspace::AppState::test(cx);
+        assert!(state.fs.is_fake());
+        workspace::AppState::set_global(state, cx);
+    });
+    // Deliberately omit a Tokio runtime. The simulated workspace has no
+    // persisted transfers, so startup must not schedule native journal I/O.
+    let queue = cx.new(Queue::new);
+    cx.run_until_parked();
+    queue.read_with(cx, |queue, _| {
+        assert!(queue.directory.is_none());
+        assert!(queue.jobs.is_empty());
+        assert!(queue.notice.is_none());
+    });
+}
+
+#[gpui::test]
 async fn queue_survives_browser_close_and_only_confirms_after_review(
     cx: &mut gpui::TestAppContext,
 ) {
