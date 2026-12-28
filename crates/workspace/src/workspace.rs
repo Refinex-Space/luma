@@ -10198,6 +10198,24 @@ struct PendingWorkspaceItems {
     restoring: Option<StopRestoringOnDrop>,
 }
 
+/// Only a measurement session installs this observer. Production builds
+/// should not need to register callbacks on the window creation path.
+#[cfg(all(feature = "startup-probe", target_os = "macos"))]
+#[derive(Clone, Default)]
+pub struct WindowOpenProbe(pub std::rc::Rc<std::cell::OnceCell<WindowOpenTiming>>);
+
+#[cfg(all(feature = "startup-probe", target_os = "macos"))]
+impl gpui::Global for WindowOpenProbe {}
+
+#[cfg(all(feature = "startup-probe", target_os = "macos"))]
+pub struct WindowOpenTiming {
+    pub id: gpui::WindowId,
+    pub requested: std::time::Instant,
+    pub scheduled: Option<std::time::Instant>,
+    pub ready: std::time::Instant,
+    pub root: std::time::Instant,
+}
+
 async fn open_workspace_window(
     options: WindowOptions,
     build_workspace: impl FnOnce(&mut Window, &mut Context<Workspace>) -> Workspace + 'static,
@@ -10209,11 +10227,17 @@ async fn open_workspace_window(
     Entity<Workspace>,
     PendingWorkspaceItems,
 )> {
+    #[cfg(all(feature = "startup-probe", target_os = "macos"))]
+    let probe = cx
+        .update(|cx| cx.try_global::<WindowOpenProbe>().cloned())
+        .map(|probe| (probe, std::time::Instant::now()));
     let initialized = Rc::new(Cell::new(None));
     let window = cx
         .open_window(options, {
             let initialized = initialized.clone();
             move |window, cx| {
+                #[cfg(all(feature = "startup-probe", target_os = "macos"))]
+                let ready = std::time::Instant::now();
                 let workspace = cx.new(|cx| build_workspace(window, cx));
                 // The window can be saved or closed as soon as GPUI publishes it, before
                 // this task resumes. Install the restore state while building the window.
@@ -10221,7 +10245,31 @@ async fn open_workspace_window(
                     PendingWorkspaceItems::new(workspace, serialized_workspace, project_paths)
                 });
                 initialized.set(Some((workspace.clone(), opening_items)));
-                cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
+                let view = cx.new(|cx| MultiWorkspace::new(workspace, window, cx));
+                #[cfg(all(feature = "startup-probe", target_os = "macos"))]
+                if let Some((probe, requested)) = probe {
+                    let root = std::time::Instant::now();
+                    let scheduled = gpui::profiler::get_current_thread_timings(
+                        gpui::TasksIncluded::CompletedAndRunning,
+                    )
+                    .timings
+                    .last()
+                    .filter(|task| {
+                        task.location.file().ends_with("gpui/src/app.rs")
+                            && task.spawned.0 >= requested
+                            && task.start <= ready
+                            && task.start >= task.spawned.0
+                    })
+                    .map(|task| task.start);
+                    probe.0.get_or_init(|| WindowOpenTiming {
+                        id: window.window_handle().window_id(),
+                        requested,
+                        scheduled,
+                        ready,
+                        root,
+                    });
+                }
+                view
             }
         })
         .await?;

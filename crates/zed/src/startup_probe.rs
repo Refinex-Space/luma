@@ -41,6 +41,80 @@ fn temporary(path: &Path) -> bool {
     path.starts_with("/private/tmp") || path.starts_with("/private/var/folders")
 }
 
+struct FirstDraw {
+    collector: gpui::profiler::FrameTimingCollector,
+    restore: bool,
+    window: workspace::WindowOpenProbe,
+}
+
+impl FirstDraw {
+    fn start(cx: &mut App) -> Self {
+        let window = workspace::WindowOpenProbe::default();
+        cx.set_global(window.clone());
+        let restore = gpui::profiler::set_trace_enabled(true);
+        Self {
+            window,
+            restore,
+            collector: gpui::profiler::FrameTimingCollector::new(),
+        }
+    }
+
+    fn finish(mut self, id: gpui::WindowId, observed: std::time::Instant) -> Result<Value> {
+        let startup = *STARTUP_TIME.get().context("missing start")?;
+        let timing = self.window.0.get().context("missing root construction")?;
+        ensure!(timing.id == id, "unexpected foreground window");
+        let draw = self
+            .collector
+            .collect_unseen()
+            .into_iter()
+            .find_map(|event| {
+                if let gpui::profiler::FrameEvent::Draw(draw) = event
+                    && draw.window_id == id
+                {
+                    Some(draw)
+                } else {
+                    None
+                }
+            })
+            .context("first window did not draw")?;
+        ensure!(
+            [
+                startup,
+                timing.requested,
+                timing.ready,
+                timing.root,
+                draw.draw_start,
+                draw.draw_end,
+                observed
+            ]
+            .is_sorted(),
+            "out-of-order window measurements"
+        );
+        let elapsed = |at: std::time::Instant| at.duration_since(startup).as_secs_f64() * 1000.;
+        let ms = |value: Duration| value.as_secs_f64() * 1000.;
+        Ok(json!({
+            "requested":elapsed(timing.requested),
+            "scheduled":timing.scheduled.map(elapsed),
+            "ready":elapsed(timing.ready),
+            "root":elapsed(timing.root),
+            "draw_start":elapsed(draw.draw_start),
+            "draw_end":elapsed(draw.draw_end),
+            "observed":elapsed(observed),
+            "layout_request":ms(draw.phases.request_layout),
+            "prepaint":ms(draw.phases.prepaint),
+            "paint":ms(draw.phases.paint)
+        }))
+    }
+}
+
+impl Drop for FirstDraw {
+    fn drop(&mut self) {
+        if self.restore {
+            gpui::profiler::set_trace_enabled(false);
+        }
+    }
+}
+
 impl Probe {
     pub(super) fn from_args(args: &Args) -> Result<Option<Self>> {
         let Some(settle_ms) = args.startup_probe else {
@@ -142,15 +216,20 @@ impl Probe {
 
         // GPUI's open_window_sync draws its initial scene before delivering the
         // MultiWorkspace creation effect. Hidden windows do not promise a display tick.
-        let drawn = Rc::new(Cell::new(false));
+        let drawn = Rc::new(Cell::new(None));
         let _first_scene = cx.update(|cx| {
             let drawn = drawn.clone();
             cx.observe_new::<MultiWorkspace>(move |_, window, _| {
-                if window.is_some()
-                    && !drawn.replace(true)
-                    && let Err(error) = mark("first_scene")
+                if let Some(window) = window
+                    && drawn.get().is_none()
                 {
-                    fail(error);
+                    drawn.set(Some((
+                        window.window_handle().window_id(),
+                        std::time::Instant::now(),
+                    )));
+                    if let Err(error) = mark("first_scene") {
+                        fail(error);
+                    }
                 }
             })
         });
@@ -168,6 +247,7 @@ impl Probe {
 
         // open_paths also activates its returned window. Add with no target
         // constructs the same local project without ever ordering the window front.
+        let first_draw = cx.update(FirstDraw::start);
         let opened = cx
             .update(|cx| {
                 Workspace::new_local(
@@ -182,7 +262,12 @@ impl Probe {
             })
             .await
             .context("could not open the local workspace")?;
-        ensure!(drawn.get(), "missing initial workspace scene");
+        let (id, observed_at) = drawn.get().context("missing initial workspace scene")?;
+        ensure!(
+            id == gpui::AnyWindowHandle::from(opened.window).window_id(),
+            "mismatched initial window"
+        );
+        let window_timing = first_draw.finish(id, observed_at)?;
         for item in opened.opened_items.into_iter().flatten() {
             item.context("could not open the requested document")?;
         }
@@ -295,7 +380,7 @@ impl Probe {
         });
         ensure!(files > 0, "no project files were scanned");
         report(
-            json!({"ok": true, "visible_files": files, "indexed_files": progress.parsed + progress.reused, "skipped":progress.skipped, "declarations":progress.declarations, "restricted": true, "hidden": true}),
+            json!({"ok": true, "window_timing":window_timing,"visible_files": files, "indexed_files": progress.parsed + progress.reused, "skipped":progress.skipped, "declarations":progress.declarations, "restricted": true, "hidden": true}),
         )
     }
 }

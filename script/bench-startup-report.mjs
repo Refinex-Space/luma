@@ -6,6 +6,31 @@ import { readFileSync } from "node:fs";
 const phases = ["preflight", "desktop_initialized", "first_scene", "document_opened",
     "editor_ready", "scan_observed", "index_complete", "settled"];
 
+function windowMetrics(row, collect) {
+    const event = row.window_timing;
+    if (event === undefined) return;
+    const { requested, scheduled, ready, root, draw_start, draw_end, observed, layout_request, prepaint, paint } = event;
+    const order = [row.samples.desktop_initialized.main_ms, requested, ready, root, draw_start,
+        draw_end, observed, row.samples.first_scene.main_ms];
+    assert(order.every((value, index) => Number.isFinite(value) && (!index || value >= order[index - 1])),
+        "Window construction and first draw must belong to the same startup");
+    assert(draw_end > draw_start && layout_request + prepaint + paint <= draw_end - draw_start + 0.001,
+        "Invalid first draw duration");
+    collect("prepareMs", requested - order[0]);
+    collect("windowReadyMs", ready - requested);
+    if (scheduled !== null) {
+        assert(Number.isFinite(scheduled) && scheduled >= requested && scheduled <= ready);
+        collect("queueMs", scheduled - requested);
+        collect("windowConstructionMs", ready - scheduled);
+    }
+    collect("rootViewMs", root - ready);
+    collect("drawMs", draw_end - draw_start);
+    collect("layoutRequestMs", layout_request);
+    collect("prepaintMs", prepaint);
+    collect("paintMs", paint);
+    collect("postDrawMs", observed - draw_end);
+}
+
 function load(file) {
     const [input, ...runs] = readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
     const { group, summary, ...environment } = runs.pop();
@@ -47,6 +72,7 @@ function load(file) {
         // generally differs from the difference of two medians.
         collect("entryMs", samples.preflight.spawn_ms - samples.preflight.main_ms);
         collect("initializeMs", samples.desktop_initialized.main_ms);
+        windowMetrics(row, collect);
         collect("windowMs", samples.first_scene.main_ms - samples.desktop_initialized.main_ms);
         collect("firstSceneMs", samples.first_scene.main_ms);
         collect("openMs", samples.document_opened.main_ms - samples.first_scene.main_ms);
@@ -58,6 +84,9 @@ function load(file) {
         collect("idleMiB", samples.settled.rss_bytes / 2 ** 20);
         collect("peakMiB", samples.settled.peak_rss_bytes / 2 ** 20);
         assert(samples.settled.main_ms - samples.index_complete.main_ms + 2 >= environment.settleMs);
+    }
+    for (const [name, values] of Object.entries(series)) {
+        assert.equal(values.length, runs.length, "Missing sample for " + name);
     }
     return { fixture: { input, environment, indexed_files, declarations }, series };
 }
@@ -73,6 +102,7 @@ const files = process.argv.slice(2);
 assert.equal(files.length, 2, "Pass the before and after desktop JSONL files");
 const [before, after] = files.map(load);
 assert.deepEqual(after.fixture, before.fixture, "Inputs, settings or indexed results differ");
+assert.deepEqual(Object.keys(after.series), Object.keys(before.series), "Different measurement protocols");
 const metrics = {};
 for (const [name, values] of Object.entries(before.series)) {
     const baseline = stats(values);
