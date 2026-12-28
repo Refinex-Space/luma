@@ -1,0 +1,245 @@
+use super::{
+    Binding, BufferSnapshot, Calls, Direction, Flow, Frame, Query, State, Trace,
+    calls::{self, Method, Position},
+    children, function, identifier_text,
+};
+use crate::HighlightSource;
+use anyhow::{Context as _, Result, ensure};
+use std::{collections::BTreeMap, ops::Range};
+use tree_sitter::{Node, Tree};
+
+enum Syntax<'a> {
+    Current(Node<'a>),
+    Parsed(Tree),
+}
+
+impl<'a> Syntax<'a> {
+    fn from_snapshot(snapshot: &'a BufferSnapshot) -> Result<Self> {
+        let language = snapshot.language().context("No data flow language")?;
+        let grammar = language.grammar().context("Missing data flow grammar")?;
+        // Interpolation adjusts offsets while leaving the previous syntax in place.
+        if let Some(layer) = snapshot.syntax_layers().next()
+            && layer.depth == 0
+            && layer.language.id() == language.id()
+            && !layer.node().has_changes()
+            && layer.node().end_byte() == snapshot.len()
+        {
+            return Ok(Self::Current(layer.node()));
+        }
+        Ok(Self::Parsed(snapshot.as_rope().parse(grammar)?))
+    }
+
+    fn root(&self) -> Node<'_> {
+        match self {
+            Self::Current(root) => *root,
+            Self::Parsed(tree) => tree.root_node(),
+        }
+    }
+
+    fn identifier(&self, range: &Range<usize>) -> Option<Node<'_>> {
+        let root = self.root();
+        if range.is_empty() || range.end > root.end_byte() {
+            return None;
+        }
+        let node = root.named_descendant_for_byte_range(range.start, range.end)?;
+        (node.kind() == "identifier" && node.byte_range() == *range).then_some(node)
+    }
+}
+
+fn enclosing_method(mut node: Node<'_>) -> Option<Node<'_>> {
+    while !function(node) {
+        node = node.parent()?;
+    }
+    Some(node)
+}
+
+/// Document zero owns the selected byte offset. Reuse the document order when
+/// adding resolved calls and deduplicate lookups across rounds in the project.
+pub fn trace_linked(
+    documents: &[BufferSnapshot],
+    offset: usize,
+    direction: Direction,
+    bindings: &[Binding],
+) -> Result<(Trace, Vec<Query>)> {
+    let source = documents.first().context("Missing data flow document")?;
+    let name = source.language().context("No data flow language")?.name();
+    let typescript = matches!(name.as_ref(), "TypeScript" | "TSX");
+    ensure!(
+        typescript || matches!(name.as_ref(), "Rust" | "Java"),
+        "Unsupported data flow language"
+    );
+    ensure!(
+        offset <= source.len() && source.clip_offset(offset, text::Bias::Left) == offset,
+        "Invalid data flow position"
+    );
+    let root = Syntax::from_snapshot(source)?;
+    let mut trees = BTreeMap::new();
+    let mut calls = Calls::default();
+    // Never infer uniqueness from the first N of a longer list of definitions.
+    if bindings.len() <= calls::MAX_SITES {
+        for document in bindings
+            .iter()
+            .flat_map(|binding| [binding.caller, binding.callee])
+        {
+            if document != 0
+                && let Some(snapshot) = documents.get(document)
+                && let Some(language) = snapshot.language()
+                && (language.name() == name
+                    || typescript && matches!(language.name().as_ref(), "TypeScript" | "TSX"))
+            {
+                trees
+                    .entry(document)
+                    .or_insert_with(|| Syntax::from_snapshot(snapshot).ok());
+            }
+        }
+    } else {
+        calls.truncated = true;
+    }
+    let method = enclosing_method(
+        root.root()
+            .named_descendant_for_byte_range(offset, offset)
+            .context("Select a local variable or parameter")?,
+    )
+    .context("No enclosing method")?;
+    ensure!(!method.has_error(), "Incomplete method syntax");
+    ensure!(
+        method.child_by_field_name("body").is_some(),
+        "Missing method body"
+    );
+    if !calls.truncated {
+        let mut unique = BTreeMap::new();
+        for binding in bindings {
+            let key = Position::new(binding.caller, binding.reference.clone());
+            let candidate = unique.entry(key).or_insert(Some(binding));
+            if *candidate != Some(binding) {
+                *candidate = None;
+            }
+        }
+        let syntax = |document| {
+            if document == 0 {
+                Some(&root)
+            } else {
+                trees.get(&document).and_then(Option::as_ref)
+            }
+        };
+        for (key, candidate) in unique {
+            let pair = candidate.and_then(|binding| {
+                resolve(
+                    binding,
+                    documents,
+                    syntax(binding.caller)?,
+                    syntax(binding.callee)?,
+                )
+            });
+            if let Some((caller, callee)) = pair {
+                calls.link(key, caller, callee);
+            } else {
+                calls.reject(key);
+            }
+        }
+    }
+    let mut flow = Flow {
+        document: 0,
+        source,
+        queries: BTreeMap::new(),
+        rust: name.as_ref() == "Rust",
+        typescript,
+        state: State::default(),
+        vertices: Vec::new(),
+        edges: 0,
+        owner: None,
+        frame: Frame::default(),
+        calls,
+        sites: Vec::new(),
+        truncated: false,
+    };
+    flow.build(method, documents);
+    if flow.vertices.is_empty() && flow.truncated {
+        return Ok((
+            Trace {
+                steps: Vec::new(),
+                incomplete: true,
+            },
+            Vec::new(),
+        ));
+    }
+    flow.follow(offset, direction)
+}
+
+fn resolve<'a>(
+    binding: &Binding,
+    documents: &[BufferSnapshot],
+    caller: &'a Syntax<'_>,
+    callee: &'a Syntax<'_>,
+) -> Option<(Method<'a>, Method<'a>)> {
+    let reference = caller.identifier(&binding.reference)?;
+    let declaration = callee.identifier(&binding.declaration)?;
+    let mut call = reference.parent()?;
+    if call.kind() == "scoped_identifier" {
+        call = call.parent()?;
+    }
+    let caller = enclosing_method(call)?;
+    let callee = declaration.parent()?;
+    if caller.has_error()
+        || callee.has_error()
+        || caller.descendant_count() > calls::MAX_NODES
+        || callee.descendant_count() > calls::MAX_NODES
+        || calls::direct_reference(call) != Some(reference)
+        || callee.child_by_field_name("name") != Some(declaration)
+        || calls::direct_arity(callee)? != children(call.child_by_field_name("arguments")?).count()
+    {
+        return None;
+    }
+
+    let caller_source = documents.get(binding.caller)?;
+    let callee_source = documents.get(binding.callee)?;
+    let name = identifier_text(caller_source, reference);
+    let target = identifier_text(callee_source, declaration);
+    if name != target
+        && !(callee.kind() == "function_declaration"
+            && imported_alias(caller_source, caller, &name, &target))
+    {
+        return None;
+    }
+    if let Some(object) = call.child_by_field_name("object") {
+        let class = callee.parent()?.parent()?.child_by_field_name("name")?;
+        if identifier_text(caller_source, object) != identifier_text(callee_source, class) {
+            return None;
+        }
+    }
+    Some((
+        Method {
+            document: binding.caller,
+            node: caller,
+        },
+        Method {
+            document: binding.callee,
+            node: callee,
+        },
+    ))
+}
+
+fn imported_alias(
+    source: &BufferSnapshot,
+    mut caller: Node<'_>,
+    alias: &str,
+    target: &str,
+) -> bool {
+    while let Some(parent) = caller.parent() {
+        caller = parent;
+    }
+    caller.descendant_count() <= calls::MAX_NODES * 4
+        && children(caller)
+            .filter(|statement| statement.kind() == "import_statement")
+            .any(|statement| {
+                calls::walk(statement).any(|(node, _)| {
+                    node.kind() == "import_specifier"
+                        && node
+                            .child_by_field_name("alias")
+                            .is_some_and(|local| identifier_text(source, local) == alias)
+                        && node
+                            .child_by_field_name("name")
+                            .is_some_and(|name| identifier_text(source, name) == target)
+                })
+            })
+}

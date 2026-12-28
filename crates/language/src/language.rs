@@ -23,6 +23,7 @@ mod syntax_map;
 mod task_context;
 mod text_diff;
 mod toolchain;
+pub mod value_flow;
 
 #[cfg(test)]
 pub mod buffer_tests;
