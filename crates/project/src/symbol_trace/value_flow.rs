@@ -4,7 +4,7 @@ use super::*;
 use crate::lsp_store::OpenLspBufferHandle;
 use language::{
     BufferSnapshot, ToOffset as _,
-    value_flow::{self as graph, Binding, Direction, Dispatch, Query, Trace},
+    value_flow::{self as graph, Binding, Direction, Dispatch, IncompleteReason, Query, Trace},
 };
 use std::ops::Range;
 use util::ResultExt as _;
@@ -65,7 +65,7 @@ struct Scan {
     visited: Vec<Query>,
     requests: usize,
     bytes: usize,
-    incomplete: bool,
+    reasons: BTreeSet<IncompleteReason>,
 }
 
 impl ValueTrace {
@@ -110,6 +110,7 @@ impl Project {
             return Task::ready(Err(anyhow::anyhow!(stale())));
         }
         let offset = anchor.to_offset(&snapshot);
+        let oversized = snapshot.len() > BYTES;
         let Some((mut access, routing)) = Access::capture(self, &root, cx) else {
             return Task::ready(Err(anyhow::anyhow!(restricted())));
         };
@@ -125,6 +126,9 @@ impl Project {
                     }
                 })
                 .await?;
+            if oversized && trace.incomplete {
+                trace.extend_reasons([IncompleteReason::ByteLimit]);
+            }
             let mut buffers = vec![buffer];
             let mut registrations = None;
             if let Some(mut scan) = routing
@@ -150,6 +154,11 @@ impl Project {
                             scan.bindings.len() + scan.dispatches.len() + scan.type_bindings.len();
                         for query in pending.drain(..) {
                             if !scan.visited.contains(&query) {
+                                // Reaching the exact limit is valid if this round needs no more evidence.
+                                if scan.requests >= REQUESTS {
+                                    scan.reasons.insert(IncompleteReason::RequestLimit);
+                                    break;
+                                }
                                 scan.visited.push(query.clone());
                                 scan.extend(
                                     query,
@@ -161,10 +170,6 @@ impl Project {
                                     cx,
                                 )
                                 .await?;
-                            }
-                            if scan.requests >= REQUESTS {
-                                scan.incomplete = true;
-                                break;
                             }
                         }
                         if scan.bindings.len() + scan.dispatches.len() + scan.type_bindings.len()
@@ -199,7 +204,7 @@ impl Project {
                         }
                     }
                     if pending.iter().any(|query| !scan.visited.contains(query)) {
-                        scan.incomplete = true;
+                        scan.reasons.insert(IncompleteReason::TraversalLimit);
                     }
                     anyhow::Ok(())
                 };
@@ -209,7 +214,10 @@ impl Project {
                     result = extension.fuse() => {result?; false},
                 };
                 drop(read_only);
-                trace.incomplete |= timed_out || scan.incomplete;
+                if timed_out {
+                    scan.reasons.insert(IncompleteReason::Timeout);
+                }
+                trace.extend_reasons(scan.reasons);
                 if !scan.registrations.is_empty() {
                     // A caller may keep a stale trace for display. Release just
                     // this scan's leases as soon as any input becomes invalid,
@@ -349,7 +357,7 @@ impl Access {
                 visited: Vec::new(),
                 requests: 0,
                 bytes,
-                incomplete: false,
+                reasons: BTreeSet::new(),
             })
         });
         let (active, revoked) = async_channel::bounded(1);
@@ -450,7 +458,7 @@ impl Scan {
         cx: &mut AsyncApp,
     ) -> Result<Vec<Value>> {
         if self.requests >= REQUESTS {
-            self.incomplete = true;
+            self.reasons.insert(IncompleteReason::RequestLimit);
             return Ok(Vec::new());
         }
         let Some(request) = cx.update(|cx| {
@@ -484,14 +492,14 @@ impl Scan {
             let position = point_to_lsp(range.start.to_point_utf16(buffer.read(cx)));
             Some(wire::query(kind, &server, &uri, position))
         }) else {
-            self.incomplete = true;
+            self.reasons.insert(IncompleteReason::ServiceUnavailable);
             return Ok(Vec::new());
         };
         self.requests += 1;
         let reply = request.await;
         ensure!(cx.update(|cx| access.current(project, cx)), "{}", stale());
         let Reply::Language(_, Ok(payload)) = reply else {
-            self.incomplete = true;
+            self.reasons.insert(IncompleteReason::ServiceUnavailable);
             return Ok(Vec::new());
         };
         let mut rows = match payload {
@@ -502,10 +510,14 @@ impl Scan {
         // A filtered second location must never turn an ambiguous result into
         // proof of a single definition.
         if kind == OriginKind::Definition && rows.len() != 1 {
-            self.incomplete = true;
+            self.reasons.insert(if rows.is_empty() {
+                IncompleteReason::UnresolvedCall
+            } else {
+                IncompleteReason::AmbiguousDefinition
+            });
             rows.clear();
         } else if rows.len() > REQUESTS {
-            self.incomplete = true;
+            self.reasons.insert(IncompleteReason::RequestLimit);
             rows.truncate(REQUESTS);
         }
         Ok(rows)
@@ -568,7 +580,7 @@ impl Scan {
             .await?;
         for row in targets {
             let Some((target, selection)) = wire::Target::parse(&row, &self.collection.tree) else {
-                self.incomplete = true;
+                self.reasons.insert(IncompleteReason::UnresolvedCall);
                 continue;
             };
             // Static calls in the current document already use the local index.
@@ -580,7 +592,7 @@ impl Scan {
                 .endpoint(&anchor, target, selection, edge, session, cx)
                 .await
             else {
-                self.incomplete = true;
+                self.reasons.insert(IncompleteReason::UnresolvedCall);
                 continue;
             };
             let (caller, declaration) = if incoming {
@@ -600,7 +612,7 @@ impl Scan {
                         )
                         .await
                     else {
-                        self.incomplete = true;
+                        self.reasons.insert(IncompleteReason::UnresolvedCall);
                         continue;
                     };
                     endpoint.range = reference;
@@ -619,7 +631,7 @@ impl Scan {
                     .first()
                     .and_then(|row| wire::Target::parse(row, &self.collection.tree))
                 else {
-                    self.incomplete = true;
+                    self.reasons.insert(IncompleteReason::UnresolvedCall);
                     continue;
                 };
                 // A static reference must resolve to the exact starting method.
@@ -630,7 +642,7 @@ impl Scan {
                         .endpoint(&endpoint, destination, span, Edge::Outgoing, session, cx)
                         .await
                     else {
-                        self.incomplete = true;
+                        self.reasons.insert(IncompleteReason::UnresolvedCall);
                         continue;
                     };
                     declaration
@@ -640,7 +652,7 @@ impl Scan {
                 {
                     anchor.clone()
                 } else {
-                    self.incomplete = true;
+                    self.reasons.insert(IncompleteReason::UnresolvedCall);
                     continue;
                 };
                 (endpoint, declaration)
@@ -704,7 +716,7 @@ impl Scan {
                 if let Some(target) = wire::Target::parse(&row, &self.collection.tree) {
                     targets.push(target);
                 } else {
-                    self.incomplete = true;
+                    self.reasons.insert(IncompleteReason::UnresolvedCall);
                 }
             }
             self.implementations.insert(key, targets.clone());
@@ -720,7 +732,7 @@ impl Scan {
                 .endpoint(caller, path, selection, Edge::Outgoing, session, cx)
                 .await
             else {
-                self.incomplete = true;
+                self.reasons.insert(IncompleteReason::UnresolvedCall);
                 continue;
             };
             if required.is_some_and(|required| required.range != target.range) {
@@ -733,14 +745,16 @@ impl Scan {
             };
             if !self.dispatches.contains(&candidate) {
                 if !self.prove_dispatch(caller, &candidate, session, cx).await? {
-                    self.incomplete = true;
+                    self.reasons.insert(IncompleteReason::UnverifiedType);
                     continue;
                 }
                 self.dispatches.push(candidate);
             }
             matched = true;
         }
-        self.incomplete |= !matched;
+        if !matched {
+            self.reasons.insert(IncompleteReason::OpenDispatch);
+        }
         Ok(())
     }
 
@@ -793,6 +807,8 @@ impl Scan {
                     ))
                 });
                 if visible != Some(true) {
+                    self.reasons
+                        .insert(IncompleteReason::InaccessibleDeclaration);
                     return Ok(false);
                 }
             }
@@ -811,6 +827,7 @@ impl Scan {
                     continue;
                 }
                 if visited.len() > REQUESTS {
+                    self.reasons.insert(IncompleteReason::RequestLimit);
                     return Ok(false);
                 }
                 let source = session.buffers.get(document).cloned().context(stale())?;
@@ -873,6 +890,7 @@ impl Scan {
                 return Ok(false);
             }
         }
+        self.reasons.insert(IncompleteReason::TraversalLimit);
         Ok(false)
     }
 
@@ -896,16 +914,23 @@ impl Scan {
                 |from| owner.value_call_visible(from, callee, session.access.guard.source.java, cx);
             visible(caller) && observer.is_none_or(visible)
         }) {
+            self.reasons
+                .insert(IncompleteReason::InaccessibleDeclaration);
             return None;
         }
         let permit = if matches!(caller.path.extension(), Some("rs" | "ts" | "tsx")) {
             // Resolve only the directory metadata until the package edge is
             // proven. Never register the target first and filter it afterwards.
-            self.snapshot_for(&target, session.access, session.project, cx)
-                .await?;
-            if !session.project.read_with(cx, |owner, cx| {
-                can_inspect_source(owner, &target, false, cx)
-            }) {
+            if self
+                .snapshot_for(&target, session.access, session.project, cx)
+                .await
+                .is_none()
+                || !session.project.read_with(cx, |owner, cx| {
+                    can_inspect_source(owner, &target, false, cx)
+                })
+            {
+                self.reasons
+                    .insert(IncompleteReason::InaccessibleDeclaration);
                 return None;
             }
             let permit = self.catalog.permit(caller, callee, session, cx).await?;
@@ -1021,15 +1046,18 @@ impl Scan {
             }
             return Some((index, start..end));
         }
-        if self.collection.visited.len() >= DOCUMENTS - 1
-            || !self.collection.visited.insert(path.clone())
-        {
+        if self.collection.visited.len() >= DOCUMENTS - 1 {
+            self.reasons.insert(IncompleteReason::DocumentLimit);
+            return None;
+        }
+        if !self.collection.visited.insert(path.clone()) {
             return None;
         }
         let tree = self.snapshot_for(path, access, project, cx).await?;
         let remaining = BYTES.saturating_sub(self.bytes);
         let size = usize::try_from(tree.entry_for_path(&path.path)?.size).ok()?;
         if size > remaining {
+            self.reasons.insert(IncompleteReason::ByteLimit);
             return None;
         }
         // An incoming reference can fail the import check only after the
@@ -1043,6 +1071,7 @@ impl Scan {
         let buffer = &document.buffer;
         let length = buffer.read_with(cx, |buffer, _| buffer.len());
         if length > remaining {
+            self.reasons.insert(IncompleteReason::ByteLimit);
             self.bytes = BYTES;
             return None;
         }

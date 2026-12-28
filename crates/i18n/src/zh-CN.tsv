@@ -8383,3 +8383,17 @@ Indirect caller	间接调用
 Callee	被调用方法
 Source set	源集
 Test code calls this method. Confirm the test before running.	调用来自测试源码，运行前需确认测试方法。
+Value analysis timed out	值流分析超时
+Language server request limit reached	已达到语言服务请求上限
+Document limit reached	已达到分析文件数上限
+Source size limit reached	已达到源码大小上限
+Analysis depth or complexity limit reached	已达到分析深度或复杂度上限
+Inheritance cycle detected	检测到循环继承
+More than one declaration matches	有多个匹配的声明
+Declaration outside the available scope	声明超出可访问范围
+Conflicting type arguments	类型实参冲突
+Type compatibility could not be verified	无法确认类型兼容性
+Language service unavailable	语言服务不可用
+Not all implementations could be resolved	部分实现无法解析
+Call target could not be resolved	无法解析调用目标
+Value crosses an unresolved boundary	值流经过无法解析的边界

@@ -1,11 +1,11 @@
 #![cfg(unix)]
 
-use super::{check_replay_corpus, jdt_fixture, start_jdt};
+use super::{Fixture, OpenLspBufferHandle, check_replay_corpus, jdt_fixture, start_jdt};
 use crate::java_project::source::checked_offset;
 use gpui::{App, Entity, TestAppContext};
 use language::{
     Buffer, ToPointUtf16 as _, point_to_lsp,
-    value_flow::{Direction, Kind, Trace},
+    value_flow::{Direction, IncompleteReason, Kind, Trace},
 };
 use lsp::request::{self, Request as _};
 use parking_lot::Mutex;
@@ -161,6 +161,30 @@ fn replay<R: request::Request + 'static>(
     });
 }
 
+async fn replay_origin(
+    fixture: &Fixture,
+    urls: &[String],
+    document: usize,
+    cx: &mut TestAppContext,
+) -> (Entity<Buffer>, Option<OpenLspBufferHandle>) {
+    if document == 0 {
+        return (fixture.source.clone(), None);
+    }
+    let uri = urls.get(document).expect("implementation URI");
+    let path = url::Url::parse(uri)
+        .expect("local URI")
+        .to_file_path()
+        .expect("file");
+    let (buffer, registration) = fixture
+        .project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path, cx)
+        })
+        .await
+        .expect("open implementation");
+    (buffer, Some(registration))
+}
+
 #[gpui::test]
 #[ignore = "requires IntelliJ sources, captured JDT type and method queries and a Java grammar"]
 async fn benchmark_jdt_hierarchy_value_flow(cx: &mut TestAppContext) {
@@ -230,23 +254,7 @@ async fn benchmark_jdt_hierarchy_value_flow(cx: &mut TestAppContext) {
                 .map(|method| (Direction::Sources, method.parameter, method.selector)),
         );
     for (direction, selection, selector) in selections {
-        let (origin, _registration) = if direction == Direction::Sinks {
-            (fixture.source.clone(), None)
-        } else {
-            let uri = urls.get(selection.document).expect("implementation URI");
-            let path = url::Url::parse(uri)
-                .expect("local URI")
-                .to_file_path()
-                .expect("file");
-            let (buffer, registration) = fixture
-                .project
-                .update(cx, |project, cx| {
-                    project.open_local_buffer_with_lsp(path, cx)
-                })
-                .await
-                .expect("open implementation");
-            (buffer, Some(registration))
-        };
+        let (origin, _registration) = replay_origin(&fixture, &urls, selection.document, cx).await;
         cx.run_until_parked();
         requested.lock().clear();
         let start = Instant::now();
@@ -390,7 +398,7 @@ async fn remove_edge_and_replay(from: &str, to: &str, cx: &mut TestAppContext) {
     let before = entries.len();
     entries.retain(|entry| entry["path"] != to);
     assert_eq!(entries.len() + 1, before);
-    let (mut fixture, tree, _) = jdt_fixture(&capture, cx).await;
+    let (mut fixture, tree, urls) = jdt_fixture(&capture, cx).await;
     let queries = capture["queries"].as_array().expect("JDT requests");
     let requested = Arc::new(Mutex::new(Vec::new()));
     replay::<request::GotoDefinition>(&fixture.server, queries, &requested);
@@ -398,46 +406,68 @@ async fn remove_edge_and_replay(from: &str, to: &str, cx: &mut TestAppContext) {
     replay::<request::References>(&fixture.server, queries, &requested);
     start_jdt(&mut fixture, tree, cx).await;
     let sample = Sample::deserialize(&capture).expect("sample");
-    let site = sample.sites.calls.first().expect("call").argument;
-    let result = fixture
-        .project
-        .update(cx, |project, cx| {
-            let source = fixture.source.read(cx);
-            let offset =
-                checked_offset(source.as_rope(), site.range.start).expect("original argument");
-            project.trace_values(
-                fixture.source.clone(),
-                source.anchor_after(offset),
-                Direction::Sinks,
-                cx,
-            )
-        })
-        .await
-        .expect("checked result");
-    assert!(requested.lock().iter().any(|index| {
-        queries
-            .get(*index)
-            .is_some_and(|row| row["role"] == "parent")
-    }));
-    cx.read(|cx| {
-        let (flow, docs) = result.checked(&fixture.project, cx).expect("current");
-        assert!(flow.incomplete);
-        assert!(
-            !flow.steps.iter().any(|step| step.dispatch.is_some()),
-            "{flow:?}"
-        );
-        if from == "/lang-impl/" {
-            assert!(docs.iter().all(|buffer| {
-                !buffer
-                    .read(cx)
-                    .file()
-                    .expect("file")
-                    .path()
-                    .as_unix_str()
-                    .starts_with("projectModel-api/")
+    let call = sample.sites.calls.first().expect("call");
+    let [_, first, second] = sample.sites.methods.as_slice() else {
+        panic!("expected the declaration and two implementations")
+    };
+    for (direction, selection, selector) in [
+        (Direction::Sinks, call.argument, call.selector),
+        (Direction::Sources, first.parameter, first.selector),
+        (Direction::Sources, second.parameter, second.selector),
+    ] {
+        let (origin, _registration) = replay_origin(&fixture, &urls, selection.document, cx).await;
+        cx.run_until_parked();
+        requested.lock().clear();
+        let result = fixture
+            .project
+            .update(cx, |project, cx| {
+                let source = origin.read(cx);
+                let offset = checked_offset(source.as_rope(), selection.range.start)
+                    .expect("original selection");
+                project.trace_values(origin.clone(), source.anchor_after(offset), direction, cx)
+            })
+            .await
+            .expect("checked result");
+        let requests = requested.lock();
+        assert!(requests.iter().any(|index| {
+            queries
+                .get(*index)
+                .is_some_and(|row| row["role"] == "parent")
+        }));
+        if direction == Direction::Sources {
+            assert!(requests.iter().any(|index| {
+                queries.get(*index).is_some_and(|row| {
+                    row["method"] == request::References::METHOD
+                        && row["document"] == selector.document
+                        && row["position"] == serde_json::json!(selector.range.start)
+                })
             }));
         }
-    });
+        cx.read(|cx| {
+            let (flow, docs) = result.checked(&fixture.project, cx).expect("current");
+            assert!(flow.incomplete);
+            assert!(
+                flow.reasons()
+                    .contains(&IncompleteReason::InaccessibleDeclaration),
+                "{direction:?} {selector:?} {flow:?}"
+            );
+            assert!(
+                !flow.steps.iter().any(|step| step.dispatch.is_some()),
+                "{flow:?}"
+            );
+            if from == "/lang-impl/" {
+                assert!(docs.iter().all(|buffer| {
+                    !buffer
+                        .read(cx)
+                        .file()
+                        .expect("file")
+                        .path()
+                        .as_unix_str()
+                        .starts_with("projectModel-api/")
+                }));
+            }
+        });
+    }
 }
 
 #[gpui::test]
@@ -488,6 +518,29 @@ async fn direct_dispatch_requires_the_implementation_to_see_the_declaration(
     let position = capture["position"].clone();
     let target = location(&capture["implementations"][0]);
     assert!(target.uri.as_str().contains("/isolated/"));
+    let reverse = capture["reverse"][0]
+        .as_array()
+        .expect("recorded references")
+        .iter()
+        .map(location)
+        .collect::<Vec<_>>();
+    assert!(!reverse.is_empty());
+    fixture
+        .server
+        .set_request_handler::<request::References, _, _>({
+            let target = target.clone();
+            move |params, _| {
+                let origin = params.text_document_position;
+                let rows = if origin.text_document.uri == target.uri
+                    && origin.position == target.range.start
+                {
+                    reverse.clone()
+                } else {
+                    Vec::new()
+                };
+                async move { Ok(Some(rows)) }
+            }
+        });
     fixture
         .server
         .set_request_handler::<RawDefinition, _, _>(move |params, _| {
@@ -499,6 +552,7 @@ async fn direct_dispatch_requires_the_implementation_to_see_the_declaration(
         .server
         .set_request_handler::<request::GotoImplementation, _, _>({
             let count = count.clone();
+            let target = target.clone();
             move |_, _| {
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let answer = lsp::GotoDefinitionResponse::Array(vec![target.clone()]);
@@ -506,36 +560,48 @@ async fn direct_dispatch_requires_the_implementation_to_see_the_declaration(
             }
         });
     start_jdt(&mut fixture, tree, cx).await;
-    let result = fixture
-        .project
-        .update(cx, |project, cx| {
-            let buffer = fixture.source.read(cx);
-            let offset = buffer.text().find("char c,").expect("parameter") + 5;
-            project.trace_values(
-                fixture.source.clone(),
-                buffer.anchor_after(offset),
-                Direction::Sinks,
-                cx,
-            )
-        })
-        .await
-        .expect("partial");
-    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
-    cx.read(|cx| {
-        let (flow, docs) = result.checked(&fixture.project, cx).expect("current");
-        assert!(docs.iter().any(|document| {
-            document
-                .read(cx)
-                .file()
-                .expect("local")
-                .path()
-                .as_unix_str()
-                == relocated
-        }));
-        assert!(
-            flow.steps.iter().all(|step| step.dispatch.is_none()),
-            "{flow:?}"
-        );
-        assert!(flow.incomplete);
-    });
+    for (direction, document) in [(Direction::Sinks, 0), (Direction::Sources, 2)] {
+        let (origin, _registration) = replay_origin(&fixture, &urls, document, cx).await;
+        cx.run_until_parked();
+        let result = fixture
+            .project
+            .update(cx, |project, cx| {
+                let buffer = origin.read(cx);
+                let offset = if direction == Direction::Sinks {
+                    buffer.text().find("char c,").expect("parameter") + 5
+                } else {
+                    let end = checked_offset(buffer.as_rope(), target.range.end)
+                        .expect("recorded selector");
+                    assert_eq!(buffer.text().get(end..end + 8), Some("(char c)"));
+                    end + "(char ".len()
+                };
+                project.trace_values(origin.clone(), buffer.anchor_after(offset), direction, cx)
+            })
+            .await
+            .expect("partial");
+        assert_eq!(count.swap(0, std::sync::atomic::Ordering::SeqCst), 1);
+        cx.read(|cx| {
+            let (flow, docs) = result.checked(&fixture.project, cx).expect("current");
+            assert!(docs.iter().any(|document| {
+                document
+                    .read(cx)
+                    .file()
+                    .expect("local")
+                    .path()
+                    .as_unix_str()
+                    == relocated
+            }));
+            assert!(docs.contains(&fixture.source));
+            assert!(
+                flow.steps.iter().all(|step| step.dispatch.is_none()),
+                "{flow:?}"
+            );
+            assert!(flow.incomplete);
+            assert!(
+                flow.reasons()
+                    .contains(&IncompleteReason::InaccessibleDeclaration),
+                "{direction:?} {flow:?}"
+            );
+        });
+    }
 }

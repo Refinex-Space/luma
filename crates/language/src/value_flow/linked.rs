@@ -1,5 +1,6 @@
 use super::{
-    Binding, BufferSnapshot, Calls, Direction, Dispatch, Flow, Frame, Kind, Query, State, Trace,
+    Binding, BufferSnapshot, Calls, Direction, Dispatch, Flow, Frame, IncompleteReason, Kind,
+    Query, State, Trace,
     calls::{self, Method, Position},
     children, dispatch, function, hierarchy, identifier_text, rust_imports, typescript_imports,
 };
@@ -222,7 +223,6 @@ impl<'a> Flow<'a> {
             frame: Frame::default(),
             calls,
             sites: Vec::new(),
-            truncated: false,
         }
     }
 }
@@ -401,10 +401,13 @@ fn trace_inner(
     calls.dispatch_enabled = dispatches.is_some();
     let dispatches = dispatches.unwrap_or_default();
     // Never infer uniqueness from the first N of a longer list of definitions.
-    calls.truncated = bindings.len().saturating_add(dispatches.len()) > calls::MAX_SITES;
+    let over_limit = bindings.len().saturating_add(dispatches.len()) > calls::MAX_SITES;
+    if over_limit {
+        calls.reasons.insert(IncompleteReason::TraversalLimit);
+    }
     let valid_types = type_bindings.len() <= hierarchy::MAX_BINDINGS;
     let mut indices = Vec::new();
-    if !calls.truncated {
+    if !over_limit {
         indices.extend(
             bindings
                 .iter()
@@ -428,7 +431,7 @@ fn trace_inner(
         method.child_by_field_name("body").is_some(),
         "Missing method body"
     );
-    if !calls.truncated {
+    if !over_limit {
         let mut unique = BTreeMap::new();
         for binding in bindings {
             let key = Position::new(binding.caller, binding.reference.clone());
@@ -457,7 +460,11 @@ fn trace_inner(
                     .windows(2)
                     .any(|pair| matches!(pair, [a, b] if a.definition != b.definition))
             {
-                calls.truncated = true;
+                calls.reasons.insert(if valid_types {
+                    IncompleteReason::AmbiguousDefinition
+                } else {
+                    IncompleteReason::TraversalLimit
+                });
                 continue;
             }
             for candidate in group {
@@ -473,10 +480,15 @@ fn trace_inner(
                 {
                     // Inherited behavior may run without an override. The declaration
                     // is not itself evidence of a returned implementation.
-                    calls.truncated |= has_default || !proof.queries.is_empty();
+                    if has_default {
+                        calls.reasons.insert(IncompleteReason::OpenDispatch);
+                    }
+                    if !proof.queries.is_empty() {
+                        calls.reasons.insert(IncompleteReason::UnverifiedType);
+                    }
                     calls.branch(key, caller, target);
                 } else {
-                    calls.truncated = true;
+                    calls.reasons.insert(proof.failure_reason());
                 }
             }
         }
@@ -499,14 +511,8 @@ fn trace_inner(
     }
     let mut flow = Flow::new(0, source, calls);
     flow.build(method, documents);
-    if flow.vertices.is_empty() && flow.truncated {
-        return Ok((
-            Trace {
-                steps: Vec::new(),
-                incomplete: true,
-            },
-            Vec::new(),
-        ));
+    if flow.vertices.is_empty() && !flow.calls.reasons.is_empty() {
+        return Ok((Trace::new(Vec::new(), flow.calls.reasons), Vec::new()));
     }
     flow.follow(offset, direction)
 }

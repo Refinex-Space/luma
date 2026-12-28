@@ -60,10 +60,50 @@ impl Step {
     }
 }
 
+/// Ordered by the explanation to show first in a compact result. Reasons may
+/// survive filtering, so they must not carry source names, paths or LSP text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IncompleteReason {
+    Timeout,
+    RequestLimit,
+    DocumentLimit,
+    ByteLimit,
+    TraversalLimit,
+    CyclicInheritance,
+    AmbiguousDefinition,
+    InaccessibleDeclaration,
+    ConflictingTypeArguments,
+    UnverifiedType,
+    ServiceUnavailable,
+    OpenDispatch,
+    UnresolvedCall,
+    UnresolvedValue,
+}
+
 #[derive(Clone, Debug)]
 pub struct Trace {
     pub steps: Vec<Step>,
     pub incomplete: bool,
+    reasons: BTreeSet<IncompleteReason>,
+}
+
+impl Trace {
+    fn new(steps: Vec<Step>, reasons: BTreeSet<IncompleteReason>) -> Self {
+        Self {
+            steps,
+            incomplete: !reasons.is_empty(),
+            reasons,
+        }
+    }
+
+    pub fn reasons(&self) -> &BTreeSet<IncompleteReason> {
+        &self.reasons
+    }
+
+    pub fn extend_reasons(&mut self, reasons: impl IntoIterator<Item = IncompleteReason>) {
+        self.reasons.extend(reasons);
+        self.incomplete = !self.reasons.is_empty();
+    }
 }
 
 /// A unique definition verified by the project for these exact document snapshots.
@@ -256,7 +296,6 @@ struct Flow<'a> {
     frame: Frame,
     calls: Calls<'a>,
     sites: Vec<CallSite<'a>>,
-    truncated: bool,
 }
 
 impl<'a> Flow<'a> {
@@ -302,7 +341,7 @@ impl<'a> Flow<'a> {
                 sink.sources.push(reverse);
             }
         } else {
-            self.truncated = true;
+            self.calls.reasons.insert(IncompleteReason::TraversalLimit);
         }
     }
 
@@ -326,12 +365,12 @@ impl<'a> Flow<'a> {
             .context("Select a local variable or parameter")?;
         let mut steps = Vec::new();
         let mut queries = Vec::new();
-        let mut incomplete = self.truncated;
+        let mut reasons = self.calls.reasons.clone();
         let mut seen = BTreeSet::from([(start, Vec::new(), Vec::new())]);
         let mut queue = VecDeque::from([(start, Vec::new(), Vec::new(), 0, false)]);
         while let Some((index, stack, branches, depth, conditional)) = queue.pop_front() {
             if depth > 32 {
-                incomplete = true;
+                reasons.insert(IncompleteReason::TraversalLimit);
                 break;
             }
             let vertex = self.vertices.get(index).context("Invalid data flow edge")?;
@@ -364,14 +403,18 @@ impl<'a> Flow<'a> {
                 if queries.len() < calls::MAX_SITES {
                     queries.push(query.clone());
                 } else {
-                    incomplete = true;
+                    reasons.insert(IncompleteReason::TraversalLimit);
                 }
             }
             if matches!(
                 vertex.kind,
                 Kind::Call | Kind::Field | Kind::Loop | Kind::Unknown
             ) {
-                incomplete = true;
+                reasons.insert(if vertex.kind == Kind::Call {
+                    IncompleteReason::UnresolvedCall
+                } else {
+                    IncompleteReason::UnresolvedValue
+                });
                 continue;
             }
             let links = match direction {
@@ -385,7 +428,7 @@ impl<'a> Flow<'a> {
                     Edge::Local(next) => next,
                     Edge::Enter { site, target } => {
                         if path.len() >= calls::MAX_DEPTH {
-                            incomplete = true;
+                            reasons.insert(IncompleteReason::TraversalLimit);
                             continue;
                         }
                         path.push(site);
@@ -413,13 +456,15 @@ impl<'a> Flow<'a> {
                     branches.push(site);
                 }
                 if seen.len() >= MAX_STEPS {
-                    incomplete |= !seen.contains(&(next, path, branches));
+                    if !seen.contains(&(next, path, branches)) {
+                        reasons.insert(IncompleteReason::TraversalLimit);
+                    }
                 } else if seen.insert((next, path.clone(), branches.clone())) {
                     queue.push_back((next, path, branches, depth + 1, conditional));
                 }
             }
         }
-        Ok((Trace { steps, incomplete }, queries))
+        Ok((Trace::new(steps, reasons), queries))
     }
 
     fn text(&self, node: Node<'_>) -> Cow<'a, str> {

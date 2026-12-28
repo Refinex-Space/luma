@@ -1,6 +1,6 @@
 use super::{
-    BufferSnapshot, Edge, Flow, Kind, Query, State, children, dispatch, function, identifier_text,
-    rust_imports, typescript_imports,
+    BufferSnapshot, Edge, Flow, IncompleteReason, Kind, Query, State, children, dispatch, function,
+    identifier_text, rust_imports, typescript_imports,
 };
 use std::{
     cell::OnceCell,
@@ -219,7 +219,7 @@ pub(super) struct Calls<'a> {
     scopes: BTreeSet<Position>,
     indexed_nodes: usize,
     typescript: BTreeMap<usize, typescript_imports::Scope<'a>>,
-    pub(super) truncated: bool,
+    pub(super) reasons: BTreeSet<IncompleteReason>,
 }
 
 impl<'a> Calls<'a> {
@@ -288,7 +288,7 @@ impl<'a> Calls<'a> {
         // An incomplete index cannot prove uniqueness. Explicit definitions
         // still identify the exact method without scanning its siblings.
         if self.indexed_nodes + scope.descendant_count() > MAX_NODES * 4 {
-            self.truncated = true;
+            self.reasons.insert(IncompleteReason::TraversalLimit);
             return;
         }
         if scope.has_error() {
@@ -478,24 +478,22 @@ impl<'a> Flow<'a> {
         let mut frames = BTreeMap::new();
         let mut scheduled = BTreeSet::from([method.key()]);
         let mut queue = VecDeque::from([(method, 0)]);
-        self.truncated = self.calls.truncated;
         while let Some((method, depth)) = queue.pop_front() {
             if depth > MAX_DEPTH
                 || frames.len() > MAX_SITES
                 || method.node.descendant_count() > remaining
                 || walk(method.node).any(|(_, depth)| depth > 96)
             {
-                self.truncated = true;
+                self.calls.reasons.insert(IncompleteReason::TraversalLimit);
                 continue;
             }
             let Some(source) = documents.get(method.document) else {
-                self.truncated = true;
+                self.calls.reasons.insert(IncompleteReason::UnresolvedCall);
                 continue;
             };
             self.document = method.document;
             self.source = source;
             self.calls.index(method, source);
-            self.truncated |= self.calls.truncated;
             remaining -= method.node.descendant_count();
             let start = self.sites.len();
             self.frame.method = method.key();
@@ -552,7 +550,9 @@ impl<'a> Flow<'a> {
                         })
                     && !site.recursive(&sites)
             }) else {
-                self.truncated |= site.dispatch.is_some();
+                if site.dispatch.is_some() {
+                    self.calls.reasons.insert(IncompleteReason::UnverifiedType);
+                }
                 failed.insert(site.result, &site.arguments);
                 continue;
             };
@@ -678,10 +678,14 @@ impl<'a> Flow<'a> {
                         .filter(|candidate| candidate.receiver == annotation.range)
                         .cloned()
                         .collect();
-                    self.truncated |= matched.len() != targets.len();
+                    if matched.len() != targets.len() {
+                        self.calls.reasons.insert(IncompleteReason::UnverifiedType);
+                    }
                     branches = (!matched.is_empty()).then_some(matched);
                 }
-                (Some(_), _) => self.truncated = true,
+                (Some(_), _) => {
+                    self.calls.reasons.insert(IncompleteReason::UnverifiedType);
+                }
                 (None, Some(_)) if !self.calls.targets.contains_key(&key) => pending = Some(name),
                 _ => {}
             }
@@ -761,7 +765,9 @@ impl<'a> Flow<'a> {
             arguments.push(self.eval(argument));
         }
         let complete = arguments.iter().all(Option::is_some);
-        self.truncated |= branches.is_some() && !complete;
+        if branches.is_some() && !complete {
+            self.calls.reasons.insert(IncompleteReason::UnresolvedValue);
+        }
         if (target.is_some() || branches.is_some()) && complete {
             if self.sites.len() + branches.as_ref().map_or(1, Vec::len) <= MAX_SITES {
                 let result = self.vertex(node, Kind::Call, []);
@@ -791,7 +797,7 @@ impl<'a> Flow<'a> {
                 }
                 return result;
             }
-            self.truncated = true;
+            self.calls.reasons.insert(IncompleteReason::TraversalLimit);
         }
         let boundary = self.vertex(
             node,

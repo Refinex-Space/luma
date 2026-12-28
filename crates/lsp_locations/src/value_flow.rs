@@ -5,7 +5,7 @@ use editor::{
 use gpui::{DismissEvent, Entity, Task, WeakEntity};
 use language::{
     Buffer, BufferEvent, BufferSnapshot,
-    value_flow::{Direction, Kind, Step, Trace},
+    value_flow::{Direction, IncompleteReason, Kind, Step, Trace},
 };
 use picker::{Picker, PickerDelegate, PreviewUpdate};
 use project::{
@@ -41,6 +41,41 @@ fn title(direction: Direction) -> &'static str {
         Direction::Sources => ui::t("Value Sources"),
         Direction::Sinks => ui::t("Value Uses"),
     }
+}
+
+fn reason_label(reason: IncompleteReason) -> &'static str {
+    match reason {
+        IncompleteReason::Timeout => ui::t("Value analysis timed out"),
+        IncompleteReason::RequestLimit => ui::t("Language server request limit reached"),
+        IncompleteReason::DocumentLimit => ui::t("Document limit reached"),
+        IncompleteReason::ByteLimit => ui::t("Source size limit reached"),
+        IncompleteReason::TraversalLimit => ui::t("Analysis depth or complexity limit reached"),
+        IncompleteReason::CyclicInheritance => ui::t("Inheritance cycle detected"),
+        IncompleteReason::AmbiguousDefinition => ui::t("More than one declaration matches"),
+        IncompleteReason::InaccessibleDeclaration => {
+            ui::t("Declaration outside the available scope")
+        }
+        IncompleteReason::ConflictingTypeArguments => ui::t("Conflicting type arguments"),
+        IncompleteReason::UnverifiedType => ui::t("Type compatibility could not be verified"),
+        IncompleteReason::ServiceUnavailable => ui::t("Language service unavailable"),
+        IncompleteReason::OpenDispatch => ui::t("Not all implementations could be resolved"),
+        IncompleteReason::UnresolvedCall => ui::t("Call target could not be resolved"),
+        IncompleteReason::UnresolvedValue => ui::t("Value crosses an unresolved boundary"),
+    }
+}
+
+fn partial_results(trace: &Trace) -> Option<String> {
+    if trace.reasons().is_empty() {
+        return None;
+    }
+    let reasons = trace
+        .reasons()
+        .iter()
+        .copied()
+        .map(reason_label)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Some(format!("{} · {reasons}", ui::t("Partial results")))
 }
 
 fn label(kind: Kind) -> &'static str {
@@ -211,11 +246,8 @@ fn show(
                     workspace.show_toast(
                         Toast::new(
                             NotificationId::unique::<Flow>(),
-                            if trace.incomplete {
-                                ui::t("The value crosses an unresolved boundary.")
-                            } else {
-                                ui::t("No further local values")
-                            },
+                            partial_results(trace)
+                                .unwrap_or_else(|| ui::t("No further local values").into()),
                         ),
                         cx,
                     );
@@ -422,7 +454,7 @@ struct Flow {
     multiple_files: bool,
     _cancellation: Task<()>,
     direction: Direction,
-    incomplete: bool,
+    partial: Option<SharedString>,
     implementations: Option<SharedString>,
     rows: Vec<Row>,
     visible: Vec<usize>,
@@ -447,7 +479,7 @@ impl Flow {
             }
         });
         let multiple_files = trace.steps.iter().any(|step| step.document != 0);
-        let incomplete = trace.incomplete;
+        let partial = partial_results(trace).map(SharedString::from);
         for buffer in buffers {
             cx.subscribe(buffer, |_, _, event: &BufferEvent, cx| {
                 if matches!(
@@ -611,7 +643,7 @@ impl Flow {
                 origin,
                 direction,
                 result,
-                incomplete,
+                partial,
                 implementations,
                 multiple_files,
                 _cancellation: cancellation,
@@ -787,14 +819,33 @@ impl PickerDelegate for Flow {
                 .color(Color::Muted),
             )
             .child(Label::new(title(self.direction)).weight(gpui::FontWeight::SEMIBOLD))
-            .child(Label::new(location).truncate_start().color(Color::Muted))
-            .when(self.incomplete, |row| {
-                row.child(
-                    Label::new(ui::t("Partial results"))
-                        .color(Color::Warning)
-                        .size(LabelSize::Small),
+            .child(Label::new(location).truncate_start().color(Color::Muted));
+        let heading = v_flex().w_full().min_w_0().child(heading).when_some(
+            self.partial.as_ref(),
+            |header, details| {
+                header.child(
+                    h_flex()
+                        .id("value-flow-incomplete")
+                        .aria_label(details.clone())
+                        .tooltip(Tooltip::text(details.clone()))
+                        .px_3()
+                        .pb_1()
+                        .gap_1()
+                        .min_w_0()
+                        .child(
+                            Icon::new(IconName::Warning)
+                                .size(IconSize::Small)
+                                .color(Color::Warning),
+                        )
+                        .child(
+                            Label::new(details.clone())
+                                .color(Color::Warning)
+                                .size(LabelSize::Small)
+                                .truncate(),
+                        ),
                 )
-            });
+            },
+        );
         let Some(implementations) = &self.implementations else {
             return Some(heading.into_any_element());
         };
@@ -810,9 +861,7 @@ impl PickerDelegate for Flow {
             format!("{}  {implementations}", ui::t("Possible implementations"))
         };
         Some(
-            v_flex()
-                .min_w_0()
-                .child(heading)
+            heading
                 .child(
                     div().px_3().pb_1().min_w_0().child(
                         Label::new(context)
@@ -1268,7 +1317,12 @@ mod tests {
         let (mut context, picker) = dynamic_trace(CALCULATE, Direction::Sources, &[], cx).await;
         context.update(|_, cx| {
             let flow = &picker.read(cx).delegate;
-            assert!(flow.incomplete);
+            let details = flow.partial.as_ref().expect("reason for the partial trace");
+            assert!(details.contains(ui::t("Partial results")));
+            assert!(
+                details.contains(reason_label(IncompleteReason::OpenDispatch)),
+                "{details}"
+            );
             assert!(flow.implementations.is_none());
             assert!(
                 flow.rows

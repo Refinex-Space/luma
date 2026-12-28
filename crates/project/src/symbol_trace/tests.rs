@@ -1,4 +1,5 @@
 mod hierarchy_replay;
+mod limits;
 
 use super::*;
 use crate::{
@@ -994,7 +995,17 @@ enum ParentAnswer {
     Excluded,
 }
 
+const NARROW_DIRECT: &str = "import { Narrow } from './narrow'; export class Direct implements Narrow { tag = 2; apply(x: number): number { return x; } }";
+
 async fn narrow_dispatch(answer: ParentAnswer, cx: &mut TestAppContext) -> Fixture {
+    narrow_dispatch_with_gate(answer, None, cx).await
+}
+
+async fn narrow_dispatch_with_gate(
+    answer: ParentAnswer,
+    gate: Option<async_channel::Receiver<()>>,
+    cx: &mut TestAppContext,
+) -> Fixture {
     let fixture = Fixture::with_files(
         true,
         true,
@@ -1005,6 +1016,7 @@ async fn narrow_dispatch(answer: ParentAnswer, cx: &mut TestAppContext) -> Fixtu
             ("base.ts", BASE_DECL),
             ("omitted-package/base.ts", BASE_DECL),
             ("leaf.ts", LEAF_DECL),
+            ("direct.ts", NARROW_DIRECT),
             ("peer.ts", PEER_DECL),
         ],
         cx,
@@ -1016,30 +1028,45 @@ async fn narrow_dispatch(answer: ParentAnswer, cx: &mut TestAppContext) -> Fixtu
         ("narrow.ts", NARROW_DECL, "Step", "step.ts", STEP_DECL),
         ("base.ts", BASE_DECL, "Narrow", "narrow.ts", NARROW_DECL),
         ("leaf.ts", LEAF_DECL, "Base", "base.ts", BASE_DECL),
+        (
+            "direct.ts",
+            NARROW_DIRECT,
+            "Narrow",
+            "narrow.ts",
+            NARROW_DECL,
+        ),
         ("peer.ts", PEER_DECL, "Step", "step.ts", STEP_DECL),
     ];
     fixture
         .server
-        .set_request_handler::<RawDefinition, _, _>(move |params, _| async move {
-            for (file, text, name, target, source) in routes {
-                let origin = function_location(file, text, name);
-                if params["textDocument"]["uri"] == origin.uri.as_str()
-                    && params["position"] == json!(origin.range.start)
-                {
-                    let location = function_location(target, source, name);
-                    if file == "leaf.ts" {
-                        let excluded =
-                            function_location("omitted-package/base.ts", BASE_DECL, "Base");
-                        match answer {
-                            ParentAnswer::Unique => {}
-                            ParentAnswer::Ambiguous => return Ok(json!([location, excluded])),
-                            ParentAnswer::Excluded => return Ok(json!(excluded)),
+        .set_request_handler::<RawDefinition, _, _>(move |params, _| {
+            let gate = gate.clone();
+            async move {
+                for (file, text, name, target, source) in routes {
+                    let origin = function_location(file, text, name);
+                    if params["textDocument"]["uri"] == origin.uri.as_str()
+                        && params["position"] == json!(origin.range.start)
+                    {
+                        if file == "base.ts"
+                            && let Some(gate) = &gate
+                        {
+                            gate.recv().await.expect("resume parent definition");
                         }
+                        let location = function_location(target, source, name);
+                        if file == "leaf.ts" {
+                            let excluded =
+                                function_location("omitted-package/base.ts", BASE_DECL, "Base");
+                            match answer {
+                                ParentAnswer::Unique => {}
+                                ParentAnswer::Ambiguous => return Ok(json!([location, excluded])),
+                                ParentAnswer::Excluded => return Ok(json!(excluded)),
+                            }
+                        }
+                        return Ok(json!(location));
                     }
-                    return Ok(json!(location));
                 }
+                Ok(Value::Null)
             }
-            Ok(Value::Null)
         });
     fixture
         .server
@@ -1054,11 +1081,15 @@ async fn narrow_dispatch(answer: ParentAnswer, cx: &mut TestAppContext) -> Fixtu
         .server
         .set_request_handler::<request::References, _, _>(|params, _| async move {
             let origin = params.text_document_position;
-            let implementation = function_location("leaf.ts", LEAF_DECL, "apply");
+            let implementations = [
+                function_location("leaf.ts", LEAF_DECL, "apply"),
+                function_location("direct.ts", NARROW_DIRECT, "apply"),
+            ];
             Ok(Some(
-                if origin.text_document.uri == implementation.uri
-                    && origin.position == implementation.range.start
-                {
+                if implementations.iter().any(|implementation| {
+                    origin.text_document.uri == implementation.uri
+                        && origin.position == implementation.range.start
+                }) {
                     vec![function_location("app.ts", NARROW_CALL, "apply")]
                 } else {
                     Vec::new()
@@ -1160,7 +1191,12 @@ async fn value_flow_never_opens_an_excluded_parent_to_complete_a_dispatch(cx: &m
 }
 
 async fn assert_inaccessible_parent(answer: ParentAnswer, cx: &mut TestAppContext) {
-    use language::value_flow::Direction;
+    use language::value_flow::{Direction, IncompleteReason};
+    let reason = match answer {
+        ParentAnswer::Ambiguous => IncompleteReason::AmbiguousDefinition,
+        ParentAnswer::Excluded => IncompleteReason::InaccessibleDeclaration,
+        ParentAnswer::Unique => unreachable!("a unique parent is accessible"),
+    };
     let fixture = narrow_dispatch(answer, cx).await;
     let trace = fixture
         .project
@@ -1180,6 +1216,7 @@ async fn assert_inaccessible_parent(answer: ParentAnswer, cx: &mut TestAppContex
     cx.read(|cx| {
         let (flow, docs) = trace.checked(&fixture.project, cx).expect("current");
         assert!(flow.incomplete);
+        assert!(flow.reasons().contains(&reason), "{flow:?}");
         assert!(!flow.steps.iter().any(|step| step.dispatch.is_some()));
         assert!(!docs.iter().any(|doc| doc.read(cx).text() == BASE_DECL));
         assert!(
@@ -1191,6 +1228,113 @@ async fn assert_inaccessible_parent(answer: ParentAnswer, cx: &mut TestAppContex
                 .any(|doc| doc.read(cx).text() == BASE_DECL)
         );
     });
+    assert_narrow_alternatives(&fixture, Some(reason), cx).await;
+}
+
+#[gpui::test]
+async fn value_flow_dispatch_keeps_both_visible_narrow_paths(cx: &mut TestAppContext) {
+    let fixture = narrow_dispatch(ParentAnswer::Unique, cx).await;
+    assert_narrow_alternatives(&fixture, None, cx).await;
+}
+
+async fn assert_narrow_alternatives(
+    fixture: &Fixture,
+    leaf_failure: Option<language::value_flow::IncompleteReason>,
+    cx: &mut TestAppContext,
+) {
+    use language::value_flow::{Direction, Kind};
+    fixture
+        .server
+        .set_request_handler::<request::GotoImplementation, _, _>(|_, _| async move {
+            Ok(Some(lsp::GotoDefinitionResponse::Array(vec![
+                function_location("leaf.ts", LEAF_DECL, "apply"),
+                function_location("direct.ts", NARROW_DIRECT, "apply"),
+            ])))
+        });
+    let trace = fixture
+        .project
+        .update(cx, |owner, cx| {
+            let offset = NARROW_CALL.find("amount:").expect("parameter");
+            let anchor = fixture.source.read(cx).anchor_after(offset);
+            owner.trace_values(fixture.source.clone(), anchor, Direction::Sinks, cx)
+        })
+        .await
+        .expect("narrow forward");
+    let implementations = cx.read(|cx| {
+        let (flow, docs) = trace.checked(&fixture.project, cx).expect("current");
+        if let Some(reason) = leaf_failure {
+            assert!(
+                flow.incomplete && flow.reasons().contains(&reason),
+                "{flow:?}"
+            );
+            assert!(!docs.iter().any(|doc| doc.read(cx).text() == BASE_DECL));
+        }
+        let branches = flow
+            .steps
+            .iter()
+            .filter(|step| step.kind == Kind::Parameter && step.dispatch.is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            branches.len(),
+            1 + usize::from(leaf_failure.is_none()),
+            "{flow:?}"
+        );
+        [(LEAF_DECL, leaf_failure), (NARROW_DIRECT, None)].map(|(source, failure)| {
+            let implementation = docs
+                .iter()
+                .find(|doc| doc.read(cx).text() == source)
+                .expect("candidate method");
+            let parameter = source.find("x: number").expect("implementation parameter");
+            let matched = branches.iter().filter(|step| {
+                docs.get(step.document) == Some(implementation)
+                    && step.range == (parameter..parameter + 1)
+                    && step.is_possible()
+            });
+            assert_eq!(matched.count(), usize::from(failure.is_none()), "{flow:?}");
+            (implementation.clone(), parameter, failure)
+        })
+    });
+    for (implementation, parameter, failure) in implementations {
+        let reverse = fixture
+            .project
+            .update(cx, |owner, cx| {
+                let anchor = implementation.read(cx).anchor_after(parameter);
+                owner.trace_values(implementation.clone(), anchor, Direction::Sources, cx)
+            })
+            .await
+            .expect("narrow reverse");
+        cx.read(|cx| {
+            let (flow, docs) = reverse.checked(&fixture.project, cx).expect("current");
+            if let Some(reason) = failure {
+                assert!(
+                    flow.incomplete && flow.reasons().contains(&reason),
+                    "{flow:?}"
+                );
+                assert!(
+                    flow.steps.iter().all(|step| step.dispatch.is_none()),
+                    "{flow:?}"
+                );
+            }
+            let callers = flow.steps.iter().filter(|step| {
+                docs.get(step.document) == Some(&fixture.source)
+                    && step.kind == Kind::Parameter
+                    && step.dispatch.is_some()
+                    && NARROW_CALL.get(step.range.clone()) == Some("amount")
+            });
+            assert_eq!(callers.count(), usize::from(failure.is_none()), "{flow:?}");
+            if leaf_failure.is_some() {
+                assert!(!docs.iter().any(|doc| doc.read(cx).text() == BASE_DECL));
+                assert!(
+                    !fixture
+                        .project
+                        .read(cx)
+                        .opened_buffers(cx)
+                        .into_iter()
+                        .any(|doc| doc.read(cx).text() == BASE_DECL)
+                );
+            }
+        });
+    }
 }
 
 #[gpui::test]
@@ -3028,6 +3172,8 @@ async fn value_flow_local_result_stays_expired_after_trust_is_restored(cx: &mut 
 }
 
 mod conditional_tests {
+    mod lifecycle;
+
     use super::*;
 
     const TARGET_DEPENDENCY: &str = r#"

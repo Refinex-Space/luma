@@ -1,5 +1,5 @@
 use super::{
-    Binding, BufferSnapshot, Dispatch,
+    Binding, BufferSnapshot, Dispatch, IncompleteReason,
     calls::{self, Position},
     children, identifier_text,
     substitution::{Environment, Reference, Substitution, Type, parameters},
@@ -52,7 +52,7 @@ impl<'a> Declaration<'a> {
         Position::new(self.document, self.name.byte_range())
     }
 
-    fn parents(self) -> Option<Vec<(Kind, Node<'a>)>> {
+    fn parents(self, failure: &mut IncompleteReason) -> Option<Vec<(Kind, Node<'a>)>> {
         let mut parents = Vec::new();
         for clause in children(self.node) {
             if clause.is_error() || clause.is_missing() {
@@ -65,9 +65,14 @@ impl<'a> Declaration<'a> {
                     | "extends_interfaces"
                     | "extends_type_clause"
                     | "class_heritage"
-            ) && (clause.has_error() || clause.descendant_count() > calls::MAX_NODES)
-            {
-                return None;
+            ) {
+                if clause.descendant_count() > calls::MAX_NODES {
+                    *failure = IncompleteReason::TraversalLimit;
+                    return None;
+                }
+                if clause.has_error() {
+                    return None;
+                }
             }
             match clause.kind() {
                 "superclass" if self.kind == Kind::Class => {
@@ -94,6 +99,7 @@ impl<'a> Declaration<'a> {
                 _ => continue,
             }
             if parents.len() > MAX_EDGES {
+                *failure = IncompleteReason::TraversalLimit;
                 return None;
             }
         }
@@ -264,6 +270,7 @@ pub(super) struct Proof<'a> {
     // A vacant result marks an ancestor of the active path. Completed entries
     // can be shared by both sides of a diamond without revisiting their parents.
     paths: BTreeMap<Position, Option<(Paths, Vec<Type>)>>,
+    failure: IncompleteReason,
     substitution: Substitution,
     edges: usize,
 }
@@ -290,8 +297,17 @@ impl<'a> Proof<'a> {
             queries: Vec::new(),
             direct_parent: false,
             paths: BTreeMap::new(),
+            failure: IncompleteReason::UnverifiedType,
             substitution: Substitution::default(),
             edges: 0,
+        }
+    }
+
+    pub(super) fn failure_reason(&self) -> IncompleteReason {
+        if self.substitution.exhausted {
+            IncompleteReason::TraversalLimit
+        } else {
+            self.failure
         }
     }
 
@@ -311,7 +327,11 @@ impl<'a> Proof<'a> {
             .get(spelling)
             .copied()
             .unwrap_or(Symbol::Imported);
-        (!matches!(symbol, Symbol::Ambiguous)).then_some(symbol)
+        if matches!(symbol, Symbol::Ambiguous) {
+            self.failure = IncompleteReason::AmbiguousDefinition;
+            return None;
+        }
+        Some(symbol)
     }
 
     fn resolve(
@@ -329,7 +349,10 @@ impl<'a> Proof<'a> {
         let local = self.local(document, &spelling)?.declaration();
         let key = Position::new(document, reference.byte_range());
         let target = if let Some(binding) = self.bindings.get(&key) {
-            let binding = (*binding)?;
+            let Some(binding) = *binding else {
+                self.failure = IncompleteReason::AmbiguousDefinition;
+                return None;
+            };
             let target = self.local(binding.callee, &spelling)?.declaration()?;
             if target.name.byte_range() != binding.declaration
                 || local.is_some_and(|declaration| declaration.key() != target.key())
@@ -607,7 +630,7 @@ impl<'a> Proof<'a> {
             && identifier_text(self.documents.get(binding.caller)?, annotation.name) == name
         {
             implementation
-                .parents()?
+                .parents(&mut self.failure)?
                 .into_iter()
                 .find_map(|(kind, parent)| {
                     let parent = Reference::parse(parent)?;
@@ -646,7 +669,10 @@ impl<'a> Proof<'a> {
             let actual =
                 self.arguments(binding.caller, annotation, &Environment::new(), true, 0)?;
             let (_, formal) = self.paths.get(&route.receiver?)?.as_ref()?;
-            self.substitution.unify(formal, &actual)?;
+            if self.substitution.unify(formal, &actual).is_none() {
+                self.failure = IncompleteReason::ConflictingTypeArguments;
+                return None;
+            }
         }
         Some(())
     }
@@ -661,10 +687,22 @@ impl<'a> Proof<'a> {
     ) -> Option<Paths> {
         let key = current.key();
         if let Some(paths) = self.paths.get(&key) {
-            let (paths, previous) = paths.as_ref()?;
-            return (depth + paths.depth <= MAX_DEPTH && *previous == arguments).then_some(*paths);
+            let Some((paths, previous)) = paths else {
+                self.failure = IncompleteReason::CyclicInheritance;
+                return None;
+            };
+            if depth + paths.depth > MAX_DEPTH {
+                self.failure = IncompleteReason::TraversalLimit;
+                return None;
+            }
+            if *previous != arguments {
+                self.failure = IncompleteReason::ConflictingTypeArguments;
+                return None;
+            }
+            return Some(*paths);
         }
         if depth > MAX_DEPTH || self.paths.len() >= MAX_DECLARATIONS {
+            self.failure = IncompleteReason::TraversalLimit;
             return None;
         }
         let parameters = parameters(
@@ -686,9 +724,10 @@ impl<'a> Proof<'a> {
             ..Paths::default()
         };
         let known_only = known_only || paths.reaches_declaration;
-        let parents = current.parents()?;
+        let parents = current.parents(&mut self.failure)?;
         self.edges += parents.len();
         if self.edges > MAX_EDGES || depth == MAX_DEPTH && !parents.is_empty() {
+            self.failure = IncompleteReason::TraversalLimit;
             return None;
         }
         for (kind, parent) in parents {
@@ -720,6 +759,7 @@ impl<'a> Proof<'a> {
             paths.depth = paths.depth.max(branch.depth + 1);
             paths.count += branch.count;
             if paths.count > MAX_PATHS {
+                self.failure = IncompleteReason::TraversalLimit;
                 return None;
             }
         }

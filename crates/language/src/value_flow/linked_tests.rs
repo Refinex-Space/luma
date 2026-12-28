@@ -1,6 +1,6 @@
 use super::{
-    Binding, Direction, Dispatch, Kind, Query, Trace, dispatch_reference, dispatch_type_queries,
-    rust_call_import,
+    Binding, Direction, Dispatch, IncompleteReason, Kind, Query, Trace, dispatch_reference,
+    dispatch_type_queries, rust_call_import,
     tests::{document, java, typescript},
     trace_linked, trace_with_dispatch, trace_with_dispatch_evidence, typescript_call_import,
 };
@@ -65,24 +65,123 @@ fn local_dispatch(source: &str, call: &str, declaration: &str, implementation: &
     }
 }
 
+fn assert_dispatch_alternatives(
+    source: &str,
+    candidate: Dispatch,
+    direct: Dispatch,
+    reason: Option<IncompleteReason>,
+    cx: &mut TestAppContext,
+) {
+    let documents = [document(typescript(), source, cx)];
+    let targets = [candidate, direct];
+    let [candidate, direct] = &targets;
+    for (anchor, direction, target, expected, accepted) in [
+        (
+            "amount:",
+            Direction::Sinks,
+            candidate,
+            "value",
+            reason.is_none(),
+        ),
+        (
+            "value:",
+            Direction::Sources,
+            candidate,
+            "amount",
+            reason.is_none(),
+        ),
+        ("other:", Direction::Sources, direct, "amount", true),
+    ] {
+        let (trace, _) = trace_with_dispatch(
+            &documents,
+            source.find(anchor).expect("parameter"),
+            direction,
+            &[],
+            &targets,
+        )
+        .expect("independent candidates");
+        assert_eq!(trace.incomplete, reason.is_some(), "{source} {trace:?}");
+        if let Some(reason) = reason {
+            assert!(trace.reasons().contains(&reason), "{source} {trace:?}");
+        } else {
+            assert!(trace.reasons().is_empty(), "{source} {trace:?}");
+        }
+        let check = |target: &Dispatch, name: &str, reachable: bool| {
+            assert_eq!(
+                contains(&trace, 0, source, Kind::Parameter, name),
+                reachable,
+                "{source} {trace:?}"
+            );
+            let matches = trace.steps.iter().filter(|step| {
+                step.kind == Kind::Parameter
+                    && step.dispatch.as_ref() == Some(target)
+                    && source.get(step.range.clone()) == Some(name)
+            });
+            assert_eq!(
+                matches.count(),
+                usize::from(reachable),
+                "{source} {trace:?}"
+            );
+        };
+        check(target, expected, accepted);
+        if direction == Direction::Sinks {
+            check(direct, "other", true);
+        }
+        if reason.is_some() {
+            assert!(
+                trace
+                    .steps
+                    .iter()
+                    .all(|step| step.dispatch.as_ref() != Some(candidate))
+            );
+        }
+    }
+}
+
 #[gpui::test]
 fn data_flow_generic_rejects_conflicting_paths_slots_and_raw_types(cx: &mut TestAppContext) {
-    for (parents, result, accepted) in [
-        ("Left<number>, Right<number>", "number", true),
-        ("Left<number>, Right<string>", "number", false),
-        ("Right<string>, Left<number>", "number", false),
-        ("Step<number>, Right<string>", "number", false),
-        ("Right<string>, Step<number>", "number", false),
-        ("Left, Right<number>", "number", false),
-        ("Left<number, string>", "number", false),
-        ("Step<any>", "number", false),
-        ("Step<number>", "string", false),
+    use IncompleteReason::{ConflictingTypeArguments, UnverifiedType};
+    for (parents, result, reason) in [
+        ("Left<number>, Right<number>", "number", None),
+        (
+            "Left<number>, Right<string>",
+            "number",
+            Some(ConflictingTypeArguments),
+        ),
+        (
+            "Right<string>, Left<number>",
+            "number",
+            Some(ConflictingTypeArguments),
+        ),
+        (
+            "Step<number>, Right<string>",
+            "number",
+            Some(ConflictingTypeArguments),
+        ),
+        (
+            "Right<string>, Step<number>",
+            "number",
+            Some(ConflictingTypeArguments),
+        ),
+        ("Left, Right<number>", "number", Some(UnverifiedType)),
+        ("Left<number, string>", "number", Some(UnverifiedType)),
+        ("Step<any>", "number", Some(UnverifiedType)),
+        ("Step<number>", "string", Some(UnverifiedType)),
     ] {
         let source = format!("interface Step<T> {{ apply(input: number): number; }}
             interface Left<T> extends Step<T> {{}}
             interface Right<S> extends Step<S> {{}}
             class Candidate implements {parents} {{ apply(value: number): {result} {{ return value; }} }}
+            class Direct implements Step<number> {{ apply(other: number): number {{ return other; }} }}
             function run(service: Step<number>, amount: number) {{ return service.apply(amount); }}");
+        let [candidate, direct] = ["apply(value", "apply(other"]
+            .map(|marker| local_dispatch(&source, "apply(amount", "apply(input", marker));
+        assert_dispatch_alternatives(&source, candidate, direct, reason, cx);
+    }
+    for (receiver, accepted) in [("number, number", true), ("number, string", false)] {
+        let source = format!("interface Pair<A, B> {{ apply(input: A): A; }}
+            class Same<X> implements Pair<X, X> {{ apply(value: X): X {{ return value; }} }}
+            function run(service: Pair<{receiver}>, amount: number) {{ return service.apply(amount); }}");
         let docs = [document(typescript(), &source, cx)];
         let target = local_dispatch(&source, "apply(amount", "apply(input", "apply(value");
         for (anchor, direction, expected) in [
@@ -91,37 +190,22 @@ fn data_flow_generic_rejects_conflicting_paths_slots_and_raw_types(cx: &mut Test
         ] {
             let (trace, _) = trace_with_dispatch(
                 &docs,
-                source.find(anchor).expect("parameter"),
+                source.find(anchor).expect("start"),
                 direction,
                 &[],
                 std::slice::from_ref(&target),
             )
-            .expect("check all paths");
-            assert_eq!(trace.incomplete, !accepted, "{source} {trace:?}");
+            .expect("repeated variable");
             assert_eq!(
                 contains(&trace, 0, &source, Kind::Parameter, expected),
                 accepted
             );
+            assert_eq!(trace.incomplete, !accepted, "{trace:?}");
+            assert_eq!(
+                trace.reasons().contains(&ConflictingTypeArguments),
+                !accepted
+            );
         }
-    }
-    for (receiver, accepted) in [("number, number", true), ("number, string", false)] {
-        let source = format!("interface Pair<A, B> {{ apply(input: A): A; }}
-            class Same<X> implements Pair<X, X> {{ apply(value: X): X {{ return value; }} }}
-            function run(service: Pair<{receiver}>, amount: number) {{ return service.apply(amount); }}");
-        let docs = [document(typescript(), &source, cx)];
-        let target = local_dispatch(&source, "apply(amount", "apply(input", "apply(value");
-        let (trace, _) = trace_with_dispatch(
-            &docs,
-            source.find("amount:").expect("start"),
-            Direction::Sinks,
-            &[],
-            &[target],
-        )
-        .expect("repeated variable");
-        assert_eq!(
-            contains(&trace, 0, &source, Kind::Parameter, "value"),
-            accepted
-        );
     }
 }
 
@@ -163,18 +247,28 @@ fn data_flow_generic_rejects_unknown_or_shadowed_type_variables(cx: &mut TestApp
             implementation: 0,
             method: implementation,
         };
-        let (trace, _) = trace_with_dispatch(
-            &docs,
-            source.find("amount").expect("parameter"),
-            Direction::Sinks,
-            &[],
-            &[target],
-        )
-        .expect("unprovable variable");
-        assert!(
-            trace.incomplete && trace.steps.iter().all(|step| step.dispatch.is_none()),
-            "{source} {trace:?}"
-        );
+        for (anchor, direction, rejected) in [
+            ("amount", Direction::Sinks, "value"),
+            ("value", Direction::Sources, "amount"),
+        ] {
+            let (trace, _) = trace_with_dispatch(
+                &docs,
+                source.find(anchor).expect("parameter"),
+                direction,
+                &[],
+                std::slice::from_ref(&target),
+            )
+            .expect("unprovable variable");
+            assert!(
+                trace.incomplete && trace.steps.iter().all(|step| step.dispatch.is_none()),
+                "{source} {trace:?}"
+            );
+            assert!(
+                trace.reasons().contains(&IncompleteReason::UnverifiedType),
+                "{source} {trace:?}"
+            );
+            assert!(!contains(&trace, 0, source, Kind::Parameter, rejected));
+        }
     }
 }
 
@@ -266,30 +360,52 @@ fn data_flow_generic_nominal_arguments_require_the_same_document_and_name(cx: &m
             .references
             .is_empty()
     );
-    let check = |bindings: &[Binding], accepted: bool| {
-        let (trace, _) = trace_with_dispatch_evidence(
-            &documents,
-            caller.find("amount:").expect("parameter"),
-            Direction::Sinks,
-            &[],
-            std::slice::from_ref(&target),
-            bindings,
-        )
-        .expect("nominal identity");
-        assert_eq!(
-            contains(&trace, 2, leaf, Kind::Parameter, "value"),
-            accepted,
-            "{trace:?}"
-        );
-        assert!(
-            trace
-                .steps
-                .iter()
-                .all(|step| matches!(step.document, 0 | 2))
-        );
-        assert_eq!(trace.incomplete, !accepted);
+    let check = |bindings: &[Binding], reason: Option<IncompleteReason>| {
+        for (source, anchor, direction, destination, expected) in [
+            (caller, "amount:", Direction::Sinks, leaf, "value"),
+            (leaf, "value:", Direction::Sources, caller, "amount"),
+        ] {
+            let mut documents = documents.clone();
+            let mut target = target.clone();
+            let mut bindings = bindings.to_vec();
+            if direction == Direction::Sources {
+                // The selected document always occupies slot zero. Neither
+                // the Step nor the Item declarations move with the endpoints.
+                documents.swap(0, 2);
+                target.definition.caller = 2;
+                target.implementation = 0;
+                for binding in &mut bindings {
+                    binding.caller = if binding.caller == 0 { 2 } else { 0 };
+                }
+            }
+            let (trace, _) = trace_with_dispatch_evidence(
+                &documents,
+                source.find(anchor).expect("parameter"),
+                direction,
+                &[],
+                std::slice::from_ref(&target),
+                &bindings,
+            )
+            .expect("nominal identity");
+            assert_eq!(
+                contains(&trace, 2, destination, Kind::Parameter, expected),
+                reason.is_none(),
+                "{trace:?}"
+            );
+            assert!(
+                trace
+                    .steps
+                    .iter()
+                    .all(|step| matches!(step.document, 0 | 2))
+            );
+            assert_eq!(trace.incomplete, reason.is_some());
+            if let Some(reason) = reason {
+                assert!(trace.reasons().contains(&reason), "{bindings:?} {trace:?}");
+                assert!(trace.steps.iter().all(|step| step.dispatch.is_none()));
+            }
+        }
     };
-    check(&evidence, true);
+    check(&evidence, None);
     for (index, binding) in evidence
         .iter()
         .enumerate()
@@ -297,9 +413,17 @@ fn data_flow_generic_nominal_arguments_require_the_same_document_and_name(cx: &m
     {
         let mut changed = evidence.clone();
         changed.get_mut(index).expect("existing edge").callee = 4;
-        check(&changed, false);
+        let source = if binding.caller == 0 { caller } else { leaf };
+        let reason = if binding.reference.start == source.find("Item").expect("Step<Item>") {
+            IncompleteReason::ConflictingTypeArguments
+        } else {
+            IncompleteReason::UnverifiedType
+        };
+        check(&changed, Some(reason));
         changed.push(binding.clone());
-        check(&changed, false);
+        check(&changed, Some(IncompleteReason::AmbiguousDefinition));
+        changed.reverse();
+        check(&changed, Some(IncompleteReason::AmbiguousDefinition));
     }
 }
 
@@ -326,20 +450,83 @@ fn data_flow_generic_expansion_is_bounded_independently_of_inheritance_depth(
             function run(service: Root<{nested}>, amount: number) {{ return service.apply(amount); }}");
         let docs = [document(typescript(), &source, cx)];
         let target = local_dispatch(&source, "apply(amount", "apply(input", "apply(value");
-        let (trace, _) = trace_with_dispatch(
-            &docs,
-            source.find("amount:").expect("start"),
-            Direction::Sinks,
-            &[],
-            &[target],
-        )
-        .expect("bounded type expansion");
-        assert_eq!(
-            contains(&trace, 0, &source, Kind::Parameter, "value"),
-            level == 3,
-            "{trace:?}"
-        );
-        assert_eq!(trace.incomplete, level == 8);
+        for (anchor, direction, expected) in [
+            ("amount:", Direction::Sinks, "value"),
+            ("value:", Direction::Sources, "amount"),
+        ] {
+            let (trace, _) = trace_with_dispatch(
+                &docs,
+                source.find(anchor).expect("start"),
+                direction,
+                &[],
+                std::slice::from_ref(&target),
+            )
+            .expect("bounded type expansion");
+            assert_eq!(
+                contains(&trace, 0, &source, Kind::Parameter, expected),
+                level == 3,
+                "{trace:?}"
+            );
+            assert_eq!(trace.incomplete, level == 8);
+            assert_eq!(
+                trace.reasons().contains(&IncompleteReason::TraversalLimit),
+                level == 8
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn data_flow_generic_substitution_accepts_512_nodes_and_rejects_513(cx: &mut TestAppContext) {
+    // Each binary tree costs 63 nodes. The octet adds one to 8 * 63.
+    // The two Step arguments, four signature types and call argument cost seven.
+    let mut branch = "number".to_owned();
+    for _ in 0..5 {
+        branch = format!("Pair<{branch}, {branch}>");
+    }
+    let octet = format!("Octet<{}>", vec![branch; 8].join(", "));
+    for (nested, reason) in [
+        (octet.clone(), None),
+        (
+            format!("Box<{octet}>"),
+            Some(IncompleteReason::TraversalLimit),
+        ),
+    ] {
+        let source = format!("class Pair<A, B> {{}}
+            class Box<A> {{}}
+            class Octet<A, B, C, D, E, F, G, H> {{}}
+            interface Marker<T> {{}}
+            interface Step<T> {{ apply(input: number): number; }}
+            class Leaf implements Step<number>, Marker<{nested}> {{ apply(value: number): number {{ return value; }} }}
+            class Direct implements Step<number> {{ apply(other: number): number {{ return other; }} }}
+            function run(service: Step<number>, amount: number) {{ return service.apply(amount); }}");
+        let [candidate, direct] = ["apply(value", "apply(other"]
+            .map(|marker| local_dispatch(&source, "apply(amount", "apply(input", marker));
+        assert_dispatch_alternatives(&source, candidate, direct, reason, cx);
+    }
+}
+
+#[gpui::test]
+fn data_flow_generic_checks_each_nested_argument_and_signature_slot(cx: &mut TestAppContext) {
+    use IncompleteReason::{ConflictingTypeArguments, UnverifiedType};
+    for (argument, parameter, result, reason) in [
+        ("Item", "Item", "Item", None),
+        ("Other", "Item", "Item", Some(ConflictingTypeArguments)),
+        ("Item", "Other", "Item", Some(UnverifiedType)),
+        ("Item", "Item", "Other", Some(UnverifiedType)),
+        ("Item", "Item | Other", "Item", Some(UnverifiedType)),
+    ] {
+        let source = format!("class Item {{}}
+            class Other {{}}
+            class Box<T> {{}}
+            interface Step<T> {{ apply(input: T): T; }}
+            interface Mid<U> extends Step<Box<U>> {{}}
+            class Leaf implements Mid<{argument}> {{ apply(value: Box<{parameter}>): Box<{result}> {{ return value; }} }}
+            class Direct implements Step<Box<Item>> {{ apply(other: Box<Item>): Box<Item> {{ return other; }} }}
+            function run(service: Step<Box<Item>>, amount: Box<Item>) {{ return service.apply(amount); }}");
+        let [candidate, direct] = ["apply(value", "apply(other"]
+            .map(|marker| local_dispatch(&source, "apply(amount", "apply(input", marker));
+        assert_dispatch_alternatives(&source, candidate, direct, reason, cx);
     }
 }
 
@@ -815,101 +1002,74 @@ fn data_flow_dispatch_diamond_keeps_independent_implementations_and_calls(cx: &m
     }
 }
 
+fn assert_hierarchy_alternative(
+    declarations: &str,
+    parents: &str,
+    reason: Option<IncompleteReason>,
+    cx: &mut TestAppContext,
+) {
+    let source = format!(
+        "interface Root {{ transform(input: number): number; }}
+        {declarations}
+        class Direct implements Root {{ transform(other: number): number {{ return other; }} }}
+        class Leaf implements {parents} {{ transform(value: number): number {{ return value; }} }}
+        function run(service: Root, amount: number) {{ return service.transform(amount); }}"
+    );
+    let [candidate, direct] = ["transform(value", "transform(other"]
+        .map(|marker| local_dispatch(&source, "transform(amount", "transform(input", marker));
+    assert_dispatch_alternatives(&source, candidate, direct, reason, cx);
+}
+
 #[gpui::test]
 fn data_flow_dispatch_direct_evidence_does_not_hide_invalid_paths(cx: &mut TestAppContext) {
-    for (parents, extra, valid) in [
-        ("Root, Middle", "interface Middle extends Root {}", true),
-        ("Root, Middle", "interface Middle extends Middle {}", false),
-        ("Middle, Root", "interface Middle extends Middle {}", false),
+    use IncompleteReason::{AmbiguousDefinition, CyclicInheritance, UnverifiedType};
+    for (parents, extra, reason) in [
+        ("Root, Middle", "interface Middle extends Root {}", None),
+        (
+            "Root, Middle",
+            "interface Middle extends Middle {}",
+            Some(CyclicInheritance),
+        ),
+        (
+            "Middle, Root",
+            "interface Middle extends Middle {}",
+            Some(CyclicInheritance),
+        ),
         (
             "Root, Middle",
             "interface Middle {} interface Middle extends Root {}",
-            false,
+            Some(AmbiguousDefinition),
         ),
-        ("Root, Middle", "class Middle {}", false),
+        ("Root, Middle", "class Middle {}", Some(UnverifiedType)),
         (
             "Root, Middle",
             "interface Middle extends Root {} type Middle = Root;",
-            false,
+            Some(AmbiguousDefinition),
         ),
         (
             "Middle",
             "interface Middle extends Root {} interface Middle extends Root {}",
-            false,
+            Some(AmbiguousDefinition),
         ),
         (
             "Middle",
             "interface Middle extends Other {} interface Other extends Middle, Root {}",
-            false,
+            Some(CyclicInheritance),
         ),
     ] {
-        let source = format!("interface Root {{ transform(input: number): number; }}
-            {extra}
-            class Direct implements Root {{ transform(other: number): number {{ return other; }} }}
-            class Leaf implements {parents} {{ transform(value: number): number {{ return value; }} }}
-            function run(service: Root, amount: number) {{ return service.transform(amount); }}");
-        let documents = [document(typescript(), &source, cx)];
-        let targets = ["transform(other", "transform(value"].map(|marker| {
-            let mut target = candidate(&source, "transform(amount", &source, &source, 0);
-            target.definition.callee = 0;
-            target.method = identifier(&source, marker);
-            target
-        });
-        let (trace, _) = trace_with_dispatch(
-            &documents,
-            source.find("amount:").expect("parameter"),
-            Direction::Sinks,
-            &[],
-            &targets,
-        )
-        .expect("independent candidates");
-        assert!(contains(&trace, 0, &source, Kind::Parameter, "other"));
-        assert_eq!(
-            contains(&trace, 0, &source, Kind::Parameter, "value"),
-            valid,
-            "{extra} {trace:?}"
-        );
-        assert_eq!(trace.incomplete, !valid);
+        assert_hierarchy_alternative(extra, parents, reason, cx);
     }
 }
 
 #[gpui::test]
 fn data_flow_dispatch_hierarchy_limits_preserve_short_alternatives(cx: &mut TestAppContext) {
     let mut check = |declarations: &str, parents: &str, accepted: bool| {
-        let source = format!("interface Root {{ transform(input: number): number; }}
-            {declarations}
-            class Direct implements Root {{ transform(other: number): number {{ return other; }} }}
-            class Leaf implements {parents} {{ transform(value: number): number {{ return value; }} }}
-            function run(service: Root, amount: number) {{ return service.transform(amount); }}");
-        let documents = [document(typescript(), &source, cx)];
-        let targets = ["transform(value", "transform(other"].map(|marker| {
-            let mut target = candidate(&source, "transform(amount", &source, &source, 0);
-            target.definition.callee = 0;
-            target.method = identifier(&source, marker);
-            target
-        });
-        for (from, direction, to) in [
-            ("amount:", Direction::Sinks, "value"),
-            ("value:", Direction::Sources, "amount"),
-        ] {
-            let (trace, _) = trace_with_dispatch(
-                &documents,
-                source.find(from).expect("start"),
-                direction,
-                &[],
-                &targets,
-            )
-            .expect("bounded ancestry");
-            assert_eq!(
-                contains(&trace, 0, &source, Kind::Parameter, to),
-                accepted,
-                "{parents} {trace:?}"
-            );
-            assert_eq!(trace.incomplete, !accepted);
-            if direction == Direction::Sinks {
-                assert!(contains(&trace, 0, &source, Kind::Parameter, "other"));
-            }
-        }
+        assert_hierarchy_alternative(
+            declarations,
+            parents,
+            (!accepted).then_some(IncompleteReason::TraversalLimit),
+            cx,
+        );
     };
     let mut chain = String::new();
     let mut previous = "Root".to_owned();

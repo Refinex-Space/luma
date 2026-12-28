@@ -59,6 +59,9 @@ const PRICING: &str = r#"pub fn shipping_fee(packages: u32) -> u32 {
     let handling = 250;
     handling + packages * 35
 }
+mod wholesale {
+    pub fn shipping_fee(packages: u32) -> u32 { packages * 20 }
+}
 "#;
 
 const PRICE: &str = r#"pub trait Price {
@@ -150,10 +153,15 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
 }
 
 fn fixture_range(source: &str, symbol: &str) -> Result<lsp::Range> {
+    fixture_occurrence(source, symbol, 0)
+}
+
+fn fixture_occurrence(source: &str, symbol: &str, occurrence: usize) -> Result<lsp::Range> {
     let (row, prefix) = source
         .lines()
         .enumerate()
-        .find_map(|(row, line)| line.split_once(symbol).map(|(prefix, _)| (row, prefix)))
+        .filter_map(|(row, line)| line.split_once(symbol).map(|(prefix, _)| (row, prefix)))
+        .nth(occurrence)
         .with_context(|| format!("Missing warehouse fixture symbol {symbol}"))?;
     let row = u32::try_from(row)?;
     let column = prefix.encode_utf16().count();
@@ -480,6 +488,21 @@ pub(super) fn preview(
             .context("Missing shipping fee result")?,
         cx,
     )?;
+    let alternative = fixture_occurrence(PRICING, "shipping_fee", 1)?;
+    let uri = lsp::Uri::from_file_path(root.join(PRICING_PATH))
+        .ok()
+        .context("Invalid rate fixture path")?;
+    let candidates = [fixture_range(PRICING, "shipping_fee")?, alternative]
+        .map(|range| lsp::Location::new(uri.clone(), range));
+    server.set_request_handler::<lsp::request::GotoDefinition, _, _>(move |_, _| {
+        let reply = lsp::GotoDefinitionResponse::Array(candidates.to_vec());
+        async move { Ok(Some(reply)) }
+    });
+    cx.dispatch_action(handle.into(), editor::actions::ShowValueSources);
+    shot("01-value-partial", cx)?;
+    ensure!(modal(cx)?, "No explanation for ambiguous definitions");
+    press("escape", cx);
+    pricing_links(root, &server)?;
     cx.dispatch_action(handle.into(), editor::actions::ShowValueSources);
     wait_for_sync(PRICING_PATH, cx)?;
     shot("01-cross-sources", cx)?;

@@ -93,12 +93,14 @@ pub(super) fn parameters(
 pub(super) struct Substitution {
     solutions: BTreeMap<Position, Type>,
     nodes: usize,
+    pub(super) exhausted: bool,
 }
 
 impl Substitution {
     pub(super) fn charge(&mut self, depth: usize) -> Option<()> {
         self.nodes += 1;
-        (self.nodes <= MAX_NODES && depth <= MAX_DEPTH).then_some(())
+        self.exhausted |= self.nodes > MAX_NODES || depth > MAX_DEPTH;
+        (!self.exhausted).then_some(())
     }
 
     // Only the implementation's slots can be unknown. Actual receiver
