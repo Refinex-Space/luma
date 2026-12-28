@@ -111,7 +111,8 @@ pub use available_languages::AvailableLanguage;
 pub use buffer::Operation;
 pub use buffer::*;
 pub use declarations::{
-    Declaration, buffer_declarations, declarations, is_type_declaration, supports_declarations,
+    Declaration, buffer_declarations, declaration_at, declarations, is_type_declaration,
+    supports_declarations,
 };
 pub use diagnostic::{
     Diagnostic, DiagnosticMessage, DiagnosticSourceKind, RelatedInformation, RelatedLocation,

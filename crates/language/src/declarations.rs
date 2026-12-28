@@ -55,7 +55,7 @@ pub fn buffer_declarations(snapshot: &BufferSnapshot, path: &Path) -> Result<Vec
         && !layer.node().has_changes()
         && layer.node().end_byte() == text.len()
     {
-        return Ok(from_tree(&text, layer.node(), outline, path));
+        return Ok(from_tree(&text, layer.node(), outline, path, 0..text.len()));
     }
     declarations(&text, language, path)
 }
@@ -82,12 +82,48 @@ pub fn declarations(
         });
     };
     let tree = HighlightSource::parse(text, grammar)?;
-    Ok(from_tree(text, tree.root_node(), outline, path))
+    Ok(from_tree(
+        text,
+        tree.root_node(),
+        outline,
+        path,
+        0..text.len(),
+    ))
 }
 
-fn from_tree(text: &str, root: Node<'_>, outline: &OutlineConfig, path: &Path) -> Vec<Declaration> {
+/// Restrict the query cursor to intersecting declarations. The matches still
+/// include enclosing items, which establish the identity of methods and traits.
+pub fn declaration_at(
+    snapshot: &BufferSnapshot,
+    text: &str,
+    path: &Path,
+    range: Range<usize>,
+) -> Option<Declaration> {
+    let layer = snapshot.syntax_layers().next()?;
+    if layer.depth != 0
+        || layer.language.id() != snapshot.language()?.id()
+        || layer.node().has_changes()
+        || layer.node().end_byte() != text.len()
+        || range.is_empty()
+        || text.get(range.clone()).is_none()
+    {
+        return None;
+    }
+    let (_, outline) = declaration_query(layer.language)?;
+    from_tree(text, layer.node(), outline, path, range.clone())
+        .into_iter()
+        .find(|item| item.range == range)
+}
+
+fn from_tree(
+    text: &str,
+    root: Node<'_>,
+    outline: &OutlineConfig,
+    path: &Path,
+    range: Range<usize>,
+) -> Vec<Declaration> {
     let mut captures = with_query_cursor(|cursor| {
-        cursor.set_byte_range(0..text.len());
+        cursor.set_byte_range(range);
         let mut matches = cursor.matches(&outline.query, root, text.as_bytes());
         let mut captures = Vec::new();
         while let Some(matched) = matches.next() {

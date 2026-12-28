@@ -70,14 +70,23 @@ impl IndexedSymbol {
     /// or even the middle of a code point. Resolve the declaration again on
     /// the destination snapshot before moving the caret.
     pub fn resolve(&self, snapshot: &BufferSnapshot) -> anyhow::Result<Option<Range<usize>>> {
-        let declarations = language::buffer_declarations(snapshot, self.path.path.as_std_path())?;
+        let path = self.path.path.as_std_path();
         let text = snapshot.text();
-        let mut matches = declarations.into_iter().filter(|item| {
+        let identifies = |item: &language::Declaration| {
             item.name == self.name.as_str()
                 && item.container == self.container.as_str()
                 && item.kind == self.kind
                 && signature(&text, &item.range, item.kind) == self.signature
-        });
+        };
+        if text.get(self.range.clone()) == Some(self.name.as_str())
+            && language::declaration_at(snapshot, &text, path, self.range.clone())
+                .as_ref()
+                .is_some_and(identifies)
+        {
+            return Ok(Some(self.range.clone()));
+        }
+        let declarations = language::buffer_declarations(snapshot, path)?;
+        let mut matches = declarations.into_iter().filter(identifies);
         let Some(first) = matches.next() else {
             return Ok(None);
         };
@@ -121,6 +130,18 @@ impl SymbolQuery<'_> {
         }
     }
 
+    /// An explicit acronym should find a complete set of camel-case initials
+    /// before a partial, case-insensitive prefix or a loose subsequence.
+    pub fn matches_initials(name: &str, query: &str) -> bool {
+        query.len() > 1
+            && query.bytes().all(|letter| letter.is_ascii_uppercase())
+            && name.bytes().next() == query.bytes().next()
+            && name
+                .bytes()
+                .filter(u8::is_ascii_uppercase)
+                .eq(query.bytes())
+    }
+
     pub fn matches_container(qualifier: &str, container: &str, path: &RelPath) -> bool {
         if qualifier.is_empty() {
             return true;
@@ -152,10 +173,57 @@ impl SymbolQuery<'_> {
     }
 }
 
-#[derive(Default)]
 struct NameTable {
+    candidates: Box<[StringMatchCandidate]>,
+    ends: Box<[usize]>,
+    postings: Box<[(u32, u32)]>,
+}
+
+impl NameTable {
+    fn occurrences(&self, id: usize) -> Option<&[(u32, u32)]> {
+        let end = *self.ends.get(id)?;
+        let start = if id == 0 { 0 } else { *self.ends.get(id - 1)? };
+        self.postings.get(start..end)
+    }
+}
+
+#[derive(Default)]
+struct NameTableBuilder {
     candidates: Vec<StringMatchCandidate>,
-    postings: Vec<Vec<(usize, usize)>>,
+    counts: Vec<usize>,
+    pending: Vec<(usize, (u32, u32))>,
+}
+
+impl NameTableBuilder {
+    fn add_name(&mut self, name: &SharedString) -> usize {
+        let id = self.candidates.len();
+        self.candidates
+            .push(StringMatchCandidate::new(id, name.clone()));
+        self.counts.push(0);
+        id
+    }
+
+    fn finish(mut self) -> NameTable {
+        // Count first, then scatter in source order. Each cursor starts at
+        // its bucket's first slot and ends one past the last occurrence.
+        let mut offset = 0;
+        for count in &mut self.counts {
+            let size = *count;
+            *count = offset;
+            offset += size;
+        }
+        let mut postings = vec![(0, 0); self.pending.len()];
+        for (id, location) in self.pending {
+            let cursor = &mut self.counts[id];
+            postings[*cursor] = location;
+            *cursor += 1;
+        }
+        NameTable {
+            candidates: self.candidates.into_boxed_slice(),
+            ends: self.counts.into_boxed_slice(),
+            postings: postings.into_boxed_slice(),
+        }
+    }
 }
 
 pub(super) struct Segment {
@@ -167,8 +235,8 @@ pub(super) struct Segment {
 
 impl Segment {
     pub(super) fn new(root: WorktreeId, files: Vec<Arc<IndexedFile>>) -> Self {
-        let mut types = NameTable::default();
-        let mut members = NameTable::default();
+        let mut types = NameTableBuilder::default();
+        let mut members = NameTableBuilder::default();
         let mut keys = HashMap::default();
         for (file_index, file) in files.iter().enumerate() {
             for (record_index, record) in file.data.records.iter().enumerate() {
@@ -176,24 +244,20 @@ impl Segment {
                 let table = if is_type { &mut types } else { &mut members };
                 let slot = *keys
                     .entry((is_type, record.name.as_str()))
-                    .or_insert_with(|| {
-                        let id = table.candidates.len();
-                        table
-                            .candidates
-                            .push(StringMatchCandidate::new(id, record.name.clone()));
-                        table.postings.push(Vec::new());
-                        id
-                    });
-                if let Some(postings) = table.postings.get_mut(slot) {
-                    postings.push((file_index, record_index));
-                }
+                    .or_insert_with(|| table.add_name(&record.name));
+                // A segment has at most 96 files. Each source is capped at
+                // 8 MiB and cached record counts are checked at load time.
+                table.counts[slot] += 1;
+                table
+                    .pending
+                    .push((slot, (file_index as u32, record_index as u32)));
             }
         }
         Self {
             root,
             files,
-            types,
-            members,
+            types: types.finish(),
+            members: members.finish(),
         }
     }
 }
@@ -201,9 +265,11 @@ impl Segment {
 struct Scored<'a> {
     file: &'a IndexedFile,
     record: &'a Record,
+    container: &'a SharedString,
     score: f64,
     positions: Vec<usize>,
     exact: bool,
+    initials: bool,
 }
 
 pub(super) fn search(
@@ -224,22 +290,32 @@ pub(super) fn search(
             if cancelled.load(Ordering::Acquire) {
                 return Vec::new();
             }
-            let matches = match_strings(
-                &table.candidates,
-                leaf,
-                StringMatchOptions {
-                    case: Case::Ignore,
-                    cancel_flag: Some(cancelled),
-                    ..Default::default()
-                },
-            );
+            // With no leaf, nucleo returns candidates in input order. Walk them
+            // lazily so the initial picker doesn't allocate a match per name.
+            let matches = if leaf.is_empty() {
+                itertools::Either::Left((0..table.candidates.len()).map(|id| (id, 0., Vec::new())))
+            } else {
+                itertools::Either::Right(
+                    match_strings(
+                        &table.candidates,
+                        leaf,
+                        StringMatchOptions {
+                            case: Case::Ignore,
+                            cancel_flag: Some(cancelled),
+                            ..Default::default()
+                        },
+                    )
+                    .into_iter()
+                    .map(|matched| (matched.candidate_id, matched.score, matched.positions)),
+                )
+            };
             let mut added = 0;
-            'names: for matched in matches {
-                let Some(postings) = table.postings.get(matched.candidate_id) else {
+            'names: for (candidate_id, score, positions) in matches {
+                let Some(postings) = table.occurrences(candidate_id) else {
                     continue;
                 };
                 for &(file_index, record_index) in postings {
-                    let Some(file) = segment.files.get(file_index) else {
+                    let Some(file) = segment.files.get(file_index as usize) else {
                         continue;
                     };
                     if (file.ignored && !query.include_ignored)
@@ -248,22 +324,24 @@ pub(super) fn search(
                     {
                         continue;
                     }
-                    let Some(record) = file.data.records.get(record_index) else {
+                    let Some(record) = file.data.records.get(record_index as usize) else {
                         continue;
                     };
-                    if !SymbolQuery::matches_container(
-                        qualifier,
-                        &record.container,
-                        &file.path.path,
-                    ) {
+                    let Some(container) = file.data.containers.get(record.container as usize)
+                    else {
+                        continue;
+                    };
+                    if !SymbolQuery::matches_container(qualifier, container, &file.path.path) {
                         continue;
                     }
                     found.push(Scored {
                         file,
                         record,
-                        score: matched.score,
-                        positions: matched.positions.clone(),
+                        container,
+                        score,
+                        positions: positions.clone(),
                         exact: record.name.eq_ignore_ascii_case(leaf),
+                        initials: SymbolQuery::matches_initials(&record.name, leaf),
                     });
                     added += 1;
                     if added >= query.limit {
@@ -276,6 +354,7 @@ pub(super) fn search(
     found.sort_unstable_by(|a, b| {
         b.exact
             .cmp(&a.exact)
+            .then_with(|| b.initials.cmp(&a.initials))
             .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| a.record.name.cmp(&b.record.name))
             .then_with(|| a.file.path.cmp(&b.file.path))
@@ -287,14 +366,51 @@ pub(super) fn search(
         .map(|hit| SymbolMatch {
             symbol: IndexedSymbol {
                 path: hit.file.path.clone(),
-                name: hit.record.name.clone().into(),
+                name: hit.record.name.clone(),
                 signature: hit.record.signature,
                 kind: SymbolKind::from_proto(hit.record.kind),
-                container: hit.record.container.clone().into(),
-                range: hit.record.range.clone(),
+                container: hit.container.clone(),
+                range: hit.record.offsets(),
                 point: PointUtf16::new(hit.record.row, hit.record.column),
             },
             positions: hit.positions,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contiguous_occurrences_keep_source_order_and_empty_tables() {
+        let empty = NameTableBuilder::default().finish();
+        assert!(empty.occurrences(0).is_none());
+        let mut builder = NameTableBuilder::default();
+        for name in ["first", "second", "third"] {
+            builder.add_name(&SharedString::from(name));
+        }
+        for (slot, location) in [
+            (0, (0, 0)),
+            (1, (0, 1)),
+            (0, (0, 2)),
+            (2, (1, 0)),
+            (0, (1, 1)),
+            (1, (95, 80_000)),
+        ] {
+            builder.counts[slot] += 1;
+            builder.pending.push((slot, location));
+        }
+        let table = builder.finish();
+        assert_eq!(
+            table.occurrences(0),
+            Some([(0, 0), (0, 2), (1, 1)].as_slice())
+        );
+        assert_eq!(
+            table.occurrences(1),
+            Some([(0, 1), (95, 80_000)].as_slice())
+        );
+        assert_eq!(table.occurrences(2), Some([(1, 0)].as_slice()));
+        assert!(table.occurrences(3).is_none());
+    }
 }

@@ -97,6 +97,104 @@ async fn updates_and_removals_maintain_worktree_identity(cx: &mut TestAppContext
     assert_eq!(find(&index, "UserStore", cx).len(), 1);
 }
 
+#[test]
+fn completing_later_segments_does_not_wait_for_a_slow_file_or_shuffle_records() {
+    let end = 16 + FILES_PER_SEGMENT + 3;
+    let mut batches = SegmentBatches::new(end, true, true);
+    for ordinal in (1..8).rev() {
+        assert!(batches.finish(ordinal, ordinal).is_none());
+    }
+    for group in [8..16, 16..(end - 3), (end - 3)..end] {
+        let mut published = None;
+        for ordinal in group.clone().rev() {
+            let ready = batches.finish(ordinal, ordinal);
+            if let Some(ready) = ready {
+                assert!(published.is_none());
+                published = Some(ready.collect::<Vec<_>>());
+            }
+        }
+        assert_eq!(
+            published.expect("independent batch"),
+            group.collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        batches
+            .finish(0, 0)
+            .expect("slow batch")
+            .collect::<Vec<_>>(),
+        (0..8).collect::<Vec<_>>()
+    );
+    assert!(batches.pending.is_empty());
+    for initial in [true, false] {
+        for count in [1, 7, 8, 9, 15, 16, 17, 95, 96, 97, 112, 113, 450] {
+            let mut batches = SegmentBatches::new(count, initial, false);
+            let mut all = Vec::new();
+            for ordinal in 0..count {
+                if let Some(items) = batches.finish(ordinal, ordinal) {
+                    all.extend(items);
+                }
+            }
+            assert_eq!(all, (0..count).collect::<Vec<_>>());
+            assert!(batches.pending.is_empty());
+        }
+    }
+}
+
+#[gpui::test]
+async fn interactive_request_wakes_initial_roots_but_not_edit_debounce(cx: &mut TestAppContext) {
+    let (fs, project) = setup(cx).await;
+    let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));
+    cx.run_until_parked();
+    assert!(index.read_with(cx, |index, _| index.progress().building));
+    index.read_with(cx, |index, _| index.prioritize("UserStore"));
+    cx.run_until_parked();
+    assert_eq!(find(&index, "UserStore", cx).len(), 2);
+    fs.insert_file(path!("/alpha/types.rs"), b"struct NewStore;".to_vec())
+        .await;
+    cx.run_until_parked();
+    index.read_with(cx, |index, _| index.prioritize("NewStore"));
+    cx.run_until_parked();
+    assert!(index.read_with(cx, |index, _| index.progress().building));
+    wait(cx);
+    assert_eq!(find(&index, "NewStore", cx).len(), 1);
+}
+
+#[gpui::test]
+async fn a_damaged_block_reparses_only_its_source_and_a_bad_directory_is_discarded(
+    cx: &mut TestAppContext,
+) {
+    let (_, project) = setup(cx).await;
+    let directory = tempfile::tempdir().expect("cache");
+    let open = |cx: &mut TestAppContext| {
+        cx.new(|cx| SymbolIndex::test_with_cache(project.clone(), directory.path().to_owned(), cx))
+    };
+    let initial = open(cx);
+    wait(cx);
+    drop(initial);
+    let path = cache::path(directory.path(), path!("/alpha").as_ref());
+    let mut bytes = std::fs::read(&path).expect("written");
+    *bytes.first_mut().expect("first record") = b'!';
+    std::fs::write(&path, &bytes).expect("damage one block");
+    let repaired = open(cx);
+    wait(cx);
+    assert_eq!(find(&repaired, "UserStore", cx).len(), 2);
+    assert_eq!(find(&repaired, "Data", cx).len(), 1);
+    assert_eq!(
+        repaired.read_with(cx, |index, _| index.progress().parsed),
+        1
+    );
+    drop(repaired);
+    let mut bytes = std::fs::read(&path).expect("rewritten");
+    bytes.truncate(bytes.len().saturating_sub(8));
+    std::fs::write(&path, &bytes).expect("truncate directory");
+    let fresh = open(cx);
+    wait(cx);
+    assert_eq!(find(&fresh, "Data", cx).len(), 1);
+    assert_eq!(fresh.read_with(cx, |index, _| index.progress().parsed), 2);
+    assert_eq!(fresh.read_with(cx, |index, _| index.progress().reused), 1);
+}
+
 #[gpui::test]
 async fn persistent_records_verify_file_contents_and_recover_from_corruption(
     cx: &mut TestAppContext,
@@ -117,6 +215,14 @@ async fn persistent_records_verify_file_contents_and_recover_from_corruption(
     wait(cx);
     assert_eq!(warm.read_with(cx, |index, _| index.progress.parsed), 0);
     drop(warm);
+    let invalid_container = content.replacen("\"container\":0", "\"container\":9", 1);
+    assert_ne!(content, invalid_container);
+    std::fs::write(&path, invalid_container).expect("out-of-bounds container");
+    let recovered = new_index(cx);
+    wait(cx);
+    assert_eq!(recovered.read_with(cx, |index, _| index.progress.parsed), 1);
+    assert_eq!(find(&recovered, "UserStore", cx).len(), 2);
+    drop(recovered);
     let wrong_row = content.replacen("\"row\":0", "\"row\":1", 1);
     assert_ne!(wrong_row, content);
     std::fs::write(&path, wrong_row).expect("cache with plausible but wrong coordinate");
@@ -220,4 +326,175 @@ fn query_scope_accepts_java_binary_names_and_rust_paths() {
     );
     assert_eq!(SymbolQuery::parts("Foo::bar"), ("Foo", "bar"));
     assert_eq!(SymbolQuery::parts("Type#field"), ("Type", "field"));
+}
+
+#[gpui::test]
+async fn busy_root_cannot_starve_or_replace_an_independent_index(cx: &mut TestAppContext) {
+    let (fs, project) = setup(cx).await;
+    let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));
+    cx.run_until_parked();
+    let beta = project.read_with(cx, |project, cx| {
+        project
+            .find_project_path(path!("/beta/types.rs"), cx)
+            .expect("beta")
+            .worktree_id
+    });
+    for revision in 0..5 {
+        cx.executor().advance_clock(Duration::from_millis(70));
+        fs.insert_file(
+            path!("/beta/types.rs"),
+            format!("struct Revision{revision};").into_bytes(),
+        )
+        .await;
+        cx.run_until_parked();
+    }
+    let retained = index.read_with(cx, |index, _| {
+        assert!(index.progress().building);
+        let segment = index
+            .snapshot
+            .segments
+            .iter()
+            .find(|segment| segment.root != beta)
+            .expect("independent root");
+        assert!(
+            segment.files.iter().any(|file| file
+                .data
+                .records
+                .iter()
+                .any(|record| record.name == "Data"))
+        );
+        segment.clone()
+    });
+    wait(cx);
+    assert_eq!(find(&index, "Revision4", cx).len(), 1);
+    assert!(find(&index, "Revision3", cx).is_empty());
+    assert!(index.read_with(cx, |index, _| {
+        index
+            .snapshot
+            .segments
+            .iter()
+            .any(|segment| Arc::ptr_eq(segment, &retained))
+    }));
+    project.update(cx, |project, cx| project.remove_worktree(beta, cx));
+    wait(cx);
+    assert!(find(&index, "Revision4", cx).is_empty());
+}
+
+#[gpui::test]
+async fn incremental_index_reuses_postings_and_matches_a_fresh_scan(cx: &mut TestAppContext) {
+    let (fs, project) = setup(cx).await;
+    let mut code = serde_json::Map::new();
+    for number in 0..260 {
+        code.insert(
+            format!("source_{number}.rs"),
+            format!("struct Item{number};").into(),
+        );
+    }
+    fs.insert_tree(path!("/alpha/many"), serde_json::Value::Object(code))
+        .await;
+    cx.run_until_parked();
+    let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));
+    wait(cx);
+    let previous = index.read_with(cx, |index, _| index.snapshot());
+    let untouched = previous
+        .segments
+        .iter()
+        .find(|segment| {
+            segment.files.len() == FILES_PER_SEGMENT
+                && segment
+                    .files
+                    .iter()
+                    .all(|file| !file.path.path.as_unix_str().ends_with("source_25.rs"))
+        })
+        .expect("large untouched segment")
+        .clone();
+    for version in 0..5 {
+        fs.insert_file(
+            path!("/alpha/many/source_25.rs"),
+            format!("struct Current{version};").into_bytes(),
+        )
+        .await;
+        cx.run_until_parked();
+    }
+    wait(cx);
+    index.read_with(cx, |index, _| {
+        assert_eq!(index.progress.parsed, 1);
+        assert!(
+            index
+                .snapshot
+                .segments
+                .iter()
+                .any(|segment| Arc::ptr_eq(segment, &untouched))
+        );
+    });
+    assert!(
+        find(&index, "Item25", cx)
+            .iter()
+            .all(|hit| hit.name != "Item25")
+    );
+    assert_eq!(find(&index, "Current4", cx).len(), 1);
+    let fresh = cx.new(|cx| SymbolIndex::new(project, cx));
+    wait(cx);
+    let records = |index: &Entity<SymbolIndex>, cx: &TestAppContext| {
+        index.read_with(cx, |index, _| {
+            let mut result = Vec::new();
+            for segment in &index.snapshot.segments {
+                for file in &segment.files {
+                    for record in &file.data.records {
+                        result.push((
+                            file.path.clone(),
+                            record.name.clone(),
+                            record.range.start,
+                            record.range.end,
+                        ));
+                    }
+                }
+            }
+            result.sort();
+            result
+        })
+    };
+    assert_eq!(records(&index, cx), records(&fresh, cx));
+}
+
+#[gpui::test]
+async fn symbol_index_branch_switch_retires_removed_renamed_and_ignored_declarations(
+    cx: &mut TestAppContext,
+) {
+    let (fs, project) = setup(cx).await;
+    let git = PathBuf::from(path!("/alpha/.git"));
+    fs.set_branch_name(&git, Some("main"));
+    let index = cx.new(|cx| SymbolIndex::new(project, cx));
+    wait(cx);
+    assert_eq!(find(&index, "Data", cx).len(), 1);
+    fs.pause_events();
+    fs.set_branch_name(&git, Some("experiment"));
+    fs.insert_file(path!("/alpha/.gitignore"), b"types.rs\n".to_vec())
+        .await;
+    fs.remove_file(path!("/alpha/inner/data.rs").as_ref(), Default::default())
+        .await
+        .expect("deleted on experiment");
+    fs.insert_file(path!("/alpha/inner/price.rs"), b"struct Price;".to_vec())
+        .await;
+    fs.unpause_events_and_flush();
+    wait(cx);
+    assert!(find(&index, "Data", cx).is_empty());
+    assert_eq!(find(&index, "UserStore", cx).len(), 1);
+    assert_eq!(find(&index, "Price", cx).len(), 1);
+    assert_eq!(find(&index, "ShouldStayHidden", cx).len(), 1);
+    fs.pause_events();
+    fs.set_branch_name(&git, Some("main"));
+    fs.insert_file(path!("/alpha/.gitignore"), b"ignored.rs\n".to_vec())
+        .await;
+    fs.insert_file(path!("/alpha/inner/data.rs"), b"struct Data;".to_vec())
+        .await;
+    fs.remove_file(path!("/alpha/inner/price.rs").as_ref(), Default::default())
+        .await
+        .expect("deleted on main");
+    fs.unpause_events_and_flush();
+    wait(cx);
+    assert_eq!(find(&index, "Data", cx).len(), 1);
+    assert!(find(&index, "Price", cx).is_empty());
+    assert_eq!(find(&index, "UserStore", cx).len(), 2);
+    assert!(find(&index, "ShouldStayHidden", cx).is_empty());
 }

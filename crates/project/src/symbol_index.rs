@@ -8,10 +8,11 @@ use crate::{
     Entry, Event, Project, ProjectEntryId, ProjectPath, WorktreeId,
     trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
 };
+use async_lock::Semaphore;
 use collections::{HashMap, HashSet};
 use fs::{Fs, MTime};
 use futures::{StreamExt, stream};
-use gpui::{App, AppContext, BackgroundExecutor, Context, Entity, Priority, Task};
+use gpui::{App, AppContext, BackgroundExecutor, Context, Entity, Priority, SharedString, Task};
 use language::{Language, LanguageId, LanguageRegistry, SymbolKind};
 use parking_lot::Mutex;
 use postage::stream::Stream as _;
@@ -52,10 +53,10 @@ struct Revision {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
-    name: String,
-    container: String,
+    name: SharedString,
+    container: u32,
     kind: i32,
-    range: Range<usize>,
+    range: Range<u32>,
     row: u32,
     column: u32,
     signature: u64,
@@ -65,7 +66,14 @@ struct Record {
 struct FileSymbols {
     digest: String,
     language: String,
-    records: Vec<Record>,
+    containers: Box<[SharedString]>,
+    records: Box<[Record]>,
+}
+
+impl Record {
+    fn offsets(&self) -> Range<usize> {
+        self.range.start as usize..self.range.end as usize
+    }
 }
 
 struct IndexedFile {
@@ -91,10 +99,9 @@ pub struct SymbolIndex {
     project: Entity<Project>,
     snapshot: SymbolSnapshot,
     progress: IndexProgress,
-    generation: usize,
-    cache_lease: Arc<AtomicBool>,
+    scans: HashMap<WorktreeId, RootScan>,
+    permits: Arc<Semaphore>,
     load_cache: bool,
-    scan: Option<Task<()>>,
     language_watch: Option<Task<()>>,
     priority: Arc<Mutex<String>>,
     include_ignored: bool,
@@ -127,10 +134,14 @@ impl SymbolIndex {
             project: project.clone(),
             snapshot: SymbolSnapshot::default(),
             progress: IndexProgress::default(),
-            generation: 0,
-            cache_lease: Arc::default(),
+            scans: HashMap::default(),
+            permits: Arc::new(Semaphore::new(
+                cx.background_executor()
+                    .num_cpus()
+                    .saturating_sub(1)
+                    .clamp(1, 6),
+            )),
             load_cache: true,
-            scan: None,
             language_watch: None,
             priority: Arc::default(),
             include_ignored: false,
@@ -151,29 +162,55 @@ impl SymbolIndex {
             })
             .detach();
         }
-        cx.subscribe(&project, |index, _, event, cx| {
-            match event {
-                Event::WorktreeUpdatedEntries(root, changes) => {
-                    let invalid = Arc::make_mut(&mut index.snapshot.invalid);
-                    for (path, _, _) in changes.iter() {
-                        invalid.insert(ProjectPath {
-                            worktree_id: *root,
-                            path: path.clone(),
-                        });
+        cx.subscribe(&project, |index, _, event, cx| match event {
+            Event::WorktreeUpdatedEntries(root, changes) if !changes.is_empty() => {
+                let Some(handle) = index.project.read(cx).worktree_for_id(*root, cx) else {
+                    return;
+                };
+                let tree = handle.read(cx);
+                let invalid = Arc::make_mut(&mut index.snapshot.invalid);
+                let mut files_only = true;
+                for (path, _, change) in changes.iter() {
+                    if *change == crate::PathChange::Removed
+                        || !tree
+                            .entry_for_path(path)
+                            .is_some_and(|entry| entry.is_file())
+                        || matches!(
+                            path.file_name(),
+                            Some(".gitignore" | ".ignore" | ".gitmodules" | "settings.json")
+                        )
+                    {
+                        files_only = false;
                     }
+                    invalid.insert(ProjectPath {
+                        worktree_id: *root,
+                        path: path.clone(),
+                    });
                 }
-                Event::WorktreeRemoved(root) => {
-                    index
+                if !files_only {
+                    for file in index
                         .snapshot
                         .segments
-                        .retain(|segment| segment.root != *root);
-                    Arc::make_mut(&mut index.snapshot.invalid)
-                        .retain(|path| path.worktree_id != *root);
+                        .iter()
+                        .filter(|segment| segment.root == *root)
+                        .flat_map(|segment| &segment.files)
+                    {
+                        if file.path.path.ancestors().any(|ancestor| {
+                            invalid.contains(&ProjectPath {
+                                worktree_id: *root,
+                                path: ancestor.into(),
+                            })
+                        }) {
+                            invalid.insert(file.path.clone());
+                        }
+                    }
                 }
-                Event::WorktreeAdded(_) | Event::WorktreePathsChanged { .. } => {}
-                _ => return,
+                index.schedule_root(*root, files_only, cx);
             }
-            index.schedule(cx);
+            Event::WorktreeRemoved(root) => index.remove_root(*root, cx),
+            Event::WorktreeAdded(root) => index.schedule_root(*root, false, cx),
+            Event::WorktreePathsChanged { .. } => index.schedule(cx),
+            _ => {}
         })
         .detach();
 
@@ -206,6 +243,15 @@ impl SymbolIndex {
     pub fn prioritize(&self, query: &str) {
         if self.progress.building {
             *self.priority.lock() = query.to_lowercase();
+            if !query.is_empty() {
+                for scan in self.scans.values() {
+                    if let Some(wake) = scan.wake.lock().take()
+                        && wake.send(()).is_err()
+                    {
+                        log::trace!("Initial symbol scan already started");
+                    }
+                }
+            }
         }
     }
 
@@ -224,99 +270,203 @@ impl SymbolIndex {
     }
 
     fn schedule(&mut self, cx: &mut Context<Self>) {
-        self.generation += 1;
-        self.cache_lease.store(false, Ordering::Release);
-        self.cache_lease = Arc::new(AtomicBool::new(true));
-        let generation = self.generation;
-        self.progress.building = true;
-        cx.notify();
-        self.scan = Some(cx.spawn(async move |index, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(120))
-                .await;
-            let Ok(roots) = index.read_with(cx, |this, cx| {
-                this.project
-                    .read(cx)
-                    .visible_worktrees(cx)
-                    .filter(|tree| tree.read(cx).is_local())
-                    .collect::<Vec<_>>()
-            }) else {
-                return;
-            };
-            for root in &roots {
-                let ready = root.read_with(cx, |tree, _| {
-                    tree.as_local().map(|local| local.scan_complete())
-                });
-                if let Some(ready) = ready {
-                    ready.await;
-                }
-            }
+        let roots = self
+            .project
+            .read(cx)
+            .visible_worktrees(cx)
+            .filter(|tree| tree.read(cx).is_local())
+            .map(|tree| tree.read(cx).id())
+            .collect::<HashSet<_>>();
+        self.scans.retain(|root, _| roots.contains(root));
+        self.snapshot
+            .segments
+            .retain(|segment| roots.contains(&segment.root));
+        Arc::make_mut(&mut self.snapshot.invalid).retain(|path| roots.contains(&path.worktree_id));
+        for root in roots {
+            self.schedule_root(root, false, cx);
+        }
+        self.update_progress(cx);
+    }
 
+    fn remove_root(&mut self, root: WorktreeId, cx: &mut Context<Self>) {
+        self.scans.remove(&root);
+        self.snapshot
+            .segments
+            .retain(|segment| segment.root != root);
+        Arc::make_mut(&mut self.snapshot.invalid).retain(|path| path.worktree_id != root);
+        self.update_progress(cx);
+    }
+
+    fn update_progress(&mut self, cx: &mut Context<Self>) {
+        let mut total = IndexProgress::default();
+        for scan in self.scans.values() {
+            let progress = scan.progress;
+            total.building |= progress.building;
+            total.total += progress.total;
+            total.reused += progress.reused;
+            total.parsed += progress.parsed;
+            total.skipped += progress.skipped;
+            total.declarations += progress.declarations;
+        }
+        self.progress = total;
+        cx.notify();
+    }
+
+    fn schedule_root(&mut self, id: WorktreeId, files_only: bool, cx: &mut Context<Self>) {
+        let Some(root) = self
+            .project
+            .read(cx)
+            .worktree_for_id(id, cx)
+            .filter(|root| root.read(cx).is_visible() && root.read(cx).is_local())
+        else {
+            self.remove_root(id, cx);
+            return;
+        };
+        if !self.progress.building {
+            for scan in self.scans.values_mut() {
+                scan.progress.reused += scan.progress.parsed;
+                scan.progress.parsed = 0;
+            }
+        }
+        let previous = self.scans.get(&id);
+        let incremental = files_only && previous.is_some_and(|scan| scan.ready);
+        let mut progress = previous.map(|scan| scan.progress).unwrap_or_default();
+        progress.building = true;
+        let lease = Arc::new(AtomicBool::new(true));
+        let active = lease.clone();
+        let initial = !self
+            .snapshot
+            .segments
+            .iter()
+            .any(|segment| segment.root == id);
+        let (wake, demand) = futures::channel::oneshot::channel();
+        let task = cx.spawn(async move |index, cx| {
+            let delay = cx.background_executor().timer(Duration::from_millis(120));
+            if initial {
+                // An explicit search may bypass startup coalescing, never the
+                // worktree scan, permission checks, or debounce of later edits.
+                futures::pin_mut!(delay);
+                drop(futures::future::select(delay, demand).await);
+            } else {
+                delay.await;
+            }
+            let ready = root.read_with(cx, |tree, _| {
+                tree.as_local().map(|local| local.scan_complete())
+            });
+            if let Some(ready) = ready {
+                ready.await;
+            }
             let Ok(Some(source)) = index.read_with(cx, |this, cx| {
-                if generation != this.generation {
+                let project = this.project.read(cx);
+                if !active.load(Ordering::Acquire)
+                    || project.worktree_for_id(id, cx).as_ref() != Some(&root)
+                    || !root.read(cx).is_visible()
+                {
                     return None;
                 }
-                let project = this.project.read(cx);
                 let restricted =
                     TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx);
-                let cache_directory = if restricted {
-                    None
-                } else {
-                    this.cache_directory.clone()
+                let previous = SymbolSnapshot {
+                    segments: this
+                        .snapshot
+                        .segments
+                        .iter()
+                        .filter(|segment| segment.root == id)
+                        .cloned()
+                        .collect(),
+                    invalid: Arc::new(
+                        this.snapshot
+                            .invalid
+                            .iter()
+                            .filter(|path| path.worktree_id == id)
+                            .cloned()
+                            .collect(),
+                    ),
                 };
                 Some(Source {
                     priority: this.priority.clone(),
-                    cache_lease: this.cache_lease.clone(),
+                    cache_lease: active.clone(),
                     load_cache: this.load_cache,
-                    roots: roots.iter().map(|root| root.read(cx).snapshot()).collect(),
+                    files_only: incremental && previous.invalid.len() <= FILES_PER_SEGMENT,
+                    permits: this.permits.clone(),
+                    root: root.read(cx).snapshot(),
                     fs: project.fs().clone(),
                     registry: project.languages().clone(),
-                    previous: this.snapshot.clone(),
+                    previous,
                     include_ignored: this.include_ignored,
-                    cache_directory,
+                    cache_directory: (!restricted)
+                        .then(|| this.cache_directory.clone())
+                        .flatten(),
                 })
             }) else {
                 return;
             };
+            let first_load = source.previous.segments.is_empty();
             let executor = cx.background_executor().clone();
             let (sender, receiver) = async_channel::bounded(2);
             let task = cx.background_spawn(async move { source.build(executor, sender).await });
-            let mut next = SymbolSnapshot::default();
-            let incremental = index
-                .read_with(cx, |index, _| !index.snapshot.segments.is_empty())
-                .unwrap_or(false);
+            let mut next = Vec::new();
             while let Ok((segment, progress)) = receiver.recv().await {
                 if let Some(segment) = segment {
-                    next.segments.push(segment);
+                    next.push(segment);
                 }
-                // Do not make unchanged declarations disappear while regenerating
-                // other shards. The first load can publish immediately.
-                if incremental && progress.building {
+                // An established root stays searchable as a unit. Other roots can
+                // finish, be searched and accept edits while this one is scanning.
+                if !first_load && progress.building {
                     continue;
                 }
                 let Ok(true) = index.update(cx, |this, cx| {
-                    if generation != this.generation {
+                    let Some(scan) = this
+                        .scans
+                        .get_mut(&id)
+                        .filter(|scan| Arc::ptr_eq(&active, &scan.lease))
+                    else {
                         return false;
-                    }
-                    this.snapshot = next.clone();
-                    this.progress = progress;
+                    };
+                    this.snapshot.segments.retain(|segment| segment.root != id);
+                    this.snapshot.segments.extend(next.iter().cloned());
+                    scan.progress = progress;
                     if !progress.building {
-                        this.load_cache = true;
+                        scan.ready = progress.skipped == 0;
+                        Arc::make_mut(&mut this.snapshot.invalid)
+                            .retain(|path| path.worktree_id != id);
+                        if this.scans.values().all(|scan| !scan.progress.building) {
+                            this.load_cache = true;
+                        }
                     }
-                    cx.notify();
+                    this.update_progress(cx);
                     true
                 }) else {
                     return;
                 };
             }
             task.await;
-        }));
+        });
+        self.scans.insert(
+            id,
+            RootScan {
+                wake: Mutex::new(initial.then_some(wake)),
+                lease,
+                progress,
+                ready: incremental,
+                _task: task,
+            },
+        );
+        self.update_progress(cx);
     }
 }
 
-impl Drop for SymbolIndex {
+struct RootScan {
+    wake: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+    lease: Arc<AtomicBool>,
+    progress: IndexProgress,
+    ready: bool,
+    _task: Task<()>,
+}
+
+impl Drop for RootScan {
     fn drop(&mut self) {
-        self.cache_lease.store(false, Ordering::Release);
+        self.lease.store(false, Ordering::Release);
     }
 }
 
@@ -324,7 +474,9 @@ struct Source {
     priority: Arc<Mutex<String>>,
     cache_lease: Arc<AtomicBool>,
     load_cache: bool,
-    roots: Vec<worktree::Snapshot>,
+    permits: Arc<Semaphore>,
+    root: worktree::Snapshot,
+    files_only: bool,
     fs: Arc<dyn Fs>,
     registry: Arc<LanguageRegistry>,
     previous: SymbolSnapshot,
@@ -378,6 +530,110 @@ pub fn can_navigate(
         && (include_ignored
             || !tree.is_path_ignored(&path.path)
             || settings.is_path_always_included(&path.path, false))
+}
+
+/// Analysis can expose the surrounding source. Apply current path policies even
+/// when a worktree entry or an already open buffer predates those policies.
+pub fn can_inspect_source(project: &Project, path: &ProjectPath, writable: bool, cx: &App) -> bool {
+    !project.is_shared()
+        && !project.is_disconnected(cx)
+        && (!writable || (project.is_local() && !project.is_read_only(cx)))
+        && project
+            .absolute_path(path, cx)
+            .is_some_and(|absolute| !project.is_generated_java(&absolute))
+        && can_inspect_worktree_source(&project.worktree_store(), path, writable, cx)
+}
+
+pub(crate) fn can_inspect_worktree_source(
+    store: &Entity<crate::worktree_store::WorktreeStore>,
+    path: &ProjectPath,
+    writable: bool,
+    cx: &App,
+) -> bool {
+    store
+        .read(cx)
+        .worktree_for_id(path.worktree_id, cx)
+        .and_then(|tree| tree.read(cx).entry_for_path(&path.path))
+        .is_some_and(|entry| eligible(entry, false))
+        && visible_source_prefix(store, path, &path.path, writable, cx)
+}
+
+/// A language service can name a file below an unloaded directory. Only
+/// metadata for an already visible, permitted ancestor may be expanded.
+/// The final entry still has to pass the full source checks before reading.
+pub(crate) fn pending_source_directory(
+    project: &Project,
+    path: &ProjectPath,
+    cx: &App,
+) -> Option<ProjectEntryId> {
+    let tree = project.worktree_for_id(path.worktree_id, cx)?.read(cx);
+    if !project.is_local()
+        || project.is_shared()
+        || project.is_disconnected(cx)
+        || tree.entry_for_path(&path.path).is_some()
+        || project.is_generated_java(&tree.absolutize(&path.path))
+    {
+        return None;
+    }
+    let parent = path
+        .path
+        .ancestors()
+        .skip(1)
+        .find_map(|part| tree.entry_for_path(part))?;
+    (parent.kind.is_unloaded()
+        && visible_source_prefix(&project.worktree_store(), path, &parent.path, false, cx))
+    .then_some(parent.id)
+}
+
+fn visible_source_prefix(
+    store: &Entity<crate::worktree_store::WorktreeStore>,
+    path: &ProjectPath,
+    known: &RelPath,
+    writable: bool,
+    cx: &App,
+) -> bool {
+    use settings::Settings as _;
+    let Some(handle) = store.read(cx).worktree_for_id(path.worktree_id, cx) else {
+        return false;
+    };
+    let tree = handle.read(cx);
+    let absolute = tree.absolutize(&path.path);
+    if TrustedWorktrees::has_restricted_worktrees(store, cx)
+        || !tree.is_visible()
+        || tree.is_path_ignored(&path.path)
+        || path.path.as_unix_str().chars().any(char::is_control)
+        || store.read(cx).worktrees().any(|other| {
+            let other = other.read(cx);
+            other.id() != path.worktree_id
+                && other.abs_path().starts_with(tree.abs_path().as_ref())
+                && absolute.starts_with(other.abs_path().as_ref())
+        })
+    {
+        return false;
+    }
+    let visible = |settings: &crate::WorktreeSettings| {
+        !settings.is_path_private(&path.path)
+            && !settings.is_path_excluded(&path.path)
+            && !settings.is_path_hidden(&path.path)
+            && (!writable || !settings.is_path_read_only(&path.path))
+    };
+    visible(crate::WorktreeSettings::get_global(cx))
+        && known.ancestors().all(|ancestor| {
+            visible(crate::WorktreeSettings::get(
+                Some(settings::SettingsLocation {
+                    worktree_id: path.worktree_id,
+                    path: ancestor,
+                }),
+                cx,
+            )) && tree.entry_for_path(ancestor).is_some_and(|entry| {
+                !entry.is_external
+                    && !entry.is_private
+                    && !entry.is_hidden
+                    && !entry.is_ignored
+                    && !entry.is_fifo
+                    && entry.canonical_path.is_none()
+            })
+        })
 }
 
 fn eligible(entry: &Entry, include_ignored: bool) -> bool {
@@ -439,6 +695,52 @@ fn prioritized(inputs: Vec<Input>, priority: Arc<Mutex<String>>) -> impl Iterato
     })
 }
 
+// IO and parsing finish in arbitrary order. Keep batch membership independent
+// of timing so a slow file can hold up its own segment but no others. Every
+// incomplete batch has at least one in-flight job, bounding the staging space.
+struct SegmentBatches<T> {
+    total: usize,
+    initial: bool,
+    interactive: bool,
+    pending: std::collections::BTreeMap<usize, Vec<(usize, T)>>,
+}
+
+impl<T> SegmentBatches<T> {
+    fn new(total: usize, initial: bool, interactive: bool) -> Self {
+        Self {
+            total,
+            initial,
+            interactive,
+            pending: Default::default(),
+        }
+    }
+
+    fn finish(&mut self, ordinal: usize, item: T) -> Option<impl Iterator<Item = T> + use<T>> {
+        let head = if self.initial { 16 } else { 0 };
+        let (start, width) = if ordinal < head {
+            let width = if self.interactive { 8 } else { head };
+            (ordinal / width * width, width)
+        } else {
+            (
+                head + (ordinal - head) / FILES_PER_SEGMENT * FILES_PER_SEGMENT,
+                FILES_PER_SEGMENT,
+            )
+        };
+        let length = width.min(self.total.checked_sub(start)?);
+        let entries = self
+            .pending
+            .entry(start)
+            .or_insert_with(|| Vec::with_capacity(length));
+        entries.push((ordinal, item));
+        if entries.len() != length {
+            return None;
+        }
+        let mut ready = self.pending.remove(&start)?;
+        ready.sort_unstable_by_key(|(position, _)| *position);
+        Some(ready.into_iter().map(|(_, value)| value))
+    }
+}
+
 enum Origin {
     Parsed,
     Reused,
@@ -455,168 +757,256 @@ impl Source {
             ..Default::default()
         };
         let mut languages: HashMap<LanguageId, Option<Arc<Language>>> = HashMap::default();
-        let mut trees = Vec::new();
-        for root in self.roots {
-            let mut inputs = Vec::new();
-            for entry in root.files(self.include_ignored, 0) {
-                if !eligible(entry, self.include_ignored)
-                    || !permitted_ancestors(&root, &entry.path)
-                {
-                    continue;
-                }
-                let path = entry.path.as_std_path();
-                let id = self.registry.language_for_file_path(path);
-                let language = if let Some(id) = id {
-                    if let std::collections::hash_map::Entry::Vacant(slot) = languages.entry(id) {
-                        let language = match self.registry.load_language(id).await {
-                            Ok(Ok(language)) => Some(language),
-                            Ok(Err(error)) => {
-                                log::warn!("Symbol index could not load grammar: {error}");
-                                None
-                            }
-                            Err(_) => None,
-                        };
-                        slot.insert(language);
-                    }
-                    languages.get(&id).cloned().flatten()
-                } else {
-                    None
-                };
-                if !language::supports_declarations(language.as_deref(), path) {
-                    continue;
-                }
-                inputs.push(Input {
-                    path: ProjectPath {
-                        worktree_id: root.id(),
-                        path: entry.path.clone(),
-                    },
-                    revision: Revision {
-                        id: entry.id,
-                        inode: entry.inode,
-                        mtime: entry.mtime,
-                        size: entry.size,
-                        language: id,
-                        cacheable: id.is_none_or(|id| self.registry.is_native_language(id)),
-                    },
-                    ignored: entry.is_ignored && !entry.is_always_included,
-                    language,
-                });
-            }
-            progress.total += inputs.len();
-            trees.push((root, inputs));
-        }
-
-        let previous = self
-            .previous
-            .segments
-            .iter()
-            .flat_map(|segment| segment.files.iter())
-            .map(|file| (file.path.clone(), file.clone()))
-            .collect::<HashMap<_, _>>();
-        let concurrent = executor.num_cpus().saturating_sub(1).clamp(1, 6);
-        for (root, inputs) in trees {
+        let root = self.root;
+        let entries: Box<dyn Iterator<Item = &Entry> + Send + '_> = if self.files_only {
+            Box::new(
+                self.previous
+                    .invalid
+                    .iter()
+                    .filter_map(|path| root.entry_for_path(&path.path)),
+            )
+        } else {
+            Box::new(root.files(self.include_ignored, 0))
+        };
+        let mut inputs = Vec::new();
+        for entry in entries {
             if sender.is_closed() {
                 return;
             }
-            let cache_path = self
-                .cache_directory
-                .as_ref()
-                .map(|base| cache::path(base, root.abs_path()));
-            let Ok(canonical_root) = self.fs.canonicalize(root.abs_path()).await else {
-                progress.skipped += inputs.len();
+            if !eligible(entry, self.include_ignored) || !permitted_ancestors(&root, &entry.path) {
                 continue;
-            };
-            let mut persisted = if self.load_cache && previous.is_empty() {
-                cache_path.as_deref().map(cache::load).unwrap_or_default()
-            } else {
-                HashMap::default()
-            };
-            let mut live = Vec::new();
-            let previous_count = if previous.is_empty() {
-                persisted.len()
-            } else {
-                self.previous
-                    .segments
-                    .iter()
-                    .filter(|segment| segment.root == root.id())
-                    .flat_map(|segment| segment.files.iter())
-                    .filter(|file| !file.ignored)
-                    .count()
-            };
-            let mut changed = previous_count != inputs.iter().filter(|file| !file.ignored).count();
-            let mut jobs = stream::iter(prioritized(inputs, self.priority.clone()))
-                .map(|input| {
-                    let existing = previous
-                        .get(&input.path)
-                        .filter(|entry| {
-                            !self.previous.invalid.contains(&input.path)
-                                && entry.revision == input.revision
-                                && entry.ignored == input.ignored
-                        })
-                        .cloned();
-                    if let Some(file) = existing {
-                        return Task::ready(Ok((file, Origin::Reused)));
-                    }
-                    let cached = if input.revision.cacheable && !input.ignored {
-                        persisted.remove(input.path.path.as_unix_str())
-                    } else {
-                        None
-                    };
-                    let fs = self.fs.clone();
-                    let path = canonical_root.join(input.path.path.as_std_path());
-                    executor.spawn_with_priority(Priority::Low, async move {
-                        index_file(fs, path, input, cached).await
-                    })
-                })
-                .buffered(concurrent);
-            loop {
-                let batch_size = if progress.parsed + progress.reused == 0 {
-                    16
-                } else {
-                    FILES_PER_SEGMENT
-                };
-                let mut files = Vec::with_capacity(batch_size);
-                while files.len() < batch_size {
-                    let Some(result) = jobs.next().await else {
-                        break;
-                    };
-                    if sender.is_closed() {
-                        return;
-                    }
-                    match result {
-                        Ok((file, origin)) => {
-                            match origin {
-                                Origin::Parsed => {
-                                    progress.parsed += 1;
-                                    changed |= !file.ignored;
-                                }
-                                Origin::Reused => progress.reused += 1,
-                            }
-                            progress.declarations += file.data.records.len();
-                            if file.revision.cacheable && !file.ignored && cache_path.is_some() {
-                                live.push(file.clone());
-                            }
-                            files.push(file);
+            }
+            let path = entry.path.as_std_path();
+            let id = self.registry.language_for_file_path(path);
+            let language = if let Some(id) = id {
+                if let std::collections::hash_map::Entry::Vacant(slot) = languages.entry(id) {
+                    let language = match self.registry.load_language(id).await {
+                        Ok(Ok(language)) => Some(language),
+                        Ok(Err(error)) => {
+                            log::warn!("Symbol index could not load grammar: {error}");
+                            None
                         }
-                        Err(_) => progress.skipped += 1,
+                        Err(_) => None,
+                    };
+                    slot.insert(language);
+                }
+                languages.get(&id).cloned().flatten()
+            } else {
+                None
+            };
+            if !language::supports_declarations(language.as_deref(), path) {
+                continue;
+            }
+            inputs.push(Input {
+                path: ProjectPath {
+                    worktree_id: root.id(),
+                    path: entry.path.clone(),
+                },
+                revision: Revision {
+                    id: entry.id,
+                    inode: entry.inode,
+                    mtime: entry.mtime,
+                    size: entry.size,
+                    language: id,
+                    cacheable: id.is_none_or(|id| self.registry.is_native_language(id)),
+                },
+                ignored: entry.is_ignored && !entry.is_always_included,
+                language,
+            });
+        }
+        progress.total += inputs.len();
+        let previous = if self.files_only {
+            HashMap::default()
+        } else {
+            self.previous
+                .segments
+                .iter()
+                .flat_map(|segment| segment.files.iter())
+                .map(|file| (file.path.clone(), file.clone()))
+                .collect()
+        };
+        let concurrent = executor.num_cpus().saturating_sub(1).clamp(1, 6);
+        if sender.is_closed() {
+            return;
+        }
+        let cache_path = self
+            .cache_directory
+            .as_ref()
+            .map(|base| cache::path(base, root.abs_path()));
+        let Ok(canonical_root) = self.fs.canonicalize(root.abs_path()).await else {
+            progress.skipped = inputs.len().max(1);
+            progress.building = false;
+            if sender.send((None, progress)).await.is_err() {
+                log::trace!("Symbol consumer closed");
+            }
+            return;
+        };
+        let mut persisted = if self.load_cache && !self.files_only && previous.is_empty() {
+            cache_path.as_deref().map(cache::load).unwrap_or_default()
+        } else {
+            HashMap::default()
+        };
+        let mut live = Vec::new();
+        let previous_count = if previous.is_empty() {
+            persisted.len()
+        } else {
+            previous.values().filter(|file| !file.ignored).count()
+        };
+        let mut changed =
+            self.files_only || previous_count != inputs.iter().filter(|file| !file.ignored).count();
+        let mut reusable = Vec::new();
+        if !self.previous.segments.is_empty() {
+            // Watchers can report a save as a removal followed by an addition.
+            // Even when that forces fresh enumeration, unchanged posting lists
+            // can be shared if every member is still eligible in this snapshot.
+            let candidates = if self.files_only {
+                None
+            } else {
+                Some(
+                    inputs
+                        .iter()
+                        .map(|input| (&input.path, input))
+                        .collect::<HashMap<_, _>>(),
+                )
+            };
+            let mut retained = HashSet::default();
+            for segment in &self.previous.segments {
+                let clean = segment.files.len() == FILES_PER_SEGMENT
+                    && segment.files.iter().all(|file| {
+                        !self.previous.invalid.contains(&file.path)
+                            && candidates.as_ref().is_none_or(|candidates| {
+                                candidates.get(&file.path).is_some_and(|input| {
+                                    file.revision == input.revision && file.ignored == input.ignored
+                                })
+                            })
+                    });
+                if !clean {
+                    if self.files_only {
+                        reusable.extend(
+                            segment
+                                .files
+                                .iter()
+                                .filter(|file| !self.previous.invalid.contains(&file.path))
+                                .cloned(),
+                        );
                     }
+                    continue;
                 }
-                if files.is_empty() {
-                    break;
+                if self.files_only {
+                    progress.total += segment.files.len();
+                } else {
+                    retained.extend(segment.files.iter().map(|file| file.path.clone()));
                 }
-                let segment = Arc::new(Segment::new(root.id(), files));
-                if sender.send((Some(segment), progress)).await.is_err() {
+                progress.reused += segment.files.len();
+                progress.declarations += segment
+                    .files
+                    .iter()
+                    .map(|file| file.data.records.len())
+                    .sum::<usize>();
+                if cache_path.is_some() {
+                    live.extend(
+                        segment
+                            .files
+                            .iter()
+                            .filter(|file| file.revision.cacheable && !file.ignored)
+                            .cloned(),
+                    );
+                }
+                if sender
+                    .send((Some(segment.clone()), progress))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }
-            if changed
-                && let Some(path) = cache_path
-                && !sender.is_closed()
-                && self.cache_lease.load(Ordering::Acquire)
-                && let Err(error) = cache::save(&path, &live, &self.cache_lease)
-            {
-                log::warn!("Could not save the local symbol cache: {error}");
+            progress.total += reusable.len();
+            if !retained.is_empty() {
+                inputs.retain(|input| !retained.contains(&input.path));
             }
+        }
+        let mut batches = SegmentBatches::new(
+            inputs.len() + reusable.len(),
+            progress.reused == 0,
+            !self.priority.lock().is_empty(),
+        );
+        let jobs = stream::iter(prioritized(inputs, self.priority.clone()))
+            .map(|input| {
+                let existing = previous
+                    .get(&input.path)
+                    .filter(|entry| {
+                        !self.previous.invalid.contains(&input.path)
+                            && entry.revision == input.revision
+                            && entry.ignored == input.ignored
+                    })
+                    .cloned();
+                if let Some(file) = existing {
+                    return Task::ready(Ok((file, Origin::Reused)));
+                }
+                let cached = if input.revision.cacheable && !input.ignored {
+                    persisted.remove(input.path.path.as_unix_str())
+                } else {
+                    None
+                };
+                let fs = self.fs.clone();
+                let path = canonical_root.join(input.path.path.as_std_path());
+                let permits = self.permits.clone();
+                executor.spawn_with_priority(Priority::Low, async move {
+                    let _permit = permits.acquire_arc().await;
+                    index_file(fs, path, input, cached).await
+                })
+            })
+            .chain(stream::iter(
+                reusable
+                    .into_iter()
+                    .map(|file| Task::ready(Ok((file, Origin::Reused)))),
+            ))
+            .enumerate()
+            .map(|(ordinal, task)| async move { (ordinal, task.await) })
+            .buffer_unordered(concurrent);
+        futures::pin_mut!(jobs);
+        while let Some((ordinal, result)) = jobs.next().await {
+            if sender.is_closed() {
+                return;
+            }
+            let Some(ready) = batches.finish(ordinal, result) else {
+                continue;
+            };
+            let mut files = Vec::with_capacity(ready.size_hint().0);
+            for result in ready {
+                match result {
+                    Ok((file, origin)) => {
+                        match origin {
+                            Origin::Parsed => {
+                                progress.parsed += 1;
+                                changed |= !file.ignored;
+                            }
+                            Origin::Reused => progress.reused += 1,
+                        }
+                        progress.declarations += file.data.records.len();
+                        if file.revision.cacheable && !file.ignored && cache_path.is_some() {
+                            live.push(file.clone());
+                        }
+                        files.push(file);
+                    }
+                    Err(_) => progress.skipped += 1,
+                }
+            }
+            if files.is_empty() {
+                continue;
+            }
+            let segment = Arc::new(Segment::new(root.id(), files));
+            if sender.send((Some(segment), progress)).await.is_err() {
+                return;
+            }
+        }
+        if changed
+            && let Some(path) = cache_path
+            && !sender.is_closed()
+            && self.cache_lease.load(Ordering::Acquire)
+            && let Err(error) = cache::save(&path, &live, &self.cache_lease)
+        {
+            log::warn!("Could not save the local symbol cache: {error}");
         }
         progress.building = false;
         if sender.send((None, progress)).await.is_err() {
@@ -648,7 +1038,7 @@ async fn index_file(
     fs: Arc<dyn Fs>,
     absolute: PathBuf,
     input: Input,
-    cached: Option<Arc<FileSymbols>>,
+    cached: Option<cache::StoredFile>,
 ) -> anyhow::Result<(Arc<IndexedFile>, Origin)> {
     let language_name = input
         .language
@@ -676,16 +1066,23 @@ async fn index_file(
     };
     language::LineEnding::normalize(&mut source);
     let mut cached_coordinates = source_coordinates(&source);
-    let (data, origin) = if let Some(cached) = cached
+    let (data, origin) = if let Some(cached) = cached.and_then(cache::StoredFile::decode)
         && cached.digest == digest
         && cached.language == language_name
+        && u32::try_from(cached.records.len()).is_ok()
         && cached.records.iter().all(|record| {
             SymbolKind::from_proto(record.kind) != SymbolKind::Null
                 && !record.name.is_empty()
-                && cached_coordinates(record.range.start) == Some((record.row, record.column))
-                && source.get(record.range.clone()) == Some(record.name.as_str())
+                && cached.containers.get(record.container as usize).is_some()
+                && cached_coordinates(record.range.start as usize)
+                    == Some((record.row, record.column))
+                && source.get(record.offsets()) == Some(record.name.as_str())
                 && record.signature
-                    == names::signature(&source, &record.range, SymbolKind::from_proto(record.kind))
+                    == names::signature(
+                        &source,
+                        &record.offsets(),
+                        SymbolKind::from_proto(record.kind),
+                    )
         }) {
         (cached, Origin::Reused)
     } else {
@@ -695,18 +1092,24 @@ async fn index_file(
             input.path.path.as_std_path(),
         )?;
         declarations.sort_by_key(|declaration| declaration.range.start);
+        // A file is an independently reusable cache block. Intern containers
+        // here so edits never invalidate another file's string indices.
+        let mut containers = collections::IndexSet::<SharedString>::default();
         let mut records = Vec::with_capacity(declarations.len());
         let mut coordinates = source_coordinates(&source);
         for declaration in declarations {
             let Some((row, column)) = coordinates(declaration.range.start) else {
                 continue;
             };
+            let (slot, _) = containers.insert_full(declaration.container.into());
+            let container = u32::try_from(slot)?;
             records.push(Record {
-                name: declaration.name,
-                container: declaration.container,
+                name: declaration.name.into(),
+                container,
                 kind: declaration.kind.to_proto(),
                 signature: names::signature(&source, &declaration.range, declaration.kind),
-                range: declaration.range,
+                range: u32::try_from(declaration.range.start)?
+                    ..u32::try_from(declaration.range.end)?,
                 row,
                 column,
             });
@@ -715,7 +1118,8 @@ async fn index_file(
             Arc::new(FileSymbols {
                 digest,
                 language: language_name,
-                records,
+                containers: containers.into_iter().collect(),
+                records: records.into_boxed_slice(),
             }),
             Origin::Parsed,
         )
