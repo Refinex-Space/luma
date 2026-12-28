@@ -179,6 +179,8 @@ struct SshSocket {
     envs: HashMap<String, String>,
     #[cfg(windows)]
     _proxy: askpass::PasswordProxy,
+    #[cfg(windows)]
+    reuse_password: bool,
 }
 
 struct RemoteEnvironment {
@@ -564,7 +566,7 @@ impl RemoteConnection for SshRemoteConnection {
         Ok(CommandTemplate {
             program: "ssh".into(),
             args,
-            env: Default::default(),
+            env: socket.envs.clone(),
         })
     }
 
@@ -800,9 +802,37 @@ async fn find_existing_control_master(
     }
 }
 
+fn matches_password(prompt: &str, host: &str, user: Option<&str>) -> bool {
+    let Some((name, address)) = prompt
+        .strip_suffix('\0')
+        .and_then(|prompt| prompt.trim_end_matches(' ').strip_suffix("'s password:"))
+        .and_then(|target| target.rsplit_once('@'))
+    else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.chars().any(char::is_control)
+        && user.is_none_or(|user| name == user)
+        && host.eq_ignore_ascii_case(address)
+}
+
+#[cfg(any(windows, test))]
+fn matching_response(
+    response: &mut Option<(String, askpass::EncryptedPassword)>,
+    prompt: &str,
+) -> Option<askpass::EncryptedPassword> {
+    let (expected, password) = response.as_ref()?;
+    if prompt == expected {
+        return Some(password.clone());
+    }
+    // Never send an old password after a new host-key or second-factor challenge.
+    response.take();
+    None
+}
+
 impl SshRemoteConnection {
     pub(crate) async fn new(
-        connection_options: SshConnectionOptions,
+        mut connection_options: SshConnectionOptions,
         known_os: Option<RemoteOs>,
         delegate: Arc<dyn RemoteClientDelegate>,
         cx: &mut AsyncApp,
@@ -815,23 +845,52 @@ impl SshRemoteConnection {
 
         // On non-Windows, check if the user already has an active ControlMaster
         // session for this host. If so, reuse it instead of prompting for auth.
-        #[cfg(not(windows))]
-        let reused_socket = find_existing_control_master(&connection_options).await;
-
-        #[cfg(not(windows))]
-        let (socket, master_process_option) = if let Some(reused_path) = reused_socket {
-            delegate.set_status(Some("Connecting (reusing session)"), cx);
-            log::info!("reusing existing ControlMaster, skipping authentication");
-            let socket = SshSocket::new(connection_options, reused_path).await?;
-            (socket, None)
-        } else {
+        let (socket, master_process_option) = 'connect: {
+            #[cfg(not(windows))]
+            if let Some(reused_path) = find_existing_control_master(&connection_options).await {
+                delegate.set_status(Some("Connecting (reusing session)"), cx);
+                log::info!("reusing existing ControlMaster, skipping authentication");
+                let socket = SshSocket::new(connection_options, reused_path).await?;
+                break 'connect (socket, None);
+            }
+            let mut arguments = connection_options.additional_args();
+            let record = askpass::SshAuthentication::new(temp_dir.path());
+            let password = connection_options
+                .password
+                .take()
+                .map(|value| askpass::EncryptedPassword::try_from(value.as_str()))
+                .transpose()?;
+            if cfg!(windows) || password.is_some() {
+                arguments.extend(record.arguments()?);
+            }
             let askpass_delegate = askpass::AskPassDelegate::new_with_cancellation(cx, {
+                let password = Mutex::new(password);
                 let delegate = delegate.clone();
+                let record = record.clone();
+                let host = connection_options.host.to_string();
+                let user = connection_options.username.clone();
                 move |prompt, tx, cancellation, cx| {
-                    delegate.ask_password(prompt, tx, cancellation, cx)
+                    // A URL password belongs to one destination and one attempt.
+                    // A key check or a different challenge consumes that attempt.
+                    let candidate = password.lock().take();
+                    if let Some(secret) = candidate
+                        && matches_password(&prompt, &host, user.as_deref())
+                    {
+                        let delegate = delegate.clone();
+                        let record = record.clone();
+                        cx.spawn(async move |cx| {
+                            if record.requesting_password().await {
+                                tx.send(secret).ok();
+                            } else {
+                                delegate.ask_password(prompt, tx, cancellation, cx);
+                            }
+                        })
+                        .detach();
+                    } else {
+                        delegate.ask_password(prompt, tx, cancellation, cx);
+                    }
                 }
             });
-
             let mut askpass =
                 askpass::AskPassSession::new(cx.background_executor().clone(), askpass_delegate)
                     .await?;
@@ -841,10 +900,14 @@ impl SshRemoteConnection {
             // Start the master SSH process, which does not do anything except
             // for establish the connection and keep it open, allowing other ssh
             // commands to reuse it via a control socket.
+            #[cfg(not(windows))]
             let socket_path = temp_dir.path().join("ssh.sock");
             let mut master_process = MasterProcess::new(
                 askpass.script_path().as_ref(),
-                connection_options.additional_args(),
+                #[cfg(windows)]
+                askpass.socket_path().as_ref(),
+                arguments,
+                #[cfg(not(windows))]
                 &socket_path,
                 connection_options.ssh_destination_args(),
             )?;
@@ -861,9 +924,7 @@ impl SshRemoteConnection {
                         }
                     }
                 }
-                _ = master_process.wait_connected().fuse() => {
-                    anyhow::Ok(())
-                }
+                result = master_process.wait_connected().fuse() => result
             };
 
             if let Err(e) = result {
@@ -872,7 +933,11 @@ impl SshRemoteConnection {
 
             if master_process.as_mut().try_status()?.is_some() {
                 let mut output = Vec::new();
-                let mut stderr = master_process.as_mut().stderr.take().unwrap();
+                let mut stderr = master_process
+                    .as_mut()
+                    .stderr
+                    .take()
+                    .context("Missing SSH stderr")?;
                 stderr.read_to_end(&mut output).await?;
 
                 let error_message = format!(
@@ -882,78 +947,30 @@ impl SshRemoteConnection {
                 anyhow::bail!(error_message);
             }
 
+            #[cfg(not(windows))]
             let socket = SshSocket::new(connection_options, socket_path).await?;
-            drop(askpass);
-            (socket, Some(master_process))
-        };
-
-        #[cfg(windows)]
-        let (socket, master_process_option) = {
-            let askpass_delegate = askpass::AskPassDelegate::new_with_cancellation(cx, {
-                let delegate = delegate.clone();
-                move |prompt, tx, cancellation, cx| {
-                    delegate.ask_password(prompt, tx, cancellation, cx)
-                }
-            });
-
-            let mut askpass =
-                askpass::AskPassSession::new(cx.background_executor().clone(), askpass_delegate)
-                    .await?;
-
-            delegate.set_status(Some("Connecting"), cx);
-
-            let mut master_process = MasterProcess::new(
-                askpass.script_path().as_ref(),
-                askpass.socket_path().as_ref(),
-                connection_options.additional_args(),
-                connection_options.ssh_destination_args(),
-            )?;
-
-            let result = select_biased! {
-                result = askpass.run(Some(SSH_CONNECTION_PROMPT_TIMEOUT)).fuse() => {
-                    match result {
-                        AskPassResult::CancelledByUser => {
-                            master_process.as_mut().kill().ok();
-                            anyhow::bail!("SSH connection canceled")
-                        }
-                        AskPassResult::Timedout => {
-                            anyhow::bail!("connecting to host timed out")
-                        }
-                    }
-                }
-                _ = master_process.wait_connected().fuse() => {
-                    anyhow::Ok(())
-                }
+            #[cfg(windows)]
+            let socket = {
+                let response = askpass.take_response().filter(|(prompt, _)| {
+                    matches_password(
+                        prompt,
+                        &connection_options.host.to_cow(),
+                        connection_options.username.as_deref(),
+                    )
+                });
+                let response = if response.is_some()
+                    && record
+                        .authenticated(&connection_options.host.to_cow(), connection_options.port)
+                        .await
+                {
+                    response
+                } else {
+                    None
+                };
+                SshSocket::new(connection_options, response, delegate.clone(), cx).await?
             };
-
-            if let Err(e) = result {
-                return Err(e.context("Failed to connect to host"));
-            }
-
-            if master_process.as_mut().try_status()?.is_some() {
-                let mut output = Vec::new();
-                let mut stderr = master_process.as_mut().stderr.take().unwrap();
-                stderr.read_to_end(&mut output).await?;
-
-                let error_message = format!(
-                    "failed to connect: {}",
-                    String::from_utf8_lossy(&output).trim()
-                );
-                anyhow::bail!(error_message);
-            }
-
-            let socket = SshSocket::new(
-                connection_options,
-                askpass
-                    .get_password()
-                    .or_else(|| askpass::EncryptedPassword::try_from("").ok())
-                    .context("Failed to fetch askpass password")?,
-                cx.background_executor().clone(),
-            )
-            .await?;
             drop(askpass);
-
-            (socket, Some(master_process))
+            break 'connect (socket, Some(master_process));
         };
 
         let is_windows = match known_os {
@@ -1504,14 +1521,29 @@ impl SshSocket {
     #[cfg(windows)]
     async fn new(
         options: SshConnectionOptions,
-        password: askpass::EncryptedPassword,
-        executor: gpui::BackgroundExecutor,
+        mut response: Option<(String, askpass::EncryptedPassword)>,
+        delegate: Arc<dyn RemoteClientDelegate>,
+        cx: &mut AsyncApp,
     ) -> Result<Self> {
         let mut envs = HashMap::default();
-        let get_password =
-            move |_| Task::ready(std::ops::ControlFlow::Continue(Ok(password.clone())));
-
-        let _proxy = askpass::PasswordProxy::new(Box::new(get_password), executor).await?;
+        let reuse_password = response.is_some();
+        let fallback = askpass::AskPassDelegate::new_with_cancellation(
+            cx,
+            move |prompt, tx, cancellation, cx| delegate.ask_password(prompt, tx, cancellation, cx),
+        );
+        let executor = cx.background_executor().clone();
+        let get_password = move |prompt: String| {
+            if let Some(password) = matching_response(&mut response, &prompt) {
+                return Task::ready(std::ops::ControlFlow::Continue(Ok(password)));
+            }
+            let reply = fallback.ask_password(prompt);
+            executor.spawn(async move {
+                std::ops::ControlFlow::Continue(reply.await.context("SSH authentication cancelled"))
+            })
+        };
+        let _proxy =
+            askpass::PasswordProxy::new(Box::new(get_password), cx.background_executor().clone())
+                .await?;
         envs.insert("SSH_ASKPASS_REQUIRE".into(), "force".into());
         envs.insert(
             "SSH_ASKPASS".into(),
@@ -1526,6 +1558,7 @@ impl SshSocket {
             connection_options: options,
             envs,
             _proxy,
+            reuse_password,
         })
     }
 
@@ -1585,6 +1618,22 @@ impl SshSocket {
         command_output(command, None).await
     }
 
+    // These settings apply only to the new processes for this authenticated
+    // connection. A full reconnect must retain the user's original options.
+    #[cfg(windows)]
+    fn configure_password_reuse(&self, arguments: &mut Vec<String>) {
+        if self.reuse_password {
+            arguments.splice(
+                0..0,
+                [
+                    "-oStrictHostKeyChecking=yes".into(),
+                    "-oKbdInteractiveAuthentication=no".into(),
+                    "-oNumberOfPasswordPrompts=1".into(),
+                ],
+            );
+        }
+    }
+
     fn ssh_options<'a>(
         &self,
         command: &'a mut util::command::Command,
@@ -1597,6 +1646,8 @@ impl SshSocket {
             self.connection_options.additional_args_for_scp()
         };
 
+        #[cfg(windows)]
+        self.configure_password_reuse(&mut args);
         // draining all arguments that are explicitly denied
         if let Some(deny_args) = deny_args {
             args.retain(|x| !deny_args.contains(&x.as_str()));
@@ -1624,18 +1675,18 @@ impl SshSocket {
     // Note: The destination must be added separately after all options to ensure proper
     // SSH command structure: ssh [options] destination [command]
     fn ssh_command_options(&self) -> Vec<String> {
-        let arguments = self.connection_options.additional_args();
+        let mut arguments = self.connection_options.additional_args();
+        #[cfg(windows)]
+        self.configure_password_reuse(&mut arguments);
         #[cfg(not(windows))]
-        let arguments = {
-            let mut args = arguments;
-            args.extend(vec![
+        {
+            arguments.extend([
                 "-o".to_string(),
                 "ControlMaster=no".to_string(),
                 "-o".to_string(),
                 format!("ControlPath={}", self.socket_path.display()),
             ]);
-            args
-        };
+        }
         arguments
     }
 
@@ -2350,6 +2401,42 @@ fn build_command_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn password_replies_only_match_the_same_ssh_account() {
+        let prompt = "deploy@server.example's password: \0";
+        assert!(matches_password(prompt, "SERVER.example", Some("deploy")));
+        assert!(!matches_password(prompt, "server.example", Some("Deploy")));
+        assert!(!matches_password(prompt, "gateway", Some("deploy")));
+        for other in [
+            "Password:\0",
+            "Enter passphrase for key 'key': \0",
+            "Are you sure (yes/no)? \0",
+            "Verification code:\0",
+            "deploy@server.example's password: \nother\0",
+        ] {
+            assert!(!matches_password(other, "server.example", Some("deploy")));
+        }
+    }
+
+    #[test]
+    fn a_changed_challenge_revokes_the_workspaces_password() -> Result<()> {
+        let prompt = "deploy@server.example's password: \0";
+        for challenge in [
+            "Are you sure (yes/no)?\0",
+            "OTP:\0",
+            "ops@gateway's password: \0",
+        ] {
+            let mut response = Some((
+                prompt.to_owned(),
+                askpass::EncryptedPassword::try_from("fixture")?,
+            ));
+            assert!(matching_response(&mut response, prompt).is_some());
+            assert!(matching_response(&mut response, challenge).is_none());
+            assert!(matching_response(&mut response, prompt).is_none());
+        }
+        Ok(())
+    }
 
     #[cfg(not(windows))]
     #[test]

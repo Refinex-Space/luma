@@ -34,7 +34,6 @@ impl ConnectionRequest {
 
     #[cfg(unix)]
     fn start(self, panel: &mut ServerPanel, window: &mut Window, cx: &mut Context<ServerPanel>) {
-        use server_core::host::ssh_program;
         let id = self.host.id;
         if !self.current(panel, cx)
             || panel.pending.contains_key(&id)
@@ -48,7 +47,7 @@ impl ConnectionRequest {
         let Some(tab) = source.upgrade() else { return };
         let channel = || -> Result<Command> {
             let session = tab.read(cx).session.as_ref().context(EXPIRED)?;
-            let mut command = Command::new(ssh_program()?);
+            let mut command = transport::ssh_command()?;
             command.args(session.mux_args()?).args([
                 "-oClearAllForwardings=yes",
                 "-T",

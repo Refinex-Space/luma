@@ -1272,7 +1272,7 @@ async fn diagnose(
                 session.pin == channel.pin && host.auth != Auth::Alias,
                 "stale"
             );
-            let mut command = Command::new(server_core::host::ssh_program()?);
+            let mut command = transport::ssh_command()?;
             command
                 .args(["-oStrictHostKeyChecking=yes", "-oGlobalKnownHostsFile=none"])
                 .args(&session.args)

@@ -22,6 +22,10 @@ struct Cli {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if askpass::run_if_requested() {
+        return Ok(());
+    }
     let cli = Cli::parse();
 
     if let Some(socket_path) = &cli.askpass {

@@ -67,7 +67,7 @@ async function run() {
         '--force-webrtc-ip-handling-policy=disable_non_proxied_udp', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
         '--proxy-server=http://127.0.0.1:' + proxy.address().port, '--proxy-bypass-list=<-loopback>',
         '--user-data-dir=' + profile, 'about:blank',
-    ], {stdio: ['ignore','ignore','ignore','pipe','pipe']});
+    ], {windowsHide: true, stdio: ['ignore','ignore','ignore','pipe','pipe']});
     const pending = new Map();
     let id = 0, data = '', sessionId;
     function send(method, params = {}) {

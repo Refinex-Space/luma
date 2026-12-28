@@ -1,5 +1,5 @@
-// Disable command line from opening on release mode
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// The same executable handles askpass, which can be started by SSH without a console.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod acp_relay;
 mod reliability;
@@ -212,6 +212,10 @@ fn fail_to_open_window(e: anyhow::Error, _cx: &mut App) {
 static STARTUP_TIME: OnceLock<Instant> = OnceLock::new();
 
 fn main() {
+    #[cfg(windows)]
+    if askpass::run_if_requested() {
+        return;
+    }
     if acp_relay::run_if_requested() {
         return;
     }
@@ -265,12 +269,14 @@ fn main() {
         return;
     }
 
-    #[cfg(all(not(debug_assertions), target_os = "windows"))]
-    unsafe {
+    #[cfg(windows)]
+    if cfg!(debug_assertions) || args.foreground {
         use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 
-        if args.foreground {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        // SAFETY: ATTACH_PARENT_PROCESS is a documented constant. A launch from
+        // Explorer normally has no parent console, and should not allocate one.
+        if let Err(error) = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } {
+            log::debug!("Could not attach to the parent console: {error}");
         }
     }
 
@@ -294,17 +300,6 @@ fn main() {
     } else {
         Vec::new()
     };
-
-    #[cfg(target_os = "windows")]
-    match util::get_zed_cli_path() {
-        Ok(path) => askpass::set_askpass_program(path),
-        Err(err) => {
-            eprintln!("Error: {}", err);
-            if std::option_env!("ZED_BUNDLE").is_some() {
-                process::exit(1);
-            }
-        }
-    }
 
     #[cfg(all(target_os = "macos", feature = "startup-probe"))]
     if isolated && let Err(error) = startup_probe::check_paths() {

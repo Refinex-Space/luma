@@ -324,7 +324,7 @@ async fn open_code_client(
     // The probe runs outside the project without loading the session's login,
     // provider configuration or project plugins.
     let home = tempfile::tempdir()?;
-    let mut probe = smol::process::Command::new(&executable);
+    let mut probe = util::command::new_command(&executable);
     probe
         .arg("--version")
         .current_dir(home.path())

@@ -145,7 +145,7 @@ impl ConnectionForm {
                 pick(&self.certificate, "choose-cert", cx),
             ))
         }
-        if auth == Auth::Password {
+        if matches!(auth, Auth::Automatic | Auth::Password) {
             let direct =
                 self.via.read(cx).text(cx).trim().is_empty() && self.inherited(cx).is_none();
             let prompt = if !direct && !self.quick {
@@ -162,19 +162,12 @@ impl ConnectionForm {
             if direct && !self.quick {
                 fields = fields.child(row(
                     t("Keychain"),
-                    check(
-                        "remember-ssh",
-                        self.draft.remember,
-                        if cfg!(unix) {
-                            t("Remember password after login")
-                        } else {
-                            t("Remember after SFTP login")
-                        },
-                        cx.listener(|this, _, _, cx| {
-                            this.draft.remember = !this.draft.remember;
+                    ui::Checkbox::new("remember-ssh", self.draft.remember.into())
+                        .label(t("Remember password after login"))
+                        .on_click(cx.listener(|this, value: &ui::ToggleState, _, cx| {
+                            this.draft.remember = value.selected();
                             this.reset_probe(cx)
-                        }),
-                    ),
+                        })),
                 ));
             }
         }

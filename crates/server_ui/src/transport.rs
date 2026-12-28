@@ -1,5 +1,5 @@
 use super::*;
-use askpass::{EncryptedPassword, PasswordProxy};
+use askpass::{EncryptedPassword, PasswordProxy, SshAuthentication};
 use futures::{FutureExt as _, StreamExt as _, channel::oneshot};
 use gpui::{AsyncWindowContext, DismissEvent};
 use server_core::host::{quoted_path, ssh_program};
@@ -10,6 +10,12 @@ use tokio::{
 };
 use workspace::ModalView;
 use zeroize::Zeroizing;
+
+pub(super) fn ssh_command() -> Result<Command> {
+    Ok(Command::from(
+        util::command::new_std_command(ssh_program()?),
+    ))
+}
 
 pub(super) struct Link {
     pub host: Host,
@@ -37,9 +43,11 @@ pub(super) struct Session {
     master: Option<tokio::process::Child>,
     authentication: Option<(PasswordProxy, Task<()>)>,
     _directory: tempfile::TempDir,
+    #[cfg(unix)]
     pub(super) control: PathBuf,
     pub args: Vec<String>,
     pub env: collections::HashMap<String, String>,
+    record: Option<SshAuthentication>,
     save: Rc<Cell<Option<EncryptedPassword>>>,
 }
 
@@ -136,22 +144,92 @@ pub(super) enum Login {
     ReuseOnly,
 }
 
+fn saved_preference(host: &Host, cx: &App) -> Option<bool> {
+    if !host.may_store_password() {
+        return None;
+    }
+    let catalog = &cx.try_global::<Servers>()?.0.read(cx).catalog;
+    let saved = catalog.hosts.iter().find(|saved| saved.id == host.id)?;
+    (catalog.resolved(saved).session_id() == host.session_id()).then_some(saved.remember)
+}
+
 fn current_password_target(host: &Host, cx: &gpui::AsyncApp) -> bool {
-    host.remember
-        && host.may_store_password()
-        && cx.update(|cx| {
-            let Some(servers) = cx.try_global::<Servers>() else {
-                return false;
-            };
-            let catalog = &servers.0.read(cx).catalog;
-            catalog
-                .hosts
-                .iter()
-                .find(|saved| saved.id == host.id)
-                .is_some_and(|saved| {
-                    saved.remember && catalog.resolved(saved).session_id() == host.session_id()
-                })
+    cx.update(|cx| saved_preference(host, cx) == Some(true))
+}
+
+#[derive(Default)]
+struct PasswordWrites(HashMap<Uuid, std::rc::Weak<smol::lock::Mutex<()>>>);
+
+impl Global for PasswordWrites {}
+
+// The keychain and the catalog both complete writes asynchronously. An immediate
+// SFTP connection must wait for this host, without blocking unrelated servers.
+fn password_lock(host: &Host, cx: &gpui::AsyncApp) -> Rc<smol::lock::Mutex<()>> {
+    cx.update(|cx| {
+        let writes = &mut cx.default_global::<PasswordWrites>().0;
+        writes.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = writes.get(&host.id).and_then(std::rc::Weak::upgrade) {
+            return lock;
+        }
+        let lock = Rc::new(smol::lock::Mutex::new(()));
+        writes.insert(host.id, Rc::downgrade(&lock));
+        lock
+    })
+}
+
+async fn wait_for_catalog(registry: &Entity<Registry>, cx: &gpui::AsyncApp) -> Result<()> {
+    let waiting = cx.update(|cx| {
+        if !registry.read(cx).saving {
+            return None;
+        }
+        let (complete, pending) = oneshot::channel();
+        let mut complete = Some(complete);
+        let subscription = cx.observe(registry, move |registry, cx| {
+            if !registry.read(cx).saving
+                && let Some(complete) = complete.take()
+            {
+                complete.send(()).ok();
+            }
+        });
+        Some((subscription, pending))
+    });
+    if let Some((_subscription, pending)) = waiting {
+        pending.await?;
+    }
+    Ok(())
+}
+
+async fn enable_password(host: &Host, cx: &gpui::AsyncApp) -> Result<bool> {
+    let Some(registry) =
+        cx.update(|cx| cx.try_global::<Servers>().map(|servers| servers.0.clone()))
+    else {
+        return Ok(false);
+    };
+    wait_for_catalog(&registry, cx).await?;
+    match cx.update(|cx| saved_preference(host, cx)) {
+        None => return Ok(false),
+        Some(true) => return Ok(true),
+        Some(false) if host.remember => return Ok(false),
+        Some(false) => {}
+    }
+    // Only the password dialog for this exact profile can opt in after login.
+    // Rotating its revision here would disconnect the just-authenticated tab.
+    cx.update(|cx| {
+        registry.update(cx, |registry, cx| {
+            registry.change(
+                |catalog| {
+                    if let Some(saved) = catalog.hosts.iter_mut().find(|saved| saved.id == host.id)
+                    {
+                        saved.remember = true;
+                    }
+                },
+                cx,
+            )
         })
+    })?;
+    wait_for_catalog(&registry, cx).await?;
+    ensure!(current_password_target(host, cx), "Could not save servers");
+    Ok(true)
 }
 
 pub(super) fn keychain(
@@ -186,20 +264,25 @@ async fn read_password(host: &Host, cx: &gpui::AsyncApp) -> Result<Option<Encryp
 fn save_password(host: Host, secret: EncryptedPassword, cx: &mut AsyncWindowContext) {
     // Finish a started keychain mutation even if the originating tab is closed during the write.
     cx.spawn(async move |cx| {
-        if !current_password_target(&host, cx) {
-            return;
-        }
+        let lock = password_lock(&host, cx);
+        let _write = lock.lock().await;
         let key = host.credential_key();
         let provider = keychain(cx);
         let result = async {
+            if !enable_password(&host, cx).await? {
+                return anyhow::Ok(false);
+            }
             let text =
                 Zeroizing::new(secret.decrypt(askpass::IKnowWhatIAmDoingAndIHaveReadTheDocs)?);
             provider
                 .write_credentials(&key, &host.user, text.as_bytes(), cx)
-                .await
+                .await?;
+            Ok(true)
         }
         .await;
-        let message = if result.is_err() {
+        let message = if matches!(result, Ok(false)) {
+            return;
+        } else if result.is_err() {
             t("Cannot store system credentials")
         } else if !current_password_target(&host, cx)
             && provider.delete_credentials(&key, cx).await.is_err()
@@ -229,7 +312,7 @@ async fn check_terminal_login(control: PathBuf, address: String) -> Result<()> {
         while !tokio::fs::try_exists(&control).await? {
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
-        let status = Command::new(ssh_program()?)
+        let status = ssh_command()?
             .args(["-F", "none", "-S"])
             .arg(control)
             .args(["-O", "check", "--", &address])
@@ -243,6 +326,16 @@ async fn check_terminal_login(control: PathBuf, address: String) -> Result<()> {
         Ok(())
     })
     .await?
+}
+
+async fn check_password_login(record: SshAuthentication, host: Host) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !record.authenticated(&host.address, Some(host.port)).await {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    })
+    .await?;
+    Ok(())
 }
 
 enum Authentication {
@@ -259,7 +352,8 @@ pub(super) struct Challenge {
     target: String,
     focus: FocusHandle,
     kind: Authentication,
-    tx: Option<async_channel::Sender<EncryptedPassword>>,
+    remember: Option<bool>,
+    tx: Option<async_channel::Sender<(EncryptedPassword, bool)>>,
     _dismiss: Task<()>,
 }
 impl EventEmitter<DismissEvent> for Challenge {}
@@ -279,6 +373,7 @@ impl Challenge {
     pub(super) fn answer_password(
         &mut self,
         value: &str,
+        opt_in: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
@@ -286,6 +381,10 @@ impl Challenge {
             anyhow::bail!("Expected a password prompt");
         };
         ensure!(self.title == t("SSH password"));
+        if opt_in {
+            ensure!(self.remember == Some(false), "Missing password option");
+            self.remember = Some(true);
+        }
         editor.update(cx, |editor, cx| editor.set_text(value, window, cx));
         self.submit(window, cx);
         Ok(())
@@ -327,7 +426,7 @@ impl Challenge {
         if let Ok(password) = EncryptedPassword::try_from(text.as_str())
             && let Some(tx) = self.tx.take()
         {
-            tx.try_send(password).ok();
+            tx.try_send((password, self.remember == Some(true))).ok();
         }
         cx.emit(DismissEvent)
     }
@@ -409,7 +508,25 @@ impl Render for Challenge {
                                 .child(hint),
                         )
                     })
-                    .child(h_flex().w_full().child(connection::input(editor, cx)));
+                    .child(h_flex().w_full().child(connection::input(editor, cx)))
+                    .when_some(self.remember, |modal, remember| {
+                        modal.child(
+                            div()
+                                .self_start()
+                                .debug_selector(|| "remember-login-password".into())
+                                .child(
+                                    ui::Checkbox::new("remember-login-password", remember.into())
+                                        .label(t("Remember password after login"))
+                                        .on_click(cx.listener(
+                                            |this, value: &ui::ToggleState, window, cx| {
+                                                this.remember = Some(value.selected());
+                                                this.focus.focus(window, cx);
+                                                cx.notify();
+                                            },
+                                        )),
+                                ),
+                        )
+                    });
                 Some(t("Continue"))
             }
             Authentication::InvalidIdentity => {
@@ -438,10 +555,10 @@ impl Render for Challenge {
 
 pub(super) fn present(
     prompt: &str,
-    password_hint: Option<&'static str>,
+    (password_hint, offer_save): (Option<&'static str>, bool),
     host: &Host,
     owner: &WeakEntity<Workspace>,
-    tx: async_channel::Sender<EncryptedPassword>,
+    tx: async_channel::Sender<(EncryptedPassword, bool)>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -528,6 +645,7 @@ pub(super) fn present(
                 });
                 Challenge {
                     _dismiss: dismiss,
+                    remember: offer_save.then_some(false),
                     title,
                     target,
                     focus,
@@ -545,6 +663,7 @@ struct LoginPrompts {
     login: Login,
     #[cfg(unix)]
     control: PathBuf,
+    record: Option<SshAuthentication>,
     save: Rc<Cell<Option<EncryptedPassword>>>,
 }
 
@@ -559,10 +678,8 @@ impl LoginPrompts {
     ) {
         let mut first = true;
         let mut used_saved = false;
-        #[cfg(unix)]
         let mut check = futures::future::Fuse::<Task<Result<()>>>::terminated();
         loop {
-            #[cfg(unix)]
             let next = futures::select_biased! {
                 next = receive.next().fuse() => next,
                 result = check => {
@@ -570,29 +687,39 @@ impl LoginPrompts {
                     break;
                 }
             };
-            #[cfg(not(unix))]
-            let next = receive.next().await;
             let Some((frame, tx)) = next else { break };
             if tx.is_canceled() {
                 continue;
             }
             // A subsequent challenge invalidates the previous candidate, including on password expiry.
             self.save.take();
-            #[cfg(unix)]
-            {
-                check = futures::future::Fuse::terminated();
-            }
+            check = futures::future::Fuse::terminated();
             let Some(prompt) = decode_prompt(&frame) else {
                 break;
             };
-            let password = self.host.remember && direct_password(prompt, &self.host);
-            // A new host-key challenge also consumes this process's one automatic attempt.
-            let automatic = std::mem::take(&mut first) && password;
-            if password && !current_password_target(&self.host, cx) {
+            // A server-controlled keyboard-interactive challenge can say exactly
+            // "user@host's password:". Check the client's active method as well.
+            let password = direct_password(prompt, &self.host)
+                && (self.host.auth == Auth::Password
+                    || match &self.record {
+                        Some(record) => record.requesting_password().await,
+                        None => false,
+                    });
+            let preference = if password {
+                let lock = password_lock(&self.host, cx);
+                let _pending = lock.lock().await;
+                gpui::AsyncApp::update(cx, |cx| saved_preference(&self.host, cx))
+            } else {
+                None
+            };
+            if password && self.host.remember && preference != Some(true) {
                 break;
             }
+            let can_save = matches!(self.login, Login::Sftp | Login::Terminal);
+            let offer_save = can_save && preference == Some(false);
             let mut hint = None;
-            if automatic {
+            // A new host-key challenge consumes this process's one automatic attempt.
+            if std::mem::take(&mut first) && preference == Some(true) {
                 match read_password(&self.host, cx).await {
                     Ok(Some(secret)) => {
                         if !current_password_target(&self.host, cx) || tx.send(secret).is_err() {
@@ -612,25 +739,40 @@ impl LoginPrompts {
             let (reply, answer) = async_channel::bounded(1);
             if cx
                 .update(|window, cx| {
-                    present(prompt, hint, &self.host, &self.owner, reply, window, cx)
+                    present(
+                        prompt,
+                        (hint, offer_save),
+                        &self.host,
+                        &self.owner,
+                        reply,
+                        window,
+                        cx,
+                    )
                 })
                 .is_err()
             {
                 break;
             }
-            let Ok(secret) = answer.recv().await else {
+            let Ok((secret, remember)) = answer.recv().await else {
                 break;
             };
-            if password
-                && (self.login == Login::Sftp || (cfg!(unix) && self.login == Login::Terminal))
-            {
+            if can_save && (preference == Some(true) || (offer_save && remember)) {
                 self.save.set(Some(secret.clone()));
-                #[cfg(unix)]
                 if self.login == Login::Terminal {
-                    check = Tokio::spawn_result(
-                        cx,
-                        check_terminal_login(self.control.clone(), self.host.address.clone()),
-                    )
+                    let record = self.record.clone();
+                    let host = self.host.clone();
+                    #[cfg(unix)]
+                    let control = self.control.clone();
+                    check = Tokio::spawn_result(cx, async move {
+                        #[cfg(unix)]
+                        check_terminal_login(control, host.address.clone()).await?;
+                        if let Some(record) = record {
+                            check_password_login(record, host).await?;
+                        } else {
+                            ensure!(cfg!(unix), "Missing SSH authentication record");
+                        }
+                        Ok(())
+                    })
                     .fuse();
                 }
             }
@@ -641,7 +783,6 @@ impl LoginPrompts {
         }
     }
 
-    #[cfg(unix)]
     fn finish_terminal(self, result: Result<()>, cx: &mut AsyncWindowContext) {
         let Some(secret) = self.save.take() else {
             return;
@@ -676,6 +817,7 @@ impl Session {
             _directory: directory,
             args: Vec::new(),
             env: Default::default(),
+            record: None,
             save: Rc::new(Cell::new(None)),
         })
     }
@@ -693,6 +835,7 @@ impl Session {
             directory.permissions(std::fs::Permissions::from_mode(0o700));
         }
         let directory = directory.prefix("luma-ssh-").tempdir()?;
+        #[cfg(unix)]
         let control = directory.path().join("c");
         let known = paths::data_dir().join("servers/known_hosts");
         let parent = known
@@ -714,6 +857,23 @@ impl Session {
             )?;
         }
         let mut args = host.base_args(&known, jump.then_some(config.as_path()))?;
+        // Keep loopback authentication tests away from the developer's agent and keys.
+        #[cfg(test)]
+        if host.auth == Auth::Automatic {
+            args.extend(["-oIdentityAgent=none".into(), "-oIdentityFile=none".into()]);
+        }
+        let preference = gpui::AsyncApp::update(cx, |cx| saved_preference(host, cx));
+        let record = if preference.is_some()
+            && ((host.auth == Auth::Automatic
+                && (login != Login::ReuseOnly || preference == Some(true)))
+                || (cfg!(windows) && login == Login::Terminal))
+        {
+            let record = SshAuthentication::new(directory.path());
+            args.extend(record.arguments()?);
+            Some(record)
+        } else {
+            None
+        };
         let (send, receive) = futures::channel::mpsc::unbounded();
         let save = Rc::new(Cell::new(None));
         let handler = LoginPrompts {
@@ -722,6 +882,7 @@ impl Session {
             login,
             #[cfg(unix)]
             control: control.clone(),
+            record: record.clone(),
             save: save.clone(),
         };
         let prompts = cx.spawn(async move |cx| handler.run(receive, cx).await);
@@ -784,14 +945,16 @@ impl Session {
             master: None,
             authentication: Some((proxy, prompts)),
             _directory: directory,
+            #[cfg(unix)]
             control,
             args,
             env,
+            record,
             save,
         })
     }
     pub fn sftp_command(&self, host: &Host) -> Result<Command> {
-        let mut command = Command::new(ssh_program()?);
+        let mut command = ssh_command()?;
         #[cfg(unix)]
         {
             command
@@ -810,8 +973,17 @@ impl Session {
         ]);
         Ok(command)
     }
-    fn authenticated(&mut self, host: &Host, cx: &mut AsyncWindowContext) {
+    async fn confirm_method(&mut self, host: &Host) {
         self.authentication.take();
+        if let Some(record) = self.record.take()
+            && let Some(password) = self.save.take()
+            && record.authenticated(&host.address, Some(host.port)).await
+        {
+            self.save.set(Some(password));
+        }
+    }
+
+    fn authenticated(&mut self, host: &Host, cx: &mut AsyncWindowContext) {
         if let Some(secret) = self.save.take() {
             save_password(host.clone(), secret, cx);
         }
@@ -845,7 +1017,7 @@ impl Link {
     }
     pub fn command(&self, command: &str, #[cfg(windows)] session: &Session) -> Result<Command> {
         ensure!(self.endpoint.active(), "SSH session has ended");
-        let mut cmd = Command::new(ssh_program()?);
+        let mut cmd = ssh_command()?;
         #[cfg(unix)]
         cmd.args(self.mux_args()?);
         #[cfg(windows)]
@@ -972,6 +1144,7 @@ impl ServerPanel {
                 })
                 .await?;
                 ensure!(endpoint.active(), "SSH session has ended");
+                session.confirm_method(&host).await;
                 if session.pin.is_none() && host.auth != Auth::Alias {
                     let profile = host.clone();
                     session.pin = cx
@@ -1127,7 +1300,7 @@ impl ServerPanel {
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 let session = Session::prepare(&host, owner, Login::ReuseOnly, cx).await?;
-                let mut cmd = Command::new(ssh_program()?);
+                let mut cmd = ssh_command()?;
                 cmd.args(&session.args)
                     .args([
                         "-v",
@@ -1144,17 +1317,30 @@ impl ServerPanel {
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped());
                 let (send, mut ready) = futures::channel::mpsc::unbounded();
+                let mut record = session.record.clone();
                 let work = Tokio::spawn_result(cx, async move {
                     let mut child = cmd.spawn()?;
                     let mut reader =
                         BufReader::new(child.stderr.take().context("Cannot start tunnel")?).lines();
-                    while let Some(line) = reader.next_line().await? {
-                        if line.contains("Entering interactive session")
-                            || line.contains(
-                                "forwarding_success: all expected forwarding replies received",
-                            )
-                        {
+                    loop {
+                        // With -E, client status moves to the private file, but a
+                        // server can still write a banner to stderr. Drain both.
+                        let started = tokio::select! {
+                            line = reader.next_line() => {
+                                let Some(line) = line? else { break };
+                                record.is_none() && (line.contains("Entering interactive session")
+                                    || line.contains("forwarding_success: all expected forwarding replies received"))
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(100)), if record.is_some() => {
+                                match &record {
+                                    Some(record) => record.tunnel_ready().await,
+                                    None => false,
+                                }
+                            }
+                        };
+                        if started {
                             send.unbounded_send(()).ok();
+                            record = None;
                         }
                     }
                     child.wait().await?;
@@ -1204,6 +1390,100 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    async fn password_opt_in_waits_for_login_and_a_reconnect_waits_for_the_keychain(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, _panel, registry, _temp, cx) = connection::test_server_panel(cx).await;
+        let provider = std::sync::Arc::new(
+            credentials_provider::test_support::FakeCredentialsProvider::default(),
+        );
+        let mut host = Host::parse("Bearer@dev.example").expect("valid host");
+        host.auth = Auth::Password;
+        let key = host.credential_key();
+        registry.update(cx, |registry, _| registry.catalog.hosts.push(host.clone()));
+        cx.update(|_, cx| {
+            cx.set_global(zed_credentials_provider::ZedCredentialsProvider(
+                provider.clone(),
+            ));
+        });
+        let login = |cx: &mut gpui::VisualTestContext| {
+            let (send, receive) = futures::channel::mpsc::unbounded();
+            let handler = LoginPrompts {
+                host: host.clone(),
+                owner: workspace.downgrade(),
+                login: Login::Sftp,
+                #[cfg(unix)]
+                control: PathBuf::new(),
+                record: None,
+                save: Default::default(),
+            };
+            let candidate = handler.save.clone();
+            let task = cx.update(|window, cx| {
+                window.spawn(cx, async move |cx| handler.run(receive, cx).await)
+            });
+            let (tx, reply) = oneshot::channel();
+            send.unbounded_send(("Bearer@dev.example's password: \0".into(), tx))
+                .expect("prompt");
+            cx.run_until_parked();
+            (task, candidate, reply)
+        };
+        let (_task, candidate, mut reply) = login(cx);
+        let modal = workspace
+            .read_with(cx, |workspace, cx| workspace.active_modal::<Challenge>(cx))
+            .expect("password prompt");
+        assert_eq!(modal.read_with(cx, |modal, _| modal.remember), Some(false));
+        #[cfg(debug_assertions)]
+        {
+            let button = cx
+                .debug_bounds("remember-login-password")
+                .expect("remember option");
+            cx.simulate_click(button.center(), gpui::Modifiers::none());
+        }
+        #[cfg(not(debug_assertions))]
+        modal.update(cx, |modal, _| modal.remember = Some(true));
+        assert_eq!(modal.read_with(cx, |modal, _| modal.remember), Some(true));
+        let value = Uuid::new_v4().to_string();
+        cx.simulate_input(&value);
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert!(reply.try_recv().expect("answer").is_some());
+        assert!(provider.state.lock().keys.is_empty());
+        assert!(!current_password_target(&host, &cx.cx.to_async()));
+        let pending = provider.defer_next_mutation();
+        registry.update(cx, |registry, _| registry.saving = true);
+        cx.update(|window, cx| {
+            save_password(
+                host.clone(),
+                candidate.take().expect("pending candidate"),
+                &mut window.to_async(cx),
+            );
+        });
+        cx.run_until_parked();
+        let (_reconnect, _, mut next) = login(cx);
+        assert!(next.try_recv().expect("waiting").is_none());
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<Challenge>(cx).is_none()
+        }));
+        registry.update(cx, |registry, cx| {
+            registry.saving = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(current_password_target(&host, &cx.cx.to_async()));
+        assert!(next.try_recv().expect("still waiting").is_none());
+        pending.send(()).expect("keychain write started");
+        cx.run_until_parked();
+        let secret = next.try_recv().expect("reply").expect("automatic password");
+        assert!(
+            secret
+                .decrypt(askpass::IKnowWhatIAmDoingAndIHaveReadTheDocs)
+                .expect("password")
+                == value
+        );
+        provider.assert_reads(&[&key]);
+    }
+
+    #[gpui::test]
     async fn a_saved_password_is_used_once_per_login_and_cancel_dismisses_the_retry(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -1229,6 +1509,7 @@ mod tests {
             owner: workspace.downgrade(),
             #[cfg(unix)]
             control: PathBuf::new(),
+            record: None,
             save: Default::default(),
         };
         let task = cx.update(|window, cx| {
@@ -1366,7 +1647,7 @@ impl Session {
         expected: &str,
         cx: &mut AsyncWindowContext,
     ) -> Result<(Self, Option<Endpoint>)> {
-        let mut session = Self::prepare(host, owner, Login::Sftp, cx).await?;
+        let mut session = Self::prepare(host, owner.clone(), Login::Sftp, cx).await?;
         if !expected.is_empty() {
             ensure!(session.pin.as_deref() == Some(expected), "stale");
             session
@@ -1390,7 +1671,7 @@ impl Session {
         #[cfg(unix)]
         let command = {
             // The master owns authentication, not the optional SFTP subsystem or a user's PTY.
-            let mut master = Command::new(ssh_program()?);
+            let mut master = ssh_command()?;
             master
                 .args([
                     "-N",
@@ -1417,7 +1698,7 @@ impl Session {
                 }
                 anyhow::Ok(child)
             }).await?);
-            let mut command = Command::new(ssh_program()?);
+            let mut command = ssh_command()?;
             command.args(session.mux_args()?).args([
                 "-oClearAllForwardings=yes",
                 "-T",
@@ -1428,6 +1709,12 @@ impl Session {
             ]);
             command
         };
+        #[cfg(windows)]
+        if !expected.is_empty() && session.record.is_none() {
+            let record = SshAuthentication::new(session._directory.path());
+            session.args.extend(record.arguments()?);
+            session.record = Some(record);
+        }
         #[cfg(windows)]
         let command = session.sftp_command(host)?;
         let endpoint = Tokio::spawn_result(cx, async move {
@@ -1447,8 +1734,18 @@ impl Session {
         #[cfg(windows)]
         let endpoint = match endpoint {
             Ok(endpoint) => Some(endpoint),
-            Err(_) if !expected.is_empty() => {
-                let mut probe = Command::new(ssh_program()?);
+            Err(error) if !expected.is_empty() => {
+                let Some(record) = &session.record else {
+                    return Err(error);
+                };
+                if !record.subsystem_unavailable().await {
+                    return Err(error);
+                }
+                // Authentication from a failed subsystem cannot be confirmed by a second process.
+                drop(session);
+                session = Self::prepare(host, owner, Login::ReuseOnly, cx).await?;
+                ensure!(session.pin.as_deref() == Some(expected), "stale");
+                let mut probe = ssh_command()?;
                 probe
                     .args(&session.args)
                     .envs(&session.env)
@@ -1486,13 +1783,14 @@ impl Session {
             "stale"
         );
         session.pin = Some(after);
+        session.confirm_method(host).await;
         session.authenticated(host, cx);
         Ok((session, endpoint))
     }
 
     #[cfg(unix)]
     pub(super) fn diagnostic_command(&self, host: &Host, script: &str) -> Result<Command> {
-        let mut command = Command::new(ssh_program()?);
+        let mut command = ssh_command()?;
         command
             .args(self.mux_args()?)
             .args([

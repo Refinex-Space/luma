@@ -1185,7 +1185,7 @@ impl HeadlessProject {
 
         // Spawn kernel
         let spawn_kernel = |binary: &str, args: &[String]| {
-            let mut command = smol::process::Command::new(binary);
+            let mut command = smol::process::Command::from(util::command::new_std_command(binary));
 
             if !args.is_empty() {
                 for arg in args {

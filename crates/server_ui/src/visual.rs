@@ -20,6 +20,12 @@ fn password_login_and_agent_access() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires the password loopback fixture and LUMA_SSH_ASKPASS_EXE"]
+fn auto_password_opt_in_sftp_and_terminal_reconnect() -> Result<()> {
+    run_preview(Preview::AutoPassword)
+}
+
+#[test]
 #[ignore = "requires macOS Metal and VISUAL_TEST_OUTPUT_DIR"]
 fn isolated_ssh_resource_review() -> Result<()> {
     run_preview(Preview::Subsystem)
@@ -28,6 +34,7 @@ fn isolated_ssh_resource_review() -> Result<()> {
 enum Preview {
     Files,
     Password,
+    AutoPassword,
     Subsystem,
 }
 
@@ -274,7 +281,12 @@ fn run_preview(preview: Preview) -> Result<()> {
         return Ok(());
     }
     let fixture = fixture.context("missing fixture")?;
-    if matches!(preview, Preview::Password) {
+    if matches!(preview, Preview::Password | Preview::AutoPassword) {
+        host.auth = if matches!(preview, Preview::AutoPassword) {
+            Auth::Automatic
+        } else {
+            Auth::Password
+        };
         return password_preview(&mut cx, handle, workspace, panel, host, screenshot);
     }
     screenshot(&mut cx, "empty")?;
@@ -353,7 +365,7 @@ fn run_preview(preview: Preview) -> Result<()> {
             workspace.update(cx, |workspace, cx| workspace.hide_modal(window, cx));
             transport::present(
                 prompt,
-                None,
+                (None, false),
                 &host,
                 &workspace.downgrade(),
                 sender,
@@ -741,10 +753,9 @@ fn password_preview(
     screenshot: impl Fn(&mut HeadlessAppContext, &str) -> Result<()>,
 ) -> Result<()> {
     let registry = panel.read_with(cx, |panel, _| panel.registry.clone());
-    host.auth = Auth::Password;
     host.user = "Bearer".into();
     host.key.clear();
-    host.remember = true;
+    host.remember = host.auth == Auth::Password;
     host.directory.clear();
     host.validate()?;
     registry.update(cx, |registry, cx| {
@@ -775,12 +786,17 @@ fn password_preview(
                 .active_modal::<transport::Challenge>(cx)
                 .is_some()
         })?;
+        if !host.remember {
+            screenshot(cx, "password-opt-in")?;
+        }
         cx.update_window(handle, |_, window, cx| {
             let modal = workspace
                 .read(cx)
                 .active_modal::<transport::Challenge>(cx)
                 .context("Missing challenge")?;
-            modal.update(cx, |modal, cx| modal.answer_password(value, window, cx))
+            modal.update(cx, |modal, cx| {
+                modal.answer_password(value, !host.remember, window, cx)
+            })
         })?
     };
     let key = host.credential_key();
@@ -820,6 +836,32 @@ fn password_preview(
     pump(cx, |cx| !panel.read(cx).pending.contains_key(&host.id))?;
     ensure!(panel.read_with(cx, |panel, _| panel.links.contains_key(&host.id)));
     panel.update(cx, |panel, cx| panel.disconnect(host.id, cx));
+    if !host.remember {
+        keychain.assert_reads(&[&key]);
+        let saved = panel
+            .read_with(cx, |panel, cx| panel.host(host.id, cx))
+            .context("missing profile")?;
+        ensure!(saved.remember && saved.credential_key() == key);
+        cx.update_window(handle, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.terminal(saved, None, false, window, cx)
+            });
+        })?;
+        pump(cx, |cx| {
+            panel.read(cx).terminals.iter().any(|(id, tab)| {
+                *id == host.id
+                    && tab
+                        .upgrade()
+                        .is_some_and(|tab| tab.read(cx).ready_for_agent(cx))
+            })
+        })?;
+        keychain.assert_reads(&[&key, &key]);
+        ensure!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<transport::Challenge>(cx).is_none()
+        }));
+        panel.update(cx, |panel, cx| panel.disconnect(host.id, cx));
+        return Ok(());
+    }
     keychain.assert_reads(&[&key, &key]);
     keychain.state.lock().keys.insert(
         key.clone(),
