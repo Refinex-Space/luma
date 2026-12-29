@@ -68,17 +68,65 @@ impl SearchEverywhere {
         h_flex()
             .flex_none()
             .gap_1()
+            .when(self.tab.has_symbol_scope(), |this| {
+                let label = if !self.scope_current(cx) {
+                    ui::t("Unavailable").into()
+                } else if let Some(scope) = self.scope() {
+                    scope.label.clone()
+                } else if self.include_external() {
+                    ui::t("All Places").into()
+                } else {
+                    ui::t("Project").into()
+                };
+                let picker = cx.weak_entity();
+                let button = Button::new("search-symbol-scope-button", label.clone())
+                    .label_size(LabelSize::Small)
+                    .tab_index(0isize)
+                    .aria_role(Role::ComboBox)
+                    .aria_label(ui::t("Search scope"))
+                    .aria_value(label.clone())
+                    .aria_expanded(self.scope_menu.is_deployed())
+                    .when(label.chars().count() > 12, |button| {
+                        button.width(rems(12.)).truncate(true)
+                    })
+                    .end_icon(
+                        Icon::new(IconName::ChevronDown)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    );
+                this.child(
+                    div().debug_selector(|| "search-symbol-scope".into()).child(
+                        PopoverMenu::new("search-symbol-scope-menu")
+                            .with_handle(self.scope_menu.clone())
+                            .trigger_with_tooltip(
+                                button,
+                                Tooltip::for_action_title(label, &search::ToggleIncludeIgnored),
+                            )
+                            .anchor(gpui::Anchor::TopRight)
+                            .menu(move |window, cx| {
+                                Some(Self::scope_options(&picker.upgrade()?, window, cx))
+                            }),
+                    ),
+                )
+            })
+            .when(
+                !self.tab.has_symbol_scope() && self.tab != Tab::Actions,
+                |this| {
+                    this.child(
+                        Checkbox::new("everywhere-scope", self.filters.include_external.into())
+                            .label(scope)
+                            .tooltip(Tooltip::for_action_title(
+                                scope,
+                                &search::ToggleIncludeIgnored,
+                            ))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_scope(window, cx)),
+                            ),
+                    )
+                },
+            )
             .when(self.tab != Tab::Actions, |this| {
                 this.child(
-                    Checkbox::new("everywhere-scope", self.filters.include_external.into())
-                        .label(scope)
-                        .tooltip(Tooltip::for_action_title(
-                            scope,
-                            &search::ToggleIncludeIgnored,
-                        ))
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_scope(window, cx))),
-                )
-                .child(
                     IconButton::new("everywhere-preview", IconName::DiffUnified)
                         .aria_label(ui::t("Preview"))
                         .toggle_state(self.preview.is_some())
@@ -528,7 +576,7 @@ impl SearchEverywhere {
                 cx,
             )
         });
-        let progress = self.index.read(cx).progress();
+        let progress = self.symbol_progress(cx);
         let indexing = self.search.index_pending && progress.building;
         let footer = h_flex()
             .flex_none()

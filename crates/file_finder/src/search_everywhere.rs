@@ -1,5 +1,6 @@
 mod providers;
 mod render;
+mod scopes;
 #[cfg(test)]
 mod tests;
 
@@ -23,7 +24,7 @@ use language::{Anchor, Bias, Buffer, Point, ToOffset, ToPoint};
 use picker::{MatchLocation, PreviewBackend, PreviewUpdate};
 use project::{
     Project, ProjectPath, Symbol,
-    symbol_index::{AnalysisVersions, IndexedSymbol, ResolvedDeclaration, SymbolIndex},
+    symbol_index::{AnalysisVersions, ResolvedDeclaration, SymbolIndex, SymbolMatch},
 };
 use settings::Settings;
 use util::ResultExt;
@@ -34,6 +35,7 @@ use workspace::{
 use zed_actions::{ChangeKeybinding, search};
 
 use providers::file_query;
+use scopes::SymbolScope;
 
 type CommandName = fn(&dyn Action, &App) -> Option<SharedString>;
 type History = VecDeque<(Tab, String)>;
@@ -146,20 +148,48 @@ fn register<A: Action>(
                 &index,
                 window,
                 |this: &mut SearchEverywhere, _, window, cx| {
+                    if !this.check_scope(cx) {
+                        return;
+                    }
                     if this
                         .hits
                         .iter()
                         .any(|hit| !hit.target.is_current(this.project.read(cx), cx))
                     {
                         this.prune_symbols(window, cx);
+                    } else if this.search.index_task.is_some()
+                        && this
+                            .search
+                            .server_versions
+                            .as_ref()
+                            .is_some_and(|versions| versions.matches(this.index.read(cx)))
+                    {
+                        // The current answer can already contain the desired symbol.
+                        // Let it finish, then cover every arrival with one fresh snapshot.
+                        this.search.index_changed = true;
+                        return;
                     }
                     this.search_index(window, cx);
                 },
             )];
+            subscriptions.push(cx.observe_in(&project, window, |this, _, _, cx| {
+                this.check_scope(cx);
+            }));
+            subscriptions.push(cx.observe_global_in::<settings::SettingsStore>(
+                window,
+                |this, window, cx| {
+                    // Policy changes can precede updated directory flags.
+                    this.scope_menu.hide(cx);
+                    this.prune_symbols(window, cx);
+                },
+            ));
             subscriptions.push(cx.subscribe_in(
                 &project,
                 window,
                 |this: &mut SearchEverywhere, _, event, window, cx| {
+                    if !this.check_scope(cx) {
+                        return;
+                    }
                     if let project::Event::BufferEdited { buffer_id, .. } = event {
                         if !this.documents.contains_key(buffer_id)
                             && let Some(buffer) =
@@ -215,6 +245,7 @@ fn register<A: Action>(
                 tab,
                 query: String::new(),
                 filters: Filters::default(),
+                scope_menu: Default::default(),
                 show_filters: false,
                 preview: None,
                 hits: Vec::new(),
@@ -269,6 +300,7 @@ impl Tab {
 #[derive(Default)]
 struct Filters {
     include_external: bool,
+    symbol_scope: Option<SymbolScope>,
     disabled: HashSet<Tab>,
     case_sensitive: bool,
     whole_word: bool,
@@ -278,21 +310,57 @@ struct Filters {
 #[derive(Default)]
 struct Session {
     cancelled: Arc<AtomicBool>,
+    index_hits: Vec<Hit>,
+    server_hits: Vec<Hit>,
     tasks: Vec<Task<()>>,
     completed: usize,
     index_task: Option<Task<()>>,
     server_versions: Option<AnalysisVersions>,
     server_task: Option<Task<()>>,
     index_pending: bool,
+    index_changed: bool,
     index_generation: usize,
     invalidated_paths: HashSet<ProjectPath>,
     confirm_when_ready: Option<bool>,
     unassignable_action: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Batch {
+    Complete,
+    Text,
+    Server,
+    Index,
+}
+
 impl Session {
     fn pending(&self) -> bool {
         self.index_pending || self.server_task.is_some() || self.completed < self.tasks.len()
+    }
+
+    fn merged_symbols(
+        &self,
+        limit: usize,
+        current: impl Fn(&Hit) -> bool,
+    ) -> impl Iterator<Item = Hit> {
+        // The providers finish independently. Merge their sorted runs lazily so
+        // duplicates never consume slots and new index segments can displace LSP hits.
+        let mut local = self.index_hits.iter().peekable();
+        let mut server = self.server_hits.iter().peekable();
+        let mut seen = HashSet::default();
+        std::iter::from_fn(move || match (local.peek(), server.peek()) {
+            (Some(left), Some(right)) if left.compare_symbols(right).is_gt() => server.next(),
+            (Some(_), _) => local.next(),
+            (None, _) => server.next(),
+        })
+        .filter(move |hit| current(hit) && seen.insert(hit.key()))
+        .take(limit)
+        .cloned()
+        .enumerate()
+        .map(|(ordinal, mut hit)| {
+            hit.rank.1 = ordinal;
+            hit
+        })
     }
 }
 
@@ -312,7 +380,7 @@ struct Command {
 enum Target {
     File(ProjectPath),
     Symbol(Arc<Symbol>, Option<Arc<project::Entry>>, AnalysisVersions),
-    Indexed(IndexedSymbol, AnalysisVersions),
+    Indexed(Arc<SymbolMatch>, AnalysisVersions),
     Buffer {
         buffer: Entity<Buffer>,
         range: Range<Anchor>,
@@ -321,10 +389,38 @@ enum Target {
 }
 
 impl Target {
+    fn matches_server_buffer(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
+        let Target::Symbol(symbol, revision, _) = self else {
+            return false;
+        };
+        let project::lsp_store::SymbolLocation::InProject(path) = &symbol.path else {
+            return true;
+        };
+        let buffer = buffer.read(cx);
+        !buffer.is_dirty()
+            && !buffer.has_conflict()
+            && buffer.file().is_some_and(|file| {
+                !file.disk_state().is_deleted()
+                    && !file.is_private()
+                    && revision
+                        .as_ref()
+                        .is_some_and(|entry| file.disk_state().mtime() == entry.mtime)
+                    && ProjectPath::from_file(file.as_ref(), cx) == *path
+            })
+    }
+
+    fn in_scope(&self, scope: Option<&SymbolScope>) -> bool {
+        scope.is_none_or(|scope| match self {
+            Target::Indexed(matched, _) => scope.contains(&matched.symbol.path),
+            Target::Symbol(symbol, ..) => scope.accepts(symbol),
+            _ => false,
+        })
+    }
+
     fn is_current(&self, project: &Project, cx: &App) -> bool {
         match self {
-            Target::Indexed(symbol, versions) => {
-                versions.is_current(symbol.path.worktree_id, project, cx)
+            Target::Indexed(matched, versions) => {
+                versions.is_current(matched.symbol.path.worktree_id, project, cx)
             }
             Target::Symbol(symbol, _, versions) => versions.is_current_symbol(symbol, project, cx),
             _ => true,
@@ -332,6 +428,7 @@ impl Target {
     }
 }
 
+#[derive(Clone)]
 struct Hit {
     tab: Tab,
     title: SharedString,
@@ -340,12 +437,40 @@ struct Hit {
     positions: Vec<usize>,
     target: Target,
     rank: (u8, usize),
+    symbol_score: f64,
 }
 
 impl Hit {
+    fn symbol_position(&self) -> Option<(&ProjectPath, language::PointUtf16)> {
+        match &self.target {
+            Target::Indexed(matched, _) => Some((&matched.symbol.path, matched.symbol.point)),
+            Target::Symbol(symbol, ..) => match &symbol.path {
+                project::lsp_store::SymbolLocation::InProject(path) => {
+                    Some((path, symbol.range.start.0))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn compare_symbols(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank
+            .0
+            .cmp(&other.rank.0)
+            .then_with(|| other.symbol_score.total_cmp(&self.symbol_score))
+            .then_with(|| self.title.cmp(&other.title))
+            .then_with(|| self.symbol_position().cmp(&other.symbol_position()))
+            .then_with(|| self.location.cmp(&other.location))
+            .then_with(|| {
+                matches!(self.target, Target::Symbol(..))
+                    .cmp(&matches!(other.target, Target::Symbol(..)))
+            })
+    }
+
     fn key(&self) -> (Tab, SharedString, SharedString, usize) {
         let discriminator = match &self.target {
-            Target::Indexed(symbol, _) => symbol.point.column as usize,
+            Target::Indexed(matched, _) => matched.symbol.point.column as usize,
             Target::Symbol(symbol, ..) => symbol.range.start.0.column as usize,
             // The command table is fixed for this modal. Two actions can share a label and name.
             Target::Action(index) => *index,
@@ -362,7 +487,7 @@ impl Hit {
     fn preview(&self, project: &Project, cx: &App) -> Option<PreviewUpdate> {
         match &self.target {
             Target::File(path) => Some(PreviewUpdate::from_path(project.absolute_path(path, cx)?)),
-            Target::Symbol(symbol, ..) => Some(PreviewUpdate::from_symbol((**symbol).clone())),
+            Target::Symbol(..) => None,
             Target::Buffer { buffer, range } => {
                 let snapshot = buffer.read(cx).as_text_snapshot();
                 Some(PreviewUpdate::from_buffer(
@@ -398,6 +523,7 @@ struct SearchEverywhere {
     tab: Tab,
     query: String,
     filters: Filters,
+    scope_menu: ui::PopoverMenuHandle<ui::ContextMenu>,
     show_filters: bool,
     preview: Option<Arc<dyn PreviewBackend>>,
     hits: Vec<Hit>,
@@ -442,7 +568,13 @@ impl Focusable for SearchEverywhere {
 impl SearchEverywhere {
     fn switch_to(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab != tab {
+            let previous = self.include_external();
             self.tab = tab;
+            let include = self.include_external();
+            if include != previous {
+                self.index
+                    .update(cx, |index, cx| index.include_ignored(include, cx));
+            }
             self.show_filters = false;
             self.refresh(window, cx);
         }
@@ -480,14 +612,11 @@ impl SearchEverywhere {
     }
 
     fn toggle_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.filters.include_external = !self.filters.include_external;
-        self.index.update(cx, |index, cx| {
-            index.include_ignored(self.filters.include_external, cx)
-        });
-        self.refresh(window, cx);
+        self.choose_scope(None, !self.include_external(), window, cx);
     }
 
     fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview_task.take();
         if self.preview.take().is_none() {
             self.preview = Some(picker_preview::editor_preview(
                 self.project.clone(),
@@ -501,12 +630,66 @@ impl SearchEverywhere {
 
     fn update_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preview_task.take();
+        if !self.check_scope(cx) {
+            return;
+        }
         if let Some(preview) = &self.preview {
+            let Some(hit) = self
+                .hits
+                .get(self.selected)
+                .filter(|hit| self.hit_current(hit, cx))
+            else {
+                preview.clear(cx);
+                return;
+            };
+            if let Target::Symbol(symbol, ..) = &hit.target {
+                let request = self.search.cancelled.clone();
+                let key = hit.key();
+                let preview = preview.clone();
+                let symbol = symbol.clone();
+                preview.clear(cx);
+                let open = self.project.update(cx, |project, cx| {
+                    project.open_buffer_for_symbol(&symbol, cx)
+                });
+                self.preview_task = Some(cx.spawn_in(window, async move |this, cx| {
+                    let Some(buffer) = open.await.log_err() else {
+                        return;
+                    };
+                    this.update_in(cx, |this, window, cx| {
+                        if !Arc::ptr_eq(&request, &this.search.cancelled) || !this.check_scope(cx) {
+                            return;
+                        }
+                        let Some(hit) = this.hits.get(this.selected) else {
+                            return;
+                        };
+                        if hit.key() != key
+                            || !matches!(&hit.target, Target::Symbol(current, ..) if Arc::ptr_eq(current, &symbol))
+                            || !this.hit_current(hit, cx)
+                            || !hit.target.matches_server_buffer(&buffer, cx)
+                        {
+                            return;
+                        }
+                        let snapshot = buffer.read(cx).text_snapshot();
+                        let start = snapshot.clip_point_utf16(symbol.range.start, Bias::Left);
+                        let end = snapshot.clip_point_utf16(symbol.range.end, Bias::Left);
+                        let highlight = MatchLocation {
+                            anchor_range: snapshot.anchor_before(start)..snapshot.anchor_after(end),
+                            range: snapshot.point_utf16_to_offset(start)
+                                ..snapshot.point_utf16_to_offset(end),
+                        };
+                        preview.update(PreviewUpdate::from_buffer(buffer, highlight), window, cx);
+                    })
+                    .log_err();
+                }));
+                return;
+            }
             if let Some(Target::Indexed(symbol, versions)) =
                 self.hits.get(self.selected).map(|hit| &hit.target)
             {
                 let project = self.project.clone();
-                let include_ignored = self.filters.include_external;
+                let include_ignored = self.include_external();
+                let scope = self.scope().cloned();
+                let request = self.search.cancelled.clone();
                 let symbol = symbol.clone();
                 let versions = versions.clone();
                 let index = self.index.clone();
@@ -516,13 +699,23 @@ impl SearchEverywhere {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(45))
                         .await;
-                    let Ok(target) =
-                        resolve_indexed(&project, &index, symbol, &versions, include_ignored, cx)
-                            .await
+                    let Ok(target) = resolve_indexed(
+                        &project,
+                        &index,
+                        symbol,
+                        &versions,
+                        include_ignored,
+                        scope.as_ref(),
+                        cx,
+                    )
+                    .await
                     else {
                         return;
                     };
-                    this.update_in(cx, |_, window, cx| {
+                    this.update_in(cx, |this, window, cx| {
+                        if !Arc::ptr_eq(&request, &this.search.cancelled) || !this.check_scope(cx) {
+                            return;
+                        }
                         let Some(range) = target.current_range(cx) else {
                             return;
                         };
@@ -541,10 +734,7 @@ impl SearchEverywhere {
                 }));
                 return;
             }
-            let update = self
-                .hits
-                .get(self.selected)
-                .and_then(|hit| hit.preview(self.project.read(cx), cx));
+            let update = hit.preview(self.project.read(cx), cx);
             if let Some(update) = update {
                 preview.update(update, window, cx);
             } else {
@@ -563,6 +753,9 @@ impl SearchEverywhere {
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.update_preview(window, cx);
 
+        if !self.scope_current(cx) {
+            return;
+        }
         let query = self.query.trim().to_owned();
         let commands_only = query.strip_prefix('/').is_some_and(|command| {
             self.tab == Tab::Actions || (self.tab == Tab::All && !command.contains('/'))
@@ -637,18 +830,25 @@ impl SearchEverywhere {
     }
 
     fn prune_symbols(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.check_scope(cx) {
+            return;
+        }
         let previous = self.hits.get(self.selected).map(Hit::key);
         let project = self.project.read(cx);
-        self.hits.retain(|hit| {
-            symbol_is_current(
-                hit,
-                &self.search.invalidated_paths,
-                &self.known_roots,
-                project,
-                self.filters.include_external,
-                cx,
-            )
-        });
+        let scope = self.scope().cloned();
+        let include = self.include_external();
+        let retain = |hit: &Hit| {
+            hit.target.in_scope(scope.as_ref())
+                && symbol_is_current(
+                    hit,
+                    &self.search.invalidated_paths,
+                    &self.known_roots,
+                    project,
+                    include,
+                    cx,
+                )
+        };
+        self.hits.retain(retain);
         if previous != self.hits.get(self.selected).map(Hit::key) {
             self.selected = previous
                 .and_then(|key| self.hits.iter().position(|hit| hit.key() == key))
@@ -658,49 +858,68 @@ impl SearchEverywhere {
         cx.notify();
     }
 
+    fn hit_current(&self, hit: &Hit, cx: &App) -> bool {
+        hit.target.in_scope(self.scope())
+            && symbol_is_current(
+                hit,
+                &self.search.invalidated_paths,
+                &self.known_roots,
+                self.project.read(cx),
+                self.include_external(),
+                cx,
+            )
+    }
+
     fn receive(
         &mut self,
         cancelled: &Arc<AtomicBool>,
         hits: Vec<Hit>,
-        complete: bool,
+        batch: Batch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !Arc::ptr_eq(cancelled, &self.search.cancelled) {
+        if !Arc::ptr_eq(cancelled, &self.search.cancelled) || !self.check_scope(cx) {
             return;
         }
-        if complete {
+        if batch == Batch::Complete {
             self.search.completed += 1;
         }
-        let mut hits = hits;
-        let project = self.project.read(cx);
-        hits.retain(|hit| {
-            symbol_is_current(
-                hit,
-                &self.search.invalidated_paths,
-                &self.known_roots,
-                project,
-                self.filters.include_external,
-                cx,
-            )
-        });
-        self.merge(hits, false, window, cx);
+        self.merge(hits, batch, window, cx);
     }
 
-    fn merge(
-        &mut self,
-        hits: Vec<Hit>,
-        indexed: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn merge(&mut self, hits: Vec<Hit>, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
         let old_selection = self.hits.get(self.selected).map(Hit::key);
-        if indexed {
-            self.hits
-                .retain(|hit| !matches!(hit.target, Target::Indexed(..)));
-        }
-        if indexed || !hits.is_empty() {
-            self.hits.extend(hits);
+        let symbols = matches!(batch, Batch::Index | Batch::Server);
+        // An empty service response can retire an older batch. Without an
+        // earlier batch, it only completes the request and need not rebuild
+        // hundreds of rows already checked by the index.
+        let replaced = match batch {
+            Batch::Index => !self.search.index_hits.is_empty(),
+            Batch::Server => !self.search.server_hits.is_empty(),
+            _ => false,
+        };
+        if replaced || !hits.is_empty() {
+            if symbols {
+                if batch == Batch::Index {
+                    self.search.index_hits = hits;
+                } else {
+                    self.search.server_hits = hits;
+                }
+                self.hits
+                    .retain(|hit| !matches!(hit.target, Target::Indexed(..) | Target::Symbol(..)));
+                let ranked = self
+                    .search
+                    .merged_symbols(self.symbol_limit(), |hit| {
+                        // Hidden candidates may have gone stale since their provider
+                        // finished. Revalidate only the prefix needed to fill the list.
+                        (batch == Batch::Index && matches!(hit.target, Target::Indexed(..)))
+                            || self.hit_current(hit, cx)
+                    })
+                    .collect::<Vec<_>>();
+                self.hits.extend(ranked);
+            } else {
+                self.hits.extend(hits);
+            }
             self.hits
                 .sort_by_key(|hit| (hit.rank, !matches!(hit.target, Target::Indexed(..))));
             let mut seen = HashSet::default();
@@ -827,6 +1046,9 @@ impl SearchEverywhere {
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.check_scope(cx) {
+            return;
+        }
         let Some(hit) = self.hits.get(self.selected) else {
             if self.search.pending() {
                 self.search.confirm_when_ready = Some(secondary);
@@ -834,6 +1056,10 @@ impl SearchEverywhere {
             return;
         };
         self.search.confirm_when_ready = None;
+        if !self.hit_current(hit, cx) {
+            self.prune_symbols(window, cx);
+            return;
+        }
         if let Target::Action(index) = hit.target {
             return self.confirm_action(index, secondary, window, cx);
         }
@@ -845,7 +1071,8 @@ impl SearchEverywhere {
         };
         let allow_preview = PreviewTabsSettings::get_global(cx).enable_preview_from_file_finder;
         let query = self.query.clone();
-        let include_ignored = self.filters.include_external;
+        let scope = self.scope().cloned();
+        let include_ignored = self.include_external();
         let index = self.index.clone();
         cx.emit(DismissEvent);
         cx.spawn_in(window, async move |_, cx| {
@@ -900,12 +1127,20 @@ impl SearchEverywhere {
                             symbol,
                             &versions,
                             include_ignored,
+                            scope.as_ref(),
                             cx,
                         )
                         .await?;
                         #[cfg(test)]
                         tests::before_jump_phase(tests::JumpPhase::Selecting).await;
                         workspace.update_in(cx, |workspace, window, cx| {
+                            anyhow::ensure!(
+                                scope.as_ref().is_none_or(
+                                    |scope| scope.current(workspace.project().read(cx), cx)
+                                ),
+                                "{}",
+                                ui::t("This search scope is no longer available.")
+                            );
                             let range = target.current_range(cx).ok_or_else(|| {
                                 anyhow::anyhow!(ui::t("Declaration changed. Search again."))
                             })?;
@@ -920,7 +1155,10 @@ impl SearchEverywhere {
                     Target::Symbol(ref symbol, ref revision, _) => {
                         anyhow::ensure!(
                             workspace.read_with(cx, |workspace, cx| target
-                                .is_current(workspace.project().read(cx), cx)),
+                                .is_current(workspace.project().read(cx), cx)
+                                && scope.as_ref().is_none_or(|scope| scope
+                                    .current(workspace.project().read(cx), cx)
+                                    && scope.accepts(symbol))),
                             "{}",
                             ui::t("Declaration changed. Search again.")
                         );
@@ -933,7 +1171,10 @@ impl SearchEverywhere {
                             .await?;
                         workspace.update_in(cx, |workspace, window, cx| {
                             anyhow::ensure!(
-                                target.is_current(workspace.project().read(cx), cx),
+                                target.is_current(workspace.project().read(cx), cx)
+                                    && scope.as_ref().is_none_or(|scope| scope
+                                        .current(workspace.project().read(cx), cx)
+                                        && scope.accepts(symbol)),
                                 "{}",
                                 ui::t("Declaration changed. Search again.")
                             );
@@ -941,30 +1182,18 @@ impl SearchEverywhere {
                                 &symbol.path
                             {
                                 anyhow::ensure!(
-                                    !buffer.read(cx).is_dirty()
+                                    target.matches_server_buffer(&buffer, cx)
                                         && revision.as_deref()
                                             == workspace
                                                 .project()
                                                 .read(cx)
                                                 .entry_for_path(path, cx)
-                                        && revision.as_ref().is_some_and(|entry| buffer
-                                            .read(cx)
-                                            .file()
-                                            .is_some_and(
-                                                |file| file.disk_state().mtime() == entry.mtime
-                                            ))
                                         && project::symbol_index::can_navigate(
                                             workspace.project().read(cx),
                                             path,
                                             include_ignored,
                                             cx
-                                        )
-                                        && buffer
-                                            .read(cx)
-                                            .file()
-                                            .is_some_and(|file| !file.disk_state().is_deleted()
-                                                && ProjectPath::from_file(file.as_ref(), cx)
-                                                    == *path),
+                                        ),
                                     "{}",
                                     ui::t("Declaration changed. Search again.")
                                 );
@@ -1019,16 +1248,22 @@ fn open_buffer(
 async fn resolve_indexed(
     project: &Entity<Project>,
     index: &Entity<SymbolIndex>,
-    symbol: IndexedSymbol,
+    matched: Arc<SymbolMatch>,
     versions: &AnalysisVersions,
     include_ignored: bool,
+    scope: Option<&SymbolScope>,
     cx: &mut gpui::AsyncWindowContext,
 ) -> anyhow::Result<ResolvedDeclaration> {
     let stale = ui::t("Declaration changed. Search again.");
+    let symbol = &matched.symbol;
     let buffer = project
         .update(cx, |project, cx| {
             anyhow::ensure!(
-                versions.is_current(symbol.path.worktree_id, project, cx)
+                matched.is_current(project, cx)
+                    && versions.is_current(symbol.path.worktree_id, project, cx)
+                    && scope.is_none_or(
+                        |scope| scope.current(project, cx) && scope.contains(&symbol.path)
+                    )
                     && project::symbol_index::can_navigate(
                         project,
                         &symbol.path,
@@ -1046,16 +1281,15 @@ async fn resolve_indexed(
     #[cfg(test)]
     tests::jump_step("open");
     anyhow::ensure!(
-        project.read_with(cx, |project, cx| versions.is_current(
-            symbol.path.worktree_id,
-            project,
-            cx
-        )),
+        project.read_with(cx, |project, cx| scope.is_none_or(|scope| scope
+            .current(project, cx)
+            && scope.contains(&symbol.path))
+            && versions.is_current(symbol.path.worktree_id, project, cx)),
         "{stale}"
     );
     let target = index
         .update(cx, |index, cx| {
-            index.resolve_in_buffer(symbol, buffer, include_ignored, cx)
+            index.resolve_in_buffer(symbol.clone(), buffer, include_ignored, cx)
         })
         .await?
         .ok_or_else(|| anyhow::anyhow!("{stale}"))?;
@@ -1088,6 +1322,15 @@ fn symbol_is_current(
 ) -> bool {
     if !hit.target.is_current(project, cx) {
         return false;
+    }
+    if let Target::Indexed(matched, _) = &hit.target {
+        return matched.is_current(project, cx)
+            && project::symbol_index::can_navigate(
+                project,
+                &matched.symbol.path,
+                include_ignored,
+                cx,
+            );
     }
     if let Target::Symbol(symbol, ..) = &hit.target
         && was_project_file(symbol, roots, project, cx)

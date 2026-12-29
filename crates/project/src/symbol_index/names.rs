@@ -112,6 +112,13 @@ pub struct SymbolMatch {
     pub positions: Vec<usize>,
 }
 
+impl SymbolMatch {
+    /// The fuzzy score before exact-name and acronym priority are applied.
+    pub fn score(&self) -> f64 {
+        self.score
+    }
+}
+
 pub struct SymbolQuery<'a> {
     pub text: &'a str,
     pub types: bool,
@@ -425,19 +432,128 @@ impl Segment {
     }
 }
 
-struct Scored<'a> {
+pub(super) struct Rank<'a> {
+    quality: u8,
+    score: f64,
+    name: &'a str,
+    path: &'a ProjectPath,
+    offset: usize,
+}
+
+impl<'a> Rank<'a> {
+    pub(super) fn new(
+        query: &str,
+        score: f64,
+        name: &'a str,
+        path: &'a ProjectPath,
+        offset: usize,
+    ) -> Self {
+        Self {
+            quality: SymbolQuery::name_quality(name, query),
+            score,
+            name,
+            path,
+            offset,
+        }
+    }
+
+    pub(super) fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        self.quality
+            .cmp(&other.quality)
+            .then_with(|| other.score.total_cmp(&self.score))
+            .then_with(|| self.name.cmp(other.name))
+            .then_with(|| self.path.cmp(other.path))
+            .then_with(|| self.offset.cmp(&other.offset))
+    }
+}
+
+impl SymbolMatch {
+    pub(super) fn rank(&self, query: &str) -> Rank<'_> {
+        Rank::new(
+            query,
+            self.score,
+            &self.symbol.name,
+            &self.symbol.path,
+            self.symbol.range.start,
+        )
+    }
+}
+
+struct Ranked<'a, T> {
+    rank: Rank<'a>,
+    value: T,
+}
+
+impl<T> Ord for Ranked<'_, T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank.compare(&other.rank)
+    }
+}
+
+impl<T> PartialOrd for Ranked<'_, T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T> Eq for Ranked<'_, T> {}
+impl<T> PartialEq for Ranked<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+/// Bounded by the requested result count. A single fuzzy name can expand
+/// into thousands of declarations; only the winners need owned highlights.
+pub(super) struct BestMatches<'a, T> {
+    limit: usize,
+    heap: std::collections::BinaryHeap<Ranked<'a, T>>,
+}
+
+impl<'a, T> BestMatches<'a, T> {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            heap: std::collections::BinaryHeap::new(),
+        }
+    }
+    pub(super) fn consider(&mut self, rank: Rank<'a>, validate: impl FnOnce() -> Option<T>) {
+        // Only admitted hits contribute to the cutoff. Candidates that cannot
+        // beat any of them need no expensive worktree or container checks.
+        if self.heap.len() < self.limit {
+            if let Some(value) = validate() {
+                self.heap.push(Ranked { rank, value });
+            }
+        } else if self
+            .heap
+            .peek()
+            .is_some_and(|last| rank.compare(&last.rank).is_lt())
+            && let Some(value) = validate()
+            && let Some(mut last) = self.heap.peek_mut()
+        {
+            *last = Ranked { rank, value };
+        }
+    }
+
+    pub(super) fn sorted(self) -> impl Iterator<Item = (f64, T)> {
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|hit| (hit.rank.score, hit.value))
+    }
+}
+
+struct Posting<'a> {
     file: &'a IndexedFile,
     record: &'a Record,
     container: &'a SharedString,
-    score: f64,
     positions: Vec<usize>,
-    exact: bool,
-    initials: bool,
 }
 
 pub(super) fn search(
     snapshot: &SymbolSnapshot,
     query: SymbolQuery<'_>,
+    purpose: SearchPurpose,
     cancelled: &AtomicBool,
     allowed: impl Fn(&ProjectPath) -> bool,
 ) -> Vec<SymbolMatch> {
@@ -453,7 +569,8 @@ pub(super) fn search(
             ..Default::default()
         },
     );
-    let mut found = Vec::new();
+    let mut found = BestMatches::new(query.limit);
+    let mut permitted = Vec::with_capacity(FILES_PER_SEGMENT);
     for segment in &snapshot.segments {
         if snapshot
             .versions
@@ -462,6 +579,10 @@ pub(super) fn search(
         {
             continue;
         }
+        // The permission predicate is captured with the snapshot. A source
+        // can occur under many names, or under both type and member keys.
+        permitted.clear();
+        permitted.resize(segment.files.len(), None);
         for (enabled, table) in [
             (query.types, &segment.types),
             (query.members, &segment.members),
@@ -469,105 +590,84 @@ pub(super) fn search(
             if !enabled {
                 continue;
             }
-            if cancelled.load(Ordering::Acquire) {
-                return Vec::new();
-            }
-            // With no leaf, nucleo returns candidates in input order. Walk them
-            // lazily so the initial picker doesn't allocate a match per name.
-            let matches = if leaf.is_empty() {
-                itertools::Either::Left((0..table.candidates.len()).map(|id| (id, 0., Vec::new())))
-            } else {
-                itertools::Either::Right(matcher.match_candidates(&table.candidates).map(
-                    |matched| {
-                        (
-                            table.ordinal(matched.candidate_id),
-                            matched.score,
-                            matched.positions,
-                        )
-                    },
-                ))
-            };
-            let mut added = 0;
-            'names: for (candidate_id, score, positions) in matches {
-                let Some(postings) = table.occurrences(candidate_id) else {
-                    continue;
+            if !matcher.visit_all_matches(&table.candidates, |hit| {
+                let Some(postings) = table.occurrences(table.ordinal(hit.candidate.id)) else {
+                    return;
                 };
                 for (file_index, record_index) in postings {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let Some(file) = segment.files.get(file_index as usize) else {
                         continue;
                     };
-                    if (file.ignored && !query.include_ignored)
-                        || snapshot.invalid.contains(&file.path)
-                        || query.excluded.contains(&file.path)
-                        || !allowed(&file.path)
-                    {
-                        continue;
-                    }
                     let Some(record) = file.data.records.get(record_index as usize) else {
                         continue;
                     };
-                    let Some(container) = file.data.containers.get(record.container as usize)
-                    else {
-                        continue;
-                    };
-                    if !SymbolQuery::matches_container(qualifier, container, &file.path.path) {
+                    if purpose == SearchPurpose::Excerpt && record.item_rows == ItemRows::MISSING {
                         continue;
                     }
-                    found.push(Scored {
-                        file,
-                        record,
-                        container,
-                        score,
-                        positions: positions.clone(),
-                        exact: record.name.eq_ignore_ascii_case(leaf),
-                        initials: SymbolQuery::matches_initials(&record.name, leaf),
+                    let rank = Rank::new(
+                        leaf,
+                        hit.score,
+                        &record.name,
+                        &file.path,
+                        record.range.start as usize,
+                    );
+                    found.consider(rank, || {
+                        let container = file.data.containers.get(record.container as usize)?;
+                        if !SymbolQuery::matches_container(qualifier, container, &file.path.path) {
+                            return None;
+                        }
+                        let permit = permitted.get_mut(file_index as usize)?;
+                        if !*permit.get_or_insert_with(|| {
+                            (!file.ignored || query.include_ignored)
+                                && !snapshot.invalid.contains(&file.path)
+                                && !query.excluded.contains(&file.path)
+                                && allowed(&file.path)
+                        }) {
+                            return None;
+                        }
+                        Some(Posting {
+                            file,
+                            record,
+                            container,
+                            positions: hit.positions(),
+                        })
                     });
-                    added += 1;
-                    if added >= query.limit {
-                        break 'names;
-                    }
                 }
+            }) {
+                return Vec::new();
             }
         }
     }
     if cancelled.load(Ordering::Acquire) {
         return Vec::new();
     }
-    found.sort_unstable_by(|a, b| {
-        b.exact
-            .cmp(&a.exact)
-            .then_with(|| b.initials.cmp(&a.initials))
-            .then_with(|| b.score.total_cmp(&a.score))
-            .then_with(|| a.record.name.cmp(&b.record.name))
-            .then_with(|| a.file.path.cmp(&b.file.path))
-            .then_with(|| a.record.range.start.cmp(&b.record.range.start))
-    });
     found
-        .into_iter()
-        .filter(|hit| {
+        .sorted()
+        .filter(|(_, hit)| {
             snapshot
                 .versions
                 .get(&hit.file.path.worktree_id)
                 .is_none_or(AnalysisVersion::is_live)
         })
-        .take(query.limit)
-        .map(|hit| SymbolMatch {
-            version: documents::SymbolVersion::Indexed(hit.file.revision.clone()),
-            score: hit.score,
-            line_range: hit.record.item_rows.map_or_else(
-                || hit.record.row..=hit.record.row,
-                |[first, last]| first..=last,
-            ),
-            symbol: IndexedSymbol {
-                path: hit.file.path.clone(),
-                name: hit.record.name.clone(),
-                signature: hit.record.signature,
-                kind: SymbolKind::from_proto(hit.record.kind),
-                container: hit.container.clone(),
-                range: hit.record.offsets(),
-                point: PointUtf16::new(hit.record.row, hit.record.column),
-            },
-            positions: hit.positions,
+        .filter_map(|(score, hit)| {
+            Some(SymbolMatch {
+                version: documents::SymbolVersion::Indexed(hit.file.revision.clone()),
+                score,
+                line_range: hit.record.item_rows.range(hit.record.row)?,
+                symbol: IndexedSymbol {
+                    path: hit.file.path.clone(),
+                    name: hit.record.name.clone(),
+                    signature: hit.record.signature,
+                    kind: SymbolKind::from_proto(hit.record.kind),
+                    container: hit.container.clone(),
+                    range: hit.record.offsets(),
+                    point: PointUtf16::new(hit.record.row, hit.record.column),
+                },
+                positions: hit.positions,
+            })
         })
         .collect()
 }

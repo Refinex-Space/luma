@@ -8438,3 +8438,7 @@ Scanning	扫描中
 Root {id}	根目录 {id}
 {count} skipped	已跳过 {count} 个文件
 This symbol is no longer available. Remove it and select it again.	该符号已失效，请移除后重新选择。
+Search scope	搜索范围
+All Places	所有位置
+Project Roots	项目根目录
+This search scope is no longer available.	此搜索范围已失效，请重新选择。

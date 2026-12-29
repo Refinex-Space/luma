@@ -774,7 +774,7 @@ impl PromptCompletionProvider {
         label_max_chars: usize,
         cx: &mut App,
     ) -> Option<Completion> {
-        if !symbol.is_current(project.read(cx), cx) {
+        if !symbol.is_current_source(project.read(cx), cx) {
             return None;
         }
         let project_path = symbol.path();
@@ -1641,6 +1641,9 @@ impl CompletionProvider for PromptCompletionProvider {
                     }
 
                     let completions = cx.update(|cx| {
+                        // Local settings cannot change during this synchronous update.
+                        // Resolve them once for the whole menu, only for symbol rows.
+                        let mut scope = None;
                         matches
                             .into_iter()
                             .filter_map(|mat| {
@@ -1695,15 +1698,28 @@ impl CompletionProvider for PromptCompletionProvider {
                                             cx,
                                         )
                                     }
-                                    Match::Symbol(symbol) => Self::completion_for_symbol(
-                                        symbol,
-                                        original.as_deref()?,
-                                        source_range.clone(),
-                                        message_editor.clone(),
-                                        &project,
-                                        label_max_chars,
-                                        cx,
-                                    ),
+                                    Match::Symbol(symbol) => {
+                                        let allowed = scope
+                                            .get_or_insert_with(|| {
+                                                crate::message_editor::context::symbol_scope(
+                                                    project.read(cx),
+                                                    cx,
+                                                )
+                                            })
+                                            .as_ref()?;
+                                        if !allowed(symbol.path()) {
+                                            return None;
+                                        }
+                                        Self::completion_for_symbol(
+                                            symbol,
+                                            original.as_deref()?,
+                                            source_range.clone(),
+                                            message_editor.clone(),
+                                            &project,
+                                            label_max_chars,
+                                            cx,
+                                        )
+                                    }
                                     Match::Thread(thread) => Some(Self::completion_for_thread(
                                         thread.session_id,
                                         Some(thread.title),
@@ -3132,6 +3148,61 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn agent_symbols_limit_only_extractable_items_while_navigation_keeps_headers(
+        cx: &mut TestAppContext,
+    ) {
+        use project::symbol_index::SymbolQuery;
+        use util::path;
+
+        let mut files = serde_json::Map::new();
+        for ordinal in 0..125 {
+            files.insert(format!("a{ordinal:03}.java"), "class Needle {".into());
+        }
+        files.insert("z.java".into(), "class Needle {}".into());
+        let (project, workspace, index, cx) = agent_symbol_workspace(cx, files.into()).await;
+        let query = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| search_symbols("Needle".into(), Default::default(), &workspace, cx))
+        };
+        let headers = index.read_with(cx, |index, _| {
+            index.snapshot().search(
+                SymbolQuery {
+                    text: "Needle",
+                    types: true,
+                    members: false,
+                    include_ignored: false,
+                    limit: 200,
+                    excluded: &Default::default(),
+                },
+                &AtomicBool::new(false),
+            )
+        });
+        assert_eq!(headers.len(), 126);
+        let matches = query(cx).await;
+        assert_eq!(matches.len(), 1);
+        assert_eq!(
+            matches.first().expect("complete").path().path.as_unix_str(),
+            "z.java"
+        );
+
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/root/a000.java"), cx)
+            })
+            .await
+            .expect("open partial item");
+        buffer.update(cx, |buffer, cx| buffer.set_text("class Needle {\n", cx));
+        settle_symbol_query(cx);
+        assert_eq!(query(cx).await.len(), 1);
+        buffer.update(cx, |buffer, cx| buffer.set_text("class Needle {\n}", cx));
+        settle_symbol_query(cx);
+        let matches = query(cx).await;
+        assert_eq!(matches.len(), 2);
+        let restored = matches.first().expect("completed in editor");
+        assert_eq!(restored.path().path.as_unix_str(), "a000.java");
+        assert_eq!(restored.line_range(), 0..=1);
+    }
+
+    #[gpui::test]
     async fn agent_symbols_check_approval_and_nested_ai_before_limiting(cx: &mut TestAppContext) {
         use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
         use settings::{LocalSettingsKind, LocalSettingsPath, SettingsStore};
@@ -3378,11 +3449,15 @@ mod tests {
     ) {
         use futures::{FutureExt as _, StreamExt as _};
         use util::path;
+        let names = (0..140)
+            .map(|number| format!("Abacus{number}"))
+            .chain(std::iter::once("AccountBalance".to_owned()))
+            .collect::<Vec<_>>();
         let (project, workspace, _index, cx) = agent_symbol_workspace(
             cx,
             serde_json::json!({
                 "queue.rs":"pub struct QueueEntry;",
-                "info.txt":"Queue",
+                "info.txt":format!("Queue\n{}",names.join("\n")),
             }),
         )
         .await;
@@ -3410,10 +3485,38 @@ mod tests {
         let server = servers.next().await.expect("local server");
         let (send, release) = futures::channel::oneshot::channel::<()>();
         let release = release.shared();
-        server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |_, _| {
+        server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |params, _| {
             let release = release.clone();
+            let names = names.clone();
             async move {
                 release.await.expect("resume service");
+                if params.query == "AB" {
+                    let rows = names
+                        .into_iter()
+                        .enumerate()
+                        .map(|(position, name)| {
+                            let row = u32::try_from(position + 1).expect("row");
+                            let end = u32::try_from(name.len()).expect("ASCII length");
+                            #[allow(deprecated)]
+                            lsp::SymbolInformation {
+                                name,
+                                kind: lsp::SymbolKind::CONSTANT,
+                                location: lsp::Location {
+                                    uri: lsp::Uri::from_file_path(path!("/root/info.txt"))
+                                        .expect("uri"),
+                                    range: lsp::Range::new(
+                                        lsp::Position::new(row, 0),
+                                        lsp::Position::new(row, end),
+                                    ),
+                                },
+                                tags: None,
+                                container_name: None,
+                                deprecated: None,
+                            }
+                        })
+                        .collect();
+                    return Ok(Some(lsp::WorkspaceSymbolResponse::Flat(rows)));
+                }
                 Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
                     #[allow(deprecated)]
                     lsp::SymbolInformation {
@@ -3442,6 +3545,14 @@ mod tests {
         assert_eq!(
             matches.iter().map(SymbolMatch::name).collect::<Vec<_>>(),
             ["Queue", "QueueEntry"]
+        );
+        let matches = cx
+            .update(|_, cx| search_symbols("AB".into(), Default::default(), &workspace, cx))
+            .await;
+        assert_eq!(matches.len(), 100);
+        assert_eq!(
+            matches.first().expect("best result").name(),
+            "AccountBalance"
         );
     }
 

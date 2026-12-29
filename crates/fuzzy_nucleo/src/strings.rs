@@ -39,6 +39,30 @@ impl StringMatchCandidate {
     }
 }
 
+/// Borrow the matcher's temporary character indices. A scoped search can
+/// discard a candidate before allocating its UTF-8 highlights or label.
+#[derive(Clone, Copy)]
+pub struct StringMatchRef<'a> {
+    pub candidate: &'a StringMatchCandidate,
+    pub score: f64,
+    characters: &'a [u32],
+}
+
+impl StringMatchRef<'_> {
+    pub fn positions(&self) -> Vec<usize> {
+        positions_from_sorted(&self.candidate.string, self.characters)
+    }
+
+    fn into_owned(self) -> StringMatch {
+        StringMatch {
+            candidate_id: self.candidate.id,
+            score: self.score,
+            positions: self.positions(),
+            string: self.candidate.string.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StringMatch {
     pub candidate_id: usize,
@@ -175,7 +199,7 @@ where
                         query,
                         matcher,
                         length_penalty,
-                        results,
+                        |hit| results.push(hit.into_owned()),
                         cancel_flag,
                     )
                     .ok();
@@ -222,6 +246,47 @@ impl<'a> StringMatcher<'a> {
         self.results.drain(..)
     }
 
+    /// Stream every match in input order, before sorting or applying max_results.
+    /// Index clients expand one candidate into many scoped locations and must
+    /// rank the eligible locations themselves. Discard partial work on false.
+    #[must_use]
+    pub fn visit_all_matches<T: Borrow<StringMatchCandidate>>(
+        &mut self,
+        candidates: &[T],
+        mut visit: impl FnMut(StringMatchRef<'_>),
+    ) -> bool {
+        let flag = self.options.cancel_flag;
+        if let Some(query) = &self.query {
+            let matcher = self
+                .matcher
+                .get_or_insert_with(|| matcher::get_matcher(nucleo::Config::DEFAULT));
+            if match_string_helper(
+                candidates,
+                query,
+                matcher,
+                self.options.length_penalty,
+                visit,
+                flag,
+            )
+            .is_err()
+            {
+                return false;
+            }
+        } else {
+            for candidate in candidates {
+                if is_cancelled(flag, atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                visit(StringMatchRef {
+                    candidate: candidate.borrow(),
+                    score: 0.,
+                    characters: &[],
+                });
+            }
+        }
+        !is_cancelled(flag, atomic::Ordering::Acquire)
+    }
+
     fn collect_matches<T: Borrow<StringMatchCandidate>>(&mut self, candidates: &[T]) {
         self.results.clear();
         if candidates.is_empty() {
@@ -241,7 +306,7 @@ impl<'a> StringMatcher<'a> {
             query,
             matcher,
             self.options.length_penalty,
-            &mut self.results,
+            |hit| self.results.push(hit.into_owned()),
             self.options.cancel_flag,
         );
         if outcome.is_err() || is_cancelled(self.options.cancel_flag, atomic::Ordering::Acquire) {
@@ -300,7 +365,7 @@ fn match_string_helper<T>(
     query: &Query,
     matcher: &mut nucleo::Matcher,
     length_penalty: LengthPenalty,
-    results: &mut Vec<StringMatch>,
+    mut visit: impl FnMut(StringMatchRef<'_>),
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<(), Cancelled>
 where
@@ -342,13 +407,10 @@ where
         let positive = score as f64 * case_penalty(case_mismatches);
         let adjusted_score =
             positive - length_penalty_for(borrowed.string.as_ref(), length_penalty);
-        let positions = positions_from_sorted(borrowed.string.as_ref(), &matched_chars);
-
-        results.push(StringMatch {
-            candidate_id: borrowed.id,
+        visit(StringMatchRef {
+            candidate: borrowed,
             score: adjusted_score,
-            positions,
-            string: borrowed.string.clone(),
+            characters: &matched_chars,
         });
     }
     Ok(())
@@ -383,6 +445,50 @@ mod tests {
             .enumerate()
             .map(|(id, s)| StringMatchCandidate::new(id, *s))
             .collect()
+    }
+
+    #[test]
+    fn visiting_all_names_preserves_scores_and_positions_before_ranking() {
+        let candidates = candidates(&["AccountBalance", "Abacus", "a_b", "A😀B"]);
+        for query in ["AB", "a", ""] {
+            let mut expected = match_strings(&candidates, query, options());
+            expected.sort_by_key(|hit| hit.candidate_id);
+            let mut matcher = StringMatcher::new(
+                query,
+                StringMatchOptions {
+                    max_results: MaxResults::limit::<1>(),
+                    ..options()
+                },
+            );
+            let mut actual = Vec::new();
+            assert!(matcher.visit_all_matches(&candidates, |hit| actual.push((
+                hit.candidate.id,
+                hit.score,
+                hit.positions()
+            ))));
+            assert_eq!(
+                actual,
+                expected
+                    .into_iter()
+                    .map(|hit| (hit.candidate_id, hit.score, hit.positions))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(matcher.match_candidates(&candidates).count(), 1);
+            let cancelled = AtomicBool::new(false);
+            let mut matcher = StringMatcher::new(
+                query,
+                StringMatchOptions {
+                    cancel_flag: Some(&cancelled),
+                    ..options()
+                },
+            );
+            let mut visited = 0;
+            assert!(!matcher.visit_all_matches(&candidates, |_| {
+                visited += 1;
+                cancelled.store(true, atomic::Ordering::Release);
+            }));
+            assert_eq!(visited, 1);
+        }
     }
 
     #[test]

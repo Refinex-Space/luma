@@ -2,7 +2,7 @@ use super::*;
 use crate::message_editor::context::{symbol_scope, unavailable};
 use anyhow::ensure;
 use futures::future::{self, Either};
-use fuzzy_nucleo::{MaxResults, StringMatchCandidate, StringMatchOptions, match_strings};
+use fuzzy_nucleo::{Case, StringMatchCandidate, StringMatchOptions, StringMatcher};
 use project::symbol_index::{self, AnalysisVersions, RootIndexState, SymbolIndex, SymbolQuery};
 use project::{Symbol, lsp_store::SymbolLocation};
 use std::{ops::RangeInclusive, sync::atomic::Ordering, time::Duration};
@@ -92,7 +92,7 @@ impl SymbolMatch {
             && self.is_current_source(project, cx)
     }
 
-    fn is_current_source(&self, project: &Project, cx: &App) -> bool {
+    pub(super) fn is_current_source(&self, project: &Project, cx: &App) -> bool {
         self.versions.is_current(self.path.worktree_id, project, cx)
             && self
                 .index
@@ -195,21 +195,26 @@ impl SymbolRequest {
             .enumerate()
             .map(|(id, (symbol, _))| StringMatchCandidate::new(id, symbol.label.filter_text()))
             .collect::<Vec<_>>();
-        let mut results = Vec::new();
-        for matched in match_strings(
-            &candidates,
+        let mut matcher = StringMatcher::new(
             leaf,
             StringMatchOptions {
-                max_results: MaxResults::limit::<RESULT_LIMIT>(),
+                case: Case::Ignore,
                 cancel_flag: Some(&self.cancelled),
                 ..Default::default()
             },
-        ) {
-            let Some((symbol, origin)) = server_candidates.get(matched.candidate_id) else {
-                continue;
+        );
+        // A provider can fill the entire menu with prefixes or duplicate
+        // locations. Only apply the limit after merging and rechecking them.
+        let mut servers = server_candidates.into_iter().map(Some).collect::<Vec<_>>();
+        let mut ranked = Vec::with_capacity(native.len());
+        if !matcher.visit_all_matches(&candidates, |matched| {
+            let Some((symbol, origin)) =
+                servers.get_mut(matched.candidate.id).and_then(Option::take)
+            else {
+                return;
             };
             let SymbolLocation::InProject(path) = &symbol.path else {
-                continue;
+                return;
             };
             // Servers can return the enclosing item. A name in that range is
             // the same result, but two overloads on the same line are distinct.
@@ -219,25 +224,46 @@ impl SymbolRequest {
                     && symbol.range.start.0 <= hit.symbol.point
                     && hit.symbol.point < symbol.range.end.0
             }) {
-                continue;
+                return;
             }
-            results.push(SymbolMatch {
-                show_column: false,
-                path: path.clone(),
-                source: Source::Server(Arc::new(symbol.clone()), origin.clone()),
-                index: self.index.clone(),
-                versions: self.versions.clone(),
-            });
+            ranked.push((
+                SymbolQuery::name_quality(&symbol.name, leaf),
+                matched.score,
+                SymbolMatch {
+                    show_column: false,
+                    path: path.clone(),
+                    source: Source::Server(Arc::new(symbol), origin),
+                    index: self.index.clone(),
+                    versions: self.versions.clone(),
+                },
+            ));
+        }) {
+            return Vec::new();
         }
-        results.extend(native.into_iter().map(|found| SymbolMatch {
-            show_column: false,
-            path: found.symbol.path.clone(),
-            source: Source::Local(found),
-            index: self.index.clone(),
-            versions: self.versions.clone(),
+        ranked.extend(native.into_iter().map(|found| {
+            (
+                SymbolQuery::name_quality(&found.symbol.name, leaf),
+                found.score(),
+                SymbolMatch {
+                    show_column: false,
+                    path: found.symbol.path.clone(),
+                    source: Source::Local(found),
+                    index: self.index.clone(),
+                    versions: self.versions.clone(),
+                },
+            )
         }));
-        results.sort_by_key(|found| SymbolQuery::name_quality(found.name(), leaf));
-        results
+        ranked.sort_by(
+            |(quality, score, left), (other_quality, other_score, right)| {
+                quality
+                    .cmp(other_quality)
+                    .then_with(|| other_score.total_cmp(score))
+                    .then_with(|| left.name().cmp(right.name()))
+                    .then_with(|| left.path().cmp(right.path()))
+                    .then_with(|| left.position().cmp(&right.position()))
+            },
+        );
+        ranked.into_iter().map(|(_, _, found)| found).collect()
     }
 
     fn publish(&self, ranked: Vec<SymbolMatch>, project: &Project, cx: &App) -> Vec<SymbolMatch> {
@@ -369,7 +395,7 @@ pub(crate) fn search_symbols(
                     let request = request.clone();
                     let allowed = allowed.clone();
                     async move {
-                        snapshot.search(
+                        snapshot.search_excerpts(
                             SymbolQuery {
                                 text: &request.query,
                                 types: true,

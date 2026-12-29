@@ -80,10 +80,42 @@ struct Record {
     kind: i32,
     range: Range<u32>,
     row: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    item_rows: Option<[u32; 2]>,
+    #[serde(default, rename = "lines", skip_serializing_if = "ItemRows::is_single")]
+    item_rows: ItemRows,
     column: u32,
+    #[serde(default, skip_serializing_if = "Record::no_signature")]
     signature: u64,
+}
+
+// Most items start on the name's line. Store preceding rows in the high
+// word so the common case serializes as just the number of following rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+struct ItemRows(u64);
+
+impl ItemRows {
+    // Both distances cannot be u32::MAX for the same name. An unfinished
+    // item has a navigation target but no attachable body, even on one line.
+    const MISSING: Self = Self(u64::MAX);
+
+    fn new(first: u32, name: u32, last: u32) -> Option<Self> {
+        let preceding = name.checked_sub(first)?;
+        let following = last.checked_sub(name)?;
+        Some(Self((u64::from(preceding) << 32) | u64::from(following)))
+    }
+
+    fn is_single(&self) -> bool {
+        self.0 == 0
+    }
+
+    fn range(self, name: u32) -> Option<std::ops::RangeInclusive<u32>> {
+        if self == Self::MISSING {
+            return Some(name..=name);
+        }
+        let first = name.checked_sub((self.0 >> 32) as u32)?;
+        let last = name.checked_add(self.0 as u32)?;
+        Some(first..=last)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -95,6 +127,10 @@ struct FileSymbols {
 }
 
 impl Record {
+    fn no_signature(signature: &u64) -> bool {
+        *signature == 0
+    }
+
     fn offsets(&self) -> Range<usize> {
         self.range.start as usize..self.range.end as usize
     }
@@ -117,9 +153,15 @@ pub struct SymbolSnapshot {
     invalid: Arc<HashSet<ProjectPath>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchPurpose {
+    Navigation,
+    Excerpt,
+}
+
 impl SymbolSnapshot {
     pub fn search(&self, query: SymbolQuery<'_>, cancelled: &AtomicBool) -> Vec<SymbolMatch> {
-        names::search(self, query, cancelled, |_| true)
+        names::search(self, query, SearchPurpose::Navigation, cancelled, |_| true)
     }
 }
 
@@ -461,7 +503,7 @@ impl SymbolIndex {
             return false;
         }
         scan.lease.store(false, Ordering::Release);
-        scan.cache_write.store(false, Ordering::Release);
+        scan.cancel_cache_write();
         scan.inputs.version.retire();
         scan.task.take();
         scan.wake.lock().take();
@@ -703,8 +745,11 @@ impl SymbolIndex {
         progress.building = true;
         let lease = Arc::new(AtomicBool::new(true));
         let active = lease.clone();
-        let cache_write = Arc::new(AtomicBool::new(true));
-        let cache_lease = cache_write.clone();
+        // Claim the destination before the debounce and the worktree scan. A
+        // slow window must not become the newest writer by finishing last.
+        let cache_write = self.cache_directory.as_ref().map(|directory| {
+            cache::WriteLease::new(cache::path(directory, &root.read(cx).abs_path()))
+        });
         let initial = !self
             .snapshot
             .segments
@@ -765,7 +810,7 @@ impl SymbolIndex {
                 Some(Source {
                     policies: scan.inputs.supplemental_policies(root.read(cx)),
                     priority: this.priority.clone(),
-                    cache_lease,
+                    cache_write: (!restricted).then(|| scan.cache_write.clone()).flatten(),
                     load_cache: this.load_cache,
                     files_only: incremental && previous.invalid.len() <= FILES_PER_SEGMENT,
                     permits: this.permits.clone(),
@@ -774,9 +819,6 @@ impl SymbolIndex {
                     registry: project.languages().clone(),
                     previous,
                     include_ignored: this.include_ignored,
-                    cache_directory: (!restricted)
-                        .then(|| this.cache_directory.clone())
-                        .flatten(),
                 })
             }) else {
                 return;
@@ -849,7 +891,7 @@ impl SymbolIndex {
 
 struct RootScan {
     inputs: std::rc::Rc<RootInputs>,
-    cache_write: Arc<AtomicBool>,
+    cache_write: Option<Arc<cache::WriteLease>>,
     generation: u64,
     cancelled: bool,
     wake: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
@@ -860,6 +902,12 @@ struct RootScan {
 }
 
 impl RootScan {
+    fn cancel_cache_write(&self) {
+        if let Some(lease) = &self.cache_write {
+            lease.cancel();
+        }
+    }
+
     fn status(&self, worktree_id: WorktreeId) -> RootProgress {
         let progress = self.progress;
         let usable = progress.parsed + progress.reused > 0;
@@ -886,14 +934,14 @@ impl RootScan {
 impl Drop for RootScan {
     fn drop(&mut self) {
         self.lease.store(false, Ordering::Release);
-        self.cache_write.store(false, Ordering::Release);
+        self.cancel_cache_write();
     }
 }
 
 struct Source {
     policies: Vec<(Arc<RelPath>, crate::WorktreeSettings)>,
     priority: Arc<Mutex<String>>,
-    cache_lease: Arc<AtomicBool>,
+    cache_write: Option<Arc<cache::WriteLease>>,
     load_cache: bool,
     permits: Arc<Semaphore>,
     root: worktree::Snapshot,
@@ -902,7 +950,6 @@ struct Source {
     registry: Arc<LanguageRegistry>,
     previous: SymbolSnapshot,
     include_ignored: bool,
-    cache_directory: Option<PathBuf>,
 }
 
 struct Input {
@@ -920,30 +967,84 @@ fn permitted_ancestors(tree: &worktree::Snapshot, path: &RelPath) -> bool {
     })
 }
 
-/// Apply the same visibility rules to fresh files, live overlays and reopened targets.
-pub fn can_navigate(
+fn directory_policies(id: WorktreeId, cx: &App) -> Vec<(Arc<RelPath>, crate::WorktreeSettings)> {
+    use settings::{Settings as _, SettingsLocation, SettingsStore};
+    let global = crate::WorktreeSettings::get_global(cx);
+    let mut policies = vec![(RelPath::empty_arc(), global.clone())];
+    for scope in std::iter::once(RelPath::empty_arc()).chain(
+        cx.global::<SettingsStore>()
+            .local_settings(id)
+            .filter_map(|(scope, _)| (!scope.is_empty()).then_some(scope)),
+    ) {
+        let settings = crate::WorktreeSettings::get(
+            Some(SettingsLocation {
+                worktree_id: id,
+                path: &scope,
+            }),
+            cx,
+        );
+        if settings != global {
+            policies.push((scope, settings.clone()));
+        }
+    }
+    policies
+}
+
+fn navigable_path(settings: &crate::WorktreeSettings, path: &RelPath) -> bool {
+    !settings.is_path_private(path) && !settings.is_path_excluded(path)
+}
+
+/// Capture the same navigation rules used at selection before truncating
+/// matches. Trust to execute tools is independent of browsing local names.
+pub fn navigation_scope(
     project: &Project,
-    path: &ProjectPath,
     include_ignored: bool,
     cx: &App,
-) -> bool {
+) -> impl Fn(&ProjectPath) -> bool + Send + Sync + 'static + use<> {
+    let roots = project
+        .visible_worktrees(cx)
+        .map(|handle| {
+            let tree = handle.read(cx);
+            let policies = tree.is_local().then(|| directory_policies(tree.id(), cx));
+            (tree.id(), (tree.snapshot(), policies))
+        })
+        .collect::<HashMap<_, _>>();
+    let unlisted = project
+        .opened_buffers(cx)
+        .into_iter()
+        .filter_map(|handle| {
+            let path = ProjectPath::from_file(handle.read(cx).file()?.as_ref(), cx);
+            (project.entry_for_path(&path, cx).is_none()
+                && can_navigate(project, &path, include_ignored, cx))
+            .then_some(path)
+        })
+        .collect::<HashSet<_>>();
+    move |path| {
+        let Some((tree, policies)) = roots.get(&path.worktree_id) else {
+            return false;
+        };
+        let Some(entry) = tree.entry_for_path(&path.path) else {
+            return unlisted.contains(path);
+        };
+        eligible(entry, include_ignored)
+            && permitted_ancestors(tree, &path.path)
+            && policies.as_ref().is_none_or(|policies| {
+                policies.iter().all(|(scope, settings)| {
+                    !path.path.starts_with(scope) || navigable_path(settings, &path.path)
+                })
+            })
+    }
+}
+
+fn navigation_settings_allow(tree: &worktree::Worktree, path: &ProjectPath, cx: &App) -> bool {
     use settings::Settings as _;
 
-    let Some(tree) = project.worktree_for_id(path.worktree_id, cx) else {
-        return false;
-    };
-    let tree = tree.read(cx);
-    if !tree.is_visible() || !permitted_ancestors(&tree.snapshot(), &path.path) {
-        return false;
-    }
     // A settings update can invalidate existing index hits before the scan
     // publishes the new flags, including in a parent directory.
-    let allowed = |settings: &crate::WorktreeSettings| {
-        !settings.is_path_private(&path.path) && !settings.is_path_excluded(&path.path)
-    };
-    if tree.is_local()
-        && (!allowed(crate::WorktreeSettings::get_global(cx))
-            || !path.path.ancestors().all(|ancestor| {
+    let allowed = |settings: &crate::WorktreeSettings| navigable_path(settings, &path.path);
+    !tree.is_local()
+        || (allowed(crate::WorktreeSettings::get_global(cx))
+            && path.path.ancestors().all(|ancestor| {
                 allowed(crate::WorktreeSettings::get(
                     Some(settings::SettingsLocation {
                         worktree_id: path.worktree_id,
@@ -952,6 +1053,41 @@ pub fn can_navigate(
                     cx,
                 ))
             }))
+}
+
+/// Scope labels reveal directory names before any file has been selected.
+pub fn can_navigate_directory(project: &Project, path: &ProjectPath, cx: &App) -> bool {
+    let Some(tree) = project.worktree_for_id(path.worktree_id, cx) else {
+        return false;
+    };
+    let tree = tree.read(cx);
+    tree.is_visible()
+        && tree.is_local()
+        && navigation_settings_allow(tree, path, cx)
+        && path.path.ancestors().all(|ancestor| {
+            tree.entry_for_path(ancestor).is_some_and(|entry| {
+                entry.is_dir()
+                    && !entry.is_private
+                    && !entry.is_external
+                    && entry.canonical_path.is_none()
+            })
+        })
+}
+
+/// Apply the same visibility rules to fresh files, live overlays and reopened targets.
+pub fn can_navigate(
+    project: &Project,
+    path: &ProjectPath,
+    include_ignored: bool,
+    cx: &App,
+) -> bool {
+    let Some(tree) = project.worktree_for_id(path.worktree_id, cx) else {
+        return false;
+    };
+    let tree = tree.read(cx);
+    if !tree.is_visible()
+        || !permitted_ancestors(&tree.snapshot(), &path.path)
+        || !navigation_settings_allow(tree, path, cx)
     {
         return false;
     }
@@ -1065,7 +1201,6 @@ pub fn source_scope(
     id: WorktreeId,
     cx: &App,
 ) -> Option<impl Fn(&ProjectPath) -> bool + Send + Sync + 'static + use<>> {
-    use settings::{Settings as _, SettingsLocation, SettingsStore};
     let store = project.worktree_store();
     let tree = project.worktree_for_id(id, cx)?;
     let tree = tree.read(cx);
@@ -1092,25 +1227,7 @@ pub fn source_scope(
         .filter(|directory| directory.starts_with(root.as_ref()) || root.starts_with(directory))
         .map(|directory| directory.to_path_buf())
         .collect::<Vec<_>>();
-    let policies = std::iter::once(RelPath::empty_arc())
-        .chain(
-            cx.global::<SettingsStore>()
-                .local_settings(id)
-                .filter_map(|(scope, _)| (!scope.is_empty()).then_some(scope)),
-        )
-        .map(|scope| {
-            let settings = crate::WorktreeSettings::get(
-                Some(SettingsLocation {
-                    worktree_id: id,
-                    path: &scope,
-                }),
-                cx,
-            )
-            .clone();
-            (scope, settings)
-        })
-        .collect::<Vec<_>>();
-    let global = crate::WorktreeSettings::get_global(cx).clone();
+    let policies = directory_policies(id, cx);
     let tree = tree.snapshot();
     Some(move |path: &ProjectPath| {
         if path.worktree_id != id || path.path.as_unix_str().chars().any(char::is_control) {
@@ -1127,7 +1244,6 @@ pub fn source_scope(
         }
         tree.entry_for_path(&path.path)
             .is_some_and(|entry| eligible(entry, false))
-            && visible_source_settings(&global, &path.path, false)
             && policies.iter().all(|(scope, policy)| {
                 !path.path.starts_with(scope) || visible_source_settings(policy, &path.path, false)
             })
@@ -1314,12 +1430,26 @@ impl Source {
             Box::new(root.files(self.include_ignored, 0))
         };
         let mut inputs = Vec::new();
+        // Adjacent siblings share the ancestor chain of this immutable
+        // worktree snapshot. Never reuse the file's own flags or glob rules.
+        let mut previous_directory = None;
         for entry in entries {
             if sender.is_closed() {
                 return;
             }
-            if !eligible(entry, self.include_ignored)
-                || !permitted_ancestors(&root, &entry.path)
+            if !eligible(entry, self.include_ignored) {
+                continue;
+            }
+            let parent = entry.path.parent();
+            let allowed = match previous_directory {
+                Some((previous, allowed)) if previous == parent => allowed,
+                _ => {
+                    let allowed = permitted_ancestors(&root, &entry.path);
+                    previous_directory = Some((parent, allowed));
+                    allowed
+                }
+            };
+            if !allowed
                 || self.policies.iter().any(|(scope, policy)| {
                     entry.path.starts_with(scope)
                         && (policy.is_path_private(&entry.path)
@@ -1381,10 +1511,6 @@ impl Source {
         if sender.is_closed() {
             return;
         }
-        let cache_path = self
-            .cache_directory
-            .as_ref()
-            .map(|base| cache::path(base, root.abs_path()));
         let Ok(canonical_root) = self.fs.canonicalize(root.abs_path()).await else {
             progress.skipped = inputs.len().max(1);
             progress.building = false;
@@ -1393,19 +1519,14 @@ impl Source {
             }
             return;
         };
-        let mut persisted = if self.load_cache && !self.files_only && previous.is_empty() {
-            cache_path.as_deref().map(cache::load).unwrap_or_default()
+        let loading = self.load_cache && !self.files_only && previous.is_empty();
+        let mut persisted = if loading && let Some(lease) = &self.cache_write {
+            lease.load()
         } else {
             HashMap::default()
         };
         let mut live = Vec::new();
-        let previous_count = if previous.is_empty() {
-            persisted.len()
-        } else {
-            previous.values().filter(|file| !file.ignored).count()
-        };
-        let mut changed =
-            self.files_only || previous_count != inputs.iter().filter(|file| !file.ignored).count();
+        let mut repairs = cache::Repairs::default();
         let mut reusable = Vec::new();
         if !self.previous.segments.is_empty() {
             // Watchers can report a save as a removal followed by an addition.
@@ -1455,7 +1576,7 @@ impl Source {
                     .iter()
                     .map(|file| file.data.records.len())
                     .sum::<usize>();
-                if cache_path.is_some() {
+                if self.cache_write.is_some() {
                     live.extend(
                         segment
                             .files
@@ -1530,12 +1651,18 @@ impl Source {
                         match origin {
                             Origin::Parsed => {
                                 progress.parsed += 1;
-                                changed |= !file.ignored;
+                                if (loading || !self.load_cache)
+                                    && file.revision.cacheable
+                                    && !file.ignored
+                                    && self.cache_write.is_some()
+                                {
+                                    repairs.mark(file.path.path.as_unix_str());
+                                }
                             }
                             Origin::Reused => progress.reused += 1,
                         }
                         progress.declarations += file.data.records.len();
-                        if file.revision.cacheable && !file.ignored && cache_path.is_some() {
+                        if file.revision.cacheable && !file.ignored && self.cache_write.is_some() {
                             live.push(file.clone());
                         }
                         files.push(file);
@@ -1551,11 +1678,9 @@ impl Source {
                 return;
             }
         }
-        if changed
-            && let Some(path) = cache_path
+        if let Some(lease) = self.cache_write
             && !sender.is_closed()
-            && self.cache_lease.load(Ordering::Acquire)
-            && let Err(error) = cache::save(&path, &live, &self.cache_lease)
+            && let Err(error) = lease.save(&live, &repairs)
         {
             log::warn!("Could not save the local symbol cache: {error}");
         }
@@ -1631,9 +1756,10 @@ async fn index_file(
                 && cached.containers.get(record.container as usize).is_some()
                 && cached_coordinates(record.range.start as usize)
                     == Some((record.row, record.column))
-                && record.item_rows.is_none_or(|[first, last]| {
-                    first <= record.row && record.row <= last && (last as usize) <= source.len()
-                })
+                && record
+                    .item_rows
+                    .range(record.row)
+                    .is_some_and(|rows| *rows.end() as usize <= source.len())
                 && source.get(record.offsets()) == Some(record.name.as_str())
                 && record.signature
                     == names::signature(
@@ -1655,27 +1781,40 @@ async fn index_file(
         let mut containers = collections::IndexSet::<SharedString>::default();
         let mut records = Vec::with_capacity(declarations.len());
         let mut coordinates = source_coordinates(&source);
-        // Items can overlap (methods inside a class) and finish out of
-        // source order. Only retain the two row numbers in the posting.
+        // Nested declarations finish out of order. Resolve both ends
+        // without scanning each enclosing type's body again.
+        u32::try_from(source.len())?;
         let line_ends = std::cell::OnceCell::new();
         for declaration in declarations {
             let Some((row, column)) = coordinates(declaration.range.start) else {
                 continue;
             };
-            let item_rows = declaration.item_range.as_ref().and_then(|item| {
-                let line_ends = line_ends.get_or_init(|| {
-                    source
-                        .match_indices('\n')
-                        .map(|(offset, _)| offset)
-                        .collect::<Vec<_>>()
-                });
-                let at = |position| {
-                    u32::try_from(line_ends.partition_point(|offset| *offset < position)).ok()
-                };
-                let first = at(item.start)?;
-                let last = at(item.end.checked_sub(1)?)?;
-                (first != row || last != row).then_some([first, last])
-            });
+            let item_rows = declaration
+                .item_range
+                .as_ref()
+                .filter(|item| {
+                    item.start <= declaration.range.start
+                        && declaration.range.end <= item.end
+                        && item.end <= source.len()
+                })
+                .and_then(|item| {
+                    let line_ends = line_ends.get_or_init(|| {
+                        source
+                            .match_indices('\n')
+                            .map(|(offset, _)| offset as u32)
+                            .collect::<Vec<_>>()
+                    });
+                    let at = |position| {
+                        u32::try_from(
+                            line_ends.partition_point(|offset| (*offset as usize) < position),
+                        )
+                        .ok()
+                    };
+                    let first = at(item.start)?;
+                    let last = at(item.end.checked_sub(1)?)?;
+                    ItemRows::new(first, row, last)
+                })
+                .unwrap_or(ItemRows::MISSING);
             let (slot, _) = containers.insert_full(declaration.container.into());
             let container = u32::try_from(slot)?;
             records.push(Record {

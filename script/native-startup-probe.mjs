@@ -166,6 +166,13 @@ async function main() {
                     && run.interaction.input_draw_ms > 0
                     && run.interaction.lookup_to_draw_ms >= run.interaction.lookup_ms,
                     "Missing editing or navigation checks");
+                const phases = run.interaction.phases_ms;
+                if (phases?.lookup_snapshot !== undefined) {
+                    const lookup = [phases.lookup_snapshot, phases.lookup_queue, phases.lookup_match, phases.lookup_return];
+                    check(lookup.every(value => Number.isFinite(value) && value >= 0)
+                        && Math.abs(lookup.reduce((sum, value) => sum + value, 0) - run.interaction.lookup_ms) < 0.001,
+                        "Inconsistent lookup phase timings");
+                }
             }
             check(run.visible_files === files && run.skipped === 0, "Incomplete source tree or index");
             console.log(JSON.stringify({ group: "native", round, source: sourceArg, files, ...run }));

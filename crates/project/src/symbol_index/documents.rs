@@ -1,5 +1,5 @@
 use super::*;
-use fuzzy_nucleo::{Case, MaxResults, StringMatchCandidate, StringMatchOptions, match_strings};
+use fuzzy_nucleo::{Case, StringMatchCandidate, StringMatchOptions, StringMatcher};
 use language::{Buffer, BufferSnapshot};
 use std::{cell::OnceCell, num::NonZeroUsize};
 use util::ResultExt;
@@ -167,6 +167,27 @@ impl DocumentSnapshot {
         cancelled: &AtomicBool,
         allowed: impl Fn(&ProjectPath) -> bool,
     ) -> Vec<SymbolMatch> {
+        self.search_for(query, SearchPurpose::Navigation, cancelled, allowed)
+    }
+
+    /// Require a complete item before limiting results. A declaration header
+    /// alone is still useful for navigation while the user is typing.
+    pub fn search_excerpts(
+        &self,
+        query: SymbolQuery<'_>,
+        cancelled: &AtomicBool,
+        allowed: impl Fn(&ProjectPath) -> bool,
+    ) -> Vec<SymbolMatch> {
+        self.search_for(query, SearchPurpose::Excerpt, cancelled, allowed)
+    }
+
+    fn search_for(
+        &self,
+        query: SymbolQuery<'_>,
+        purpose: SearchPurpose,
+        cancelled: &AtomicBool,
+        allowed: impl Fn(&ProjectPath) -> bool,
+    ) -> Vec<SymbolMatch> {
         let Some(limit) = NonZeroUsize::new(query.limit) else {
             return Vec::new();
         };
@@ -201,7 +222,13 @@ impl DocumentSnapshot {
         for (document, items, source) in &sources {
             for item in items.iter() {
                 let is_type = language::is_type_declaration(item.kind);
-                if (is_type && !query.types)
+                if (purpose == SearchPurpose::Excerpt
+                    && item.item_range.as_ref().is_none_or(|range| {
+                        range.start > item.range.start
+                            || range.end < item.range.end
+                            || range.end > document.snapshot.len()
+                    }))
+                    || (is_type && !query.types)
                     || (!is_type && !query.members)
                     || !SymbolQuery::matches_container(
                         qualifier,
@@ -218,7 +245,7 @@ impl DocumentSnapshot {
                 locations.push((*document, source, item));
             }
         }
-        let mut disk = names::search(&self.disk, query, cancelled, |path| {
+        let mut disk = names::search(&self.disk, query, purpose, cancelled, |path| {
             !self.masked.contains(path) && allowed(path)
         });
         if cancelled.load(Ordering::Acquire) {
@@ -227,60 +254,69 @@ impl DocumentSnapshot {
         if candidates.is_empty() {
             return disk;
         }
-        let open = match_strings(
-            &candidates,
+        let mut matcher = StringMatcher::new(
             leaf,
             StringMatchOptions {
                 case: Case::Ignore,
-                max_results: MaxResults::Limit(limit),
                 cancel_flag: Some(cancelled),
                 ..Default::default()
             },
-        )
-        .into_iter()
-        .filter_map(|matched| {
-            let &(document, source, item) = locations.get(matched.candidate_id)?;
-            let signature = match item.kind {
-                SymbolKind::Method | SymbolKind::Function | SymbolKind::Constructor => signature(
-                    source.get_or_init(|| document.snapshot.text()),
-                    &item.range,
-                    item.kind,
-                ),
-                _ => 0,
+        );
+        let mut best = names::BestMatches::new(limit.get());
+        if !matcher.visit_all_matches(&candidates, |hit| {
+            let Some(&(document, source, item)) = locations.get(hit.candidate.id) else {
+                return;
             };
-            Some(SymbolMatch {
-                line_range: item_rows(
-                    &document.snapshot,
-                    item.item_range.as_ref().unwrap_or(&item.range),
-                ),
-                symbol: IndexedSymbol {
-                    path: document.path.clone(),
-                    point: document.snapshot.offset_to_point_utf16(item.range.start),
-                    name: matched.string,
-                    container: item.container.clone().into(),
-                    kind: item.kind,
-                    signature,
-                    range: item.range.clone(),
-                },
-                positions: matched.positions,
-                version: SymbolVersion::Open(document.version.clone()),
-                score: matched.score,
-            })
-        });
+            let rank = names::Rank::new(
+                leaf,
+                hit.score,
+                &item.name,
+                &document.path,
+                item.range.start,
+            );
+            best.consider(rank, || Some((document, source, item, hit.positions())));
+        }) {
+            return Vec::new();
+        }
+        let open = best
+            .sorted()
+            .map(|(score, (document, source, item, positions))| {
+                let signature = match item.kind {
+                    SymbolKind::Method | SymbolKind::Function | SymbolKind::Constructor => {
+                        signature(
+                            source.get_or_init(|| document.snapshot.text()),
+                            &item.range,
+                            item.kind,
+                        )
+                    }
+                    _ => 0,
+                };
+                SymbolMatch {
+                    line_range: item_rows(
+                        &document.snapshot,
+                        item.item_range.as_ref().unwrap_or(&item.range),
+                    ),
+                    symbol: IndexedSymbol {
+                        path: document.path.clone(),
+                        point: document.snapshot.offset_to_point_utf16(item.range.start),
+                        name: item.name.clone().into(),
+                        container: item.container.clone().into(),
+                        kind: item.kind,
+                        signature,
+                        range: item.range.clone(),
+                    },
+                    positions,
+                    version: SymbolVersion::Open(document.version.clone()),
+                    score,
+                }
+            });
         disk.extend(open);
         if cancelled.load(Ordering::Acquire) {
             return Vec::new();
         }
-        // Nucleo's tie-breaker is a provider-local candidate ID. Keep two
-        // overloads in source order even as a file enters the live overlay.
-        disk.sort_unstable_by(|left, right| {
-            SymbolQuery::name_quality(&left.symbol.name, leaf)
-                .cmp(&SymbolQuery::name_quality(&right.symbol.name, leaf))
-                .then_with(|| right.score.total_cmp(&left.score))
-                .then_with(|| left.symbol.name.cmp(&right.symbol.name))
-                .then_with(|| left.symbol.path.cmp(&right.symbol.path))
-                .then_with(|| left.symbol.range.start.cmp(&right.symbol.range.start))
-        });
+        // Both groups used the same total order, so merging their top K
+        // gives the same prefix as ranking the entire union.
+        disk.sort_unstable_by(|left, right| left.rank(leaf).compare(&right.rank(leaf)));
         disk.into_iter()
             .filter_map(|hit| {
                 self.disk

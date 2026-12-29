@@ -488,9 +488,11 @@ async fn check_interaction(
     let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
     let started = Instant::now();
     let snapshot = index.read_with(cx, |index, _| index.snapshot());
-    let symbol = cx
+    let captured = Instant::now();
+    let (matching, matched, symbol) = cx
         .background_spawn(async move {
-            snapshot
+            let matching = Instant::now();
+            let symbol = snapshot
                 .search(
                     SymbolQuery {
                         text: "ProjectPanel",
@@ -504,11 +506,12 @@ async fn check_interaction(
                 )
                 .into_iter()
                 .next()
-                .map(|item| item.symbol)
+                .map(|item| item.symbol);
+            (matching, Instant::now(), symbol)
         })
-        .await
-        .context("Missing indexed class")?;
+        .await;
     let queried = Instant::now();
+    let symbol = symbol.context("Missing indexed class")?;
     ensure!(
         symbol.name.as_str() == "ProjectPanel"
             && symbol.path.path.as_unix_str() == "crates/project_panel/src/project_panel.rs",
@@ -587,6 +590,10 @@ async fn check_interaction(
             "input_check": elapsed(flushed, undo),
             "undo_draw": elapsed(undo, undone),
             "undo_flush": elapsed(undone, undo_flushed),
+            "lookup_snapshot": elapsed(started, captured),
+            "lookup_queue": elapsed(captured, matching),
+            "lookup_match": elapsed(matching, matched),
+            "lookup_return": elapsed(matched, queried),
             "target_open": elapsed(queried, opened),
             "syntax": destination.syntax_wait.as_secs_f64() * 1000.,
             "resolve": (resolved - opened - destination.syntax_wait).as_secs_f64() * 1000.,

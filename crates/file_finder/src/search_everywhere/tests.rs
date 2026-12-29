@@ -697,7 +697,7 @@ async fn text_results_cancel_and_follow_edits(cx: &mut TestAppContext) {
     assert!(old.load(Ordering::Acquire));
     modal.update_in(cx, |modal, window, cx| {
         let count = modal.search.completed;
-        modal.receive(&old, Vec::new(), true, window, cx);
+        modal.receive(&old, Vec::new(), Batch::Complete, window, cx);
         assert_eq!(modal.search.completed, count);
         assert_eq!(modal.hits.len(), 2);
         assert!(modal.hits.iter().all(|hit| hit.title == "needle needle"));
@@ -1070,7 +1070,7 @@ async fn indexed_jump_rechecks_identity_before_open_and_before_selection(cx: &mu
             settle(cx);
             modal(&workspace,cx).update(cx,|picker,_|{
                 assert!(picker.hits.iter().filter(|hit|hit.title=="Shipment").count() >= 2, "same name in both roots");
-                picker.selected = picker.hits.iter().position(|hit|matches!(&hit.target,Target::Indexed(symbol, _) if symbol.path==path && symbol.name=="Shipment")).expect("indexed target");
+                picker.selected = picker.hits.iter().position(|hit|matches!(&hit.target,Target::Indexed(symbol, _) if symbol.symbol.path==path && symbol.symbol.name=="Shipment")).expect("indexed target");
             });
             let (release, gate) = futures::channel::oneshot::channel();
             PAUSED_JUMP.with_borrow_mut(|slot| assert!(slot.replace((phase, gate)).is_none()));
@@ -1285,7 +1285,7 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
     let _matches = cx.cx.update(|cx| {
         cx.observe(&picker, move |picker, cx| {
             let modal = picker.read(cx);
-            if !matched && modal.hits.iter().any(|hit| matches!(&hit.target,Target::Indexed(symbol, _) if symbol.name=="BufferSearchBar" && symbol.path.path.as_unix_str()=="crates/search/src/buffer_search.rs")) {
+            if !matched && modal.hits.iter().any(|hit| matches!(&hit.target,Target::Indexed(symbol, _) if symbol.symbol.name=="BufferSearchBar" && symbol.symbol.path.path.as_unix_str()=="crates/search/src/buffer_search.rs")) {
                 eprintln!(
                     "SYMBOL first_target_ms={:.2} building={}",
                     started.elapsed().as_secs_f64() * 1000.,
@@ -1393,7 +1393,7 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
             picker.read_with(cx, |picker, cx| {
                 let rank = picker.hits.iter().position(|hit| {
                     matches!(&hit.target, Target::Indexed(symbol, _)
-                        if symbol.name == expected && symbol.path.path.as_unix_str() == path)
+                        if symbol.symbol.name == expected && symbol.symbol.path.path.as_unix_str() == path)
                 }).map(|rank| rank + 1);
                 let open = project.read(cx).opened_buffers(cx).len();
                 eprintln!("SYMBOL query={query} round={round} wall_ms={:.3} results={} expected_rank={rank:?} buffers={open}",
@@ -1662,7 +1662,7 @@ async fn dirty_document_opened_after_the_picker_shadows_disk_until_drop(cx: &mut
         else {
             panic!("expected local index")
         };
-        symbol.path.clone()
+        symbol.symbol.path.clone()
     });
     assert!(project.read_with(cx, |project, cx| {
         project.get_open_buffer(&path, cx).is_none()
@@ -1815,7 +1815,7 @@ async fn same_line_overloads_stay_separate_and_cannot_jump_to_another_overload(
             .hits
             .iter()
             .map(|hit| match &hit.target {
-                Target::Indexed(symbol, _) => symbol.clone(),
+                Target::Indexed(matched, _) => matched.symbol.clone(),
                 _ => panic!("expected indexed overload"),
             })
             .collect::<Vec<_>>()
@@ -1990,13 +1990,452 @@ async fn shared_service_keeps_the_correct_root_after_cancel_retry_and_remove(
             positions: Vec::new(),
             target: external(path, versions),
             rank: (0, 0),
+            symbol_score: 0.,
         })
         .collect();
-        picker.receive(&cancelled, hits, false, window, cx);
+        picker.receive(&cancelled, hits, Batch::Server, window, cx);
         assert!(picker.hits.iter().any(|hit| hit.title == "library"));
         assert!(
             !picker.hits.iter().any(|hit| hit.title == "private"),
             "a refreshed query exposed a former project file as a library"
         );
     });
+}
+
+fn open_symbol_scope(cx: &mut VisualTestContext) {
+    let trigger = cx
+        .debug_bounds("search-symbol-scope")
+        .expect("symbol search scope");
+    let dialog = cx.debug_bounds("search-everywhere").expect("dialog");
+    assert_eq!(trigger.intersect(&dialog), trigger);
+    cx.simulate_click(trigger.center(), Modifiers::none());
+    for _ in 0..3 {
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn symbol_scope_limits_before_ranking_and_keeps_removed_roots_closed(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, cx) = setup(cx).await;
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+    fs.insert_file(
+        path!("/workspace/crowded.rs"),
+        "pub struct ScopeWitness;\n".repeat(340).into_bytes(),
+    )
+    .await;
+    let folder = std::path::Path::new(path!("/other"));
+    fs.insert_tree(folder, json!({"only.rs":"pub struct ScopeWitnessOnly;"}))
+        .await;
+    let add_root = |cx: &mut VisualTestContext| {
+        project.update(cx, |project, cx| project.create_worktree(folder, true, cx))
+    };
+    let other = add_root(cx).await.expect("second root");
+    let other_id = other.read_with(cx, |tree, _| tree.id());
+    settle(cx);
+    cx.simulate_resize(size(px(460.), px(440.)));
+    cx.simulate_accessibility_activation();
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("ScopeWitness");
+    settle(cx);
+    let dialog = modal(&workspace, cx);
+    let previous = dialog.read_with(cx, |picker, _| {
+        assert_eq!(picker.hits.len(), 300);
+        assert!(picker.hits.iter().all(|hit| hit.title == "ScopeWitness"));
+        picker.search.cancelled.clone()
+    });
+    open_symbol_scope(cx);
+    let option = cx.debug_bounds("MENU_ITEM-other").expect("other root");
+    cx.simulate_click(option.center(), Modifiers::none());
+    settle(cx);
+    assert!(previous.load(Ordering::Acquire));
+    dialog.update_in(cx, |picker, window, cx| {
+        assert_eq!(picker.query, "ScopeWitness");
+        assert!(picker.focus_handle(cx).is_focused(window));
+        assert_eq!(picker.hits.len(), 1);
+        assert!(picker.hits.iter().any(|hit|
+            matches!(&hit.target, Target::Indexed(matched, _) if matched.symbol.path.worktree_id == other_id)
+            && hit.title == "ScopeWitnessOnly"));
+    });
+    cx.dispatch_action(search::FindSymbol);
+    settle(cx);
+    dialog.read_with(cx, |picker, _| assert_eq!(picker.hits.len(), 1));
+    cx.dispatch_action(picker::TogglePreview);
+    project.update(cx, |project, cx| project.remove_worktree(other_id, cx));
+    settle(cx);
+    let replacement = add_root(cx).await.expect("replacement root");
+    assert_ne!(replacement.read_with(cx, |tree, _| tree.id()), other_id);
+    settle(cx);
+    dialog.read_with(cx, |picker, _| {
+        assert!(picker.hits.is_empty());
+        assert!(picker.preview_task.is_none());
+        assert!(!picker.search.pending());
+    });
+    cx.dispatch_action(menu::Confirm);
+    settle(cx);
+    assert_eq!(modal(&workspace, cx), dialog);
+    cx.simulate_keystrokes("alt-n");
+    settle(cx);
+    dialog.read_with(cx, |picker, _| {
+        assert!(picker.filters.include_external);
+        assert_eq!(picker.hits.len(), 300);
+    });
+}
+
+#[gpui::test]
+async fn symbol_scope_menu_closes_without_losing_the_query_or_editor_focus(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, cx) = setup(cx).await;
+    cx.simulate_accessibility_activation();
+    cx.dispatch_action(search::FindSymbol);
+    cx.simulate_input("Shipment");
+    settle(cx);
+    let dialog = modal(&workspace, cx);
+    open_symbol_scope(cx);
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert_eq!(modal(&workspace, cx), dialog);
+    dialog.update_in(cx, |picker, window, cx| {
+        assert_eq!(picker.query, "Shipment");
+        assert!(picker.focus_handle(cx).is_focused(window));
+    });
+    open_symbol_scope(cx);
+    cx.simulate_keystrokes("home down down enter");
+    settle(cx);
+    dialog.update_in(cx, |picker, window, cx| {
+        assert!(picker.focus_handle(cx).is_focused(window));
+        assert_eq!(picker.scope().expect("root").label, "workspace");
+        let data = window.debug_a11y_tree_json().expect("accessibility tree");
+        let tree: serde_json::Value = serde_json::from_str(&data).expect("valid tree");
+        assert!(
+            tree["nodes"]
+                .as_object()
+                .expect("controls")
+                .values()
+                .any(|node| {
+                    node["aria"]["role"] == "ComboBox"
+                        && node["aria"]["label"] == ui::t("Search scope")
+                        && node["aria"]["value"] == "workspace"
+                })
+        );
+    });
+    cx.dispatch_action(search::FindFile);
+    settle(cx);
+    assert!(cx.debug_bounds("search-symbol-scope").is_none());
+    cx.simulate_keystrokes("alt-n");
+    cx.dispatch_action(search::FindClass);
+    settle(cx);
+    dialog.read_with(cx, |picker, _| {
+        assert_eq!(picker.scope().expect("retained root").label, "workspace");
+        assert!(!picker.include_external());
+    });
+    cx.simulate_keystrokes("shift shift");
+    settle(cx);
+    dialog.read_with(cx, |picker, _| assert!(picker.include_external()));
+}
+
+#[gpui::test]
+async fn symbol_scope_excludes_nested_owners_and_ignores_other_roots_progress(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, cx) = setup(cx).await;
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+    let nested = project
+        .update(cx, |project, cx| {
+            project.create_worktree(std::path::Path::new(path!("/workspace/src")), true, cx)
+        })
+        .await
+        .expect("nested root");
+    let nested = nested.read_with(cx, |tree, _| tree.id());
+    settle(cx);
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("Shipment");
+    settle(cx);
+    let dialog = modal(&workspace, cx);
+    open_symbol_scope(cx);
+    let parent = cx.debug_bounds("MENU_ITEM-workspace").expect("parent root");
+    cx.simulate_click(parent.center(), Modifiers::none());
+    settle(cx);
+    dialog.read_with(cx, |picker, _| {
+        assert!(picker.hits.is_empty());
+        assert!(picker.scope().is_some());
+    });
+    open_symbol_scope(cx);
+    let child = cx.debug_bounds("MENU_ITEM-src").expect("nested root");
+    cx.simulate_click(child.center(), Modifiers::none());
+    settle(cx);
+    let (release, blocked) = futures::channel::oneshot::channel();
+    fs.before_load_bytes(
+        path!("/workspace/busy.rs"),
+        Box::pin(async move {
+            blocked.await.expect("release unrelated root");
+        }),
+    );
+    fs.insert_file(path!("/workspace/busy.rs"), b"struct Busy;".to_vec())
+        .await;
+    settle(cx);
+    settle(cx);
+    dialog.read_with(cx, |picker, cx| {
+        assert!(picker.index.read(cx).progress().building);
+        assert!(!picker.symbol_progress(cx).building);
+        assert!(!picker.search.pending());
+        assert_eq!(picker.hits.len(), 1);
+        assert!(picker.hits.iter().any(|hit|
+            matches!(&hit.target, Target::Indexed(matched, _) if matched.symbol.path.worktree_id == nested)));
+    });
+    release.send(()).expect("finish other root");
+    settle(cx);
+}
+
+#[derive(Default)]
+struct PreviewProbe(AtomicBool);
+
+impl PreviewBackend for PreviewProbe {
+    fn update(&self, _: PreviewUpdate, _: &mut Window, _: &mut App) {
+        self.0.store(true, Ordering::Release);
+    }
+    fn render(&self, _: picker::PreviewLayout, _: &mut App) -> gpui::AnyElement {
+        gpui::div().into_any_element()
+    }
+    fn adjust_to_new_size(&self, _: &mut Window, _: &mut App) {}
+    fn clear(&self, _: &mut App) {}
+}
+
+async fn displaced_symbol(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<SearchEverywhere>,
+    project::WorktreeId,
+    &mut VisualTestContext,
+) {
+    use project::lsp_store::SymbolLocation;
+    let (workspace, cx) = setup(cx).await;
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+    fs.insert_tree(
+        path!("/library"),
+        json!({"busy.rs":"struct Busy;", "Service.api":"LedgerRemote"}),
+    )
+    .await;
+    fs.before_load_bytes(
+        path!("/library/busy.rs"),
+        Box::pin(futures::future::pending()),
+    );
+    let library = project
+        .update(cx, |project, cx| {
+            project.create_worktree(std::path::Path::new(path!("/library")), true, cx)
+        })
+        .await
+        .expect("library root");
+    let root = library.read_with(cx, |tree, _| tree.id());
+    let buffer = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_item_as::<Editor>(cx)
+            .expect("source editor")
+            .read(cx)
+            .active_buffer(cx)
+            .expect("source")
+    });
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text("pub struct Ledger;\n".repeat(300), cx)
+    });
+    settle(cx);
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("Ledger");
+    settle(cx);
+    let dialog = modal(&workspace, cx);
+    dialog.update_in(cx, |picker, window, cx| {
+        let versions = picker.index.read(cx).analysis_versions();
+        let path = ProjectPath {
+            worktree_id: root,
+            path: rel_path("Service.api").into(),
+        };
+        let entry = project
+            .read(cx)
+            .entry_for_path(&path, cx)
+            .expect("service file")
+            .clone();
+        let symbol = Symbol {
+            language_server_name: language::LanguageServerName::new_static("test"),
+            source_worktree_id: root,
+            source_language_server_id: language::LanguageServerId(10),
+            path: SymbolLocation::InProject(path),
+            label: language::CodeLabel::plain("LedgerRemote".to_owned(), None),
+            name: "LedgerRemote".into(),
+            kind: language::SymbolKind::Struct,
+            range: Default::default(),
+            container_name: None,
+        };
+        let cancelled = picker.search.cancelled.clone();
+        picker.receive(
+            &cancelled,
+            vec![Hit {
+                tab: Tab::Classes,
+                title: "LedgerRemote".into(),
+                detail: "Service.api".into(),
+                location: "Service.api:1".into(),
+                positions: vec![],
+                rank: (5, 0),
+                symbol_score: 0.,
+                target: Target::Symbol(Arc::new(symbol), Some(Arc::new(entry)), versions),
+            }],
+            Batch::Server,
+            window,
+            cx,
+        );
+        assert_eq!(picker.search.server_hits.len(), 1);
+        assert_eq!(picker.hits.len(), 300);
+        assert!(picker.hits.iter().all(|hit| hit.title == "Ledger"));
+    });
+    (dialog, root, cx)
+}
+
+#[gpui::test]
+async fn hidden_server_symbol_cannot_return_after_root_cancellation(cx: &mut TestAppContext) {
+    let (dialog, root, cx) = displaced_symbol(cx).await;
+    dialog.update_in(cx, |picker, window, cx| {
+        picker.index.update(cx, |index, cx| {
+            let run = index.root_progress(root).expect("pending library");
+            assert!(index.cancel_root(root, run.generation, cx));
+        });
+        let preview = Arc::new(PreviewProbe::default());
+        picker.preview = Some(preview.clone());
+        picker.merge(Vec::new(), Batch::Index, window, cx);
+        assert!(
+            !preview.0.load(Ordering::Acquire),
+            "stale server result was previewed"
+        );
+        assert!(picker.hits.is_empty(), "stale server result was displayed");
+    });
+}
+
+#[gpui::test]
+async fn hidden_server_symbol_is_retired_by_an_empty_response(cx: &mut TestAppContext) {
+    let (dialog, _, cx) = displaced_symbol(cx).await;
+    dialog.update_in(cx, |picker, window, cx| {
+        let cancelled = picker.search.cancelled.clone();
+        picker.receive(&cancelled, Vec::new(), Batch::Server, window, cx);
+        picker.merge(Vec::new(), Batch::Index, window, cx);
+        assert!(
+            picker.hits.is_empty(),
+            "empty response left an old service result"
+        );
+    });
+}
+
+#[gpui::test]
+async fn late_service_response_cannot_publish_old_unsaved_declarations(cx: &mut TestAppContext) {
+    let (dialog, _, cx) = displaced_symbol(cx).await;
+    let (source, service, request) = dialog.read_with(cx, |picker, cx| {
+        let project = picker.project.read(cx);
+        let path = project
+            .find_project_path(path!("/workspace/src/search.rs"), cx)
+            .expect("source path");
+        let source = project.get_open_buffer(&path, cx).expect("dirty source");
+        assert!(source.read(cx).is_dirty());
+        (
+            source,
+            picker.search.server_hits.clone(),
+            picker.search.cancelled.clone(),
+        )
+    });
+    source.update(cx, |buffer, cx| buffer.set_text("pub struct Revised;", cx));
+    // The provider can finish before the replacement document query runs.
+    dialog.update_in(cx, |picker, window, cx| {
+        picker.receive(&request, service, Batch::Server, window, cx);
+        assert_eq!(
+            picker.hits.len(),
+            1,
+            "service reply restored superseded live declarations"
+        );
+        assert_eq!(
+            picker.hits.first().expect("service result").title,
+            "LedgerRemote"
+        );
+    });
+}
+
+#[gpui::test]
+async fn index_publications_during_a_match_share_a_single_followup(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("Shipment");
+    settle(cx);
+    let panel = modal(&workspace, cx);
+    let (index, before) = panel.read_with(cx, |panel, _| {
+        assert!(!panel.search.pending());
+        (panel.index.clone(), panel.search.index_generation)
+    });
+    // Publishing independent segments before the background matcher next
+    // runs should not continually cancel the only pending answer.
+    for _ in 0..16 {
+        index.update(cx, |_, cx| cx.notify());
+    }
+    settle(cx);
+    panel.read_with(cx, |panel, _| {
+        assert!(!panel.search.pending());
+        assert_eq!(panel.search.index_generation - before, 2);
+        assert_eq!(
+            panel.hits.first().expect("still available").title,
+            "Shipment"
+        );
+    });
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(
+            workspace
+                .active_project_path(cx)
+                .expect("destination")
+                .path
+                .as_unix_str(),
+            "src/shipment.rs"
+        );
+    });
+}
+
+#[gpui::test]
+async fn batched_navigation_obeys_changes_to_nested_policy_before_repainting(
+    cx: &mut TestAppContext,
+) {
+    use settings::{LocalSettingsKind, LocalSettingsPath, SettingsStore};
+    let (workspace, cx) = setup(cx).await;
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let path = project.read_with(cx, |project, cx| {
+        project
+            .find_project_path(path!("/workspace/src/shipment.rs"), cx)
+            .expect("source file")
+    });
+    for key in ["private_files", "file_scan_exclusions"] {
+        cx.update(|_, cx| {
+            for restricted in [false, true, false] {
+                let content = json!({ (key): ["**/shipment.rs"] }).to_string();
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store
+                        .set_local_settings(
+                            path.worktree_id,
+                            LocalSettingsPath::InWorktree(rel_path("src").into()),
+                            LocalSettingsKind::Settings,
+                            restricted.then_some(content.as_str()),
+                            cx,
+                        )
+                        .expect("policy");
+                });
+                let project = project.read(cx);
+                for ignored in [false, true] {
+                    let batch = project::symbol_index::navigation_scope(project, ignored, cx);
+                    assert_eq!(batch(&path), !restricted);
+                    assert_eq!(
+                        batch(&path),
+                        project::symbol_index::can_navigate(project, &path, ignored, cx)
+                    );
+                }
+            }
+        });
+    }
 }

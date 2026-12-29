@@ -321,7 +321,7 @@ impl SymbolIndex {
                 // on revocation without cancelling an unrelated root's parsing.
                 if matches!(event, TrustedWorktreesEvent::Restricted(..)) {
                     for scan in index.scans.values() {
-                        scan.cache_write.store(false, Ordering::Release);
+                        scan.cancel_cache_write();
                     }
                 }
                 let affected = index

@@ -36,7 +36,7 @@
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
 //!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, compact, rust,
 //!   transfer, split-dark, split-light, symbols-dark, symbols-light, selection-dark
-//!   or selection-light directory.
+//!   selection-light, scope-dark or scope-light directory.
 //!     Use activity/{light,dark,compact} with the packaged Code Quality runtime to exercise analysis.
 //!     Use dense or scaled for narrow toolbars, long result titles and keyboard overflow.
 //!   LUMA_SEARCH_VISUAL - Capture native search interactions in a light, dark or compact directory.
@@ -102,12 +102,23 @@ mod search_workbench;
 mod split_dock;
 
 #[cfg(target_os = "macos")]
+#[path = "visual_test_runner/symbol_scope.rs"]
+mod symbol_scope;
+
+#[cfg(target_os = "macos")]
 #[path = "visual_test_runner/symbol_selection.rs"]
 mod symbol_selection;
 
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/symbol_status.rs"]
 mod symbol_status;
+
+#[cfg(target_os = "macos")]
+fn symbol_fixture(output: &std::path::Path) -> bool {
+    symbol_status::requested(output)
+        || symbol_selection::requested(output)
+        || symbol_scope::requested(output)
+}
 
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/window_transfer.rs"]
@@ -341,9 +352,7 @@ fn main() {
         }
         ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
         assert!(paths::settings_file().starts_with(&home) && paths::data_dir().starts_with(&home));
-        if symbol_status::requested(Path::new(&output))
-            || symbol_selection::requested(Path::new(&output))
-        {
+        if symbol_fixture(Path::new(&output)) {
             if let Err(error) = run_visual_tests(project_path, false) {
                 eprintln!("Symbol indexing preview failed: {error:#}");
                 std::process::exit(1);
@@ -648,6 +657,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         }
         if symbol_selection::requested(Path::new(&output)) {
             return symbol_selection::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if symbol_scope::requested(Path::new(&output)) {
+            return symbol_scope::preview(Path::new(&output), app_state, &mut cx);
         }
         return run_tool_window_preview(&project_path, Path::new(&output), app_state, &mut cx);
     }
@@ -1412,10 +1424,8 @@ fn init_app_state(cx: &mut App) -> Arc<AppState> {
         cx.set_global(settings_store);
     }
 
-    let symbol_tasks = std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL").is_some_and(|output| {
-        let output = Path::new(&output);
-        symbol_status::requested(output) || symbol_selection::requested(output)
-    });
+    let symbol_tasks = std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL")
+        .is_some_and(|output| symbol_fixture(Path::new(&output)));
     let fs: Arc<dyn Fs> = if symbol_tasks {
         fs::FakeFs::new(cx.background_executor().clone())
     } else {
@@ -1448,8 +1458,7 @@ fn init_app_state(cx: &mut App) -> Arc<AppState> {
                 let output = Path::new(&out);
                 output.ends_with("transfer")
                     || split_dock::requested(output)
-                    || symbol_status::requested(output)
-                    || symbol_selection::requested(output)
+                    || symbol_fixture(output)
             }) {
                 window_transfer::options()
             } else {

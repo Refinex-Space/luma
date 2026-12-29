@@ -22,6 +22,8 @@ const { values, positionals } = parseArgs({
         rounds: { type: "string", default: "1" },
         jumps: { type: "string", default: "5" },
         "symbols-only": { type: "boolean" },
+        "index-updates": { type: "boolean" },
+        "agent-symbols": { type: "boolean" },
         "desktop-only": { type: "boolean" },
         "local-runtime": { type: "boolean" },
         "fresh-executable": { type: "boolean" },
@@ -33,10 +35,11 @@ const jumps = Number(values.jumps);
 if (positionals.length > 1 || (positionals.length && !/^[0-9a-f]{7,40}$/i.test(positionals[0]))
     || (values["platform-root"] !== undefined) !== (values["platform-revision"] !== undefined)
     || (values["platform-root"] !== undefined && (!values["platform-root"] || !/^[0-9a-f]{40}$/.test(values["platform-revision"])))
-    || (values["symbols-only"] && values["desktop-only"])
+    || ["symbols-only", "desktop-only", "index-updates", "agent-symbols"].filter(key => values[key]).length > 1
+    || (values["agent-symbols"] && (!values.mixed || !values["platform-root"]))
     || ((values["local-runtime"] || values["fresh-executable"]) && !values["desktop-only"])
     || ![rounds, jumps].every(n => Number.isInteger(n) && n >= 1 && n <= 20)) {
-    throw new Error("Usage: node script/bench-search.mjs [--release] [--mixed] [--platform-root DIR --platform-revision HASH] [--rounds N] [--jumps N] [--symbols-only | --desktop-only [--local-runtime] [--fresh-executable]] [commit-hash]");
+    throw new Error("Usage: node script/bench-search.mjs [--release] [--mixed] [--platform-root DIR --platform-revision HASH] [--rounds N] [--jumps N] [--symbols-only | --index-updates | --agent-symbols | --desktop-only [--local-runtime] [--fresh-executable]] [commit-hash]");
 }
 const git = (args, input) => execFileSync("git", args, { cwd, input, maxBuffer: 256 * 1024 * 1024 });
 const revision = git(["rev-parse", "--verify", (positionals[0] ?? "HEAD") + "^{commit}"]).toString().trim();
@@ -65,7 +68,8 @@ if (platform) {
 const fixture = sources.flatMap(source => source.files);
 
 function compile() {
-    const args = ["test", "--locked", "-p", "file_finder", "-p", "search", "--lib", "--no-run", "--message-format=json-render-diagnostics"];
+    const packages = values["index-updates"] ? ["project"] : values["agent-symbols"] ? ["agent_ui"] : ["file_finder", "search"];
+    const args = ["test", "--locked", ...packages.flatMap(name => ["-p", name]), "--lib", "--no-run", "--message-format=json-render-diagnostics"];
     if (values.release) args.push("--release");
     const result = spawnSync("cargo", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], maxBuffer: 128 * 1024 * 1024 });
     if (result.error) throw result.error;
@@ -79,7 +83,7 @@ function compile() {
             binaries[record.target.name] = record.executable;
         }
     }
-    if (!binaries.file_finder || !binaries.search) throw new Error("Missing benchmark executable");
+    if (packages.some(name => !binaries[name])) throw new Error("Missing benchmark executable");
     return binaries;
 }
 
@@ -220,10 +224,18 @@ try {
         for (let round = 0; round < rounds; round++) {
             const cache = join(scratch, "symbols-" + round);
             mkdirSync(cache);
+            if (values["index-updates"]) {
+                await run(binaries.project, "benchmark_incremental_symbol_index", scratch, root, cache, "updates");
+                continue;
+            }
+            if (values["agent-symbols"]) {
+                await run(binaries.agent_ui, "benchmark_agent_workspace_symbols", scratch, root, cache, "agent");
+                continue;
+            }
             await run(binaries.file_finder, "benchmark_workspace_symbols", scratch, root, cache, "cold");
             await run(binaries.file_finder, "benchmark_workspace_symbols", scratch, root, cache, "warm");
         }
-        if (!values["symbols-only"]) {
+        if (!values["symbols-only"] && !values["index-updates"] && !values["agent-symbols"]) {
             for (let round = 0; round < 3; round++) {
                 await run(binaries.search, "benchmark_luma_find_replace", scratch, root, "", "replace");
             }
