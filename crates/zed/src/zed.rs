@@ -9683,6 +9683,96 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn split_dock_project_session_restores_both_real_tools_and_remembers_a_closed_peer(
+        cx: &mut TestAppContext,
+    ) {
+        use workspace::{DockData, DockSplitData, dock::DockPosition};
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/grouped"), json!({"view.txt":"note"}))
+            .await;
+        let opened = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/grouped"))],
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let id = opened
+            .workspace
+            .read_with(cx, |workspace, _| workspace.database_id())
+            .expect("saved project");
+        let expected = DockData {
+            visible: true,
+            active_panel: Some("FindPanel".into()),
+            zoom: false,
+            split: Some(DockSplitData {
+                secondary_panels: vec!["GitLogPanel".into()],
+                primary: Some("FindPanel".into()),
+                secondary: Some("GitLogPanel".into()),
+                primary_open: true,
+                secondary_open: true,
+                active_secondary: false,
+                proportion: 0.42,
+            }),
+        };
+        for both in [true, false] {
+            let window = cx
+                .windows()
+                .first()
+                .and_then(|handle| handle.downcast::<MultiWorkspace>())
+                .expect("one project window");
+            let mut state = expected.clone();
+            state.split.as_mut().expect("paired").secondary_open = both;
+            window
+                .update(cx, |multi, window, cx| {
+                    multi.workspace().update(cx, |workspace, cx| {
+                        workspace.restore_dock_state(
+                            DockPosition::Bottom,
+                            state.clone(),
+                            window,
+                            cx,
+                        )
+                    });
+                })
+                .expect("apply");
+            cx.run_until_parked();
+            restart_startup_test_session(&app_state, cx).await;
+            let (request, _cli) = cli_request(&[], cli::OpenBehavior::Default);
+            open_on_startup(request, &app_state, cx).await;
+            assert_eq!(cx.windows().len(), 1);
+            let restored = cx
+                .windows()
+                .first()
+                .and_then(|handle| handle.downcast::<MultiWorkspace>())
+                .expect("restored");
+            let mut visual = VisualTestContext::from_window(restored.into(), cx);
+            visual.simulate_resize(gpui::size(px(1180.), px(830.)));
+            cx.run_until_parked();
+            assert_eq!(visual.debug_bounds("dock-Bottom-divider").is_some(), both);
+            restored
+                .update(cx, |multi, window, cx| {
+                    let workspace = multi.workspace().read(cx);
+                    assert_eq!(workspace.database_id(), Some(id));
+                    assert_eq!(workspace.dock_state(DockPosition::Bottom, cx), state);
+                    let bottom = workspace.bottom_dock().read(cx);
+                    assert!(
+                        bottom
+                            .panel_index_for_persistent_name("GitLogPanel", cx)
+                            .is_some()
+                    );
+                    let find = workspace
+                        .panel::<search::find_panel::FindPanel>(cx)
+                        .expect("find panel");
+                    assert!(workspace.is_panel_visible(find.entity_id(), cx));
+                    assert!(find.focus_handle(cx).is_rendered(window));
+                })
+                .expect("layout");
+        }
+    }
+
+    #[gpui::test]
     async fn move_project_action_keeps_one_dirty_draft_after_session_restart(
         cx: &mut TestAppContext,
     ) {

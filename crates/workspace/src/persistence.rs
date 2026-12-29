@@ -1134,6 +1134,9 @@ impl Domain for WorkspaceDb {
             DROP TABLE trusted_worktrees;
             ALTER TABLE trusted_worktrees_2 RENAME TO trusted_worktrees;
         ),
+        sql!(
+            ALTER TABLE workspaces ADD COLUMN split_docks TEXT;
+        ),
     ];
 
     // Allow recovering from bad migration that was initially shipped to nightly
@@ -1332,6 +1335,7 @@ impl WorkspaceDb {
                     bottom_dock_visible,
                     bottom_dock_active_panel,
                     bottom_dock_zoom,
+                    split_docks,
                     window_id,
                     path_style
                 FROM workspaces
@@ -1439,6 +1443,7 @@ impl WorkspaceDb {
                     bottom_dock_visible,
                     bottom_dock_active_panel,
                     bottom_dock_zoom,
+                    split_docks,
                     window_id,
                     remote_connection_id,
                     path_style
@@ -1817,12 +1822,13 @@ impl WorkspaceDb {
                         bottom_dock_visible,
                         bottom_dock_active_panel,
                         bottom_dock_zoom,
+                        split_docks,
                         session_id,
                         window_id,
                         path_style,
                         timestamp
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, CURRENT_TIMESTAMP)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, CURRENT_TIMESTAMP)
                     ON CONFLICT DO
                     UPDATE SET
                         paths = ?2,
@@ -1839,9 +1845,10 @@ impl WorkspaceDb {
                         bottom_dock_visible = ?13,
                         bottom_dock_active_panel = ?14,
                         bottom_dock_zoom = ?15,
-                        session_id = ?16,
-                        window_id = ?17,
-                        path_style = ?18,
+                        split_docks = ?16,
+                        session_id = ?17,
+                        window_id = ?18,
+                        path_style = ?19,
                         timestamp = CURRENT_TIMESTAMP
                 );
                 let mut prepared_query = conn.exec_bound(query)?;
@@ -4152,6 +4159,278 @@ mod tests {
         }
     }
 
+    fn split_dock_fixture() -> DockData {
+        DockData {
+            visible: true,
+            active_panel: Some("Git".into()),
+            zoom: true,
+            split: Some(model::DockSplitData {
+                secondary_panels: vec!["Git".into(), "History".into()],
+                primary: Some("Project".into()),
+                secondary: Some("Git".into()),
+                primary_open: true,
+                secondary_open: true,
+                active_secondary: true,
+                proportion: 0.37,
+            }),
+        }
+    }
+
+    #[test]
+    fn test_split_dock_workspace_round_trip() -> Result<()> {
+        futures::executor::block_on(async {
+            let db = WorkspaceDb::open_test_db("split_dock_workspace_round_trip").await;
+            let roots = [Path::new("/split")];
+            let mut workspace = workspace_with(27, &roots, empty_pane_group(), Some("session"));
+            workspace.docks.left = split_dock_fixture();
+            workspace.path_style = non_local_path_style();
+            db.save_workspace(workspace.clone()).await;
+            let id = workspace.id;
+            let assert_saved = |docks: &DockStructure| -> Result<()> {
+                for restored in [db.workspace_for_id(id), db.workspace_for_roots(&roots)] {
+                    let restored = restored.context("missing saved workspace")?;
+                    assert_eq!(&restored.docks, docks);
+                    assert_eq!(restored.window_id, Some(27));
+                    assert_eq!(restored.path_style, non_local_path_style());
+                }
+                Ok(())
+            };
+            assert_saved(&workspace.docks)?;
+            let mut failed_save = workspace.clone();
+            failed_save.docks = DockStructure::default();
+            failed_save.recent_navigation_history = vec![PathBuf::from("/duplicate"); 2];
+            let error = db
+                .persist_workspace(failed_save, Default::default(), false)
+                .await
+                .expect_err("duplicate navigation path must roll back the entire snapshot");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Inserting recent navigation history")
+            );
+            assert_saved(&workspace.docks)?;
+            workspace.docks.left.split = None;
+            db.save_workspace(workspace.clone()).await;
+            assert_saved(&workspace.docks)?;
+            assert_eq!(
+                db.select_row_bound::<_, (String, Option<String>)>(
+                    sql!(SELECT session_id, split_docks FROM workspaces WHERE workspace_id = ?)
+                )?(id)?,
+                Some(("session".to_owned(), None))
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_split_dock_empty_workspaces_and_suspended_writer() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        futures::executor::block_on(async {
+            let db = WorkspaceDb(
+                ThreadSafeConnection::builder::<WorkspaceDb>("split_dock_empty_workspaces", false)
+                    .build()
+                    .await?,
+            );
+            let mut first = workspace_with(11, &[], empty_pane_group(), None);
+            first.docks.bottom = split_dock_fixture();
+            let mut second = workspace_with(12, &[], empty_pane_group(), None);
+            second.docks.right = split_dock_fixture();
+            second.docks.right.visible = false;
+            second.docks.right.zoom = false;
+            db.save_workspace(first.clone()).await;
+            db.save_workspace(second.clone()).await;
+
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            let barrier = db.write(move |_| hold.recv());
+            let suspended = Arc::new(AtomicBool::new(false));
+            let stale = workspace_with(11, &[], empty_pane_group(), None);
+            let mut queued = std::pin::pin!(db.persist_workspace(stale, suspended.clone(), false));
+            assert!(futures::poll!(&mut queued).is_pending());
+            suspended.store(true, Ordering::Release);
+            release.send(())?;
+            barrier.await?;
+            queued.await?;
+
+            for workspace in [first, second] {
+                let restored = db
+                    .workspace_for_id(workspace.id)
+                    .context("empty workspace")?;
+                assert_eq!(restored.docks, workspace.docks);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_split_dock_default_json() -> Result<()> {
+        futures::executor::block_on(async {
+            let db = KeyValueStore::open_test_db("split_dock_default_json").await;
+            let legacy = json!({
+                "left": {"visible": true, "active_panel": "Git", "zoom": true},
+                "right": {"visible": false, "active_panel": null, "zoom": false},
+                "bottom": {"visible": false, "active_panel": null, "zoom": false}
+            });
+            db.write_kvp(DEFAULT_DOCK_STATE_KEY.into(), legacy.to_string())
+                .await?;
+            let previous = read_default_dock_state(&db).context("legacy default")?;
+            assert_eq!(serde_json::to_value(&previous)?, legacy);
+            let mut docks = DockStructure {
+                left: split_dock_fixture(),
+                ..Default::default()
+            };
+            write_default_dock_state(&db, docks.clone()).await?;
+            assert_eq!(read_default_dock_state(&db), Some(docks.clone()));
+            let mut value = serde_json::to_value(&docks)?;
+            docks.left.split = None;
+            assert_eq!(docks, previous);
+            value["left"]["split"]["proportion"] = json!(1.0);
+            db.write_kvp(DEFAULT_DOCK_STATE_KEY.into(), value.to_string())
+                .await?;
+            assert_eq!(read_default_dock_state(&db), Some(docks.clone()));
+            value["left"]["split"] = json!("bad extension");
+            db.write_kvp(DEFAULT_DOCK_STATE_KEY.into(), value.to_string())
+                .await?;
+            assert_eq!(read_default_dock_state(&db), Some(docks));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_split_dock_migration_and_legacy_updates() -> Result<()> {
+        const NAME: &str = "split_dock_migration_and_legacy_updates";
+        let legacy = Connection::open_memory(Some(NAME));
+        let index = WorkspaceDb::MIGRATIONS
+            .iter()
+            .position(|migration| {
+                *migration == sql!(ALTER TABLE workspaces ADD COLUMN split_docks TEXT;)
+            })
+            .context("missing split dock migration")?;
+        let previous = &WorkspaceDb::MIGRATIONS[..index];
+        legacy.migrate(WorkspaceDb::NAME, previous, &mut |_, _, _| false)?;
+        let roots = [Path::new("/legacy")];
+        let paths = PathList::new(&roots).serialize();
+        legacy.exec_bound(sql!(
+            INSERT INTO workspaces(workspace_id, paths, paths_order, left_dock_visible, left_dock_active_panel, left_dock_zoom)
+            VALUES (8, ?, ?, 1, ?, 1)
+        ))?((paths.paths, paths.order, "Git"))?;
+        let db = futures::executor::block_on(WorkspaceDb::open_test_db(NAME));
+        let mut workspace = db
+            .workspace_for_roots(&roots)
+            .context("migrated workspace")?;
+        let mut expected = split_dock_fixture();
+        expected.split = None;
+        assert_eq!(workspace.docks.left, expected);
+        workspace.docks.left = split_dock_fixture();
+        workspace.docks.bottom = DockData {
+            visible: true,
+            active_panel: Some("Terminal".into()),
+            zoom: false,
+            split: Some(model::DockSplitData {
+                secondary_panels: vec!["Output".into()],
+                primary: Some("Terminal".into()),
+                secondary: None,
+                primary_open: true,
+                secondary_open: false,
+                active_secondary: false,
+                proportion: 0.65,
+            }),
+        };
+        futures::executor::block_on(db.save_workspace(workspace.clone()));
+        legacy.migrate(WorkspaceDb::NAME, previous, &mut |_, _, _| false)?;
+        assert_eq!(
+            db.workspace_for_id(workspace.id)
+                .context("split row")?
+                .docks,
+            workspace.docks
+        );
+        for (visible, panel, zoom) in [
+            (false, "Git", true),
+            (true, "Project", true),
+            (true, "Git", false),
+        ] {
+            legacy.exec_bound(sql!(
+                UPDATE workspaces SET left_dock_visible = ?, left_dock_active_panel = ?, left_dock_zoom = ?
+                WHERE workspace_id = 8
+            ))?((visible, panel, zoom))?;
+            expected.visible = visible;
+            expected.active_panel = Some(panel.into());
+            expected.zoom = zoom;
+            for restored in [
+                db.workspace_for_id(workspace.id),
+                db.workspace_for_roots(&roots),
+            ] {
+                let restored = restored.context("legacy update")?;
+                assert_eq!(restored.docks.left, expected);
+                assert_eq!(restored.docks.bottom, workspace.docks.bottom);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_split_dock_malformed_and_future_extensions() -> Result<()> {
+        let db = futures::executor::block_on(WorkspaceDb::open_test_db("split_dock_malformed"));
+        let roots = [Path::new("/damaged")];
+        let mut workspace = workspace_with(8, &roots, empty_pane_group(), None);
+        workspace.docks.right = split_dock_fixture();
+        futures::executor::block_on(db.save_workspace(workspace.clone()));
+        workspace.docks.right.split = None;
+        let mut future = json!({"right": split_dock_fixture()});
+        future["right"]["split"]["future"] = json!(true);
+        for bytes in [
+            vec![0xff],
+            b"invalid".to_vec(),
+            serde_json::to_vec(&json!({"right": split_dock_fixture(), "version": 2}))?,
+            serde_json::to_vec(&future)?,
+        ] {
+            futures::executor::block_on(db.write(move |connection| {
+                connection.exec_bound(sql!(
+                    UPDATE workspaces SET split_docks = CAST(? AS TEXT) WHERE workspace_id = 8
+                ))?(bytes)
+            }))?;
+            for restored in [
+                db.workspace_for_id(workspace.id),
+                db.workspace_for_roots(&roots),
+            ] {
+                assert_eq!(restored.context("legacy layout")?.docks, workspace.docks);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_split_dock_rejects_inconsistent_groups() -> Result<()> {
+        let mut expected = split_dock_fixture();
+        let original = serde_json::to_value(&expected)?;
+        expected.split = None;
+        for (field, value) in [
+            ("secondary_panels", json!([])),
+            ("secondary_panels", json!(["Git", "Git"])),
+            ("secondary_panels", json!(["Git", " "])),
+            ("secondary_panels", json!(["History"])),
+            ("primary", json!("History")),
+            ("primary", json!("")),
+            ("primary", json!(null)),
+            ("secondary", json!(null)),
+            ("active_secondary", json!(false)),
+            ("secondary_open", json!(false)),
+            ("proportion", json!(0)),
+            ("proportion", json!(-0.1)),
+            ("proportion", json!(1.1)),
+            ("proportion", json!(null)),
+            ("future_field", json!(3)),
+        ] {
+            let mut data = original.clone();
+            data["split"][field] = value;
+            assert_eq!(
+                serde_json::from_value::<DockData>(data)?,
+                expected,
+                "{field}"
+            );
+        }
+        Ok(())
+    }
+
     #[gpui::test]
     async fn test_path_style_round_trip(cx: &mut gpui::TestAppContext) {
         let fs = fs::FakeFs::new(cx.executor());
@@ -5881,6 +6160,7 @@ mod tests {
                 visible: true,
                 active_panel: Some("SavedPanel".to_owned()),
                 zoom: false,
+                split: None,
             },
             ..Default::default()
         };

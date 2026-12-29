@@ -336,6 +336,7 @@ struct PanelIdentity {
     id: EntityId,
     kind: std::any::TypeId,
     position: DockPosition,
+    size: crate::dock::PanelSizeState,
 }
 
 fn panel_identities(workspace: &Workspace, cx: &App) -> Vec<PanelIdentity> {
@@ -348,6 +349,9 @@ fn panel_identities(workspace: &Workspace, cx: &App) -> Vec<PanelIdentity> {
                 id: panel.panel_id(),
                 kind: panel.to_any().entity_type(),
                 position: dock.position(),
+                size: dock
+                    .stored_panel_size_state(panel.as_ref())
+                    .unwrap_or_default(),
             })
         })
         .collect()
@@ -419,6 +423,7 @@ impl WorkspacePlan {
                 panels.iter().any(|panel| {
                     expected.kind == panel.kind
                         && expected.position == panel.position
+                        && (!source || expected.size == panel.size)
                         && (expected.id == panel.id) == source
                 })
             })
@@ -1210,6 +1215,25 @@ impl GroupMove {
                     }
                     target.update(cx, |workspace, cx| {
                         if let Some(plan) = plan {
+                            for dock in workspace.all_docks() {
+                                dock.update(cx, |dock, cx| {
+                                    let panels = dock.panels().cloned().collect::<Vec<_>>();
+                                    for panel in panels {
+                                        if let Some(previous) =
+                                            plan.panels.iter().find(|previous| {
+                                                previous.position == dock.position()
+                                                    && previous.kind == panel.to_any().entity_type()
+                                            })
+                                        {
+                                            dock.set_panel_size_state(
+                                                panel.as_ref(),
+                                                previous.size,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                });
+                            }
                             workspace.set_dock_structure(plan.docks.clone(), new_window, cx);
                         }
                         workspace.finish_dock_restoration(cx);

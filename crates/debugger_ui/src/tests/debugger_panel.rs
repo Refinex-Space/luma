@@ -36,7 +36,14 @@ use tests::{active_debug_session_panel, init_test, init_test_workspace};
 use util::{path, rel_path::rel_path};
 use workspace::item::SaveOptions;
 use workspace::pane_group::SplitDirection;
-use workspace::{Item, dock::Panel, move_active_item};
+use workspace::{
+    DockData, DockSplitData, Item, MultiWorkspace,
+    dock::{
+        DockPosition, Panel,
+        test::{TestAgentPanel, TestPanel},
+    },
+    move_active_item,
+};
 
 #[gpui::test]
 async fn debug_toolbar_hides_only_its_own_panel_and_keeps_the_session(cx: &mut TestAppContext) {
@@ -3442,6 +3449,235 @@ async fn debug_layout_restores_only_the_automatically_opened_dock(cx: &mut TestA
             })
             .expect("restored dock");
     }
+}
+
+async fn split_debug_workspace(
+    cx: &mut TestAppContext,
+) -> (
+    gpui::WindowHandle<MultiWorkspace>,
+    gpui::Entity<Workspace>,
+    VisualTestContext,
+) {
+    use gpui::Focusable as _;
+
+    init_test(cx);
+    cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.debugger.get_or_insert_default().dock = Some(settings::DockPosition::Right);
+        });
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs":""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let mut visual = VisualTestContext::from_window(*workspace, cx);
+    let cx = &mut visual;
+    cx.simulate_resize(gpui::size(px(1250.), px(890.)));
+    let right = DockPosition::Right;
+    let secondary = TestAgentPanel::persistent_name().to_owned();
+    let before = DockData {
+        visible: true,
+        active_panel: Some(secondary.clone()),
+        zoom: false,
+        split: Some(DockSplitData {
+            secondary_panels: vec![secondary.clone()],
+            primary: Some(TestPanel::persistent_name().to_owned()),
+            secondary: Some(secondary),
+            primary_open: true,
+            secondary_open: true,
+            active_secondary: true,
+            proportion: 0.4,
+        }),
+    };
+    let owner = workspace
+        .read_with(cx, |multi, _| multi.workspace().clone())
+        .expect("workspace");
+    let (primary, peer) = owner.update_in(cx, |workspace, window, cx| {
+        let primary = cx.new(|cx| TestPanel::new(right, 100, cx));
+        let peer = cx.new(|cx| TestAgentPanel(cx.focus_handle()));
+        workspace.add_panel(primary.clone(), window, cx);
+        workspace.add_panel(peer.clone(), window, cx);
+        workspace.restore_dock_state(right, before.clone(), window, cx);
+        workspace.focus_panel::<TestAgentPanel>(window, cx);
+        (primary, peer)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(primary.read(cx).active);
+        assert!(peer.focus_handle(cx).is_focused(window));
+        assert_eq!(owner.read(cx).dock_state(right, cx), before);
+    });
+    (workspace, owner, visual)
+}
+
+#[gpui::test]
+async fn debug_layout_restores_both_groups_and_the_previously_focused_peer(
+    cx: &mut TestAppContext,
+) {
+    use gpui::Focusable as _;
+
+    let (workspace, owner, mut visual) = split_debug_workspace(cx).await;
+    let cx = &mut visual;
+    let (before, primary, peer) = owner.read_with(cx, |workspace, cx| {
+        (
+            workspace.dock_state(DockPosition::Right, cx),
+            workspace.panel::<TestPanel>(cx).expect("primary"),
+            workspace.panel::<TestAgentPanel>(cx).expect("peer"),
+        )
+    });
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("session");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let workspace = owner.read(cx);
+        let debug = workspace.panel::<DebugPanel>(cx).expect("debug panel");
+        assert!(debug.focus_handle(cx).contains_focused(window, cx));
+        assert!(workspace.is_panel_visible(peer.entity_id(), cx));
+        assert!(!primary.read(cx).active);
+    });
+    let other = owner.update_in(cx, |workspace, window, cx| {
+        let other = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+        workspace.add_panel(other.clone(), window, cx);
+        workspace.restore_dock_state(
+            DockPosition::Left,
+            DockData {
+                visible: true,
+                active_panel: Some(TestPanel::persistent_name().into()),
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
+        other
+    });
+    cx.run_until_parked();
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert_eq!(owner.read(cx).dock_state(DockPosition::Right, cx), before);
+        assert!(peer.focus_handle(cx).is_focused(window));
+        assert!(primary.read(cx).active);
+        assert!(other.read(cx).active);
+    });
+}
+
+#[gpui::test]
+async fn debug_layout_waits_for_the_last_session_and_keeps_editor_focus(cx: &mut TestAppContext) {
+    use gpui::Focusable as _;
+
+    let (workspace, owner, mut visual) = split_debug_workspace(cx).await;
+    let cx = &mut visual;
+    let right = DockPosition::Right;
+    let before = owner.read_with(cx, |workspace, cx| workspace.dock_state(right, cx));
+    let first = start_debug_session(&workspace, cx, |_| {}).expect("first");
+    let second = start_debug_session(&workspace, cx, |_| {}).expect("second");
+    first.update(cx, |session, cx| session.shutdown(cx)).await;
+    cx.run_until_parked();
+    let editor = owner.update_in(cx, |workspace, window, cx| {
+        assert_eq!(
+            workspace.dock_state(right, cx).active_panel.as_deref(),
+            Some(DebugPanel::persistent_name())
+        );
+        let editor = workspace.active_pane().focus_handle(cx);
+        editor.focus(window, cx);
+        editor
+    });
+    second.update(cx, |session, cx| session.shutdown(cx)).await;
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert_eq!(owner.read(cx).dock_state(right, cx), before);
+        assert!(editor.is_focused(window));
+    });
+}
+
+#[gpui::test]
+async fn debug_layout_leaves_the_hidden_classic_dock_alone_in_agent_mode(cx: &mut TestAppContext) {
+    let (workspace, owner, mut visual) = split_debug_workspace(cx).await;
+    let cx = &mut visual;
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("session");
+    owner.update_in(cx, |workspace, window, cx| {
+        workspace.set_agent_mode(true, window, cx)
+    });
+    cx.run_until_parked();
+    let (hidden, focus) = cx.update(|window, cx| {
+        let workspace = owner.read(cx);
+        assert!(workspace.is_agent_mode());
+        (
+            workspace.dock_state(DockPosition::Right, cx),
+            window.focused(cx).expect("agent focus"),
+        )
+    });
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(owner.read(cx).is_agent_mode());
+        assert_eq!(owner.read(cx).dock_state(DockPosition::Right, cx), hidden);
+        assert!(focus.is_focused(window));
+    });
+}
+
+async fn assert_manual_debug_layout(
+    cx: &mut TestAppContext,
+    edit: impl FnOnce(&gpui::Entity<Workspace>, &mut VisualTestContext),
+) {
+    let (workspace, owner, mut visual) = split_debug_workspace(cx).await;
+    let cx = &mut visual;
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("session");
+    let state = |cx: &VisualTestContext| {
+        owner.read_with(cx, |workspace, cx| {
+            workspace.dock_state(DockPosition::Right, cx)
+        })
+    };
+    let automatic = state(cx);
+    edit(&owner, cx);
+    cx.run_until_parked();
+    let manual = state(cx);
+    assert_ne!(manual, automatic);
+    assert_eq!(
+        manual.active_panel.as_deref(),
+        Some(DebugPanel::persistent_name())
+    );
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+    cx.run_until_parked();
+    assert_eq!(state(cx), manual);
+}
+
+#[gpui::test]
+async fn debug_layout_keeps_a_manually_closed_peer(cx: &mut TestAppContext) {
+    assert_manual_debug_layout(cx, |owner, cx| {
+        owner.update_in(cx, |workspace, window, cx| {
+            workspace.close_panel::<TestAgentPanel>(window, cx);
+        });
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn debug_layout_keeps_a_manually_resized_split(cx: &mut TestAppContext) {
+    assert_manual_debug_layout(cx, |_, cx| {
+        let divider = cx.debug_bounds("dock-Right-divider").expect("divider");
+        cx.simulate_click(divider.center(), gpui::Modifiers::none());
+        cx.simulate_keystrokes("down");
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn debug_layout_keeps_manually_swapped_groups(cx: &mut TestAppContext) {
+    assert_manual_debug_layout(cx, |_, cx| {
+        let button = cx
+            .debug_bounds("tool-button-DebugPanel")
+            .expect("debug button")
+            .center();
+        cx.simulate_mouse_down(button, gpui::MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(button, gpui::MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let swap = cx
+            .debug_bounds("MENU_ITEM-Swap Tool Window Groups")
+            .expect("swap");
+        cx.simulate_click(swap.center(), gpui::Modifiers::none());
+    })
+    .await;
 }
 
 #[gpui::test]

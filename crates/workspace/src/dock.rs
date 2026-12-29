@@ -1,6 +1,8 @@
+mod groups;
+
 use crate::focus_follows_mouse::FocusFollowsMouse as _;
 use crate::pane_group::PaneGroup;
-use crate::persistence::model::DockData;
+use crate::persistence::model::{DockData, DockSplitData};
 use crate::status_bar::HideStatusItem;
 use crate::{DraggedDock, Event, ModalLayer, Pane, WorkspaceSettings};
 use crate::{Workspace, status_bar::StatusItemView};
@@ -541,7 +543,12 @@ pub struct Dock {
     is_open: bool,
     // A viewport constraint must not be serialized as the user closing the panel.
     hidden_for_width: bool,
-    active_panel_index: Option<usize>,
+    single_panel_index: Option<usize>,
+    split: Option<DockSplitData>,
+    split_extent: Pixels,
+    split_minimum: Pixels,
+    divider_focus: FocusHandle,
+    pending_split_zoom: Option<String>,
     focus_handle: FocusHandle,
     restoration: DockRestoreState,
     zoom_layer_open: bool,
@@ -639,7 +646,9 @@ pub struct PanelSizeState {
 struct PanelEntry {
     panel: Arc<dyn PanelHandle>,
     size_state: PanelSizeState,
-    _subscriptions: [Subscription; 4],
+    active: bool,
+    presented: bool,
+    _subscriptions: [Subscription; 5],
 }
 
 pub struct PanelButtons {
@@ -707,7 +716,12 @@ impl Dock {
                 position,
                 workspace: workspace.downgrade(),
                 panel_entries: Default::default(),
-                active_panel_index: None,
+                single_panel_index: None,
+                split: None,
+                split_extent: px(0.),
+                split_minimum: px(0.),
+                divider_focus: cx.focus_handle().tab_stop(true),
+                pending_split_zoom: None,
                 is_open: false,
                 hidden_for_width: false,
                 focus_handle: focus_handle.clone(),
@@ -830,16 +844,16 @@ impl Dock {
         cx: &mut Context<Self>,
     ) {
         self.restoration.discard_pending();
+        self.pending_split_zoom = None;
         if let Some(index) = target {
-            if self.is_open {
-                self.activate_panel(index, window, cx);
-            } else {
-                // Opening first would activate the previously selected panel, which
-                // can have side effects such as launching a terminal.
-                self.active_panel_index = Some(index);
+            if let Some(split) = &mut self.split {
+                split.primary_open = false;
+                split.secondary_open = false;
             }
+            self.select_panel(index);
         }
-        self.set_open(target.is_some(), window, cx);
+        self.set_open_internal(target.is_some(), window, cx);
+        cx.notify();
     }
 
     pub fn panel_index_for_proto_id(&self, panel_id: PanelId) -> Option<usize> {
@@ -868,34 +882,37 @@ impl Dock {
     }
 
     fn active_panel_entry(&self) -> Option<&PanelEntry> {
-        self.active_panel_index
+        self.active_panel_index()
             .and_then(|index| self.panel_entries.get(index))
     }
 
     fn active_panel_entry_mut(&mut self) -> Option<&mut PanelEntry> {
-        self.active_panel_index
+        self.active_panel_index()
             .and_then(|index| self.panel_entries.get_mut(index))
-    }
-
-    pub fn active_panel_index(&self) -> Option<usize> {
-        self.active_panel_index
     }
 
     pub fn set_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open != self.is_open {
             self.restoration.discard_pending();
+            self.pending_split_zoom = None;
         }
         self.set_open_internal(open, window, cx);
     }
 
     fn set_open_internal(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.set_hidden_for_width(false, cx);
-        if open != self.is_open {
-            self.is_open = open;
-            if let Some(active_panel) = self.active_panel_entry() {
-                active_panel.panel.set_active(open, window, cx);
-            }
-
+        let changed = self.is_open != open;
+        self.is_open = open;
+        if open
+            && let Some(split) = &mut self.split
+            && !split.primary_open
+            && !split.secondary_open
+        {
+            split.primary_open = !split.active_secondary && split.primary.is_some();
+            split.secondary_open = split.active_secondary && split.secondary.is_some();
+        }
+        self.sync_active_panels(window, cx);
+        if changed {
             cx.notify();
         }
     }
@@ -940,7 +957,11 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        let id = panel.entity_id();
         let subscriptions = [
+            cx.on_focus_in(&panel.focus_handle(cx), window, move |dock, window, cx| {
+                dock.focus_group(id, window, cx)
+            }),
             cx.observe(&panel, |_, _, cx| cx.notify()),
             cx.observe_global_in::<SettingsStore>(window, {
                 let workspace = workspace.clone();
@@ -949,6 +970,15 @@ impl Dock {
                 move |this, window, cx| {
                     let new_position = panel.read(cx).position(window, cx);
                     if new_position == this.position {
+                        if this.is_grouped()
+                            && !panel.enabled(cx)
+                            && let Some(index) = this
+                                .panel_entries
+                                .iter()
+                                .position(|entry| entry.panel.panel_id() == panel.entity_id())
+                        {
+                            this.close_panel_at(index, window, cx);
+                        }
                         return;
                     }
 
@@ -967,10 +997,10 @@ impl Dock {
                     };
 
                     let panel_id = Entity::entity_id(&panel);
-                    let was_visible = this.is_open()
-                        && this
-                            .visible_panel()
-                            .is_some_and(|active_panel| active_panel.panel_id() == panel_id);
+                    let was_visible = this
+                        .panel_entries
+                        .iter()
+                        .any(|entry| entry.panel.panel_id() == panel_id && entry.active);
                     let size_state = this
                         .panel_entries
                         .iter()
@@ -998,8 +1028,8 @@ impl Dock {
                             new_dock.set_panel_size_state(added_panel.as_ref(), size_state, cx);
                         }
                         if was_visible {
-                            new_dock.set_open(true, window, cx);
                             new_dock.activate_panel(index, window, cx);
+                            new_dock.set_open(true, window, cx);
                         }
                     });
 
@@ -1059,6 +1089,13 @@ impl Dock {
                 }
                 match event {
                     PanelEvent::ZoomIn => {
+                        if let Some(index) = this
+                            .panel_entries
+                            .iter()
+                            .position(|entry| entry.panel.panel_id() == panel.entity_id())
+                        {
+                            this.activate_panel(index, window, cx);
+                        }
                         this.set_panel_zoomed(&panel.to_any(), true, window, cx);
                         if !PanelHandle::panel_focus_handle(panel, cx).contains_focused(window, cx)
                         {
@@ -1098,15 +1135,14 @@ impl Dock {
                         }
                     }
                     PanelEvent::Close => {
-                        if this
-                            .visible_panel()
-                            .is_some_and(|p| p.panel_id() == Entity::entity_id(panel))
-                        {
+                        if let Some(index) = this.panel_entries.iter().position(|entry| {
+                            entry.panel.panel_id() == panel.entity_id() && entry.active
+                        }) {
                             let focus = PanelHandle::panel_focus_handle(panel, cx);
                             let panel = panel.downgrade().into();
                             let workspace = workspace.clone();
                             let dock = cx.weak_entity();
-                            this.set_open(false, window, cx);
+                            this.close_panel_at(index, window, cx);
                             // The workspace may need to read this dock. Let the
                             // originating control finish before checking focus.
                             window.defer(cx, move |window, cx| {
@@ -1170,7 +1206,7 @@ impl Dock {
             }
             Err(ix) => ix,
         };
-        if let Some(active_index) = self.active_panel_index.as_mut()
+        if let Some(active_index) = self.single_panel_index.as_mut()
             && *active_index >= index
         {
             *active_index += 1;
@@ -1181,6 +1217,8 @@ impl Dock {
             index,
             PanelEntry {
                 panel: Arc::new(panel.clone()),
+                active: false,
+                presented: false,
                 size_state,
                 _subscriptions: subscriptions,
             },
@@ -1188,7 +1226,9 @@ impl Dock {
 
         self.replay_pending_serialized_state(window, cx);
 
-        if panel.read(cx).starts_open(window, cx) {
+        if self.split.is_some() {
+            self.sync_active_panels(window, cx);
+        } else if panel.read(cx).starts_open(window, cx) {
             self.activate_panel_internal(index, window, cx);
             self.set_open_internal(true, window, cx);
         }
@@ -1203,6 +1243,12 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if serialized.split.is_some() {
+            self.restore_groups(serialized, window, cx);
+            return;
+        }
+        self.pending_split_zoom = None;
+        self.split = None;
         match &mut self.restoration {
             DockRestoreState::Restoring { pending } => {
                 *pending = Some(serialized);
@@ -1260,7 +1306,8 @@ impl Dock {
         self.set_open_internal(serialized.visible, window, cx);
     }
 
-    pub(crate) fn finish_restoration(&mut self) {
+    pub(crate) fn finish_restoration(&mut self, cx: &App) {
+        self.finish_groups(cx);
         self.restoration = DockRestoreState::Finished;
     }
 
@@ -1275,13 +1322,14 @@ impl Dock {
             .iter()
             .position(|entry| entry.panel.panel_id() == Entity::entity_id(panel))
         {
-            if let Some(active_panel_index) = self.active_panel_index.as_mut() {
+            self.detach_from_groups(panel_ix, window, cx);
+            if let Some(active_panel_index) = self.single_panel_index.as_mut() {
                 match panel_ix.cmp(active_panel_index) {
                     std::cmp::Ordering::Less => {
                         *active_panel_index -= 1;
                     }
                     std::cmp::Ordering::Equal => {
-                        self.active_panel_index = None;
+                        self.single_panel_index = None;
                         self.set_open(false, window, cx);
                     }
                     std::cmp::Ordering::Greater => {}
@@ -1306,8 +1354,9 @@ impl Dock {
     }
 
     pub fn activate_panel(&mut self, panel_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if Some(panel_ix) != self.active_panel_index {
+        if Some(panel_ix) != self.selected_index() {
             self.restoration.discard_pending();
+            self.pending_split_zoom = None;
         }
         self.activate_panel_internal(panel_ix, window, cx);
     }
@@ -1318,16 +1367,15 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if Some(panel_ix) != self.active_panel_index {
-            if let Some(active_panel) = self.active_panel_entry() {
-                active_panel.panel.set_active(false, window, cx);
+        if self.panel_entries.get(panel_ix).is_none() {
+            return;
+        }
+        if self.selected_index() != Some(panel_ix) || !self.group_open(panel_ix) {
+            if self.split.is_some() && self.selected_index() != Some(panel_ix) {
+                self.zoom_out(window, cx);
             }
-
-            self.active_panel_index = Some(panel_ix);
-            if let Some(active_panel) = self.active_panel_entry() {
-                active_panel.panel.set_active(true, window, cx);
-            }
-
+            self.select_panel(panel_ix);
+            self.sync_active_panels(window, cx);
             cx.notify();
         }
     }
@@ -1400,16 +1448,11 @@ impl Dock {
     }
 
     pub fn stored_active_panel_size(&self, window: &Window, cx: &App) -> Option<Pixels> {
-        if self.is_open {
-            self.active_panel_entry().map(|entry| {
-                entry
-                    .size_state
-                    .size
-                    .unwrap_or_else(|| entry.panel.default_size(window, cx))
-            })
-        } else {
-            None
+        if !self.is_visible() {
+            return None;
         }
+        let panel = self.sizing_panel(window, cx)?;
+        self.stored_panel_size(panel.as_ref(), window, cx)
     }
 
     pub fn set_panel_size_state(
@@ -1502,7 +1545,7 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.should_resize_all_panels(cx) {
+        if self.should_resize_all_panels(cx) || self.open_pair().is_some() {
             self.resize_all_panels(size, flex, window, cx);
         } else {
             self.resize_active_panel(size, flex, window, cx);
@@ -1512,7 +1555,7 @@ impl Dock {
     /// Resets the active panel and, when this dock is included in
     /// `resize_all_panels_in_dock`, all panels using the same sizing mode.
     pub fn reset_panel_sizes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.should_resize_all_panels(cx) {
+        if self.should_resize_all_panels(cx) || self.open_pair().is_some() {
             self.reset_all_panel_sizes(window, cx);
         } else {
             self.reset_active_panel_size(window, cx);
@@ -1547,7 +1590,7 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active_panel_index) = self.active_panel_index else {
+        let Some(active_panel_index) = self.active_panel_index() else {
             return;
         };
 
@@ -1558,9 +1601,12 @@ impl Dock {
             panel_uses_flexible_width(self.position, active_entry.panel.as_ref(), window, cx)
         };
         let mut size_states_to_persist = Vec::new();
+        let all = self.should_resize_all_panels(cx);
         for entry in &mut self.panel_entries {
-            if panel_uses_flexible_width(self.position, entry.panel.as_ref(), window, cx)
-                == active_panel_uses_flexible_width
+            if entry.active
+                || (all
+                    && panel_uses_flexible_width(self.position, entry.panel.as_ref(), window, cx)
+                        == active_panel_uses_flexible_width)
             {
                 size_states_to_persist.push(resize_panel_entry(
                     self.position,
@@ -1603,6 +1649,11 @@ impl Dock {
     }
 
     pub fn clamp_panel_size(&mut self, max_size: Pixels, window: &Window, cx: &mut Context<Self>) {
+        if self.is_grouped() {
+            // Grouped tools are capped by their container, without overwriting
+            // their saved size when the window temporarily shrinks.
+            return;
+        }
         let max_size = (max_size - RESIZE_HANDLE_SIZE).abs();
         let mut clamped = false;
         for entry in &mut self.panel_entries {
@@ -1747,19 +1798,7 @@ impl Render for Dock {
                     Axis::Horizontal => this.w_full().h_full().flex_row(),
                     Axis::Vertical => this.h_full().w_full().flex_col(),
                 })
-                .child(
-                    div()
-                        .map(|this| match self.position().axis() {
-                            Axis::Horizontal => this.w_full().h_full(),
-                            Axis::Vertical => this.h_full().w_full(),
-                        })
-                        .child(
-                            entry
-                                .panel
-                                .to_any()
-                                .cached(StyleRefinement::default().v_flex().size_full()),
-                        ),
-                )
+                .child(self.render_contents(entry, cx))
                 .when(self.resizable(cx), |this| {
                     this.child(create_resize_handle())
                 })
@@ -2041,8 +2080,17 @@ impl Render for PanelButtons {
             .into_iter()
             .filter_map(|(_, dock_entity, i, entry, icon)| {
                 let dock = dock_entity.read(cx);
-                let active_index = dock.active_panel_index;
-                let is_open = dock.is_visible();
+                let grouped = dock.split.is_some();
+                let panel_id = entry.panel.panel_id();
+                let is_active_button = dock.group_visible(i)
+                    && dock.workspace.upgrade().is_some_and(|workspace| {
+                        workspace
+                            .read(cx)
+                            .zoomed_item()
+                            .and_then(|view| view.upgrade())
+                            .is_none_or(|view| view.entity_id() == panel_id)
+                    });
+                let dock_for_click = dock_entity.downgrade();
                 let dock_position = dock.position;
                 let workspace = dock.workspace.clone();
                 let order = visible.clone();
@@ -2065,7 +2113,6 @@ impl Render for PanelButtons {
                     workspace: workspace.clone(),
                 };
 
-                let is_active_button = Some(i) == active_index && is_open;
                 let luma_button = slot.is_some() && cx.theme().is_luma();
                 let focused = luma_button
                     && is_active_button
@@ -2073,7 +2120,16 @@ impl Render for PanelButtons {
                         .panel
                         .panel_focus_handle(cx)
                         .contains_focused(window, cx);
-                let (action, tooltip) = if is_active_button {
+                let (action, tooltip) = if is_active_button && grouped {
+                    let action = entry.panel.toggle_action(window, cx);
+                    let tooltip: SharedString = if ui::is_chinese() {
+                        format!("隐藏{icon_tooltip}")
+                    } else {
+                        format!("Hide {icon_tooltip}")
+                    }
+                    .into();
+                    (action, tooltip)
+                } else if is_active_button {
                     let action = dock.toggle_action();
 
                     let tooltip: SharedString = if ui::is_chinese() {
@@ -2109,6 +2165,7 @@ impl Render for PanelButtons {
                                     menu = button_menu(menu, workspace.clone(), name, slot)
                                         .separator();
                                 }
+                                menu = Dock::group_menu(menu, &dock_for_menu, panel_id, cx);
                                 let mut has_position_entries = false;
                                 for position in POSITIONS {
                                     if panel.position_is_valid(position, cx) {
@@ -2239,7 +2296,61 @@ impl Render for PanelButtons {
                                 .toggle_state(is_active_button)
                                 .on_click({
                                     let action = action.boxed_clone();
+                                    let dock = dock_for_click.clone();
                                     move |_, window, cx| {
+                                        let Some(dock) = dock.upgrade() else { return };
+                                        let Some(index) =
+                                            dock.read(cx).panel_entries.iter().position(|entry| {
+                                                entry.panel.panel_id() == panel_id
+                                                    && entry.panel.enabled(cx)
+                                            })
+                                        else {
+                                            return;
+                                        };
+                                        if grouped {
+                                            let Some(workspace) = dock.read(cx).workspace.upgrade()
+                                            else {
+                                                return;
+                                            };
+                                            let owner = workspace.read(cx);
+                                            if !owner.owns_window_chrome()
+                                                || owner.is_agent_mode()
+                                                || !dock.read(cx).is_grouped()
+                                            {
+                                                return;
+                                            }
+                                            let covered = owner
+                                                .zoomed_item()
+                                                .and_then(|item| item.upgrade())
+                                                .is_some_and(|item| item.entity_id() != panel_id);
+                                            if covered {
+                                                workspace.update(cx, |workspace, cx| {
+                                                    workspace.dismiss_zoomed_items_to_reveal(
+                                                        None, window, cx,
+                                                    );
+                                                    dock.update(cx, |dock, cx| {
+                                                        dock.activate_panel(index, window, cx);
+                                                        dock.set_open(true, window, cx);
+                                                        if let Some(panel) = dock.active_panel() {
+                                                            panel
+                                                                .activation_focus_handle(cx)
+                                                                .focus(window, cx);
+                                                        }
+                                                    });
+                                                    workspace.serialize_workspace(window, cx);
+                                                    cx.notify();
+                                                });
+                                                return;
+                                            }
+                                            if is_active_button {
+                                                dock.update(cx, |dock, cx| {
+                                                    if dock.group_visible(index) {
+                                                        dock.close_panel_at(index, window, cx);
+                                                    }
+                                                });
+                                                return;
+                                            }
+                                        }
                                         window.focus(&focus_handle, cx);
                                         window.dispatch_action(action.boxed_clone(), cx)
                                     }

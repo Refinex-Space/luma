@@ -45,7 +45,7 @@ use util::{ResultExt, debug_panic, maybe};
 use workspace::SplitDirection;
 use workspace::item::SaveOptions;
 use workspace::{
-    Item, Pane, Workspace,
+    DockData, Item, Pane, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
 };
 use zed_actions::debug_panel::ToggleFocus;
@@ -62,10 +62,16 @@ const DEBUG_PANEL_KEY: &str = "DebugPanel";
 
 struct DebugLayout {
     position: DockPosition,
-    visible: bool,
-    panel: Option<String>,
+    previous: DockData,
+    automatic: DockData,
     focus: Option<gpui::WeakFocusHandle>,
     _watch: Subscription,
+}
+
+impl DebugLayout {
+    fn unchanged(&self, workspace: &Workspace, cx: &App) -> bool {
+        !workspace.is_agent_mode() && workspace.dock_state(self.position, cx) == self.automatic
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -599,55 +605,65 @@ impl DebugPanel {
         focus: bool,
         cx: &mut AsyncWindowContext,
     ) -> Result<Entity<DebugSession>> {
-        let prior = this.update_in(cx, |panel, window, cx| {
-            if panel.layout.is_some() || panel.has_live_session(cx) {
-                return None;
-            }
-            let workspace = panel.workspace.upgrade()?;
-            let position = panel.position(window, cx);
-            let dock = workspace.read(cx).dock_at_position(position).clone();
-            let visible = dock.read(cx).is_open();
-            let active = dock
-                .read(cx)
-                .active_panel()
-                .map(|panel| panel.persistent_name().to_owned());
-            let focus = window.focused(cx).map(|focus| focus.downgrade());
-            Some((position, dock, visible, active, focus))
-        })?;
         let debug_session = register_session_inner(&this, session, cx).await?;
 
-        let workspace = this.update_in(cx, |this, window, cx| {
+        let (workspace, prior) = this.update_in(cx, |this, window, cx| {
+            // Registration prunes terminated sessions. Only the first live session
+            // may capture the layout, immediately before it takes focus.
+            let prior = this.workspace.upgrade().and_then(|workspace| {
+                let workspace = workspace.read(cx);
+                if this.layout.is_some()
+                    || this.sessions_with_children.len() != 1
+                    || workspace.is_agent_mode()
+                {
+                    return None;
+                }
+                let position = this.position(window, cx);
+                let previous = workspace.dock_state(position, cx);
+                let focus = window.focused(cx).map(|focus| focus.downgrade());
+                Some((position, previous, focus))
+            });
             if focus {
                 this.activate_session(debug_session.clone(), window, cx);
             }
 
-            this.workspace.clone()
+            (this.workspace.clone(), prior)
         })?;
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.focus_panel::<Self>(window, cx);
         })?;
-        if let Some((position, dock, visible, panel, focus)) = prior {
+        if let Some((position, previous, focus)) = prior {
             this.update_in(cx, |this, window, cx| {
-                let watch = cx.observe(&dock, |this, dock, cx| {
-                    // Once the user changes the destination dock, reopening
-                    // the debugger later must not restore an older layout.
-                    if !dock
-                        .read(cx)
-                        .visible_panel()
-                        .is_some_and(|panel| panel.panel_id() == cx.entity_id())
+                let Some(workspace) = this.workspace.upgrade() else {
+                    return;
+                };
+                let workspace = workspace.read(cx);
+                if this.position(window, cx) != position
+                    || !workspace.is_panel_visible(cx.entity_id(), cx)
+                {
+                    return;
+                }
+                let automatic = workspace.dock_state(position, cx);
+                let dock = workspace.dock_at_position(position).clone();
+                let watch = cx.observe(&dock, |this, _, cx| {
+                    // A peer can be closed or resized without selecting a different panel.
+                    // Once edited, even reopening the debugger must not replay the snapshot.
+                    let Some(layout) = &this.layout else { return };
+                    if this
+                        .workspace
+                        .upgrade()
+                        .is_none_or(|workspace| !layout.unchanged(workspace.read(cx), cx))
                     {
                         this.layout = None;
                     }
                 });
-                if this.position(window, cx) == position {
-                    this.layout = Some(DebugLayout {
-                        position,
-                        visible,
-                        panel,
-                        focus,
-                        _watch: watch,
-                    });
-                }
+                this.layout = Some(DebugLayout {
+                    position,
+                    previous,
+                    automatic,
+                    focus,
+                    _watch: watch,
+                });
             })?;
         }
         Ok(debug_session)
@@ -684,24 +700,17 @@ impl DebugPanel {
             let Some(workspace) = state.workspace.upgrade() else {
                 return;
             };
-            let dock = workspace.read(cx).dock_at_position(layout.position).clone();
-            if !dock
-                .read(cx)
-                .visible_panel()
-                .is_some_and(|current| current.panel_id() == panel.entity_id())
+            if !layout.unchanged(workspace.read(cx), cx)
+                || !workspace.read(cx).is_panel_visible(panel.entity_id(), cx)
             {
                 return;
             }
             let restore_focus = focus.contains_focused(window, cx);
-            dock.update(cx, |dock, cx| {
-                if !layout.visible {
-                    dock.set_open(false, window, cx);
-                } else if let Some(name) = layout.panel
-                    && let Some(index) = dock.panel_index_for_persistent_name(&name, cx)
-                {
-                    dock.activate_panel(index, window, cx);
-                }
-            });
+            if layout.previous != layout.automatic {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.restore_dock_state(layout.position, layout.previous, window, cx);
+                });
+            }
             if restore_focus && let Some(previous) = layout.focus.and_then(|focus| focus.upgrade())
             {
                 previous.focus(window, cx);

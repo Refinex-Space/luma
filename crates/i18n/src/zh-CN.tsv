@@ -8425,3 +8425,10 @@ One other binding uses this shortcut.	另有 1 个绑定使用此快捷键。
 View bindings	查看绑定
 Selects all text in the editor.	选中编辑器中的全部文本。
 Could not move the project. The original window was kept.	无法移到新窗口，项目仍保留在原窗口。
+Resize tool window groups	调整工具窗口分组大小
+Move to Lower Group	移到下方分组
+Move to Upper Group	移到上方分组
+Move to Right Group	移到右侧分组
+Move to Left Group	移到左侧分组
+Swap Tool Window Groups	交换分组位置
+Merge Tool Window Groups	合并分组

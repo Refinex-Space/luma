@@ -1964,16 +1964,7 @@ impl AgentPanel {
 
         workspace_read
             .panel::<AgentPanel>(cx)
-            .map(|panel| {
-                let panel_id = Entity::entity_id(&panel);
-
-                workspace_read.all_docks().iter().any(|dock| {
-                    dock.read(cx)
-                        .visible_panel()
-                        .is_some_and(|visible_panel| visible_panel.panel_id() == panel_id)
-                })
-            })
-            .unwrap_or(false)
+            .is_some_and(|panel| workspace_read.is_panel_visible(panel.entity_id(), cx))
     }
 
     /// Clear the active view, retaining any running thread in the background.
@@ -14172,6 +14163,79 @@ fn main() -> io::Result<()> {
             assert!(!terminal.has_notification);
         });
         assert!(cx.delivered_system_notifications().is_empty());
+    }
+
+    #[gpui::test]
+    async fn split_dock_visible_agent_does_not_notify_while_the_other_group_has_focus(
+        cx: &mut TestAppContext,
+    ) {
+        use workspace::dock::test::TestPanel;
+        let (agent, mut cx) = setup_visible_panel(cx).await;
+        let terminal = agent
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.insert_test_terminal("Build", true, window, cx)
+            })
+            .expect("test terminal");
+        let workspace = agent.read_with(&cx, |panel, _| {
+            panel.workspace.upgrade().expect("workspace")
+        });
+        cx.simulate_resize(gpui::size(px(1280.), px(850.)));
+        let peer = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let side = agent.read(cx).position(window, cx);
+            let peer = cx.new(|cx| TestPanel::new(side, 100, cx));
+            workspace.add_panel(peer.clone(), window, cx);
+            let name = TestPanel::persistent_name().to_owned();
+            workspace.restore_dock_state(
+                side,
+                workspace::DockData {
+                    visible: true,
+                    active_panel: Some(name.clone()),
+                    zoom: false,
+                    split: Some(workspace::DockSplitData {
+                        primary: Some(AgentPanel::persistent_name().into()),
+                        secondary: Some(name.clone()),
+                        secondary_panels: vec![name],
+                        primary_open: true,
+                        secondary_open: true,
+                        active_secondary: true,
+                        proportion: 0.5,
+                    }),
+                },
+                window,
+                cx,
+            );
+            workspace.focus_panel::<TestPanel>(window, cx);
+            peer
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(peer.focus_handle(cx).contains_focused(window, cx));
+            assert!(agent.focus_handle(cx).is_rendered(window));
+            assert!(AgentPanel::is_visible(&workspace, cx));
+        });
+        agent.update(&mut cx, |panel, cx| {
+            panel.emit_test_terminal_bell(terminal, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.delivered_system_notifications().is_empty());
+        agent.read_with(&cx, |panel, cx| {
+            assert!(
+                !panel
+                    .terminals(cx)
+                    .into_iter()
+                    .find(|item| item.id == terminal)
+                    .expect("retained terminal")
+                    .has_notification
+            );
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.close_panel::<AgentPanel>(window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(!AgentPanel::is_visible(&workspace, cx));
+            assert!(peer.focus_handle(cx).is_rendered(window));
+        });
     }
 
     #[gpui::test]
