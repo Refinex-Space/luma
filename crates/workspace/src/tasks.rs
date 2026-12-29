@@ -15,10 +15,12 @@ use gpui::{
 };
 use language::Buffer;
 use project::{
-    Project, TaskSourceKind, WorktreeId,
+    Project, ProjectPath, TaskSourceKind, WorktreeId,
+    project_settings::ProjectSettings,
     trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent, WorktreeTrustVersion},
 };
 use remote::ConnectionState;
+use settings::Settings as _;
 use task::{
     DebugScenario, ResolvedTask, SaveStrategy, SharedTaskContext, SpawnInTerminal, TaskContext,
     TaskHook, TaskTemplate, TaskVariables, VariableName,
@@ -57,6 +59,7 @@ pub trait RunningTaskControl {
 #[derive(Clone)]
 pub struct TaskLaunch(Rc<Launch>);
 
+#[derive(Clone, PartialEq, Eq)]
 struct TaskRoot {
     id: WorktreeId,
     tree: Option<EntityId>,
@@ -69,11 +72,141 @@ struct Launch {
     store: EntityId,
     roots: Vec<TaskRoot>,
     revision: Option<(EntityId, u64)>,
+    document: Option<(TaskDocument, TaskSourceKind)>,
     revoked: Arc<AtomicBool>,
     _subscriptions: Vec<Subscription>,
     id: task::TaskId,
     label: String,
     run_id: u64,
+}
+
+/// The task picker queries a specific runnable provider. A code lens can instead
+/// originate from another server registered for the same document.
+pub fn task_source_is_current(
+    project: &Project,
+    buffer: &Buffer,
+    source: &TaskSourceKind,
+    cx: &App,
+) -> bool {
+    if let TaskSourceKind::Language { name } = source {
+        return buffer.language().is_some_and(|language| {
+            language.name().0 == *name
+                && language.context_provider().is_some()
+                && language::language_settings::LanguageSettings::for_buffer(buffer, cx)
+                    .tasks
+                    .enabled
+        });
+    }
+    let TaskSourceKind::Lsp { server, .. } = source else {
+        return true;
+    };
+    let Some(language) = buffer.language() else {
+        return false;
+    };
+    let Some(name) = language
+        .context_provider()
+        .and_then(|provider| provider.lsp_task_source())
+    else {
+        return false;
+    };
+    ProjectSettings::get_global(cx)
+        .lsp
+        .get(&name)
+        .is_none_or(|settings| settings.enable_lsp_tasks)
+        && project.language_server_id_for_name(buffer, &name, cx) == Some(*server)
+        && document_source_is_current(project, buffer, source, cx)
+}
+
+fn document_source_is_current(
+    project: &Project,
+    buffer: &Buffer,
+    source: &TaskSourceKind,
+    cx: &App,
+) -> bool {
+    let TaskSourceKind::Lsp {
+        language_name,
+        server,
+    } = source
+    else {
+        return true;
+    };
+    if buffer
+        .language()
+        .is_none_or(|language| language.name().0 != *language_name)
+    {
+        return false;
+    }
+    if !project.is_local() {
+        return project
+            .language_server_statuses(cx)
+            .any(|(id, _)| id == *server);
+    }
+    let store = project.lsp_store();
+    let store = store.read(cx);
+    store.language_server_for_id(*server).is_some()
+        && store
+            .language_server_ids_for_opened_buffer(buffer.remote_id())
+            .is_some_and(|servers| servers.contains(server))
+}
+
+#[derive(Clone)]
+pub struct TaskDocument {
+    buffer: WeakEntity<Buffer>,
+    path: Option<ProjectPath>,
+    language: Option<language::LanguageId>,
+    version: clock::Global,
+    selection: Option<CheckSelection>,
+}
+
+type CheckSelection = Rc<dyn Fn(&Entity<Buffer>, &App) -> bool>;
+
+impl TaskDocument {
+    fn capture(buffer: &Entity<Buffer>, cx: &App) -> Self {
+        let document = buffer.read(cx);
+        Self {
+            buffer: buffer.downgrade(),
+            path: document
+                .file()
+                .map(|file| ProjectPath::from_file(file.as_ref(), cx)),
+            language: document.language().map(|language| language.id()),
+            version: document.version(),
+            selection: None,
+        }
+    }
+
+    pub fn for_selection(
+        buffer: &Entity<Buffer>,
+        selected: impl Fn(&Entity<Buffer>, &App) -> bool + 'static,
+        cx: &App,
+    ) -> Self {
+        Self {
+            selection: Some(Rc::new(selected)),
+            ..Self::capture(buffer, cx)
+        }
+    }
+
+    pub fn current(&self, project: &Project, source: &TaskSourceKind, cx: &App) -> bool {
+        let Some(buffer) = self.buffer.upgrade() else {
+            return false;
+        };
+        let current = buffer.read(cx);
+        current.version() == self.version
+            && current.language().map(|language| language.id()) == self.language
+            && current
+                .file()
+                .map(|file| ProjectPath::from_file(file.as_ref(), cx))
+                == self.path
+            && current
+                .file()
+                .is_none_or(|file| !file.is_private() && !file.disk_state().is_deleted())
+            && project.buffer_for_id(current.remote_id(), cx).as_ref() == Some(&buffer)
+            && match &self.selection {
+                Some(selected) => {
+                    selected(&buffer, cx) && task_source_is_current(project, current, source, cx)
+                }
+                None => document_source_is_current(project, current, source, cx),
+            }
+    }
 }
 
 struct ActiveRun {
@@ -94,6 +227,67 @@ fn configuration_revision(project: &Project, cx: &App) -> Option<(EntityId, u64)
         inventory.entity_id(),
         inventory.read(cx).configuration_revision(),
     ))
+}
+
+impl TaskRoot {
+    fn capture(project: &Project, id: WorktreeId, cx: &App) -> Self {
+        Self {
+            id,
+            tree: project.worktree_for_id(id, cx).map(|tree| tree.entity_id()),
+            access: TrustedWorktrees::try_get_global(cx).and_then(|trust| {
+                trust
+                    .read(cx)
+                    .worktree_trust_version(&project.worktree_store(), id, cx)
+            }),
+        }
+    }
+}
+
+/// A chooser can outlive both the settings it lists and a revoked trust grant.
+#[derive(Clone)]
+pub struct TaskSourceSnapshot {
+    store: EntityId,
+    revision: Option<(EntityId, u64)>,
+    roots: Vec<TaskRoot>,
+}
+
+impl TaskSourceSnapshot {
+    pub fn capture(project: &Project, cx: &App) -> Self {
+        Self {
+            store: project.worktree_store().entity_id(),
+            revision: configuration_revision(project, cx),
+            roots: project
+                .visible_worktrees(cx)
+                .map(|tree| TaskRoot::capture(project, tree.read(cx).id(), cx))
+                .collect(),
+        }
+    }
+
+    pub fn current(&self, project: &Project, tree: Option<WorktreeId>, cx: &App) -> bool {
+        if self.store != project.worktree_store().entity_id()
+            || project.is_read_only(cx)
+            || project.is_via_collab()
+            || project.is_shared()
+            || self.revision != configuration_revision(project, cx)
+        {
+            return false;
+        }
+        let current_root = |tree| {
+            let current = TaskRoot::capture(project, tree, cx);
+            project
+                .worktree_for_id(tree, cx)
+                .is_some_and(|tree| tree.read(cx).is_visible())
+                && self.roots.contains(&current)
+                && (!project.is_local() || current.access.is_some())
+        };
+        match tree {
+            Some(tree) => current_root(tree),
+            None => {
+                self.roots.len() == project.visible_worktrees(cx).count()
+                    && self.roots.iter().all(|root| current_root(root.id))
+            }
+        }
+    }
 }
 
 impl TaskLaunch {
@@ -136,7 +330,7 @@ impl TaskLaunch {
         workspace: &Workspace,
         source: &TaskSourceKind,
         task: &ResolvedTask,
-        origin: Option<WorktreeId>,
+        origin: Option<TaskDocument>,
         cx: &mut Context<Workspace>,
     ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -145,7 +339,11 @@ impl TaskLaunch {
         let mut ids = HashSet::default();
         // The caret can be in a neighboring excerpt. The invoked source is
         // authoritative even for a task with no explicit working directory.
-        ids.extend(origin);
+        ids.extend(
+            origin
+                .as_ref()
+                .and_then(|origin| origin.path.as_ref().map(|path| path.worktree_id)),
+        );
         if let TaskSourceKind::Worktree { id, .. } = source {
             ids.insert(*id);
         }
@@ -167,21 +365,29 @@ impl TaskLaunch {
         if ids.is_empty() {
             ids.extend(current.visible_worktrees(cx).map(|tree| tree.read(cx).id()));
         }
-        let trust = TrustedWorktrees::try_get_global(cx);
         let roots = ids
             .iter()
             .copied()
-            .map(|id| TaskRoot {
-                id,
-                tree: current.worktree_for_id(id, cx).map(|tree| tree.entity_id()),
-                access: trust.as_ref().and_then(|trust| {
-                    trust
-                        .read(cx)
-                        .worktree_trust_version(&current.worktree_store(), id, cx)
-                }),
-            })
+            .map(|id| TaskRoot::capture(current, id, cx))
             .collect();
         let revision = configuration_revision(current, cx);
+        let document = if origin
+            .as_ref()
+            .is_some_and(|document| document.selection.is_some())
+            || matches!(
+                source,
+                TaskSourceKind::Lsp { .. } | TaskSourceKind::Language { .. }
+            ) {
+            origin
+                .or_else(|| {
+                    let buffer =
+                        current.get_open_buffer(&workspace.active_project_path(cx)?, cx)?;
+                    Some(TaskDocument::capture(&buffer, cx))
+                })
+                .map(|document| (document, source.clone()))
+        } else {
+            None
+        };
         let store = current.worktree_store().entity_id();
         let revoked = Arc::new(AtomicBool::new(false));
         let mut subscriptions = Vec::new();
@@ -226,6 +432,7 @@ impl TaskLaunch {
             store,
             roots,
             revision,
+            document,
             revoked,
             _subscriptions: subscriptions,
             id: task.id.clone(),
@@ -271,7 +478,13 @@ impl TaskLaunch {
 
     /// Recheck after a deferred terminal allocation as well as after saving.
     pub fn permits(&self, project: &Project, cx: &mut App) -> bool {
-        self.authorized(project, cx) && self.0.revision == configuration_revision(project, cx)
+        self.authorized(project, cx)
+            && self.0.revision == configuration_revision(project, cx)
+            && self
+                .0
+                .document
+                .as_ref()
+                .is_none_or(|(document, source)| document.current(project, source, cx))
     }
 
     pub fn started(&self, control: impl RunningTaskControl + 'static, cx: &mut App) {
@@ -314,11 +527,21 @@ fn current_template(
     project: &Project,
     source: &TaskSourceKind,
     task: &ResolvedTask,
+    launch: &TaskLaunch,
     cx: &App,
 ) -> Task<bool> {
     let tree = match source {
         TaskSourceKind::Worktree { id, .. } => Some(*id),
         TaskSourceKind::AbsPath { .. } => None,
+        TaskSourceKind::Lsp { .. } => {
+            return Task::ready(
+                launch
+                    .0
+                    .document
+                    .as_ref()
+                    .is_some_and(|(document, _)| document.current(project, source, cx)),
+            );
+        }
         _ => return Task::ready(true),
     };
     let Some(inventory) = project.task_store().read(cx).task_inventory() else {
@@ -537,13 +760,33 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let origin = buffer.read(cx).file().map(|file| file.worktree_id(cx));
         self.schedule_resolved_task_internal(
             source,
             task,
             false,
-            origin,
+            Some(TaskDocument::capture(buffer, cx)),
             Some(Box::new(on_complete)),
+            window,
+            cx,
+        );
+    }
+
+    /// Keep the originating selection valid while saving and preparing the terminal.
+    pub fn schedule_selected_task(
+        &mut self,
+        document: TaskDocument,
+        source: TaskSourceKind,
+        task: ResolvedTask,
+        omit_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.schedule_resolved_task_internal(
+            source,
+            task,
+            omit_history,
+            Some(document),
+            None,
             window,
             cx,
         );
@@ -554,7 +797,7 @@ impl Workspace {
         task_source_kind: TaskSourceKind,
         resolved_task: ResolvedTask,
         omit_history: bool,
-        origin: Option<WorktreeId>,
+        origin: Option<TaskDocument>,
         on_complete: Option<TaskCompletionHandler>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
@@ -571,9 +814,18 @@ impl Workspace {
             }
             return;
         }
+        let requires_active_item = resolved_task.resolved.save == SaveStrategy::Current
+            || origin
+                .as_ref()
+                .is_some_and(|document| document.selection.is_some());
         let launch = TaskLaunch::new(self, &task_source_kind, &resolved_task, origin, cx);
-        let template =
-            current_template(self.project.read(cx), &task_source_kind, &resolved_task, cx);
+        let template = current_template(
+            self.project.read(cx),
+            &task_source_kind,
+            &resolved_task,
+            &launch,
+            cx,
+        );
         let save = resolved_task.resolved.save;
         let item = self.active_item(cx).map(|item| item.item_id());
         let task = cx.spawn_in(window, async move |workspace, cx| {
@@ -583,7 +835,7 @@ impl Workspace {
                     let allowed = exists
                         && workspace.owns_window_chrome()
                         && workspace.can_schedule_tasks(cx)
-                        && (save != SaveStrategy::Current
+                        && (!requires_active_item
                             || item == workspace.active_item(cx).map(|item| item.item_id()))
                         && workspace
                             .project
@@ -947,6 +1199,163 @@ mod tests {
             .workspace
             .read_with(cx, |workspace, cx| workspace.running_task(cx))
             .expect("live task")
+    }
+
+    #[gpui::test]
+    async fn task_run_language_provider_must_still_own_the_document(cx: &mut TestAppContext) {
+        let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        let provider = ControlledProvider::default();
+        let project = fixture.workspace.update(cx, |workspace, _| {
+            workspace.set_terminal_provider(provider.clone());
+            workspace.project().clone()
+        });
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer("/root/file.txt", cx)
+            })
+            .await
+            .expect("document");
+        let language = || {
+            Arc::new(
+                language::Language::new(
+                    language::LanguageConfig {
+                        name: "Test Tasks".into(),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .with_context_provider(Some(Arc::new(
+                    project::task_inventory::ContextProviderWithTasks::new(task::TaskTemplates(
+                        vec![fixture.task.original_task().clone()],
+                    )),
+                ))),
+            )
+        };
+        buffer.update(cx, |buffer, cx| buffer.set_language(Some(language()), cx));
+        for replace in [true, false] {
+            fixture.workspace.update_in(cx, |workspace, window, cx| {
+                workspace.schedule_buffer_task(
+                    &buffer,
+                    TaskSourceKind::Language {
+                        name: "Test Tasks".into(),
+                    },
+                    fixture.task.clone(),
+                    |_, _| {},
+                    window,
+                    cx,
+                );
+                if replace {
+                    buffer.update(cx, |buffer, cx| buffer.set_language(Some(language()), cx));
+                }
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                provider.0.borrow().len(),
+                usize::from(!replace),
+                "provider replaced={replace}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn task_run_rejects_a_replaced_language_server_and_an_edited_document(
+        cx: &mut TestAppContext,
+    ) {
+        use futures::StreamExt as _;
+        use language::{
+            ContextProvider, FakeLspAdapter, Language, LanguageConfig, LanguageMatcher,
+        };
+        use lsp::LanguageServerName;
+
+        struct TestTasks;
+        impl ContextProvider for TestTasks {
+            fn lsp_task_source(&self) -> Option<LanguageServerName> {
+                Some(LanguageServerName::new_static("fake-tasks"))
+            }
+        }
+        let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        let provider = ControlledProvider::default();
+        let project = fixture.workspace.update(cx, |workspace, _| {
+            workspace.set_terminal_provider(provider.clone());
+            workspace.project().clone()
+        });
+        let mut servers = project.read_with(cx, |project, _| {
+            project.languages().add(Arc::new(
+                Language::new(
+                    LanguageConfig {
+                        name: "Test Tasks".into(),
+                        matcher: Arc::new(LanguageMatcher {
+                            path_suffixes: vec!["txt".into()],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .with_context_provider(Some(Arc::new(TestTasks))),
+            ));
+            project.languages().register_fake_lsp(
+                "Test Tasks",
+                FakeLspAdapter {
+                    name: "fake-tasks",
+                    ..Default::default()
+                },
+            )
+        });
+        let (buffer, _registration) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp("/root/file.txt", cx)
+            })
+            .await
+            .expect("task document");
+        let _first = servers.next().await.expect("first fake server");
+        cx.run_until_parked();
+        let current_source = |cx: &mut gpui::VisualTestContext| {
+            project.read_with(cx, |project, cx| TaskSourceKind::Lsp {
+                language_name: "Test Tasks".into(),
+                server: project
+                    .language_server_id_for_name(
+                        buffer.read(cx),
+                        &TestTasks.lsp_task_source().expect("source"),
+                        cx,
+                    )
+                    .expect("registered server"),
+            })
+        };
+        let first = current_source(cx);
+        project.update(cx, |project, cx| {
+            project.restart_language_servers_for_buffers(
+                vec![buffer.clone()],
+                Default::default(),
+                cx,
+            );
+        });
+        let _second = servers.next().await.expect("second fake server");
+        cx.run_until_parked();
+        let second = current_source(cx);
+        assert_ne!(first, second);
+        let schedule = |source, edit, cx: &mut gpui::VisualTestContext| {
+            fixture.workspace.update_in(cx, |workspace, window, cx| {
+                workspace.schedule_buffer_task(
+                    &buffer,
+                    source,
+                    fixture.task.clone(),
+                    |_, _| {},
+                    window,
+                    cx,
+                );
+                if edit {
+                    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "changed")], None, cx));
+                }
+            });
+            cx.run_until_parked();
+        };
+        schedule(first, false, cx);
+        assert!(provider.0.borrow().is_empty(), "previous server");
+        schedule(second.clone(), true, cx);
+        assert!(provider.0.borrow().is_empty(), "previous document");
+        schedule(second, false, cx);
+        assert_eq!(provider.0.borrow().len(), 1, "current server and document");
     }
 
     #[gpui::test]

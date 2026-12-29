@@ -1333,18 +1333,18 @@ impl<'a> KeybindUpdateTarget<'a> {
     }
 }
 
+/// GPUI uses lower metadata indices for higher-priority bindings when applying
+/// a suppression. The keymap editor uses the same order to show conflicts.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum KeybindSource {
     User,
     Vim,
-    Base,
     #[default]
     Default,
     Unknown,
 }
 
 impl KeybindSource {
-    const BASE: KeyBindingMetaIndex = KeyBindingMetaIndex(KeybindSource::Base as u32);
     const DEFAULT: KeyBindingMetaIndex = KeyBindingMetaIndex(KeybindSource::Default as u32);
     const VIM: KeyBindingMetaIndex = KeyBindingMetaIndex(KeybindSource::Vim as u32);
     const USER: KeyBindingMetaIndex = KeyBindingMetaIndex(KeybindSource::User as u32);
@@ -1353,7 +1353,6 @@ impl KeybindSource {
         match self {
             KeybindSource::User => "User",
             KeybindSource::Default => "Default",
-            KeybindSource::Base => "Base",
             KeybindSource::Vim => "Vim",
             KeybindSource::Unknown => "Unknown",
         }
@@ -1363,7 +1362,6 @@ impl KeybindSource {
         match self {
             KeybindSource::User => Self::USER,
             KeybindSource::Default => Self::DEFAULT,
-            KeybindSource::Base => Self::BASE,
             KeybindSource::Vim => Self::VIM,
             KeybindSource::Unknown => KeyBindingMetaIndex(*self as u32),
         }
@@ -1372,7 +1370,6 @@ impl KeybindSource {
     pub fn from_meta(index: KeyBindingMetaIndex) -> Self {
         match index {
             Self::USER => KeybindSource::User,
-            Self::BASE => KeybindSource::Base,
             Self::DEFAULT => KeybindSource::Default,
             Self::VIM => KeybindSource::Vim,
             _ => KeybindSource::Unknown,
@@ -1513,11 +1510,86 @@ mod tests {
     use unindent::Unindent;
 
     use crate::{
-        KeybindSource, KeymapFile,
+        KeybindSource, KeymapFile, KeymapFileLoadResult,
         keymap_file::{KeybindUpdateOperation, KeybindUpdateTarget},
     };
 
     gpui::actions!(test_keymap_file, [StringAction, InputAction]);
+
+    #[test]
+    fn keymap_sources_keep_user_and_modal_precedence() {
+        for (source, name) in [
+            (KeybindSource::User, "User"),
+            (KeybindSource::Vim, "Vim"),
+            (KeybindSource::Default, "Default"),
+            (KeybindSource::Unknown, "Unknown"),
+        ] {
+            assert_eq!(source.name(), name);
+            assert_eq!(KeybindSource::from_meta(source.meta()), source);
+        }
+        assert!(KeybindSource::User.meta().0 < KeybindSource::Vim.meta().0);
+        assert!(KeybindSource::Vim.meta().0 < KeybindSource::Default.meta().0);
+        assert_eq!(
+            KeybindSource::from_meta(gpui::KeyBindingMetaIndex(u32::MAX)),
+            KeybindSource::Unknown
+        );
+    }
+
+    #[gpui::test]
+    fn keymap_retired_action_keeps_personal_bindings_and_suppressions(cx: &mut App) {
+        let KeymapFileLoadResult::SomeFailedToLoad {
+            mut key_bindings,
+            error_message,
+        } = KeymapFile::load(
+            r#"[{
+                "unbind": { "ctrl-a": "test_keymap_file::StringAction" },
+                "bindings": {
+                    "ctrl-b": "test_keymap_file::InputAction",
+                    "ctrl-d": "zed::ToggleBaseKeymapSelector",
+                    "ctrl-c": null
+                }
+            }]"#,
+            cx,
+        )
+        else {
+            panic!("the retired action should be the only invalid entry");
+        };
+        assert!(error_message.0.contains("zed::ToggleBaseKeymapSelector"));
+        assert_eq!(key_bindings.len(), 3);
+        for binding in &mut key_bindings {
+            binding.set_meta(KeybindSource::User.meta());
+        }
+
+        let defaults = ["ctrl-a", "ctrl-b", "ctrl-c", "ctrl-d"]
+            .into_iter()
+            .map(|key| {
+                gpui::KeyBinding::new(key, StringAction, None)
+                    .with_meta(KeybindSource::Default.meta())
+            })
+            .collect();
+        let mut keymap = gpui::Keymap::new(defaults);
+        keymap.add_bindings(key_bindings);
+        for (key, expected) in [
+            ("ctrl-a", None),
+            ("ctrl-b", Some((InputAction.name(), KeybindSource::User))),
+            ("ctrl-c", None),
+            (
+                "ctrl-d",
+                Some((StringAction.name(), KeybindSource::Default)),
+            ),
+        ] {
+            let (matches, pending) = keymap.bindings_for_input(&parse_keystrokes(key), &[]);
+            assert!(!pending, "{key}");
+            assert_eq!(
+                matches.first().map(|binding| (
+                    binding.action().name(),
+                    binding.meta().map(KeybindSource::from_meta)
+                )),
+                expected.map(|(name, source)| (name, Some(source))),
+                "{key}"
+            );
+        }
+    }
 
     #[test]
     fn can_deserialize_keymap_with_trailing_comma() {
@@ -1943,7 +2015,7 @@ mod tests {
                     context: None,
                     action_arguments: Some(r#"{"foo": "bar"}"#),
                 },
-                target_keybind_source: KeybindSource::Base,
+                target_keybind_source: KeybindSource::Default,
             },
             r#"[
                 {
@@ -1994,7 +2066,7 @@ mod tests {
                     context: None,
                     action_arguments: None,
                 },
-                target_keybind_source: KeybindSource::Base,
+                target_keybind_source: KeybindSource::Vim,
             },
             r#"[
                 {

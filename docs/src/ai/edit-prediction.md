@@ -19,7 +19,7 @@ For privacy and training data details, see
 To use Zeta, [sign in to Zed services](../authentication.md#zed-services).
 Once signed in, predictions appear as you type.
 
-You can confirm that Zeta is properly configured by opening the [Settings Editor](zed://settings/edit_predictions.providers) (`Cmd+,` on macOS or `Ctrl+,` on Linux/Windows) and searching for `edit_predictions`. The `provider` field should be set to `Zed AI`.
+You can confirm that Zeta is properly configured by opening the [Settings Editor](zed://settings/edit_predictions.providers) ({#kb zed::OpenSettings}) and searching for `edit_predictions`. The `provider` field should be set to `Zed AI`.
 
 Or verify this in your settings.json:
 
@@ -62,7 +62,7 @@ Or directly via the UI through the status bar menu:
 
 On all platforms, you can accept edit predictions with `alt-tab`. On Linux and Windows, `alt-tab` is often used by the system for switching windows, so `alt-l` is also bound as a default key binding for edit predictions on those platforms.
 
-In `eager` mode, you can also use the `tab` key to accept edit predictions, unless the completion menu is open, in which case `tab` accepts LSP completions. To use `tab` to insert whitespace, you need to dismiss the prediction with {#kb editor::Cancel} before hitting `tab`.
+In `eager` mode, press {#kb editor::AcceptEditPrediction} to accept the prediction when the completion menu is closed. With the menu open, {#kb editor::ConfirmCompletion} accepts the selected completion and {#kb editor::ConfirmCompletionReplace} replaces the rest of the word. To insert whitespace, dismiss the prediction with {#kb editor::Cancel} first.
 
 {#action editor::AcceptNextWordEditPrediction} ({#kb editor::AcceptNextWordEditPrediction}) can be used to accept the current edit prediction up to the next word boundary.
 {#action editor::AcceptNextLineEditPrediction} ({#kb editor::AcceptNextLineEditPrediction}) can be used to accept the current edit prediction up to the new line boundary.
@@ -71,9 +71,7 @@ In `eager` mode, you can also use the `tab` key to accept edit predictions, unle
 
 ### Keybinding Example: Always Use Tab
 
-To always use `tab` for accepting edit predictions, regardless of whether the LSP completions menu is open, you can add the following to your keymap:
-
-Open the [keymap editor](../key-bindings.md) with {#action zed::OpenKeymap} ({#kb zed::OpenKeymap}), search for `AcceptEditPrediction`, right click on the binding for `tab` and hit `edit`. Then change the context the binding is active in to just `Editor && edit_prediction` and save it.
+To give edit predictions priority over the completion menu, run {#action zed::OpenKeymap} to open the [Keymap Editor](../key-bindings.md#keymap-editor). Search for `AcceptEditPrediction`, right-click the `tab` binding, and choose **Edit**. Set the context to `Editor && edit_prediction` and choose **Save**.
 
 Alternatively, you can put the following in your `keymap.json`:
 
@@ -88,13 +86,11 @@ Alternatively, you can put the following in your `keymap.json`:
 ]
 ```
 
-After that, {#kb editor::ComposeCompletion} remains available for accepting LSP completions.
+You can still accept a language server completion with {#kb editor::ConfirmCompletion}.
 
 ### Keybinding Example: Always Use Alt-Tab
 
-To stop using `tab` for accepting edit predictions and always use `alt-tab` instead, unbind the default `tab` binding in the eager edit prediction context:
-
-Open the keymap editor with {#action zed::OpenKeymap} ({#kb zed::OpenKeymap}), search for `AcceptEditPrediction`, right click on the binding for `tab` and delete it.
+Run {#action zed::OpenKeymap} and search for `AcceptEditPrediction`. Right-click the `tab` binding for eager predictions and choose **Delete**. This disables that binding while keeping `alt-tab`.
 
 Alternatively, you can put the following in your `keymap.json`:
 
@@ -113,9 +109,7 @@ After that, `alt-tab` remains available for accepting edit predictions, and on L
 
 ### Keybinding Example: Rebind Both Tab and Alt-Tab
 
-To move both default accept bindings to something else, unbind them and add your replacement:
-
-Open the keymap editor with {#action zed::OpenKeymap} ({#kb zed::OpenKeymap}), search for `AcceptEditPrediction`, right click on the binding for `tab` and delete it. Then right click on the binding for `alt-tab`, select "Edit", and record your desired keystrokes before saving.
+Run {#action zed::OpenKeymap} and search for `AcceptEditPrediction`. Right-click the `tab` binding and choose **Delete**. Edit the `alt-tab` binding, record your preferred shortcut, and choose **Save**.
 
 Alternatively, you can put the following in your `keymap.json`:
 
@@ -299,7 +293,7 @@ After adding your API key, Mercury Coder will appear in the provider dropdown in
 
 To use Mistral's Codestral as your provider:
 
-1. Open the Settings Editor (`Cmd+,` on macOS, `Ctrl+,` on Linux/Windows)
+1. Open the Settings Editor with {#kb zed::OpenSettings}
 2. Search for "Edit Predictions" and click **Configure Providers**
 3. Find the Codestral section and enter your API key from the
    [Codestral dashboard](https://console.mistral.ai/codestral)

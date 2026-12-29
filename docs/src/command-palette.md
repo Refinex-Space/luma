@@ -1,14 +1,16 @@
 ---
-title: Command Palette - Zed
-description: Access any Zed action from the command palette. Fuzzy search commands, key bindings, and editor actions.
+title: Command Palette - Luma
+description: Search available commands in Luma, run them, or assign a keyboard shortcut.
 ---
 
 # Command Palette
 
-The Command Palette is the main way to access actions in Zed. Its keybinding is one of the first shortcuts to learn: {#kb command_palette::Toggle}.
+Choose **Help → Find Action** ({#kb search::FindAction}) and run {#action command_palette::Toggle}. In the Command Palette, type part of a command name, select a result, and press `Enter` to run it.
 
 ![The opened Command Palette](https://zed.dev/img/features/command-palette.jpg)
 
-To try it, open the Command Palette and type `new file`. The command list should narrow to {#action workspace::NewFile}. Press Return to create a new buffer.
+For example, search for `new file` and run {#action workspace::NewFile} to create an untitled file.
 
-Any time you see instructions that include commands of the form `zed: ...` or `editor: ...` and so on, it means you need to execute them in the Command Palette.
+To [assign a shortcut](./key-bindings.md#keymap-editor) to the selected command, choose **Add Keybinding…** or **Change Keybinding…**. You can assign a key to the palette itself with {#action command_palette::Toggle} in the Keymap Editor.
+
+You can also run commands directly from the **Actions** tab of [Search Everywhere](./finding-navigating.md#search-everywhere). **Find Action** opens that tab.

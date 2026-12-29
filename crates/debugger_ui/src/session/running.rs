@@ -39,7 +39,7 @@ use language::Buffer;
 use loaded_source_list::LoadedSourceList;
 use module_list::ModuleList;
 use project::{
-    DebugScenarioContext, Project, WorktreeId,
+    DebugScenarioContext, Project,
     debugger::session::{
         self, Session, SessionEndReason, SessionEvent, SessionStateEvent, ThreadId, ThreadStatus,
     },
@@ -1128,13 +1128,14 @@ impl RunningState {
         scenario: DebugScenario,
         task_context: SharedTaskContext,
         buffer: Option<Entity<Buffer>>,
-        worktree_id: Option<WorktreeId>,
+        launch: crate::debugger_panel::DebugLaunch,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<DebugTaskDefinition>> {
         let Some(workspace) = self.workspace.upgrade() else {
             return Task::ready(Err(anyhow!("no workspace")));
         };
+        let worktree_id = Some(launch.tree);
         if scenario.adapter.as_ref() == dap::JAVA_JDT {
             // Java has no shell, locator or dynamic command expansion. A saved
             // selection is resolved anew by the current JDT import on every run.
@@ -1289,8 +1290,13 @@ impl RunningState {
 
                 let terminal = project
                     .update(cx, |project, cx| {
-                        project.create_terminal_task(
+                        project.create_guarded_terminal_task(
                             task_with_shell.clone(),
+                            Arc::default(),
+                            move |project, cx| {
+                                anyhow::ensure!(launch.current(project, cx), "Task configuration or workspace access changed");
+                                Ok(())
+                            },
                             cx,
                         )
                     }).await?;

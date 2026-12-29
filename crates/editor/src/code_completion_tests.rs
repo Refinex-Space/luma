@@ -632,6 +632,87 @@ fn displayed_java_completions(
 }
 
 #[gpui::test]
+async fn smart_completion_uses_expected_type_and_restores_the_ordinary_list(
+    cx: &mut TestAppContext,
+) {
+    use crate::actions::{ConfirmCompletion, ShowCompletions, Undo};
+    let mut cx = java_completion_editor(cx, true).await;
+    cx.set_state("class Example { String value() { return getˇ; } }");
+    cx.update(|_, cx| {
+        let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+            settings::DEFAULT_KEYMAP_PATH,
+            cx,
+        )
+        .expect("native shortcuts");
+        cx.bind_keys(bindings);
+    });
+    cx.lsp
+        .set_request_handler::<lsp::request::Completion, _, _>(|_, _| async {
+            let items = [
+                ("getCount", "int", true),
+                ("getTitle", "String", false),
+                ("getNone", "void", false),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (label, ty, preselect))| CompletionItem {
+                kind: Some(CompletionItemKind::METHOD),
+                label: label.into(),
+                detail: Some(format!("Example.{label}() : {ty}")),
+                label_details: Some(lsp::CompletionItemLabelDetails {
+                    detail: Some("()".into()),
+                    description: Some(ty.into()),
+                }),
+                sort_text: Some(index.to_string()),
+                preselect: Some(preselect),
+                insert_text: Some(format!("{label}()")),
+                ..Default::default()
+            })
+            .collect();
+            Ok(Some(lsp::CompletionResponse::Array(items)))
+        });
+    cx.lsp
+        .set_request_handler::<lsp::request::ResolveCompletionItem, _, _>(|item, _| async move {
+            Ok(item)
+        });
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor
+            .buffer()
+            .update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
+        editor.show_completions(&ShowCompletions, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(displayed_java_completions(&mut cx).len(), 3);
+    cx.simulate_keystrokes("ctrl-shift-space");
+    cx.run_until_parked();
+    let smart = displayed_java_completions(&mut cx);
+    assert_eq!(
+        smart
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect::<Vec<_>>(),
+        ["getTitle"]
+    );
+    cx.update_editor(|editor, window, cx| editor.show_completions(&ShowCompletions, window, cx));
+    cx.run_until_parked();
+    assert_eq!(displayed_java_completions(&mut cx).len(), 3);
+    cx.simulate_keystrokes("ctrl-shift-space");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+    })
+    .expect("completion")
+    .await
+    .expect("apply");
+    cx.run_until_parked();
+    cx.assert_editor_state("class Example { String value() { return getTitle()ˇ; } }");
+    cx.dispatch_action(Undo);
+    cx.run_until_parked();
+    cx.assert_editor_state("class Example { String value() { return getˇ; } }");
+}
+
+#[gpui::test]
 async fn java_completion_resolved_import_is_undone_with_the_insertion(cx: &mut TestAppContext) {
     use crate::actions::{ConfirmCompletion, ShowCompletions, Undo};
     let mut cx = java_completion_editor(cx, false).await;

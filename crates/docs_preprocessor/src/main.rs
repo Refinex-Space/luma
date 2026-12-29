@@ -28,44 +28,7 @@ static KEYMAP_WINDOWS: LazyLock<KeymapFile> = LazyLock::new(|| {
     load_keymap("keymaps/default-windows.json").expect("Failed to load Windows keymap")
 });
 
-static KEYMAP_JETBRAINS_MACOS: LazyLock<KeymapFile> = LazyLock::new(|| {
-    load_keymap("keymaps/macos/jetbrains.json").expect("Failed to load JetBrains macOS keymap")
-});
-
-static KEYMAP_JETBRAINS_LINUX: LazyLock<KeymapFile> = LazyLock::new(|| {
-    load_keymap("keymaps/linux/jetbrains.json").expect("Failed to load JetBrains Linux keymap")
-});
-
 static ALL_ACTIONS: LazyLock<ActionManifest> = LazyLock::new(load_all_actions);
-
-#[derive(Clone, Copy)]
-#[allow(dead_code)]
-enum Os {
-    MacOs,
-    Linux,
-    Windows,
-}
-
-#[derive(Clone, Copy)]
-enum KeymapOverlay {
-    JetBrains,
-}
-
-impl KeymapOverlay {
-    fn parse(name: &str) -> Option<Self> {
-        match name {
-            "jetbrains" => Some(Self::JetBrains),
-            _ => None,
-        }
-    }
-
-    fn keymap(self, os: Os) -> &'static KeymapFile {
-        match (self, os) {
-            (Self::JetBrains, Os::MacOs) => &KEYMAP_JETBRAINS_MACOS,
-            (Self::JetBrains, Os::Linux | Os::Windows) => &KEYMAP_JETBRAINS_LINUX,
-        }
-    }
-}
 
 const FRONT_MATTER_COMMENT: &str = "<!-- ZED_META {} -->";
 
@@ -106,9 +69,6 @@ enum PreprocessorError {
         line: usize,
         snippet: String,
         error: String,
-    },
-    UnknownKeymapOverlay {
-        overlay_name: String,
     },
 }
 
@@ -169,13 +129,6 @@ impl std::fmt::Display for PreprocessorError {
                     line,
                     error,
                     snippet
-                )
-            }
-            PreprocessorError::UnknownKeymapOverlay { overlay_name } => {
-                write!(
-                    f,
-                    "Unknown keymap overlay: '{}'. Supported overlays: jetbrains",
-                    overlay_name
                 )
             }
         }
@@ -253,18 +206,67 @@ fn template_big_table_of_actions(book: &mut Book) {
     });
 }
 
-fn format_binding(binding: String) -> String {
-    binding.replace("\\", "\\\\")
+fn format_binding(binding: &str) -> String {
+    let mut result = String::new();
+    let mut start_of_key = true;
+    for character in binding.trim().chars() {
+        // The last dash in `ctrl--` is the key itself.
+        if character == '-' && !start_of_key {
+            result.push('+');
+            start_of_key = true;
+            continue;
+        }
+        // mdBook parses Markdown tables and inline syntax before rendering HTML.
+        // Keep punctuation keys literal in both the attributes and visible text.
+        if matches!(
+            character,
+            '&' | '<' | '>' | '"' | '\'' | '|' | '\\' | '`' | '*' | '_' | '[' | ']' | '~'
+        ) {
+            result.push_str("&#");
+            result.push_str(&u32::from(character).to_string());
+            result.push(';');
+        } else if start_of_key {
+            result.push(character.to_ascii_uppercase());
+        } else {
+            result.push(character);
+        }
+        start_of_key = character.is_whitespace();
+    }
+    result
+}
+
+fn keybinding_markup(macos: Option<&str>, windows: Option<&str>, linux: Option<&str>) -> String {
+    const UNBOUND: &str = "No default binding";
+    let [macos, windows, linux] =
+        [macos, windows, linux].map(|key| format_binding(key.unwrap_or_default()));
+    if macos == windows && windows == linux {
+        return if macos.is_empty() {
+            UNBOUND.to_owned()
+        } else {
+            format!(r#"<kbd class="keybinding">{macos}</kbd>"#)
+        };
+    }
+
+    // Keep every platform readable in static HTML and exported Markdown.
+    let [mac_label, windows_label, linux_label] = [&macos, &windows, &linux].map(|key| {
+        if key.is_empty() {
+            UNBOUND
+        } else {
+            key.as_str()
+        }
+    });
+    format!(
+        r#"<kbd class="keybinding" data-macos="{macos}" data-windows="{windows}" data-linux="{linux}">macOS {mac_label} · Windows {windows_label} · Linux {linux_label}</kbd>"#
+    )
 }
 
 fn template_and_validate_keybindings(book: &mut Book, errors: &mut HashSet<PreprocessorError>) {
-    let regex = Regex::new(r"(?s)\{#kb(?::(\w+))?\s+(.*?)\}").unwrap();
+    let regex = Regex::new(r"\{#kb\s+([^{}]+)\}").expect("valid keybinding macro");
 
     for_each_chapter_mut(book, |chapter| {
         chapter.content = regex
             .replace_all(&chapter.content, |caps: &regex::Captures| {
-                let overlay_name = caps.get(1).map(|m| m.as_str());
-                let action = caps[2].trim();
+                let action = caps[1].trim();
 
                 if is_missing_action(action) {
                     errors.insert(PreprocessorError::new_for_not_found_action(
@@ -273,33 +275,11 @@ fn template_and_validate_keybindings(book: &mut Book, errors: &mut HashSet<Prepr
                     return String::new();
                 }
 
-                let overlay = if let Some(name) = overlay_name {
-                    let Some(overlay) = KeymapOverlay::parse(name) else {
-                        errors.insert(PreprocessorError::UnknownKeymapOverlay {
-                            overlay_name: name.to_string(),
-                        });
-                        return String::new();
-                    };
-                    Some(overlay)
-                } else {
-                    None
-                };
-
-                let macos_binding =
-                    find_binding_with_overlay(Os::MacOs, action, overlay)
-                        .unwrap_or_default();
-                let linux_binding =
-                    find_binding_with_overlay(Os::Linux, action, overlay)
-                        .unwrap_or_default();
-
-                if macos_binding.is_empty() && linux_binding.is_empty() {
-                    return "<div>No default binding</div>".to_string();
-                }
-
-                let formatted_macos_binding = format_binding(macos_binding);
-                let formatted_linux_binding = format_binding(linux_binding);
-
-                format!("<kbd class=\"keybinding\">{formatted_macos_binding}&#124;{formatted_linux_binding}</kbd>")
+                keybinding_markup(
+                    find_binding_in_keymap(&KEYMAP_MACOS, action).as_deref(),
+                    find_binding_in_keymap(&KEYMAP_WINDOWS, action).as_deref(),
+                    find_binding_in_keymap(&KEYMAP_LINUX, action).as_deref(),
+                )
             })
             .into_owned()
     });
@@ -364,25 +344,6 @@ fn find_binding_in_keymap(keymap: &KeymapFile, action: &str) -> Option<String> {
 
     // Look for parameterized match
     find(&|a| name_for_action(a.to_string()) == action)
-}
-
-fn find_binding(os: Os, action: &str) -> Option<String> {
-    let keymap = match os {
-        Os::MacOs => &KEYMAP_MACOS,
-        Os::Linux => &KEYMAP_LINUX,
-        Os::Windows => &KEYMAP_WINDOWS,
-    };
-    find_binding_in_keymap(keymap, action)
-}
-
-fn find_binding_with_overlay(
-    os: Os,
-    action: &str,
-    overlay: Option<KeymapOverlay>,
-) -> Option<String> {
-    overlay
-        .and_then(|overlay| find_binding_in_keymap(overlay.keymap(os), action))
-        .or_else(|| find_binding(os, action))
 }
 
 fn template_and_validate_json_snippets(

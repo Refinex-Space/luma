@@ -25,8 +25,7 @@ the switcher is closed.
 
 ## Opening the Tab Switcher
 
-The Tab Switcher can also be opened with either {#action tab_switcher::Toggle} ({#kb tab_switcher::Toggle})
-or {#action tab_switcher::ToggleAll} ({#kb tab_switcher::ToggleAll}).
+Run {#action tab_switcher::Toggle} to see tabs in the current pane. To include tabs in all panes, run {#action tab_switcher::ToggleAll}.
 
 While the Tab Switcher is open, you can:
 

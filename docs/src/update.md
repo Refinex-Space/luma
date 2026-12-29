@@ -9,7 +9,7 @@ Open [Luma Releases](https://github.com/Refinex-Space/luma/releases) to check pu
 
 ## How to check your current version
 
-Open the command palette with {#kb command_palette::Toggle} and run {#action zed::About}. Compare the version and commit with the release you want to use.
+Press {#kb search::FindAction} and run {#action zed::About}. Compare the version and commit with the release you want to use.
 
 ## Auto-updates
 

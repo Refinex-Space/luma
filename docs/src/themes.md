@@ -9,7 +9,7 @@ Zed comes with a number of built-in themes, with more themes available as extens
 
 ## Selecting a Theme
 
-See what themes are installed and preview them via the Theme Selector, which you can open from the command palette with the {#action theme_selector::Toggle} (bound to {#kb theme_selector::Toggle}) action.
+Press {#kb search::FindAction} and run {#action theme_selector::Toggle} to preview your installed themes.
 
 Navigating through the theme list by moving up and down will change the theme in real time and hitting enter will save the selected one to your settings file.
 
@@ -46,7 +46,7 @@ You can set the mode to `"dark"` or `"light"` to ignore the current system mode.
 
 ### Toggle Theme Mode from the Keyboard
 
-Use {#kb theme::ToggleMode} to switch the current theme mode between light and dark.
+Run {#action theme::ToggleMode} to switch between light and dark modes.
 
 If your settings currently use a static theme value, like:
 

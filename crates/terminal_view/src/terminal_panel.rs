@@ -1,3 +1,7 @@
+mod run_panel;
+
+pub use run_panel::{RunPanel, add_run_panel};
+
 use std::{cmp, path::PathBuf, process::ExitStatus, rc::Rc, sync::Arc, time::Duration};
 
 use crate::{
@@ -49,7 +53,9 @@ actions!(
         /// Toggles the terminal panel.
         Toggle,
         /// Toggles focus on the terminal panel.
-        ToggleFocus
+        ToggleFocus,
+        /// Shows the task consoles in this workspace.
+        ShowRun,
     ]
 );
 
@@ -73,6 +79,43 @@ pub fn init(cx: &mut App) {
         },
     )
     .detach();
+}
+
+#[cfg(feature = "test-support")]
+pub fn completed_display_task(
+    workspace: &Workspace,
+    label: &str,
+    output: &[u8],
+    exit: ExitStatus,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<Entity<TerminalView>> {
+    let terminal = cx.new(|cx| {
+        terminal::TerminalBuilder::new_display_only(
+            terminal::terminal_settings::CursorShape::default(),
+            terminal::terminal_settings::AlternateScroll::On,
+            None,
+            window.window_handle().window_id().as_u64(),
+            cx.background_executor(),
+            util::paths::PathStyle::local(),
+        )
+        .subscribe(cx)
+    });
+    terminal.update(cx, |terminal, cx| {
+        terminal.write_output(output, cx);
+        terminal.complete_display_task_for_test(label, exit, cx)
+    })?;
+    Ok(cx.new(|cx| {
+        TerminalView::new(
+            terminal,
+            workspace.weak_handle(),
+            workspace.database_id(),
+            workspace.project().downgrade(),
+            window,
+            cx,
+        )
+        .with_read_only(true)
+    }))
 }
 
 struct TaskRequest {
@@ -3233,6 +3276,90 @@ mod tests {
         (window_handle, terminal_panel)
     }
 
+    #[gpui::test]
+    async fn run_panel_opens_without_a_shell_and_routes_the_configuration_action(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (window, terminals) = init_workspace_with_panel(cx).await;
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .expect("workspace");
+        let chosen = Rc::new(Cell::new(false));
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let chosen = chosen.clone();
+            workspace.register_action(move |_, action: &zed_actions::Spawn, _, _| {
+                assert_eq!(action, &zed_actions::Spawn::modal());
+                chosen.set(true);
+            });
+            // The Code Quality tool also occupies the bottom dock in a full workspace.
+            let peer =
+                cx.new(|cx| workspace::dock::test::TestPanel::new(DockPosition::Bottom, 5, cx));
+            workspace.add_panel(peer, window, cx);
+            add_run_panel(workspace, zed_actions::Spawn::modal(), window, cx);
+        });
+        cx.update(|_, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("alt-4", ShowRun, None),
+                gpui::KeyBinding::new("enter", menu::Confirm, None),
+                gpui::KeyBinding::new("escape", menu::Cancel, None),
+            ]);
+        });
+        cx.simulate_accessibility_activation();
+        cx.simulate_resize(gpui::size(px(480.), px(500.)));
+        cx.simulate_keystrokes("alt-4");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            let panel = workspace.panel::<RunPanel>(cx).expect("run panel");
+            assert!(workspace.is_panel_visible(panel.entity_id(), cx));
+            assert!(panel.focus_handle(cx).contains_focused(window, cx));
+            assert!(!workspace.is_panel_visible(terminals.entity_id(), cx));
+            let tree = window
+                .debug_a11y_tree_json()
+                .expect("accessible empty state");
+            let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+            let nodes = tree["nodes"].as_object().expect("nodes");
+            for label in [
+                ui::t("No task results in this workspace."),
+                ui::t("Choose Run Configuration"),
+            ] {
+                assert!(
+                    nodes.values().any(|node| node["aria"]["label"] == label),
+                    "{label}"
+                );
+            }
+        });
+        assert!(!chosen.get());
+        cx.simulate_keystrokes("enter");
+        assert!(chosen.get());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            let panel = workspace.panel::<RunPanel>(cx).expect("run panel");
+            assert!(!workspace.is_panel_visible(panel.entity_id(), cx));
+            assert!(
+                workspace
+                    .active_pane()
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            );
+            assert!(terminals.read(cx).has_no_terminals(cx));
+        });
+        let button = cx
+            .debug_bounds("tool-button-RunPanel")
+            .expect("Run tool button");
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("run-panel-empty").is_some());
+        cx.simulate_keystrokes("alt-4");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("run-panel-empty").is_none());
+        assert!(terminals.read_with(cx, |terminals, cx| terminals.has_no_terminals(cx)));
+    }
+
     fn add_display_tab(
         panel: &TerminalPanel,
         pane: &Entity<Pane>,
@@ -3874,6 +4001,228 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn replace_with_test_task(
+        view: &Entity<TerminalView>,
+        label: &str,
+        program: &str,
+        cx: &mut VisualTestContext,
+    ) -> (Entity<Terminal>, Task<Option<ExitStatus>>) {
+        let builder = cx
+            .update(|_, cx| {
+                terminal::TerminalBuilder::new(
+                    None,
+                    terminal::TerminalMode::task(SpawnInTerminal {
+                        label: label.into(),
+                        full_label: label.into(),
+                        hide: task::HideStrategy::Never,
+                        show_summary: false,
+                        show_command: false,
+                        ..Default::default()
+                    }),
+                    Shell::Program(program.to_owned()),
+                    HashMap::default(),
+                    terminal::terminal_settings::CursorShape::default(),
+                    terminal::terminal_settings::AlternateScroll::On,
+                    None,
+                    vec![],
+                    Duration::ZERO,
+                    false,
+                    0,
+                    cx,
+                    vec![],
+                    util::paths::PathStyle::local(),
+                )
+            })
+            .await
+            .expect("headless task");
+        view.update_in(cx, |view, window, cx| {
+            let terminal = cx.new(|cx| builder.subscribe(cx));
+            let completion = terminal.read(cx).wait_for_completed_task(cx);
+            view.set_terminal(terminal.clone(), window, cx);
+            (terminal, completion)
+        })
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn run_panel_selects_real_output_and_rejects_stale_tabs(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        let (window, terminals) = init_workspace_with_panel(cx).await;
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .expect("workspace");
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_accessibility_activation();
+        cx.update(|_, cx| {
+            cx.set_global(terminal::HeadlessTerminal(true));
+            cx.bind_keys([
+                gpui::KeyBinding::new("alt-4", ShowRun, None),
+                gpui::KeyBinding::new("up", menu::SelectPrevious, None),
+                gpui::KeyBinding::new("down", menu::SelectNext, None),
+                gpui::KeyBinding::new("home", menu::SelectFirst, None),
+                gpui::KeyBinding::new("end", menu::SelectLast, None),
+                gpui::KeyBinding::new("enter", menu::Confirm, None),
+                gpui::KeyBinding::new("tab", menu::SelectNext, None),
+                gpui::KeyBinding::new("shift-tab", menu::SelectPrevious, None),
+            ]);
+        });
+        let (panel, center) = workspace.update_in(cx, |workspace, window, cx| {
+            add_run_panel(workspace, zed_actions::Spawn::modal(), window, cx);
+            (
+                workspace.panel::<RunPanel>(cx).expect("run panel"),
+                workspace.active_pane().clone(),
+            )
+        });
+        let dock = terminals.read_with(cx, |panel, _| panel.active_pane.clone());
+        let (docked, centered, other) = terminals.update_in(cx, |panel, window, cx| {
+            let docked = add_display_tab(panel, &dock, window, cx);
+            let other = add_display_tab(panel, &dock, window, cx);
+            let centered = add_display_tab(panel, &center, window, cx);
+            add_display_tab(panel, &center, window, cx);
+            (docked, centered, other)
+        });
+        cx.run_until_parked();
+        let activity = |cx: &mut VisualTestContext| {
+            panel.read_with(cx, |panel, cx| panel.button_status(cx).activity)
+        };
+        assert_eq!(activity(cx), PanelActivity::Idle);
+        let (_, failed) = replace_with_test_task(&docked, "check", "false", cx).await;
+        assert_eq!(activity(cx), PanelActivity::Running);
+        assert!(!failed.await.expect("failed task").success());
+        assert_eq!(activity(cx), PanelActivity::Failed);
+        let (original, finished) = replace_with_test_task(&centered, "check", "true", cx).await;
+        assert_eq!(activity(cx), PanelActivity::Running);
+        assert!(finished.await.expect("successful task").success());
+        assert_eq!(activity(cx), PanelActivity::Failed);
+        cx.simulate_keystrokes("alt-4");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("home");
+        cx.update(|window, cx| {
+            assert!(panel.focus_handle(cx).is_focused(window), "run list focus");
+            assert_eq!(
+                panel.read(cx).selected_view_id(),
+                Some(centered.entity_id()),
+                "newest console selected"
+            );
+            let tree = window.debug_a11y_tree_json().expect("accessible task list");
+            let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+            let entries = tree["nodes"]
+                .as_object()
+                .expect("nodes")
+                .values()
+                .filter(|node| {
+                    node["aria"]["role"] == "ListBoxOption" && node["aria"]["label"] == "check"
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(entries.len(), 2, "plain shells are excluded");
+            for (source, status) in [
+                (ui::t("Terminal Panel"), ui::t("Failed")),
+                (ui::t("Editor"), ui::t("Completed")),
+            ] {
+                let detail = format!("{source} · {status}");
+                assert!(
+                    entries
+                        .iter()
+                        .any(|entry| entry["aria"]["description"] == detail)
+                );
+            }
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert_eq!(
+                center.read(cx).active_item().map(|item| item.item_id()),
+                Some(centered.entity_id())
+            );
+            assert!(centered.focus_handle(cx).contains_focused(window, cx));
+            assert_eq!(centered.read(cx).terminal(), &original);
+            assert_eq!(center.read(cx).items_len(), 2);
+        });
+        cx.simulate_keystrokes("alt-4");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("home down");
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.selected_view_id()),
+            Some(docked.entity_id())
+        );
+        dock.update_in(cx, |pane, window, cx| {
+            pane.add_item(Box::new(other), false, false, Some(0), window, cx);
+            assert_eq!(pane.index_for_item(&docked), Some(1));
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                workspace
+                    .read(cx)
+                    .is_panel_visible(terminals.entity_id(), cx)
+            );
+            assert!(docked.focus_handle(cx).contains_focused(window, cx));
+            assert_eq!(dock.read(cx).items_len(), 2);
+        });
+        cx.simulate_keystrokes("alt-4");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("home");
+        cx.update(|window, cx| {
+            assert!(
+                panel.focus_handle(cx).is_focused(window),
+                "return from terminal to run list"
+            );
+            assert!(!docked.focus_handle(cx).contains_focused(window, cx));
+        });
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, cx| {
+            let focus = panel.focus_handle(cx);
+            assert!(focus.contains_focused(window, cx) && !focus.is_focused(window));
+        });
+        cx.simulate_keystrokes("shift-tab");
+        cx.update(|window, cx| assert!(panel.focus_handle(cx).is_focused(window)));
+        let first = cx
+            .debug_bounds("run-output-0")
+            .expect("center row")
+            .center();
+        cx.simulate_mouse_down(first, gpui::MouseButton::Left, gpui::Modifiers::none());
+        let (replacement, finished) = replace_with_test_task(&centered, "check", "true", cx).await;
+        assert_ne!(original, replacement);
+        assert!(finished.await.expect("replacement").success());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(first, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                panel.focus_handle(cx).contains_focused(window, cx),
+                "no automatic retarget"
+            );
+        });
+        cx.simulate_keystrokes("end");
+        dock.update_in(cx, |pane, window, cx| {
+            pane.remove_item(docked.entity_id(), false, true, window, cx);
+        });
+        let removed = docked.downgrade();
+        drop(docked);
+        cx.run_until_parked();
+        assert!(
+            removed.upgrade().is_none(),
+            "run panel must release closed tabs"
+        );
+        assert_eq!(activity(cx), PanelActivity::Completed);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(panel.focus_handle(cx).contains_focused(window, cx));
+        });
+        let current = cx.debug_bounds("run-output-0").expect("remaining row");
+        cx.simulate_click(current.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(centered.focus_handle(cx).contains_focused(window, cx));
+            assert_eq!(centered.read(cx).terminal(), &replacement);
+        });
+    }
+
+    #[cfg(unix)]
     #[gpui::test]
     async fn collapsed_panel_status_tracks_silent_task_exit_and_reuse(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
@@ -3890,38 +4239,7 @@ mod tests {
             ("false", PanelActivity::Failed),
             ("true", PanelActivity::Completed),
         ] {
-            let builder = cx
-                .update(|_, cx| {
-                    terminal::TerminalBuilder::new(
-                        None,
-                        terminal::TerminalMode::task(SpawnInTerminal {
-                            hide: task::HideStrategy::Never,
-                            show_summary: false,
-                            show_command: false,
-                            ..Default::default()
-                        }),
-                        Shell::Program(program.to_owned()),
-                        HashMap::default(),
-                        terminal::terminal_settings::CursorShape::default(),
-                        terminal::terminal_settings::AlternateScroll::On,
-                        None,
-                        vec![],
-                        Duration::ZERO,
-                        false,
-                        0,
-                        cx,
-                        vec![],
-                        util::paths::PathStyle::local(),
-                    )
-                })
-                .await
-                .expect("headless task");
-            let (terminal, completion) = view.update_in(cx, |view, window, cx| {
-                let terminal = cx.new(|cx| builder.subscribe(cx));
-                let completion = terminal.read(cx).wait_for_completed_task(cx);
-                view.set_terminal(terminal.clone(), window, cx);
-                (terminal, completion)
-            });
+            let (terminal, completion) = replace_with_test_task(&view, "", program, cx).await;
             let running = PanelStatus {
                 activity: PanelActivity::Running,
                 ..Default::default()

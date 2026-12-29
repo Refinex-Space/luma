@@ -31,6 +31,12 @@ query!(ListMethods, "java/listOverridableMethods");
 query!(AddMethods, "java/addOverridableMethods");
 query!(ListAccessors, "java/resolveUnimplementedAccessors");
 query!(GenerateAccessors, "java/generateAccessors");
+query!(CheckEquality, "java/checkHashCodeEqualsStatus");
+query!(GenerateEquality, "java/generateHashCodeEquals");
+query!(CheckToString, "java/checkToStringStatus");
+query!(GenerateToString, "java/generateToString");
+query!(CheckDelegates, "java/checkDelegateMethodsStatus");
+query!(GenerateDelegates, "java/generateDelegateMethods");
 query!(CheckInterface, "java/checkExtractInterfaceStatus");
 query!(MoveDestinations, "java/getMoveDestinations");
 query!(Move, "java/move");
@@ -73,6 +79,12 @@ pub struct Candidate {
     origin: Arc<Origin>,
 }
 
+impl Candidate {
+    pub(super) fn enabled(&self) -> bool {
+        self.raw["disabled"].is_null()
+    }
+}
+
 #[derive(Clone)]
 pub struct Field {
     pub label: String,
@@ -95,6 +107,9 @@ enum Operation {
     Constructors { count: usize },
     Methods,
     Accessors,
+    Equality { regenerate: bool },
+    ToString { regenerate: bool },
+    Delegates,
     Interface { destination: Value },
     MoveFile,
     MoveMethod,
@@ -337,6 +352,34 @@ fn move_params(params: &CodeActionParams, file: bool) -> Value {
     }
 }
 
+fn selectable_member(member: &Value, field: bool) -> Result<String> {
+    text(&member["bindingKey"])?;
+    ensure!(member["isField"].as_bool() == Some(field), incomplete());
+    let name = if field {
+        text(&member["name"])?.to_owned()
+    } else {
+        method_display(member)?
+    };
+    Ok(format!("{} {name}", text(&member["type"])?))
+}
+
+fn delegate_form(origin: Arc<Origin>, info: &Value) -> Result<Form> {
+    let mut form = Form::new(origin, Operation::Delegates);
+    for group in array(&info["delegateFields"])? {
+        let field = &group["field"];
+        let label = selectable_member(field, true)?;
+        for method in array(&group["delegateMethods"])? {
+            ensure!(form.items.len() < MAX_CHOICES, incomplete());
+            text(&method["bindingKey"])?;
+            form.add(
+                format!("{label} · {}", method_display(method)?),
+                &json!({"field":field, "delegateMethod":method}),
+            );
+        }
+    }
+    Ok(form)
+}
+
 async fn prepare_form(
     server: &LanguageServer,
     candidate: &Candidate,
@@ -355,6 +398,9 @@ async fn prepare_form(
         ("java.action.generateConstructorsPrompt", [context]) => ("constructors", context, &[][..]),
         ("java.action.overrideMethodsPrompt", [context]) => ("overrides", context, &[][..]),
         ("java.action.generateAccessorsPrompt", [context]) => ("accessors", context, &[][..]),
+        ("java.action.hashCodeEqualsPrompt", [context]) => ("equality", context, &[][..]),
+        ("java.action.generateToStringPrompt", [context]) => ("toString", context, &[][..]),
+        ("java.action.generateDelegateMethodsPrompt", [context]) => ("delegates", context, &[][..]),
         _ => bail!(unsupported()),
     };
     // Rebuild requests using the original context. No URI, selection or
@@ -449,6 +495,37 @@ async fn prepare_form(
                 );
             }
             form
+        }
+        ("equality", "source.generate.hashCodeEquals", []) => {
+            let info = request::<CheckEquality>(server, json!(params), timeout).await?;
+            let existing = array(&info["existingMethods"])?;
+            for name in existing {
+                text(name)?;
+            }
+            let mut form = Form::new(
+                origin,
+                Operation::Equality {
+                    regenerate: !existing.is_empty(),
+                },
+            );
+            for field in array(&info["fields"])? {
+                form.add(selectable_member(field, true)?, field);
+            }
+            form
+        }
+        ("toString", "source.generate.toString", []) => {
+            let info = request::<CheckToString>(server, json!(params), timeout).await?;
+            let regenerate = info["exists"].as_bool().context(incomplete())?;
+            let mut form = Form::new(origin, Operation::ToString { regenerate });
+            for member in array(&info["fields"])? {
+                let field = member["isField"].as_bool().context(incomplete())?;
+                form.add(selectable_member(member, field)?, member);
+            }
+            form
+        }
+        ("delegates", "source.generate.delegateMethods", []) => {
+            let info = request::<CheckDelegates>(server, json!(params), timeout).await?;
+            delegate_form(origin, &info)?
         }
         ("extractInterface", "refactor.extract.interface", []) => {
             let info = request::<CheckInterface>(server, json!(params), timeout).await?;
@@ -567,6 +644,13 @@ impl Form {
         self.items.push(item.clone());
     }
 
+    pub fn replaces_existing_methods(&self) -> bool {
+        matches!(
+            self.operation,
+            Operation::Equality { regenerate: true } | Operation::ToString { regenerate: true }
+        )
+    }
+
     pub fn initial_selection(&self) -> Vec<usize> {
         self.items
             .iter()
@@ -577,6 +661,9 @@ impl Form {
                         (index == 0 && count == 1) || item["isSelected"] == true
                     }
                     Operation::Methods => item["unimplemented"] == true,
+                    Operation::Equality { .. } | Operation::ToString { .. } => {
+                        item["isSelected"] == true
+                    }
                     _ => false,
                 };
                 selected.then_some(index)
@@ -854,6 +941,22 @@ fn submission(form: &Form, values: &[String], selected: Vec<usize>) -> Result<Va
         }
         Operation::Methods => Ok(json!({"context": params, "overridableMethods": items})),
         Operation::Accessors => Ok(json!({"context": params, "accessors": items})),
+        Operation::Equality { regenerate } => {
+            Ok(json!({"context":params,"fields":items,"regenerate":regenerate}))
+        }
+        Operation::ToString { .. } => Ok(json!({"context":params,"fields":items})),
+        Operation::Delegates => {
+            // Two different fields can offer the same method. A Java class
+            // cannot implement both delegations with the same signature.
+            let mut signatures = BTreeSet::new();
+            for item in &items {
+                ensure!(
+                    signatures.insert(method_display(&item["delegateMethod"])?),
+                    t("Choose only one delegate for each method signature.")
+                );
+            }
+            Ok(json!({"context":params,"delegateEntries":items}))
+        }
         Operation::MoveFile | Operation::MoveMethod => {
             let &[destination] = items.as_slice() else {
                 bail!(invalid())
@@ -947,6 +1050,15 @@ pub(super) async fn submit(
         }
         Operation::Accessors => {
             workspace_edit(request::<GenerateAccessors>(server, input.clone(), timeout).await?)?
+        }
+        Operation::Equality { .. } => {
+            workspace_edit(request::<GenerateEquality>(server, input.clone(), timeout).await?)?
+        }
+        Operation::ToString { .. } => {
+            workspace_edit(request::<GenerateToString>(server, input.clone(), timeout).await?)?
+        }
+        Operation::Delegates => {
+            workspace_edit(request::<GenerateDelegates>(server, input.clone(), timeout).await?)?
         }
     };
     check_resource(form, &input, &edit)?;
@@ -1058,6 +1170,157 @@ mod tests {
             } else {
                 assert!(result.is_err(), "{}", candidate.title);
             }
+        }
+    }
+
+    #[test]
+    fn generate_delegates_rejects_duplicate_signatures_and_incomplete_bindings() {
+        let entry = |name: &str| {
+            json!({
+                "field":{"name":name,"type":"String","bindingKey":name,"isField":true},
+                "delegateMethods":[{"bindingKey":"String.isEmpty","name":"isEmpty","parameters":[]}]
+            })
+        };
+        let mut info = json!({"delegateFields":[entry("from"),entry("to")]});
+        let form = delegate_form(origin(), &info).expect("delegates");
+        assert!(submission(&form, &[], vec![0, 1]).is_err());
+        let payload = submission(&form, &[], vec![1]).expect("one candidate");
+        assert_eq!(payload["delegateEntries"][0]["field"]["name"], "to");
+        info["delegateFields"][1]["delegateMethods"][0]["bindingKey"] = Value::Null;
+        assert!(delegate_form(origin(), &info).is_err());
+        let mut equality = Form::new(origin(), Operation::Equality { regenerate: true });
+        equality.add("field".into(), &json!({"isSelected":true}));
+        assert!(equality.replaces_existing_methods());
+        assert_eq!(
+            submission(&equality, &[], equality.initial_selection()).expect("equality")["regenerate"],
+            true
+        );
+    }
+
+    #[gpui::test]
+    async fn generate_members_keeps_the_original_context_and_only_selected_bindings(
+        cx: &mut TestAppContext,
+    ) {
+        for (kind, prompt, check, generate) in [
+            (
+                "source.generate.hashCodeEquals",
+                "java.action.hashCodeEqualsPrompt",
+                "java/checkHashCodeEqualsStatus",
+                "java/generateHashCodeEquals",
+            ),
+            (
+                "source.generate.toString",
+                "java.action.generateToStringPrompt",
+                "java/checkToStringStatus",
+                "java/generateToString",
+            ),
+            (
+                "source.generate.delegateMethods",
+                "java.action.generateDelegateMethodsPrompt",
+                "java/checkDelegateMethodsStatus",
+                "java/generateDelegateMethods",
+            ),
+        ] {
+            let (client, server) = jdt(cx);
+            let origin = origin();
+            let params = &origin.params;
+            let mut candidate = Candidate {
+                title: "Generate".into(),
+                kind: kind.into(),
+                origin: origin.clone(),
+                raw: json!({"title":"Generate","kind":kind,"command":{"command":prompt,"arguments":[params]}}),
+            };
+            let field = json!({"bindingKey":"LAccount;.name)Ljava/lang/String;","name":"name","isField":true,"type":"String","isSelected":true});
+            let other = json!({"bindingKey":"LAccount;.value)I","name":"value","isField":true,"type":"int","isSelected":false});
+            let method = json!({"bindingKey":"Ljava/lang/String;.isEmpty()Z","name":"isEmpty","parameters":[]});
+            let status = match check {
+                "java/checkHashCodeEqualsStatus" => {
+                    json!({"type":"Account","fields":[field,other],"existingMethods":[]})
+                }
+                "java/checkToStringStatus" => {
+                    json!({"type":"Account","fields":[field,other],"exists":false})
+                }
+                _ => json!({"delegateFields":[{"field":field,"delegateMethods":[method]}]}),
+            };
+            macro_rules! handler {
+                ($ty:ident,$wire:literal,$expected:expr,$reply:expr) => {{
+                    query!($ty, $wire);
+                    let expected = $expected;
+                    let reply = $reply;
+                    server.set_request_handler::<$ty, _, _>(move |value, _| {
+                        assert_eq!(value, expected);
+                        let reply = reply.clone();
+                        async move { Ok(reply) }
+                    });
+                }};
+            }
+            match check {
+                "java/checkHashCodeEqualsStatus" => handler!(
+                    CheckHash,
+                    "java/checkHashCodeEqualsStatus",
+                    json!(params),
+                    status
+                ),
+                "java/checkToStringStatus" => {
+                    handler!(CheckText, "java/checkToStringStatus", json!(params), status)
+                }
+                _ => handler!(
+                    CheckMethods,
+                    "java/checkDelegateMethodsStatus",
+                    json!(params),
+                    status
+                ),
+            }
+            let edit = json!({"changes":{(params.text_document.uri.as_str()):[{"range":params.range,"newText":"generated"}]}});
+            match generate {
+                "java/generateHashCodeEquals" => handler!(
+                    Hash,
+                    "java/generateHashCodeEquals",
+                    json!({"context":params,"fields":[field],"regenerate":false}),
+                    edit.clone()
+                ),
+                "java/generateToString" => handler!(
+                    Text,
+                    "java/generateToString",
+                    json!({"context":params,"fields":[field]}),
+                    edit.clone()
+                ),
+                _ => handler!(
+                    Methods,
+                    "java/generateDelegateMethods",
+                    json!({"context":params,"delegateEntries":[{"field":field,"delegateMethod":method}]}),
+                    edit.clone()
+                ),
+            }
+            let Resolution::Form(form) = resolve(&client, params, &candidate, TIMEOUT)
+                .await
+                .expect(kind)
+            else {
+                panic!("expected member selection")
+            };
+            assert_eq!(
+                form.choices.len(),
+                if generate == "java/generateDelegateMethods" {
+                    1
+                } else {
+                    2
+                }
+            );
+            assert!(
+                form.choices
+                    .first()
+                    .is_some_and(|label| label.contains("name"))
+            );
+            assert!(submission(&form, &[], vec![]).is_err());
+            assert!(submission(&form, &[], vec![0, 0]).is_err());
+            assert_eq!(
+                submit(&client, params, &form, Vec::new(), vec![0], TIMEOUT)
+                    .await
+                    .expect("confirm"),
+                edit
+            );
+            candidate.raw["command"]["arguments"][0]["range"]["end"]["character"] = json!(99);
+            assert!(resolve(&client, params, &candidate, TIMEOUT).await.is_err());
         }
     }
 

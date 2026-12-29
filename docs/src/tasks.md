@@ -342,17 +342,11 @@ In doing so, you can change which task is shown in the runnables indicator.
 
 ## Keybindings to run tasks bound to runnables
 
-When you have a task definition that is bound to the runnable, you can quickly run it using [Code Actions](https://zed.dev/docs/configuring-languages?#code-actions) that you can trigger either via {#action editor::ToggleCodeActions} command or by the `cmd-.`/`ctrl-.` shortcut. Your task will be the first in the dropdown. The task will run immediately if there are no additional Code Actions for this line.
+Place the caret on a runnable line and press {#kb editor::ToggleCodeActions} for [Code Actions](./configuring-languages.md#code-actions). If the task is the only available action, it runs immediately. Otherwise, select it from the list.
 
 ## Running Bash Scripts
 
-You can run bash scripts directly from Zed. When you open a `.sh` or `.bash` file, Zed automatically detects the script as runnable and makes it available in the task picker.
-
-To run a bash script:
-
-1. Open the command palette with {#kb command_palette::Toggle}
-2. Search for "task" and select **task: spawn**
-3. Select the script from the list
+Open a `.sh` or `.bash` file in Luma. Press {#kb debugger::ChooseRunConfiguration} and select the script from the task list. You can also press {#kb search::FindAction} and run {#action task::Spawn}.
 
 Bash scripts are tagged with `bash-script`, allowing you to filter or reference them in task configurations.
 

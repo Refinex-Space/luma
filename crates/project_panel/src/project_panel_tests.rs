@@ -11597,6 +11597,7 @@ async fn test_quick_look_keybindings(cx: &mut TestAppContext) {
     select_path(&panel, "root/file.txt", cx);
     assert_eq!(shortcut(&QuickLook, cx).as_deref(), Some("Command-Y"));
     assert_eq!(shortcut(&Open, cx).as_deref(), Some("Space"));
+    assert_eq!(shortcut(&OpenPermanent, cx).as_deref(), Some("Enter"));
     cx.simulate_keystrokes("cmd-y");
     assert_eq!(
         previewed_file(cx),
@@ -12894,6 +12895,72 @@ async fn test_context_menu_opens_at_mouse_position(cx: &mut gpui::TestAppContext
             context_menu.anchor, None,
             "mouse-deployed menus should not force an anchor"
         );
+    });
+}
+
+#[gpui::test]
+async fn new_element_shortcut_chooses_a_sibling_without_writing_on_cancel(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+            settings::DEFAULT_KEYMAP_PATH,
+            cx,
+        )
+        .expect("default shortcuts");
+        cx.bind_keys(bindings);
+    });
+    let (panel, mut cx) =
+        open_panel_with_tree(json!({"src":{"init.rs":""}}), size(px(710.), px(500.)), cx).await;
+    let shortcut = if cfg!(target_os = "macos") {
+        "cmd-n"
+    } else {
+        "alt-insert"
+    };
+    select_path(&panel, "root/src/init.rs", &mut cx);
+    panel.update_in(&mut cx, |panel, window, cx| {
+        window.focus(&panel.focus_handle, cx)
+    });
+    cx.run_until_parked();
+    let selected = panel.read_with(&cx, |panel, _| panel.selection);
+    cx.simulate_keystrokes(shortcut);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("MENU_ITEM-New File").is_some());
+    assert!(cx.debug_bounds("MENU_ITEM-New Folder").is_some());
+    assert!(cx.debug_bounds("MENU_ITEM-Delete").is_none());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    panel.update_in(&mut cx, |panel, window, _| {
+        assert!(panel.context_menu.is_none());
+        assert!(panel.focus_handle.is_focused(window));
+        assert!(panel.state.edit_state.is_none());
+        assert_eq!(panel.selection, selected);
+    });
+    cx.simulate_keystrokes(shortcut);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    let create = panel.update_in(&mut cx, |panel, window, cx| {
+        assert!(panel.filename_editor.read(cx).is_focused(window));
+        panel
+            .filename_editor
+            .update(cx, |editor, cx| editor.set_text("model", window, cx));
+        panel.confirm_edit(true, window, cx).expect("new folder")
+    });
+    create.await.expect("create sibling");
+    cx.run_until_parked();
+    panel.read_with(&cx, |panel, cx| {
+        let root = panel
+            .project
+            .read(cx)
+            .worktrees(cx)
+            .next()
+            .expect("worktree");
+        let tree = root.read(cx);
+        assert!(
+            tree.entry_for_path(rel_path("src/model"))
+                .is_some_and(|entry| entry.is_dir())
+        );
+        assert!(tree.entry_for_path(rel_path("src/init.rs")).is_some());
     });
 }
 
@@ -14988,13 +15055,40 @@ async fn project_view_external_drop_rechecks_the_confirmed_target_after_permissi
 }
 
 #[gpui::test]
+async fn project_view_enter_promotes_the_preview_and_focuses_the_file(cx: &mut TestAppContext) {
+    let (panel, mut cx) = project_view_panel(cx).await;
+    let workspace = panel.read_with(&cx, |panel, _| {
+        panel.workspace.upgrade().expect("workspace")
+    });
+    let pane = workspace.read_with(&cx, |workspace, _| workspace.active_pane().clone());
+    toggle_expand_dir(&panel, "root/src", &mut cx);
+    select_path(&panel, "root/src/lib.rs", &mut cx);
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    ensure_single_file_is_opened(&workspace, "src/lib.rs", &mut cx);
+    let preview = pane.read_with(&cx, |pane, _| pane.preview_item_id().expect("preview"));
+    cx.update(|window, cx| assert!(panel.read(cx).focus_handle.is_focused(window)));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    ensure_single_file_is_opened(&workspace, "src/lib.rs", &mut cx);
+    cx.update(|window, cx| {
+        let pane = pane.read(cx);
+        let item = pane.active_item().expect("active file");
+        assert_eq!(pane.items_len(), 1);
+        assert_eq!(item.item_id(), preview);
+        assert_eq!(pane.preview_item_id(), None);
+        assert!(item.item_focus_handle(cx).contains_focused(window, cx));
+    });
+}
+
+#[gpui::test]
 async fn project_view_filename_edit_keeps_its_cursor_then_escape_restores_tree_focus(
     cx: &mut TestAppContext,
 ) {
     let (panel, mut cx) = project_view_panel(cx).await;
     toggle_expand_dir(&panel, "root/src", &mut cx);
     select_path(&panel, "root/src/lib.rs", &mut cx);
-    cx.simulate_keystrokes("f2");
+    cx.simulate_keystrokes("shift-f6");
     cx.run_until_parked();
     cx.simulate_keystrokes("alt-right");
     cx.run_until_parked();

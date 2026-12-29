@@ -1,6 +1,6 @@
 mod chat_appearance;
 
-use gpui::{Action as _, App};
+use gpui::App;
 use itertools::Itertools as _;
 use settings::{
     AudioInputDeviceName, AudioOutputDeviceName, EditPredictionDataCollectionChoice,
@@ -1961,42 +1961,7 @@ fn keymap_page() -> SettingsPage {
                 title: "Edit Keybindings".into(),
                 description: Some("Customize keybindings in the keymap editor.".into()),
                 button_text: "Open Keymap".into(),
-                on_click: Arc::new(|settings_window, window, cx| {
-                    let Some(original_window) = settings_window.original_window else {
-                        return;
-                    };
-                    original_window
-                        .update(cx, |_workspace, original_window, cx| {
-                            original_window
-                                .dispatch_action(zed_actions::OpenKeymap.boxed_clone(), cx);
-                            original_window.activate_window();
-                        })
-                        .ok();
-                    window.remove_window();
-                }),
-                files: USER,
-            }),
-        ]
-    }
-
-    fn base_keymap_section() -> [SettingsPageItem; 2] {
-        [
-            SettingsPageItem::SectionHeader("Base Keymap"),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Base Keymap",
-                description: "The name of a base set of key bindings to use.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("base_keymap"),
-                    pick: |settings_content| settings_content.base_keymap.as_ref(),
-                    write: |settings_content, value, _| {
-                        settings_content.base_keymap = value;
-                    },
-                }),
-                metadata: Some(Box::new(SettingsFieldMetadata {
-                    should_do_titlecase: Some(false),
-                    ..Default::default()
-                })),
+                on_click: Arc::new(crate::SettingsWindow::open_keymap),
                 files: USER,
             }),
         ]
@@ -2032,11 +1997,7 @@ fn keymap_page() -> SettingsPage {
         ]
     }
 
-    let items: Box<[SettingsPageItem]> = concat_sections!(
-        keybindings_section(),
-        base_keymap_section(),
-        modal_editing_section(),
-    );
+    let items = concat_sections!(keybindings_section(), modal_editing_section());
 
     SettingsPage {
         title: "Keymap",
@@ -12515,6 +12476,24 @@ mod tests {
         }
         MarkdownWidth::write(&mut settings, None);
         assert_eq!(MarkdownWidth::pick(&settings), None);
+    }
+
+    #[test]
+    fn keymap_page_offers_individual_bindings_and_modal_editing() {
+        let page = keymap_page();
+        let [
+            SettingsPageItem::SectionHeader("Keybindings"),
+            SettingsPageItem::ActionLink(link),
+            SettingsPageItem::SectionHeader("Modal Editing"),
+            SettingsPageItem::SettingItem(vim),
+            SettingsPageItem::SettingItem(helix),
+        ] = page.items.as_ref()
+        else {
+            panic!("unexpected keymap controls: {:?}", page.items);
+        };
+        assert_eq!(link.button_text, "Open Keymap");
+        assert_eq!(vim.field.json_path(), Some("vim_mode"));
+        assert_eq!(helix.field.json_path(), Some("helix_mode"));
     }
 
     #[test]

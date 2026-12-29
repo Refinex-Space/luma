@@ -26,9 +26,7 @@ use language::{Language, LanguageConfig, ToOffset as _};
 
 use notifications::status_toast::StatusToast;
 use project::{CompletionDisplayOptions, Project};
-use settings::{
-    BaseKeymap, KeybindSource, KeymapFile, Settings as _, SettingsAssets, infer_json_indent_size,
-};
+use settings::{KeybindSource, KeymapFile, Settings as _, SettingsAssets, infer_json_indent_size};
 use ui::{
     ActiveTheme as _, App, Banner, BorrowAppContext, ColumnWidthConfig, ContextMenu,
     IconButtonShape, IconPosition, Indicator, Modal, ModalFooter, ModalHeader, ParentElement as _,
@@ -53,7 +51,7 @@ use crate::{
     },
 };
 
-const COLS: usize = 6;
+const COLS: usize = 5;
 
 actions!(
     keymap_editor,
@@ -126,6 +124,9 @@ pub fn init(cx: &mut App) {
     });
 
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
+        workspace.register_action(|workspace, _: &OpenKeymap, window, cx| {
+            open_keymap_editor(None, workspace, window, cx);
+        });
         workspace.register_action(|workspace, action: &ChangeKeybinding, window, cx| {
             open_keymap_editor(Some(action.clone()), workspace, window, cx);
         });
@@ -138,6 +139,46 @@ pub fn init(cx: &mut App) {
 pub struct KeymapEventChannel {}
 
 impl Global for KeymapEventChannel {}
+
+#[cfg(feature = "test-support")]
+pub struct KeymapTestState {
+    pub compact: bool,
+    pub query: String,
+    pub keys: Vec<KeybindingKeystroke>,
+    pub rows: Vec<(&'static str, Option<KeybindSource>)>,
+    pub selected: Option<&'static str>,
+    pub editing: Option<&'static str>,
+    pub draft: Vec<KeybindingKeystroke>,
+}
+
+#[cfg(feature = "test-support")]
+pub fn test_state(workspace: &Workspace, cx: &App) -> Option<KeymapTestState> {
+    let active = workspace.active_item_as::<KeymapEditor>(cx)?;
+    let editor = active.read(cx);
+    let modal = workspace.active_modal::<KeybindingEditorModal>(cx);
+    let modal = modal.as_ref().map(|modal| modal.read(cx));
+    let rows = editor
+        .matches
+        .iter()
+        .map(|candidate| {
+            let binding = editor.keybindings.get(candidate.candidate_id)?;
+            Some((binding.action().name, binding.keybind_source()))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(KeymapTestState {
+        compact: editor.compact,
+        query: editor.current_action_query(cx),
+        keys: editor.current_keystroke_query(cx),
+        rows,
+        selected: editor
+            .selected_binding()
+            .map(|binding| binding.action().name),
+        editing: modal.map(|modal| modal.editing_keybind.action().name),
+        draft: modal
+            .map(|modal| modal.keybind_editor.read(cx).keystrokes().to_vec())
+            .unwrap_or_default(),
+    })
+}
 
 impl KeymapEventChannel {
     fn new() -> Self {
@@ -199,14 +240,14 @@ impl FilterState {
 #[derive(Default, PartialEq, Eq, Copy, Clone)]
 struct SourceFilters {
     user: bool,
-    zed_defaults: bool,
+    defaults: bool,
     vim_defaults: bool,
 }
 
 impl SourceFilters {
     const ALL: Self = Self {
         user: true,
-        zed_defaults: true,
+        defaults: true,
         vim_defaults: true,
     };
 
@@ -214,9 +255,7 @@ impl SourceFilters {
         match source {
             Some(KeybindSource::User) => self.user,
             Some(KeybindSource::Vim) => self.vim_defaults,
-            Some(KeybindSource::Base | KeybindSource::Default | KeybindSource::Unknown) | None => {
-                self.zed_defaults
-            }
+            Some(KeybindSource::Default | KeybindSource::Unknown) | None => self.defaults,
         }
     }
 }
@@ -643,15 +682,13 @@ impl KeymapEditor {
                     COLS,
                     vec![
                         DefiniteLength::Absolute(AbsoluteLength::Pixels(px(36.))),
-                        DefiniteLength::Fraction(0.25),
-                        DefiniteLength::Fraction(0.20),
-                        DefiniteLength::Fraction(0.14),
-                        DefiniteLength::Fraction(0.45),
-                        DefiniteLength::Fraction(0.08),
+                        DefiniteLength::Fraction(0.40),
+                        DefiniteLength::Fraction(0.19),
+                        DefiniteLength::Fraction(0.31),
+                        DefiniteLength::Fraction(0.10),
                     ],
                     vec![
                         TableResizeBehavior::None,
-                        TableResizeBehavior::Resizable,
                         TableResizeBehavior::Resizable,
                         TableResizeBehavior::Resizable,
                         TableResizeBehavior::Resizable,
@@ -688,7 +725,7 @@ impl KeymapEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let query = command_palette::humanize_action_name(&request.action);
+        let query = self.humanized_action_names.display(&request.action);
         self.filter_state = FilterState::All;
         self.source_filters = SourceFilters::ALL;
         self.search_mode = SearchMode::Normal;
@@ -706,7 +743,10 @@ impl KeymapEditor {
                 || self.source_filters != SourceFilters::ALL
                 || self.search_mode != SearchMode::Normal
                 || self.current_action_query(cx)
-                    != command_palette::humanize_action_name(&request.action)
+                    != self
+                        .humanized_action_names
+                        .display(&request.action)
+                        .as_str()
         }) {
             self.pending_change = None;
         }
@@ -885,7 +925,7 @@ impl KeymapEditor {
 
             let index = processed_bindings.len();
             let string_match_candidate =
-                StringMatchCandidate::new(index, &action_information.humanized_name);
+                StringMatchCandidate::new(index, humanized_action_names.searchable(action_name));
             processed_bindings.push(ProcessedBinding::new_mapped(
                 keystroke_text,
                 binding,
@@ -908,7 +948,7 @@ impl KeymapEditor {
                 humanized_action_names,
             );
             let string_match_candidate =
-                StringMatchCandidate::new(index, &action_information.humanized_name);
+                StringMatchCandidate::new(index, humanized_action_names.searchable(action_name));
 
             processed_bindings.push(ProcessedBinding::Unmapped(action_information));
             string_match_candidates.push(string_match_candidate);
@@ -1611,8 +1651,8 @@ impl KeymapEditor {
         self.on_query_changed(window, cx);
     }
 
-    fn toggle_zed_defaults_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.source_filters.zed_defaults = !self.source_filters.zed_defaults;
+    fn toggle_defaults_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.source_filters.defaults = !self.source_filters.defaults;
         self.on_query_changed(window, cx);
     }
 
@@ -1750,12 +1790,12 @@ impl KeymapEditor {
                             ))
                             .map(add_filter(
                                 ui::t("Default"),
-                                source_filters.zed_defaults,
+                                source_filters.defaults,
                                 None,
                                 &focus_handle,
                                 &keymap_editor,
                                 Some(|editor, window, cx| {
-                                    editor.toggle_zed_defaults_filter(window, cx);
+                                    editor.toggle_defaults_filter(window, cx);
                                 }),
                             ))
                             .map(add_filter(
@@ -1779,6 +1819,7 @@ impl KeymapEditor {
             })
             .trigger_with_tooltip(
                 IconButton::new("KeymapEditorFilterMenuButton", IconName::Filter)
+                    .aria_label(ui::t("Filters"))
                     .icon_size(IconSize::Small)
                     .when(
                         self.keybinding_conflict_state.any_user_binding_conflicts(),
@@ -1818,28 +1859,53 @@ impl KeymapEditor {
 }
 
 struct HumanizedActionNameCache {
-    cache: HashMap<&'static str, SharedString>,
+    cache: HashMap<&'static str, ActionName>,
+}
+
+struct ActionName {
+    display: SharedString,
+    searchable: SharedString,
+}
+
+impl ActionName {
+    fn new(action: &str, chinese: bool) -> Self {
+        let english: SharedString = command_palette::humanize_action_name(action).into();
+        if chinese && let Some(display) = command_palette::translated_command_name(action) {
+            Self {
+                searchable: format!("{display}  {english}").into(),
+                display,
+            }
+        } else {
+            Self {
+                display: english.clone(),
+                searchable: english,
+            }
+        }
+    }
 }
 
 impl HumanizedActionNameCache {
     fn new(cx: &App) -> Self {
-        let cache = HashMap::from_iter(cx.all_action_names().iter().map(|&action_name| {
-            let english: SharedString = command_palette::humanize_action_name(action_name).into();
-            let display_name = if ui::is_chinese() {
-                command_palette::bilingual_command_name(action_name, &english)
-            } else {
-                english
-            };
-            (action_name, display_name)
-        }));
+        let chinese = ui::is_chinese();
+        let cache = HashMap::from_iter(
+            cx.all_action_names()
+                .iter()
+                .map(|&action| (action, ActionName::new(action, chinese))),
+        );
         Self { cache }
     }
 
-    fn get(&self, action_name: &'static str) -> SharedString {
-        match self.cache.get(action_name) {
-            Some(name) => name.clone(),
-            None => action_name.into(),
-        }
+    fn display(&self, action: &str) -> SharedString {
+        self.cache
+            .get(action)
+            .map(|name| name.display.clone())
+            .unwrap_or_else(|| command_palette::humanize_action_name(action).into())
+    }
+
+    fn searchable<'a>(&'a self, action: &'a str) -> &'a str {
+        self.cache
+            .get(action)
+            .map_or(action, |name| name.searchable.as_str())
     }
 }
 
@@ -1895,7 +1961,7 @@ impl ActionInformation {
         action_name_cache: &HumanizedActionNameCache,
     ) -> Self {
         Self {
-            humanized_name: action_name_cache.get(action_name),
+            humanized_name: action_name_cache.display(action_name),
             has_schema: actions_with_schemas.contains(action_name),
             arguments: action_arguments,
             documentation: action_documentation.get(action_name).copied(),
@@ -1957,7 +2023,7 @@ impl ProcessedBinding {
             .id(("keymap-compact", index))
             .debug_selector(move || format!("keymap-compact-{index}"))
             .aria_label(format!(
-                "{}  {keys}  {context}  {source}",
+                "{}  {keys}  {details}  {source}",
                 self.action().humanized_name
             ))
             .w_full()
@@ -2114,8 +2180,6 @@ enum KeybindContextString {
 }
 
 impl KeybindContextString {
-    const GLOBAL: SharedString = SharedString::new_static("<global>");
-
     pub fn local(&self) -> Option<&SharedString> {
         match self {
             KeybindContextString::Global => None,
@@ -2135,7 +2199,7 @@ impl RenderOnce for KeybindContextString {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         match self {
             KeybindContextString::Global => {
-                muted_styled_text(KeybindContextString::GLOBAL, cx).into_any_element()
+                muted_styled_text(ui::t("Global").into(), cx).into_any_element()
             }
             KeybindContextString::Local(name, language) => {
                 SyntaxHighlightedText::new(name, language).into_any_element()
@@ -2187,6 +2251,7 @@ impl KeymapEditor {
             .when(!compact, |tools| tools.min_w_80())
             .child(
                 IconButton::new("KeymapEditorKeystrokeSearchButton", IconName::Keyboard)
+                    .aria_label(ui::t("Search by Keystrokes"))
                     .icon_size(IconSize::Small)
                     .toggle_state(matches!(search_mode, SearchMode::KeyStroke { .. }))
                     .tooltip({
@@ -2287,6 +2352,8 @@ impl KeymapEditor {
 
         let action = div()
             .id(("keymap action", index))
+            .min_w_0()
+            .truncate()
             .child({
                 if action_name != gpui::NoAction.name() {
                     binding.action().humanized_name.clone().into_any_element()
@@ -2334,16 +2401,40 @@ impl KeymapEditor {
             return Some(vec![binding.compact_row(icon, action, keystrokes, index)]);
         }
 
-        let action_arguments = match binding.action().arguments.clone() {
-            Some(arguments) => arguments.into_any_element(),
-            None => {
-                if binding.action().has_schema {
-                    muted_styled_text(ui::t("<no arguments>").into(), cx).into_any_element()
-                } else {
-                    gpui::Empty.into_any_element()
-                }
-            }
-        };
+        let action = h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(div().flex_1().min_w_0().truncate().child(action))
+            .when_some(binding.action().arguments.clone(), |row, arguments| {
+                row.child(
+                    div()
+                        .id(("keymap arguments", index))
+                        .min_w_0()
+                        .max_w(relative(0.45))
+                        .truncate()
+                        .text_ui_sm(cx)
+                        .when(
+                            !context_menu_deployed && !is_dimmed && self.show_hover_menus,
+                            |cell| cell.tooltip(Tooltip::text(arguments.text.clone())),
+                        )
+                        .child(arguments),
+                )
+            })
+            .when(
+                binding.action().arguments.is_none() && binding.action().has_schema,
+                |row| {
+                    row.child(
+                        div().max_w(relative(0.45)).truncate().child(
+                            Label::new(ui::t("<no arguments>"))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate(),
+                        ),
+                    )
+                },
+            )
+            .into_any_element();
 
         let context =
             binding
@@ -2354,6 +2445,9 @@ impl KeymapEditor {
 
                     div()
                         .id(("keymap context", index))
+                        .text_ui_sm(cx)
+                        .text_color(cx.theme().colors().text_muted)
+                        .truncate()
                         .child(context.clone())
                         .when(
                             is_local
@@ -2369,16 +2463,24 @@ impl KeymapEditor {
                         .into_any_element()
                 });
 
-        let source = binding
-            .keybind_source()
-            .map(|source| ui::t(source.name()))
-            .unwrap_or_default()
-            .into_any_element();
+        let source = binding.keybind_source();
+        let source = Label::new(
+            source
+                .map(|source| ui::t(source.name()))
+                .unwrap_or_default(),
+        )
+        .size(LabelSize::Small)
+        .color(if source == Some(KeybindSource::User) {
+            Color::Accent
+        } else {
+            Color::Muted
+        })
+        .truncate()
+        .into_any_element();
 
         Some(vec![
             icon.into_any_element(),
             action,
-            action_arguments,
             keystrokes,
             context,
             source,
@@ -2390,6 +2492,7 @@ impl Render for KeymapEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut ui::Context<Self>) -> impl ui::IntoElement {
         if let SearchMode::KeyStroke { exact_match } = self.search_mode {
             let button = IconButton::new("keystrokes-exact-match", IconName::CaseSensitive)
+                .aria_label(ui::t("Toggle Exact Match Mode"))
                 .tooltip(move |_window, cx| {
                     Tooltip::for_action(
                         ui::t("Toggle Exact Match Mode"),
@@ -2488,14 +2591,14 @@ impl Render for KeymapEditor {
             .child(
                 Table::new(if compact {1} else {COLS})
                     .interactable(&self.table_interaction_state)
-                    .striped()
+                    .hide_row_borders()
                     .empty_table_callback({
                         let this = cx.entity();
                         move |window, cx| this.read(cx).render_no_matches_hint(window, cx)
                     })
                     .when(!compact, |table| table
                         .width_config(ColumnWidthConfig::redistributable(self.current_widths.clone()))
-                        .header(vec!["", ui::t("Action"), ui::t("Arguments"), ui::t("Keystrokes"), ui::t("Context"), ui::t("Source")])
+                        .header(vec!["", ui::t("Action"), ui::t("Keystrokes"), ui::t("Context"), ui::t("Source")])
                     )
                     .uniform_list(
                         if compact {"keymap-editor-list"} else {"keymap-editor-table"},
@@ -2575,9 +2678,8 @@ impl Render for KeymapEditor {
                                                 let overriding_binding = this.keybindings.get(conflict.index);
                                                 let context = overriding_binding.and_then(|binding| {
                                                     match conflict.override_source {
-                                                        KeybindSource::User  => Some(ui::t("your keymap")),
+                                                        KeybindSource::User => Some(ui::t("your keymap")),
                                                         KeybindSource::Vim => Some(ui::t("the vim keymap")),
-                                                        KeybindSource::Base => Some(ui::t("your base keymap")),
                                                         _ => {
                                                             log::error!("Unexpected override from the {} keymap", conflict.override_source.name());
                                                             None
@@ -2592,16 +2694,18 @@ impl Render for KeymapEditor {
                                             row.tooltip(Tooltip::text(ui::t("This action is unbound")))
                                         }),
                                 )
-                                .border_2()
+                                .border_1()
+                                .rounded_sm()
+                                .when(is_selected, |row| {
+                                    row.bg(cx.theme().colors().element_selected)
+                                        .border_color(cx.theme().colors().panel_focused_border)
+                                })
                                 .when(
                                     conflict.is_some_and(|conflict| {
                                         conflict.is_user_keybind_conflict()
                                     }),
                                     |row| row.bg(cx.theme().status().error_background),
                                 )
-                                .when(is_selected, |row| {
-                                    row.border_color(cx.theme().colors().panel_focused_border)
-                                })
                                 .into_any_element()
                         }),
                     ),
@@ -2809,11 +2913,6 @@ impl KeybindingEditorModal {
         let (action_editor, action_name_to_static) = if has_action_editor {
             let actions: Vec<&'static str> = cx.all_action_names().to_vec();
 
-            let humanized_names: HashMap<&'static str, SharedString> = actions
-                .iter()
-                .map(|&name| (name, command_palette::humanize_action_name(name).into()))
-                .collect();
-
             let action_name_to_static: HashMap<String, &'static str> = actions
                 .iter()
                 .map(|&name| (name.to_string(), name))
@@ -2831,7 +2930,7 @@ impl KeybindingEditorModal {
                     .unwrap();
                 editor_entity.update(cx, |editor, _cx| {
                     editor.set_completion_provider(Some(std::rc::Rc::new(
-                        ActionCompletionProvider::new(actions, humanized_names),
+                        ActionCompletionProvider::new(actions, ui::is_chinese()),
                     )));
                 });
 
@@ -3135,9 +3234,6 @@ impl KeybindingEditorModal {
             .get_selected_action_name(cx)
             .map_err(InputError::error)?;
 
-        let humanized_action_name: SharedString =
-            command_palette::humanize_action_name(action_name).into();
-
         let action_information = ActionInformation::new(
             action_name,
             None,
@@ -3145,6 +3241,7 @@ impl KeybindingEditorModal {
             cx.action_documentation(),
             &self.keymap_editor.read(cx).humanized_action_names,
         );
+        let humanized_action_name = action_information.humanized_name.clone();
 
         let keybind_for_save = if create {
             ProcessedBinding::Unmapped(action_information)
@@ -3360,9 +3457,24 @@ impl Render for KeybindingEditorModal {
         let matching_bindings_count = self.get_matching_bindings_count(cx);
         let key_context = self.key_context_internal(window, cx);
         let showing_completions = key_context.contains("showing_completions");
+        let focus = self.focus_handle(cx);
+        let show_shortcuts = !self.saving
+            && !showing_completions
+            && !self.keybind_editor.read(cx).is_recording(window);
+        let (title, description) = if self.action_editor.is_some() {
+            (SharedString::from(ui::t("Create Keybinding")), None)
+        } else {
+            let action = self.editing_keybind.action();
+            (action.humanized_name.clone(), action.documentation)
+        };
 
         v_flex()
-            .w(rems(34.))
+            .id("keybinding-editor-dialog")
+            .role(gpui::Role::Dialog)
+            .aria_label(title.clone())
+            .w(rems(34.)
+                .to_pixels(window.rem_size())
+                .min(window.viewport_size().width * 0.94))
             .elevation_3(cx)
             .key_context(key_context)
             .on_action(cx.listener(Self::confirm))
@@ -3374,37 +3486,17 @@ impl Render for KeybindingEditorModal {
             .child(
                 Modal::new("keybinding_editor_modal", None)
                     .header(
-                        ModalHeader::new().child(
-                            v_flex()
-                                .w_full()
-                                .pb_1p5()
-                                .mb_1()
-                                .gap_0p5()
-                                .border_b_1()
-                                .border_color(theme.border_variant)
-                                .when(self.action_editor.is_none(), |this| {
-                                    this.child(Label::new(
-                                        self.editing_keybind.action().humanized_name.clone(),
-                                    ))
-                                    .when_some(
-                                        self.editing_keybind.action().documentation,
-                                        |this, docs| {
-                                            this.child(
-                                                Label::new(ui::t(docs))
-                                                    .size(LabelSize::Small)
-                                                    .color(Color::Muted),
-                                            )
-                                        },
-                                    )
-                                })
-                                .when(self.action_editor.is_some(), |this| {
-                                    this.child(Label::new(ui::t("Create Keybinding")))
-                                }),
-                        ),
+                        ModalHeader::new()
+                            .child(Label::new(title).weight(gpui::FontWeight::SEMIBOLD))
+                            .when_some(description, |header, docs| header.description(ui::t(docs))),
                     )
                     .section(
                         Section::new().child(
                             v_flex()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(theme.border_variant)
+                                .pt_2()
                                 .gap_2p5()
                                 .when_some(
                                     self.creating
@@ -3477,10 +3569,13 @@ impl Render for KeybindingEditorModal {
                     .footer(
                         ModalFooter::new().end_slot(
                             h_flex()
-                                .gap_1()
+                                .gap_2()
                                 .child(
                                     Button::new("cancel", ui::t("Cancel"))
                                         .disabled(self.saving)
+                                        .key_binding(show_shortcuts.then(|| {
+                                            ui::KeyBinding::for_action_in(&menu::Cancel, &focus, cx)
+                                        }))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.cancel(&menu::Cancel, window, cx)
                                         })),
@@ -3494,7 +3589,11 @@ impl Render for KeybindingEditorModal {
                                             ui::t("Save")
                                         },
                                     )
+                                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
                                     .disabled(self.saving)
+                                    .key_binding(show_shortcuts.then(|| {
+                                        ui::KeyBinding::for_action_in(&menu::Confirm, &focus, cx)
+                                    }))
                                     .on_click(cx.listener(
                                         |this, _event, _window, cx| {
                                             this.save_or_display_error(cx);
@@ -4039,16 +4138,11 @@ async fn remove_keybinding(
 }
 
 fn collect_contexts_from_assets() -> Vec<SharedString> {
-    let mut keymap_assets = vec![
-        util::asset_str::<SettingsAssets>(settings::DEFAULT_KEYMAP_PATH),
-        util::asset_str::<SettingsAssets>(settings::VIM_KEYMAP_PATH),
+    let keymap_assets = [
+        settings::default_keymap(),
+        settings::vim_keymap(),
+        util::asset_str::<SettingsAssets>(settings::SPECIFIC_OVERRIDES_KEYMAP_PATH),
     ];
-    keymap_assets.extend(
-        BaseKeymap::OPTIONS
-            .iter()
-            .filter_map(|(_, base_keymap)| base_keymap.asset_path())
-            .map(util::asset_str::<SettingsAssets>),
-    );
 
     let mut contexts = HashSet::default();
 
@@ -4333,6 +4427,34 @@ mod tests {
     use serde_json::json;
     use settings::KeymapFileLoadResult;
     use workspace::{AppState, MultiWorkspace};
+
+    #[test]
+    fn keymap_contexts_include_platform_controls_and_explicit_modes() {
+        let contexts = collect_contexts_from_assets();
+        for context in ["Editor", "with_preview", "VimControl", "helix_normal"] {
+            assert!(contexts.iter().any(|value| value == context), "{context}");
+        }
+    }
+
+    #[test]
+    fn keymap_source_filters_keep_default_and_personal_bindings_separate() {
+        let mut filters = SourceFilters::ALL;
+        filters.user = false;
+        filters.vim_defaults = false;
+        assert!(filters.allows(Some(KeybindSource::Default)));
+        assert!(filters.allows(Some(KeybindSource::Unknown)));
+        assert!(filters.allows(None));
+        assert!(!filters.allows(Some(KeybindSource::Vim)));
+        assert!(!filters.allows(Some(KeybindSource::User)));
+
+        let personal = SourceFilters {
+            user: true,
+            ..SourceFilters::default()
+        };
+        assert!(personal.allows(Some(KeybindSource::User)));
+        assert!(!personal.allows(Some(KeybindSource::Default)));
+        assert!(!personal.allows(Some(KeybindSource::Vim)));
+    }
 
     async fn reload_keymap_from_file(fs: &Arc<FakeFs>, cx: &mut TestAppContext) {
         let content = fs.load(paths::keymap_file().as_path()).await.unwrap();
@@ -4669,6 +4791,103 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn keybinding_platform_save_records_then_saves_once(cx: &mut TestAppContext) {
+        let personal =
+            r#"[{"context":"KeymapEditor","bindings":{"ctrl-alt-f10":"zed::OpenKeymap"}}]"#;
+        let (fs, editor, workspace, mut view) = mounted_keymap(cx, personal).await;
+        view.update(|_, cx| {
+            let user = cx
+                .key_bindings()
+                .borrow()
+                .bindings()
+                .cloned()
+                .collect::<Vec<_>>();
+            cx.clear_key_bindings();
+            for path in [
+                settings::DEFAULT_KEYMAP_PATH,
+                settings::SPECIFIC_OVERRIDES_KEYMAP_PATH,
+            ] {
+                let defaults = KeymapFile::load_asset_allow_partial_failure(path, cx)
+                    .expect("platform keymap");
+                cx.bind_keys(
+                    defaults
+                        .into_iter()
+                        .map(|binding| binding.with_meta(KeybindSource::Default.meta())),
+                );
+            }
+            cx.bind_keys(user);
+            KeymapEventChannel::trigger_keymap_changed(cx);
+        });
+        view.run_until_parked();
+        editor.update_in(&mut view, |editor, window, cx| {
+            editor.selected_index = visible_rows_for_action(editor, "zed::OpenKeymap")
+                .first()
+                .copied();
+            editor.edit_binding(&EditBinding, window, cx);
+        });
+        view.run_until_parked();
+        let modal = workspace
+            .read_with(&view, |ws, cx| ws.active_modal::<KeybindingEditorModal>(cx))
+            .expect("binding dialog");
+        let input = modal.read_with(&view, |modal, _| modal.keybind_editor.clone());
+        let save = if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        };
+        let shortcut = gpui::Keystroke::parse(save).expect("save shortcut");
+        let path = paths::keymap_file().as_path();
+        let writes = fs.write_count_for_path(path);
+        view.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(input.focus_handle(cx).is_focused(window));
+        });
+        view.simulate_keystrokes("enter");
+        view.update(|window, cx| window.draw(cx).clear(cx));
+        view.simulate_keystrokes(save);
+        input.update_in(&mut view, |input, window, _| {
+            assert!(input.is_recording(window));
+            assert!(matches!(input.keystrokes(), [key] if shortcut.should_match(key)));
+        });
+        assert_eq!(fs.write_count_for_path(path), writes);
+        assert_eq!(fs.load(path).await.expect("unchanged binding"), personal);
+
+        view.simulate_keystrokes("escape escape escape");
+        let displayed = view.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let focus = input.focus_handle(cx);
+            assert!(focus.is_focused(window));
+            assert!(!input.read(cx).is_recording(window));
+            window.highest_precedence_binding_for_action_in(&menu::Confirm, &focus)
+        });
+        assert_eq!(fs.write_count_for_path(path), writes);
+        view.simulate_keystrokes(save);
+        view.run_until_parked();
+        assert_eq!(fs.write_count_for_path(path), writes + 1);
+        assert!(workspace.read_with(&view, |ws, cx| {
+            ws.active_modal::<KeybindingEditorModal>(cx).is_none()
+        }));
+        let content = fs.load(path).await.expect("saved binding");
+        view.update(|_, cx| {
+            let KeymapFileLoadResult::Success { key_bindings } = KeymapFile::load(&content, cx)
+            else {
+                panic!("the saved keymap must load");
+            };
+            let [binding] = key_bindings.as_slice() else {
+                panic!("replace only the edited binding");
+            };
+            assert_eq!(binding.action().name(), "zed::OpenKeymap");
+            assert!(matches!(binding.keystrokes(), [key] if shortcut.should_match(key)));
+        });
+        assert!(
+            displayed.is_some_and(
+                |binding| matches!(binding.keystrokes(), [key] if shortcut.should_match(key))
+            ),
+            "the focused recorder must advertise the same shortcut that saved the binding"
+        );
+    }
+
+    #[gpui::test]
     async fn keybinding_confirm_while_a_save_is_pending_writes_once(cx: &mut TestAppContext) {
         let (fs, editor, mut view) =
             setup_keymap_editor(cx, r#"[{"bindings":{"ctrl-f11":"zed::OpenKeymap"}}]"#).await;
@@ -4699,6 +4918,63 @@ mod tests {
         assert_eq!(fs.write_count_for_path(path), writes + 1);
         let content = fs.load(path).await.expect("saved binding");
         assert!(content.contains("ctrl-f10") && !content.contains("ctrl-f11"));
+    }
+
+    #[gpui::test]
+    async fn keybinding_action_completion_replaces_the_whole_query(cx: &mut TestAppContext) {
+        let (_, keymap, mut view) = setup_keymap_editor(cx, "[]").await;
+        let field = keymap.read_with(&view, |keymap, _| keymap.filter_editor.clone());
+        let name = "editor::ToggleBreakpoint";
+        let provider = ActionCompletionProvider::new(vec![name, "editor::SelectAll"], true);
+        for (query, prefix) in [
+            ("切换断点", "切换断点"),
+            ("toggle breakpoint", "toggle breakpoint"),
+            ("editor::ToggleBreakpoint", "editor::ToggleBreakpoint"),
+            ("切换断点xx", "切换断点"),
+        ] {
+            let buffer = view.update(|_, cx| cx.new(|cx| language::Buffer::local(query, cx)));
+            let position = buffer.read_with(&view, |buffer, _| buffer.anchor_before(prefix.len()));
+            let (trigger, responses) = field.update_in(&mut view, |_, window, cx| {
+                let trigger = provider.is_completion_trigger(&buffer, position, prefix, true, cx);
+                let responses = provider.completions(
+                    &buffer,
+                    position,
+                    serde_json::from_value(json!({"triggerKind": 1})).expect("explicit completion"),
+                    window,
+                    cx,
+                );
+                (trigger, responses)
+            });
+            let responses = responses.await.expect("action completions");
+            let [completion] = responses.first().expect("response").completions.as_slice() else {
+                panic!("expected a single matching action for {query}");
+            };
+            assert_eq!(completion.new_text, name);
+            buffer.read_with(&view, |buffer, _| {
+                assert_eq!(
+                    completion.replace_range.start.to_offset(buffer),
+                    0,
+                    "{query}"
+                );
+                assert_eq!(completion.replace_range.end.to_offset(buffer), query.len());
+            });
+            assert!(trigger, "{query}");
+        }
+    }
+
+    #[test]
+    fn action_search_keeps_english_without_repeating_it_in_the_keymap() {
+        let action = "editor::ToggleBreakpoint";
+        let translated = ActionName::new(action, true);
+        let english = ActionName::new(action, false);
+        assert_eq!(translated.display.as_str(), "编辑器：切换断点");
+        assert_eq!(english.display, english.searchable);
+        assert_eq!(
+            translated.searchable,
+            command_palette::bilingual_command_name(action, &english.display)
+        );
+        let unknown = ActionName::new("example::UntranslatedCommand", true);
+        assert_eq!(unknown.display, unknown.searchable);
     }
 
     #[test]

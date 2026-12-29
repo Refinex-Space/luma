@@ -34,7 +34,7 @@ Zed monitors your repository so that changes you make on the command line are in
 
 ### Configuration
 
-Open the Settings Editor (`Cmd+,` on macOS, `Ctrl+,` on Linux/Windows) to customize Git behavior. Settings are spread across two pages:
+Open the Settings Editor with {#kb zed::OpenSettings} to customize Git behavior. Two pages contain Git settings.
 
 - **Panels > Git Panel**: Panel position, tree vs flat view, status display style
 - **Version Control**: Gutter indicators, inline blame, hunk styles
@@ -45,7 +45,7 @@ The Git Panel docks on the left by default. To move it to the right, change **Gi
 
 #### Reviewing the Git Log
 
-Choose **Git Log** in the Git panel to open the log below the editor. The branch tree groups local branches, remote branches and tags by their slash-separated names. For example, expand **Local** → **feature** to find `feature/editor`. Searching reveals matching paths. Clearing the search restores the previous expansion state.
+Press {#kb git_log::ToggleFocus} or choose **Git Log** in the Git Panel to open the log. The branch tree groups local branches, remote branches and tags by their slash-separated names. For example, expand **Local** → **feature** to find `feature/editor`. Searching reveals matching paths. Clearing the search restores the previous expansion state.
 
 Select a branch to filter the log without switching your working tree. Mark a branch as a favorite to move it up in its group. Use **+** to keep a second log open with different filters. Switching repositories closes additional logs.
 
@@ -109,9 +109,9 @@ Click a file in the Git panel to preview its changes. Press Enter to focus the c
 
 The side-by-side view places line numbers and change actions between the two versions. Blue marks replacements, green marks additions and gray marks deletions. Open the arrow beside a change to see the actions available for that block. The staging area and historical revisions are read-only. Editing the working tree changes the source buffer.
 
-- Press `F7` or `Shift+F7` to move between changes.
-- Press `Alt+Right` or `Alt+Left` to move between files in the comparison.
-- Press `F4` to open the working tree file when available.
+- Press {#kb editor::GoToHunk} or {#kb editor::GoToPreviousHunk} to move between changes.
+- Press {#kb git::NextDiffFile} or {#kb git::PreviousDiffFile} to move between files in the comparison.
+- In a working tree diff, press {#kb git::OpenDiffSource} to open the source file when available.
 - Use the toolbar to collapse unchanged sections or switch between side-by-side and unified views. Narrow windows use a unified view automatically.
 - Open **Comparison Settings** in a working tree diff to choose a comparison, lock editing, wrap long lines or stage a file.
 
@@ -121,7 +121,7 @@ Use **Whitespace** in a single-file comparison to ignore leading and trailing sp
 
 ## Project Diff
 
-Open {#action git::Diff} ({#kb git::Diff}) to review changes across files. You can edit working tree excerpts directly. The revision labels tell you which versions you are comparing.
+With the Git Panel focused, press {#kb git::Diff} to review changes across files. You can edit working tree excerpts directly. The revision labels tell you which versions you are comparing.
 
 You can stage or unstage each hunk as well as a whole file by hitting the buttons on the tab bar or their corresponding keybindings.
 
@@ -205,7 +205,7 @@ Zed has two primary staging workflows, using either the Project Diff or the pane
 
 ### Using the Project Diff
 
-In the Project Diff view, you can focus on each hunk and stage them individually by clicking on the tab bar buttons or via the keybindings {#action git::StageAndNext} ({#kb git::StageAndNext}).
+In Project Diff, focus a hunk and use the tab bar buttons to stage it. Run {#action git::StageAndNext} to stage the current hunk and move to the next one.
 
 Similarly, stage all hunks at the same time with the {#action git::StageAll} ({#kb git::StageAll}) keybinding and then immediately commit with {#action git::Commit} ({#kb git::Commit}).
 
@@ -242,7 +242,7 @@ Enable **Check Whitespace and Conflict Markers** in **Commit Options** to run `g
 You can enter a commit message in either place.
 
 1. The first one is available right at the bottom of the Git Panel. Hitting {#kb git::Commit} immediately commits all of your staged changes.
-2. The second is available via the action {#action git::ExpandCommitEditor} or via hitting the {#kb git::ExpandCommitEditor} while focused in the Git Panel commit textarea.
+2. Focus the commit message field in the Git Panel and run {#action git::ExpandCommitEditor} to open the larger editor.
 
 ### Undoing a Commit
 
@@ -313,7 +313,7 @@ Select a conflicted file in the Git panel to open the three-way editor. For inli
 
 The two sides show the versions from Git's index. Edit the result in the center. **Show Merge Base** switches the left pane to the common ancestor when one exists. During a rebase, the current side is the branch being built and the incoming side is the commit being replayed.
 
-1. Use `F7` or `Shift+F7` to navigate conflicts. Choose **Accept Left**, **Accept Right** or **Accept Both**. Accepting both places the current version first.
+1. Use {#kb git::NextConflict} or {#kb git::PreviousConflict} to navigate conflicts. Choose **Accept Left**, **Accept Right** or **Accept Both**. Accepting both places the current version first.
 2. For a manual resolution, edit the result and choose **Mark Resolved**. Editing a resolved block can reopen it. **Reset Conflict** restores the initial draft for that block.
 3. Once every conflict is resolved, choose **Apply** and confirm. This replaces the contents of the open source buffer. Review, save and stage the file separately.
 
@@ -485,16 +485,16 @@ When viewing files with changes, Zed displays diff hunks that can be expanded or
 
 | Action                                    | Keybinding                            |
 | ----------------------------------------- | ------------------------------------- |
-| {#action git::Add}                        | {#kb git::Add}                        |
+| {#action git::Add}                        | —                                     |
 | {#action git::StageAll}                   | {#kb git::StageAll}                   |
 | {#action git::UnstageAll}                 | {#kb git::UnstageAll}                 |
-| {#action git::StageSection}               | {#kb git::StageSection}               |
-| {#action git::UnstageSection}             | {#kb git::UnstageSection}             |
+| {#action git::StageSection}               | —                                     |
+| {#action git::UnstageSection}             | —                                     |
 | {#action git::ToggleStaged}               | {#kb git::ToggleStaged}               |
 | {#action git::StageAndNext}               | {#kb git::StageAndNext}               |
 | {#action git::UnstageAndNext}             | {#kb git::UnstageAndNext}             |
 | {#action git::Commit}                     | {#kb git::Commit}                     |
-| {#action git::ExpandCommitEditor}         | {#kb git::ExpandCommitEditor}         |
+| {#action git::ExpandCommitEditor}         | —                                     |
 | {#action git::Push}                       | {#kb git::Push}                       |
 | {#action git::ForcePush}                  | {#kb git::ForcePush}                  |
 | {#action git::Pull}                       | {#kb git::Pull}                       |
@@ -503,22 +503,22 @@ When viewing files with changes, Zed displays diff hunks that can be expanded or
 | {#action git::Diff}                       | {#kb git::Diff}                       |
 | {#action git::Restore}                    | {#kb git::Restore}                    |
 | {#action git::RestoreFile}                | {#kb git::RestoreFile}                |
-| {#action git::Branch}                     | {#kb git::Branch}                     |
-| {#action git::Switch}                     | {#kb git::Switch}                     |
-| {#action git::CheckoutBranch}             | {#kb git::CheckoutBranch}             |
+| {#action git::Branch}                     | —                                     |
+| {#action git::Switch}                     | —                                     |
+| {#action git::CheckoutBranch}             | —                                     |
 | {#action git::Worktree}                   | {#kb git::Worktree}                   |
 | {#action git::Blame}                      | {#kb git::Blame}                      |
-| {#action git::StashAll}                   | {#kb git::StashAll}                   |
-| {#action git::StashTracked}               | {#kb git::StashTracked}               |
-| {#action git::StashStaged}                | {#kb git::StashStaged}                |
-| {#action git::StashPop}                   | {#kb git::StashPop}                   |
-| {#action git::StashApply}                 | {#kb git::StashApply}                 |
-| {#action git::ViewStash}                  | {#kb git::ViewStash}                  |
-| {#action editor::ToggleGitBlameInline}    | {#kb editor::ToggleGitBlameInline}    |
+| {#action git::StashAll}                   | —                                     |
+| {#action git::StashTracked}               | —                                     |
+| {#action git::StashStaged}                | —                                     |
+| {#action git::StashPop}                   | —                                     |
+| {#action git::StashApply}                 | —                                     |
+| {#action git::ViewStash}                  | —                                     |
+| {#action editor::ToggleGitBlameInline}    | —                                     |
 | {#action editor::ExpandAllDiffHunks}      | {#kb editor::ExpandAllDiffHunks}      |
 | {#action editor::ToggleSelectedDiffHunks} | {#kb editor::ToggleSelectedDiffHunks} |
 
-> Not all actions have default keybindings, but can be bound by [customizing your keymap](./key-bindings.md#user-keymaps).
+> A dash means the action has no default shortcut. Run the action by name or [assign a shortcut](./key-bindings.md#keymap-editor).
 
 ## Git CLI Configuration
 

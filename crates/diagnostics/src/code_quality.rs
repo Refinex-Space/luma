@@ -5,6 +5,7 @@ mod fixes;
 mod inspection_actions;
 mod inspections;
 mod panel;
+pub use panel::ToggleFocus as ToggleQualityPanel;
 pub mod review;
 mod review_store;
 mod scope;

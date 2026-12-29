@@ -632,7 +632,6 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::TextRenderingMode>(render_dropdown)
         .add_basic_renderer::<settings::FontFamilyName>(render_font_picker)
         .add_basic_renderer::<settings::UiLanguage>(render_dropdown)
-        .add_basic_renderer::<settings::BaseKeymapContent>(render_dropdown)
         .add_basic_renderer::<settings::MultiCursorModifier>(render_dropdown)
         .add_basic_renderer::<settings::HideMouseMode>(render_dropdown)
         .add_basic_renderer::<settings::ReduceMotionMode>(render_dropdown)
@@ -1070,6 +1069,7 @@ pub struct SettingsWindow {
     maven: maven_settings::State,
     title_bar: Option<Entity<PlatformTitleBar>>,
     original_window: Option<WindowHandle<MultiWorkspace>>,
+    keymap_open_failed: bool,
     files: Vec<(SettingsUiFile, FocusHandle)>,
     worktree_root_dirs: HashMap<WorktreeId, String>,
     current_file: SettingsUiFile,
@@ -1993,6 +1993,32 @@ impl SettingsWindow {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn test_keymap_items(&self) -> Option<(Vec<String>, gpui::Bounds<gpui::Pixels>)> {
+        if self.current_page().title != "Keymap"
+            || self.has_query
+            || !self.sub_page_stack.is_empty()
+        {
+            return None;
+        }
+        let mut labels = Vec::new();
+        let mut action = None;
+        for (index, (_, item)) in self.visible_page_items().enumerate() {
+            let label = match item {
+                SettingsPageItem::SectionHeader(title) => *title,
+                SettingsPageItem::ActionLink(link) => {
+                    // The first list item is the page heading.
+                    action = self.list_state.bounds_for_item(index + 1);
+                    link.button_text.as_str()
+                }
+                SettingsPageItem::SettingItem(item) => item.field.json_path()?,
+                _ => return None,
+            };
+            labels.push(label.to_owned());
+        }
+        Some((labels, action?))
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn test_with_workspace(
         original_window: Option<WindowHandle<MultiWorkspace>>,
         window: &mut Window,
@@ -2211,6 +2237,7 @@ impl SettingsWindow {
         let mut this = Self {
             title_bar,
             original_window,
+            keymap_open_failed: false,
 
             worktree_root_dirs: HashMap::default(),
             files: vec![],
@@ -2848,6 +2875,7 @@ impl SettingsWindow {
     ) {
         if workspace.is_some() && self.original_window != workspace {
             self.original_window = workspace;
+            self.keymap_open_failed = false;
             self.fetch_files(window, cx);
             cx.notify();
         }
@@ -4469,7 +4497,17 @@ impl SettingsWindow {
                     .gap_2()
                     .child(page_header)
                     .child(warning_banner)
-                    .child(restricted_banner),
+                    .child(restricted_banner)
+                    .when(self.keymap_open_failed && self.current_page().title == "Keymap", |body| {
+                        let message = ui::t("The original window is unavailable. Open Settings from a project to edit keybindings.");
+                        body.child(
+                            div()
+                                .id("keymap-open-error")
+                                .role(Role::Alert)
+                                .aria_label(message)
+                                .child(Label::new(message).size(LabelSize::Small).color(Color::Error)),
+                        )
+                    }),
             )
             .when_some(
                 current_sub_page.and_then(|page| page.catalog.as_ref()),
@@ -4496,6 +4534,35 @@ impl SettingsWindow {
                     cx,
                 )
             })
+    }
+
+    fn open_keymap(&mut self, window: &mut Window, cx: &mut App) {
+        let activate = window.is_window_active();
+        let opened = self.original_window.is_some_and(|handle| {
+            handle
+                .update(cx, |multi, source, cx| {
+                    // Settings can outlive its project. Target the rendered pane,
+                    // not whichever window happens to be active when the event runs.
+                    let focus = multi.workspace().focus_handle(cx);
+                    let action = zed_actions::OpenKeymap;
+                    if !source.is_action_available_in(&action, &focus, cx) {
+                        return false;
+                    }
+                    focus.dispatch_action(&action, source, cx);
+                    if activate {
+                        source.activate_window();
+                    }
+                    true
+                })
+                .log_err()
+                .unwrap_or(false)
+        });
+        if opened {
+            window.remove_window();
+        } else {
+            self.keymap_open_failed = true;
+            window.refresh();
+        }
     }
 
     /// This function will create a new settings file if one doesn't exist
@@ -6220,6 +6287,7 @@ pub mod test {
             Self {
                 title_bar: None,
                 original_window: None,
+                keymap_open_failed: false,
                 worktree_root_dirs: HashMap::default(),
                 files: Vec::default(),
                 current_file: SettingsUiFile::User,
@@ -6622,6 +6690,7 @@ pub mod test {
         let mut settings_window = SettingsWindow {
             title_bar: None,
             original_window: None,
+            keymap_open_failed: false,
             worktree_root_dirs: HashMap::default(),
             files: Vec::default(),
             current_file: crate::SettingsUiFile::User,
@@ -7627,6 +7696,147 @@ pub mod test {
                 cx,
             ));
         });
+    }
+
+    async fn keymap_settings_source(
+        cx: &mut gpui::TestAppContext,
+    ) -> (WindowHandle<MultiWorkspace>, Rc<std::cell::Cell<usize>>) {
+        let app = cx.update(|cx| {
+            register_settings(cx);
+            release_channel::init("0.0.0".parse().expect("test version"), cx);
+            crate::init(cx);
+            let app = AppState::test(cx);
+            AppState::set_global(app.clone(), cx);
+            app
+        });
+        let project = Project::test(app.fs.clone(), [], cx).await;
+        let source = cx.add_window(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::new(None, project, app, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let opened = Rc::new(std::cell::Cell::new(0));
+        source
+            .update(cx, |multi, window, cx| {
+                let opened = opened.clone();
+                multi.workspace().update(cx, |workspace, cx| {
+                    workspace.register_action(move |_, _: &zed_actions::OpenKeymap, _, _| {
+                        opened.set(opened.get() + 1);
+                    });
+                    cx.notify();
+                });
+                window.focus(&multi.workspace().focus_handle(cx), cx);
+            })
+            .expect("source window");
+        cx.run_until_parked();
+        (source, opened)
+    }
+
+    #[gpui::test]
+    async fn keymap_settings_keyboard_navigation_opens_the_source(cx: &mut gpui::TestAppContext) {
+        let (source, opened) = keymap_settings_source(cx).await;
+        cx.update(|cx| {
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                settings::DEFAULT_KEYMAP_PATH,
+                cx,
+            )
+            .expect("platform keymap");
+            cx.bind_keys(bindings);
+        });
+        let preferences = cx.add_window(|window, cx| {
+            window.activate_window();
+            SettingsWindow::new(Some(source), window, cx)
+        });
+        let mut view = gpui::VisualTestContext::from_window(preferences.into(), cx);
+        view.simulate_resize(gpui::size(px(626.), px(680.)));
+        view.run_until_parked();
+        let toggle = if cfg!(target_os = "macos") {
+            "cmd-shift-e"
+        } else {
+            "ctrl-shift-e"
+        };
+        for key in [toggle, "pagedown", "pagedown", toggle] {
+            view.simulate_keystrokes(key);
+            for _ in 0..3 {
+                view.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                });
+                view.run_until_parked();
+            }
+        }
+        preferences
+            .update(cx, |settings, window, cx| {
+                assert!(window.is_window_active());
+                assert_eq!(settings.current_page().title, "Keymap");
+                let (index, _) = settings
+                    .visible_page_items()
+                    .find(|(_, item)| matches!(item, SettingsPageItem::ActionLink(_)))
+                    .expect("visible Open Keymap link");
+                assert!(
+                    settings
+                        .focus_handle_for_content_element(index, cx)
+                        .contains_focused(window, cx),
+                    "keyboard navigation should focus the Open Keymap button"
+                );
+            })
+            .expect("settings window");
+        // GPUI buttons activate on release, while simulate_keystrokes sends only key-down.
+        view.simulate_keystrokes("enter");
+        view.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").expect("enter key"),
+        });
+        assert_eq!(opened.get(), 1);
+        assert!(preferences.read_with(cx, |_, _| ()).is_err());
+    }
+
+    #[gpui::test]
+    async fn keymap_settings_dispatch_to_the_source_or_stay_open(cx: &mut gpui::TestAppContext) {
+        let (source, opened) = keymap_settings_source(cx).await;
+        let open = |original, cx: &mut gpui::TestAppContext| {
+            let settings = cx.add_window(|window, cx| SettingsWindow::new(original, window, cx));
+            settings
+                .update(cx, |settings, window, cx| {
+                    settings.open_root_page("Keymap", window, cx);
+                    let on_click = settings
+                        .current_page()
+                        .items
+                        .iter()
+                        .find_map(|item| {
+                            if let SettingsPageItem::ActionLink(link) = item {
+                                Some(link.on_click.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .expect("Open Keymap action");
+                    on_click(settings, window, cx);
+                })
+                .expect("settings window");
+            cx.run_until_parked();
+            settings
+        };
+        let settings = open(Some(source), cx);
+        assert_eq!(opened.get(), 1);
+        assert!(settings.read_with(cx, |_, _| ()).is_err());
+        source
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("close source");
+        cx.run_until_parked();
+        for original in [Some(source), None] {
+            let settings = open(original, cx);
+            let (page, failed) = settings
+                .read_with(cx, |settings, _| {
+                    (settings.current_page().title, settings.keymap_open_failed)
+                })
+                .expect("keep preferences open if the project is unavailable");
+            assert_eq!(page, "Keymap");
+            assert!(failed, "explain how to reopen the keymap");
+            assert_eq!(opened.get(), 1);
+            assert_eq!(cx.read(|cx| cx.windows().len()), 1);
+            settings
+                .update(cx, |_, window, _| window.remove_window())
+                .expect("close preferences");
+            cx.run_until_parked();
+        }
     }
 
     #[gpui::test]

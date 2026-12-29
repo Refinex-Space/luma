@@ -247,6 +247,7 @@ pub struct CompletionsMenu {
     pub id: CompletionId,
     pub source: CompletionsMenuSource,
     pub(super) jdt_server: Option<lsp::LanguageServerId>,
+    pub(super) type_fits: Arc<[crate::completions::expected::Fit]>,
     pub(super) documentation: Option<project::lsp_store::DocumentationContext>,
     pub(super) secondary_cursors: Arc<[usize]>,
     sort_completions: bool,
@@ -288,6 +289,8 @@ enum MarkdownCacheKey {
 pub enum CompletionsMenuSource {
     /// Show all completions (words, snippets, LSP)
     Normal,
+    /// Use provider results only and prefer the type required by the current expression.
+    Smart,
     /// Show only snippets (not words or LSP)
     ///
     /// Used after typing a non-word character
@@ -398,6 +401,7 @@ impl CompletionsMenu {
             id,
             source,
             jdt_server: None,
+            type_fits: Arc::default(),
             secondary_cursors: Arc::default(),
             documentation: None,
             sort_completions,
@@ -504,6 +508,7 @@ impl CompletionsMenu {
             language_registry: None,
             language: None,
             jdt_server: None,
+            type_fits: Arc::default(),
             secondary_cursors: Arc::default(),
             documentation: None,
             display_options: CompletionDisplayOptions::default(),
@@ -1526,6 +1531,7 @@ impl CompletionsMenu {
         let preselected_candidates = self.preselected_candidates.clone();
         let sort_completions = self.sort_completions;
         let snippet_sort_order = self.snippet_sort_order;
+        let type_fits = self.type_fits.clone();
         cx.foreground_executor().spawn(async move {
             let (mut results, query_at_anchor, recovered_candidates) = matches_task.await;
 
@@ -1564,13 +1570,41 @@ impl CompletionsMenu {
                 }
             });
 
-            let preselected = preselected_candidate(
-                &results.filter_matches,
-                &preselected_candidates,
-                &query_for_start,
-                snippet_sort_order,
-                &completions_ref,
-            );
+            let mut typed_selection = None;
+            if !type_fits.is_empty() {
+                use crate::completions::expected::Fit;
+                let fit = |result: &StringMatch| {
+                    type_fits
+                        .get(result.candidate_id)
+                        .copied()
+                        .unwrap_or(Fit::Unknown)
+                };
+                let group = |result: &StringMatch| {
+                    completions_ref
+                        .get(result.candidate_id)
+                        .and_then(|item| item.group.as_ref())
+                };
+                for items in results
+                    .filter_matches
+                    .chunk_by_mut(|left, right| group(left) == group(right))
+                {
+                    items.sort_by_key(fit);
+                }
+                typed_selection = results
+                    .filter_matches
+                    .iter()
+                    .find(|item| fit(item) < Fit::Unknown)
+                    .map(|item| item.candidate_id);
+            }
+            let preselected = typed_selection.or_else(|| {
+                preselected_candidate(
+                    &results.filter_matches,
+                    &preselected_candidates,
+                    &query_for_start,
+                    snippet_sort_order,
+                    &completions_ref,
+                )
+            });
             results.filter_matches.retain(|filter_match| {
                 !recovered_candidates.contains(&filter_match.candidate_id)
                     || preselected == Some(filter_match.candidate_id)
@@ -2303,7 +2337,7 @@ impl CodeActionsMenu {
                 ContextMenuOrigin::GutterIndicator(*row)
             }
             Some(CodeActionSource::QuickActionBar) => ContextMenuOrigin::QuickActionBar,
-            None => ContextMenuOrigin::Cursor,
+            Some(CodeActionSource::Refactor) | None => ContextMenuOrigin::Cursor,
         }
     }
 

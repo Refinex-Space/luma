@@ -353,6 +353,29 @@ impl Editor {
         }
     }
 
+    pub(super) fn refactor_this(
+        &mut self,
+        _: &actions::RefactorThis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .language_at(self.selections.newest_anchor().head(), cx)
+            .is_some_and(|language| language.name() == "Java")
+        {
+            self.java_refactor(None, window, cx);
+            return;
+        }
+        self.toggle_code_actions(
+            &ToggleCodeActions {
+                deployed_from: Some(CodeActionSource::Refactor),
+                quick_launch: false,
+            },
+            window,
+            cx,
+        );
+    }
+
     /// Toggles an action selection menu for the latest selection.
     /// May show LSP code actions, code lens' command, runnables and potentially more entities applicable as actions.
     /// Previous menu toggled with this method will be closed.
@@ -386,7 +409,7 @@ impl Editor {
         drop(context_menu);
         if matches!(
             action.deployed_from,
-            None | Some(CodeActionSource::QuickActionBar)
+            None | Some(CodeActionSource::QuickActionBar | CodeActionSource::Refactor)
         ) && let Some(reason) = self.action_availability(action, cx).reason()
         {
             if let Some(workspace) = self.workspace() {
@@ -447,7 +470,9 @@ impl Editor {
 
         let project = self.project.clone();
         let runnable_task = match deployed_from {
-            Some(CodeActionSource::Indicator(_)) => Task::ready(Ok(Default::default())),
+            Some(CodeActionSource::Indicator(_) | CodeActionSource::Refactor) => {
+                Task::ready(Ok(Default::default()))
+            }
             _ => {
                 let mut task_context_task = Task::ready(Ok(None));
                 let workspace = self.workspace().map(|w| w.downgrade());
@@ -518,7 +543,29 @@ impl Editor {
                         let point_range = location.range.to_point(&snapshot);
                         (point_range.start.row..=point_range.end.row).contains(&buffer_row)
                     })
-                    .map(|ActionFetchReady { actions, .. }| actions),
+                    .map(|ActionFetchReady { actions, .. }| {
+                        if deployed_from != Some(CodeActionSource::Refactor) {
+                            return actions;
+                        }
+                        // Filter the provider entries together with their resolution handles.
+                        // A displayed index must keep identifying the original provider action.
+                        actions
+                            .iter()
+                            .filter(|entry| {
+                                let project::LspAction::Action(action) = &entry.action.lsp_action
+                                else {
+                                    return false;
+                                };
+                                entry.lens.is_none()
+                                    && action.disabled.is_none()
+                                    && action.kind.as_ref().is_some_and(|kind| {
+                                        let kind = kind.as_str();
+                                        kind == "refactor" || kind.starts_with("refactor.")
+                                    })
+                            })
+                            .cloned()
+                            .collect::<Rc<[_]>>()
+                    }),
                 None => None,
             };
 
@@ -546,6 +593,20 @@ impl Editor {
 
                     // Don't show the menu if there are no actions available
                     if actions.is_empty() {
+                        if deployed_from == Some(CodeActionSource::Refactor)
+                            && let Some(workspace) = editor.workspace()
+                        {
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.show_toast(
+                                    Toast::new(
+                                        NotificationId::unique::<actions::RefactorThis>(),
+                                        ui::t("No refactorings are available for this selection."),
+                                    )
+                                    .autohide(),
+                                    cx,
+                                );
+                            });
+                        }
                         cx.notify();
                         return;
                     }

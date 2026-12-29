@@ -7525,7 +7525,7 @@ Example:
 }
 ```
 
-To preview and enable a settings profile, open the command palette via {#kb command_palette::Toggle} and search for {#action settings_profile_selector::Toggle}.
+To preview and enable a settings profile, press {#kb search::FindAction} and run {#action settings_profile_selector::Toggle}.
 
 ## Platform and Release-Channel Overrides {#platform-and-release-channel-overrides}
 

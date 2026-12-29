@@ -27,7 +27,7 @@ For a library, use `cargo new --lib my_library`, then open `my_library` in Luma.
 
 If Luma cannot create or open the folder, follow the [recovery steps](../getting-started.md#create-a-local-project).
 
-Use {#kb file_finder::Toggle} to find a file, {#kb project_symbols::Toggle} to find a symbol, and {#kb search::SearchEverywhere} to search across files, symbols, and actions. Press {#kb project_panel::ToggleFocus} to browse the file tree.
+Press {#kb search::SearchEverywhere} to search across files, classes, symbols, and actions. To go straight to one category, use {#kb search::FindClass} for a class, {#kb search::FindFile} for a file, or {#kb search::FindSymbol} for a symbol. Press {#kb project_panel::ToggleFocus} to browse the project tree.
 
 ## Set Up Editor Preferences
 
@@ -45,22 +45,26 @@ Run {#action zed::OpenSettingsFile} to edit your personal `settings.json`. Run {
 
 Check `format_on_save` before editing an existing project to avoid reformatting an entire file when you change one line.
 
-## Differences in Keybindings
+## Keyboard shortcuts {#differences-in-keybindings}
 
-Open the [Keymap Editor](../key-bindings.md#keymap-editor) with {#kb zed::OpenKeymap} to find or change a shortcut. You can also search for an action in the command palette with {#kb command_palette::Toggle}.
+Luma uses JetBrains-style shortcuts for your platform. Press {#kb search::FindAction} to find a command, then choose **Change Keybinding…** or **Add Keybinding…**. To browse or reset individual shortcuts, run {#action zed::OpenKeymap} and open the [Keymap Editor](../key-bindings.md#keymap-editor).
 
-| Task                              | Luma shortcut                    |
-| --------------------------------- | -------------------------------- |
-| Show recent files                 | {#kb search::SearchEverywhere}   |
-| Show the current file's structure | {#kb outline::Toggle}            |
-| Go to definition                  | {#kb editor::GoToDefinition}     |
-| Find usages                       | {#kb editor::FindAllReferences}  |
-| Go to the next diagnostic         | {#kb editor::GoToDiagnostic}     |
-| Run a task                        | {#kb task::Spawn}                |
-| Start debugging                   | {#kb debugger::Start}            |
-| Stop debugging                    | {#kb debugger::Stop}             |
-| Toggle the right dock             | {#kb workspace::ToggleRightDock} |
-| Split the pane to the right       | {#kb pane::SplitRight}           |
+| Task                                  | Luma shortcut                              |
+| ------------------------------------- | ------------------------------------------ |
+| Show recent files                     | {#kb file_finder::RecentFiles}             |
+| Show recent locations                 | {#kb file_finder::RecentLocations}         |
+| Show the current file's structure     | {#kb outline::Toggle}                      |
+| Go to definition                      | {#kb editor::GoToDefinition}               |
+| Find usages                           | {#kb editor::FindAllReferences}            |
+| Go to the next diagnostic             | {#kb editor::GoToDiagnostic}               |
+| Choose a task to run                  | {#kb debugger::ChooseRunConfiguration}     |
+| Run the selected task                 | {#kb debugger::RunSelectedConfiguration}   |
+| Choose a debug configuration          | {#kb debugger::ChooseDebugConfiguration}   |
+| Debug the selected configuration      | {#kb debugger::DebugSelectedConfiguration} |
+| Stop the active task or debug session | {#kb debugger::StopActiveExecution}        |
+| Toggle all docks                      | {#kb workspace::ToggleAllDocks}            |
+
+To toggle only the right dock, run {#action workspace::ToggleRightDock}. To split an editor, run {#action pane::SplitRight}.
 
 For more shortcuts, see [editing](../key-bindings.md#editing-shortcuts), [subword navigation](../key-bindings.md#subword-navigation), and [finding files and symbols](../finding-navigating.md#quick-reference).
 
@@ -130,7 +134,7 @@ Both editors store per-project configuration in a hidden folder. RustRover uses 
 ]
 ```
 
-- Use {#kb task::Spawn} to run tasks quickly
+- Press {#kb debugger::ChooseRunConfiguration} to choose a task to run
 - Lean on your terminal ({#kb terminal_panel::Toggle}) for anything tasks don't cover
 
 ### No Cargo Integration UI
@@ -153,14 +157,14 @@ Luma doesn't have a Cargo GUI. You work with Cargo through:
 
 In the Classic layout, open a panel from its toolbar button or use its shortcut.
 
-| RustRover Tool Window | Panel          | Luma shortcut                    |
-| --------------------- | -------------- | -------------------------------- |
-| Project               | Project Panel  | {#kb project_panel::ToggleFocus} |
-| Git                   | Git Panel      | {#kb git_panel::ToggleFocus}     |
-| Terminal              | Terminal Panel | {#kb terminal_panel::Toggle}     |
-| Structure             | Outline Panel  | {#kb outline_panel::ToggleFocus} |
-| Problems              | Diagnostics    | {#kb diagnostics::Deploy}        |
-| Debug                 | Debug Panel    | {#kb debug_panel::ToggleFocus}   |
+| RustRover Tool Window | Panel          | Luma shortcut                     |
+| --------------------- | -------------- | --------------------------------- |
+| Project               | Project Panel  | {#kb project_panel::ToggleFocus}  |
+| Git                   | Git Panel      | {#kb git_panel::ToggleFocus}      |
+| Terminal              | Terminal Panel | {#kb terminal_panel::Toggle}      |
+| Structure             | Outline Panel  | {#kb outline_panel::ToggleFocus}  |
+| Problems              | Problems       | {#kb diagnostics::ToggleProblems} |
+| Debug                 | Debug Panel    | {#kb debug_panel::ToggleFocus}    |
 
 To move a panel, right-click its button and choose a dock position. See [panel layout](../getting-started.md#panel-layout).
 
@@ -176,11 +180,11 @@ Both RustRover and Luma offer integrated debugging for Rust, but using different
 To debug Rust code in Luma:
 
 - Set breakpoints with {#kb editor::ToggleBreakpoint}
-- Start debugging with {#kb debugger::Start} and select a debug target
+- Press {#kb debugger::ChooseDebugConfiguration} and select a debug target
 - Step through code with {#kb debugger::StepInto} (step into), {#kb debugger::StepOver} (step over), {#kb debugger::StepOut} (step out)
 - Continue execution with {#kb debugger::Continue}
 
-Luma can automatically detect debuggable targets in your Cargo project. Press {#kb debugger::Start} to see available options.
+Luma can automatically detect debuggable targets in your Cargo project. Press {#kb debugger::ChooseDebugConfiguration} to see available options.
 
 For more control, create a `.zed/debug.json` file:
 
@@ -229,7 +233,7 @@ The test output appears in the terminal panel. For more detailed output, use:
 
 ### Extensions vs. Plugins
 
-Choose **Plugins** on the welcome page or press {#kb zed::Extensions} to [browse extensions](../extensions.md).
+Choose **Plugins** on the welcome page or run {#action zed::Extensions} to [browse extensions](../extensions.md).
 
 RustRover has a full JetBrains plugin catalog.
 
@@ -271,7 +275,7 @@ On licensing and telemetry:
 
 ## Using AI in Luma
 
-For a chat, open the Agent Panel with {#kb agent::ToggleFocus} and choose **New Thread**. Select a [native runtime or ACP connection](../ai/agents.md).
+For a chat, run {#action agent::ToggleFocus} to open the Agent Panel and choose **New Thread**. Select a [native runtime or ACP connection](../ai/agents.md).
 
 ### Configuring GitHub Copilot
 

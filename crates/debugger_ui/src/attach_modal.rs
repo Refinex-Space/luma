@@ -61,6 +61,7 @@ impl AttachModalDelegate {
 pub struct AttachModal {
     _subscription: Subscription,
     pub(crate) picker: Entity<Picker<AttachModalDelegate>>,
+    pending_project: Option<WeakEntity<Project>>,
 }
 
 impl AttachModal {
@@ -72,10 +73,19 @@ impl AttachModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let processes_task = get_processes_for_project(&project, cx);
+        let mut picker = Self::with_processes(workspace, Arc::new([]), modal, intent, window, cx);
+        if modal {
+            Self::load_processes(&project, window, cx);
+        } else {
+            // The embedded picker is constructed for every task and debug chooser.
+            // Wait until the user displays Attach before reading local or remote processes.
+            picker.pending_project = Some(project.downgrade());
+        }
+        picker
+    }
 
-        let modal = Self::with_processes(workspace, Arc::new([]), modal, intent, window, cx);
-
+    fn load_processes(project: &Entity<Project>, window: &mut Window, cx: &mut Context<Self>) {
+        let processes_task = get_processes_for_project(project, cx);
         cx.spawn_in(window, async move |this, cx| {
             let processes = processes_task.await;
             this.update_in(cx, |modal, window, cx| {
@@ -87,8 +97,6 @@ impl AttachModal {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
-
-        modal
     }
 
     pub(super) fn with_processes(
@@ -108,6 +116,7 @@ impl AttachModal {
             .when(!modal, |picker| picker.embedded())
         });
         Self {
+            pending_project: None,
             _subscription: cx.subscribe(&picker, |_, _, _, cx| {
                 cx.emit(DismissEvent);
             }),
@@ -117,7 +126,14 @@ impl AttachModal {
 }
 
 impl Render for AttachModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl ui::IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl ui::IntoElement {
+        if let Some(project) = self
+            .pending_project
+            .take()
+            .and_then(|project| project.upgrade())
+        {
+            Self::load_processes(&project, window, cx);
+        }
         v_flex()
             .key_context("AttachModal")
             .track_focus(&self.focus_handle(cx))
@@ -362,7 +378,22 @@ impl PickerDelegate for AttachModalDelegate {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct ProcessRequests(usize);
+
+#[cfg(test)]
+impl gpui::Global for ProcessRequests {}
+
 fn get_processes_for_project(project: &Entity<Project>, cx: &mut App) -> Task<Arc<[Candidate]>> {
+    #[cfg(any(test, feature = "test-support"))]
+    if project.read(cx).fs().is_fake() {
+        #[cfg(test)]
+        {
+            cx.default_global::<ProcessRequests>().0 += 1;
+        }
+        return Task::ready(Arc::new([]));
+    }
     let project = project.read(cx);
 
     if let Some(remote_client) = project.remote_client() {
@@ -416,6 +447,62 @@ fn get_processes_for_project(project: &Entity<Project>, cx: &mut App) -> Task<Ar
         let processes = processes.into_iter().collect();
         Task::ready(processes)
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+async fn attach_tab_requests_processes_only_after_explicit_selection(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::new_process_modal::{
+        ActivateAttachTab, ActivateDebugTab, ActivateTaskTab, NewProcessModal,
+    };
+
+    crate::tests::init_test(cx);
+    let project = Project::test(project::FakeFs::new(cx.executor()), [], cx).await;
+    let window = crate::tests::init_test_workspace(&project, cx).await;
+    let cx = &mut gpui::VisualTestContext::from_window(*window, cx);
+    cx.dispatch_action(crate::ChooseRunConfiguration);
+    cx.run_until_parked();
+    let modal = window
+        .read_with(cx, |multi, cx| {
+            multi
+                .workspace()
+                .read(cx)
+                .active_modal::<NewProcessModal>(cx)
+        })
+        .expect("workspace")
+        .expect("task selector");
+    cx.dispatch_action(ActivateDebugTab);
+    cx.run_until_parked();
+    assert_eq!(
+        modal.read_with(cx, |modal, _| modal.mode()),
+        crate::NewProcessMode::Debug
+    );
+    assert_eq!(
+        cx.update(|_, cx| cx.default_global::<ProcessRequests>().0),
+        0
+    );
+    cx.dispatch_action(ActivateAttachTab);
+    cx.run_until_parked();
+    assert_eq!(
+        modal.read_with(cx, |modal, _| modal.mode()),
+        crate::NewProcessMode::Attach
+    );
+    assert_eq!(
+        cx.update(|_, cx| cx.default_global::<ProcessRequests>().0),
+        1
+    );
+    cx.dispatch_action(ActivateTaskTab);
+    cx.run_until_parked();
+    assert_eq!(
+        modal.read_with(cx, |modal, _| modal.mode()),
+        crate::NewProcessMode::Task
+    );
+    assert_eq!(
+        cx.update(|_, cx| cx.default_global::<ProcessRequests>().0),
+        1
+    );
 }
 
 #[cfg(test)]

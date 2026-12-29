@@ -31,6 +31,7 @@ test-support = [
 ]
 visual-tests = [
     "diagnostics/test-support",
+    "keymap_editor/test-support",
     "database_ui/test-support",
     "lsp_locations/test-support",
     "debugger_ui/test-support",

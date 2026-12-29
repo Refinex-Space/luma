@@ -2,6 +2,7 @@ mod arguments;
 mod declared_type;
 
 use arguments::{Arguments, arguments};
+pub(super) use arguments::{assignment_type, direct_return_type};
 use collections::{HashMap, HashSet};
 use fuzzy::StringMatch;
 use gpui::{App, Entity};
@@ -140,14 +141,14 @@ impl Parameters<'_> {
     }
 }
 
-fn primitive(ty: &str) -> bool {
+pub(super) fn primitive(ty: &str) -> bool {
     matches!(
         ty,
         "boolean" | "char" | "byte" | "short" | "int" | "long" | "float" | "double"
     )
 }
 
-fn widens(actual: &str, formal: &str) -> bool {
+pub(super) fn widens(actual: &str, formal: &str) -> bool {
     match actual {
         "byte" => matches!(formal, "short" | "int" | "long" | "float" | "double"),
         "short" | "char" => matches!(formal, "int" | "long" | "float" | "double"),

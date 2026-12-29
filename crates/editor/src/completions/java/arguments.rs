@@ -122,6 +122,14 @@ fn expression_type(
     None
 }
 
+pub(in crate::completions) fn assignment_type(
+    snapshot: &BufferSnapshot,
+    expression: Node<'_>,
+    variable: &str,
+) -> Option<String> {
+    scope(snapshot, expression.start_byte(), Some(expression))?.remove(variable)
+}
+
 fn scope(
     snapshot: &BufferSnapshot,
     open: usize,
@@ -196,6 +204,64 @@ pub(super) fn identifier(text: &str) -> bool {
 }
 
 fn method_parameters(prefix: &str) -> Option<super::Parameters<'_>> {
+    returning_method(prefix).map(|(_, parameters)| parameters)
+}
+
+// Without a parsed scope only a direct first return is unambiguous. Do not
+// scan backwards from an arbitrary point that could begin inside a literal.
+pub(in crate::completions) fn direct_return_type(
+    snapshot: &BufferSnapshot,
+    offset: usize,
+) -> Option<String> {
+    if offset > MAX_INPUT {
+        return None;
+    }
+    let tail: String = snapshot.chars_at(offset).take(96).collect();
+    let rest = tail.trim_start();
+    let rest = rest.strip_prefix("()").unwrap_or(rest).trim_start();
+    if !rest.starts_with([';', '}']) && !(rest.is_empty() && offset + tail.len() == snapshot.len())
+    {
+        // A chained call or an operator can change the type of the result.
+        return None;
+    }
+    let prefix = snapshot.text_for_range(0..offset).collect::<String>();
+    if prefix.contains(['/', '"', '\'', '\\']) {
+        return None;
+    }
+    let (header, _) = returning_method(&prefix)?;
+    let mut tokens = header
+        .rsplit(['{', '}', ';'])
+        .next()?
+        .split_whitespace()
+        .rev();
+    let method = tokens.next()?;
+    let ty = tokens.next()?;
+    if !identifier(method)
+        || !ty.trim_end_matches("[]").split('.').all(identifier)
+        || matches!(
+            ty,
+            "void" | "return" | "new" | "var" | "public" | "private" | "protected"
+        )
+        || !tokens.all(|word| {
+            matches!(
+                word,
+                "public"
+                    | "private"
+                    | "protected"
+                    | "static"
+                    | "synchronized"
+                    | "final"
+                    | "default"
+                    | "strictfp"
+            )
+        })
+    {
+        return None;
+    }
+    Some(ty.to_owned())
+}
+
+fn returning_method(prefix: &str) -> Option<(&str, super::Parameters<'_>)> {
     let (header, body) = prefix.rsplit_once('{')?;
     let call = body.trim_start().strip_prefix("return ")?.trim();
     if !call.split('.').all(identifier) {
@@ -206,7 +272,7 @@ fn method_parameters(prefix: &str) -> Option<super::Parameters<'_>> {
     if !identifier(method) || matches!(method, "if" | "while" | "catch" | "for" | "switch") {
         return None;
     }
-    parameters(formals)
+    Some((header, parameters(formals)?))
 }
 
 fn number_type(value: &str) -> Option<&'static str> {

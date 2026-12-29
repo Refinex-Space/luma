@@ -1,4 +1,3 @@
-mod base_keymap_setting;
 mod content_into_gpui;
 mod editorconfig_store;
 mod granted_write_path;
@@ -30,7 +29,6 @@ use std::{borrow::Cow, fmt, str};
 use util::asset_str;
 
 pub use ::settings_content::*;
-pub use base_keymap_setting::*;
 pub use content_into_gpui::IntoGpui;
 pub use editorconfig_store::{
     Editorconfig, EditorconfigEvent, EditorconfigProperties, EditorconfigStore,
@@ -180,11 +178,8 @@ pub fn vim_keymap() -> Cow<'static, str> {
     asset_str::<SettingsAssets>(VIM_KEYMAP_PATH)
 }
 
-/// Specific keybinding overrides. Loaded after the base keymap so they win over
-/// conflicting base-keymap (and default `Editor`) bindings for the same chords,
-/// while still allowing user keymaps (loaded last) to override them. Shared
-/// across features - prefer adding a context block here over creating another
-/// override keymap file.
+/// Load control-specific bindings after modal editing rules so pickers keep
+/// their navigation keys. Personal bindings and suppressions still load last.
 #[cfg(target_os = "macos")]
 pub const SPECIFIC_OVERRIDES_KEYMAP_PATH: &str = "keymaps/specific-overrides-macos.json";
 

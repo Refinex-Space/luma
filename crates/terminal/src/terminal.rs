@@ -3239,6 +3239,43 @@ impl Terminal {
         self.task.as_ref()
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn complete_display_task_for_test(
+        &mut self,
+        label: &str,
+        exit: ExitStatus,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            matches!(self.terminal_type, TerminalType::DisplayOnly)
+                && self.subprocess.is_none()
+                && self.task.is_none()
+                && self.completion_tx.is_none()
+                && self.child_exited.is_none(),
+            "Expected an unused display-only terminal"
+        );
+        let mode = TerminalMode::task(SpawnInTerminal {
+            label: label.to_owned(),
+            full_label: label.to_owned(),
+            hide: HideStrategy::Never,
+            show_summary: false,
+            show_command: false,
+            show_rerun: false,
+            ..Default::default()
+        });
+        let TerminalModeKind::Task {
+            state,
+            completion_tx,
+        } = mode.0
+        else {
+            bail!("Expected task mode");
+        };
+        self.task = Some(state);
+        self.completion_tx = Some(completion_tx);
+        self.register_task_finished(Some(exit), cx);
+        Ok(())
+    }
+
     pub fn wait_for_completed_task(&self, cx: &App) -> Task<Option<ExitStatus>> {
         if let Some(task) = self.task() {
             if task.status == TaskStatus::Running {
@@ -4907,6 +4944,37 @@ mod tests {
         );
         let input_log = terminal.update(cx, |terminal, _| terminal.take_input_log());
         assert_eq!(input_log, vec![b"user input".to_vec()]);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    async fn display_task_fixture_never_launches_a_shell(cx: &mut TestAppContext) {
+        let terminal = display_only_terminal(cx);
+        let exit = ExitStatus::default();
+        let completion = terminal.update(cx, |terminal, cx| {
+            assert!(terminal.task().is_none());
+            assert!(terminal.completion_tx.is_none());
+            terminal.write_output(b"Inventory checked\r\n", cx);
+            assert!(terminal.task().is_none());
+            terminal
+                .complete_display_task_for_test("Inventory", exit, cx)
+                .expect("attach the fixture result");
+            let state = terminal.task().expect("completed task");
+            assert_eq!(state.status, TaskStatus::Completed { success: true });
+            assert_eq!(state.spawned_task.label, "Inventory");
+            assert!(state.spawned_task.command.is_none());
+            assert!(!state.spawned_task.show_rerun);
+            assert!(
+                terminal
+                    .complete_display_task_for_test("Other", exit, cx)
+                    .is_err()
+            );
+            assert!(!terminal.is_pty());
+            assert!(terminal.subprocess.is_none() && terminal.pid().is_none());
+            assert!(!terminal.keyboard_input_sent());
+            terminal.wait_for_completed_task(cx)
+        });
+        assert_eq!(completion.await, Some(exit));
     }
 
     #[gpui::test]

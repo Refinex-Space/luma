@@ -7,7 +7,7 @@ use gpui::{
 };
 use project::{
     Project,
-    java_refactoring::{JavaPreview, PreviewFile, Step},
+    java_refactoring::{JavaOperation, JavaPreview, PreviewFile, Step},
 };
 use std::{collections::BTreeSet, ops::Range};
 use ui::{
@@ -18,6 +18,34 @@ use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{DismissDecision, ModalView, Workspace};
 
+pub(crate) fn register_actions(editor: &Entity<crate::Editor>, window: &mut Window) {
+    use crate::{actions, element::register_action};
+    register_action(
+        editor,
+        window,
+        |editor, _: &actions::Refactor, window, cx| {
+            editor.java_refactor(None, window, cx);
+        },
+    );
+    macro_rules! register {
+        ($($operation:ident),+ $(,)?) => {
+            $(register_action(editor, window, |editor, _: &actions::$operation, window, cx| {
+                editor.java_refactor(Some(JavaOperation::$operation), window, cx);
+            });)+
+        };
+    }
+    register!(
+        Generate,
+        ExtractMethod,
+        IntroduceVariable,
+        IntroduceField,
+        IntroduceConstant,
+        Inline,
+        ChangeSignature,
+        Move
+    );
+}
+
 pub(crate) fn show(
     workspace: Entity<Workspace>,
     project: Entity<Project>,
@@ -25,13 +53,32 @@ pub(crate) fn show(
     window: &mut Window,
     cx: &mut App,
 ) {
+    show_operation(workspace, project, None, request, window, cx);
+}
+
+pub(crate) fn show_operation(
+    workspace: Entity<Workspace>,
+    project: Entity<Project>,
+    operation: Option<JavaOperation>,
+    request: Task<Result<Step>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     window.defer(cx, move |window, cx| {
         workspace.update(cx, |workspace, cx| {
-            if workspace.active_modal::<Refactoring>(cx).is_some() {
+            if workspace.has_active_modal(window, cx)
+                || workspace.persistence_suspended()
+                || workspace.multi_workspace().is_some_and(|owner| {
+                    owner.upgrade().is_none_or(|owner| {
+                        owner.read(cx).workspace().entity_id() != cx.entity_id()
+                    })
+                })
+            {
                 return;
             }
             workspace.toggle_modal(window, cx, |window, cx| {
                 let mut dialog = Refactoring {
+                    operation,
                     project,
                     focus: cx.focus_handle(),
                     step: None,
@@ -68,6 +115,17 @@ pub fn form_ready(workspace: &Workspace, cx: &App) -> bool {
         })
 }
 
+#[cfg(feature = "test-support")]
+pub fn selected_members(workspace: &Workspace, cx: &App) -> Option<Vec<usize>> {
+    let modal = workspace.active_modal::<Refactoring>(cx)?;
+    let view = modal.read(cx);
+    let Some(Step::Input(_, form)) = &view.step else {
+        return None;
+    };
+    (view.pending.is_none() && !form.choices.is_empty())
+        .then(|| view.selected.iter().copied().collect())
+}
+
 pub fn menu_ready(workspace: &Workspace, cx: &App) -> bool {
     workspace
         .active_modal::<Refactoring>(cx)
@@ -87,6 +145,7 @@ pub fn error(workspace: &Workspace, cx: &App) -> Option<String> {
 }
 
 struct Refactoring {
+    operation: Option<JavaOperation>,
     project: Entity<Project>,
     focus: FocusHandle,
     step: Option<Step>,
@@ -233,8 +292,12 @@ impl Refactoring {
         cx.notify();
     }
 
+    fn needs_selection(&self) -> bool {
+        matches!(&self.step, Some(Step::Input(_,form)) if !form.choices.is_empty() && self.selected.is_empty())
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending.is_some() || self.saving {
+        if self.pending.is_some() || self.saving || self.needs_selection() {
             return;
         }
         if matches!(&self.step, Some(Step::Preview(_))) && self.impact.focus.is_focused(window) {
@@ -457,9 +520,12 @@ fn diff_blocks(diff: &str) -> Vec<Range<usize>> {
     blocks
 }
 
-fn notice(message: impl Into<SharedString>, color: Color) -> Div {
+fn notice(id: impl Into<gpui::ElementId>, message: impl Into<SharedString>, color: Color) -> Div {
+    let message = message.into();
     h_flex()
         .w_full()
+        .min_w_0()
+        .flex_none()
         .gap_2()
         .items_start()
         .child(
@@ -472,10 +538,14 @@ fn notice(message: impl Into<SharedString>, color: Color) -> Div {
             .color(color),
         )
         .child(
-            Label::new(message)
-                .size(LabelSize::Small)
-                .color(color)
-                .flex_1(),
+            div()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .role(Role::Label)
+                .aria_label(message.clone())
+                .child(Label::new(message).size(LabelSize::Small).color(color)),
         )
 }
 
@@ -497,7 +567,7 @@ impl Refactoring {
             return div().into_any_element();
         };
         if let Some((message, color)) = self.impact.notices.get(index) {
-            return notice(message.clone(), *color)
+            return notice(("refactoring-diff-notice", index), message.clone(), *color)
                 .px_2()
                 .py_1()
                 .into_any_element();
@@ -540,19 +610,20 @@ impl Refactoring {
                 let Some(candidate) = candidates.get(index) else {
                     return div().into_any_element();
                 };
-                (&candidate.title, Some(&candidate.kind), None)
+                (ui::t(&candidate.title), Some(candidate.kind.as_str()), None)
             }
             Some(Step::Input(_, form)) => {
                 let Some(label) = form.choices.get(index) else {
                     return div().into_any_element();
                 };
-                (label, None, Some(form.multiple))
+                (label.as_str(), None, Some(form.multiple))
             }
             Some(Step::Preview(preview)) => return self.diff_row(preview, index, cx),
             None => return div().into_any_element(),
         };
         let active = self.cursor == index && self.focus.is_focused(window);
         let checked = self.selected.contains(&index);
+        let label = SharedString::from(label.to_owned());
         let colors = cx.theme().colors();
         h_flex()
             .id(("java-refactoring-option", index))
@@ -595,15 +666,21 @@ impl Refactoring {
                     )
                 }
             })
-            .child(Label::new(label.clone()).flex_1())
-            .when_some(kind.filter(|kind| !kind.is_empty()), |row, kind| {
-                row.child(
-                    Label::new(kind.clone())
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .truncate(),
-                )
+            .when_some(kind, |row, kind| {
+                let icon = match kind {
+                    "source.generate.hashCodeEquals" => IconName::Hash,
+                    "source.generate.delegateMethods" => IconName::Link,
+                    "source.generate.accessors" => IconName::ArrowRightLeft,
+                    "source.overrideMethods" => IconName::ReplyArrowRight,
+                    "source.generate.constructors" => IconName::Plus,
+                    "source.generate.toString" => IconName::FileTextOutlined,
+                    "refactor.move" => IconName::ArrowRight,
+                    _ => IconName::Code,
+                };
+                row.child(Icon::new(icon).color(if active { Color::Accent } else { Color::Muted }))
             })
+            .child(Label::new(label.clone()).flex_1().truncate_middle())
+            .tooltip(Tooltip::text(label))
             .on_click(cx.listener(move |this, _, window, cx| this.activate(index, window, cx)))
             .into_any_element()
     }
@@ -679,8 +756,8 @@ impl Refactoring {
                     .id("java-refactoring-title")
                     .flex_1()
                     .min_w_0()
-                    .tooltip(Tooltip::text(preview.title.clone()))
-                    .child(Label::new(preview.title.clone()).truncate()),
+                    .tooltip(Tooltip::text(ui::t(&preview.title).to_owned()))
+                    .child(Label::new(ui::t(&preview.title).to_owned()).truncate()),
             );
         if !compact {
             for (name, count, color) in [
@@ -850,10 +927,10 @@ impl Refactoring {
             .when(!self.impact.warnings.is_empty(), |body| {
                 body.child(self.impact_warnings(window, cx))
             })
-            .child(notice(if preview.undo {
+            .child(notice("refactoring-save-consequence",if preview.undo {
                 ui::t("This will undo the entire refactoring and save all affected files.")
             } else {
-                ui::t("All affected files will be saved. Use java::UndoRefactoring to undo the entire change.")
+                ui::t("All affected files will be saved. Use Refactor → Undo Java Refactoring to undo this change.")
             }, Color::Muted))
     }
 
@@ -868,19 +945,32 @@ impl Refactoring {
         match &self.step {
             Some(Step::Menu(_, candidates)) => {
                 if candidates.is_empty() {
-                    body = body.child(Label::new(ui::t(
-                        "JDT LS did not offer a refactoring for this selection.",
-                    )));
+                    let message = if self.operation.is_some() {
+                        ui::t("JDT LS did not offer this operation for the current selection.")
+                    } else {
+                        ui::t("JDT LS did not offer a refactoring for this selection.")
+                    };
+                    body = body.child(Label::new(message));
                 }
-                after = Some(notice(
-                    ui::t(
-                        "Safe delete and package moves are unavailable without semantic support from JDT LS.",
-                    ),
-                    Color::Muted,
-                ));
+                if self.operation.is_none() {
+                    after = Some(notice(
+                        "refactoring-availability",
+                        ui::t(
+                            "Safe delete and package moves are unavailable without semantic support from JDT LS.",
+                        ),
+                        Color::Muted,
+                    ));
+                }
             }
             Some(Step::Input(request, form)) => {
-                body = body.child(Label::new(request.title().to_owned()).truncate());
+                body = body.child(Label::new(ui::t(request.title()).to_owned()).truncate());
+                if form.replaces_existing_methods() {
+                    after = Some(notice(
+                        "refactoring-replace-risk",
+                        ui::t("Existing methods may be replaced. Review the diff before applying."),
+                        Color::Warning,
+                    ));
+                }
                 if !self.fields.is_empty() {
                     body = body.child(
                         v_flex()
@@ -964,7 +1054,7 @@ impl Refactoring {
                         .role(Role::Alert)
                         .max_h(px(88.))
                         .overflow_y_scroll()
-                        .child(notice(error.clone(), Color::Error)),
+                        .child(notice("refactoring-error", error.clone(), Color::Error)),
                 )
             })
     }
@@ -1007,6 +1097,7 @@ impl Refactoring {
                             primary,
                         )
                         .style(ButtonStyle::Tinted(TintColor::Accent))
+                        .disabled(self.needs_selection())
                         .key_binding(binding)
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
@@ -1036,6 +1127,9 @@ impl Render for Refactoring {
         let review = matches!(self.step, Some(Step::Preview(..)));
         let height = match &self.step {
             Some(Step::Preview(..)) => 640.,
+            Some(Step::Menu(_, actions)) if self.operation.is_some() && !actions.is_empty() => {
+                (118. + actions.len() as f32 * 32.).min(490.)
+            }
             Some(Step::Menu(_, actions)) => (174. + actions.len() as f32 * 32.).min(490.),
             Some(Step::Input(_, form)) => {
                 (184. + self.fields.len() as f32 * 70. + form.choices.len() as f32 * 32.)
@@ -1043,6 +1137,9 @@ impl Render for Refactoring {
             }
             None => 190.,
         };
+        let title = self
+            .operation
+            .map_or_else(|| ui::t("Java Refactoring"), JavaOperation::label);
         let header = ModalHeader::new()
             .icon(
                 Icon::new(if review {
@@ -1052,7 +1149,7 @@ impl Render for Refactoring {
                 })
                 .color(Color::Muted),
             )
-            .headline(ui::t("Java Refactoring"))
+            .headline(title)
             .when(review, |header| {
                 header.child(Label::new(ui::t("Preview")).color(Color::Accent))
             });
@@ -1060,10 +1157,16 @@ impl Render for Refactoring {
             .id("java-refactoring")
             .debug_selector(|| "java-refactoring-dialog".into())
             .role(Role::Dialog)
-            .aria_label(ui::t("Java Refactoring"))
+            .aria_label(title)
             .key_context("JavaRefactoring")
             .track_focus(&self.focus)
-            .w(dialog_width(window, review))
+            .w(
+                if self.operation.is_some() && matches!(&self.step, Some(Step::Menu(..))) {
+                    dialog_width(window, false).min(rems(28.).to_pixels(window.rem_size()))
+                } else {
+                    dialog_width(window, review)
+                },
+            )
             .h(px(height))
             .max_h(window.viewport_size().height * 0.76)
             .elevation_3(cx)
@@ -1092,6 +1195,56 @@ mod tests {
     use gpui::TestAppContext;
     use project::FakeFs;
     use workspace::MultiWorkspace;
+
+    #[gpui::test]
+    fn java_shortcuts_select_a_specific_semantic_operation(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        cx.update(|cx| {
+            for platform in ["macos", "linux", "windows"] {
+                let path = format!("keymaps/default-{platform}.json");
+                let keys = settings::KeymapFile::load_asset_allow_partial_failure(&path, cx)
+                    .expect("editor shortcuts");
+                let keymap = gpui::Keymap::new(keys);
+                let stack = |ext| {
+                    [
+                        gpui::KeyContext::parse("Workspace").expect("workspace"),
+                        gpui::KeyContext::parse("Pane").expect("pane"),
+                        gpui::KeyContext::parse(&format!("Editor mode=full extension={ext}"))
+                            .expect("editor"),
+                    ]
+                };
+                for (mac, other, action) in [
+                    ("cmd-n", "alt-insert", "java::Generate"),
+                    ("cmd-f6", "ctrl-f6", "java::ChangeSignature"),
+                    ("cmd-alt-m", "ctrl-alt-m", "java::ExtractMethod"),
+                    ("cmd-alt-v", "ctrl-alt-v", "java::IntroduceVariable"),
+                    ("cmd-alt-f", "ctrl-alt-f", "java::IntroduceField"),
+                    ("cmd-alt-c", "ctrl-alt-c", "java::IntroduceConstant"),
+                    ("cmd-alt-n", "ctrl-alt-n", "java::Inline"),
+                    ("f6", "f6", "java::Move"),
+                ] {
+                    let key = if platform == "macos" { mac } else { other };
+                    let input = [
+                        gpui::Keystroke::parse_with_os(key, cx.platform_info().os).expect("key")
+                    ];
+                    let (bindings, pending) = keymap.bindings_for_input(&input, &stack("java"));
+                    assert!(!pending, "{key} is a chord prefix");
+                    assert_eq!(
+                        bindings.first().map(|binding| binding.action().name()),
+                        Some(action),
+                        "{platform} {key}"
+                    );
+                    let (plain, _) = keymap.bindings_for_input(&input, &stack("txt"));
+                    assert!(
+                        plain
+                            .iter()
+                            .all(|binding| binding.action().name() != action),
+                        "{key} must be scoped to Java"
+                    );
+                }
+            }
+        });
+    }
 
     #[gpui::test]
     async fn failed_request_cannot_apply_and_dismissal_restores_editor_focus(

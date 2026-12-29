@@ -46,7 +46,7 @@ fn position(prefix: &str) -> Result<lsp::Position> {
     ))
 }
 
-fn java() -> Result<Arc<Language>> {
+pub(super) fn java() -> Result<Arc<Language>> {
     let path =
         PathBuf::from(std::env::var_os("LUMA_JAVA_TEST_GRAMMAR").context("Java grammar path")?);
     let grammar_name = path

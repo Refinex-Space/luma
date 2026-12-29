@@ -162,6 +162,9 @@ pub(super) fn initialize(options: &mut Option<Value>, workspace: &Value) {
             "overrideMethodsPromptSupport",
             "advancedGenerateAccessorsSupport",
             "generateConstructorsPromptSupport",
+            "generateToStringPromptSupport",
+            "hashCodeEqualsPromptSupport",
+            "generateDelegateMethodsPromptSupport",
             "extractInterfaceSupport",
             "moveRefactoringSupport",
         ] {
@@ -627,10 +630,14 @@ mod tests {
         );
         assert_eq!(settings["java"]["signatureHelp"]["enabled"], true);
         let mut options = Some(
-            json!({"extendedClientCapabilities":{"classFileContentsSupport":false},"settings":{"java":{"signatureHelp":{"enabled":false}}}}),
+            json!({"extendedClientCapabilities":{"classFileContentsSupport":false,"generateToStringPromptSupport":false},"settings":{"java":{"signatureHelp":{"enabled":false}}}}),
         );
         initialize(&mut options, &settings);
         let options = options.expect("initialization");
+        let capabilities = &options["extendedClientCapabilities"];
+        assert_eq!(capabilities["generateToStringPromptSupport"], false);
+        assert_eq!(capabilities["hashCodeEqualsPromptSupport"], true);
+        assert_eq!(capabilities["generateDelegateMethodsPromptSupport"], true);
         assert_eq!(
             options["settings"]["java"]["signatureHelp"]["enabled"],
             false

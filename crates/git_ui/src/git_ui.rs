@@ -69,7 +69,7 @@ pub mod unstaged_diff;
 
 pub use blame_ui::GitBlameStatus;
 pub use conflict_view::MergeConflictIndicator;
-pub use git_log_panel::add_to_workspace as add_git_log_panel;
+pub use git_log_panel::{ToggleFocus as ToggleGitLogFocus, add_to_workspace as add_git_log_panel};
 
 pub fn init(cx: &mut App) {
     editor::set_blame_renderer(blame_ui::GitBlameRenderer, cx);

@@ -23,7 +23,7 @@ pub struct DiagnosticIndicator {
     active_editor: Option<WeakEntity<Editor>>,
     _observe_active_editor: Option<Subscription>,
 
-    diagnostics_update: Option<Task<()>>,
+    diagnostics_update: Option<(Option<Diagnostic>, Task<()>)>,
     diagnostic_summary_update: Task<()>,
 }
 
@@ -210,22 +210,33 @@ impl DiagnosticIndicator {
                 )
             })
             .map(|entry| entry.diagnostic);
-        // The selection may return to its original state during the debounce.
-        // Dropping the pending task also cancels that intermediate message.
-        self.diagnostics_update = (new_diagnostic != self.current_diagnostic.as_ref()).then(|| {
-            let new_diagnostic = new_diagnostic.cloned();
-            cx.spawn_in(window, async move |diagnostics_indicator, cx| {
-                cx.background_executor()
-                    .timer(DIAGNOSTICS_UPDATE_DEBOUNCE)
-                    .await;
-                diagnostics_indicator
-                    .update(cx, |diagnostics_indicator, cx| {
-                        diagnostics_indicator.current_diagnostic = new_diagnostic;
+        // Repainting the editor can notify us more frequently than the debounce.
+        // Only a different target should restart the timer, including a pending clear.
+        if new_diagnostic == self.current_diagnostic.as_ref() {
+            self.diagnostics_update = None;
+            return;
+        }
+        if self
+            .diagnostics_update
+            .as_ref()
+            .is_some_and(|(pending, _)| pending.as_ref() == new_diagnostic)
+        {
+            return;
+        }
+        let task = cx.spawn_in(window, async move |indicator, cx| {
+            cx.background_executor()
+                .timer(DIAGNOSTICS_UPDATE_DEBOUNCE)
+                .await;
+            indicator
+                .update(cx, |indicator, cx| {
+                    if let Some((diagnostic, _)) = indicator.diagnostics_update.take() {
+                        indicator.current_diagnostic = diagnostic;
                         cx.notify();
-                    })
-                    .log_err();
-            })
+                    }
+                })
+                .log_err();
         });
+        self.diagnostics_update = Some((new_diagnostic.cloned(), task));
     }
 }
 
@@ -238,16 +249,17 @@ impl StatusItemView for DiagnosticIndicator {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.diagnostics_update = None;
         if let Some(editor) = active_pane_item.and_then(|item| item.downcast::<Editor>()) {
             if self.active_editor.as_ref() != Some(&editor.downgrade()) {
+                self.diagnostics_update = None;
                 self.current_diagnostic = None;
+                self.active_editor = Some(editor.downgrade());
+                self._observe_active_editor = Some(cx.observe_in(&editor, window, Self::update));
             }
-            self.active_editor = Some(editor.downgrade());
-            self._observe_active_editor = Some(cx.observe_in(&editor, window, Self::update));
             self.update(editor, window, cx);
         } else {
             self.active_editor = None;
+            self.diagnostics_update = None;
             self.current_diagnostic = None;
             self._observe_active_editor = active_pane_item
                 .and_then(|item| item.downcast::<ProjectDiagnosticsEditor>())

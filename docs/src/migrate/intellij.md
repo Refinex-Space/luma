@@ -26,13 +26,13 @@ If Luma creates the folder but cannot open it, the folder stays on disk. Choose 
 ### Check the Java environment
 
 1. Review the repository, its build scripts, and any Maven or Gradle wrapper before [trusting the project](../worktree-trust.md). Build scripts can run project code.
-2. Select **Plugins** on the welcome page or press {#kb zed::Extensions}. Check that the Java extension is installed.
+2. Select **Plugins** on the welcome page or run {#action zed::Extensions}. Check that the Java extension is installed.
 3. Run {#action jdk::OpenManager} from the command palette. In [JDK Manager](../languages/java.md#jdk-manager), choose **Add JDK** if your installation is missing. Under **Project**, check the active folder and its **Project SDK**. The Java language server (JDT LS) has a separate [launcher JDK](../languages/java.md#assign-java-tools).
 4. Open a Java file to start [project import](../languages/java.md#java-project-import). Choose **File → Project Structure…** and check **Modules** for source roots and dependencies. If a module is missing, check **Problems** and the [import instructions](../languages/java.md#project-structure).
 
 For Maven, Gradle, Spring, and Java navigation, see [Luma workflows for IntelliJ users](#luma-workflows).
 
-Use {#kb file_finder::Toggle} to find a file, {#kb project_symbols::Toggle} to find a symbol, and {#kb search::SearchEverywhere} to search across files, symbols, and actions. Press {#kb project_panel::ToggleFocus} to browse the file tree.
+Press {#kb search::SearchEverywhere} to search across files, classes, symbols, and actions. To go straight to one category, use {#kb search::FindClass} for a class, {#kb search::FindFile} for a file, or {#kb search::FindSymbol} for a symbol. Press {#kb project_panel::ToggleFocus} to browse the project tree.
 
 ## Set Up Editor Preferences
 
@@ -50,22 +50,26 @@ Run {#action zed::OpenSettingsFile} to edit your personal `settings.json`. Run {
 
 Check `format_on_save` before editing an existing project to avoid reformatting an entire file when you change one line.
 
-## Differences in Keybindings
+## Keyboard shortcuts {#differences-in-keybindings}
 
-Open the [Keymap Editor](../key-bindings.md#keymap-editor) with {#kb zed::OpenKeymap} to find or change a shortcut. You can also search for an action in the command palette with {#kb command_palette::Toggle}.
+Luma uses JetBrains-style shortcuts for your platform. Press {#kb search::FindAction} to find a command, then choose **Change Keybinding…** or **Add Keybinding…**. To browse or reset individual shortcuts, run {#action zed::OpenKeymap} and open the [Keymap Editor](../key-bindings.md#keymap-editor).
 
-| Task                              | Luma shortcut                    |
-| --------------------------------- | -------------------------------- |
-| Show recent files                 | {#kb search::SearchEverywhere}   |
-| Show the current file's structure | {#kb outline::Toggle}            |
-| Go to definition                  | {#kb editor::GoToDefinition}     |
-| Find usages                       | {#kb editor::FindAllReferences}  |
-| Go to the next diagnostic         | {#kb editor::GoToDiagnostic}     |
-| Run a task                        | {#kb task::Spawn}                |
-| Start debugging                   | {#kb debugger::Start}            |
-| Stop debugging                    | {#kb debugger::Stop}             |
-| Toggle the right dock             | {#kb workspace::ToggleRightDock} |
-| Split the pane to the right       | {#kb pane::SplitRight}           |
+| Task                                  | Luma shortcut                              |
+| ------------------------------------- | ------------------------------------------ |
+| Show recent files                     | {#kb file_finder::RecentFiles}             |
+| Show recent locations                 | {#kb file_finder::RecentLocations}         |
+| Show the current file's structure     | {#kb outline::Toggle}                      |
+| Go to definition                      | {#kb editor::GoToDefinition}               |
+| Find usages                           | {#kb editor::FindAllReferences}            |
+| Go to the next diagnostic             | {#kb editor::GoToDiagnostic}               |
+| Choose a task to run                  | {#kb debugger::ChooseRunConfiguration}     |
+| Run the selected task                 | {#kb debugger::RunSelectedConfiguration}   |
+| Choose a debug configuration          | {#kb debugger::ChooseDebugConfiguration}   |
+| Debug the selected configuration      | {#kb debugger::DebugSelectedConfiguration} |
+| Stop the active task or debug session | {#kb debugger::StopActiveExecution}        |
+| Toggle all docks                      | {#kb workspace::ToggleAllDocks}            |
+
+To toggle only the right dock, run {#action workspace::ToggleRightDock}. To split an editor, run {#action pane::SplitRight}.
 
 For more shortcuts, see [editing](../key-bindings.md#editing-shortcuts), [subword navigation](../key-bindings.md#subword-navigation), and [finding files and symbols](../finding-navigating.md#quick-reference).
 
@@ -101,14 +105,14 @@ Define project tasks in `.zed/tasks.json` and debug configurations in `.zed/debu
 
 In the Classic layout, open a panel from its toolbar button or use its shortcut.
 
-| IntelliJ Tool Window | Panel          | Luma shortcut                    |
-| -------------------- | -------------- | -------------------------------- |
-| Project              | Project Panel  | {#kb project_panel::ToggleFocus} |
-| Git                  | Git Panel      | {#kb git_panel::ToggleFocus}     |
-| Terminal             | Terminal Panel | {#kb terminal_panel::Toggle}     |
-| Structure            | Outline Panel  | {#kb outline_panel::ToggleFocus} |
-| Problems             | Diagnostics    | {#kb diagnostics::Deploy}        |
-| Debug                | Debug Panel    | {#kb debug_panel::ToggleFocus}   |
+| IntelliJ Tool Window | Panel          | Luma shortcut                     |
+| -------------------- | -------------- | --------------------------------- |
+| Project              | Project Panel  | {#kb project_panel::ToggleFocus}  |
+| Git                  | Git Panel      | {#kb git_panel::ToggleFocus}      |
+| Terminal             | Terminal Panel | {#kb terminal_panel::Toggle}      |
+| Structure            | Outline Panel  | {#kb outline_panel::ToggleFocus}  |
+| Problems             | Problems       | {#kb diagnostics::ToggleProblems} |
+| Debug                | Debug Panel    | {#kb debug_panel::ToggleFocus}    |
 
 To move a panel, right-click its button and choose a dock position. See [panel layout](../getting-started.md#panel-layout).
 
@@ -120,7 +124,7 @@ Both IntelliJ and Luma offer integrated debugging, but the experience differs:
 
 - Luma's [debugger](../debugger.md) uses the Debug Adapter Protocol (DAP), supporting multiple languages
 - Set breakpoints with {#kb editor::ToggleBreakpoint}
-- Start debugging with {#kb debugger::Start}
+- Press {#kb debugger::ChooseDebugConfiguration} and select a debug target
 - Step through code with {#kb debugger::StepInto} (step into), {#kb debugger::StepOver} (step over), {#kb debugger::StepOut} (step out)
 - Continue execution with {#kb debugger::Continue}
 
@@ -128,7 +132,7 @@ The Debug Panel ({#kb debug_panel::ToggleFocus}) shows variables, call stack, an
 
 ### Extensions vs. Plugins
 
-Choose **Plugins** on the welcome page or press {#kb zed::Extensions} to [browse extensions](../extensions.md).
+Choose **Plugins** on the welcome page or run {#action zed::Extensions} to [browse extensions](../extensions.md).
 
 IntelliJ has a large plugin catalog covering everything from language support to database tools to deployment integrations.
 
@@ -157,7 +161,7 @@ Check the built-in [Spring tools](../languages/java.md#spring-tools) and [databa
 
 ## Using AI in Luma
 
-For a chat, open the Agent Panel with {#kb agent::ToggleFocus} and choose **New Thread**. Select a [native runtime or ACP connection](../ai/agents.md).
+For a chat, run {#action agent::ToggleFocus} to open the Agent Panel and choose **New Thread**. Select a [native runtime or ACP connection](../ai/agents.md).
 
 ### Configuring GitHub Copilot
 

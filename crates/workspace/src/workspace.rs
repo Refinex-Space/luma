@@ -1258,6 +1258,16 @@ impl ProjectItemRegistry {
 type WorkspaceItemBuilder =
     Box<dyn FnOnce(&mut Pane, &mut Window, &mut Context<Pane>) -> Box<dyn ItemHandle>>;
 
+/// Loading a closed history entry must not move focus until the picker
+/// confirms that the original selection still belongs to this workspace.
+pub struct PreparedHistoryItem {
+    workspace: EntityId,
+    pane: EntityId,
+    path: ProjectPath,
+    entry_id: ProjectEntryId,
+    build: Option<WorkspaceItemBuilder>,
+}
+
 impl Global for ProjectItemRegistry {}
 
 /// Registers a [ProjectItem] for the app. When opening a file, all the registered
@@ -3312,6 +3322,90 @@ impl Workspace {
         self.recent_navigation_history_iter(cx)
             .take(limit.unwrap_or(usize::MAX))
             .collect()
+    }
+
+    pub fn prepare_history_item(
+        &mut self,
+        pane: EntityId,
+        path: ProjectPath,
+        entry_id: ProjectEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<PreparedHistoryItem>> {
+        let Some(destination) = self.pane_for_entity_id(pane) else {
+            return Task::ready(Err(anyhow!("history pane was removed")));
+        };
+        let mut prepared = PreparedHistoryItem {
+            workspace: cx.entity_id(),
+            pane,
+            path,
+            entry_id,
+            build: None,
+        };
+        if destination.read(cx).item_for_entry(entry_id, cx).is_some() {
+            return Task::ready(Ok(prepared));
+        }
+        let load = self.load_path(prepared.path.clone(), window, cx);
+        cx.spawn(async move |_, _| {
+            let (loaded, build) = load.await?;
+            anyhow::ensure!(loaded == Some(entry_id), "history file changed");
+            prepared.build = Some(build);
+            Ok(prepared)
+        })
+    }
+
+    pub fn activate_history_item(
+        &mut self,
+        prepared: PreparedHistoryItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Box<dyn ItemHandle>> {
+        anyhow::ensure!(
+            prepared.workspace == cx.entity_id(),
+            "history workspace changed"
+        );
+        let destination = self
+            .pane_for_entity_id(prepared.pane)
+            .context("history pane was removed")?;
+        let entry = self.project.read(cx).entry_for_path(&prepared.path, cx);
+        anyhow::ensure!(
+            entry.is_some_and(|entry| entry.id == prepared.entry_id),
+            "history file changed"
+        );
+        let source = self.active_pane().clone();
+        let item = destination.update(cx, |pane, cx| {
+            if let Some(build) = prepared.build {
+                return Ok(pane.open_item(
+                    Some(prepared.entry_id),
+                    prepared.path,
+                    true,
+                    false,
+                    true,
+                    None,
+                    window,
+                    cx,
+                    build,
+                ));
+            }
+            let item = pane
+                .item_for_entry(prepared.entry_id, cx)
+                .context("history tab closed")?;
+            let index = pane
+                .index_for_item(item.as_ref())
+                .context("history tab moved")?;
+            pane.unpreview_item_if_preview(item.item_id());
+            pane.activate_item(index, true, true, window, cx);
+            anyhow::Ok(item)
+        })?;
+        if source != destination
+            && let Some(origin) = source.read(cx).active_item()
+        {
+            origin.deactivated(window, cx);
+            let history = source.read(cx).nav_history().clone();
+            let target_history = destination.read(cx).nav_history().clone();
+            history.transfer_reveal(&target_history, origin.item_id(), cx);
+        }
+        Ok(item)
     }
 
     pub fn clear_navigation_history(&mut self, window: &mut Window, cx: &mut Context<Workspace>) {

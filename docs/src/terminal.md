@@ -1,34 +1,23 @@
 ---
-title: Built-in Terminal - Zed
-description: Zed's integrated terminal with multiple instances, custom shells, and deep editor integration.
+title: Built-in Terminal - Luma
+description: Open and split terminals, run tasks, and configure your shell in Luma.
 ---
 
 # Terminal
 
-Zed includes a built-in terminal emulator that supports multiple terminal instances, custom shells, and deep integration with the editor.
+Press {#kb terminal_panel::Toggle} to show or hide the Terminal Panel.
 
 ## Opening Terminals
 
-| Action                  | macOS           | Linux/Windows   |
-| ----------------------- | --------------- | --------------- |
-| Toggle terminal panel   | `` Ctrl+` ``    | `` Ctrl+` ``    |
-| Open new terminal       | `Ctrl+~`        | `Ctrl+~`        |
-| Open terminal in center | Command palette | Command palette |
+### Terminal Panel and center pane {#terminal-panel-vs-center-terminal}
 
-You can also open a terminal from the command palette with {#action terminal_panel::Toggle} or {#action workspace::NewTerminal}.
-
-### Terminal Panel vs Center Terminal
-
-Terminals can open in two locations:
-
-- **Terminal Panel** — Docked at the bottom (default), left, or right of the workspace. Toggle with `` Ctrl+` ``.
-- **Center Pane** — Opens as a regular tab alongside your files. Use {#action workspace::NewCenterTerminal} from the command palette.
+Run {#action workspace::NewTerminal} to start a new shell in the panel. The panel opens at the bottom by default. You can dock it on either side. To open a terminal as a tab alongside your files, run {#action workspace::NewCenterTerminal}.
 
 ## Working with Multiple Terminals
 
-Create additional terminals with `Cmd+N` (macOS) or `Ctrl+N` (Linux/Windows) while focused in the terminal panel. Each terminal appears as a tab in the panel.
+With focus in the terminal, press {#kb workspace::NewTerminal} to create another tab.
 
-Split terminals horizontally with `Cmd+D` (macOS) or `Ctrl+Shift+5` (Linux/Windows).
+Press {#kb pane::SplitRight} in a terminal to split it to the right.
 
 ## Configuring the Shell
 
@@ -233,11 +222,11 @@ By default, text stays selected after copying. To clear the selection:
 
 ## Search
 
-Search terminal content with `Cmd+F` (macOS) or `Ctrl+Shift+F` (Linux/Windows). This opens the same search bar used in the editor.
+With focus in the terminal, run {#action buffer_search::Deploy} to search its contents. The terminal uses `Cmd+F` on macOS and `Ctrl+Shift+F` on Windows and Linux.
 
 ## Vi Mode
 
-Toggle vi-style navigation in the terminal with `Ctrl+Shift+Space`. This allows you to navigate and select text using vi keybindings.
+Toggle vi-style navigation in the terminal with {#kb terminal::ToggleViMode}. This allows you to navigate and select text using vi keybindings.
 
 ## Open Output in Editor
 
@@ -259,10 +248,7 @@ Neither action has a default keybinding. To add one:
 
 ## Clear Terminal
 
-Clear the terminal screen:
-
-- macOS: `Cmd+K`
-- Linux/Windows: `Ctrl+Shift+L`
+With focus in the terminal, press {#kb terminal::Clear} to clear the screen.
 
 ## Option as Meta (macOS)
 
@@ -365,10 +351,7 @@ The title can be set by your shell using the escape sequence `\e]2;Title\007`.
 
 ## Integration with Tasks
 
-The terminal integrates with Zed's [task system](./tasks.md). When you run a task, it executes in the terminal. Rerun the last task from a terminal with:
-
-- macOS: `Cmd+Alt+R`
-- Linux/Windows: `Ctrl+Shift+R` or `Alt+T`
+[Tasks](./tasks.md) run in the terminal. Press {#kb terminal::RerunTask} in a task terminal to rerun its last task.
 
 ## AI Assistance
 

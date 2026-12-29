@@ -11066,6 +11066,41 @@ impl LspStore {
         }
     }
 
+    /// Published UTF-16 coordinates let the Problems panel list closed
+    /// documents without opening them. Live buffers supply their own anchors.
+    pub fn published_diagnostics_for_path<'a>(
+        &'a self,
+        project: &Project,
+        path: &ProjectPath,
+        cx: &App,
+    ) -> impl Iterator<Item = (LanguageServerId, &'a DiagnosticEntry<Unclipped<PointUtf16>>)> + use<'a>
+    {
+        let entries = self
+            .as_local()
+            .filter(|_| {
+                self.downstream_client.is_none()
+                    && project.is_local()
+                    && project.worktree_store() == self.worktree_store
+                    && crate::symbol_index::can_inspect_source(project, path, false, cx)
+                    && crate::trusted_worktrees::TrustedWorktrees::try_get_global(cx).is_none_or(
+                        |trust| {
+                            trust
+                                .read(cx)
+                                .worktree_trust_version(&self.worktree_store, path.worktree_id, cx)
+                                .is_some()
+                        },
+                    )
+            })
+            .and_then(|local| local.diagnostics.get(&path.worktree_id))
+            .and_then(|tree| tree.get(&path.path));
+        entries.into_iter().flatten().flat_map(|(server, entries)| {
+            entries
+                .iter()
+                .filter(|entry| entry.diagnostic.is_primary)
+                .map(move |entry| (*server, entry))
+        })
+    }
+
     pub fn diagnostic_summaries<'a>(
         &'a self,
         include_ignored: bool,

@@ -423,6 +423,8 @@ actions!(
         CollapseAllEntries,
         /// Expands all entries in the project tree.
         ExpandAllEntries,
+        /// Chooses a file or directory to create next to the selected entry.
+        NewElement,
         /// Creates a new directory.
         NewDirectory,
         /// Creates a new file.
@@ -1595,50 +1597,86 @@ impl ProjectPanel {
                     })
             });
 
-            let (position, anchor) = match placement {
-                ContextMenuPlacement::AtMouse(mouse_position) => (mouse_position, None),
-                ContextMenuPlacement::AtEntry => match self.scroll_selection_into_view() {
-                    Some(entry_bounds) => {
-                        let (position, anchor) =
-                            Self::context_menu_placement_for_entry(entry_bounds, window, cx);
-
-                        let shifted_position = position
-                            + if anchor.is_bottom() {
-                                -CONTEXT_MENU_KEYBOARD_OFFSET
-                            } else {
-                                CONTEXT_MENU_KEYBOARD_OFFSET
-                            };
-
-                        (shifted_position, Some(anchor))
-                    }
-                    None => (window.mouse_position(), None),
-                },
-            };
-
-            if placement == ContextMenuPlacement::AtEntry {
-                context_menu.update(cx, |menu, cx| menu.select_first(&SelectFirst, window, cx));
-            }
-            window.focus(&context_menu.focus_handle(cx), cx);
-            let subscription = cx.subscribe_in(
-                &context_menu,
-                window,
-                |this, menu, _: &DismissEvent, window, cx| {
-                    if menu.focus_handle(cx).contains_focused(window, cx) {
-                        window.focus(&this.focus_handle, cx);
-                    }
-                    this.context_menu.take();
-                    cx.notify();
-                },
-            );
-            self.context_menu = Some(DeployedContextMenu {
-                menu: context_menu,
-                position,
-                anchor,
-                _subscription: subscription,
-            });
+            self.show_entry_menu(context_menu, placement, window, cx);
         }
+    }
 
+    fn show_entry_menu(
+        &mut self,
+        context_menu: Entity<ContextMenu>,
+        placement: ContextMenuPlacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (position, anchor) = match placement {
+            ContextMenuPlacement::AtMouse(mouse_position) => (mouse_position, None),
+            ContextMenuPlacement::AtEntry => match self.scroll_selection_into_view() {
+                Some(entry_bounds) => {
+                    let (position, anchor) =
+                        Self::context_menu_placement_for_entry(entry_bounds, window, cx);
+
+                    let shifted_position = position
+                        + if anchor.is_bottom() {
+                            -CONTEXT_MENU_KEYBOARD_OFFSET
+                        } else {
+                            CONTEXT_MENU_KEYBOARD_OFFSET
+                        };
+
+                    (shifted_position, Some(anchor))
+                }
+                None => (window.mouse_position(), None),
+            },
+        };
+
+        if placement == ContextMenuPlacement::AtEntry {
+            context_menu.update(cx, |menu, cx| menu.select_first(&SelectFirst, window, cx));
+        }
+        window.focus(&context_menu.focus_handle(cx), cx);
+        let subscription = cx.subscribe_in(
+            &context_menu,
+            window,
+            |this, menu, _: &DismissEvent, window, cx| {
+                if menu.focus_handle(cx).contains_focused(window, cx) {
+                    window.focus(&this.focus_handle, cx);
+                }
+                this.context_menu.take();
+                cx.notify();
+            },
+        );
+        self.context_menu = Some(DeployedContextMenu {
+            menu: context_menu,
+            position,
+            anchor,
+            _subscription: subscription,
+        });
         cx.notify();
+    }
+
+    fn new_element(&mut self, _: &NewElement, window: &mut Window, cx: &mut Context<Self>) {
+        if self.views.active.is_some()
+            || self.state.edit_state.is_some()
+            || self.context_menu.is_some()
+        {
+            return;
+        }
+        let Some(selection) = self.creation_target(cx) else {
+            return;
+        };
+        self.selection = Some(selection);
+        let Some((_, entry)) = self.selected_sub_entry(cx) else {
+            return;
+        };
+        let target = ProjectPath {
+            worktree_id: selection.worktree_id,
+            path: entry.path.clone(),
+        };
+        if !self.project.read(cx).can_modify_entry(&target, cx) {
+            return;
+        }
+        let menu = ContextMenu::build(window, cx, |menu, _, _| {
+            Self::new_entry_menu(menu.context(self.focus_handle.clone()))
+        });
+        self.show_entry_menu(menu, ContextMenuPlacement::AtEntry, window, cx);
     }
 
     fn open_context_menu(
@@ -2774,33 +2812,30 @@ impl ProjectPanel {
         self.add_entry(true, window, cx)
     }
 
+    fn creation_target(&self, cx: &App) -> Option<SelectedEntry> {
+        self.selection.or_else(|| {
+            // An empty project can hide its only worktree root.
+            let entry_id = self.state.last_worktree_root_id?;
+            let worktree_id = self.project.read(cx).worktree_id_for_entry(entry_id, cx)?;
+            Some(SelectedEntry {
+                worktree_id,
+                entry_id,
+            })
+        })
+    }
+
     fn add_entry(&mut self, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.views.active.is_some() {
             return;
         }
-        let Some((worktree_id, entry_id)) = self
-            .selection
-            .map(|entry| (entry.worktree_id, entry.entry_id))
-            .or_else(|| {
-                let entry_id = self.state.last_worktree_root_id?;
-                let worktree_id = self
-                    .project
-                    .read(cx)
-                    .worktree_for_entry(entry_id, cx)?
-                    .read(cx)
-                    .id();
-
-                self.selection = Some(SelectedEntry {
-                    worktree_id,
-                    entry_id,
-                });
-
-                Some((worktree_id, entry_id))
-            })
-        else {
+        let Some(selection) = self.creation_target(cx) else {
             return;
         };
-
+        self.selection = Some(selection);
+        let SelectedEntry {
+            worktree_id,
+            entry_id,
+        } = selection;
         let directory_id;
         let new_entry_id = self.resolve_entry(entry_id);
         if let Some(worktree) = self.project.read(cx).worktree_for_id(worktree_id, cx) {
@@ -8599,6 +8634,7 @@ impl Render for ProjectPanel {
                     el.on_action(cx.listener(|this, _: &NewReplaceInDirectory, window, cx| {
                         this.search_in_directory(true, window, cx);
                     }))
+                    .on_action(cx.listener(Self::new_element))
                     .on_action(cx.listener(Self::new_file))
                     .on_action(cx.listener(Self::new_directory))
                     .on_action(cx.listener(Self::rename))

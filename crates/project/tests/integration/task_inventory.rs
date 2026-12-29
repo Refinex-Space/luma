@@ -301,6 +301,248 @@ async fn test_task_list_sorting(cx: &mut TestAppContext) {
     );
 }
 
+fn update_debug_entry(
+    inventory: &Entity<Inventory>,
+    tree: WorktreeId,
+    directory: &str,
+    program: Option<&str>,
+    cx: &mut TestAppContext,
+) {
+    let json = program.map(|program| {
+        json!([{
+            "adapter": "CodeLLDB",
+            "label": "Shop",
+            "program": program,
+            "request": "launch"
+        }])
+        .to_string()
+    });
+    inventory.update(cx, |inventory, _| {
+        inventory
+            .update_file_based_scenarios(
+                TaskSettingsLocation::Worktree(SettingsLocation {
+                    worktree_id: tree,
+                    path: rel_path(directory),
+                }),
+                json.as_deref(),
+            )
+            .expect("debug definitions");
+    });
+}
+
+#[gpui::test]
+async fn debug_history_is_scoped_to_the_exact_configuration_file(cx: &mut TestAppContext) {
+    init_test(cx);
+    let inventory = cx.update(|cx| Inventory::new(cx));
+    let first = WorktreeId::from_usize(1);
+    let second = WorktreeId::from_usize(2);
+    update_debug_entry(&inventory, first, ".zed", Some("first"), cx);
+    update_debug_entry(&inventory, first, "nested/.zed", Some("nested"), cx);
+    update_debug_entry(&inventory, second, ".zed", Some("second"), cx);
+    let contexts = TaskContexts {
+        active_worktree_context: Some((first, Default::default())),
+        ..Default::default()
+    };
+    let (source, scenario) = inventory
+        .update(cx, |inventory, cx| {
+            inventory.list_debug_scenarios(&contexts, vec![], vec![], false, cx)
+        })
+        .await
+        .1
+        .into_iter()
+        .find(|(_, scenario)| scenario.config["program"] == "first")
+        .expect("top-level configuration");
+    inventory.update(cx, |inventory, _| {
+        inventory.scenario_scheduled(
+            source.clone(),
+            scenario.clone(),
+            DebugScenarioContext {
+                worktree_id: Some(first),
+                ..Default::default()
+            },
+        );
+    });
+    for (tree, folder) in [(second, ".zed"), (first, "nested/.zed")] {
+        for change in [Some("another module"), None] {
+            update_debug_entry(&inventory, tree, folder, change, cx);
+            inventory.read_with(cx, |inventory, _| {
+                let last = inventory
+                    .last_scheduled_scenario()
+                    .expect("unrelated history");
+                assert_eq!(last.source, source);
+                assert_eq!(last.context.worktree_id, Some(first));
+                assert_eq!(last.scenario, scenario, "{tree:?} {folder} {change:?}");
+            });
+        }
+    }
+}
+
+#[gpui::test]
+async fn debug_history_never_falls_back_to_a_different_module(cx: &mut TestAppContext) {
+    init_test(cx);
+    let inventory = cx.update(|cx| Inventory::new(cx));
+    let first = WorktreeId::from_usize(1);
+    let second = WorktreeId::from_usize(2);
+    for tree in [first, second] {
+        update_debug_entry(&inventory, tree, ".zed", Some("same relative path"), cx);
+        let contexts = TaskContexts {
+            active_worktree_context: Some((tree, Default::default())),
+            ..Default::default()
+        };
+        let (source, scenario) = inventory
+            .update(cx, |inventory, cx| {
+                inventory.list_debug_scenarios(&contexts, vec![], vec![], false, cx)
+            })
+            .await
+            .1
+            .into_iter()
+            .exactly_one()
+            .expect("one configuration in the selected module");
+        for _ in 0..2 {
+            inventory.update(cx, |inventory, _| {
+                inventory.scenario_scheduled(
+                    source.clone(),
+                    scenario.clone(),
+                    DebugScenarioContext {
+                        worktree_id: Some(tree),
+                        ..Default::default()
+                    },
+                );
+            });
+        }
+    }
+    let recent = |cx: &mut TestAppContext| {
+        inventory.update(cx, |inventory, cx| {
+            inventory.list_debug_scenarios(&TaskContexts::default(), vec![], vec![], false, cx)
+        })
+    };
+    let history = recent(cx).await.0;
+    assert_eq!(
+        history
+            .iter()
+            .map(|entry| entry.context.worktree_id)
+            .collect::<Vec<_>>(),
+        vec![Some(second), Some(first)]
+    );
+    update_debug_entry(&inventory, second, ".zed", Some("updated second"), cx);
+    inventory.read_with(cx, |inventory, _| {
+        let latest = inventory.last_scheduled_scenario().expect("updated");
+        assert_eq!(latest.scenario.config["program"], "updated second");
+        assert_eq!(latest.context.worktree_id, Some(second));
+    });
+    update_debug_entry(&inventory, second, ".zed", None, cx);
+    assert!(inventory.read_with(cx, |inventory, _| {
+        inventory.last_scheduled_scenario().is_none()
+    }));
+    let remaining = recent(cx)
+        .await
+        .0
+        .into_iter()
+        .exactly_one()
+        .expect("only first remains");
+    assert_eq!(remaining.context.worktree_id, Some(first));
+    assert_eq!(remaining.scenario.config["program"], "same relative path");
+    inventory.update(cx, |inventory, _| {
+        inventory.scenario_scheduled(remaining.source, remaining.scenario, remaining.context);
+        assert!(inventory.last_scheduled_scenario().is_some());
+        inventory
+            .update_file_based_scenarios(
+                TaskSettingsLocation::Worktree(SettingsLocation {
+                    worktree_id: first,
+                    path: rel_path(".zed"),
+                }),
+                Some("[{"),
+            )
+            .expect_err("malformed configuration");
+        assert!(inventory.last_scheduled_scenario().is_none());
+    });
+    assert!(recent(cx).await.0.is_empty());
+    let contexts = TaskContexts {
+        active_worktree_context: Some((first, Default::default())),
+        ..Default::default()
+    };
+    assert!(
+        inventory
+            .update(cx, |inventory, cx| {
+                inventory.list_debug_scenarios(&contexts, vec![], vec![], false, cx)
+            })
+            .await
+            .1
+            .is_empty()
+    );
+}
+
+#[gpui::test]
+async fn debug_history_does_not_retarget_a_removed_duplicate_label(cx: &mut TestAppContext) {
+    init_test(cx);
+    let inventory = cx.update(|cx| Inventory::new(cx));
+    let tree = WorktreeId::from_usize(1);
+    let contexts = TaskContexts {
+        active_worktree_context: Some((tree, Default::default())),
+        ..Default::default()
+    };
+    let update = |programs: &[&str], cx: &mut TestAppContext| {
+        let definitions = programs.iter().map(|program| {
+            json!({"label":"Shop","request":"launch","adapter":"CodeLLDB","program":program})
+        }).collect::<Vec<_>>();
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_scenarios(
+                    TaskSettingsLocation::Worktree(SettingsLocation {
+                        worktree_id: tree,
+                        path: rel_path(".zed"),
+                    }),
+                    Some(&json!(definitions).to_string()),
+                )
+                .expect("duplicate labels");
+        });
+    };
+    update(&["one", "two"], cx);
+    let (_, definitions) = inventory
+        .update(cx, |inventory, cx| {
+            inventory.list_debug_scenarios(&contexts, vec![], vec![], false, cx)
+        })
+        .await;
+    assert_eq!(definitions.len(), 2);
+    inventory.update(cx, |inventory, _| {
+        for (source, scenario) in definitions {
+            inventory.scenario_scheduled(
+                source,
+                scenario,
+                DebugScenarioContext {
+                    worktree_id: Some(tree),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    update(&["two", "one"], cx);
+    inventory.read_with(cx, |inventory, _| {
+        assert_eq!(
+            inventory
+                .last_scheduled_scenario()
+                .expect("reordered")
+                .scenario
+                .config["program"],
+            "two"
+        );
+    });
+    update(&["one"], cx);
+    assert!(inventory.read_with(cx, |inventory, _| {
+        inventory.last_scheduled_scenario().is_none()
+    }));
+    let (recent, _) = inventory
+        .update(cx, |inventory, cx| {
+            inventory.list_debug_scenarios(&contexts, vec![], vec![], false, cx)
+        })
+        .await;
+    assert_eq!(recent.len(), 1);
+    assert_eq!(
+        recent.first().expect("one").scenario.config["program"],
+        "one"
+    );
+}
+
 #[gpui::test]
 async fn test_reloading_debug_scenarios(cx: &mut TestAppContext) {
     init_test(cx);
@@ -323,7 +565,7 @@ async fn test_reloading_debug_scenarios(cx: &mut TestAppContext) {
             .unwrap();
     });
 
-    let (_, scenario) = inventory
+    let (source, scenario) = inventory
         .update(cx, |this, cx| {
             this.list_debug_scenarios(&TaskContexts::default(), vec![], vec![], false, cx)
         })
@@ -334,7 +576,7 @@ async fn test_reloading_debug_scenarios(cx: &mut TestAppContext) {
         .clone();
 
     inventory.update(cx, |this, _| {
-        this.scenario_scheduled(scenario.clone(), Default::default(), None, None);
+        this.scenario_scheduled(source, scenario.clone(), DebugScenarioContext::default());
     });
 
     assert_eq!(
@@ -346,8 +588,7 @@ async fn test_reloading_debug_scenarios(cx: &mut TestAppContext) {
             .0
             .first()
             .unwrap()
-            .clone()
-            .0,
+            .scenario,
         scenario
     );
 
@@ -377,7 +618,7 @@ async fn test_reloading_debug_scenarios(cx: &mut TestAppContext) {
             .0
             .first()
             .unwrap()
-            .0
+            .scenario
             .adapter,
         "Delve",
     );

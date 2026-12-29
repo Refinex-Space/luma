@@ -46,6 +46,95 @@ use workspace::{
 };
 
 #[gpui::test]
+async fn debug_toolbar_workspace_actions_stop_a_launch_before_threads_arrive(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs": ""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("launched session");
+    let active = active_debug_session_panel(workspace, cx);
+    active.read_with(cx, |active, cx| {
+        assert!(active.running_state().read(cx).thread_id().is_none());
+        assert!(!session.read(cx).is_terminated());
+    });
+    cx.dispatch_action(StopActiveExecution);
+    cx.run_until_parked();
+    assert!(session.read_with(cx, |session, _| session.is_terminated()));
+}
+
+#[gpui::test]
+async fn debug_toolbar_workspace_actions_focus_breakpoints_and_detach(cx: &mut TestAppContext) {
+    use crate::session::running::SubView;
+    use gpui::Focusable as _;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs": ""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let detached = Arc::new(AtomicBool::new(false));
+    let session = start_debug_session_with(
+        &workspace,
+        cx,
+        DebugTaskDefinition {
+            adapter: "fake-adapter".into(),
+            label: "attached".into(),
+            config: json!({"request": "attach", "process_id": 10}),
+            tcp_connection: None,
+        },
+        {
+            let detached = detached.clone();
+            move |client| {
+                let detached = detached.clone();
+                client.on_request::<dap::requests::Attach, _>(|_, _| Ok(()));
+                client.on_request::<Disconnect, _>(move |_, args| {
+                    assert_eq!(args.terminate_debuggee, Some(false));
+                    detached.store(true, Ordering::SeqCst);
+                    Ok(())
+                });
+            }
+        },
+    )
+    .expect("attached session");
+    assert!(session.read_with(cx, |session, _| session.is_attached()));
+    workspace
+        .update(cx, |multi, window, cx| {
+            multi.workspace().update(cx, |workspace, cx| {
+                workspace.close_panel::<DebugPanel>(window, cx);
+                workspace.focus_center_pane(window, cx);
+            });
+        })
+        .expect("focus workspace");
+    cx.run_until_parked();
+    cx.dispatch_action(FocusBreakpointList);
+    cx.run_until_parked();
+    let active = active_debug_session_panel(workspace, cx);
+    cx.update(|window, cx| {
+        let pane = active.read(cx).running_state().read(cx).active_pane();
+        let list = pane
+            .read(cx)
+            .active_item()
+            .and_then(|item| item.downcast::<SubView>())
+            .expect("debugger pane");
+        assert_eq!(list.read(cx).view_kind(), DebuggerPaneItem::BreakpointList);
+        assert!(list.focus_handle(cx).contains_focused(window, cx));
+        let action = cx
+            .build_action("debugger::StopActiveExecution", None)
+            .expect("stop action");
+        window.dispatch_action(action, cx);
+    });
+    cx.run_until_parked();
+    assert!(detached.load(Ordering::SeqCst));
+}
+
+#[gpui::test]
 async fn debug_toolbar_hides_only_its_own_panel_and_keeps_the_session(cx: &mut TestAppContext) {
     use gpui::Focusable as _;
 

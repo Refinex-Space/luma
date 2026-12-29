@@ -60,6 +60,22 @@ actions!(
         AnalyzeSymbolImpact,
         /// Choose a semantic Java refactoring for the current selection and preview its changes.
         Refactor,
+        /// Choose Java members to generate and review the resulting edits.
+        Generate,
+        /// Extract the selected expression or statements into a method.
+        ExtractMethod,
+        /// Introduce a local variable for the selected expression.
+        IntroduceVariable,
+        /// Introduce a field for the selected expression.
+        IntroduceField,
+        /// Introduce a constant for the selected expression.
+        IntroduceConstant,
+        /// Preview inlining the selected declaration or reference.
+        Inline,
+        /// Change the selected method's signature and review its callers.
+        ChangeSignature,
+        /// Choose a destination for the selected Java type or member.
+        Move,
         /// Preview reverting the most recent Java refactoring in this project.
         UndoRefactoring,
         /// Inspect Java compiler and SonarLint findings in the Code Quality panel.
@@ -201,6 +217,7 @@ pub enum CodeActionSource {
     Indicator(DisplayRow),
     RunMenu(DisplayRow),
     QuickActionBar,
+    Refactor,
 }
 
 /// Confirms and accepts the currently selected completion suggestion.
@@ -832,6 +849,8 @@ actions!(
         NewlineAbove,
         /// Inserts a new line below the current line.
         NewlineBelow,
+        /// Completes the current statement and moves to the next editing position.
+        CompleteStatement,
         /// Navigates to the next edit prediction.
         NextEditPrediction,
         /// Scrolls to the next screen.
@@ -879,6 +898,8 @@ actions!(
         RedoSelection,
         /// Renames the symbol at cursor.
         Rename,
+        /// Show refactorings for this selection without fixes or run targets.
+        RefactorThis,
         /// Restarts the language server for the current file.
         RestartLanguageServer,
         /// Reverses the order of selected lines.
@@ -959,6 +980,8 @@ actions!(
         SelectUp,
         /// Shows code completion suggestions at the cursor position.
         ShowCompletions,
+        /// Show language completions that fit the expected type of the expression.
+        SmartComplete,
         /// Shows the system character palette.
         ShowCharacterPalette,
         /// Shows edit prediction at cursor.

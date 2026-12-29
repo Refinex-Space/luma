@@ -371,7 +371,6 @@ Bad Prediction	预测不准确
 Bar	竖线
 Base	基础
 Base Branch	目标分支
-Base Keymap	基础键位方案
 Based off the current branch	基于当前分支
 Basedpyright (Python language server) support is built-in to Luma!	Luma 已内置 Basedpyright（Python 语言服务器）支持！
 Basedpyright is now the only default language server for Python	Python 的默认语言服务器已改为仅使用 Basedpyright
@@ -1432,7 +1431,8 @@ Custom image folder	自定义图片文件夹
 Custom line height value (must be at least 1.0).	自定义行高，最小为 1.0。
 Customize	自定义
 Customize Keymaps	自定义快捷键
-Customize keybindings in the keymap editor.	在快捷键编辑器中自定义按键绑定。
+Customize keybindings in the keymap editor.	按操作查看或修改快捷键。
+Toggles a breakpoint at the current line.	在当前行设置或移除断点。
 Cut	剪切
 Cycle Favorite Models	循环切换收藏的模型
 Cycle Response Speed	循环切换响应速度
@@ -5311,7 +5311,6 @@ unrestricted except Git metadata	除 Git 元数据外无限制
 unstaged changes	未暂存的更改
 used in this project	此项目中
 when enabled, zed will prefer already-open buffers.	开启后，优先显示已打开的缓冲区。
-your base keymap	你的基础键位方案
 your keymap	你的键位方案
 Session details	会话详情
 Search Thread	搜索会话
@@ -6663,7 +6662,7 @@ Java Refactoring	Java 重构
 JDT LS did not offer a refactoring for this selection.	JDT LS 未为当前选区提供重构操作。
 Safe delete and package moves are unavailable without semantic support from JDT LS.	缺少 JDT LS 语义支持时，安全删除和移动包不可用。
 Unreported Spring, XML and configuration references will not be updated.	未报告的 Spring、XML 和配置引用不会自动更新。
-All affected files will be saved. Use java::UndoRefactoring to undo the entire change.	将保存全部受影响文件，可使用 java::UndoRefactoring 整体撤销。
+All affected files will be saved. Use Refactor → Undo Java Refactoring to undo this change.	将保存所有受影响的文件。可通过“重构 → 撤销 Java 重构”整体撤销。
 This will undo the entire refactoring and save all affected files.	将整体撤销重构并保存全部受影响文件。
 Apply and save	应用并保存
 Undo and save	撤销并保存
@@ -8526,3 +8525,67 @@ Select Theme	选择主题
 Color theme	配色主题
 Open Recent	打开最近的项目
 The folder could not be verified. Select it again using File > Open.	无法确认目录归属，请通过“文件 > 打开”重新选择。
+Change Signature	更改签名
+Choose Run Configuration	选择并运行配置
+Choose an execution to stop	选择要停止的运行目标
+Edited in open files	已打开文件中的修改
+Existing methods may be replaced. Review the diff before applying.	可能会替换已有方法，请在应用前检查差异。
+Extract Method	提取方法
+Filter usages…	筛选用法…
+Find Usages in File	在文件中查找用法
+Generate	生成
+Inline Refactoring	内联重构
+Introduce Constant	引入常量
+Introduce Field	引入字段
+Introduce Variable	引入变量
+JDT LS did not offer this operation for the current selection.	JDT LS 未对当前选区提供此操作。
+No recent edits	没有最近修改
+No recent locations	没有最近位置
+Quick Definition	快速查看定义
+Recent Files	最近文件
+Recent Locations	最近位置
+Semantic navigation is unavailable for this file.	此文件暂不支持语义导航。
+Show Usages	显示用法
+This file is no longer available	此文件已不可用
+Choose only one delegate for each method signature.	每个方法签名只能选择一个委托对象。
+No matching language completions at this position.	当前位置没有匹配的语义补全项。
+Structure	结构
+Spring Boot	Spring Boot
+Hide Active Tool Window	隐藏当前工具窗口
+Maximize Tool Window	最大化工具窗口
+Settings…	设置…
+File Structure	文件结构
+Toggle Bookmark	切换书签
+Generate…	生成…
+Show Context Actions	显示上下文操作
+Code Completion	代码补全
+Basic Completion	基础补全
+Type-Matching Completion	智能类型补全
+Complete Current Statement	完成当前语句
+Parameter Info	参数信息
+Quick Documentation	快速文档
+Reformat Code	重新格式化代码
+Optimize Imports	优化导入
+Toggle Block Comment	切换块注释
+Refactor This…	重构此处…
+Undo Java Refactoring…	撤销 Java 重构…
+Run Context Configuration	运行当前上下文
+Debug Context Configuration	调试当前上下文
+Edit Configurations…	编辑配置…
+Evaluate Expression	计算表达式
+View Breakpoints	查看断点
+Commit…	提交…
+Local Changes	本地更改
+Find Action	查找操作
+Navigate	导航
+Code	代码
+Refactor	重构
+Generate Constructors...	生成构造方法…
+Generate hashCode() and equals()...	生成 hashCode() 和 equals()…
+Generate toString()...	生成 toString()…
+Override/Implement Methods...	重写或实现方法…
+Generate Delegate Methods...	生成委托方法…
+Generate Getters and Setters...	生成 getter 和 setter…
+The original window is unavailable. Open Settings from a project to edit keybindings.	原窗口已关闭。请从项目窗口打开设置，编辑快捷键。
+No refactorings are available for this selection.	当前选区没有可用的重构操作。
+Run Anything…	运行任意命令…

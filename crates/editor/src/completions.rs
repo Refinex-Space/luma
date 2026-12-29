@@ -1,3 +1,4 @@
+pub(super) mod expected;
 pub(super) mod java;
 
 use super::*;
@@ -40,6 +41,21 @@ impl Editor {
             Some(CompletionsMenuSource::Words {
                 ignore_threshold: true,
             }),
+            None,
+            false,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn smart_complete(
+        &mut self,
+        _: &actions::SmartComplete,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_or_update_completions_menu(
+            Some(CompletionsMenuSource::Smart),
             None,
             false,
             window,
@@ -137,7 +153,7 @@ impl Editor {
                 );
             }
             _ => self.open_or_update_completions_menu(
-                None,
+                completions_source.filter(|source| *source == CompletionsMenuSource::Smart),
                 Some(text.to_owned()).filter(|x| !x.is_empty()),
                 trigger_in_words,
                 window,
@@ -276,6 +292,15 @@ impl Editor {
                 CodeContextMenu::CodeActions(_) => None,
             });
 
+        let smart = requested_source == Some(CompletionsMenuSource::Smart);
+        let smart_invoked = smart && trigger.is_none();
+        // Changing modes invalidates even a complete cached response for the
+        // same prefix. In particular, Ctrl+Space must restore filtered items.
+        if completions_source
+            .is_some_and(|source| (source == CompletionsMenuSource::Smart) != smart)
+        {
+            self.hide_context_menu(window, cx);
+        }
         let multibuffer_snapshot = self.buffer.read(cx).read(cx);
 
         let is_showing_snippet_choices = matches!(
@@ -353,7 +378,9 @@ impl Editor {
 
         let mut ignore_word_threshold = false;
         let provider = match requested_source {
-            Some(CompletionsMenuSource::Normal) | None => self.completion_provider.clone(),
+            Some(CompletionsMenuSource::Normal | CompletionsMenuSource::Smart) | None => {
+                self.completion_provider.clone()
+            }
             Some(CompletionsMenuSource::Words { ignore_threshold }) => {
                 ignore_word_threshold = ignore_threshold;
                 None
@@ -492,7 +519,7 @@ impl Editor {
             Task::ready(Ok(Vec::new()))
         };
 
-        let load_word_completions = if !self.word_completions_enabled {
+        let load_word_completions = if smart || !self.word_completions_enabled {
             false
         } else if requested_source
             == Some(CompletionsMenuSource::Words {
@@ -530,7 +557,8 @@ impl Editor {
             .char_classifier_at(buffer_position)
             .scope_context(Some(CharScopeContext::Completion));
 
-        let snippets = if let Some(provider) = &provider
+        let snippets = if !smart
+            && let Some(provider) = &provider
             && provider.show_snippets()
             && let Some(project) = self.project()
         {
@@ -584,6 +612,7 @@ impl Editor {
         let documentation = self.project().and_then(|project| {
             project::lsp_store::DocumentationContext::capture(project, &buffer, cx)
         });
+        let smart_snapshot = smart.then_some(buffer_snapshot);
         let id = post_inc(&mut self.next_completion_id);
         let task = cx.spawn_in(window, async move |editor, cx| {
             let Ok(()) = editor.update(cx, |this, _| {
@@ -648,6 +677,21 @@ impl Editor {
                     .flat_map(|response| response.completions),
             );
 
+            let mut type_fits = Vec::new();
+            if let Some(snapshot) = smart_snapshot.as_ref()
+                && secondary_cursors.is_empty()
+                && !completions.is_empty()
+            {
+                let snapshot = snapshot.clone();
+                (completions, type_fits) = cx
+                    .background_spawn(async move {
+                        let matches = expected::ExpectedType::capture(&snapshot, buffer_position)
+                            .map(|target| target.filter(&mut completions))
+                            .unwrap_or_default();
+                        (completions, matches)
+                    })
+                    .await;
+            }
             let menu = if completions.is_empty() {
                 None
             } else {
@@ -692,6 +736,7 @@ impl Editor {
                         cx,
                     );
                     menu.jdt_server = jdt_server;
+                    menu.type_fits = type_fits.into();
                     menu.documentation = documentation;
                     menu.secondary_cursors = secondary_cursors.into();
 
@@ -771,6 +816,24 @@ impl Editor {
                     }
 
                     if editor.completion_tasks.len() <= 1 {
+                        if smart_invoked
+                            && editor.focus_handle.is_focused(window)
+                            && smart_snapshot.as_ref().is_some_and(|snapshot| {
+                                snapshot.version() == &buffer.read(cx).version()
+                            })
+                            && let Some(workspace) = editor.workspace()
+                        {
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.show_toast(
+                                    Toast::new(
+                                        NotificationId::unique::<actions::SmartComplete>(),
+                                        ui::t("No matching language completions at this position."),
+                                    )
+                                    .autohide(),
+                                    cx,
+                                );
+                            });
+                        }
                         // If there are no more completion tasks and the last menu was empty, we should hide it.
                         let was_hidden = editor.hide_context_menu(window, cx).is_none();
                         // If it was already hidden and we don't show edit predictions in the menu,
@@ -1092,6 +1155,28 @@ impl Editor {
         } else {
             None
         }
+    }
+
+    pub fn visible_completion_labels(&self) -> Vec<String> {
+        let menu = self.context_menu.borrow();
+        let Some(CodeContextMenu::Completions(menu)) = menu.as_ref() else {
+            return Vec::new();
+        };
+        let completions = menu.completions.borrow();
+        menu.entries
+            .borrow()
+            .iter()
+            .filter_map(|entry| {
+                let completion = completions.get(entry.as_match()?.candidate_id)?;
+                Some(
+                    completion
+                        .source
+                        .lsp_completion(true)
+                        .map(|item| item.label.clone())
+                        .unwrap_or_else(|| completion.label.text.to_string()),
+                )
+            })
+            .collect()
     }
 
     #[cfg(test)]

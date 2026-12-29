@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tasks_ui::{TaskOverrides, TasksModal};
+use tasks_ui::{TaskOverrides, TaskSelection, TasksModal};
 
 use dap::{
     DapRegistry, DebugRequest, TelemetrySpawnLocation, adapters::DebugAdapterName, send_telemetry,
@@ -32,7 +32,7 @@ use workspace::{ModalView, Workspace, notifications::DetachAndPromptErr, pane};
 
 use crate::{
     attach_modal::{AttachModal, ModalIntent},
-    debugger_panel::DebugPanel,
+    debugger_panel::{DebugLaunch, DebugPanel},
 };
 
 actions!(
@@ -88,6 +88,7 @@ impl NewProcessModal {
         };
         let task_store = workspace.project().read(cx).task_store().clone();
         let languages = workspace.app_state().languages.clone();
+        let selection = TaskSelection::capture(workspace, cx);
 
         cx.spawn_in(window, async move |workspace, cx| {
             let task_contexts = workspace.update_in(cx, |workspace, window, cx| {
@@ -102,8 +103,11 @@ impl NewProcessModal {
                         AttachMode::new(None, workspace_handle.clone(), project, window, cx);
 
                     let debug_picker = cx.new(|cx| {
-                        let delegate =
-                            DebugDelegate::new(debug_panel.downgrade(), task_store.clone());
+                        let delegate = DebugDelegate::new(
+                            debug_panel.downgrade(),
+                            task_store.clone(),
+                            selection.clone(),
+                        );
                         Picker::list(delegate, window, cx)
                             .embedded()
                             .list_measure_all()
@@ -120,7 +124,7 @@ impl NewProcessModal {
                                 Arc::new(TaskContexts::default()),
                                 task_overrides,
                                 false,
-                                workspace_handle.clone(),
+                                selection,
                                 window,
                                 cx,
                             )
@@ -295,7 +299,8 @@ impl NewProcessModal {
                 this.clone().render(dap_menu, window, cx).into_any_element()
             }),
             NewProcessMode::Debug => v_flex()
-                .w(rems(34.))
+                .w_full()
+                .min_w_0()
                 .child(self.debug_picker.clone())
                 .into_any_element(),
         }
@@ -376,6 +381,7 @@ impl NewProcessModal {
             .into();
         let worktree_id = task_contexts.worktree();
         let mode = self.mode;
+        let selection = self.debug_picker.read(cx).delegate.selection.clone();
         cx.spawn_in(window, async move |this, cx| {
             let Some(config) = this
                 .update(cx, |this, cx| this.debug_scenario(&debugger, cx))?
@@ -384,11 +390,28 @@ impl NewProcessModal {
                 bail!("debug config not found in mode: {mode}");
             };
 
-            debug_panel.update_in(cx, |debug_panel, window, cx| {
-                send_telemetry(&config, TelemetrySpawnLocation::Custom, cx);
-                debug_panel.start_session(config, task_context, None, worktree_id, window, cx)
-            })?;
-            this.update(cx, |_, cx| {
+            this.update_in(cx, |this, window, cx| {
+                if this.mode != mode || this.debugger.as_ref() != Some(&debugger) {
+                    return;
+                }
+                if selection.confirm(worktree_id, &TaskSourceKind::UserInput, true, cx) {
+                    debug_panel
+                        .update(cx, |debug_panel, cx| {
+                            send_telemetry(&config, TelemetrySpawnLocation::Custom, cx);
+                            debug_panel.start_selected_session(
+                                config,
+                                DebugScenarioContext {
+                                    task_context,
+                                    worktree_id,
+                                    active_buffer: None,
+                                },
+                                Some((selection, TaskSourceKind::UserInput)),
+                                window,
+                                cx,
+                            )
+                        })
+                        .log_err();
+                }
                 cx.emit(DismissEvent);
             })
             .ok();
@@ -534,7 +557,7 @@ impl NewProcessModal {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NewProcessMode {
     Task,
     Launch,
@@ -568,8 +591,13 @@ impl Render for NewProcessModal {
         let debug_focus_handle = focus_handle.clone();
         let attach_focus_handle = focus_handle.clone();
         let launch_focus_handle = focus_handle;
+        let mode = self.mode;
+        let width = (window.viewport_size().width - px(24.))
+            .min(rems(34.).to_pixels(window.rem_size()))
+            .max(px(1.));
 
         v_flex()
+            .debug_selector(|| "run-configuration-modal".into())
             .key_context({
                 let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
                 key_context.add("Pane");
@@ -577,7 +605,8 @@ impl Render for NewProcessModal {
                 key_context
             })
             .size_full()
-            .w(rems(34.))
+            .w(width)
+            .min_w_0()
             .elevation_3(cx)
             .overflow_hidden()
             .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| {
@@ -719,7 +748,18 @@ impl Render for NewProcessModal {
                     }),
                 ),
             )
-            .child(v_flex().child(self.render_mode(window, cx)))
+            .child(
+                v_flex()
+                    .debug_selector(move || match mode {
+                        NewProcessMode::Task => "run-mode-task".into(),
+                        NewProcessMode::Debug => "run-mode-debug".into(),
+                        NewProcessMode::Attach => "run-mode-attach".into(),
+                        NewProcessMode::Launch => "run-mode-launch".into(),
+                    })
+                    .w_full()
+                    .min_w_0()
+                    .child(self.render_mode(window, cx)),
+            )
             .map(|el| {
                 let container = h_flex()
                     .w_full()
@@ -808,6 +848,138 @@ impl Focusable for NewProcessModal {
 }
 
 impl ModalView for NewProcessModal {}
+
+#[cfg(test)]
+#[gpui::test]
+async fn run_configuration_modal_embedded_picker_shrinks_without_stretching(
+    cx: &mut gpui::TestAppContext,
+) {
+    struct Host {
+        width: Option<Pixels>,
+        picker: Entity<Picker<DebugDelegate>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            h_flex().size_full().items_start().child(
+                v_flex()
+                    .when_some(self.width, |host, width| host.w(width))
+                    .child(self.picker.clone()),
+            )
+        }
+    }
+
+    crate::tests::init_test(cx);
+    let project = Project::test(project::FakeFs::new(cx.executor()), [], cx).await;
+    let owner = crate::tests::init_test_workspace(&project, cx).await;
+    let panel = owner
+        .read_with(cx, |multi, cx| {
+            multi.workspace().read(cx).panel::<DebugPanel>(cx)
+        })
+        .expect("workspace")
+        .expect("debug panel");
+    let store = project.read_with(cx, |project, _| project.task_store().clone());
+    let selection = owner
+        .read_with(cx, |multi, cx| {
+            TaskSelection::capture(multi.workspace().read(cx), cx)
+        })
+        .expect("workspace");
+    let (host, cx) = cx.add_window_view(|window, cx| Host {
+        width: None,
+        picker: cx.new(|cx| {
+            Picker::list(
+                DebugDelegate::new(panel.downgrade(), store, selection),
+                window,
+                cx,
+            )
+            .initial_width(rems(20.))
+            .embedded()
+        }),
+    });
+    let natural = cx.update(|window, _| rems(20.).to_pixels(window.rem_size()));
+    for width in [None, Some(px(640.)), Some(px(220.)), None] {
+        host.update(cx, |host, cx| {
+            host.width = width;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let bounds = cx
+            .debug_bounds("embedded-picker-results")
+            .expect("embedded list");
+        assert_eq!(bounds.size.width, natural.min(width.unwrap_or(natural)));
+    }
+}
+
+#[cfg(test)]
+#[gpui::test]
+async fn run_configuration_modal_fits_a_narrow_window_with_keyboard_focus(
+    cx: &mut gpui::TestAppContext,
+) {
+    crate::tests::init_test(cx);
+    let project = Project::test(project::FakeFs::new(cx.executor()), [], cx).await;
+    let window = crate::tests::init_test_workspace(&project, cx).await;
+    let cx = &mut gpui::VisualTestContext::from_window(*window, cx);
+    cx.simulate_resize(gpui::size(px(480.), px(632.)));
+    cx.dispatch_action(crate::ChooseRunConfiguration);
+    cx.run_until_parked();
+    let modal = window
+        .read_with(cx, |multi, cx| {
+            multi
+                .workspace()
+                .read(cx)
+                .active_modal::<NewProcessModal>(cx)
+        })
+        .expect("workspace")
+        .expect("configuration picker");
+    for (mode, action, content) in [
+        (
+            NewProcessMode::Task,
+            ActivateTaskTab.boxed_clone(),
+            "run-mode-task",
+        ),
+        (
+            NewProcessMode::Debug,
+            ActivateDebugTab.boxed_clone(),
+            "run-mode-debug",
+        ),
+        (
+            NewProcessMode::Attach,
+            ActivateAttachTab.boxed_clone(),
+            "run-mode-attach",
+        ),
+        (
+            NewProcessMode::Launch,
+            ActivateLaunchTab.boxed_clone(),
+            "run-mode-launch",
+        ),
+    ] {
+        cx.update(|window, cx| window.dispatch_action(action, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let modal = modal.read(cx);
+            assert_eq!(modal.mode, mode);
+            assert!(
+                modal.mode_focus_handle(cx).contains_focused(window, cx),
+                "{mode}"
+            );
+        });
+        let picker = (mode != NewProcessMode::Launch).then_some("embedded-picker-results");
+        for selector in ["run-configuration-modal", content]
+            .into_iter()
+            .chain(picker)
+        {
+            let bounds = cx
+                .debug_bounds(selector)
+                .expect("visible configuration view");
+            assert!(
+                bounds.left() >= px(12.)
+                    && bounds.right() <= px(468.)
+                    && bounds.size.height > px(0.),
+                "{mode} {selector} {bounds:?}"
+            );
+        }
+    }
+}
 
 impl RenderOnce for AttachMode {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -979,17 +1151,14 @@ impl AttachMode {
             stop_on_entry: Some(false),
         };
         let attach_picker = cx.new(|cx| {
-            let modal = AttachModal::new(
+            AttachModal::new(
                 ModalIntent::AttachToProcess(definition.clone()),
                 workspace,
                 project,
                 false,
                 window,
                 cx,
-            );
-            window.focus(&modal.focus_handle(cx), cx);
-
-            modal
+            )
         });
 
         cx.new(|_| Self {
@@ -1007,27 +1176,43 @@ pub(super) struct TaskMode {
     pub(super) task_modal: Entity<TasksModal>,
 }
 
+#[derive(Clone)]
+struct DebugCandidate {
+    source: TaskSourceKind,
+    language: Option<LanguageName>,
+    scenario: DebugScenario,
+    recent: Option<DebugScenarioContext>,
+}
+
 pub(super) struct DebugDelegate {
     task_store: Entity<TaskStore>,
-    candidates: Vec<(
-        Option<TaskSourceKind>,
-        Option<LanguageName>,
-        DebugScenario,
-        Option<DebugScenarioContext>,
-    )>,
+    selection: TaskSelection,
+    candidates: Vec<DebugCandidate>,
+    revision: usize,
     selected_index: usize,
     matches: Vec<StringMatch>,
     prompt: String,
     debug_panel: WeakEntity<DebugPanel>,
     task_contexts: Option<Arc<TaskContexts>>,
     divider_index: Option<usize>,
-    last_used_candidate_index: Option<usize>,
 }
 
 impl DebugDelegate {
-    pub(super) fn new(debug_panel: WeakEntity<DebugPanel>, task_store: Entity<TaskStore>) -> Self {
+    fn depends_on_editor(kind: &TaskSourceKind, scenario: &DebugScenario) -> bool {
+        matches!(
+            kind,
+            TaskSourceKind::Language { .. } | TaskSourceKind::Lsp { .. }
+        ) || DebugLaunch::uses_editor(scenario)
+    }
+
+    pub(super) fn new(
+        debug_panel: WeakEntity<DebugPanel>,
+        task_store: Entity<TaskStore>,
+        selection: TaskSelection,
+    ) -> Self {
         Self {
             task_store,
+            selection,
             candidates: Vec::default(),
             selected_index: 0,
             matches: Vec::new(),
@@ -1035,22 +1220,17 @@ impl DebugDelegate {
             debug_panel,
             task_contexts: None,
             divider_index: None,
-            last_used_candidate_index: None,
+            revision: 0,
         }
     }
 
-    fn get_task_subtitle(
-        &self,
-        task_kind: &Option<TaskSourceKind>,
-        context: &Option<DebugScenarioContext>,
-        cx: &mut App,
-    ) -> Option<String> {
-        match task_kind {
-            Some(TaskSourceKind::Worktree {
+    fn get_task_subtitle(&self, candidate: &DebugCandidate, cx: &mut App) -> Option<String> {
+        match &candidate.source {
+            TaskSourceKind::Worktree {
                 id: worktree_id,
                 directory_in_worktree,
                 ..
-            }) => self
+            } => self
                 .debug_panel
                 .update(cx, |debug_panel, cx| {
                     let project = debug_panel.project().read(cx);
@@ -1078,14 +1258,12 @@ impl DebugDelegate {
                     path.display(project.path_style(cx)).to_string()
                 })
                 .ok(),
-            Some(TaskSourceKind::AbsPath { abs_path, .. }) => {
+            TaskSourceKind::AbsPath { abs_path, .. } => {
                 Some(abs_path.to_string_lossy().into_owned())
             }
-            Some(TaskSourceKind::Lsp { language_name, .. }) => {
-                Some(format!("LSP: {language_name}"))
-            }
-            Some(TaskSourceKind::Language { name }) => Some(format!("Language: {name}")),
-            _ => context.clone().and_then(|ctx| {
+            TaskSourceKind::Lsp { language_name, .. } => Some(format!("LSP: {language_name}")),
+            TaskSourceKind::Language { name } => Some(format!("Language: {name}")),
+            TaskSourceKind::UserInput => candidate.recent.as_ref().and_then(|ctx| {
                 ctx.task_context
                     .task_variables
                     .get(&VariableName::RelativeFile)
@@ -1147,16 +1325,54 @@ impl DebugDelegate {
         let valid_adapters: HashSet<_> = cx.global::<DapRegistry>().enumerate_adapters();
 
         cx.spawn(async move |this, cx| {
-            let (recent, scenarios) = if let Some(task) = task {
+            let (recent, mut scenarios) = if let Some(task) = task {
                 task.await
             } else {
                 (Vec::new(), Vec::new())
             };
 
             this.update(cx, |this, cx| {
-                if !recent.is_empty() {
-                    this.delegate.last_used_candidate_index = Some(recent.len() - 1);
-                }
+                let selected_tree = task_contexts.worktree();
+                let available = scenarios
+                    .iter()
+                    .into_group_map_by(|(source, scenario)| (source, &scenario.label));
+                let recent = recent
+                    .into_iter()
+                    .filter(|entry| valid_adapters.contains(&entry.scenario.adapter))
+                    .filter(|entry| {
+                        if Self::depends_on_editor(&entry.source, &entry.scenario) {
+                            entry.context.worktree_id == selected_tree
+                                && available
+                                    .get(&(&entry.source, &entry.scenario.label))
+                                    .is_some_and(|items| {
+                                        items
+                                            .iter()
+                                            .any(|(_, scenario)| *scenario == entry.scenario)
+                                    })
+                        } else {
+                            entry.context.worktree_id.is_none_or(|tree| {
+                                Some(tree) == selected_tree
+                                    || task_contexts.task_context_for_worktree_id(tree).is_some()
+                            })
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                // A recent entry owns its original worktree. A global configuration in
+                // another root must remain selectable here even with identical arguments.
+                let already_listed = recent
+                    .iter()
+                    .filter(|entry| entry.context.worktree_id == selected_tree)
+                    .into_group_map_by(|entry| (&entry.source, &entry.scenario.label));
+                scenarios.retain(|(source, scenario)| {
+                    !already_listed
+                        .get(&(source, &scenario.label))
+                        .is_some_and(|entries| {
+                            entries.iter().any(|entry| entry.scenario == *scenario)
+                        })
+                });
+                this.delegate.revision = this.delegate.revision.wrapping_add(1);
+                this.delegate.matches.clear();
+                this.delegate.divider_index = None;
 
                 let dap_registry = cx.global::<DapRegistry>();
                 let hide_vscode = scenarios.iter().any(|(kind, _)| match kind {
@@ -1170,10 +1386,15 @@ impl DebugDelegate {
 
                 this.delegate.candidates = recent
                     .into_iter()
-                    .map(|(scenario, context)| {
+                    .map(|entry| {
                         let (language_name, scenario) =
-                            Self::get_scenario_language(&languages, dap_registry, scenario);
-                        (None, language_name, scenario, Some(context))
+                            Self::get_scenario_language(&languages, dap_registry, entry.scenario);
+                        DebugCandidate {
+                            source: entry.source,
+                            language: language_name,
+                            scenario,
+                            recent: Some(entry.context),
+                        }
                     })
                     .chain(
                         scenarios
@@ -1194,7 +1415,12 @@ impl DebugDelegate {
                             .map(|(kind, scenario)| {
                                 let (language_name, scenario) =
                                     Self::get_scenario_language(&languages, dap_registry, scenario);
-                                (Some(kind), language_name, scenario, None)
+                                DebugCandidate {
+                                    source: kind,
+                                    language: language_name,
+                                    scenario,
+                                    recent: None,
+                                }
                             }),
                     )
                     .collect();
@@ -1206,6 +1432,10 @@ impl DebugDelegate {
 
 impl PickerDelegate for DebugDelegate {
     type ListItem = ui::ListItem;
+
+    fn match_revision(&self) -> Option<usize> {
+        Some(self.revision)
+    }
 
     fn name() -> &'static str {
         "debug scenario picker"
@@ -1238,17 +1468,16 @@ impl PickerDelegate for DebugDelegate {
         window: &mut Window,
         cx: &mut Context<picker::Picker<Self>>,
     ) -> gpui::Task<()> {
-        let candidates = self.candidates.clone();
-
+        // Keep adapter configuration and task variables out of the asynchronous search.
+        let candidates: Vec<_> = self
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| StringMatchCandidate::new(index, &candidate.scenario.label))
+            .collect();
+        self.revision = self.revision.wrapping_add(1);
+        let revision = self.revision;
         cx.spawn_in(window, async move |picker, cx| {
-            let candidates: Vec<_> = candidates
-                .into_iter()
-                .enumerate()
-                .map(|(index, (_, _, candidate, _))| {
-                    StringMatchCandidate::new(index, candidate.label.as_ref())
-                })
-                .collect();
-
             let matches = fuzzy::match_strings(
                 &candidates,
                 &query,
@@ -1264,15 +1493,30 @@ impl PickerDelegate for DebugDelegate {
                 .update(cx, |picker, _| {
                     let delegate = &mut picker.delegate;
 
+                    if delegate.revision != revision {
+                        return;
+                    }
+                    delegate.revision = delegate.revision.wrapping_add(1);
                     delegate.matches = matches;
-                    delegate.prompt = query;
-
-                    delegate.divider_index = delegate.last_used_candidate_index.and_then(|index| {
-                        let index = delegate
+                    // Fuzzy ranking can interleave recent and new entries.
+                    delegate.divider_index = if query.is_empty() {
+                        let recent = delegate
                             .matches
-                            .partition_point(|matching_task| matching_task.candidate_id <= index);
-                        (index != 0).then(|| index - 1)
-                    });
+                            .iter()
+                            .take_while(|entry| {
+                                delegate
+                                    .candidates
+                                    .get(entry.candidate_id)
+                                    .is_some_and(|candidate| candidate.recent.is_some())
+                            })
+                            .count();
+                        (recent < delegate.matches.len())
+                            .then(|| recent.checked_sub(1))
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    delegate.prompt = query;
 
                     if delegate.matches.is_empty() {
                         delegate.selected_index = 0;
@@ -1362,6 +1606,7 @@ impl PickerDelegate for DebugDelegate {
             return;
         };
         let locators = cx.global::<DapRegistry>().locators();
+        let prompt = self.prompt.clone();
         cx.spawn_in(window, async move |this, cx| {
             let Some(debug_scenario) = cx
                 .background_spawn(async move {
@@ -1384,15 +1629,28 @@ impl PickerDelegate for DebugDelegate {
             };
 
             this.update_in(cx, |this, window, cx| {
+                if this.delegate.prompt != prompt
+                    || !this.focus_handle(cx).contains_focused(window, cx)
+                {
+                    return;
+                }
+                let selection = this.delegate.selection.clone();
+                if !selection.confirm(worktree_id, &TaskSourceKind::UserInput, true, cx) {
+                    cx.emit(DismissEvent);
+                    return;
+                }
                 send_telemetry(&debug_scenario, TelemetrySpawnLocation::ScenarioList, cx);
                 this.delegate
                     .debug_panel
                     .update(cx, |panel, cx| {
-                        panel.start_session(
+                        panel.start_selected_session(
                             debug_scenario,
-                            task_context,
-                            None,
-                            worktree_id,
+                            DebugScenarioContext {
+                                task_context,
+                                worktree_id,
+                                active_buffer: Some(location.buffer.downgrade()),
+                            },
+                            Some((selection, TaskSourceKind::UserInput)),
                             window,
                             cx,
                         );
@@ -1416,30 +1674,41 @@ impl PickerDelegate for DebugDelegate {
             .get(self.selected_index())
             .and_then(|match_candidate| self.candidates.get(match_candidate.candidate_id).cloned());
 
-        let Some((kind, _, debug_scenario, context)) = debug_scenario else {
+        let Some(DebugCandidate {
+            source: kind,
+            scenario: debug_scenario,
+            recent: context,
+            ..
+        }) = debug_scenario
+        else {
             return;
         };
 
-        let context = context.unwrap_or_else(|| {
+        let uses_editor = Self::depends_on_editor(&kind, &debug_scenario);
+        // History determines ordering. File, line and selection variables belong to
+        // the editor that opened this chooser, even when the definition is unchanged.
+        let context = context.filter(|_| !uses_editor).unwrap_or_else(|| {
             self.task_contexts
                 .as_ref()
                 .and_then(|task_contexts| {
                     Some(DebugScenarioContext {
                         task_context: task_contexts.active_context().cloned()?.into(),
-                        active_buffer: None,
+                        active_buffer: task_contexts
+                            .location()
+                            .filter(|_| uses_editor)
+                            .map(|location| location.buffer.downgrade()),
                         worktree_id: task_contexts.worktree(),
                     })
                 })
                 .unwrap_or_default()
         });
-        let DebugScenarioContext {
-            task_context,
-            active_buffer: _,
-            worktree_id,
-        } = context;
+        let worktree_id = context.worktree_id;
 
+        if !self.selection.confirm(worktree_id, &kind, uses_editor, cx) {
+            cx.emit(DismissEvent);
+            return;
+        }
         if secondary {
-            let Some(kind) = kind else { return };
             let Some(id) = worktree_id else { return };
             let debug_panel = self.debug_panel.clone();
             cx.spawn_in(window, async move |_, cx| {
@@ -1455,11 +1724,10 @@ impl PickerDelegate for DebugDelegate {
             send_telemetry(&debug_scenario, TelemetrySpawnLocation::ScenarioList, cx);
             self.debug_panel
                 .update(cx, |panel, cx| {
-                    panel.start_session(
+                    panel.start_selected_session(
                         debug_scenario,
-                        task_context,
-                        None,
-                        worktree_id,
+                        context,
+                        Some((self.selection.clone(), kind)),
                         window,
                         cx,
                     );
@@ -1518,7 +1786,11 @@ impl PickerDelegate for DebugDelegate {
                     })
                 } else {
                     this.child({
-                        let is_recent_selected = self.divider_index >= Some(self.selected_index);
+                        let is_recent_selected = self
+                            .matches
+                            .get(self.selected_index)
+                            .and_then(|entry| self.candidates.get(entry.candidate_id))
+                            .is_some_and(|candidate| candidate.recent.is_some());
                         let run_entry_label = if is_recent_selected {
                             ui::t("Rerun")
                         } else {
@@ -1543,8 +1815,8 @@ impl PickerDelegate for DebugDelegate {
         window: &mut Window,
         cx: &mut Context<picker::Picker<Self>>,
     ) -> Option<Self::ListItem> {
-        let hit = &self.matches.get(ix)?;
-        let (task_kind, language_name, _scenario, context) = &self.candidates[hit.candidate_id];
+        let hit = self.matches.get(ix)?;
+        let candidate = self.candidates.get(hit.candidate_id)?;
 
         let highlighted_location = HighlightedMatch {
             text: hit.string.clone(),
@@ -1552,19 +1824,19 @@ impl PickerDelegate for DebugDelegate {
             color: Color::Default,
         };
 
-        let subtitle = self.get_task_subtitle(task_kind, context, cx);
+        let subtitle = self.get_task_subtitle(candidate, cx);
 
-        let language_icon = language_name.as_ref().and_then(|lang| {
+        let language_icon = candidate.language.as_ref().and_then(|lang| {
             file_icons::FileIcons::get(cx)
                 .get_icon_for_type(&lang.0.to_lowercase(), cx)
                 .map(Icon::from_path)
         });
 
-        let (icon, indicator) = match task_kind {
-            Some(TaskSourceKind::UserInput) => (Some(Icon::new(IconName::Terminal)), None),
-            Some(TaskSourceKind::AbsPath { .. }) => (Some(Icon::new(IconName::Settings)), None),
-            Some(TaskSourceKind::Worktree { .. }) => (Some(Icon::new(IconName::FileTree)), None),
-            Some(TaskSourceKind::Lsp { language_name, .. }) => (
+        let (icon, indicator) = match &candidate.source {
+            TaskSourceKind::UserInput => (Some(Icon::new(IconName::Terminal)), None),
+            TaskSourceKind::AbsPath { .. } => (Some(Icon::new(IconName::Settings)), None),
+            TaskSourceKind::Worktree { .. } => (Some(Icon::new(IconName::FileTree)), None),
+            TaskSourceKind::Lsp { language_name, .. } => (
                 file_icons::FileIcons::get(cx)
                     .get_icon_for_type(&language_name.to_lowercase(), cx)
                     .map(Icon::from_path),
@@ -1574,15 +1846,23 @@ impl PickerDelegate for DebugDelegate {
                         .size(IconSize::Small),
                 )),
             ),
-            Some(TaskSourceKind::Language { name }) => (
+            TaskSourceKind::Language { name } => (
                 file_icons::FileIcons::get(cx)
                     .get_icon_for_type(&name.to_lowercase(), cx)
                     .map(Icon::from_path),
                 None,
             ),
-            None => (Some(Icon::new(IconName::HistoryRerun)), None),
         };
 
+        let indicator = if candidate.recent.is_some() {
+            Some(Indicator::icon(
+                Icon::new(IconName::HistoryRerun)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            ))
+        } else {
+            indicator
+        };
         let icon = language_icon.or(icon).map(|icon| {
             IconWithIndicator::new(icon.color(Color::Muted).size(IconSize::Small), indicator)
                 .indicator_border_color(Some(cx.theme().colors().border_transparent))
@@ -1628,6 +1908,10 @@ pub(crate) fn resolve_path(path: &mut String) {
 
 #[cfg(test)]
 impl NewProcessModal {
+    pub(crate) fn mode(&self) -> NewProcessMode {
+        self.mode
+    }
+
     pub(crate) fn set_configure(
         &mut self,
         program: impl AsRef<str>,
@@ -1663,9 +1947,7 @@ impl NewProcessModal {
                 .delegate
                 .candidates
                 .iter()
-                .filter_map(|(task_kind, _, _, context)| {
-                    picker.delegate.get_task_subtitle(task_kind, context, cx)
-                })
+                .filter_map(|candidate| picker.delegate.get_task_subtitle(candidate, cx))
                 .collect()
         })
     }

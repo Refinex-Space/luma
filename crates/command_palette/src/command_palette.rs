@@ -240,21 +240,28 @@ pub fn searchable_command_name(action: &dyn Action, cx: &App) -> Option<SharedSt
     Some(bilingual_command_name(action.name(), &name))
 }
 
-pub fn bilingual_command_name(action: &str, english: &SharedString) -> SharedString {
+fn command_translation(action: &str) -> Option<(&str, &'static str)> {
     static NAMES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
         include_str!("commands.zh-CN.tsv")
             .lines()
             .filter_map(|line| line.split_once('\t'))
             .collect()
     });
-    let Some((namespace, verb)) = action.split_once("::") else {
-        return english.clone();
-    };
-    let Some(translation) = NAMES.get(verb) else {
-        return english.clone();
-    };
+    let (namespace, verb) = action.split_once("::")?;
+    let translation = NAMES.get(verb).copied()?;
     let category = NAMES.get(namespace).copied().unwrap_or(namespace);
-    format!("{category}：{translation}  {english}").into()
+    Some((category, translation))
+}
+
+pub fn translated_command_name(action: &str) -> Option<SharedString> {
+    command_translation(action)
+        .map(|(category, translation)| format!("{category}：{translation}").into())
+}
+
+pub fn bilingual_command_name(action: &str, english: &SharedString) -> SharedString {
+    command_translation(action)
+        .map(|(category, translation)| format!("{category}：{translation}  {english}").into())
+        .unwrap_or_else(|| english.clone())
 }
 
 struct Command {
@@ -1150,6 +1157,11 @@ mod tests {
     fn bilingual_actions_retain_the_english_search_term() {
         let english = SharedString::from(humanize_action_name("zed::OpenSettings"));
         assert_eq!(english.as_ref(), "luma: open settings");
+        assert_eq!(
+            translated_command_name("zed::OpenSettings").as_deref(),
+            Some("Luma：打开设置")
+        );
+        assert!(translated_command_name("other::UnknownCommand").is_none());
         let bilingual = bilingual_command_name("zed::OpenSettings", &english);
         assert!(bilingual.contains("打开设置"));
         assert!(bilingual.ends_with(english.as_ref()));

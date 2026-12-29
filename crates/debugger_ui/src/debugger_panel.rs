@@ -34,6 +34,7 @@ use rpc::proto::{self};
 use settings::Settings;
 use std::sync::Arc;
 use task::{DebugScenario, SharedTaskContext};
+use tasks_ui::TaskSelection;
 
 use ui::{
     ButtonLike, ContextMenu, Divider, ElevationIndex, PopoverMenu, PopoverMenuHandle, SplitButton,
@@ -44,6 +45,7 @@ use util::rel_path::RelPath;
 use util::{ResultExt, debug_panic, maybe};
 use workspace::SplitDirection;
 use workspace::item::SaveOptions;
+use workspace::tasks::TaskSourceSnapshot;
 use workspace::{
     DockData, Item, Pane, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
@@ -51,6 +53,64 @@ use workspace::{
 use zed_actions::debug_panel::ToggleFocus;
 
 pub struct DebuggerHistoryFeatureFlag;
+
+#[derive(Clone)]
+pub(crate) struct DebugLaunch {
+    workspace: WeakEntity<Workspace>,
+    pub(crate) tree: WorktreeId,
+    source: TaskSourceSnapshot,
+    selection: Option<(TaskSelection, TaskSourceKind)>,
+    uses_editor: bool,
+}
+
+impl DebugLaunch {
+    pub(crate) fn uses_editor(scenario: &DebugScenario) -> bool {
+        fn has_variable(value: &serde_json::Value) -> bool {
+            match value {
+                serde_json::Value::Array(values) => values.iter().any(has_variable),
+                serde_json::Value::Object(values) => values.values().any(has_variable),
+                serde_json::Value::String(value) => value.split('$').skip(1).any(|suffix| {
+                    let name = suffix
+                        .strip_prefix('{')
+                        .unwrap_or(suffix)
+                        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                        .next()
+                        .unwrap_or_default();
+                    name.parse::<task::VariableName>()
+                        .is_ok_and(|variable| TaskSelection::editor_variable(&variable))
+                }),
+                _ => false,
+            }
+        }
+
+        // A named build can resolve against the current document's task provider.
+        scenario.build.is_some() || has_variable(&scenario.config)
+    }
+
+    pub(crate) fn current(&self, project: &Project, cx: &App) -> bool {
+        let Some(owner) = self.workspace.upgrade() else {
+            return false;
+        };
+        let workspace = owner.read(cx);
+        !workspace.persistence_suspended()
+            && workspace.multi_workspace().is_none_or(|multi| {
+                multi
+                    .upgrade()
+                    .is_some_and(|multi| multi.read(cx).workspace() == &owner)
+            })
+            && self.source.current(project, Some(self.tree), cx)
+            && self.selection.as_ref().is_none_or(|(selection, kind)| {
+                selection.current(
+                    workspace,
+                    project,
+                    Some(self.tree),
+                    kind,
+                    self.uses_editor,
+                    cx,
+                )
+            })
+    }
+}
 
 impl FeatureFlag for DebuggerHistoryFeatureFlag {
     const NAME: &'static str = "debugger-history";
@@ -303,6 +363,14 @@ impl DebugPanel {
                     )
                 });
 
+                workspace.register_action(|workspace, _: &FocusBreakpointList, window, cx| {
+                    if let Some(panel) = workspace.focus_panel::<DebugPanel>(window, cx) {
+                        panel.update(cx, |panel, cx| {
+                            panel.activate_item(DebuggerPaneItem::BreakpointList, window, cx);
+                        });
+                    }
+                });
+
                 let toolbar = crate::run_toolbar::RunToolbar::install(workspace, &debug_panel, cx);
                 workspace.set_debugger_provider(DebuggerProvider(debug_panel.clone(), toolbar));
                 cx.notify();
@@ -321,33 +389,85 @@ impl DebugPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_selected_session(
+            scenario,
+            DebugScenarioContext {
+                task_context,
+                worktree_id,
+                active_buffer: active_buffer.as_ref().map(Entity::downgrade),
+            },
+            None,
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn start_selected_session(
+        &mut self,
+        scenario: DebugScenario,
+        context: DebugScenarioContext,
+        selection: Option<(TaskSelection, TaskSourceKind)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let DebugScenarioContext {
+            task_context,
+            active_buffer,
+            worktree_id,
+        } = context;
+        let active_buffer = match active_buffer {
+            Some(buffer) => {
+                let Some(buffer) = buffer.upgrade() else {
+                    Self::target_changed(window, cx);
+                    return;
+                };
+                Some(buffer)
+            }
+            None => None,
+        };
+        let project = self.project.read(cx);
+        let source = TaskSourceSnapshot::capture(project, cx);
+        let tree = worktree_id
+            .or_else(|| {
+                active_buffer
+                    .as_ref()?
+                    .read(cx)
+                    .file()
+                    .map(|file| file.worktree_id(cx))
+            })
+            .or_else(|| {
+                let mut trees = project.visible_worktrees(cx);
+                let tree = trees.next()?.read(cx).id();
+                trees.next().is_none().then_some(tree)
+            });
+        let Some(tree) = tree.filter(|tree| source.current(project, Some(*tree), cx)) else {
+            Self::target_changed(window, cx);
+            return;
+        };
+        if matches!(&selection, Some((_, TaskSourceKind::Worktree { id, .. })) if *id != tree) {
+            Self::target_changed(window, cx);
+            return;
+        }
+        let launch = DebugLaunch {
+            workspace: self.workspace.clone(),
+            tree,
+            source,
+            uses_editor: active_buffer.is_some()
+                || matches!(&selection, Some((_, TaskSourceKind::UserInput))),
+            selection,
+        };
         if scenario.adapter.as_ref() == dap::JAVA_JDT {
-            let tree = worktree_id
-                .or_else(|| {
-                    active_buffer
-                        .as_ref()?
-                        .read(cx)
-                        .file()
-                        .map(|file| file.worktree_id(cx))
-                })
-                .or_else(|| {
-                    let mut trees = self.project.read(cx).visible_worktrees(cx);
-                    let tree = trees.next()?.read(cx).id();
-                    trees.next().is_none().then_some(tree)
-                });
             let validated =
                 project::debugger::java::validate_scenario(&scenario).and_then(|port| {
-                    let tree = tree.context("Choose a Java worktree before starting a session")?;
-                    let project = self.project.read(cx);
                     anyhow::ensure!(
                         project.is_local()
                             && !project.is_shared()
                             && project.worktree_for_id(tree, cx).is_some(),
                         "Java debugging requires an unshared local worktree"
                     );
-                    Ok((tree, port))
+                    Ok(port)
                 });
-            let (tree, port) = match validated {
+            let port = match validated {
                 Ok(value) => value,
                 Err(error) => {
                     drop(window.prompt(
@@ -378,11 +498,15 @@ impl DebugPanel {
                     if answer.await == Ok(0) {
                         panel
                             .update_in(cx, |panel, window, cx| {
+                                if !launch.current(panel.project.read(cx), cx) {
+                                    Self::target_changed(window, cx);
+                                    return;
+                                }
                                 panel.start_approved_session(
                                     scenario,
                                     task_context,
                                     active_buffer,
-                                    Some(tree),
+                                    launch,
                                     window,
                                     cx,
                                 )
@@ -391,26 +515,20 @@ impl DebugPanel {
                     }
                 })
                 .detach();
-            } else {
-                self.start_approved_session(
-                    scenario,
-                    task_context,
-                    active_buffer,
-                    Some(tree),
-                    window,
-                    cx,
-                );
+                return;
             }
-            return;
         }
-        self.start_approved_session(
-            scenario,
-            task_context,
-            active_buffer,
-            worktree_id,
-            window,
+        self.start_approved_session(scenario, task_context, active_buffer, launch, window, cx);
+    }
+
+    fn target_changed(window: &mut Window, cx: &mut App) {
+        drop(window.prompt(
+            gpui::PromptLevel::Warning,
+            ui::t("Task configuration or workspace access changed"),
+            None,
+            &[ui::t("OK")],
             cx,
-        );
+        ));
     }
 
     fn start_approved_session(
@@ -418,7 +536,7 @@ impl DebugPanel {
         scenario: DebugScenario,
         task_context: SharedTaskContext,
         active_buffer: Option<Entity<Buffer>>,
-        worktree_id: Option<WorktreeId>,
+        launch: DebugLaunch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -426,20 +544,11 @@ impl DebugPanel {
         let Some(adapter) = DapRegistry::global(cx).adapter(&scenario.adapter) else {
             return;
         };
-        if scenario.adapter.as_ref() == dap::JAVA_JDT
-            && worktree_id
-                .and_then(|id| self.project.read(cx).worktree_for_id(id, cx))
-                .is_none()
-        {
-            drop(window.prompt(
-                gpui::PromptLevel::Warning,
-                ui::t("Java project changed. Refresh to continue."),
-                None,
-                &[ui::t("OK")],
-                cx,
-            ));
+        let worktree_id = Some(launch.tree);
+        let Some(worktree) = self.project.read(cx).worktree_for_id(launch.tree, cx) else {
+            Self::target_changed(window, cx);
             return;
-        }
+        };
         let quirks = SessionQuirks {
             compact: adapter.compact_child_session(),
             prefer_thread_name: adapter.prefer_thread_name(),
@@ -455,64 +564,46 @@ impl DebugPanel {
                 cx,
             )
         });
-        let worktree = worktree_id.or_else(|| {
-            active_buffer
-                .as_ref()
-                .and_then(|buffer| buffer.read(cx).file())
-                .map(|f| f.worktree_id(cx))
-        });
 
-        let Some(worktree) = worktree
-            .and_then(|id| self.project.read(cx).worktree_for_id(id, cx))
-            .or_else(|| self.project.read(cx).visible_worktrees(cx).next())
-        else {
-            log::debug!("Could not find a worktree to spawn the debug session in");
-            return;
-        };
-
-        self.debug_scenario_scheduled_last = true;
-        if let Some(inventory) = self
-            .project
-            .read(cx)
-            .task_store()
-            .read(cx)
-            .task_inventory()
-            .cloned()
-        {
-            inventory.update(cx, |inventory, _| {
-                inventory.scenario_scheduled(
-                    scenario.clone(),
-                    task_context.clone(),
-                    worktree_id,
-                    active_buffer.as_ref().map(|buffer| buffer.downgrade()),
-                );
-            })
-        }
         let task = cx.spawn_in(window, {
             let session = session.clone();
+            let project = self.project.downgrade();
             async move |this, cx| {
+                let build_launch = launch.clone();
+                let source = launch.source.clone();
+                let history_source = launch
+                    .selection
+                    .as_ref()
+                    .map(|(_, kind)| kind.clone())
+                    .unwrap_or(TaskSourceKind::UserInput);
+                let current = move |cx: &App| {
+                    project
+                        .upgrade()
+                        .is_some_and(|project| launch.current(project.read(cx), cx))
+                };
+                anyhow::ensure!(
+                    cx.update(|_, cx| current(cx))?,
+                    "Task configuration or workspace access changed"
+                );
                 let debug_session =
                     Self::register_session(this.clone(), session.clone(), true, cx).await?;
+                anyhow::ensure!(
+                    cx.update(|_, cx| current(cx))?,
+                    "Task configuration or workspace access changed"
+                );
+                let context = DebugScenarioContext {
+                    active_buffer: active_buffer.as_ref().map(Entity::downgrade),
+                    task_context,
+                    worktree_id,
+                };
                 let definition = debug_session
                     .update_in(cx, |debug_session, window, cx| {
                         debug_session.running_state().update(cx, |running, cx| {
-                            if scenario.build.is_some()
-                                || scenario.adapter.as_ref() == dap::JAVA_JDT
-                            {
-                                running.scenario = Some(scenario.clone());
-                                running.scenario_context = Some(DebugScenarioContext {
-                                    active_buffer: active_buffer
-                                        .as_ref()
-                                        .map(|entity| entity.downgrade()),
-                                    task_context: task_context.clone(),
-                                    worktree_id,
-                                });
-                            };
                             running.resolve_scenario(
-                                scenario,
-                                task_context,
+                                scenario.clone(),
+                                context.task_context.clone(),
                                 active_buffer,
-                                worktree_id,
+                                build_launch,
                                 window,
                                 cx,
                             )
@@ -521,9 +612,37 @@ impl DebugPanel {
                     .await?;
                 dap_store
                     .update(cx, |dap_store, cx| {
-                        dap_store.boot_session(session.clone(), definition, worktree, cx)
+                        dap_store.boot_session_checked(session, definition, worktree, current, cx)
                     })
-                    .await
+                    .await?;
+                // A pending or failed launch must not replace the last runnable configuration.
+                this.update(cx, |panel, cx| {
+                    if !source.current(panel.project.read(cx), worktree_id, cx) {
+                        return;
+                    }
+                    if scenario.build.is_some() || scenario.adapter.as_ref() == dap::JAVA_JDT {
+                        let running = debug_session.read(cx).running_state().clone();
+                        running.update(cx, |running, _| {
+                            running.scenario = Some(scenario.clone());
+                            running.scenario_context = Some(context.clone());
+                        });
+                    }
+                    panel.debug_scenario_scheduled_last = true;
+                    if let Some(inventory) = panel
+                        .project
+                        .read(cx)
+                        .task_store()
+                        .read(cx)
+                        .task_inventory()
+                        .cloned()
+                    {
+                        inventory.update(cx, |inventory, _| {
+                            inventory.scenario_scheduled(history_source, scenario, context);
+                        });
+                    }
+                })
+                .log_err();
+                anyhow::Ok(())
             }
         });
 
@@ -568,9 +687,8 @@ impl DebugPanel {
         let Some(task_inventory) = task_store.read(cx).task_inventory() else {
             return;
         };
-        let workspace = self.workspace.clone();
-        let Some((scenario, context)) = task_inventory.read(cx).last_scheduled_scenario().cloned()
-        else {
+        let Some(recent) = task_inventory.read(cx).last_scheduled_scenario().cloned() else {
+            let workspace = self.workspace.clone();
             window.defer(cx, move |window, cx| {
                 workspace
                     .update(cx, |workspace, cx| {
@@ -581,19 +699,10 @@ impl DebugPanel {
             return;
         };
 
-        let DebugScenarioContext {
-            task_context,
-            worktree_id,
-            active_buffer,
-        } = context;
-
-        let active_buffer = active_buffer.and_then(|buffer| buffer.upgrade());
-
-        self.start_session(
-            scenario,
-            task_context,
-            active_buffer,
-            worktree_id,
+        self.start_selected_session(
+            recent.scenario,
+            recent.context,
+            Some((TaskSelection::capture(workspace, cx), recent.source)),
             window,
             cx,
         );
@@ -1460,6 +1569,8 @@ impl DebugPanel {
                     running.activate_item(item, window, cx);
                 });
             });
+        } else if item == DebuggerPaneItem::BreakpointList {
+            self.breakpoint_list.focus_handle(cx).focus(window, cx);
         }
     }
 
@@ -2167,15 +2278,6 @@ impl Render for DebugPanel {
                 move |_: &FocusVariables, window, cx| {
                     this.update(cx, |this, cx| {
                         this.activate_item(DebuggerPaneItem::Variables, window, cx);
-                    })
-                    .ok();
-                }
-            })
-            .on_action({
-                let this = this.clone();
-                move |_: &FocusBreakpointList, window, cx| {
-                    this.update(cx, |this, cx| {
-                        this.activate_item(DebuggerPaneItem::BreakpointList, window, cx);
                     })
                     .ok();
                 }

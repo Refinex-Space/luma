@@ -37,7 +37,7 @@ Once installed, you can start using the REPL in the respective language files, o
 
 ## Using the REPL
 
-To start the REPL, open a file with the language you want to use and use the {#action repl::Run} command (defaults to `ctrl-shift-enter` on macOS) to run a block, selection, or line. You can also click on the REPL icon in the toolbar.
+Open a supported file and run {#action repl::Run} to execute a block, selection, or line. You can also click the REPL icon in the toolbar. In a Jupyter notebook editor, the default shortcut is {#kb repl::Run}.
 
 The {#action repl::Run} command will be executed on your selection(s), and the result will be displayed below the selection.
 

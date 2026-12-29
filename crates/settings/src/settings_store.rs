@@ -2560,6 +2560,46 @@ mod tests {
     }
 
     #[gpui::test]
+    fn retired_keymap_is_ignored_and_survives_unrelated_updates(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &default_settings());
+        let original = r#"{
+            // Keep the original preference for older builds.
+            "base_keymap": "VSCode", // Do not migrate this value.
+            "profiles": { "work": { "settings": { "base_keymap": "None", "helix_mode": true } } },
+            "vim_mode": true,
+            "auto_update": false
+        }"#;
+        assert_eq!(
+            store.set_user_settings(original, cx),
+            SettingsParseResult::default()
+        );
+        let user = store.raw_user_settings().expect("loaded user preferences");
+        let typed = serde_json::to_value(user).expect("serialized user preferences");
+        assert!(typed.get("base_keymap").is_none());
+        let profile = typed.pointer("/profiles/work/settings").expect("profile");
+        assert!(profile.get("base_keymap").is_none());
+        assert_eq!(profile.get("helix_mode"), Some(&Value::Bool(true)));
+        assert_eq!(store.merged_settings().vim_mode, Some(true));
+        assert_eq!(store.merged_settings().auto_update, Some(false));
+
+        let updated = store
+            .new_text_for_update(original.to_owned(), |settings| {
+                settings.auto_update = Some(true);
+            })
+            .expect("update an unrelated preference");
+        pretty_assertions::assert_eq!(
+            updated,
+            original.replace("\"auto_update\": false", "\"auto_update\": true")
+        );
+        assert_eq!(
+            store.set_user_settings(&updated, cx),
+            SettingsParseResult::default()
+        );
+        assert_eq!(store.merged_settings().auto_update, Some(true));
+        assert_eq!(store.merged_settings().vim_mode, Some(true));
+    }
+
+    #[gpui::test]
     fn test_edits_for_update_returns_error_on_invalid_json(cx: &mut App) {
         let store = SettingsStore::new(cx, &test_settings());
 
@@ -3145,6 +3185,31 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[gpui::test]
+    fn keymap_defaults_and_schema_keep_only_explicit_editing_modes(cx: &mut App) {
+        SettingsStore::test(cx);
+        let schema = SettingsStore::json_schema(&SettingsJsonSchemaParams {
+            language_names: &[],
+            font_names: &[],
+            theme_names: &[],
+            icon_theme_names: &[],
+            lsp_adapter_names: &[],
+            action_names: &[],
+            action_documentation: &HashMap::default(),
+            deprecations: &HashMap::default(),
+            deprecation_messages: &HashMap::default(),
+        });
+        let defaults: Value = crate::parse_json_with_comments(default_settings().as_ref())
+            .expect("default settings should parse");
+        assert!(!schema.to_string().contains("\"base_keymap\""));
+        assert!(schema.pointer("/$defs/BaseKeymapContent").is_none());
+        assert!(defaults.get("base_keymap").is_none());
+        for mode in ["vim_mode", "helix_mode"] {
+            assert!(schema.pointer(&format!("/properties/{mode}")).is_some());
+            assert_eq!(defaults.get(mode), Some(&Value::Bool(false)));
+        }
     }
 
     #[gpui::test]

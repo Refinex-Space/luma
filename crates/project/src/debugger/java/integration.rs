@@ -36,8 +36,20 @@ async fn exercise(cx: &mut TestAppContext) -> Result<()> {
     let folder =
         PathBuf::from(std::env::var_os("LUMA_T09_REAL").context("Missing explicit T09 fixture")?);
     let (project, tree_id, server) = isolated_project(&folder, cx).await?;
+    let result = exercise_sessions(project, tree_id, folder.join("reactor"), cx).await;
+    if let Some(task) = server.shutdown() {
+        task.await.context("Failed to stop test JDT LS")?;
+    }
+    result
+}
+
+async fn exercise_sessions(
+    project: Entity<Project>,
+    tree_id: WorktreeId,
+    root: PathBuf,
+    cx: &mut TestAppContext,
+) -> Result<()> {
     let store = project.read_with(cx, |project, _| project.dap_store());
-    let root = folder.join("reactor");
     let catalog = project
         .update(cx, |project, cx| project.java_catalog(tree_id, cx))
         .await?;
@@ -85,6 +97,29 @@ async fn exercise(cx: &mut TestAppContext) -> Result<()> {
         store.get(&root).map(|entry| entry.status.clone())
     });
     ensure!(status == Some(MavenStatus::Ready), "Maven sync: {status:?}");
+    // Maven publishes annotation processing roots after the initial JDT import.
+    // A new test selection must be made against that model, not the pre-sync catalog.
+    let version = project.read_with(cx, |project, _| project.java_semantic_state(tree_id, None));
+    println!(
+        "Before Maven: {:?}, after sync: {version:?}",
+        catalog.binding.version
+    );
+    if version != JavaSemanticState::Ready(catalog.binding.version) {
+        ensure!(
+            !cx.update(|cx| catalog.is_current(cx)),
+            "Pre-sync catalog remained runnable"
+        );
+    }
+    let synchronized = project
+        .update(cx, |project, cx| project.java_catalog(tree_id, cx))
+        .await?;
+    ensure!(
+        synchronized.warnings.is_empty(),
+        "Incomplete post-sync catalog"
+    );
+    assert_eq!(synchronized.applications, catalog.applications);
+    assert_eq!(synchronized.classes, catalog.classes);
+    let catalog = synchronized;
     let class = catalog
         .classes
         .iter()
@@ -154,9 +189,6 @@ async fn exercise(cx: &mut TestAppContext) -> Result<()> {
             TestState::Idle => anyhow::bail!("JUnit did not run"),
         }
         tick(cx).await;
-    }
-    if let Some(task) = server.shutdown() {
-        task.await.context("Failed to stop test JDT LS")?;
     }
     Ok(())
 }

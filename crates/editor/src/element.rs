@@ -616,6 +616,9 @@ impl EditorElement {
         register_action(editor, window, Editor::save_location);
         register_action(editor, window, Editor::swap_selection_ends);
         register_action(editor, window, Editor::show_completions);
+        if editor.read(cx).mode().is_full() {
+            register_action(editor, window, Editor::smart_complete);
+        }
         register_action(editor, window, Editor::show_word_completions);
         register_action(editor, window, Editor::toggle_code_actions);
         register_action(editor, window, Editor::open_excerpts);
@@ -732,6 +735,7 @@ impl EditorElement {
             register_action(editor, window, Editor::newline);
             register_action(editor, window, Editor::newline_above);
             register_action(editor, window, Editor::newline_below);
+            register_action(editor, window, Editor::complete_statement);
             register_action(editor, window, Editor::backspace);
             register_action(editor, window, Editor::delete);
             register_action(editor, window, Editor::tab);
@@ -877,7 +881,16 @@ impl EditorElement {
                     cx.propagate();
                 }
             });
-            register_action(editor, window, Editor::java_refactor);
+            if editor.read(cx).mode().is_full() && editor.read(cx).lsp_data_enabled() {
+                register_action(editor, window, Editor::refactor_this);
+                let current = editor.read(cx);
+                if current
+                    .language_at(current.selections.newest_anchor().head(), cx)
+                    .is_some_and(|language| language.name() == "Java")
+                {
+                    crate::java_refactoring::register_actions(editor, window);
+                }
+            }
             register_action(editor, window, Editor::undo_java_refactoring);
             register_action(editor, window, |editor, action, window, cx| {
                 if let Some(task) = editor.rename(action, window, cx) {

@@ -365,8 +365,7 @@ To run linter fixes automatically on save:
 
 ### Formatting Selections
 
-Zed supports formatting only the selected text via {#action editor::FormatSelections} ({#kb editor::FormatSelections}). How
-this works depends on the configured formatter:
+Run {#action editor::FormatSelections} to format only the selected text. Support depends on the configured formatter.
 
 - The action is only shown when the active formatter can actually format ranges for at least one
   selected buffer.
@@ -440,7 +439,7 @@ This example makes comments italic and changes the color of strings:
 
 Change your theme:
 
-1. Use the theme selector ({#kb theme_selector::Toggle})
+1. Run {#action theme_selector::Toggle} to choose a theme.
 2. Or set it in your `settings.json`:
 
 ```json [settings]
@@ -455,7 +454,7 @@ Create custom themes by creating a JSON file in `~/.config/zed/themes/`. Zed wil
 
 ### Using Theme Extensions
 
-Zed supports theme extensions. Browse and install theme extensions from the Extensions panel ({#kb zed::Extensions}).
+Run {#action zed::Extensions} to browse and install theme extensions.
 
 To create your own theme extension, refer to the [Developing Theme Extensions](./extensions/themes.md) guide.
 

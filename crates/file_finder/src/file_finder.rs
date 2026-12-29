@@ -2,8 +2,10 @@
 mod file_finder_tests;
 #[cfg(test)]
 mod multi_select_tests;
+mod recent;
 mod search_everywhere;
 
+pub use recent::{RecentFiles, RecentLocations};
 pub use search_everywhere::init_search_everywhere;
 
 use futures::future::join_all;
@@ -86,6 +88,7 @@ impl FileFinder {
         _window: Option<&mut Window>,
         _: &mut Context<Workspace>,
     ) {
+        recent::register(workspace);
         workspace.register_action(
             |workspace, action: &workspace::ToggleFileFinder, window, cx| {
                 let Some(file_finder) = workspace.active_modal::<Self>(cx) else {

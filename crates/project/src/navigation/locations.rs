@@ -23,6 +23,7 @@ pub enum NavigationKind {
     TypeDefinition,
     Implementation,
     References,
+    ReferencesInFile,
 }
 
 #[derive(Default)]
@@ -152,15 +153,21 @@ impl NavigationQuery {
         }
         let position = anchor.to_point_utf16(source.read(cx));
         let tasks = match kind {
-            NavigationKind::Definition => self.send(GetDefinitions { position }, position, cx),
-            NavigationKind::Declaration => self.send(GetDeclarations { position }, position, cx),
+            NavigationKind::Definition => {
+                self.send(GetDefinitions { position }, position, kind, cx)
+            }
+            NavigationKind::Declaration => {
+                self.send(GetDeclarations { position }, position, kind, cx)
+            }
             NavigationKind::Implementation => {
-                self.send(GetImplementations { position }, position, cx)
+                self.send(GetImplementations { position }, position, kind, cx)
             }
             NavigationKind::TypeDefinition => {
-                self.send(GetTypeDefinitions { position }, position, cx)
+                self.send(GetTypeDefinitions { position }, position, kind, cx)
             }
-            NavigationKind::References => self.send(GetReferences { position }, position, cx),
+            NavigationKind::References | NavigationKind::ReferencesInFile => {
+                self.send(GetReferences { position }, position, kind, cx)
+            }
         };
         let spring = if kind == NavigationKind::Definition {
             self.origin
@@ -212,6 +219,7 @@ impl NavigationQuery {
         &self,
         request: R,
         position: PointUtf16,
+        kind: NavigationKind,
         cx: &mut App,
     ) -> Vec<Task<Result<NavigationReply>>>
     where
@@ -249,7 +257,7 @@ impl NavigationQuery {
                         LanguageServerToQuery::Other(id),
                         request.clone(),
                         move |_, message, store, _, id, cx| {
-                            query.decode(message.into(), store, id, cx)
+                            query.decode(message.into(), kind, store, id, cx)
                         },
                         cx,
                     )
@@ -286,6 +294,7 @@ impl NavigationQuery {
     async fn decode(
         self,
         candidates: Candidates,
+        kind: NavigationKind,
         store: Entity<LspStore>,
         server: LanguageServerId,
         mut cx: AsyncApp,
@@ -293,7 +302,20 @@ impl NavigationQuery {
         let mut opened: HashMap<lsp::Uri, Option<Entity<Buffer>>> = HashMap::default();
         let mut result = NavigationReply::default();
         let mut failure = None;
+        let source_only = kind == NavigationKind::ReferencesInFile;
+        let source = &self.origin.source;
+        let source_tree = self.inputs.roots.get(&source.path.worktree_id);
         for item in candidates.0 {
+            // The references protocol can return the whole project. A document
+            // query must never load a sibling file or a class attachment.
+            if source_only
+                && source_tree
+                    .and_then(|(_, tree)| wire::path(item.uri.as_str(), tree))
+                    .as_ref()
+                    != Some(&source.path)
+            {
+                continue;
+            }
             if item.extent.start > item.selection.start
                 || item.selection.start > item.selection.end
                 || item.selection.end > item.extent.end
@@ -316,7 +338,9 @@ impl NavigationQuery {
             } else {
                 None
             };
-            let target = if let Some(cached) = opened.get(&item.uri) {
+            let target = if source_only {
+                Some(source.buffer.clone())
+            } else if let Some(cached) = opened.get(&item.uri) {
                 cached.clone()
             } else {
                 let target = if cx.update(|cx| self.accepts_uri(&item.uri, cx)) {

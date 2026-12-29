@@ -110,6 +110,72 @@ fn show_actions(cx: &mut EditorTestContext, provider: &ControlledActions) {
 }
 
 #[gpui::test]
+async fn refactor_this_never_confirms_a_quick_fix_or_task(cx: &mut TestAppContext) {
+    let (mut cx, provider) = controlled_editor(cx).await;
+    take_request(&mut cx, &provider)
+        .send("Quick fix")
+        .expect("provide quick fix");
+    cx.run_until_parked();
+    insert_runnable(&mut cx);
+    cx.update_editor(|editor, _, cx| {
+        let CodeActionsForSelection::Ready(ready) = &mut editor.code_actions_for_selection else {
+            panic!("code actions")
+        };
+        let fix = ready.actions.first().expect("quick fix").clone();
+        let action = |kind: &'static str, title: &str, disabled: bool| {
+            let mut entry = fix.clone();
+            let LspAction::Action(action) = &mut entry.action.lsp_action else {
+                panic!("action")
+            };
+            action.kind = Some(lsp::CodeActionKind::new(kind));
+            action.title = title.to_owned();
+            if disabled {
+                action.disabled = Some(
+                    serde_json::from_value(serde_json::json!({"reason":"not applicable"}))
+                        .expect("disabled"),
+                );
+            }
+            entry
+        };
+        ready.actions = Rc::from(vec![
+            fix.clone(),
+            action("refactoring", "Not a refactoring", false),
+            action("refactor.rewrite", "Disabled", true),
+            action("refactor.extract.function", "Extract function", false),
+            action("refactor.inline", "Inline", false),
+        ]);
+        let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+            settings::DEFAULT_KEYMAP_PATH,
+            cx,
+        )
+        .expect("default bindings");
+        cx.bind_keys(bindings);
+    });
+    let key = if cfg!(target_os = "macos") {
+        "ctrl-t"
+    } else {
+        "ctrl-alt-shift-t"
+    };
+    cx.simulate_keystrokes(key);
+    cx.run_until_parked();
+    assert_eq!(menu_action(&mut cx).as_deref(), Some("Extract function"));
+    cx.editor(|editor, _, _| {
+        let state = editor.context_menu.borrow();
+        let Some(CodeContextMenu::CodeActions(menu)) = state.as_ref() else {
+            panic!("refactorings")
+        };
+        assert!(menu.actions.tasks().is_none());
+        assert_eq!(menu.actions.get(1).expect("inline").menu_label(), "Inline");
+        assert!(menu.actions.get(2).is_none());
+    });
+    assert!(provider.applied.borrow().is_empty());
+    cx.dispatch_action(ConfirmCodeAction { item_ix: Some(1) });
+    cx.run_until_parked();
+    assert_eq!(provider.applied.borrow().as_slice(), ["Inline"]);
+    cx.assert_editor_state("leˇft + right");
+}
+
+#[gpui::test]
 async fn code_action_late_same_line_result_neither_overwrites_nor_opens(cx: &mut TestAppContext) {
     let (mut cx, provider) = controlled_editor(cx).await;
     let first = take_request(&mut cx, &provider);

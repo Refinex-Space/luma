@@ -967,6 +967,22 @@ impl Editor {
         );
     }
 
+    /// A closed editor may have lost the original buffer. Keep its recorded
+    /// position alongside the live anchor, as in `Item::navigate`.
+    pub fn navigation_location(entry: &NavigationEntry) -> Option<(Anchor, Point)> {
+        let data = entry.data.as_ref()?.downcast_ref::<NavigationData>()?;
+        Some((data.cursor_anchor, data.cursor_position))
+    }
+
+    /// Reading recent edits must leave the user's change-list cursor untouched.
+    pub fn recent_edit_anchors(&self) -> impl Iterator<Item = Anchor> + '_ {
+        self.change_list
+            .changes
+            .iter()
+            .rev()
+            .flat_map(|change| change.locations().iter().copied())
+    }
+
     pub fn expand_excerpts(
         &mut self,
         action: &ExpandExcerpts,

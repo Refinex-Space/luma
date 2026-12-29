@@ -3795,11 +3795,6 @@ impl Pane {
             && workspace.panes().contains(&cx.entity())
             && !self.zoomed
         {
-            // Splitting can shrink a pane without activating a different tab.
-            // Respect manual scrolling until the user selects a tab again.
-            if !self.suppress_scroll {
-                self.update_active_tab(self.active_item_index);
-            }
             if workspace.panes().len() == 1 {
                 let split = render_split_menu(self, cx).into_any_element();
                 return tab_bar.end_child(workspace.render_agent_controls(window, Some(split)));
@@ -3877,19 +3872,24 @@ impl Pane {
                 cx,
             )
             .children(pinned_tabs.len().ne(&0).then(|| {
-                let max_scroll = self.tab_bar_scroll_handle.max_offset().x;
-                // We need to check both because offset returns delta values even when the scroll handle is not scrollable
-                let is_scrolled = self.tab_bar_scroll_handle.offset().x < px(0.);
-                // Avoid flickering when max_offset is very small (< 2px).
-                // The border adds 1-2px which can push max_offset back to 0, creating a loop.
-                let is_scrollable = max_scroll > px(2.0);
+                let is_scrolled = self.tab_bar_scroll_handle.max_offset().x > px(0.)
+                    && self.tab_bar_scroll_handle.offset().x < px(0.);
                 let has_active_unpinned_tab = self.active_item_index >= self.pinned_tab_count;
+                // Scroll state comes from the preceding frame. A layout border would
+                // resize the viewport a second time after restoring a split.
                 h_flex()
+                    .relative()
                     .children(pinned_tabs)
-                    .when(is_scrollable && is_scrolled, |this| {
-                        this.when(has_active_unpinned_tab, |this| this.border_r_2())
-                            .when(!has_active_unpinned_tab, |this| this.border_r_1())
-                            .border_color(cx.theme().colors().border)
+                    .when(is_scrolled, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .bottom_0()
+                                .w(px(if has_active_unpinned_tab { 2. } else { 1. }))
+                                .bg(cx.theme().colors().border),
+                        )
                     })
             }))
             .child(self.render_unpinned_tabs_container(unpinned_tabs, tab_count, cx));
@@ -3941,6 +3941,11 @@ impl Pane {
         tab_count: usize,
         cx: &mut Context<Pane>,
     ) -> impl IntoElement {
+        // Focus-dependent buttons and splits can resize the strip without a tab change.
+        // GPUI checks the new bounds in prepaint and scrolls only if the tab no longer fits.
+        if !self.suppress_scroll && self.active_item_index < tab_count {
+            self.update_active_tab(self.active_item_index);
+        }
         h_flex()
             .id("unpinned tabs")
             .overflow_x_scroll()
@@ -9170,6 +9175,183 @@ mod tests {
             assert!(!b.read(cx).is_dirty);
             assert!(!c.read(cx).is_dirty);
         });
+    }
+
+    fn assert_tab_visible(
+        selector: &'static str,
+        scroll: &ScrollHandle,
+        cx: &mut VisualTestContext,
+    ) {
+        let tab = cx.debug_bounds(selector).expect("active tab");
+        let visible = scroll.bounds();
+        assert!(
+            tab.size.width <= visible.size.width,
+            "fixture must fit one full tab"
+        );
+        assert!(
+            tab.left() >= visible.left() && tab.right() <= visible.right(),
+            "Active tab {tab:?} outside {visible:?} at {:?}",
+            scroll.offset()
+        );
+    }
+
+    #[gpui::test]
+    async fn pane_active_tab_returns_inside_toolbar_after_hidden_dock_focus(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.simulate_resize(size(px(480.), px(632.)));
+        let pane = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| {
+                crate::dock::test::TestPanel::new(crate::dock::DockPosition::Bottom, 11, cx)
+            });
+            workspace.add_panel(panel, window, cx);
+            workspace.active_pane().clone()
+        });
+        for index in 0..12 {
+            add_labeled_item(&pane, &format!("item-{index}"), false, cx);
+        }
+        cx.deactivate_window();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace
+                .focus_panel::<crate::dock::test::TestPanel>(window, cx)
+                .expect("bottom panel");
+        });
+        cx.run_until_parked();
+        let scroll = pane.update_in(cx, |pane, window, cx| {
+            pane.activate_item(11, false, false, window, cx);
+            pane.tab_bar_scroll_handle.clone()
+        });
+        cx.run_until_parked();
+        let before = scroll.bounds();
+        assert_tab_visible("TAB-11", &scroll, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_panel::<crate::dock::test::TestPanel>(window, cx);
+            workspace.focus_center_pane(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            before.size.width > scroll.bounds().size.width,
+            "buttons should occupy space"
+        );
+        assert_tab_visible("TAB-11", &scroll, cx);
+        let tab = cx.debug_bounds("TAB-11").expect("active tab");
+        let plus = cx.debug_bounds("ICON-Plus").expect("new item");
+        assert!(tab.right() <= plus.left());
+    }
+
+    #[gpui::test]
+    async fn pane_active_tab_stays_visible_on_resize_until_manual_scroll(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.simulate_resize(size(px(1480.), px(720.)));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        for index in 0..12 {
+            add_labeled_item(&pane, &format!("item-{index}"), false, cx);
+        }
+        let scroll = pane.update_in(cx, |pane, window, cx| {
+            pane.activate_item(11, true, true, window, cx);
+            pane.tab_bar_scroll_handle.clone()
+        });
+        cx.run_until_parked();
+        assert_eq!(scroll.offset().x, px(0.));
+        cx.simulate_resize(size(px(480.), px(632.)));
+        cx.run_until_parked();
+        assert!(scroll.max_offset().x > px(0.));
+        assert_tab_visible("TAB-11", &scroll, cx);
+        let position = scroll.bounds().center();
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(1600.), px(0.))),
+            ..Default::default()
+        });
+        assert!(pane.read_with(cx, |pane, _| pane.suppress_scroll));
+        assert_tab_visible("TAB-0", &scroll, cx);
+        let manual = scroll.offset();
+        for _ in 0..3 {
+            pane.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            assert_eq!(scroll.offset(), manual);
+            assert_tab_visible("TAB-0", &scroll, cx);
+        }
+        pane.update_in(cx, |pane, window, cx| {
+            pane.activate_item(11, true, true, window, cx)
+        });
+        cx.run_until_parked();
+        assert_tab_visible("TAB-11", &scroll, cx);
+        let restored = scroll.offset();
+        for _ in 0..3 {
+            pane.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            assert_eq!(scroll.offset(), restored);
+        }
+    }
+
+    #[gpui::test]
+    async fn pane_active_tab_follows_split_and_zoom_with_pinned_tabs(cx: &mut TestAppContext) {
+        init_test(cx);
+        for separate_row in [false, true] {
+            set_pinned_tabs_separate_row(cx, separate_row);
+            let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+            let (workspace, cx) =
+                cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+            cx.simulate_resize(size(px(1100.), px(720.)));
+            let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+            for index in 0..16 {
+                add_labeled_item(&pane, &format!("document-{index}"), false, cx);
+            }
+            let scroll = pane.update_in(cx, |pane, window, cx| {
+                pane.pin_tab_at(0, window, cx);
+                pane.pin_tab_at(1, window, cx);
+                pane.activate_item(14, true, true, window, cx);
+                pane.tab_bar_scroll_handle.clone()
+            });
+            cx.run_until_parked();
+            assert_tab_visible("TAB-14", &scroll, cx);
+            let full = scroll.bounds().size.width;
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.split_pane_without_focus(
+                    pane.clone(),
+                    crate::SplitDirection::Right,
+                    window,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            let split = scroll.bounds().size.width;
+            assert!(split < full);
+            assert_tab_visible("TAB-14", &scroll, cx);
+            // PaneGroup applies p_2 and border_1 on both sides of the maximized pane.
+            let maximized_width = full - cx.update(|window, _| window.rem_size()) - px(2.);
+            assert!(maximized_width > split);
+            for maximized in [true, false] {
+                workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.toggle_editor_zoom(&crate::ToggleEditorZoom, window, cx);
+                    assert_eq!(workspace.is_pane_maximized(), maximized);
+                });
+                cx.run_until_parked();
+                assert_eq!(pane.read_with(cx, |pane, _| pane.pinned_count()), 2);
+                assert_tab_visible("TAB-14", &scroll, cx);
+                let first = scroll.bounds();
+                let offset = scroll.offset();
+                assert_eq!(
+                    first.size.width,
+                    if maximized { maximized_width } else { split },
+                    "separate_row={separate_row} maximized={maximized} full={full:?} split={split:?}"
+                );
+                pane.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+                assert_tab_visible("TAB-14", &scroll, cx);
+                assert_eq!(scroll.bounds(), first);
+                assert_eq!(scroll.offset(), offset);
+            }
+        }
     }
 
     #[gpui::test]

@@ -7,15 +7,16 @@ description: Find a file, class, symbol, action, or string in Luma. Preview repl
 
 ## Search Everywhere
 
-Click the magnifying glass beside Settings or press {#kb search::SearchEverywhere}. Start with recent files, or type to search files, classes, symbols, actions, and text together.
+Choose **Navigate → Search Everywhere** or press {#kb search::SearchEverywhere}. Start with recent files, or type to search files, classes, symbols, actions, and text together.
 
 - Use `Tab` and `Shift+Tab` to switch categories without losing your query. Type `/` to search actions.
-- Type a path and a position, such as `src/lib.rs:42:5`. Use the arrow keys to pick a result. Press `Enter` to open it or `Alt+Enter` to open it on the right.
+- Type a path and a position, such as `src/lib.rs:42:5`. Use the arrow keys to pick a file or symbol. Press `Enter` to open it or choose **Open in Right Split**.
+- Press {#kb search::FindAction} to search actions directly. Select **Run** to execute one, or **Add Keybinding…** or **Change Keybinding…** to [edit its shortcut](./key-bindings.md#keymap-editor).
 - Use the filter to choose which categories appear together. Repeat {#kb search::SearchEverywhere} to toggle the wider search scope. This includes ignored files and external symbols where available.
 
 ### Find classes and symbols
 
-Open **Classes** to find a type, or **Symbols** to include functions, methods, fields, and other declarations. The workspace symbol shortcut {#kb project_symbols::Toggle} opens the same symbol list.
+Press {#kb search::FindClass} to search **Classes** for a type. Press {#kb search::FindSymbol} to search **Symbols** for functions, methods, fields, and other declarations.
 
 - Type an abbreviation such as `BSB` for `BufferSearchBar`.
 - Type `Project::open_buffer` to limit matches to a container. Java names also accept forms such as `app.Order$Item` and `Order#refund`.
@@ -59,7 +60,7 @@ Check the match count and move between occurrences with the arrows. In the repla
 
 ## Command Palette
 
-Open the Command Palette with {#kb command_palette::Toggle}. Type a few characters to filter commands, then press `Enter` to run one.
+Choose **Help → Find Action** and run {#action command_palette::Toggle}. In the Command Palette, type a few characters to filter commands, then press `Enter` to run one.
 
 [Learn more about the Command Palette →](./command-palette.md)
 
@@ -71,11 +72,17 @@ The Project Panel ({#kb project_panel::ToggleFocus}) shows a tree view of your w
 
 ## File Finder
 
-Open any file in your project with {#kb file_finder::Toggle}. Type part of the filename or path to narrow results.
+Press {#kb search::FindFile} to open **Files** in Search Everywhere. Type part of the filename or path to narrow results. To open the separate File Finder, run {#action file_finder::Toggle}.
+
+## Recent files and locations {#recent-files-and-locations}
+
+In a local, unshared project, press {#kb file_finder::RecentFiles} to see files you visited in this window. Press {#kb file_finder::RecentLocations} to return to a specific position. Several positions in the same file can appear in the list.
+
+Type to filter the history. Repeat the shortcut to toggle **Edited in open files**. Press `Enter` to open the selected result or `Esc` to cancel. Use {#kb pane::GoBack} to return to your previous position and {#kb pane::GoForward} to go forward again.
 
 ## Text Finder
 
-Quickly find any string in your project and open the file with {#kb project_search::OpenTextFinder}. Changed your mind and want a more detailed search with extra filters? Move to the project search using the button in the Actions menu in the right bottom corner.
+Run {#action text_finder::Toggle} to search project text and open a matching file. From the in-file search bar, press {#kb text_finder::Toggle} to switch to the Text Finder. From the project search view, use {#kb project_search::OpenTextFinder}.
 
 ## Project Search
 
@@ -92,16 +99,22 @@ You can undo the batch in the resulting [multibuffer](./multibuffers.md). If a f
 
 Jump to where a symbol is defined with {#kb editor::GoToDefinition} (or `Cmd+Click` / `Ctrl+Click`). If there are multiple definitions, they open in a multibuffer.
 
+### Preview a definition or usage
+
+Press {#kb editor::QuickDefinition} to inspect a definition without leaving the current editor. The preview opens even for a single result. Press `Esc` to keep your current position or `Enter` to jump. Use {#kb editor::ShowUsages} to review references, or {#kb editor::FindUsagesInFile} to stay within the current file.
+
+## Problems
+
+Open **View → Tool Windows → Problems** with {#kb diagnostics::ToggleProblems}. Choose **Current File** to check the active editor or **Project** to review published errors and warnings grouped by path. Use the arrow keys to select an entry and press `Enter` to go to its location. Luma opens a closed file only when you follow its result.
+
 ## Go to Symbol
 
 - **Current file:** {#kb outline::Toggle} opens an outline of symbols in the active file
-- **Entire project:** {#kb project_symbols::Toggle} searches symbols across all files
+- **Entire project:** {#kb search::FindSymbol} searches symbols across all files
 
 ## Project Bookmarks {#project-bookmarks}
 
-Run {#action project_bookmarks::Toggle} from the [command palette](./command-palette.md) to browse bookmarks across your project. Type to search bookmark labels; bookmarks without a label use the bookmarked line's text. Each result shows the file path and line number. Click the Preview button to toggle the code preview, then confirm a result to jump to its location.
-
-This command has no default keybinding. You can assign one in your [keymap](./key-bindings.md).
+Press {#kb project_bookmarks::Toggle} to browse bookmarks across your project. Type to search their labels. Bookmarks without a label use the bookmarked line's text. Each result shows the file path and line number. Click the Preview button to toggle the code preview, then confirm a result to jump to its location.
 
 ## Call Hierarchy
 
@@ -126,20 +139,23 @@ Quickly switch between open tabs with {#kb tab_switcher::Toggle}. Tabs are sorte
 
 ## Quick Reference
 
-| Task               | Keybinding                           |
-| ------------------ | ------------------------------------ |
-| Command Palette    | {#kb command_palette::Toggle}        |
-| Open file          | {#kb file_finder::Toggle}            |
-| Search Everywhere  | {#kb search::SearchEverywhere}       |
-| Find in file       | {#kb buffer_search::Deploy}          |
-| Replace in file    | {#kb buffer_search::DeployReplace}   |
-| Find in Files      | {#kb search::FindInFiles}            |
-| Replace in Files   | {#kb search::ReplaceInFiles}         |
-| Text search picker | {#kb project_search::OpenTextFinder} |
-| Go to definition   | {#kb editor::GoToDefinition}         |
-| Find references    | {#kb editor::FindAllReferences}      |
-| Symbol in file     | {#kb outline::Toggle}                |
-| Symbol in project  | {#kb project_symbols::Toggle}        |
-| Outline Panel      | {#kb outline_panel::ToggleFocus}     |
-| Tab Switcher       | {#kb tab_switcher::Toggle}           |
-| Project Panel      | {#kb project_panel::ToggleFocus}     |
+| Task                            | Keybinding                         |
+| ------------------------------- | ---------------------------------- |
+| Find action                     | {#kb search::FindAction}           |
+| Find class                      | {#kb search::FindClass}            |
+| Find file                       | {#kb search::FindFile}             |
+| Recent files                    | {#kb file_finder::RecentFiles}     |
+| Recent locations                | {#kb file_finder::RecentLocations} |
+| Search Everywhere               | {#kb search::SearchEverywhere}     |
+| Find in file                    | {#kb buffer_search::Deploy}        |
+| Replace in file                 | {#kb buffer_search::DeployReplace} |
+| Find in Files                   | {#kb search::FindInFiles}          |
+| Replace in Files                | {#kb search::ReplaceInFiles}       |
+| Text Finder from the search bar | {#kb text_finder::Toggle}          |
+| Go to definition                | {#kb editor::GoToDefinition}       |
+| Find references                 | {#kb editor::FindAllReferences}    |
+| Symbol in file                  | {#kb outline::Toggle}              |
+| Symbol in project               | {#kb search::FindSymbol}           |
+| Outline Panel                   | {#kb outline_panel::ToggleFocus}   |
+| Tab Switcher                    | {#kb tab_switcher::Toggle}         |
+| Project Panel                   | {#kb project_panel::ToggleFocus}   |

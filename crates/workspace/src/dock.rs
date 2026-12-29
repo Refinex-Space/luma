@@ -957,6 +957,21 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        let priority = panel.read(cx).activation_priority();
+        let duplicate = self.panel_entries.iter().position(|entry| {
+            entry.panel.activation_priority(cx) == priority
+                && (entry.panel.persistent_name() == T::persistent_name()
+                    || entry.panel.panel_key() == T::panel_key())
+        });
+        debug_assert!(
+            duplicate.is_none(),
+            "Panel `{}` is already registered at priority {priority}",
+            T::panel_key()
+        );
+        if let Some(index) = duplicate {
+            return index;
+        }
+
         let id = panel.entity_id();
         let subscriptions = [
             cx.on_focus_in(&panel.focus_handle(cx), window, move |dock, window, cx| {
@@ -1189,23 +1204,14 @@ impl Dock {
             }),
         ];
 
-        let index = match self
-            .panel_entries
-            .binary_search_by_key(&panel.read(cx).activation_priority(), |entry| {
-                entry.panel.activation_priority(cx)
-            }) {
-            Ok(ix) => {
-                if cfg!(debug_assertions) {
-                    panic!(
-                        "Panels `{}` and `{}` have the same activation priority. Each panel must have a unique priority so the status bar order is deterministic.",
-                        T::panel_key(),
-                        self.panel_entries[ix].panel.panel_key()
-                    );
-                }
-                ix
-            }
-            Err(ix) => ix,
-        };
+        // Panels can load concurrently or move between docks. Break ties with the same
+        // name used to restore a selection, independent of registration order.
+        let index = self.panel_entries.partition_point(|entry| {
+            (
+                entry.panel.activation_priority(cx),
+                entry.panel.persistent_name(),
+            ) < (priority, T::persistent_name())
+        });
         if let Some(active_index) = self.single_panel_index.as_mut()
             && *active_index >= index
         {
@@ -2527,6 +2533,133 @@ impl StatusItemView for PanelButtons {
 pub mod test {
     use super::*;
     use gpui::{App, Context, Window, actions, div};
+
+    #[cfg(test)]
+    #[gpui::test]
+    async fn dock_same_priority_keeps_registration_order_independent_and_selection_stable(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::tests::init_test(cx);
+        for agent_first in [false, true] {
+            let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+            let (workspace, cx) =
+                cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+            workspace.update_in(cx, |workspace, window, cx| {
+                let agent = cx.new(|cx| TestAgentPanel(cx.focus_handle()));
+                let other = cx.new(|cx| TestPanel::new(DockPosition::Right, 0, cx));
+                let dock = workspace.right_dock().clone();
+                let active = if agent_first {
+                    workspace.add_panel(agent.clone(), window, cx);
+                    agent.entity_id()
+                } else {
+                    workspace.add_panel(other.clone(), window, cx);
+                    other.entity_id()
+                };
+                dock.update(cx, |dock, cx| {
+                    dock.activate_panel(0, window, cx);
+                    dock.set_open(true, window, cx);
+                });
+                let before = dock.read(cx).snapshot(false);
+                if agent_first {
+                    workspace.add_panel(other.clone(), window, cx);
+                } else {
+                    workspace.add_panel(agent, window, cx);
+                }
+                let dock = dock.read(cx);
+                assert_eq!(
+                    dock.panels()
+                        .map(|panel| panel.persistent_name())
+                        .collect::<Vec<_>>(),
+                    [
+                        TestAgentPanel::persistent_name(),
+                        TestPanel::persistent_name()
+                    ]
+                );
+                assert_eq!(
+                    dock.active_panel().expect("selected panel").panel_id(),
+                    active
+                );
+                assert_eq!(dock.snapshot(false), before);
+                assert_eq!(dock.panel_index_for_type::<TestPanel>(), Some(1));
+                assert_eq!(dock.panel_index_for_type::<TestAgentPanel>(), Some(0));
+                if !agent_first {
+                    assert_eq!(other.read(cx).activation_history, [true]);
+                }
+            });
+        }
+    }
+
+    #[cfg(test)]
+    #[gpui::test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "`TestPanel`"))]
+    async fn dock_same_priority_rejects_duplicate_panel_identity(cx: &mut gpui::TestAppContext) {
+        crate::tests::init_test(cx);
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            for _ in 0..2 {
+                let panel = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 7, cx));
+                workspace.add_panel(panel, window, cx);
+            }
+            assert_eq!(workspace.bottom_dock().read(cx).panels_len(), 1);
+        });
+    }
+
+    #[cfg(test)]
+    #[gpui::test]
+    async fn dock_same_priority_restores_split_names_after_a_position_change(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::tests::init_test(cx);
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let secondary = TestPanel::persistent_name().to_owned();
+        let saved = DockData {
+            visible: true,
+            active_panel: Some(secondary.clone()),
+            zoom: false,
+            split: Some(DockSplitData {
+                primary: Some(TestAgentPanel::persistent_name().to_owned()),
+                secondary: Some(secondary.clone()),
+                secondary_panels: vec![secondary],
+                primary_open: true,
+                secondary_open: true,
+                active_secondary: true,
+                proportion: 0.6,
+            }),
+        };
+        let other = workspace.update_in(cx, |workspace, window, cx| {
+            let agent = cx.new(|cx| TestAgentPanel(cx.focus_handle()));
+            let other = cx.new(|cx| TestPanel::new(DockPosition::Left, 0, cx));
+            workspace.add_panel(agent, window, cx);
+            workspace.add_panel(other.clone(), window, cx);
+            workspace.restore_dock_state(DockPosition::Right, saved.clone(), window, cx);
+            other
+        });
+        other.update_in(cx, |panel, window, cx| {
+            panel.set_position(DockPosition::Right, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update(cx, |workspace, cx| {
+            workspace.finish_dock_restoration(cx);
+            let dock = workspace.right_dock().read(cx);
+            assert_eq!(dock.snapshot(false), saved);
+            assert_eq!(dock.group_indices(), [Some(0), Some(1)]);
+            assert_eq!(
+                dock.active_panel().expect("restored panel").panel_id(),
+                other.entity_id()
+            );
+            assert!(
+                workspace
+                    .left_dock()
+                    .read(cx)
+                    .panel::<TestPanel>()
+                    .is_none()
+            );
+        });
+    }
 
     #[cfg(all(test, debug_assertions))]
     #[gpui::test]

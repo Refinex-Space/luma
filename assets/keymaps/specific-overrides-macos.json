@@ -1,16 +1,10 @@
-// Put keybindings bound to a tight specific context that need to overwrite the
-// base keymaps here. Only put them here if absolutely needed. In those cases
-// also add a comment to the default keymaps that this binding exists here, to
-// make it a little more discoverable.
-//
-// This is loaded after all the base keymaps (Atom, vim etc) but before the user
-// keymaps, giving it the highest precedence of all the bindings set by us.
+// Picker shortcuts must win over modal editing keys but remain overridable by the user.
 [
   {
     "context": "Picker > Editor",
     "use_key_equivalents": true,
     "bindings": {
-      "cmd-shift-a": "picker::ToggleActionsMenu",
+      "cmd-alt-a": "picker::ToggleActionsMenu",
       "cmd-shift-s": "picker::ToggleMultiSelect",
       "cmd-alt-p": "picker::TogglePreview",
     },

@@ -61,6 +61,7 @@ mod editor_block_comment_tests;
 #[cfg(test)]
 mod editor_tests;
 mod signature_help;
+pub(crate) mod smart_enter;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
 
@@ -8530,7 +8531,7 @@ impl Editor {
 
     fn java_refactor(
         &mut self,
-        _: &actions::Refactor,
+        operation: Option<project::java_refactoring::JavaOperation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -8566,12 +8567,15 @@ impl Editor {
                     buffer,
                     start..end,
                     None,
-                    project::java_refactoring::Invocation::Menu,
+                    operation.map_or(
+                        project::java_refactoring::Invocation::Menu,
+                        project::java_refactoring::Invocation::Operation,
+                    ),
                     cx,
                 )
             })
         };
-        java_refactoring::show(workspace, project, request, window, cx);
+        java_refactoring::show_operation(workspace, project, operation, request, window, cx);
     }
 
     fn undo_java_refactoring(

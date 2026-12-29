@@ -1,17 +1,13 @@
-# Zed Docs
+# Luma Docs
 
-Welcome to Zed's documentation.
-
-This is built on push to `main` and published automatically to [https://zed.dev/docs](https://zed.dev/docs).
-
-To preview the docs locally you will need to install [mdBook](https://rust-lang.github.io/mdBook/) (`cargo install mdbook@0.4.40`), generate the action metadata, and then serve:
+To preview the docs locally, install [mdBook](https://rust-lang.github.io/mdBook/) 0.4.40. From the repository root, generate the action manifest and start the preview server.
 
 ```sh
 script/generate-action-metadata
 mdbook serve docs
 ```
 
-The first command dumps an action manifest to `crates/docs_preprocessor/actions.json`. Without it, the preprocessor cannot validate keybinding and action references in the docs and will report errors. You only need to re-run it when actions change.
+The first command writes `crates/docs_preprocessor/actions.json`. Regenerate it when actions change. Without the manifest, local builds warn and skip validation of action names and keymap examples. CI requires the manifest.
 
 If you use Nix, the development shell provides a pinned `mdbook` (0.4.40) and a
 prebuilt docs preprocessor, so you can build the docs without installing anything
@@ -20,9 +16,6 @@ or compiling the preprocessor on every run:
 ```sh
 nix develop -c mdbook build docs
 ```
-
-(When `actions.json` has not been generated, action/keybinding validation is
-skipped with a warning rather than failing the build.)
 
 It's important to note the version number above. For an unknown reason, as of 2025-04-23, running 0.4.48 will cause odd URL behavior that breaks things.
 
@@ -57,44 +50,25 @@ Since all this preprocessor does is generate the static assets, we don't need to
 
 ## Referencing Keybindings and Actions
 
-When referencing keybindings or actions, use the following formats:
-
 ### Keybindings
 
-{#kb scope::Action} - e.g., {#kb zed::OpenSettings}.
+Use `{#kb scope::Action}` for a platform default. For example, write `Open the Settings Editor with {#kb zed::OpenSettings}.` The preprocessor looks up the action separately in `assets/keymaps/default-macos.json`, `default-windows.json`, and `default-linux.json`.
 
-This will output a code element like: `<code>Cmd + , | Ctrl + ,</code>`. We then use a client-side plugin to show the actual keybinding based on the user's platform.
+The generated `<kbd>` shows a shared shortcut once. When shortcuts differ, the static page lists each platform. The browser selects the matching shortcut on macOS, Windows, or Linux. A missing shortcut reads “No default binding”. Handwritten `<kbd>` elements keep their original text.
 
-By using the action name, we can ensure that the keybinding is always up-to-date rather than hardcoding the keybinding.
-
-#### Keymap Overlays
-
-`{#kb:keymap_name scope::Action}` - e.g., `{#kb:jetbrains editor::GoToDefinition}`.
-
-This resolves the keybinding from a keymap overlay (e.g., JetBrains) first, falling back to the default keymap if the overlay doesn't define a binding for that action. This is useful for sections where the documentation expects a special base keymap to be configured.
-
-Supported overlays: `jetbrains`.
+The macro prefers an exact action name and falls back to a binding with arguments. Within each group it picks the last match in the file. Check the context and arguments before describing what a key does. Use the action macro for commands that need a personal shortcut.
 
 ### Actions
 
-{#action scope::Action} - e.g., {#action zed::OpenSettings}.
+Use `{#action scope::Action}` for a readable command name. For example, `{#action zed::OpenKeymapFile}` refers to the command that opens the personal `keymap.json` file.
 
-This will render a human-readable version of the action name, e.g., "zed: open settings", and will allow us to implement things like additional context on hover, etc.
+### Changing a macro
 
-### Creating New Templates
-
-Templates are functions that modify the source of the docs pages (usually with a regex match and replace).
-You can see how the actions and keybindings are templated in `crates/docs_preprocessor/src/main.rs` for reference on how to create new templates.
+Update the macro expansion in `crates/docs_preprocessor/src/main.rs` and its tests in `crates/docs_preprocessor/src/tests.rs`. If the generated keybinding markup changes, check platform selection in `docs/theme/plugins.js` and preview a page with JavaScript disabled.
 
 ## Consent Banner
 
 The consent banner is the markup in `theme/index.hbs`, driven by `theme/analytics.js`. That script loads `c15t.js` from our Inth backend (`DOCS_CONSENT_IO_INSTANCE`) with c15t's stock UI turned off. Inth serves the c15t version our hosted backend runs, so there is no bundle to update in this repo. The banner only appears when `DOCS_CONSENT_IO_INSTANCE` is set.
-
-### References
-
-- Template Trait: `crates/docs_preprocessor/src/templates.rs`
-- Example template: `crates/docs_preprocessor/src/templates/keybinding.rs`
-- Client-side plugins: `docs/theme/plugins.js`
 
 ## Postprocessor
 

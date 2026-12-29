@@ -42,6 +42,10 @@
 //!     responses for each example) and the grammar in LUMA_JAVA_TEST_GRAMMAR.
 //!     Use activity/{light,dark,compact} with the packaged Code Quality runtime to exercise analysis.
 //!     Use {en,zh-CN}/welcome-{light,dark} for the project home and first-launch controls.
+//!     Use {en,zh-CN}/recents-{light,dark} for recent navigation and semantic popups.
+//!     Use {en,zh-CN}/run-{light,dark} for task output without opening a shell.
+//!     Use {en,zh-CN}/keymap-{light,dark} for Settings and shortcut editing.
+//!     Use {en,zh-CN}/java-keys-{light,dark} with LUMA_JAVA_TEST_GRAMMAR and LUMA_JAVA_KEYS_CAPTURE.
 //!     Use {en,zh-CN}/inspection-{light,dark} for offline inspection scopes and quick fixes.
 //!     Use dense or scaled for narrow toolbars, long result titles and keyboard overflow.
 //!   LUMA_SEARCH_VISUAL - Capture native search interactions in a light, dark or compact directory.
@@ -111,6 +115,22 @@ mod inspection_scope;
 mod welcome;
 
 #[cfg(target_os = "macos")]
+#[path = "visual_test_runner/recent_navigation.rs"]
+mod recent_navigation;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/run_panel.rs"]
+mod run_panel;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/java_keys.rs"]
+mod java_keys;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/keymap.rs"]
+mod keymap;
+
+#[cfg(target_os = "macos")]
 #[path = "visual_test_runner/navigation.rs"]
 mod navigation;
 
@@ -139,8 +159,17 @@ mod symbol_selection;
 mod symbol_status;
 
 #[cfg(target_os = "macos")]
-fn in_memory_workbench(output: &std::path::Path) -> bool {
+fn keyboard_workbench(output: &std::path::Path) -> bool {
     welcome::requested(output)
+        || recent_navigation::requested(output)
+        || java_keys::requested(output)
+        || keymap::requested(output)
+        || run_panel::requested(output)
+}
+
+#[cfg(target_os = "macos")]
+fn in_memory_workbench(output: &std::path::Path) -> bool {
+    keyboard_workbench(output)
         || symbol_status::requested(output)
         || symbol_selection::requested(output)
         || symbol_scope::requested(output)
@@ -381,7 +410,7 @@ fn main() {
         }
         let inspections = inspection_scope::requested(Path::new(&output));
         ui::i18n::init(
-            if (inspections || welcome::requested(Path::new(&output)))
+            if (inspections || keyboard_workbench(Path::new(&output)))
                 && Path::new(&output)
                     .parent()
                     .is_some_and(|path| path.ends_with("en"))
@@ -691,6 +720,21 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         }
         if welcome::requested(Path::new(&output)) {
             return welcome::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if run_panel::requested(Path::new(&output)) {
+            return run_panel::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if java_keys::requested(Path::new(&output)) {
+            return java_keys::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if keymap::requested(Path::new(&output)) {
+            cx.update(keymap_editor::init);
+            return keymap::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if recent_navigation::requested(Path::new(&output)) {
+            cx.update(file_finder::init);
+            cx.update(diagnostics::init);
+            return recent_navigation::preview(Path::new(&output), app_state, &mut cx);
         }
         if split_dock::requested(Path::new(&output)) {
             return split_dock::preview(&project_path, Path::new(&output), app_state, &mut cx);

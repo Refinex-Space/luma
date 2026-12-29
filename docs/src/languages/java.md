@@ -304,6 +304,10 @@ file and choose **Java Refactoring** from the context menu or run
 `java::Refactor` from the command palette. For a rename, use **Rename**
 on the symbol, type its new name, and press Enter to open the preview.
 
+Choose **Code → Generate…** ({#kb java::Generate}) to generate members. JDT LS can offer constructors, accessors, method overrides, `equals` and `hashCode`, `toString`, or methods that delegate to a field. In a selection list, press `Space` to toggle a member. Review the diff before choosing **Apply and save**, especially when a method already exists.
+
+Use {#kb editor::RefactorThis} to choose a refactoring. You can also request an operation directly with {#kb java::ExtractMethod} for an extraction, {#kb java::ChangeSignature} for a signature change or {#kb java::Inline} for inlining. If the selection is ambiguous, choose a candidate. If no matching operation is available, adjust the selection and try again.
+
 JDT LS supplies the operations for the current symbol, selection, and
 diagnostics. The available choices depend on the server and project.
 
@@ -1162,7 +1166,7 @@ containing `bin/java` and `bin/javac` (usually `Contents/Home` on macOS).
 
 ## Extension Install
 
-You can install by opening {#action zed::Extensions}({#kb zed::Extensions}) and searching for `java`.
+Run {#action zed::Extensions} and search for `java` to install the extension.
 
 ## Quick start and configuration
 

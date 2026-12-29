@@ -237,6 +237,92 @@ impl Fixture {
 }
 
 #[gpui::test]
+async fn java_shortcuts_filter_kind_before_resolving_or_editing(cx: &mut TestAppContext) {
+    let fixture = fixture(cx).await;
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    fixture.server.set_request_handler::<lsp::request::CodeActionRequest, _, _>({
+        let calls=calls.clone();
+        move |params, _| {
+            calls.lock().expect("calls").push(params.context.only);
+            async move {
+                let edit = json!({"changes":{(uri("lib/A.java")):[{"range":{
+                    "start":{"line":0,"character":9},"end":{"line":0,"character":9}
+                },"newText":" int value; "}] }});
+                Ok(Some(serde_json::from_value(json!([
+                    {"title":"Extract Method","kind":"source.organizeImports","edit":edit},
+                    {"title":"Generate","kind":"source.generateUnrelated","edit":edit},
+                    {"title":"Generate","kind":"source.generate.","edit":edit},
+                    {"title":"Unavailable","kind":"source.generate.accessors","disabled":{"reason":"unavailable"}},
+                    {"title":"生成访问器","kind":"source.generate.accessors","edit":edit},
+                    {"title":"Override","kind":"source.overrideMethods","edit":edit},
+                    {"title":"提取方法","kind":"refactor.extract.function","edit":edit},
+                    {"title":"Extract Variable","kind":"refactor.extract.variable","edit":edit}
+                ])).expect("code actions")))
+            }
+        }
+    });
+    let request = |operation, cx: &mut TestAppContext| {
+        fixture.project.update(cx, |project, cx| {
+            let anchor = fixture.buffer.read(cx).anchor_after(6);
+            project.java_refactor(
+                fixture.buffer.clone(),
+                anchor..anchor,
+                None,
+                Invocation::Operation(operation),
+                cx,
+            )
+        })
+    };
+    let Step::Menu(request_source, candidates) = request(JavaOperation::Generate, cx)
+        .await
+        .expect("generation menu")
+    else {
+        panic!("generators require an explicit choice")
+    };
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate.title.as_str())
+            .collect::<Vec<_>>(),
+        ["生成访问器", "Override"]
+    );
+    let selected = candidates.into_iter().next().expect("accessors");
+    let preview = cx
+        .update(|cx| request_source.choose(selected, cx))
+        .await
+        .expect("preview generator");
+    assert!(matches!(preview, Step::Preview(_)));
+    let extraction = request(JavaOperation::ExtractMethod, cx)
+        .await
+        .expect("method action");
+    let Step::Preview(preview) = extraction else {
+        panic!("expected a preview")
+    };
+    assert_eq!(preview.title, "提取方法");
+    let missing = request(JavaOperation::IntroduceConstant, cx)
+        .await
+        .expect("no eligible action");
+    assert!(matches!(missing,Step::Menu(_,choices) if choices.is_empty()));
+    let kinds = |kind: JavaOperation| {
+        Some(
+            kind.kinds()
+                .iter()
+                .map(|value| lsp::CodeActionKind::new(value))
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        *calls.lock().expect("requests"),
+        [
+            kinds(JavaOperation::Generate),
+            kinds(JavaOperation::ExtractMethod),
+            kinds(JavaOperation::IntroduceConstant)
+        ]
+    );
+    fixture.assert_original(cx).await;
+}
+
+#[gpui::test]
 async fn generated_java_rejects_refactoring_into_a_custom_processor_root(cx: &mut TestAppContext) {
     let fixture = fixture_with_processor(cx, true).await;
     let generated = Path::new(path!("/app/derived/Client.java"));

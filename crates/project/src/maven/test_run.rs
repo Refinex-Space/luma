@@ -635,11 +635,44 @@ async fn owned_listeners(
 
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn is_test_fork(command: &str, agent: &str) -> bool {
-    command
-        .split(|ch: char| ch.is_ascii_whitespace() || ch == '\0')
-        .any(|arg| arg == agent)
-        && (command.contains("surefirebooter-")
-            || command.contains("org.apache.maven.surefire.booter.ForkedBooter"))
+    // Linux retains argument boundaries. macOS ps flattens them, including
+    // spaces in the path to a module's temporary bootstrap JAR.
+    let delimited = command.contains('\0');
+    let separator = if delimited { '\0' } else { ' ' };
+    let jar_option = if delimited { "\0-jar\0" } else { " -jar " };
+    let Some((options, launch)) = command.split_once(jar_option) else {
+        let mut arguments = command.split(separator);
+        return arguments.any(|argument| argument == agent)
+            && arguments
+                .any(|argument| argument == "org.apache.maven.surefire.booter.ForkedBooter");
+    };
+    if !options.split(separator).any(|argument| argument == agent) {
+        return false;
+    }
+    let stem = if delimited {
+        launch
+            .split('\0')
+            .next()
+            .and_then(|jar| jar.strip_suffix(".jar"))
+    } else {
+        launch
+            .split_once(".jar")
+            .and_then(|(path, rest)| (rest.is_empty() || rest.starts_with(' ')).then_some(path))
+    };
+    let Some(tag) = stem
+        .and_then(|path| Path::new(path).file_name())
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("surefirebooter"))
+    else {
+        return false;
+    };
+    // Surefire 2.x appends a numeric temporary-file ID directly. Newer
+    // versions use a dash and a timestamp with optional fork identifiers.
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    match tag.strip_prefix('-') {
+        Some(stamp) => stamp.split(['-', '_']).all(number),
+        None => number(tag),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1161,6 +1194,53 @@ mod tests {
             run.validate().is_ok(),
             cfg!(any(target_os = "macos", target_os = "linux"))
         );
+    }
+
+    #[test]
+    fn surefire_debug_recognizes_bootstrap_jars_across_maven_projects() {
+        let agent = jdwp_option(0);
+        for name in [
+            "surefirebooter2965989345494026869.jar",
+            "surefirebooter-20261230035629_114-3.jar",
+        ] {
+            let jar = format!("/sample project/library/target/surefire/{name}");
+            assert!(
+                is_test_fork(&format!("java {agent} -jar {jar} args"), &agent),
+                "{name}"
+            );
+            assert!(
+                is_test_fork(&format!("java\0{agent}\0-jar\0{jar}\0args\0"), &agent),
+                "{name}"
+            );
+        }
+        assert!(is_test_fork(
+            &format!("java {agent} -cp classes org.apache.maven.surefire.booter.ForkedBooter args"),
+            &agent
+        ));
+    }
+
+    #[test]
+    fn surefire_debug_rejects_unrelated_jar_names_and_arguments() {
+        let agent = jdwp_option(0);
+        for command in [
+            "java AGENT -jar app.jar surefirebooter-1.jar",
+            "java AGENT -jar /surefirebooter-1.jar/app.jar",
+            "java AGENT -jar app.jar org.apache.maven.surefire.booter.ForkedBooter",
+            "java AGENT -jar notsurefirebooter-1.jar",
+            "java AGENT -jar surefirebooter.jar",
+            "java AGENT -jar surefirebooterXYZ.jar",
+            "java AGENT -jar surefirebooter-.jar",
+            "java AGENT -jar surefirebooter123.jar.bak",
+            "java -jar surefirebooter-1.jar AGENT",
+            "java AGENT -Dname=surefirebooter-1.jar -jar app.jar",
+            "java AGENT org.apache.maven.surefire.booter.ForkedBooterExtra",
+            "java\0AGENT\0-jar\0app.jar\0surefirebooter123.jar\0",
+        ] {
+            assert!(
+                !is_test_fork(&command.replace("AGENT", &agent), &agent),
+                "{command}"
+            );
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@ For a new package, choose **Projects → New Project**, enter a **Name**, select
 
 If Luma cannot create or open the folder, follow the [recovery steps](../getting-started.md#create-a-local-project).
 
-Use {#kb file_finder::Toggle} to find a file, {#kb project_symbols::Toggle} to find a symbol, and {#kb search::SearchEverywhere} to search across files, symbols, and actions. Press {#kb project_panel::ToggleFocus} to browse the file tree.
+Press {#kb search::SearchEverywhere} to search across files, classes, symbols, and actions. To go straight to one category, use {#kb search::FindClass} for a class, {#kb search::FindFile} for a file, or {#kb search::FindSymbol} for a symbol. Press {#kb project_panel::ToggleFocus} to browse the project tree.
 
 ## Set Up Editor Preferences
 
@@ -35,22 +35,26 @@ Run {#action zed::OpenSettingsFile} to edit your personal `settings.json`. Run {
 
 Check `format_on_save` before editing an existing project to avoid reformatting an entire file when you change one line.
 
-## Differences in Keybindings
+## Keyboard shortcuts {#differences-in-keybindings}
 
-Open the [Keymap Editor](../key-bindings.md#keymap-editor) with {#kb zed::OpenKeymap} to find or change a shortcut. You can also search for an action in the command palette with {#kb command_palette::Toggle}.
+Luma uses JetBrains-style shortcuts for your platform. Press {#kb search::FindAction} to find a command, then choose **Change Keybinding…** or **Add Keybinding…**. To browse or reset individual shortcuts, run {#action zed::OpenKeymap} and open the [Keymap Editor](../key-bindings.md#keymap-editor).
 
-| Task                              | Luma shortcut                    |
-| --------------------------------- | -------------------------------- |
-| Show recent files                 | {#kb search::SearchEverywhere}   |
-| Show the current file's structure | {#kb outline::Toggle}            |
-| Go to definition                  | {#kb editor::GoToDefinition}     |
-| Find usages                       | {#kb editor::FindAllReferences}  |
-| Go to the next diagnostic         | {#kb editor::GoToDiagnostic}     |
-| Run a task                        | {#kb task::Spawn}                |
-| Start debugging                   | {#kb debugger::Start}            |
-| Stop debugging                    | {#kb debugger::Stop}             |
-| Toggle the right dock             | {#kb workspace::ToggleRightDock} |
-| Split the pane to the right       | {#kb pane::SplitRight}           |
+| Task                                  | Luma shortcut                              |
+| ------------------------------------- | ------------------------------------------ |
+| Show recent files                     | {#kb file_finder::RecentFiles}             |
+| Show recent locations                 | {#kb file_finder::RecentLocations}         |
+| Show the current file's structure     | {#kb outline::Toggle}                      |
+| Go to definition                      | {#kb editor::GoToDefinition}               |
+| Find usages                           | {#kb editor::FindAllReferences}            |
+| Go to the next diagnostic             | {#kb editor::GoToDiagnostic}               |
+| Choose a task to run                  | {#kb debugger::ChooseRunConfiguration}     |
+| Run the selected task                 | {#kb debugger::RunSelectedConfiguration}   |
+| Choose a debug configuration          | {#kb debugger::ChooseDebugConfiguration}   |
+| Debug the selected configuration      | {#kb debugger::DebugSelectedConfiguration} |
+| Stop the active task or debug session | {#kb debugger::StopActiveExecution}        |
+| Toggle all docks                      | {#kb workspace::ToggleAllDocks}            |
+
+To toggle only the right dock, run {#action workspace::ToggleRightDock}. To split an editor, run {#action pane::SplitRight}.
 
 For more shortcuts, see [editing](../key-bindings.md#editing-shortcuts), [subword navigation](../key-bindings.md#subword-navigation), and [finding files and symbols](../finding-navigating.md#quick-reference).
 
@@ -60,8 +64,8 @@ For more shortcuts, see [editing](../key-bindings.md#editing-shortcuts), [subwor
 
 Luma builds a [local declaration index](../finding-navigating.md) while you work. File lookup works during indexing. A language server can provide additional results for navigation and references once it loads the project.
 
-- Find a symbol with {#kb project_symbols::Toggle}.
-- Search file names with {#kb file_finder::Toggle} or text with {#kb search::FindInFiles}.
+- Find a symbol with {#kb search::FindSymbol}.
+- Search file names with {#kb search::FindFile} or text with {#kb search::FindInFiles}.
 - For project-wide checks, run `tsc --noEmit` or `eslint .` in the terminal.
 
 ### LSP vs. Native Language Intelligence
@@ -88,7 +92,7 @@ Where you might notice differences:
 - Use {#kb editor::ToggleCodeActions} for available code actions—the list will vary by language server
 - Ensure your `tsconfig.json` is properly configured so the language server understands your project structure
 - Use Prettier for consistent formatting (it's enabled by default for JS/TS)
-- For code inspection similar to WebStorm's "Inspect Code," check the Diagnostics panel ({#kb diagnostics::Deploy})—ESLint and TypeScript together catch many of the same issues
+- For code inspection similar to WebStorm's "Inspect Code," check the Problems tool window ({#kb diagnostics::ToggleProblems})—ESLint and TypeScript together catch many of the same issues
 
 ### Project configuration
 
@@ -119,7 +123,7 @@ Run {#action zed::OpenProjectTasks} in a trusted local project to edit its tasks
 ]
 ```
 
-- Use {#kb task::Spawn} to run tasks quickly
+- Press {#kb debugger::ChooseRunConfiguration} to choose a task to run
 - Lean on your terminal ({#kb terminal_panel::Toggle}) for anything tasks don't cover
 
 ### Framework navigation
@@ -141,14 +145,14 @@ TypeScript references may miss links between a component and its template. Check
 
 In the Classic layout, open a panel from its toolbar button or use its shortcut.
 
-| WebStorm Tool Window | Panel          | Luma shortcut                    |
-| -------------------- | -------------- | -------------------------------- |
-| Project              | Project Panel  | {#kb project_panel::ToggleFocus} |
-| Git                  | Git Panel      | {#kb git_panel::ToggleFocus}     |
-| Terminal             | Terminal Panel | {#kb terminal_panel::Toggle}     |
-| Structure            | Outline Panel  | {#kb outline_panel::ToggleFocus} |
-| Problems             | Diagnostics    | {#kb diagnostics::Deploy}        |
-| Debug                | Debug Panel    | {#kb debug_panel::ToggleFocus}   |
+| WebStorm Tool Window | Panel          | Luma shortcut                     |
+| -------------------- | -------------- | --------------------------------- |
+| Project              | Project Panel  | {#kb project_panel::ToggleFocus}  |
+| Git                  | Git Panel      | {#kb git_panel::ToggleFocus}      |
+| Terminal             | Terminal Panel | {#kb terminal_panel::Toggle}      |
+| Structure            | Outline Panel  | {#kb outline_panel::ToggleFocus}  |
+| Problems             | Problems       | {#kb diagnostics::ToggleProblems} |
+| Debug                | Debug Panel    | {#kb debug_panel::ToggleFocus}    |
 
 To move a panel, right-click its button and choose a dock position. See [panel layout](../getting-started.md#panel-layout).
 
@@ -160,7 +164,7 @@ Both WebStorm and Luma offer integrated debugging for JavaScript and TypeScript:
 
 - Luma uses `vscode-js-debug` (the same debug adapter that VS Code uses)
 - Set breakpoints with {#kb editor::ToggleBreakpoint}
-- Start debugging with {#kb debugger::Start}
+- Press {#kb debugger::ChooseDebugConfiguration} and select a debug target
 - Step through code with {#kb debugger::StepInto} (step into), {#kb debugger::StepOver} (step over), {#kb debugger::StepOut} (step out)
 - Continue execution with {#kb debugger::Continue}
 
@@ -219,7 +223,7 @@ The test output appears in the terminal panel. For Jest, use `--verbose` for det
 
 ### Extensions vs. Plugins
 
-Choose **Plugins** on the welcome page or press {#kb zed::Extensions} to [browse extensions](../extensions.md).
+Choose **Plugins** on the welcome page or run {#action zed::Extensions} to [browse extensions](../extensions.md).
 
 WebStorm has a plugin catalog covering additional language support, themes, and tool integrations.
 
@@ -258,7 +262,7 @@ Several features that require plugins in WebStorm are built into Luma:
 
 ## Using AI in Luma
 
-For a chat, open the Agent Panel with {#kb agent::ToggleFocus} and choose **New Thread**. Select a [native runtime or ACP connection](../ai/agents.md).
+For a chat, run {#action agent::ToggleFocus} to open the Agent Panel and choose **New Thread**. Select a [native runtime or ACP connection](../ai/agents.md).
 
 ### Configuring GitHub Copilot
 

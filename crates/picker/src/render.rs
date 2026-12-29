@@ -198,6 +198,17 @@ impl<D: PickerDelegate> Picker<D> {
                     window,
                 )
             })
+            .when(
+                matches!(self.presentation, Presentation::Embedded) && self.preview.is_none(),
+                |results| {
+                    // Keep the intrinsic picker width in auto-sized popovers, but respect
+                    // the available space when a containing dialog has to shrink.
+                    results
+                        .debug_selector(|| "embedded-picker-results".into())
+                        .min_w_0()
+                        .max_w_full()
+                },
+            )
             .child(
                 canvas(
                     move |bounds, _window, _cx| {

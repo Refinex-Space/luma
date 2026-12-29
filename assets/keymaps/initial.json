@@ -1,21 +1,16 @@
-// Zed keymap
-//
-// For information on binding keys, see the Zed
-// documentation: https://zed.dev/docs/key-bindings
-//
-// To see the default key bindings run `zed: open default keymap`
-// from the command palette.
+// Personal Luma shortcuts. Use Find Action to open the Keymap Editor.
+// Run "Open Default Keymap" to inspect the built-in shortcuts for this platform.
 [
   {
     "context": "Workspace",
     "bindings": {
-      // "shift shift": "file_finder::Toggle"
+      // "alt-f12": "terminal_panel::Toggle"
     },
   },
   {
-    "context": "Editor && vim_mode == insert",
+    "context": "Editor && mode == full",
     "bindings": {
-      // "j k": "vim::NormalBefore"
+      // "shift-f6": "editor::Rename"
     },
   },
 ]

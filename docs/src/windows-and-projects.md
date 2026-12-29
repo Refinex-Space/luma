@@ -35,7 +35,7 @@ Choose **Files** to browse the active project alongside your [conversation](./ai
 
 ### From Open Recent
 
-Choose **File → Open Recent…** ({#kb projects::OpenRecent}). For a project that is not already open, press `Enter` to use your [opening preference](#via-settings). To open it in a different window, use the window button on the row. Its tooltip tells you which window Luma will use.
+Choose **File → Open Recent…** or run {#action projects::OpenRecent}. For a project that is not already open, press `Enter` to use your [opening preference](#via-settings). To open it in a different window, use the window button on the row. Its tooltip tells you which window Luma will use.
 
 ### From the CLI
 

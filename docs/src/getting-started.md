@@ -7,7 +7,7 @@ description: Get started with Luma, the open-source code editor. Essential comma
 
 [Install Luma](./installation.md), open a project, and configure your editor.
 
-Luma is a fork of [Zed](https://github.com/zed-industries/zed). Some reference pages describe upstream Zed features and hosted services. Luma keeps your application data separate and reads project settings from `.zed/settings.json`.
+Luma uses JetBrains-style shortcuts for your platform. Press {#kb search::SearchEverywhere} to find files, classes, symbols, or actions. To change an individual shortcut, open the [Keymap Editor](./key-bindings.md#keymap-editor).
 
 ## Quick Start
 
@@ -49,15 +49,19 @@ By default, projects open in the current window. Use `luma -n ~/projects/my-app`
 
 ### 2. Learn the Essential Commands
 
-| Action                                  | Shortcut                      |
-| --------------------------------------- | ----------------------------- |
-| [Command palette](./command-palette.md) | {#kb command_palette::Toggle} |
-| Go to file                              | {#kb file_finder::Toggle}     |
-| Go to symbol                            | {#kb outline::Toggle}         |
-| Find in project                         | {#kb search::FindInFiles}     |
-| Open settings                           | {#kb zed::OpenSettings}       |
+| Action                            | Shortcut                       |
+| --------------------------------- | ------------------------------ |
+| Search Everywhere                 | {#kb search::SearchEverywhere} |
+| Find an action                    | {#kb search::FindAction}       |
+| Find a class                      | {#kb search::FindClass}        |
+| Find a file                       | {#kb search::FindFile}         |
+| Find a project symbol             | {#kb search::FindSymbol}       |
+| Show the current file's structure | {#kb outline::Toggle}          |
+| Show recent files                 | {#kb file_finder::RecentFiles} |
+| Find text in the project          | {#kb search::FindInFiles}      |
+| Open settings                     | {#kb zed::OpenSettings}        |
 
-If you forget a shortcut, search for the action in the command palette. For example, run {#action terminal_panel::Toggle} to show or hide the [terminal](./terminal.md).
+Choose **Help → Find Action** and search for {#action terminal_panel::Toggle}. Choose **Run** to show or hide the [terminal](./terminal.md), or **Change Keybinding…** to [edit its shortcut](./key-bindings.md). To open the [command palette](./command-palette.md), search for {#action command_palette::Toggle}.
 
 ### Panel Layout
 
@@ -73,7 +77,7 @@ Drag a panel button to a different corner, the title bar, or the status bar. Rig
 
 On the welcome page, select **Customize** to change the color theme, icon theme, or [keybindings](./key-bindings.md). Select **Open Settings** or press {#kb zed::OpenSettings} for the Settings Editor.
 
-- Press {#kb theme_selector::Toggle} to change the color theme.
+- Run {#action theme_selector::Toggle} to preview and change the color theme.
 - Search for [`buffer_font_family`](./reference/all-settings.md#buffer-font-family) to change the editor font.
 - Set `format_on_save` to `on` to format each file when you save it.
 
@@ -94,7 +98,7 @@ For settings specific to one folder, choose **File → Project Settings…** or 
 
 For languages that need an extension, install it from the welcome page or the editor.
 
-1. Select **Plugins** on the welcome page or press {#kb zed::Extensions}.
+1. Select **Plugins** on the welcome page or run {#action zed::Extensions} from an open project.
 2. Search for your language.
 3. Click **Install**.
 
@@ -102,21 +106,12 @@ See [Languages](./languages.md) for language-specific setup instructions.
 
 ### 5. Try AI Features
 
-Open the Agent Panel with {#kb agent::ToggleFocus}. Choose **New Thread**, then select [Codex, Claude Code, OpenCode or an ACP connection](./ai/agents.md). You can write a local draft while you set up the connection.
+Choose **View → Agent Panel** or run {#action agent::ToggleFocus}. Choose **New Thread**, then select [Codex, Claude Code, OpenCode or an ACP connection](./ai/agents.md). You can write a local draft while you set up the connection.
 
 For prompt enhancement, context summaries or Git messages, [choose an IDE assistance model](./ai/agent-settings.md#feature-specific-models) separately. See [AI Overview](./ai/overview.md).
-
-## Coming from Another Editor?
-
-Choose your previous editor for project setup and navigation tips.
-
-- [IntelliJ IDEA](./migrate/intellij.md) — Adapt to Luma's approach to navigation and refactoring
-- [PyCharm](./migrate/pycharm.md) — Set up Python development in Luma
-- [WebStorm](./migrate/webstorm.md) — Configure JavaScript/TypeScript workflows
-- [RustRover](./migrate/rustrover.md) — Rust development in Luma
-
-For modal editing, enable [Vim mode](./vim.md) (`vim_mode`) or [Helix mode](./helix.md) (`helix_mode`) in Settings.
 
 ## Join the Community
 
 Visit [Refinex-Space/luma](https://github.com/Refinex-Space/luma) to explore the source code. [Report a bug or suggest a feature](https://github.com/Refinex-Space/luma/issues) in the Luma issue tracker.
+
+Luma is a fork of [Zed](https://github.com/zed-industries/zed). Some reference pages describe upstream Zed features and hosted services. Luma keeps your application data separate and reads project settings from `.zed/settings.json`.

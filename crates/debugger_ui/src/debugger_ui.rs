@@ -27,7 +27,11 @@ mod persistence;
 mod run_toolbar;
 #[cfg(feature = "test-support")]
 pub use run_toolbar::run_configuration_ready;
-pub use run_toolbar::{ClearRunConfiguration, RunSelectedConfiguration, SelectRunConfiguration};
+pub use run_toolbar::{
+    ChooseDebugConfiguration, ChooseRunConfiguration, ClearRunConfiguration,
+    DebugContextConfiguration, DebugSelectedConfiguration, RunContextConfiguration,
+    RunSelectedConfiguration, SelectRunConfiguration, StopActiveExecution,
+};
 pub(crate) mod session;
 pub mod spring_dashboard;
 #[cfg(all(feature = "test-support", target_os = "macos"))]

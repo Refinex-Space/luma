@@ -6,6 +6,7 @@ use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, Pixels, StyledText,
     Subscription, Task, Window, px,
 };
+use language::language_settings::SoftWrap;
 use language::{Bias, Buffer, HighlightedText, HighlightedTextBuilder, ToPoint};
 use picker::{MatchLocation, PreviewBackend, PreviewLayout, PreviewSource, PreviewUpdate};
 use project::{Project, ProjectPath, Symbol, Worktree};
@@ -24,9 +25,19 @@ pub fn editor_preview(
     window: &mut Window,
     cx: &mut App,
 ) -> Arc<dyn PreviewBackend> {
-    Arc::new(EditorPreviewHandle(
-        cx.new(|cx| EditorPreview::new(project, window, cx)),
-    ))
+    Arc::new(EditorPreviewHandle(cx.new(|cx| {
+        EditorPreview::new(project, SoftWrap::None, window, cx)
+    })))
+}
+
+pub fn definition_preview(
+    project: Entity<Project>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Arc<dyn PreviewBackend> {
+    Arc::new(EditorPreviewHandle(cx.new(|cx| {
+        EditorPreview::new(project, SoftWrap::EditorWidth, window, cx)
+    })))
 }
 
 struct EditorPreviewHandle(Entity<EditorPreview>);
@@ -69,7 +80,12 @@ struct EditorPreview {
 }
 
 impl EditorPreview {
-    fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        project: Entity<Project>,
+        wrap: SoftWrap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let preview_editor = cx.new(|cx: &mut Context<Editor>| {
             let capability = language::Capability::ReadWrite; // Later narrowed per buffer
             let multi_buffer = cx.new(|_| MultiBuffer::without_headers(capability));
@@ -96,7 +112,7 @@ impl EditorPreview {
             editor.set_show_wrap_guides(false, cx);
             editor.set_show_indent_guides(false, cx);
             editor.set_show_cursor_when_unfocused(true, cx);
-            editor.set_soft_wrap_mode(language::language_settings::SoftWrap::None, cx);
+            editor.set_soft_wrap_mode(wrap, cx);
             editor
         });
 
@@ -472,7 +488,9 @@ mod tests {
         let project = Project::test(app_state.fs.clone(), [], cx).await;
         let buffer = cx.new(|cx| Buffer::local("header\n", cx));
         let cx = cx.add_empty_window();
-        let preview = cx.update(|window, cx| cx.new(|cx| EditorPreview::new(project, window, cx)));
+        let preview = cx.update(|window, cx| {
+            cx.new(|cx| EditorPreview::new(project, SoftWrap::None, window, cx))
+        });
         (preview, buffer, cx)
     }
 
@@ -521,6 +539,33 @@ mod tests {
                 .into_keys()
                 .collect()
         })
+    }
+
+    #[gpui::test]
+    async fn definition_preview_wraps_only_its_read_only_editor(cx: &mut TestAppContext) {
+        let (ordinary, buffer, cx) = init_preview(cx).await;
+        let project = ordinary.read_with(cx, |preview, _| preview.project.clone());
+        let definition = cx.update(|window, cx| {
+            cx.new(|cx| EditorPreview::new(project, SoftWrap::EditorWidth, window, cx))
+        });
+        let line = "pub fn subtotal(prices: &[u32], discount: Option<StoreCredit>, destination: &DeliveryAddress) -> Amount {";
+        append_text(&buffer, line, cx);
+        for (preview, expected) in [
+            (&definition, editor::SoftWrap::EditorWidth),
+            (&ordinary, editor::SoftWrap::None),
+        ] {
+            show_match(preview, &buffer, Point::new(1, 7)..Point::new(1, 15), cx);
+            preview.read_with(cx, |preview, cx| {
+                let editor = preview.preview_editor.read(cx);
+                assert!(editor.read_only(cx));
+                assert_eq!(editor.soft_wrap_mode(cx), expected);
+            });
+            assert_eq!(highlighted_rows(preview, cx), vec![DisplayRow(1)]);
+        }
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            format!("header\n{line}")
+        );
     }
 
     #[gpui::test]

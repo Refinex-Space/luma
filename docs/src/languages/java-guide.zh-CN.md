@@ -11,7 +11,7 @@ description: "按操作目标查找 Luma 的 20 项 Java 功能，涵盖项目�
 
 ## 首次使用 {#first-project}
 
-1. 在菜单栏选 **转到 → 命令面板…**，默认快捷键为 {#kb command_palette::Toggle}。执行 **扩展**（{#action zed::Extensions}），搜索并安装 **Java**。
+1. 按 {#kb search::FindAction} 查找并执行 {#action zed::Extensions}，搜索并安装 **Java**。
 2. 选择 **文件 → 打开…**（macOS）或 **文件 → 打开文件夹…**（Windows、Linux）。选择包含顶层 `pom.xml`、`settings.gradle` 或 `settings.gradle.kts` 的文件夹。普通 Java 项目选能包含全部包的上层文件夹。
 3. 只信任你了解来源的项目。打开一份 `.java` 文件，等待 Java 语言服务器（JDT LS）完成导入。再按项目类型[同步 Maven](#maven) 或[导入 Gradle](#gradle)。
 4. 在一个引用其他模块的类名上右键，选 **转到定义**。如果打开了正确模块中的声明，就可以开始跨模块导航。若项目使用 Spring，继续[连接 Spring Tools](#spring)。
@@ -29,7 +29,7 @@ description: "按操作目标查找 Luma 的 20 项 Java 功能，涵盖项目�
 
 ## 20 项功能速查 {#quick-index}
 
-点击第一列跳到操作步骤。第二列给出中文界面的位置或搜索词，第三列是命令面板里的英文命令。右键菜单指**编辑器正文**里的菜单。
+点击第一列跳到操作步骤。第二列给出中文界面的位置或搜索词，第三列是英文命令名。按 {#kb search::FindAction} 可以直接搜索动作。要打开命令面板，执行 {#action command_palette::Toggle}。右键菜单指**编辑器正文**里的菜单。
 
 例如，要查依赖版本，在命令面板输入 `Maven`，选择 **打开依赖分析器**。英文界面可直接搜索 `dependency analyzer`。如果命令没出现，先点一下相关文件的正文，再打开命令面板。
 
@@ -123,7 +123,7 @@ description: "按操作目标查找 Luma 的 20 项 Java 功能，涵盖项目�
 | 哪个方法调用了它，它又调用了谁 | 在方法名上选 **显示传入调用** 或 **显示传出调用**                       |
 | 参数的值从哪来，在哪里被使用   | 在局部变量或参数上执行 **值来源** 或 **值去向**，输入方法名筛选调用     |
 | 一个类继承自谁，有哪些子类     | 在类型名上选 **查看父类型** 或 **查看子类型**                           |
-| 只记得类名                     | 在命令面板执行 {#action project_symbols::Toggle}，再输入类名            |
+| 只记得类名                     | 按 {#kb search::FindClass}，输入类名                                    |
 
 点击声明旁的 Code Lens 计数可重新查询。完整结果仅有一处时直接跳转。多处匹配或结果不完整时，在弹窗中用 ↑ 和 ↓ 选择，Enter 跳转，Esc 返回编辑器。在设置中搜索 **Code Lens**，选择 `off` 可关闭提示。
 
@@ -178,6 +178,10 @@ description: "按操作目标查找 Luma 的 20 项 Java 功能，涵盖项目�
 ### 08 预览跨文件重构并撤销 {#refactoring}
 
 **入口** 在手写 Java 源码中右键选 **Java 重构**。要提取方法，先选中语句块。要改签名，先选中方法名。可用操作取决于当前选择和 JDT LS 提供的能力。
+
+在类声明中按 {#kb java::Generate} 打开“代码 → 生成…”。选择构造方法、访问器、重写方法、`equals` 和 `hashCode`、`toString` 或委托方法。用空格勾选成员，在预览中核对生成位置和已有实现。按 Esc 取消时不会写入文件。
+
+按 {#kb editor::RefactorThis} 查看当前选区的重构操作，也可以按 {#kb java::ExtractMethod} 提取方法，按 {#kb java::ChangeSignature} 更改签名。若当前没有可用的候选，请调整选区，确认项目导入完成后再试。
 
 以把 `submit` 重命名为 `placeOrder` 为例。
 
@@ -346,7 +350,7 @@ Luma 会保护已确认的生成源码。请改原始声明并重新生成，避
 
 | 现象                             | 先检查这里                                                                                                |
 | -------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| 找不到 Java 右键菜单             | 打开单个 Java 源文件，点击编辑器正文，确认已安装 Java 扩展。再从 **转到 → 命令面板…** 搜索                |
+| 找不到 Java 右键菜单             | 打开单个 Java 源文件，点击编辑器正文，确认已安装 Java 扩展。再按 {#kb search::FindAction} 搜索动作        |
 | 只能跳转当前模块                 | 从顶层工程重新打开，检查模块导入和依赖。必要时执行 {#action dev::OpenLanguageServerLogs} 查看 JDT LS 日志 |
 | Maven 能构建，编辑器仍报错       | 比较 Maven 运行 JDK、项目 SDK 和导入模型，允许 JDT LS 重新加载变更                                        |
 | 看不到 Spring Bean、路由或启动类 | 检查主模块类路径、Spring Tools 的 JAR 与相邻 `lib`、启动 JDK。保存文件后刷新                              |

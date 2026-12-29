@@ -105,8 +105,60 @@ pub(crate) fn validate_direct_action(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JavaOperation {
+    Generate,
+    ExtractMethod,
+    IntroduceVariable,
+    IntroduceField,
+    IntroduceConstant,
+    Inline,
+    ChangeSignature,
+    Move,
+}
+
+impl JavaOperation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Generate => i18n::t("Generate"),
+            Self::ExtractMethod => i18n::t("Extract Method"),
+            Self::IntroduceVariable => i18n::t("Introduce Variable"),
+            Self::IntroduceField => i18n::t("Introduce Field"),
+            Self::IntroduceConstant => i18n::t("Introduce Constant"),
+            Self::Inline => i18n::t("Inline Refactoring"),
+            Self::ChangeSignature => i18n::t("Change Signature"),
+            Self::Move => i18n::t("Move"),
+        }
+    }
+
+    fn kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::Generate => &["source.generate", "source.overrideMethods"],
+            Self::ExtractMethod => &["refactor.extract.function"],
+            Self::IntroduceVariable => &["refactor.extract.variable"],
+            Self::IntroduceField => &["refactor.extract.field"],
+            Self::IntroduceConstant => &["refactor.extract.constant"],
+            Self::Inline => &["refactor.inline"],
+            Self::ChangeSignature => &["refactor.change.signature"],
+            Self::Move => &["refactor.move"],
+        }
+    }
+
+    fn accepts(self, kind: &str) -> bool {
+        self.kinds().iter().any(|prefix| {
+            kind == *prefix
+                || kind.strip_prefix(prefix).is_some_and(|suffix| {
+                    suffix
+                        .strip_prefix('.')
+                        .is_some_and(|child| !child.is_empty())
+                })
+        })
+    }
+}
+
 pub enum Invocation {
     Menu,
+    Operation(JavaOperation),
     Rename(String),
     Action { kind: String, title: String },
 }
@@ -370,13 +422,33 @@ impl Project {
     ) -> Task<Result<Step>> {
         let request = JavaRequest::new(self, buffer, range, server, cx);
         cx.spawn(async move |_, cx| {
-            let request = request?;
+            let mut request = request?;
+            if let Invocation::Operation(operation) = invocation {
+                request.params.context.only = Some(
+                    operation
+                        .kinds()
+                        .iter()
+                        .map(|kind| lsp::CodeActionKind::new(kind))
+                        .collect(),
+                );
+            }
             if let Invocation::Rename(new_name) = invocation {
                 return request.rename(new_name, cx).await;
             }
             let server = request.current(cx)?;
             let mut candidates = actions::list(&server, &request.params, request.timeout).await?;
             request.current(cx)?;
+            if let Invocation::Operation(operation) = invocation {
+                // Some JDT versions return sibling actions even with context.only.
+                // A direct shortcut must never resolve one of those by title.
+                candidates
+                    .retain(|candidate| candidate.enabled() && operation.accepts(&candidate.kind));
+                if operation != JavaOperation::Generate && candidates.len() == 1 {
+                    return request
+                        .resolve(candidates.pop().context("Missing Java operation")?, cx)
+                        .await;
+                }
+            }
             if let Invocation::Action { kind, title } = invocation {
                 candidates.retain(|candidate| candidate.kind == kind && candidate.title == title);
                 ensure!(

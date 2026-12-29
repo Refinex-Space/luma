@@ -862,6 +862,8 @@ pub enum SessionEvent {
 pub enum SessionEndReason {
     StopRequested,
     AdapterTerminated,
+    /// No launch or attach was sent, so neither the target nor its parent should be stopped.
+    StartCancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -973,6 +975,17 @@ impl Session {
         binary: DebugAdapterBinary,
         worktree: Entity<Worktree>,
         dap_store: WeakEntity<DapStore>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.boot_checked(binary, worktree, dap_store, |_| true, cx)
+    }
+
+    pub(super) fn boot_checked(
+        &mut self,
+        binary: DebugAdapterBinary,
+        worktree: Entity<Worktree>,
+        dap_store: WeakEntity<DapStore>,
+        current: impl Fn(&App) -> bool + 'static,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         if let Some(trust) = TrustedWorktrees::try_get_global(cx) {
@@ -1126,18 +1139,31 @@ impl Session {
             })? {
                 verify.await?;
             }
-            this.update(cx, |session, cx| {
-                if let Some(java) = &session.java_session {
-                    java.current(cx)?;
-                }
-                anyhow::ensure!(!session.is_terminated(), "Debug session stopped");
-                anyhow::Ok(())
-            })??;
-            let result = this
-                .update(cx, |session, cx| {
-                    session.initialize_sequence(initialized_rx, dap_store.clone(), cx)
-                })?
-                .await;
+            // Initialize and Java verification can both yield. Recheck immediately
+            // before enqueueing Launch or Attach in this same foreground update.
+            let sequence = cx.update(|cx| {
+                let handle = this.upgrade().context("Debug session stopped")?;
+                let valid = dap_store
+                    .upgrade()
+                    .is_some_and(|store| store.read(cx).owns_boot_target(&handle, &worktree, cx))
+                    && current(cx);
+                handle.update(cx, |session, cx| {
+                    anyhow::ensure!(!session.is_terminated(), "Debug session stopped");
+                    if !valid || session.restart_revoked {
+                        session.restart_revoked = true;
+                        session.restart_task = None;
+                        session
+                            .end_session(SessionEndReason::StartCancelled, cx)
+                            .detach();
+                        bail!("Task configuration or workspace access changed");
+                    }
+                    if let Some(java) = &session.java_session {
+                        java.current(cx)?;
+                    }
+                    anyhow::Ok(session.initialize_sequence(initialized_rx, dap_store, cx))
+                })
+            })?;
+            let result = sequence.await;
 
             if result.is_err() && !private {
                 let mut console = this.update(cx, |session, cx| session.console_output(cx))?;

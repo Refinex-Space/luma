@@ -5,8 +5,10 @@ mod buffer_diagnostics;
 mod code_quality;
 #[cfg(any(test, feature = "test-support"))]
 pub use code_quality::review as quality_review;
-pub use code_quality::{ShowJavaQuality, set_quality_agent};
+pub use code_quality::{ShowJavaQuality, ToggleQualityPanel, set_quality_agent};
 mod diagnostic_renderer;
+mod problems_panel;
+pub use problems_panel::ProblemsPanel;
 
 #[cfg(test)]
 mod diagnostics_tests;
@@ -68,6 +70,8 @@ use workspace::{
 actions!(
     diagnostics,
     [
+        /// Toggles the Problems tool window.
+        ToggleProblems,
         /// Opens the project diagnostics view.
         Deploy,
         /// Toggles the display of warning-level diagnostics.
@@ -84,6 +88,7 @@ impl Global for IncludeWarnings {}
 pub fn init(cx: &mut App) {
     code_quality::init(cx);
     editor::set_diagnostic_renderer(diagnostic_renderer::DiagnosticRenderer {}, cx);
+    cx.observe_new(problems_panel::register).detach();
     cx.observe_new(ProjectDiagnosticsEditor::register).detach();
     cx.observe_new(BufferDiagnosticsEditor::register).detach();
 }

@@ -113,7 +113,7 @@ See [gopls code lenses documentation](https://go.dev/gopls/codelenses) for more 
 
 ## Debugging
 
-Zed supports zero-configuration debugging of Go tests and entry points (`func main`) using Delve. Run {#action debugger::Start} ({#kb debugger::Start}) to see a contextual list of these preconfigured debug tasks.
+Zed supports zero-configuration debugging of Go tests and entry points (`func main`) using Delve. Press {#kb debugger::ChooseDebugConfiguration} to see a contextual list of these preconfigured debug tasks.
 
 For more control, you can add debug configurations to `.zed/debug.json`. See below for examples.
 

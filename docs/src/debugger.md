@@ -37,9 +37,11 @@ Follow those links for language- and adapter-specific information and examples, 
 
 ## Getting Started
 
-For most languages, the fastest way to get started is to run {#action debugger::Start} ({#kb debugger::Start}). This opens the _new process modal_, which shows you a contextual list of preconfigured debug tasks for the current project. Debug tasks are created from tests, entry points (like a `main` function), and from other sources — consult the documentation for your language for full information about what's supported.
+Press {#kb debugger::ChooseDebugConfiguration} to choose a debug configuration for this project. Depending on language support, the picker can include tests and entry points such as `main`. To debug the selected configuration, press {#kb debugger::DebugSelectedConfiguration}. If there is no matching selection, Luma opens the picker.
 
-You can open the same modal by clicking the "plus" button at the top right of the debug panel.
+You can also run {#action debugger::Start} or use the plus button in the Debug Panel ({#kb debug_panel::ToggleFocus}).
+
+Press {#kb editor::ToggleBreakpoint} on a line to toggle a breakpoint. When execution pauses, use {#kb debugger::StepOver} to step over, {#kb debugger::StepInto} to step into a call, {#kb debugger::StepOut} to step out, or {#kb debugger::Continue} to continue. Press {#kb debugger::StopActiveExecution} to stop the active session. For an attached process, this disconnects the debugger.
 
 For languages that don't provide preconfigured debug tasks (this includes C, C++, and some extension-supported languages), you can define debug configurations in the `.zed/debug.json` file in your project root. This file should be an array of configuration objects:
 

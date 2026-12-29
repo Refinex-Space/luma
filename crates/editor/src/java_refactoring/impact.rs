@@ -62,8 +62,8 @@ impl Impact {
             .filter(|warning| seen.insert(*warning))
             .map(SharedString::new)
             .collect();
-        self.warning_rows
-            .reset_with_uniform_height(self.warnings.len(), px(22.));
+        // Warnings wrap independently at the current window width.
+        self.warning_rows.reset(self.warnings.len());
         self.visible = None;
     }
 
@@ -417,8 +417,8 @@ impl Refactoring {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let warning_height = if compact(window) { 3. } else { 1.6 };
-        let height = rems((warning_height * self.impact.warnings.len() as f32).min(6.));
+        let warning_height = if compact(window) { 3.25 } else { 1.6 };
+        let height = rems((warning_height * self.impact.warnings.len() as f32).min(7.));
         let warnings = list(
             self.impact.warning_rows.clone(),
             cx.processor(|dialog, index: usize, _, _| {
@@ -426,7 +426,9 @@ impl Refactoring {
                     .impact
                     .warnings
                     .get(index)
-                    .map(|warning| notice(warning.clone(), Color::Warning))
+                    .map(|warning| {
+                        notice(("refactoring-risk", index), warning.clone(), Color::Warning)
+                    })
                     .unwrap_or_else(div)
                     .into_any_element()
             }),
@@ -435,8 +437,10 @@ impl Refactoring {
             .id("java-refactoring-warnings")
             .role(Role::Alert)
             .w_full()
+            .min_w_0()
+            .flex_none()
             .h(height)
-            .max_h(window.viewport_size().height * 0.15)
+            .max_h(window.viewport_size().height * 0.18)
             .overflow_hidden()
             .child(warnings.size_full())
             .vertical_scrollbar_for(&self.impact.warning_rows, window, cx)

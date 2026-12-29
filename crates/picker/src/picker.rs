@@ -131,6 +131,18 @@ fn default_shape_for_layout(hidden: shape::Centered, layout: preview::Layout) ->
     }
 }
 
+fn explicit_preview_shape(window: &Window) -> shape::Centered {
+    let viewport = window.viewport_size();
+    let rem = window.rem_size();
+    let width = (viewport.width * 0.94).min(rems(68.).to_pixels(rem));
+    let preview_width = (width - rems(26.).to_pixels(rem)).max(width * 0.55);
+    shape::Centered {
+        width: RelativeWidth::from_pixels(width, window),
+        height: RelativeHeight::viewport(0.7),
+        preview_size: shape::ViewportFraction::from_width_pixels(preview_width, window),
+    }
+}
+
 pub struct Picker<D: PickerDelegate> {
     pub delegate: D,
     element_container: ElementContainer,
@@ -177,6 +189,13 @@ pub trait PickerDelegate: Sized + 'static {
     fn name() -> &'static str;
     fn match_count(&self) -> usize;
     fn selected_index(&self) -> usize;
+
+    /// Change this when the same index can represent a different target.
+    /// Ordinary repaints must keep the revision of a pending click.
+    fn match_revision(&self) -> Option<usize> {
+        None
+    }
+
     fn separators_after_indices(&self) -> Vec<usize> {
         Vec::new()
     }
@@ -376,6 +395,12 @@ pub trait PickerDelegate: Sized + 'static {
 
     fn try_get_preview_data_for_match(&self, _cx: &App) -> Option<PreviewUpdate> {
         None
+    }
+
+    /// A command explicitly requesting a preview can reveal a hidden pane for
+    /// this invocation without writing to the shared picker's layout settings.
+    fn show_preview_on_open(&self) -> bool {
+        false
     }
 
     /// Called on the delegate when opening a preview to the side. Delegates can
@@ -600,11 +625,15 @@ impl<D: PickerDelegate> Picker<D> {
         cx: &mut Context<Self>,
     ) -> Self {
         let element_container = Self::create_element_container(container);
+        let explicit_preview = preview.is_some() && delegate.show_preview_on_open();
         if let Some(preview) = &mut preview {
             preview.layout = persistence::load_last_preview_layout(D::name(), cx)
                 .log_err()
                 .flatten()
                 .unwrap_or_default();
+            if preview.layout == PreviewLayout::Hidden && explicit_preview {
+                preview.layout = PreviewLayout::Right;
+            }
         };
         let has_preview = preview.is_some();
         let persisted_shape =
@@ -637,10 +666,11 @@ impl<D: PickerDelegate> Picker<D> {
             preview,
             shape_loaded_from_persistence: persisted_shape.is_some(),
             shape: persisted_shape.unwrap_or_else(|| {
-                shape::Shape::HorizontallyCentered(default_shape_for_layout(
-                    default_shape,
-                    initial_layout,
-                ))
+                shape::Shape::HorizontallyCentered(if explicit_preview {
+                    explicit_preview_shape(window)
+                } else {
+                    default_shape_for_layout(default_shape, initial_layout)
+                })
             }),
             default_shape,
             show_scrollbar: false,
@@ -1460,9 +1490,16 @@ impl<D: PickerDelegate> Picker<D> {
         let use_fallback_indicator =
             multi_select_active && selectable && item_with_checkbox.is_none();
         let focus_handle = self.focus_handle(cx);
+        let revision = self.delegate.match_revision();
+        // GPUI stores a pending pointer press under the outer element's ID.
+        // The release can also arrive after a refresh but before the next paint.
+        let row_id = match revision {
+            Some(revision) => ElementId::named_usize(format!("item-{revision}"), ix),
+            None => ("item", ix).into(),
+        };
 
         div()
-            .id(("item", ix))
+            .id(row_id)
             .when(selectable, |this| this.cursor_pointer())
             .when(use_fallback_indicator, |this| {
                 this.hover(|s| s.bg(cx.theme().colors().ghost_element_hover))
@@ -1509,23 +1546,38 @@ impl<D: PickerDelegate> Picker<D> {
                 })
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.handle_click(ix, event.modifiers().secondary(cx), window, cx)
+                if this.delegate.match_revision() == revision {
+                    this.handle_click(ix, event.modifiers().secondary(cx), window, cx)
+                }
             }))
-            // As of this writing, GPUI intercepts `ctrl-[mouse-event]`s on macOS
-            // and produces right mouse button events. This matches platforms norms
-            // but means that UIs which depend on holding ctrl down (such as the tab
-            // switcher) can't be clicked on. Hence, this handler.
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseUpEvent, window, cx| {
-                    // We specifically want to use the platform key here, as
-                    // ctrl will already be held down for the tab switcher.
-                    this.handle_click(ix, event.modifiers.platform, window, cx)
-                }),
+            // macOS translates Ctrl-click to a right click. Pair both ends of
+            // this gesture for revisioned rows, retaining the tab switcher's
+            // existing mouse-up behavior when Ctrl is already held.
+            .when_else(
+                revision.is_some(),
+                |row| {
+                    row.on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if let ClickEvent::Mouse(event) = event
+                            && event.down.button == MouseButton::Right
+                            && event.up.button == MouseButton::Right
+                            && this.delegate.match_revision() == revision
+                        {
+                            this.handle_click(ix, event.up.modifiers.platform, window, cx)
+                        }
+                    }))
+                },
+                |row| {
+                    row.on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                            this.handle_click(ix, event.modifiers.platform, window, cx)
+                        }),
+                    )
+                },
             )
             .when(self.delegate.select_on_hover(), |this| {
                 this.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                    if *hovered {
+                    if *hovered && this.delegate.match_revision() == revision {
                         this.set_hovered_index(ix, window, cx);
                         cx.notify();
                     }
@@ -1755,6 +1807,7 @@ mod tests {
         confirmations: Vec<(usize, bool)>,
         match_update: Option<(Duration, usize)>,
         preview_available: bool,
+        show_preview_on_open: bool,
         supports_multi_select: bool,
         selected_items: Vec<usize>,
         multi_confirmed: Rc<Cell<Option<Vec<usize>>>>,
@@ -1769,6 +1822,7 @@ mod tests {
                 confirmations: Vec::new(),
                 match_update: None,
                 preview_available: true,
+                show_preview_on_open: false,
                 supports_multi_select: false,
                 selected_items: Vec::new(),
                 multi_confirmed: Rc::new(Cell::new(None)),
@@ -1786,6 +1840,10 @@ mod tests {
 
         fn name() -> &'static str {
             "test"
+        }
+
+        fn show_preview_on_open(&self) -> bool {
+            self.show_preview_on_open
         }
 
         fn match_count(&self) -> usize {
@@ -2272,6 +2330,49 @@ mod tests {
                 picker.delegate.selected_index(),
                 0,
                 "select_previous should skip non-selectable item at index 1"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn explicit_preview_does_not_change_the_next_pickers_preference(cx: &mut TestAppContext) {
+        init_test(cx);
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let (picker, cx) = cx.add_window_view(|window, cx| {
+            let mut delegate = TestDelegate::new(vec![true]);
+            delegate.show_preview_on_open = true;
+            Picker::list_with_preview(delegate, Arc::new(TestPreview(updates.clone())), window, cx)
+        });
+        cx.run_until_parked();
+        picker.update_in(cx, |picker, window, cx| {
+            assert_eq!(picker.preview_layout(), Some(PreviewLayout::Right));
+            let layout = picker
+                .preview_layout_rendered(window)
+                .expect("visible preview");
+            let width = picker
+                .shape
+                .preview_width(layout, &picker.size_bounds, window);
+            assert!(width > picker.results_width(window));
+            picker.shape.set_initial_width(rems(24.));
+            assert_eq!(
+                picker.preview_layout_rendered(window),
+                Some(PreviewLayout::Below)
+            );
+            assert_eq!(
+                updates.lock().expect("preview events").last(),
+                Some(&SharedString::from("Item 0"))
+            );
+            let ordinary = cx.new(|cx| {
+                Picker::list_with_preview(
+                    TestDelegate::new(vec![true]),
+                    Arc::new(TestPreview(updates.clone())),
+                    window,
+                    cx,
+                )
+            });
+            assert_eq!(
+                ordinary.read(cx).preview_layout(),
+                Some(PreviewLayout::Hidden)
             );
         });
     }
