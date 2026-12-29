@@ -8442,3 +8442,12 @@ Search scope	搜索范围
 All Places	所有位置
 Project Roots	项目根目录
 This search scope is no longer available.	此搜索范围已失效，请重新选择。
+Project view	项目视图
+Switch View	切换视图
+Open Package Manifest	打开包清单
+Show in Project	在项目视图中显示
+Ambiguous ownership	归属冲突
+Some sources are unavailable	部分源目录不可用
+Sources attached	已附加源码
+No modules found	未找到模块
+No packages found	未找到包

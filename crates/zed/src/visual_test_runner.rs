@@ -35,8 +35,8 @@
 //!   UPDATE_BASELINE - Set to update baseline images instead of comparing
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
 //!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, compact, rust,
-//!   transfer, split-dark, split-light, symbols-dark, symbols-light, selection-dark
-//!   selection-light, scope-dark or scope-light directory.
+//!   transfer, split-dark, split-light, symbols-dark, symbols-light, selection-dark,
+//!   selection-light, scope-dark, scope-light, structure-dark or structure-light directory.
 //!     Use activity/{light,dark,compact} with the packaged Code Quality runtime to exercise analysis.
 //!     Use dense or scaled for narrow toolbars, long result titles and keyboard overflow.
 //!   LUMA_SEARCH_VISUAL - Capture native search interactions in a light, dark or compact directory.
@@ -94,6 +94,10 @@ mod annotation_processing;
 mod git_workbench;
 
 #[cfg(target_os = "macos")]
+#[path = "visual_test_runner/project_views.rs"]
+mod project_views;
+
+#[cfg(target_os = "macos")]
 #[path = "visual_test_runner/search_workbench.rs"]
 mod search_workbench;
 
@@ -114,10 +118,11 @@ mod symbol_selection;
 mod symbol_status;
 
 #[cfg(target_os = "macos")]
-fn symbol_fixture(output: &std::path::Path) -> bool {
+fn in_memory_workbench(output: &std::path::Path) -> bool {
     symbol_status::requested(output)
         || symbol_selection::requested(output)
         || symbol_scope::requested(output)
+        || project_views::requested(output)
 }
 
 #[cfg(target_os = "macos")]
@@ -352,9 +357,9 @@ fn main() {
         }
         ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
         assert!(paths::settings_file().starts_with(&home) && paths::data_dir().starts_with(&home));
-        if symbol_fixture(Path::new(&output)) {
+        if in_memory_workbench(Path::new(&output)) {
             if let Err(error) = run_visual_tests(project_path, false) {
-                eprintln!("Symbol indexing preview failed: {error:#}");
+                eprintln!("Workbench preview failed: {error:#}");
                 std::process::exit(1);
             }
             return;
@@ -660,6 +665,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         }
         if symbol_scope::requested(Path::new(&output)) {
             return symbol_scope::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if project_views::requested(Path::new(&output)) {
+            return project_views::preview(Path::new(&output), app_state, &mut cx);
         }
         return run_tool_window_preview(&project_path, Path::new(&output), app_state, &mut cx);
     }
@@ -1424,9 +1432,9 @@ fn init_app_state(cx: &mut App) -> Arc<AppState> {
         cx.set_global(settings_store);
     }
 
-    let symbol_tasks = std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL")
-        .is_some_and(|output| symbol_fixture(Path::new(&output)));
-    let fs: Arc<dyn Fs> = if symbol_tasks {
+    let in_memory = std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL")
+        .is_some_and(|output| in_memory_workbench(Path::new(&output)));
+    let fs: Arc<dyn Fs> = if in_memory {
         fs::FakeFs::new(cx.background_executor().clone())
     } else {
         fs::RealFs::new(None, cx.background_executor().clone())
@@ -1458,7 +1466,7 @@ fn init_app_state(cx: &mut App) -> Arc<AppState> {
                 let output = Path::new(&out);
                 output.ends_with("transfer")
                     || split_dock::requested(output)
-                    || symbol_fixture(output)
+                    || in_memory_workbench(output)
             }) {
                 window_transfer::options()
             } else {

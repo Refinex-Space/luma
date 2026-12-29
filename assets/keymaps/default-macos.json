@@ -1302,6 +1302,25 @@
     },
   },
   {
+    "context": "(ProjectPanel && editing) > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+    },
+  },
+  {
+    "context": "ProjectPanel && project_views && not_editing",
+    "bindings": {
+      "alt-left": "project_panel::PreviousView",
+      "alt-right": "project_panel::NextView",
+    },
+  },
+  {
+    "context": "ProjectPanel && project_structure && not_editing",
+    "bindings": {
+      "enter": "project_panel::OpenPermanent",
+    },
+  },
+  {
     "context": "VariableList",
     "use_key_equivalents": true,
     "bindings": {

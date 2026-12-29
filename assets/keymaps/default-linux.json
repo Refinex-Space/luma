@@ -1256,6 +1256,25 @@
     },
   },
   {
+    "context": "(ProjectPanel && editing) > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+    },
+  },
+  {
+    "context": "ProjectPanel && project_views && not_editing",
+    "bindings": {
+      "alt-left": "project_panel::PreviousView",
+      "alt-right": "project_panel::NextView",
+    },
+  },
+  {
+    "context": "ProjectPanel && project_structure && not_editing",
+    "bindings": {
+      "enter": "project_panel::OpenPermanent",
+    },
+  },
+  {
     "context": "GitPanel",
     "bindings": {
       "ctrl-1": "git_panel::ActivateChangesTab",

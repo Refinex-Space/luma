@@ -540,7 +540,7 @@ impl JavaProjectSnapshot {
     }
 }
 
-fn package_part(part: &str) -> bool {
+pub(crate) fn package_part(part: &str) -> bool {
     let mut chars = part.chars();
     chars
         .next()

@@ -967,7 +967,10 @@ fn permitted_ancestors(tree: &worktree::Snapshot, path: &RelPath) -> bool {
     })
 }
 
-fn directory_policies(id: WorktreeId, cx: &App) -> Vec<(Arc<RelPath>, crate::WorktreeSettings)> {
+pub(crate) fn directory_policies(
+    id: WorktreeId,
+    cx: &App,
+) -> Vec<(Arc<RelPath>, crate::WorktreeSettings)> {
     use settings::{Settings as _, SettingsLocation, SettingsStore};
     let global = crate::WorktreeSettings::get_global(cx);
     let mut policies = vec![(RelPath::empty_arc(), global.clone())];

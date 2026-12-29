@@ -61,7 +61,7 @@ pub struct MavenProject {
     external_change: bool,
     pub build: Option<MavenBuild>,
     pub revision: u64,
-    worktree: WorktreeId,
+    pub(crate) worktree: WorktreeId,
     pub is_workspace_project: bool,
 }
 

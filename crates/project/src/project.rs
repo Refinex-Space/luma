@@ -26,6 +26,7 @@ pub mod maven;
 pub mod prettier_store;
 pub mod project_search;
 pub mod project_settings;
+pub mod project_view;
 pub mod search;
 pub mod spring;
 pub mod task_inventory;
@@ -2771,6 +2772,9 @@ impl Project {
                 "No worktree for path {project_path:?}"
             ))));
         };
+        if let Err(error) = self.check_entry_write(&project_path, None, cx) {
+            return Task::ready(Err(error));
+        }
         worktree.update(cx, |worktree, cx| {
             worktree.create_entry(project_path.path, is_directory, None, cx)
         })
@@ -2783,6 +2787,40 @@ impl Project {
         new_project_path: ProjectPath,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Entry>>> {
+        if self.is_local()
+            && let Some(source) = self.path_for_entry(entry_id, cx)
+        {
+            if let Err(error) = self.check_entry_write(&new_project_path, Some(&source), cx) {
+                return Task::ready(Err(error));
+            }
+            if let Some(check) =
+                self.check_directory_change(&source, Some(&new_project_path), false, cx)
+            {
+                let origin = self
+                    .entry_for_path(&source, cx)
+                    .map(|entry| (entry.id, entry.inode));
+                return cx.spawn(async move |project, cx| {
+                    let check = check.await?;
+                    project
+                        .update(cx, |project, cx| {
+                            check.validate(project, cx)?;
+                            anyhow::ensure!(
+                                project
+                                    .entry_for_path(&source, cx)
+                                    .map(|entry| (entry.id, entry.inode))
+                                    == origin,
+                                "{}",
+                                i18n::t("The file is no longer available.")
+                            );
+                            project.check_entry_write(&new_project_path, Some(&source), cx)?;
+                            anyhow::Ok(project.worktree_store.update(cx, |store, cx| {
+                                store.copy_entry(entry_id, new_project_path, cx)
+                            }))
+                        })??
+                        .await
+                });
+            }
+        }
         self.worktree_store.update(cx, |worktree_store, cx| {
             worktree_store.copy_entry(entry_id, new_project_path, cx)
         })
@@ -2799,32 +2837,48 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Task<Result<CreatedEntry>> {
         let worktree_store = self.worktree_store.clone();
-        let Some((worktree, old_path, is_dir)) = worktree_store
+        let Some((worktree, old_path, is_dir, inode)) = worktree_store
             .read(cx)
             .worktree_and_entry_for_id(entry_id, cx)
-            .map(|(worktree, entry)| (worktree, entry.path.clone(), entry.is_dir()))
+            .map(|(worktree, entry)| (worktree, entry.path.clone(), entry.is_dir(), entry.inode))
         else {
             return Task::ready(Err(anyhow!(format!("No worktree for entry {entry_id:?}"))));
         };
 
         let worktree_id = worktree.read(cx).id();
+        let source = ProjectPath {
+            worktree_id,
+            path: old_path,
+        };
+        let local_paths = if self.is_local() {
+            let target = match self.checked_rename_target(&source, &new_path, cx) {
+                Ok(path) => path,
+                Err(error) => return Task::ready(Err(error)),
+            };
+            Some((worktree.read(cx).absolutize(&source.path), target))
+        } else {
+            None
+        };
         let is_root_entry = self.entry_is_worktree_root(entry_id, cx);
 
         let lsp_store = self.lsp_store().downgrade();
         cx.spawn(async move |project, cx| {
-            let (old_abs_path, new_abs_path) = {
+            let local = local_paths.is_some();
+            let (old_abs_path, new_abs_path) = if let Some(paths) = local_paths {
+                paths
+            } else {
                 let root_path = worktree.read_with(cx, |this, _| this.abs_path());
                 let new_abs_path = if is_root_entry {
                     root_path
                         .parent()
-                        .unwrap()
+                        .with_context(|| format!("no parent for path {root_path:?}"))?
                         .join(new_path.path.as_std_path())
                 } else {
-                    root_path.join(&new_path.path.as_std_path())
+                    root_path.join(new_path.path.as_std_path())
                 };
-                (root_path.join(old_path.as_std_path()), new_abs_path)
+                (root_path.join(source.path.as_std_path()), new_abs_path)
             };
-            let transaction = LspStore::will_rename_entry(
+            let edits = LspStore::will_rename_entry(
                 lsp_store.clone(),
                 worktree_id,
                 &old_abs_path,
@@ -2834,11 +2888,77 @@ impl Project {
             )
             .await;
 
-            let entry = worktree_store
-                .update(cx, |worktree_store, cx| {
-                    worktree_store.rename_entry(entry_id, new_path.clone(), cx)
-                })
-                .await?;
+            let inspected = if local && is_dir {
+                let check = project.read_with(cx, |project, cx| {
+                    project.check_directory_change(
+                        &source,
+                        (!is_root_entry).then_some(&new_path),
+                        true,
+                        cx,
+                    )
+                })?;
+                if let Some(check) = check {
+                    Some(check.await?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let validate = |project: &Project, cx: &App| {
+                if let Some(check) = &inspected {
+                    check.validate(project, cx)?;
+                }
+                anyhow::ensure!(
+                    project.is_local()
+                        && project.worktree_for_id(worktree_id, cx).as_ref() == Some(&worktree)
+                        && worktree.read(cx).absolutize(&source.path) == old_abs_path
+                        && project.entry_for_path(&source, cx).is_some_and(|entry| {
+                            entry.id == entry_id && entry.inode == inode && entry.is_dir() == is_dir
+                        })
+                        && project.checked_rename_target(&source, &new_path, cx)? == new_abs_path,
+                    "{}",
+                    i18n::t("The file is no longer available.")
+                );
+                anyhow::Ok(())
+            };
+            if local {
+                project.read_with(cx, |project, cx| {
+                    validate(project, cx)?;
+                    edits.validate(project, cx)
+                })??;
+            }
+
+            let transaction = edits.apply(lsp_store.clone(), cx).await;
+            let result = async {
+                if local && !transaction.0.is_empty() {
+                    project.read_with(cx, validate)??;
+                }
+                worktree_store
+                    .update(cx, |worktree_store, cx| {
+                        worktree_store.rename_entry(entry_id, new_path.clone(), cx)
+                    })
+                    .await
+            }
+            .await;
+            let entry = match result {
+                Ok(entry) => entry,
+                Err(error) => {
+                    // The server edits have been removed from normal undo history.
+                    // Reverse just their operations, leaving concurrent user edits intact.
+                    if local {
+                        for (buffer, transaction) in transaction.0 {
+                            buffer.update(cx, |buffer, cx| {
+                                buffer.undo_operations(
+                                    transaction.edit_ids.into_iter().map(|id| (id, 1)).collect(),
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                    return Err(error);
+                }
+            };
 
             project
                 .update(cx, |_, cx| {
@@ -2886,20 +3006,50 @@ impl Project {
         entry_id: ProjectEntryId,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<TrashId>>> {
-        let worktree = self.worktree_for_entry(entry_id, cx)?;
-        cx.emit(Event::DeletedEntry(worktree.read(cx).id(), entry_id));
-        worktree.update(cx, |worktree, cx| worktree.trash_entry(entry_id, cx))
+        self.remove_checked_entry(entry_id, Worktree::trash_entry, cx)
     }
 
-    #[inline]
     pub fn delete_entry(
         &mut self,
         entry_id: ProjectEntryId,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
-        let worktree = self.worktree_for_entry(entry_id, cx)?;
-        cx.emit(Event::DeletedEntry(worktree.read(cx).id(), entry_id));
-        worktree.update(cx, |worktree, cx| worktree.delete_entry(entry_id, cx))
+        self.remove_checked_entry(entry_id, Worktree::delete_entry, cx)
+    }
+
+    fn remove_checked_entry<T: 'static>(
+        &mut self,
+        entry_id: ProjectEntryId,
+        remove: impl FnOnce(
+            &mut Worktree,
+            ProjectEntryId,
+            &mut Context<Worktree>,
+        ) -> Option<Task<Result<T>>>
+        + 'static,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<T>>> {
+        let path = self.path_for_entry(entry_id, cx)?;
+        if let Err(error) = self.check_entry_write(&path, Some(&path), cx) {
+            return Some(Task::ready(Err(error)));
+        }
+        let worktree = self.worktree_for_id(path.worktree_id, cx)?;
+        let apply = move |cx: &mut Context<Self>| {
+            cx.emit(Event::DeletedEntry(path.worktree_id, entry_id));
+            worktree.update(cx, |tree, cx| remove(tree, entry_id, cx))
+        };
+        if let Some(check) = self.check_directory_change(&path, None, true, cx) {
+            Some(cx.spawn(async move |project, cx| {
+                let check = check.await?;
+                project
+                    .update(cx, |project, cx| {
+                        check.validate(project, cx)?;
+                        apply(cx).context(i18n::t("The file is no longer available."))
+                    })??
+                    .await
+            }))
+        } else {
+            apply(cx)
+        }
     }
 
     #[inline]

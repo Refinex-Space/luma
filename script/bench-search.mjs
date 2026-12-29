@@ -24,6 +24,7 @@ const { values, positionals } = parseArgs({
         "symbols-only": { type: "boolean" },
         "index-updates": { type: "boolean" },
         "agent-symbols": { type: "boolean" },
+        "project-views": { type: "boolean" },
         "desktop-only": { type: "boolean" },
         "local-runtime": { type: "boolean" },
         "fresh-executable": { type: "boolean" },
@@ -35,11 +36,12 @@ const jumps = Number(values.jumps);
 if (positionals.length > 1 || (positionals.length && !/^[0-9a-f]{7,40}$/i.test(positionals[0]))
     || (values["platform-root"] !== undefined) !== (values["platform-revision"] !== undefined)
     || (values["platform-root"] !== undefined && (!values["platform-root"] || !/^[0-9a-f]{40}$/.test(values["platform-revision"])))
-    || ["symbols-only", "desktop-only", "index-updates", "agent-symbols"].filter(key => values[key]).length > 1
+    || ["symbols-only", "desktop-only", "index-updates", "agent-symbols", "project-views"].filter(key => values[key]).length > 1
+    || (values["project-views"] && !values.mixed)
     || (values["agent-symbols"] && (!values.mixed || !values["platform-root"]))
     || ((values["local-runtime"] || values["fresh-executable"]) && !values["desktop-only"])
     || ![rounds, jumps].every(n => Number.isInteger(n) && n >= 1 && n <= 20)) {
-    throw new Error("Usage: node script/bench-search.mjs [--release] [--mixed] [--platform-root DIR --platform-revision HASH] [--rounds N] [--jumps N] [--symbols-only | --index-updates | --agent-symbols | --desktop-only [--local-runtime] [--fresh-executable]] [commit-hash]");
+    throw new Error("Usage: node script/bench-search.mjs [--release] [--mixed] [--platform-root DIR --platform-revision HASH] [--rounds N] [--jumps N] [--symbols-only | --index-updates | --agent-symbols | --project-views | --desktop-only [--local-runtime] [--fresh-executable]] [commit-hash]");
 }
 const git = (args, input) => execFileSync("git", args, { cwd, input, maxBuffer: 256 * 1024 * 1024 });
 const revision = git(["rev-parse", "--verify", (positionals[0] ?? "HEAD") + "^{commit}"]).toString().trim();
@@ -68,7 +70,10 @@ if (platform) {
 const fixture = sources.flatMap(source => source.files);
 
 function compile() {
-    const packages = values["index-updates"] ? ["project"] : values["agent-symbols"] ? ["agent_ui"] : ["file_finder", "search"];
+    const packages = values["project-views"] ? ["project_panel"]
+        : values["index-updates"] ? ["project"]
+        : values["agent-symbols"] ? ["agent_ui"]
+        : ["file_finder", "search"];
     const args = ["test", "--locked", ...packages.flatMap(name => ["-p", name]), "--lib", "--no-run", "--message-format=json-render-diagnostics"];
     if (values.release) args.push("--release");
     const result = spawnSync("cargo", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], maxBuffer: 128 * 1024 * 1024 });
@@ -156,6 +161,9 @@ async function run(binary, name, scratch, root, cache, group) {
         if (/^STAGE init_ms/.test(line)) stage = "scan";
         if (/^SYMBOL scan=/.test(line)) stage = "workspace";
         if (/^STAGE window_ms/.test(line)) stage = "index";
+        if (/^SYMBOL views_ready_ms/.test(line)) stage = "switching";
+        if (/^SYMBOL view_update_ms/.test(line)) stage = "updating";
+        if (/^SYMBOL view_open_ms/.test(line)) stage = "opened";
         if (/^SYMBOL first_segment_ms/.test(line)) stage = "publishing";
         if (/^STAGE ready_ms/.test(line)) stage = "queries";
         if (/^SYMBOL jump_ms/.test(line)) {
@@ -224,6 +232,10 @@ try {
         for (let round = 0; round < rounds; round++) {
             const cache = join(scratch, "symbols-" + round);
             mkdirSync(cache);
+            if (values["project-views"]) {
+                await run(binaries.project_panel, "benchmark_project_views", scratch, root, cache, "project-views");
+                continue;
+            }
             if (values["index-updates"]) {
                 await run(binaries.project, "benchmark_incremental_symbol_index", scratch, root, cache, "updates");
                 continue;
@@ -235,7 +247,7 @@ try {
             await run(binaries.file_finder, "benchmark_workspace_symbols", scratch, root, cache, "cold");
             await run(binaries.file_finder, "benchmark_workspace_symbols", scratch, root, cache, "warm");
         }
-        if (!values["symbols-only"] && !values["index-updates"] && !values["agent-symbols"]) {
+        if (!values["symbols-only"] && !values["index-updates"] && !values["agent-symbols"] && !values["project-views"]) {
             for (let round = 0; round < 3; round++) {
                 await run(binaries.search, "benchmark_luma_find_replace", scratch, root, "", "replace");
             }

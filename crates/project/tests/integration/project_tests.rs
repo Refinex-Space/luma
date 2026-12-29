@@ -24934,3 +24934,240 @@ fn lsp_edit(start: (u32, u32), end: (u32, u32), new_text: &str) -> lsp::TextEdit
         new_text: String::from(new_text),
     }
 }
+
+#[gpui::test]
+#[ignore = "requires the offline Spring Guides reactor, classpath capture, local Maven artifacts and JDK 8"]
+async fn test_project_view_imported_spring_reactor(cx: &mut TestAppContext) {
+    check_imported_project_view(Some(0), cx)
+        .await
+        .expect("imported project view");
+}
+
+#[gpui::test]
+#[ignore = "requires the offline Spring Guides reactor, classpath capture, local Maven artifacts and JDK 8"]
+async fn test_project_view_imported_spring_reactor_with_deferred_sources(cx: &mut TestAppContext) {
+    check_imported_project_view(None, cx)
+        .await
+        .expect("deferred project view");
+}
+
+#[gpui::test]
+#[ignore = "requires the offline Spring Guides reactor, classpath capture, local Maven artifacts and JDK 8"]
+async fn test_project_view_imported_spring_reactor_with_deferred_source_roots(
+    cx: &mut TestAppContext,
+) {
+    check_imported_project_view(Some(3), cx)
+        .await
+        .expect("deferred source roots");
+}
+
+#[gpui::test]
+#[ignore = "requires the offline Spring Guides reactor, classpath capture, local Maven artifacts and JDK 8"]
+async fn test_project_view_imported_spring_reactor_with_deferred_module(cx: &mut TestAppContext) {
+    check_imported_project_view(Some(1), cx)
+        .await
+        .expect("deferred module");
+}
+
+async fn check_imported_project_view(depth: Option<u32>, cx: &mut TestAppContext) -> Result<()> {
+    use project::{
+        java_project::JavaImportStatus,
+        project_view::{Key, ModuleKind, PackageScan, ProjectViewInput, View},
+        spring::fixture::{APPLICATION, PROPERTIES, SERVICE, recorded_jdt, selected_path},
+        trusted_worktrees::{PathTrust, TrustedWorktrees},
+    };
+
+    cx.executor().allow_parking();
+    let fixture = selected_path("LUMA_TEST_SPRING_ROOT")?;
+    let sdk = selected_path("JAVA_8_HOME")?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?.join("complete");
+    let fs = RealFs::new(None, cx.executor());
+    fs::copy_recursive(fs.as_ref(), &fixture, &root, Default::default()).await?;
+    cx.update(|cx| {
+        let mut settings = SettingsStore::test(cx);
+        let mut user = json!({"maven":{"auto_import":false,"offline":true}});
+        if let Some(depth) = depth {
+            user["file_scan_depth"] = json!(depth);
+        }
+        settings
+            .set_user_settings(&user.to_string(), cx)
+            .expect("offline");
+        cx.set_global(settings);
+        project::trusted_worktrees::init(Default::default(), cx);
+    });
+    let project = Project::test_with_worktree_trust(fs, [root.as_path()], cx).await;
+    let (tree, store, trust) = project.read_with(cx, |project, cx| {
+        let tree = project.visible_worktrees(cx).next().expect("root");
+        (
+            tree.read(cx).id(),
+            project.worktree_store(),
+            TrustedWorktrees::try_get_global(cx).expect("trust"),
+        )
+    });
+    trust.update(cx, |trust, cx| {
+        trust.trust(
+            &store,
+            [PathTrust::Worktree(tree)].into_iter().collect(),
+            cx,
+        );
+    });
+    let _peer = cx.update(|cx| recorded_jdt(&root, &fixture, &sdk, &project, tree, cx))?;
+    for _ in 0..100 {
+        if project.read_with(cx, |project, _| {
+            project
+                .java_project(tree)
+                .is_some_and(|state| state.status() == &JavaImportStatus::Ready)
+        }) {
+            break;
+        }
+        cx.executor().timer(Duration::from_millis(100)).await;
+    }
+    let mut scan = PackageScan::default();
+    let mut batches = 0;
+    let (input, view) = loop {
+        let input = project.read_with(cx, |project, cx| {
+            assert_eq!(
+                project.java_project(tree).expect("JDT import").status(),
+                &JavaImportStatus::Ready
+            );
+            Arc::new(ProjectViewInput::capture(project, tree, cx).expect("trusted worktree"))
+        });
+        let view = project
+            .read_with(cx, |project, cx| input.load(project, cx))
+            .await
+            .expect("view");
+        let next = project.read_with(cx, |project, cx| {
+            input.expand_package_sources(project, &mut scan, cx)
+        });
+        let Some(next) = next else {
+            assert!(!input.has_deferred_packages());
+            break (input, view);
+        };
+        batches += 1;
+        assert!(batches <= 8, "unexpected repeated discovery");
+        next.await;
+        cx.run_until_parked();
+    };
+    assert_eq!(batches > 0, depth != Some(0));
+    let modules = view.tree(View::Modules);
+    let packages = view.tree(View::Packages);
+    assert_eq!(
+        modules
+            .nodes()
+            .filter(|node| matches!(node.key, Key::Module(_, ModuleKind::Maven)))
+            .count(),
+        2
+    );
+    assert!(modules.nodes().any(|node| matches!(&node.key, Key::Library(_, _, library) if library.name.starts_with("spring-core-"))));
+    for (file, module, test) in [
+        (APPLICATION, "application", false),
+        (SERVICE, "library", false),
+        (
+            "application/src/test/java/com/example/multimodule/application/DemoApplicationTest.java",
+            "application",
+            true,
+        ),
+        (
+            "library/src/test/java/com/example/multimodule/service/MyServiceTest.java",
+            "library",
+            true,
+        ),
+    ] {
+        let path = RelPath::from_unix_str(file)?;
+        let id = project.read_with(cx, |project, cx| {
+            let handle = project.worktree_for_id(tree, cx).expect("root");
+            let entry = handle
+                .read(cx)
+                .entry_for_path(path)
+                .unwrap_or_else(|| panic!("Missing worktree entry {file}"));
+            assert!(
+                input.is_current(project, cx),
+                "Snapshot retired before opening {file}"
+            );
+            assert!(
+                !entry.is_ignored && !entry.is_private && !entry.is_hidden,
+                "Hidden source {file}"
+            );
+            input
+                .current_entry(path, project, cx)
+                .unwrap_or_else(|| panic!("Source unavailable: {file}"))
+                .id
+        });
+        let key = Key::Entry(id);
+        assert!(
+            modules.position(&key).is_some(),
+            "Missing module entry {file}"
+        );
+        let node = packages
+            .position(&key)
+            .and_then(|index| packages.get(index))
+            .unwrap_or_else(|| panic!("Missing package entry {file}"));
+        assert_eq!(
+            node.module.as_deref(),
+            Some(RelPath::from_unix_str(module)?)
+        );
+        let source = node.source.as_deref().expect("owned source");
+        assert_eq!(source.test, test);
+        let package = node
+            .parent
+            .and_then(|index| packages.get(index))
+            .expect("package");
+        let expected = if module == "library" {
+            "com.example.multimodule.service"
+        } else {
+            "com.example.multimodule.application"
+        };
+        assert_eq!(package.title.as_ref(), expected);
+    }
+    // Package discovery must not turn into recursive scanning of sibling
+    // resource folders. Open that folder through the regular module action.
+    let expanded;
+    let (modules, packages) = if depth.is_some_and(|depth| (1..=3).contains(&depth)) {
+        let resources = rel_path("application/src/main/resources");
+        let node = modules
+            .nodes()
+            .find(|node| node.path.as_deref() == Some(resources))
+            .expect("resource root");
+        assert!(node.unloaded, "package view expanded resources");
+        let id = project.read_with(cx, |project, cx| {
+            input
+                .current_entry(resources, project, cx)
+                .expect("resource directory")
+                .id
+        });
+        project
+            .update(cx, |project, cx| project.expand_entry(tree, id, cx))
+            .expect("expand resources")
+            .await?;
+        cx.run_until_parked();
+        let next = project.read_with(cx, |project, cx| {
+            assert!(!input.is_current(project, cx));
+            Arc::new(ProjectViewInput::capture(project, tree, cx).expect("expanded tree"))
+        });
+        expanded = project
+            .read_with(cx, |project, cx| next.load(project, cx))
+            .await
+            .expect("updated view");
+        (expanded.tree(View::Modules), expanded.tree(View::Packages))
+    } else {
+        (modules, packages)
+    };
+    assert!(
+        modules
+            .nodes()
+            .any(|node| node.path.as_deref() == Some(rel_path(PROPERTIES)))
+    );
+    assert!(
+        !packages
+            .nodes()
+            .any(|node| node.path.as_deref() == Some(rel_path(PROPERTIES)))
+    );
+    assert!(!modules.nodes().any(|node| {
+        node.path
+            .as_deref()
+            .is_some_and(|path| path.extension() == Some("class"))
+    }));
+    assert!(project.read_with(cx, |project, cx| project.opened_buffers(cx).is_empty()));
+    Ok(())
+}

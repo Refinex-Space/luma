@@ -12539,7 +12539,7 @@ impl LspStore {
         let new_abs_path =
             new_worktree.read_with(&cx, |worktree, _| worktree.absolutize(&new_path));
 
-        let _transaction = Self::will_rename_entry(
+        let edits = Self::will_rename_entry(
             this.downgrade(),
             old_worktree_id,
             &old_abs_path,
@@ -12548,6 +12548,7 @@ impl LspStore {
             cx.clone(),
         )
         .await;
+        edits.apply(this.downgrade(), &mut cx).await;
         let response = WorktreeStore::handle_rename_project_entry(
             worktree_store,
             envelope.payload,
@@ -13141,7 +13142,7 @@ impl LspStore {
         new_path: &Path,
         is_dir: bool,
         cx: AsyncApp,
-    ) -> Task<ProjectTransaction> {
+    ) -> Task<RenameEdits> {
         let old_uri = lsp::Uri::from_file_path(old_path)
             .ok()
             .map(|uri| uri.to_string());
@@ -13150,6 +13151,7 @@ impl LspStore {
             .map(|uri| uri.to_string());
         cx.spawn(async move |cx| {
             let mut tasks = vec![];
+            let mut pending = RenameEdits::default();
             this.update(cx, |this, cx| {
                 let local_store = this.as_local()?;
                 let old_uri = old_uri?;
@@ -13172,11 +13174,11 @@ impl LspStore {
                         .global_lsp_settings
                         .get_request_timeout();
 
-                    let apply_edit = cx.spawn({
+                    let request = cx.spawn({
                         let old_uri = old_uri.clone();
                         let new_uri = new_uri.clone();
                         let language_server = language_server.clone();
-                        async move |this, cx| {
+                        async move |_, _| {
                             let edit = language_server
                                 .request::<WillRenameFiles>(
                                     RenameFilesParams {
@@ -13190,34 +13192,38 @@ impl LspStore {
                                 .log_err()
                                 .flatten()?;
 
-                            LocalLspStore::deserialize_workspace_edit(
-                                this.upgrade()?,
-                                edit,
-                                false,
-                                language_server.clone(),
-                                cx,
-                            )
-                            .await
-                            .ok()
+                            Some((language_server, edit))
                         }
                     });
-                    tasks.push(apply_edit);
+                    tasks.push(request);
+                }
+                if !tasks.is_empty() {
+                    // Unversioned replies refer to the state at request time. Only
+                    // targets named in a reply will be checked against this map.
+                    for tree in this.worktree_store.read(cx).visible_worktrees(cx) {
+                        let tree = tree.read(cx);
+                        pending.trees.insert(tree.id(), tree.snapshot());
+                    }
+                    for handle in this.buffer_store.read(cx).buffers() {
+                        let buffer = handle.read(cx);
+                        if let Some(file) = buffer.file() {
+                            pending.opened.insert(
+                                ProjectPath::from_file(file.as_ref(), cx),
+                                (buffer.remote_id(), buffer.version()),
+                            );
+                        }
+                    }
                 }
                 Some(())
             })
             .ok()
             .flatten();
-            let mut merged_transaction = ProjectTransaction::default();
             for task in tasks {
-                // Await on tasks sequentially so that the order of application of edits is deterministic
-                // (at least with regards to the order of registration of language servers)
-                if let Some(transaction) = task.await {
-                    for (buffer, buffer_transaction) in transaction.0 {
-                        merged_transaction.0.insert(buffer, buffer_transaction);
-                    }
+                if let Some(response) = task.await {
+                    pending.responses.push(response);
                 }
             }
-            merged_transaction
+            pending
         })
     }
 
@@ -17686,6 +17692,118 @@ pub enum LanguageServerToQuery {
 enum LanguageServerQueryOutcome<T> {
     Query(Arc<LanguageServer>),
     Respond(T),
+}
+
+#[derive(Default)]
+pub(super) struct RenameEdits {
+    responses: Vec<(Arc<LanguageServer>, lsp::WorkspaceEdit)>,
+    opened: HashMap<ProjectPath, (BufferId, Global)>,
+    trees: HashMap<WorktreeId, worktree::Snapshot>,
+}
+
+impl RenameEdits {
+    pub(super) fn validate(&self, project: &Project, cx: &App) -> Result<()> {
+        let unavailable = i18n::t("The file is no longer available.");
+        let check = |uri: &Uri, may_create: bool| -> Result<()> {
+            let absolute = uri.to_file_path().ok().context(unavailable)?;
+            let path = project
+                .find_project_path(&absolute, cx)
+                .context(unavailable)?;
+            let current = project.get_open_buffer(&path, cx).map(|handle| {
+                let buffer = handle.read(cx);
+                (buffer.remote_id(), buffer.version())
+            });
+            anyhow::ensure!(current.as_ref() == self.opened.get(&path), "{unavailable}");
+            // An unopened document has no buffer version. Keep the immutable
+            // request snapshot and compare only entries used by this reply.
+            let snapshot = self.trees.get(&path.worktree_id).context(unavailable)?;
+            let previous = snapshot.entry_for_path(&path.path);
+            anyhow::ensure!(
+                snapshot.abs_path().join(path.path.as_std_path()) == absolute
+                    && previous == project.entry_for_path(&path, cx)
+                    && (previous.is_some() || current.is_some() || may_create),
+                "{unavailable}"
+            );
+            project.check_entry_write(&path, None, cx)
+        };
+        for (server, edit) in &self.responses {
+            anyhow::ensure!(
+                project
+                    .lsp_store()
+                    .read(cx)
+                    .language_server_for_id(server.server_id())
+                    .is_some_and(|current| Arc::ptr_eq(server, &current)),
+                "{unavailable}"
+            );
+            match &edit.document_changes {
+                Some(lsp::DocumentChanges::Edits(edits)) => {
+                    for edit in edits {
+                        check(&edit.text_document.uri, false)?;
+                    }
+                }
+                Some(lsp::DocumentChanges::Operations(operations)) => {
+                    use lsp::{DocumentChangeOperation::*, ResourceOp::*};
+                    let mut created = HashSet::default();
+                    for operation in operations {
+                        match operation {
+                            Edit(edit) => check(
+                                &edit.text_document.uri,
+                                created.contains(&edit.text_document.uri),
+                            )?,
+                            Op(Create(create)) => {
+                                check(&create.uri, true)?;
+                                created.insert(&create.uri);
+                            }
+                            Op(Delete(delete)) => check(&delete.uri, false)?,
+                            Op(Rename(rename)) => {
+                                check(&rename.old_uri, false)?;
+                                check(&rename.new_uri, true)?;
+                                created.insert(&rename.new_uri);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for (uri, _) in edit.changes.iter().flatten() {
+                        check(uri, false)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn apply(
+        self,
+        store: WeakEntity<LspStore>,
+        cx: &mut AsyncApp,
+    ) -> ProjectTransaction {
+        let mut merged = ProjectTransaction::default();
+        let Some(store) = store.upgrade() else {
+            return merged;
+        };
+        // Apply in registration order only after every response has arrived.
+        // Deserialization itself can edit buffers and clear their redo history.
+        for (server, edit) in self.responses {
+            let Ok(transaction) =
+                LocalLspStore::deserialize_workspace_edit(store.clone(), edit, false, server, cx)
+                    .await
+            else {
+                log::warn!("Could not apply a language server's file rename edit");
+                continue;
+            };
+            for (buffer, transaction) in transaction.0 {
+                merged
+                    .0
+                    .entry(buffer)
+                    .and_modify(|previous| {
+                        previous.edit_ids.extend_from_slice(&transaction.edit_ids);
+                    })
+                    .or_insert(transaction);
+            }
+        }
+        merged
+    }
 }
 
 #[derive(Default)]

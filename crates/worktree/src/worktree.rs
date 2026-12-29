@@ -140,6 +140,8 @@ impl fmt::Debug for LoadedBinaryFile {
 
 pub struct LocalWorktree {
     snapshot: LocalSnapshot,
+    entry_revision: u64,
+    last_entry_updates: Option<UpdatedEntriesSet>,
     scan_requests_tx: async_channel::Sender<ScanRequest>,
     path_prefixes_to_scan_tx: async_channel::Sender<PathPrefixScanRequest>,
     is_scanning: (watch::Sender<bool>, watch::Receiver<bool>),
@@ -609,6 +611,8 @@ impl Worktree {
             let (scan_requests_tx, scan_requests_rx) = async_channel::unbounded();
             let (path_prefixes_to_scan_tx, path_prefixes_to_scan_rx) = async_channel::unbounded();
             let mut worktree = LocalWorktree {
+                entry_revision: 0,
+                last_entry_updates: None,
                 share_private_files,
                 next_entry_id,
                 snapshot,
@@ -1505,6 +1509,16 @@ impl LocalWorktree {
                 != new_snapshot.root_repo_source_common_dir;
         let old_root_repo_common_dir =
             root_repo_metadata_changed.then(|| self.snapshot.root_repo_common_dir.clone());
+        if !entry_changes.is_empty() {
+            self.entry_revision += 1;
+            // Retain only a small batch of in-place changes. Keeping the
+            // initial scan or the previous tree would pin entire directories.
+            self.last_entry_updates = (entry_changes.len() <= 64
+                && entry_changes
+                    .iter()
+                    .all(|(_, _, change)| *change == PathChange::Updated))
+            .then(|| entry_changes.clone());
+        }
         self.snapshot = new_snapshot;
 
         if let Some(share) = self.update_observer.as_mut() {
@@ -1678,6 +1692,21 @@ impl LocalWorktree {
             rx.await?;
             Ok(())
         }
+    }
+
+    /// Each published set of entry changes advances this number, even
+    /// when several sets belong to a single scan.
+    pub fn entry_revision(&self) -> u64 {
+        self.entry_revision
+    }
+
+    /// The complete update is only available to observers of the immediately
+    /// preceding revision. Missing or structural changes require a new snapshot.
+    pub fn entry_updates_since(&self, revision: u64) -> Option<&UpdatedEntriesSet> {
+        if revision.checked_add(1)? != self.entry_revision {
+            return None;
+        }
+        self.last_entry_updates.as_ref()
     }
 
     pub fn snapshot(&self) -> LocalSnapshot {
@@ -2043,58 +2072,49 @@ impl LocalWorktree {
         paths: Vec<Arc<Path>>,
         cx: &Context<Worktree>,
     ) -> Task<Result<Vec<ProjectEntryId>>> {
-        let target_directory = self.absolutize(&target_directory);
-        let worktree_path = self.abs_path().clone();
         let fs = self.fs.clone();
-        let paths = paths
-            .into_iter()
-            .filter_map(|source| {
-                let file_name = source.file_name()?;
-                let mut target = target_directory.clone();
-                target.push(file_name);
-
-                // Do not allow copying the same file to itself.
-                if source.as_ref() != target.as_path() {
-                    Some((source, target))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-
-        let paths_to_refresh = paths
-            .iter()
-            .filter_map(|(_, target)| {
-                RelPath::new(
-                    target.strip_prefix(&worktree_path).ok()?,
-                    PathStyle::local(),
-                )
-                .ok()
-                .map(|path| path.into_arc())
-            })
-            .collect::<Vec<_>>();
+        let mut transfers = Vec::with_capacity(paths.len());
+        let mut paths_to_refresh = Vec::with_capacity(paths.len());
+        for source in paths {
+            let Some(name) = source.file_name() else {
+                return Task::ready(Err(anyhow::anyhow!("Missing file name")));
+            };
+            let relative = match RelPath::new(Path::new(name), PathStyle::local()) {
+                Ok(name) => target_directory.join(&name),
+                Err(error) => return Task::ready(Err(error)),
+            };
+            let target = self.absolutize(&relative);
+            if source.as_ref() == target.as_path() {
+                continue;
+            }
+            // Only an existing entry can have been offered for replacement.
+            // Do not promote a concurrent creation to an approved overwrite.
+            let overwrite = self.entry_for_path(&relative).is_some();
+            paths_to_refresh.push(relative.into());
+            transfers.push((source, target, overwrite));
+        }
 
         cx.spawn(async move |this, cx| {
-            cx.background_spawn(async move {
-                for (source, target) in paths {
-                    copy_recursive(
-                        fs.as_ref(),
-                        &source,
-                        &target,
-                        fs::CopyOptions {
-                            overwrite: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .with_context(|| {
-                        format!("Failed to copy file from {source:?} to {target:?}")
-                    })?;
-                }
-                anyhow::Ok(())
-            })
-            .await
-            .log_err();
+            let copied = cx
+                .background_spawn(async move {
+                    for (source, target, overwrite) in transfers {
+                        copy_recursive(
+                            fs.as_ref(),
+                            &source,
+                            &target,
+                            fs::CopyOptions {
+                                overwrite,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .with_context(|| {
+                            format!("Failed to copy file from {source:?} to {target:?}")
+                        })?;
+                    }
+                    anyhow::Ok(())
+                })
+                .await;
             let mut refresh = cx.read_entity(
                 &this.upgrade().with_context(|| "Dropped worktree")?,
                 |this, _| {
@@ -2110,8 +2130,8 @@ impl LocalWorktree {
                 refresh.next().await;
                 anyhow::Ok(())
             })
-            .await
-            .log_err();
+            .await?;
+            copied?;
 
             let this = this.upgrade().with_context(|| "Dropped worktree")?;
             Ok(cx.read_entity(&this, |this, _| {

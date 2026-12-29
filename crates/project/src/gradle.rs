@@ -544,6 +544,18 @@ impl Project {
             .collect()
     }
 
+    /// An inactive import can still identify boundaries for the project tree.
+    /// Only `gradle_is_current` can authorize using its module or source data.
+    pub(crate) fn retained_gradle_projects(
+        &self,
+        tree: WorktreeId,
+    ) -> impl Iterator<Item = &Arc<GradleProject>> {
+        self.gradle
+            .projects
+            .values()
+            .filter(move |model| model.tree == tree)
+    }
+
     pub fn gradle_project_for_path(&self, path: &Path) -> Option<&Arc<GradleProject>> {
         path.ancestors()
             .find_map(|path| self.gradle.projects.get(path))
