@@ -2660,6 +2660,7 @@ dependencies = [
  "lsp",
  "menu",
  "picker",
+ "picker_preview",
  "project",
  "proto",
  "serde_json",

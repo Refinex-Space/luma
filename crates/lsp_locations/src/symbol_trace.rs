@@ -15,7 +15,7 @@ use workspace::{Toast, Workspace, notifications::NotificationId};
 
 type Cursor = (Entity<Buffer>, Anchor);
 
-fn cursor(editor: &Editor, cx: &App) -> Option<Cursor> {
+pub(super) fn cursor(editor: &Editor, cx: &App) -> Option<Cursor> {
     editor
         .buffer()
         .read(cx)
@@ -130,7 +130,35 @@ fn open(
                         editor,
                         None,
                     );
-                    delegate.trace = Some(Trace::new(trace, labels, source, &project, cx));
+                    let trace = Trace::new(trace, labels, source, &project, cx);
+                    delegate.navigation = project::navigation::NavigationQuery::capture(
+                        &project,
+                        &trace.source.0,
+                        cx,
+                    )
+                    .and_then(|query| query.resolve(locations, cx))
+                    .map(|positions| {
+                        let positions = if trace.results.gaps().is_empty() {
+                            positions
+                        } else {
+                            let reason = trace
+                                .results
+                                .gaps()
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            positions.with_incomplete_reason(reason.into())
+                        };
+                        let proof = trace.results.clone();
+                        let owner = project.downgrade();
+                        positions.with_guard(move |cx| {
+                            owner
+                                .upgrade()
+                                .is_some_and(|project| proof.current(&project, cx))
+                        })
+                    });
+                    delegate.trace = Some(trace);
                     LspLocationsPicker::with_delegate(delegate, window, cx)
                 });
             })
@@ -233,8 +261,7 @@ impl Trace {
         };
         let trace = self.results.clone();
         let source = self.source.clone();
-        let buffer = item.buffer.clone();
-        let range = item.range.clone();
+        let location = item.location();
         // Recheck after modal dismissal. A deferred ordinary navigation could
         // otherwise resolve the old offsets against a changed document.
         window.defer(cx, move |window, cx| {
@@ -254,15 +281,7 @@ impl Trace {
                     );
                     return;
                 }
-                let document = buffer.read(cx);
-                let range =
-                    document.offset_to_point(range.start)..document.offset_to_point(range.end);
-                let pane = split.then(|| workspace.adjacent_pane(window, cx));
-                let target = workspace
-                    .open_project_item::<Editor>(pane, buffer, true, true, true, false, window, cx);
-                target.update(cx, |editor, cx| {
-                    editor.go_to_singleton_buffer_range(range, window, cx)
-                });
+                editor::semantic_results::open(workspace, location, split, window, cx);
             });
         });
     }
@@ -270,15 +289,18 @@ impl Trace {
 
 impl LspLocationsDelegate {
     pub(super) fn trace_current(&self, cx: &App) -> bool {
-        self.trace.as_ref().is_none_or(|trace| {
-            trace.results.current(&self.project, cx)
-                && self
-                    .editor
-                    .upgrade()
-                    .and_then(|editor| cursor(editor.read(cx), cx))
-                    .as_ref()
-                    == Some(&trace.source)
-        })
+        self.navigation
+            .as_ref()
+            .is_none_or(|results| results.current(cx))
+            && self.trace.as_ref().is_none_or(|trace| {
+                trace.results.current(&self.project, cx)
+                    && self
+                        .editor
+                        .upgrade()
+                        .and_then(|editor| cursor(editor.read(cx), cx))
+                        .as_ref()
+                        == Some(&trace.source)
+            })
     }
 }
 

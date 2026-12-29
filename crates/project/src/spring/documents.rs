@@ -1,4 +1,5 @@
 use super::*;
+use crate::navigation::{NavigationQuery, NavigationReply};
 use gpui::{Entity, WeakEntity};
 use language::{Buffer, BufferEvent, BufferId, LocalFile as _};
 use lsp::{Uri, notification};
@@ -906,102 +907,150 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Task<Result<Location>> {
         let index = index.clone();
-        let fs = self.fs().clone();
         cx.spawn(async move |project, cx| {
-            let current = |project: &Project, cx: &mut App| -> Result<(ProjectPath, Arc<Path>)> {
-                let slot = project.spring_project(tree).context("No Spring project")?;
-                if let Some(current) = &configuration {
-                    ensure!(
-                        slot.configuration_generation() == current.generation
-                            && slot
-                                .configuration
-                                .index
-                                .as_ref()
-                                .is_some_and(|index| Arc::ptr_eq(current, index)),
-                        "Spring configuration changed"
-                    );
-                }
-                // This route is also used by definitions in clean Java files.
-                // A dirty, unrelated properties buffer must not block them. The
-                // selected target's saved state is checked after it opens.
+            let buffer = Self::verified_spring_buffer(
+                &project,
+                tree,
+                revision,
+                &index,
+                &location.path,
+                configuration.as_ref(),
+                cx,
+            )
+            .await?;
+            let range = buffer
+                .read_with(cx, |buffer, _| checked_range(buffer, location.range))
+                .context("Invalid Spring location")?;
+            Ok(Location { buffer, range })
+        })
+    }
+
+    async fn verified_spring_buffer(
+        project: &WeakEntity<Self>,
+        tree: WorktreeId,
+        revision: u64,
+        index: &Arc<BeanIndex>,
+        target_path: &Path,
+        configuration: Option<&Arc<configuration::ConfigurationIndex>>,
+        cx: &mut gpui::AsyncApp,
+    ) -> Result<Entity<Buffer>> {
+        let fs = project.read_with(cx, |project, _| project.fs().clone())?;
+        let current = |project: &Project, cx: &mut App| -> Result<(ProjectPath, Arc<Path>)> {
+            let slot = project.spring_project(tree).context("No Spring project")?;
+            if let Some(current) = configuration {
                 ensure!(
-                    slot.serving()
-                        && matches!(slot.status, SpringStatus::Ready | SpringStatus::Incomplete)
-                        && slot.revision == revision
+                    slot.configuration_generation() == current.generation
                         && slot
+                            .configuration
                             .index
                             .as_ref()
-                            .is_some_and(|active| Arc::ptr_eq(active, &index)),
-                    "Spring index changed"
+                            .is_some_and(|index| Arc::ptr_eq(current, index)),
+                    "Spring configuration changed"
                 );
-                project.require_spring_access(slot.jdt, cx)?;
-                let tree_handle = project
-                    .worktree_for_id(tree, cx)
-                    .context("Spring worktree closed")?;
-                let target = tree_handle.read(cx);
-                let path: Arc<util::rel_path::RelPath> = util::rel_path::RelPath::new(
-                    location.path.strip_prefix(target.abs_path().as_ref())?,
-                    target.path_style(),
-                )?
-                .into();
-                ensure!(
-                    target.is_visible()
-                        && target.is_local()
-                        && slot.supports_document(&location.path)
-                        && (language_id(&location.path).is_some()
-                            || configuration.is_some()
-                                && location
-                                    .path
-                                    .extension()
-                                    .is_some_and(|ext| ext == "properties" || ext == "json"))
-                        && graph::visible_source(
-                            &target.snapshot(),
-                            source_settings(tree, cx),
-                            &target.abs_path(),
-                            &location.path
-                        ),
-                    "Invalid Spring navigation target"
-                );
-                Ok((
-                    ProjectPath {
-                        worktree_id: tree,
-                        path,
-                    },
-                    target.abs_path(),
-                ))
-            };
-            let (path, root) = project.update(cx, |project, cx| current(project, cx))??;
-            let canonical = fs.canonicalize(&location.path).await?;
+            }
+            // This route is also used by definitions in clean Java files.
+            // A dirty, unrelated properties buffer must not block them. The
+            // selected target's saved state is checked after it opens.
             ensure!(
-                canonical.strip_prefix(fs.canonicalize(&root).await?)?
-                    == location.path.strip_prefix(root.as_ref())?,
-                "External Spring target"
+                slot.serving()
+                    && matches!(slot.status, SpringStatus::Ready | SpringStatus::Incomplete)
+                    && slot.revision == revision
+                    && slot
+                        .index
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, index)),
+                "Spring index changed"
             );
-            let buffer = project
-                .update(cx, |project, cx| {
-                    ensure!(
-                        current(project, cx)? == (path.clone(), root.clone()),
-                        "Spring project changed"
-                    );
-                    Ok::<_, anyhow::Error>(project.open_buffer(path.clone(), cx))
-                })??
-                .await?;
-            project.update(cx, |project, cx| {
-                current(project, cx)?;
-                let text = buffer.read(cx);
+            project.require_spring_access(slot.jdt, cx)?;
+            let tree_handle = project
+                .worktree_for_id(tree, cx)
+                .context("Spring worktree closed")?;
+            let target = tree_handle.read(cx);
+            let path: Arc<util::rel_path::RelPath> = util::rel_path::RelPath::new(
+                target_path.strip_prefix(target.abs_path().as_ref())?,
+                target.path_style(),
+            )?
+            .into();
+            ensure!(
+                target.is_visible()
+                    && target.is_local()
+                    && path.ancestors().all(|ancestor| {
+                        let settings = WorktreeSettings::get(
+                            Some(SettingsLocation {
+                                worktree_id: tree,
+                                path: ancestor,
+                            }),
+                            cx,
+                        );
+                        !settings.is_path_hidden(&path)
+                            && !settings.is_path_private(&path)
+                            && !settings.is_path_excluded(&path)
+                    })
+                    && slot.supports_document(target_path)
+                    && (language_id(target_path).is_some()
+                        || configuration.is_some()
+                            && target_path
+                                .extension()
+                                .is_some_and(|ext| ext == "properties" || ext == "json"))
+                    && graph::visible_source(
+                        &target.snapshot(),
+                        source_settings(tree, cx),
+                        &target.abs_path(),
+                        target_path
+                    ),
+                "Invalid Spring navigation target"
+            );
+            Ok((
+                ProjectPath {
+                    worktree_id: tree,
+                    path,
+                },
+                target.abs_path(),
+            ))
+        };
+        let (path, root) = project.update(cx, |project, cx| current(project, cx))??;
+        let canonical = fs.canonicalize(target_path).await?;
+        ensure!(
+            canonical.strip_prefix(fs.canonicalize(&root).await?)?
+                == target_path.strip_prefix(root.as_ref())?,
+            "External Spring target"
+        );
+        let buffer = project
+            .update(cx, |project, cx| {
                 ensure!(
-                    text.file()
-                        .and_then(|file| file.as_local())
-                        .is_some_and(|file| file.abs_path(cx) == location.path)
-                        && text.file().is_some_and(|file| !file.is_private())
-                        && !text.is_dirty(),
-                    "Spring location has unsaved changes"
+                    current(project, cx)? == (path.clone(), root.clone()),
+                    "Spring project changed"
                 );
-                let range =
-                    checked_range(text, location.range).context("Invalid Spring location")?;
-                Ok(Location { buffer, range })
-            })?
-        })
+                Ok::<_, anyhow::Error>(project.open_buffer(path.clone(), cx))
+            })??
+            .await?;
+        project.update(cx, |project, cx| {
+            current(project, cx)?;
+            let text = buffer.read(cx);
+            ensure!(
+                text.file()
+                    .and_then(|file| file.as_local())
+                    .is_some_and(|file| file.abs_path(cx) == target_path)
+                    && text.file().is_some_and(|file| !file.is_private())
+                    && !text.is_dirty(),
+                "Spring location has unsaved changes"
+            );
+            Ok(buffer)
+        })?
+    }
+
+    pub(crate) fn checked_spring_definitions(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: PointUtf16,
+        query: NavigationQuery,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<NavigationReply>> {
+        if self.spring.slots.is_empty() {
+            return None;
+        }
+        let source = Query::new(self, buffer, position, cx)?;
+        Some(cx.spawn(async move |project, cx| source.definitions(project, Some(query), cx).await))
     }
 
     pub(crate) fn spring_definitions(
@@ -1013,151 +1062,735 @@ impl Project {
         if self.spring.slots.is_empty() {
             return None;
         }
-        let query = Query::new(self, buffer, position, cx)?;
-        Some(cx.spawn(async move |project, cx| {
-            let Some(server) = project
-                .update(cx, |project, cx| query.prepare(project, cx))
-                .ok()
-                .flatten()
-            else {
-                return vec![];
-            };
-            let task = project
-                .update(cx, |project, cx| {
-                    let slot = query.current(project, cx)?;
-                    if query.buffer.read(cx).is_dirty() {
-                        return None;
-                    }
-                    let relevant = query.language != "java"
-                        || slot.configuration.index.is_some()
-                        || slot.index.as_ref()?.beans.iter().any(|bean| {
-                            bean.location.path == query.path
-                                && (bean.injections.iter().any(|p| p.value)
-                                    || bean.annotations.iter().any(|annotation| {
-                                        annotation.ty.ends_with("ConfigurationProperties")
-                                            || annotation.ty.ends_with(".PropertySource")
-                                    }))
-                        });
-                    relevant.then(|| project.spring_configuration(query.tree, cx))
+        let source = Query::new(self, buffer, position, cx)?;
+        Some(cx.spawn(async move |project, cx| source.definitions(project, None, cx).await.links))
+    }
+}
+
+const MAX_DEFINITIONS: usize = 32;
+
+struct DefinitionEvidence {
+    project: WeakEntity<Project>,
+    tree: WorktreeId,
+    jdt: LanguageServerId,
+    revision: u64,
+    connection: std::sync::Weak<Connection>,
+    index: std::sync::Weak<BeanIndex>,
+    configuration: Option<std::sync::Weak<configuration::ConfigurationIndex>>,
+}
+
+impl DefinitionEvidence {
+    fn current(&self, cx: &App) -> bool {
+        let Some(owner) = self.project.upgrade() else {
+            return false;
+        };
+        let project = owner.read(cx);
+        let Some(slot) = project.spring_project(self.tree) else {
+            return false;
+        };
+        slot.serving()
+            && matches!(slot.status, SpringStatus::Ready | SpringStatus::Incomplete)
+            && slot.jdt == self.jdt
+            && slot.revision == self.revision
+            && project.java_project(self.tree).is_some_and(|java| {
+                java.status() == &JavaImportStatus::Ready
+                    && java
+                        .snapshot()
+                        .is_some_and(|snapshot| snapshot.revision == self.revision)
+            })
+            && project
+                .lsp_store()
+                .read(cx)
+                .language_server_for_id(self.jdt)
+                .is_some_and(|server| server.name() == java_runtime::JDTLS && server.is_connected())
+            && slot
+                .connection
+                .as_ref()
+                .is_some_and(|active| self.connection.ptr_eq(&Arc::downgrade(active)))
+            && slot
+                .index
+                .as_ref()
+                .is_some_and(|active| self.index.ptr_eq(&Arc::downgrade(active)))
+            && self.configuration.as_ref().is_none_or(|configuration| {
+                slot.configuration.index.as_ref().is_some_and(|active| {
+                    active.generation == slot.configuration_generation()
+                        && configuration.ptr_eq(&Arc::downgrade(active))
                 })
-                .ok()
-                .flatten();
-            if let Some(task) = task
-                && let Ok(index) = task.await
-            {
-                let targets = index.targets(&query.path, query.position);
-                if !targets.is_empty() {
-                    let mut links = Vec::new();
-                    for target in targets.into_iter().take(32) {
-                        let Ok(open) = project.update(cx, |project, cx| {
-                            project.open_configuration_location(query.tree, &index, target, cx)
-                        }) else {
-                            return vec![];
-                        };
-                        if let Ok(target) = open.await {
-                            links.push(LocationLink {
-                                origin: None,
-                                target,
-                            });
-                        }
+            })
+    }
+}
+
+fn definition_link(item: lsp::Location) -> lsp::LocationLink {
+    lsp::LocationLink {
+        origin_selection_range: None,
+        target_uri: item.uri,
+        target_selection_range: item.range,
+        target_range: item.range,
+    }
+}
+
+fn indexed_definitions(
+    items: impl IntoIterator<Item = beans::Location>,
+    reply: &mut NavigationReply,
+) -> Vec<lsp::LocationLink> {
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let Ok(uri) = Uri::from_file_path(item.path) else {
+                reply.omitted += 1;
+                return None;
+            };
+            Some(definition_link(lsp::Location::new(uri, item.range)))
+        })
+        .collect()
+}
+
+impl Query {
+    fn needs_configuration(&self, slot: &SpringProject, index: &BeanIndex, cx: &App) -> bool {
+        !self.buffer.read(cx).is_dirty()
+            && (self.language != "java"
+                || slot.configuration.index.is_some()
+                || index.beans.iter().any(|bean| {
+                    bean.location.path == self.path
+                        && (bean.injections.iter().any(|p| p.value)
+                            || bean.annotations.iter().any(|annotation| {
+                                annotation.ty.ends_with("ConfigurationProperties")
+                                    || annotation.ty.ends_with(".PropertySource")
+                            }))
+                }))
+    }
+
+    async fn definitions(
+        self,
+        project: WeakEntity<Project>,
+        query: Option<NavigationQuery>,
+        cx: &mut gpui::AsyncApp,
+    ) -> NavigationReply {
+        let missing = || NavigationReply {
+            omitted: 1,
+            ..NavigationReply::default()
+        };
+        if query
+            .as_ref()
+            .is_some_and(|query| !cx.update(|cx| query.accepts_uri(&self.uri, cx)))
+        {
+            return missing();
+        }
+        let Ok(Some((server, index, configuration))) = project.update(cx, |project, cx| {
+            let server = self.prepare(project, cx)?;
+            let slot = self.current(project, cx)?;
+            let index = slot.index.clone()?;
+            let configuration = self
+                .needs_configuration(slot, &index, cx)
+                .then(|| project.spring_configuration(self.tree, cx));
+            Some((server, index, configuration))
+        }) else {
+            return missing();
+        };
+
+        // A Spring process may restart independently of the Java import. Keep
+        // only weak identities so pinned results cannot keep an old JVM alive.
+        let mut evidence = DefinitionEvidence {
+            project: project.clone(),
+            tree: self.tree,
+            jdt: self.jdt,
+            revision: self.revision,
+            connection: Arc::downgrade(&server),
+            index: Arc::downgrade(&index),
+            configuration: None,
+        };
+        let mut reply = NavigationReply::default();
+        let mut targets = Vec::new();
+        let mut configuration_index = None;
+        if let Some(task) = configuration {
+            match task.await {
+                Ok(active) => {
+                    let bindings = active.targets(&self.path, self.position);
+                    if !bindings.is_empty() {
+                        reply.omitted = active.omitted.max(usize::from(active.limited));
+                        targets = indexed_definitions(bindings, &mut reply);
+                        evidence.configuration = Some(Arc::downgrade(&active));
+                        configuration_index = Some(active);
                     }
-                    if project
-                        .update(cx, |project, cx| {
-                            query.current(project, cx).is_some_and(|slot| {
-                                slot.configuration_generation() == index.generation
-                            })
-                        })
-                        .unwrap_or(false)
-                    {
-                        return links;
-                    }
-                    return vec![];
                 }
+                Err(_) => reply.omitted += 1,
+            }
+        }
+        let current = |cx: &mut App| {
+            self.buffer.read(cx).version() == self.version
+                && evidence.current(cx)
+                && query.as_ref().is_none_or(|query| query.current(cx))
+        };
+        if configuration_index.is_none() {
+            if !cx.update(current) {
+                return missing();
             }
             let response = server
                 .server
                 .request::<lsp::request::GotoDefinition>(
                     lsp::GotoDefinitionParams {
-                        text_document_position_params: query.params(),
+                        text_document_position_params: self.params(),
                         work_done_progress_params: Default::default(),
                         partial_result_params: Default::default(),
                     },
                     INTERACTIVE_TIMEOUT,
                 )
                 .await
-                .into_response()
-                .ok()
-                .flatten();
-            let Ok(Some((index, targets))) = project.update(cx, |project, cx| {
-                let slot = query.current(project, cx)?;
-                let index = slot.index.clone()?;
-                let mut targets = Vec::new();
-                let links = match response {
-                    Some(lsp::GotoDefinitionResponse::Link(links)) => links
-                        .into_iter()
-                        .map(|link| {
-                            lsp::Location::new(link.target_uri, link.target_selection_range)
-                        })
-                        .collect(),
-                    Some(lsp::GotoDefinitionResponse::Scalar(item)) => vec![item],
-                    Some(lsp::GotoDefinitionResponse::Array(items)) => items,
-                    None => vec![],
-                };
-                for target in links {
-                    if target.uri.scheme() == "file"
-                        && target.uri.host().is_none()
-                        && target.uri.query().is_none()
-                        && target.uri.fragment().is_none()
-                        && let Ok(path) = target.uri.to_file_path()
-                    {
-                        targets.push(beans::Location {
-                            path,
-                            range: target.range,
-                        });
-                    }
+                .into_response();
+            targets = match response {
+                Ok(Some(lsp::GotoDefinitionResponse::Link(links))) => links,
+                Ok(Some(lsp::GotoDefinitionResponse::Scalar(item))) => vec![definition_link(item)],
+                Ok(Some(lsp::GotoDefinitionResponse::Array(items))) => {
+                    items.into_iter().map(definition_link).collect()
                 }
-                if targets.is_empty() && !query.buffer.read(cx).is_dirty() {
-                    for (_, injection) in index.injections_at(&query.path, query.position) {
-                        targets.extend(
+                Ok(None) => Vec::new(),
+                Err(_) => {
+                    reply.omitted += 1;
+                    Vec::new()
+                }
+            };
+            if targets.is_empty() && self.buffer.read_with(cx, |buffer, _| !buffer.is_dirty()) {
+                let injections = index.injections_at(&self.path, self.position);
+                if !injections.is_empty() {
+                    reply.omitted = reply.omitted.saturating_add(index.omitted);
+                    targets = indexed_definitions(
+                        injections.into_iter().flat_map(|(_, injection)| {
                             index
                                 .candidates(injection)
                                 .into_iter()
-                                .map(|bean| bean.location.clone()),
-                        );
-                    }
+                                .map(|bean| bean.location.clone())
+                        }),
+                        &mut reply,
+                    );
                 }
-                Some((index, targets))
-            }) else {
-                return vec![];
+            }
+        }
+
+        // Keep a verified document alive through the batch. Its first range may
+        // be invalid even when later ranges in that document are usable.
+        let mut documents = HashMap::<PathBuf, Entity<Buffer>>::new();
+        let mut remaining = targets.into_iter();
+        let mut attempted = 0;
+        while let Some(item) = remaining.next() {
+            if attempted == MAX_DEFINITIONS {
+                reply.omitted += remaining.len() + 1;
+                break;
+            }
+            if !cx.update(current) {
+                return missing();
+            }
+            let Some((target, origin)) =
+                cx.update(|cx| self.definition_target(&item, query.as_ref(), cx))
+            else {
+                reply.omitted += 1;
+                continue;
             };
-            let mut results = Vec::new();
-            for target in targets.into_iter().take(32) {
+            attempted += 1;
+            let buffer = if let Some(configuration) = &configuration_index {
+                // The configuration index also checks the exact registered binding.
                 let Ok(open) = project.update(cx, |project, cx| {
-                    project.open_spring_location(query.tree, query.revision, &index, target, cx)
+                    project.open_configuration_location(self.tree, configuration, target, cx)
                 }) else {
-                    break;
+                    return missing();
                 };
-                if let Ok(target) = open.await {
-                    results.push(LocationLink {
-                        origin: None,
-                        target,
-                    });
+                let Ok(location) = open.await else {
+                    reply.omitted += 1;
+                    continue;
+                };
+                location.buffer
+            } else {
+                let buffer = match documents.entry(target.path) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let Ok(buffer) = Project::verified_spring_buffer(
+                            &project,
+                            self.tree,
+                            self.revision,
+                            &index,
+                            entry.key(),
+                            None,
+                            cx,
+                        )
+                        .await
+                        else {
+                            reply.omitted += 1;
+                            continue;
+                        };
+                        entry.insert(buffer)
+                    }
+                };
+                buffer.clone()
+            };
+            let Some(range) = buffer.read_with(cx, |buffer, _| {
+                if buffer.is_dirty() {
+                    return None;
                 }
-            }
-            if !project
-                .update(cx, |project, cx| query.current(project, cx).is_some())
+                checked_range(buffer, item.target_range)?;
+                checked_range(buffer, item.target_selection_range)
+            }) else {
+                reply.omitted += 1;
+                continue;
+            };
+            let target = Location { buffer, range };
+            reply.links.push(LocationLink { origin, target });
+        }
+        if !cx.update(current)
+            || !project
+                .update(cx, |project, cx| self.current(project, cx).is_some())
                 .unwrap_or(false)
-            {
-                results.clear();
-            }
-            results
-        }))
+        {
+            return missing();
+        }
+        if query.is_some() && !reply.links.is_empty() {
+            reply = reply.with_guard(move |cx| evidence.current(cx));
+        }
+        reply
+    }
+
+    fn definition_target(
+        &self,
+        item: &lsp::LocationLink,
+        query: Option<&NavigationQuery>,
+        cx: &App,
+    ) -> Option<(beans::Location, Option<Location>)> {
+        let uri = &item.target_uri;
+        let selection = item.target_selection_range;
+        if uri.scheme() != "file"
+            || uri.host().is_some()
+            || uri.query().is_some()
+            || uri.fragment().is_some()
+            || item.target_range.start > selection.start
+            || selection.start > selection.end
+            || selection.end > item.target_range.end
+            || query.is_some_and(|query| !query.accepts_uri(uri, cx))
+        {
+            return None;
+        }
+        let origin = if let Some(range) = item.origin_selection_range {
+            Some(Location {
+                buffer: self.buffer.clone(),
+                range: checked_range(self.buffer.read(cx), range)?,
+            })
+        } else {
+            None
+        };
+        Some((
+            beans::Location {
+                path: uri.to_file_path().ok()?,
+                range: selection,
+            },
+            origin,
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        buffer_store::BufferStoreEvent,
+        trusted_worktrees::{self, PathTrust},
+    };
+    use gpui::TestAppContext;
+    use lsp::{FakeLanguageServer, LanguageServer, LanguageServerBinary};
+    use serde_json::json;
+    use settings::SettingsStore;
+    use std::{cell::RefCell, rc::Rc};
+
+    struct NavigationFixture {
+        project: Entity<Project>,
+        source: Entity<Buffer>,
+        spring: FakeLanguageServer,
+        _java: FakeLanguageServer,
+        directory: PathBuf,
+        opened: Rc<RefCell<Vec<PathBuf>>>,
+        _observer: gpui::Subscription,
+    }
+
+    impl NavigationFixture {
+        async fn new(cx: &mut TestAppContext) -> Self {
+            cx.update(|cx| {
+                let mut settings = SettingsStore::test(cx);
+                settings
+                    .set_user_settings(r#"{"hidden_files":["**/Hidden.java"]}"#, cx)
+                    .result()
+                    .expect("visibility");
+                cx.set_global(settings);
+                trusted_worktrees::init(Default::default(), cx);
+            });
+            let root = Path::new(util::path!("/spring"));
+            let module = root.join("application");
+            let directory = module.join("src/main/java");
+            let fs = fs::FakeFs::new(cx.executor());
+            fs.insert_tree(
+                root,
+                json!({"application":{"pom.xml":"", "src":{"main":{"java":{
+                    "Caller.java":"class Caller { Visible value; }",
+                    "Visible.java":format!("class Visible {{\n{}\n}}", (0..34).map(|number| format!("    int field{number};")).collect::<Vec<_>>().join("\n")),
+                    "Hidden.java":"class Hidden {}"
+                }}}}}),
+            )
+            .await;
+            let project = Project::test_with_worktree_trust(fs, [root], cx).await;
+            let tree = cx.update(|cx| {
+                let owner = project.read(cx);
+                let tree = owner.worktrees(cx).next().expect("tree").read(cx).id();
+                let store = owner.worktree_store();
+                TrustedWorktrees::try_get_global(cx)
+                    .expect("trust")
+                    .update(cx, |trust, cx| {
+                        trust.trust(
+                            &store,
+                            [PathTrust::Worktree(tree)].into_iter().collect(),
+                            cx,
+                        )
+                    });
+                tree
+            });
+            let server = |name: &str, cx: &mut TestAppContext| {
+                let id = project.read_with(cx, |project, _| {
+                    project.languages().next_language_server_id()
+                });
+                FakeLanguageServer::new(
+                    id,
+                    LanguageServerBinary {
+                        path: name.into(),
+                        arguments: vec![],
+                        env: None,
+                    },
+                    name.to_owned(),
+                    Default::default(),
+                    &mut cx.to_async(),
+                )
+            };
+            let (java_client, java) = server("jdtls", cx);
+            let module_uri = url::Url::from_directory_path(&module).expect("module URI");
+            let sources =
+                json!({"status":true,"data":[{"path":directory,"projectName":"application"}]});
+            let attributes = json!({
+                "org.eclipse.jdt.ls.core.classpathEntries":[{"kind":3,"path":directory}],
+                "org.eclipse.jdt.ls.core.natureIds":["org.eclipse.jdt.core.javanature","org.eclipse.m2e.core.maven2Nature"],
+                "org.eclipse.jdt.ls.core.outputPath":module.join("target/classes")
+            });
+            java.set_request_handler::<lsp::request::ExecuteCommand, _, _>(move |request, _| {
+                let data = match request.command.as_str() {
+                    "java.project.getAll" => json!([module_uri.as_str()]),
+                    "java.project.listSourcePaths" => sources.clone(),
+                    "java.project.getSettings" => attributes.clone(),
+                    unexpected => panic!("Unexpected JDT command {unexpected}"),
+                };
+                async move { Ok(Some(data)) }
+            });
+            let java_client = Arc::new(java_client);
+            let jdt = java_client.server_id();
+            project.update(cx, |project, cx| {
+                project.lsp_store().update(cx, |store, cx| {
+                    store.register_supplementary_language_server_for_test(
+                        jdt,
+                        java_runtime::JDTLS,
+                        java_client.clone(),
+                        cx,
+                    )
+                });
+                project.attach_java_project(tree, java_client, cx);
+            });
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+            let source = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(directory.join("Caller.java"), cx)
+                })
+                .await
+                .expect("source");
+            let (spring_client, spring): (LanguageServer, _) = server("spring-boot", cx);
+            project.update(cx, |project, cx| {
+                let slot = project
+                    .spring
+                    .slots
+                    .get_mut(&jdt)
+                    .expect("imported JDT slot");
+                let module = SpringModule::for_navigation_test(module, directory.clone());
+                slot.modules = Arc::new(BTreeMap::from([(module.uri.clone(), module)]));
+                slot.status = SpringStatus::Ready;
+                slot.connection = Some(Connection::for_navigation_test(
+                    spring_client,
+                    cx.background_executor().clone(),
+                ));
+                slot.index = Some(Arc::new(
+                    BeanIndex::build(&slot.snapshot, []).expect("index"),
+                ));
+                project
+                    .require_spring_access(jdt, cx)
+                    .expect("active Spring project");
+            });
+            let opened = Rc::new(RefCell::new(Vec::new()));
+            let observer = project.update(cx, |project, cx| {
+                let opened = opened.clone();
+                cx.subscribe(project.buffer_store(), move |_, _, event, cx| {
+                    if let BufferStoreEvent::BufferAdded(buffer) = event
+                        && let Some(file) = buffer.read(cx).file().and_then(|file| file.as_local())
+                    {
+                        opened.borrow_mut().push(file.abs_path(cx));
+                    }
+                })
+            });
+            Self {
+                project,
+                source,
+                spring,
+                _java: java,
+                directory,
+                opened,
+                _observer: observer,
+            }
+        }
+
+        fn target(&self, name: &str) -> lsp::Location {
+            lsp::Location::new(
+                Uri::from_file_path(self.directory.join(format!("{name}.java")))
+                    .expect("target URI"),
+                lsp::Range::new(
+                    lsp::Position::new(0, 6),
+                    lsp::Position::new(0, 6 + name.len() as u32),
+                ),
+            )
+        }
+
+        fn request(
+            &self,
+            locations: Vec<lsp::Location>,
+            cx: &mut TestAppContext,
+        ) -> Task<NavigationReply> {
+            self.spring
+                .set_request_handler::<lsp::request::GotoDefinition, _, _>(move |_, _| {
+                    let locations = locations.clone();
+                    async move { Ok(Some(lsp::GotoDefinitionResponse::Array(locations))) }
+                });
+            let query = cx
+                .update(|cx| NavigationQuery::capture(&self.project, &self.source, cx))
+                .expect("project query");
+            self.project
+                .update(cx, |project, cx| {
+                    project.checked_spring_definitions(
+                        &self.source,
+                        PointUtf16::new(0, 15),
+                        query,
+                        cx,
+                    )
+                })
+                .expect("Spring definitions")
+        }
+    }
+
+    #[gpui::test]
+    async fn spring_navigation_denies_hidden_targets_before_opening(cx: &mut TestAppContext) {
+        let fixture = NavigationFixture::new(cx).await;
+        let reply = fixture
+            .request(
+                vec![fixture.target("Hidden"), fixture.target("Visible")],
+                cx,
+            )
+            .await;
+        assert_eq!(
+            *fixture.opened.borrow(),
+            [fixture.directory.join("Visible.java")]
+        );
+        assert_eq!(reply.omitted, 1);
+        let [link] = reply.links.as_slice() else {
+            panic!("exactly one verified definition")
+        };
+        link.target.buffer.read_with(cx, |buffer, _| {
+            assert_eq!(
+                buffer
+                    .text_for_range(link.target.range.clone())
+                    .collect::<String>(),
+                "Visible"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn spring_navigation_marks_cap_and_keeps_each_approved_range(cx: &mut TestAppContext) {
+        let fixture = NavigationFixture::new(cx).await;
+        let targets = (0..34)
+            .map(|number| {
+                let mut target = fixture.target("Visible");
+                let field = format!("field{number}");
+                target.range = lsp::Range::new(
+                    lsp::Position::new(number + 1, 8),
+                    lsp::Position::new(number + 1, 8 + field.len() as u32),
+                );
+                target
+            })
+            .collect();
+        let reply = fixture.request(targets, cx).await;
+        assert_eq!(reply.links.len(), 32);
+        assert_eq!(reply.omitted, 2);
+        assert_eq!(
+            *fixture.opened.borrow(),
+            [fixture.directory.join("Visible.java")]
+        );
+        let last = &reply.links.last().expect("last permitted field").target;
+        last.buffer.read_with(cx, |buffer, _| {
+            assert_eq!(
+                buffer
+                    .text_for_range(last.range.clone())
+                    .collect::<String>(),
+                "field31"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn spring_navigation_rechecks_nested_policy_before_open(cx: &mut TestAppContext) {
+        let fixture = NavigationFixture::new(cx).await;
+        let task = fixture.request(vec![fixture.target("Visible")], cx);
+        let tree = fixture.project.read_with(cx, |project, cx| {
+            project.worktrees(cx).next().expect("root").read(cx).id()
+        });
+        cx.update_global::<SettingsStore, _>(|settings, cx| {
+            settings
+                .set_local_settings(
+                    tree,
+                    settings::LocalSettingsPath::InWorktree(
+                        util::rel_path::rel_path("application/src/main/java").into(),
+                    ),
+                    settings::LocalSettingsKind::Settings,
+                    Some(r#"{"private_files":["**/Visible.java"]}"#),
+                    cx,
+                )
+                .expect("scoped visibility");
+        });
+        let reply = task.await;
+        assert!(reply.links.is_empty());
+        assert_eq!(reply.omitted, 1);
+        assert!(fixture.opened.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    async fn spring_navigation_checks_service_links_and_reports_failures(cx: &mut TestAppContext) {
+        let fixture = NavigationFixture::new(cx).await;
+        let target = definition_link(fixture.target("Visible"));
+        let mut outside = target.clone();
+        outside.target_range.end.character = 9;
+        let mut invalid_origin = target.clone();
+        invalid_origin.origin_selection_range = Some(lsp::Range::new(
+            lsp::Position::new(7, 0),
+            lsp::Position::new(7, 2),
+        ));
+        fixture
+            .spring
+            .set_request_handler::<lsp::request::GotoDefinition, _, _>(move |_, _| {
+                let links = vec![outside.clone(), invalid_origin.clone(), target.clone()];
+                async move { Ok(Some(lsp::GotoDefinitionResponse::Link(links))) }
+            });
+        let request = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let query = NavigationQuery::capture(&fixture.project, &fixture.source, cx)
+                    .expect("source");
+                let anchor = fixture.source.read(cx).anchor_after(15);
+                query.request(crate::navigation::NavigationKind::Definition, anchor, cx)
+            })
+        };
+        let reply = request(cx).await.expect("aggregate");
+        assert_eq!(reply.links.len(), 1);
+        assert_eq!(reply.omitted, 2);
+        let ordinary = fixture
+            .project
+            .update(cx, |project, cx| {
+                project.definitions(&fixture.source, PointUtf16::new(0, 15), cx)
+            })
+            .await
+            .expect("ordinary definition request")
+            .expect("definitions");
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(ordinary[0].target, reply.links[0].target);
+        fixture
+            .spring
+            .set_request_handler::<lsp::request::GotoDefinition, _, _>(|_, _| async {
+                anyhow::bail!("Spring definition provider unavailable")
+            });
+        let failed = request(cx).await.expect("provider gap");
+        assert_eq!(failed.omitted, 1);
+        assert!(failed.links.is_empty());
+        let empty = fixture.request(Vec::new(), cx).await;
+        assert_eq!(empty.omitted, 0);
+        assert!(empty.links.is_empty());
+    }
+
+    #[gpui::test]
+    async fn spring_navigation_requires_the_original_connection_after_pinning(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = NavigationFixture::new(cx).await;
+        let query = cx
+            .update(|cx| NavigationQuery::capture(&fixture.project, &fixture.source, cx))
+            .expect("navigation source");
+        let reply = fixture.request(vec![fixture.target("Visible")], cx).await;
+        assert_eq!(reply.links.len(), 1);
+        let pinned = cx.update(|cx| {
+            reply
+                .verify(&query, cx)
+                .expect("verified result")
+                .select(reply.links.iter().map(|link| link.target.clone()), cx)
+                .expect("pinned definition")
+        });
+        let server_id = fixture.project.read_with(cx, |project, _| {
+            project
+                .spring
+                .slots
+                .values()
+                .next()
+                .and_then(SpringProject::server_id)
+                .expect("server")
+        });
+        let (new_server, _peer) = FakeLanguageServer::new(
+            server_id,
+            LanguageServerBinary {
+                path: "spring-boot".into(),
+                arguments: vec![],
+                env: None,
+            },
+            "spring-boot".to_owned(),
+            Default::default(),
+            &mut cx.to_async(),
+        );
+        fixture.project.update(cx, |project, cx| {
+            let slot = project.spring.slots.values_mut().next().expect("session");
+            slot.connection = Some(Connection::for_navigation_test(
+                new_server,
+                cx.background_executor().clone(),
+            ));
+        });
+        cx.update(|cx| {
+            assert!(query.current(cx), "only Spring Tools was replaced");
+            assert!(
+                pinned.checked(cx).is_none(),
+                "new process reused an old server id"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn spring_navigation_filters_before_limiting_and_counts_failed_ranges(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = NavigationFixture::new(cx).await;
+        let mut targets = vec![fixture.target("Hidden"); 32];
+        let mut invalid = fixture.target("Visible");
+        invalid.range.end.line = 77;
+        targets.push(invalid);
+        targets.push(fixture.target("Visible"));
+        let reply = fixture.request(targets, cx).await;
+        assert_eq!(reply.omitted, 33);
+        assert_eq!(reply.links.len(), 1);
+        assert_eq!(
+            *fixture.opened.borrow(),
+            [fixture.directory.join("Visible.java")]
+        );
+    }
+
     #[test]
     fn spring_plain_key_completion_preserves_existing_separators_and_values() {
         for (initial, label, separator, expected) in [

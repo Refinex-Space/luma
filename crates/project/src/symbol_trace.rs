@@ -3,7 +3,7 @@ pub use peer::register_remote_symbol_origins;
 #[cfg(test)]
 mod tests;
 pub mod value_flow;
-mod wire;
+pub(super) mod wire;
 
 use crate::{
     Event, Location, Project, ProjectPath,
@@ -138,16 +138,16 @@ impl std::fmt::Display for TraceGap {
 impl std::error::Error for TraceGap {}
 
 #[derive(Clone, PartialEq)]
-struct Document {
-    buffer: Entity<Buffer>,
-    path: ProjectPath,
-    entry: worktree::Entry,
+pub(super) struct Document {
+    pub(super) buffer: Entity<Buffer>,
+    pub(super) path: ProjectPath,
+    pub(super) entry: worktree::Entry,
     disk: language::DiskState,
     version: clock::Global,
 }
 
 impl Document {
-    fn capture(project: &Project, handle: &Entity<Buffer>, cx: &App) -> Option<Self> {
+    pub(super) fn capture(project: &Project, handle: &Entity<Buffer>, cx: &App) -> Option<Self> {
         let buffer = handle.read(cx);
         let file = buffer.file()?;
         let path = ProjectPath::from_file(file.as_ref(), cx);
@@ -168,7 +168,7 @@ impl Document {
         })
     }
 
-    fn current(&self, project: &Project, cx: &App) -> bool {
+    pub(super) fn current(&self, project: &Project, cx: &App) -> bool {
         Self::capture(project, &self.buffer, cx).as_ref() == Some(self)
     }
 }

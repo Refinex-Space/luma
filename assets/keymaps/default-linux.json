@@ -1489,8 +1489,18 @@
     "context": "CallHierarchyPicker > Picker > Editor",
     "bindings": {
       "ctrl-k ctrl-h": "call_hierarchy::ToggleDirection",
+      "ctrl-k g": "call_hierarchy::ToggleCallSites",
+      "ctrl-k f": "call_hierarchy::CycleCallScope",
+      "ctrl-k enter": "call_hierarchy::PinCallSites",
       "ctrl-k right": "menu::SelectChild",
       "ctrl-k left": "menu::SelectParent",
+    },
+  },
+  {
+    "context": "LspLocationsPicker > Picker > Editor",
+    "bindings": {
+      "ctrl-k f": "lsp_locations::CycleNavigationScope",
+      "ctrl-k enter": "lsp_locations::PinNavigationResults",
     },
   },
   {

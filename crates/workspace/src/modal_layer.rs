@@ -101,6 +101,12 @@ pub struct ActiveModal {
     focus_handle: FocusHandle,
 }
 
+struct StashedModal {
+    modal: Box<dyn ModalViewHandle>,
+    focus_handle: WeakFocusHandle,
+    _registration: Subscription,
+}
+
 struct FocusReturn {
     from: FocusHandle,
     previous: Option<FocusHandle>,
@@ -148,7 +154,7 @@ pub struct ModalLayer {
     // Kept alive (hidden) rather than dropped on dismissal so `ReopenLastPicker`
     // can reveal it again with its exact prior state. Left intact across
     // non-reopenable modals (e.g. the command palette), which may trigger the reopen.
-    stashed_modal: Option<Box<dyn ModalViewHandle>>,
+    stashed_modal: Option<StashedModal>,
     // Set when a reveal was requested while another modal was still active (e.g. one
     // that is dismissed only after the reopen action fires). The reveal then happens
     // once that modal closes, so it doesn't matter whether the triggering modal is
@@ -277,9 +283,21 @@ impl ModalLayer {
         cx.notify();
     }
 
+    fn discard_invalid_stash(&mut self, cx: &App) {
+        if self.stashed_modal.as_ref().is_some_and(|stash| {
+            let focus = stash.modal.focus_handle(cx);
+            stash.focus_handle != focus || !focus_handle_is_reopenable(&focus, cx)
+        }) {
+            self.stashed_modal = None;
+            self.reveal_stash_when_free = false;
+        }
+    }
+
     /// Reveals the most recently stashed reopenable modal, if any. Returns whether
     /// a modal was revealed.
     pub fn reveal_stashed_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Deregistration and a reveal can happen before observers have run.
+        self.discard_invalid_stash(cx);
         if self.stashed_modal.is_none() {
             return false;
         }
@@ -289,11 +307,11 @@ impl ModalLayer {
             self.reveal_stash_when_free = true;
             return false;
         }
-        let Some(modal) = self.stashed_modal.take() else {
+        let Some(stash) = self.stashed_modal.take() else {
             return false;
         };
         let previous_focus_handle = self.previous_focus(window, cx);
-        self.show_modal(modal, previous_focus_handle, window, cx);
+        self.show_modal(stash.modal, previous_focus_handle, window, cx);
         cx.emit(ModalOpenedEvent);
         true
     }
@@ -367,7 +385,15 @@ impl ModalLayer {
                 }
             }
             if reopenable {
-                self.stashed_modal = Some(active_modal.modal);
+                // Release the delegate and its document subscriptions even if
+                // the user never invokes Reopen Last Picker again.
+                self.stashed_modal = Some(StashedModal {
+                    modal: active_modal.modal,
+                    focus_handle: modal_focus.downgrade(),
+                    _registration: cx.observe_global::<ReopenablePickerRegistry>(|layer, cx| {
+                        layer.discard_invalid_stash(cx);
+                    }),
+                });
             }
             cx.notify();
         }

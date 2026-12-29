@@ -510,9 +510,13 @@ pub struct NavigationEntry {
     pub data: Option<Arc<dyn Any + Send + Sync>>,
     pub timestamp: usize,
     pub is_preview: bool,
-    /// Row position for Neovim-style deduplication. When set, entries with the
-    /// same item and row are considered duplicates and deduplicated.
+    /// Ordinary cursor movement coalesces by row. Explicit navigation
+    /// must keep separate occurrences even on the same line.
     pub row: Option<u32>,
+    column: Option<u32>,
+    // A split copies the history but must not inherit permission to move
+    // focus out of its own pane. Only the pane that received this entry may.
+    pub(crate) reveal_from: Option<EntityId>,
 }
 
 #[derive(Clone)]
@@ -901,6 +905,44 @@ impl Pane {
     pub fn set_nav_history(&mut self, history: NavHistory, cx: &Context<Self>) {
         self.nav_history = history;
         self.nav_history().0.lock().pane = cx.entity().downgrade();
+    }
+
+    pub(crate) fn navigate_to_revealed_item(
+        &mut self,
+        owner: &Entity<Pane>,
+        entry: &NavigationEntry,
+        mode: NavigationMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = owner.read(cx).index_for_item_id(entry.item.id()) else {
+            return false;
+        };
+
+        if let Some(active) = self.active_item() {
+            let previous = self.nav_history.mode();
+            self.nav_history.set_mode(mode);
+            active.deactivated(window, cx);
+            let destination = owner.read(cx).nav_history.clone();
+            self.nav_history
+                .transfer_reveal(&destination, active.item_id(), cx);
+            self.nav_history.set_mode(previous);
+        }
+
+        owner.update(cx, |pane, cx| {
+            // Deactivating an intervening tab in normal mode would erase the
+            // forward entry that just arrived in this pane.
+            let previous = pane.nav_history.mode();
+            pane.disable_history();
+            pane.activate_item(index, true, true, window, cx);
+            pane.nav_history.set_mode(previous);
+            if let Some(data) = &entry.data
+                && let Some(item) = pane.active_item()
+            {
+                item.navigate(data.clone(), window, cx);
+            }
+        });
+        true
     }
 
     pub fn disable_history(&mut self) {
@@ -4973,6 +5015,35 @@ impl ItemNavHistory {
         }
     }
 
+    pub fn push_position<D: 'static + Any + Send + Sync>(
+        &mut self,
+        data: D,
+        position: language::Point,
+        precise: bool,
+        cx: &mut App,
+    ) {
+        if self
+            .item
+            .upgrade()
+            .is_some_and(|item| item.include_in_nav_history())
+        {
+            let column = (precise
+                || matches!(
+                    self.history.mode(),
+                    NavigationMode::GoingBack | NavigationMode::GoingForward
+                ))
+            .then_some(position.column);
+            self.history.push_at(
+                Some(data),
+                self.item.clone(),
+                self.is_preview_item(),
+                Some(position.row),
+                column,
+                cx,
+            );
+        }
+    }
+
     pub fn navigation_entry(&self, data: Option<Arc<dyn Any + Send + Sync>>) -> NavigationEntry {
         NavigationEntry {
             item: self.item.clone(),
@@ -4980,6 +5051,8 @@ impl ItemNavHistory {
             timestamp: 0,
             is_preview: self.is_preview_item(),
             row: None,
+            column: None,
+            reveal_from: None,
         }
     }
 
@@ -5009,6 +5082,56 @@ impl ItemNavHistory {
 }
 
 impl NavHistory {
+    /// Move just the position recorded by the departing item. Replacing the
+    /// destination history would discard its earlier, unrelated navigation.
+    pub fn transfer_reveal(&self, destination: &Self, item_id: EntityId, cx: &mut App) {
+        if Arc::ptr_eq(&self.0, &destination.0)
+            || matches!(destination.mode(), NavigationMode::Disabled)
+        {
+            return;
+        }
+        let (mut entry, path, forward) = {
+            let mut history = self.0.lock();
+            let forward = match history.mode {
+                NavigationMode::GoingBack => true,
+                NavigationMode::Normal | NavigationMode::GoingForward => false,
+                _ => return,
+            };
+            let stack = if forward {
+                &mut history.forward_stack
+            } else {
+                &mut history.backward_stack
+            };
+            if stack.back().is_none_or(|entry| entry.item.id() != item_id) {
+                return;
+            }
+            let Some(entry) = stack.pop_back() else {
+                return;
+            };
+            let path = history.paths_by_item.get(&item_id).cloned();
+            history.did_update(cx);
+            (entry, path, forward)
+        };
+        let mut history = destination.0.lock();
+        entry.reveal_from = Some(history.pane.entity_id());
+        if let Some(path) = path {
+            history.paths_by_item.insert(item_id, path);
+        }
+        let stack = if forward {
+            &mut history.forward_stack
+        } else {
+            &mut history.backward_stack
+        };
+        stack.retain(|prior| {
+            prior.item.id() != item_id || prior.row != entry.row || prior.column != entry.column
+        });
+        if stack.len() >= MAX_NAVIGATION_HISTORY_LEN {
+            stack.pop_front();
+        }
+        stack.push_back(entry);
+        history.did_update(cx);
+    }
+
     pub fn for_each_entry(
         &self,
         cx: &App,
@@ -5096,11 +5219,24 @@ impl NavHistory {
         row: Option<u32>,
         cx: &mut App,
     ) {
+        self.push_at(data, item, is_preview, row, None, cx);
+    }
+
+    fn push_at<D: 'static + Any + Send + Sync>(
+        &mut self,
+        data: Option<D>,
+        item: Arc<dyn WeakItemHandle + Send + Sync>,
+        is_preview: bool,
+        row: Option<u32>,
+        column: Option<u32>,
+        cx: &mut App,
+    ) {
         let state = &mut *self.0.lock();
         let new_item_id = item.id();
 
-        let is_same_location =
-            |entry: &NavigationEntry| entry.item.id() == new_item_id && entry.row == row;
+        let is_same_location = |entry: &NavigationEntry| {
+            entry.item.id() == new_item_id && entry.row == row && entry.column == column
+        };
 
         match state.mode {
             NavigationMode::Disabled => {}
@@ -5118,6 +5254,8 @@ impl NavHistory {
                     timestamp: state.next_timestamp.fetch_add(1, Ordering::SeqCst),
                     is_preview,
                     row,
+                    column,
+                    reveal_from: None,
                 });
                 state.forward_stack.clear();
             }
@@ -5133,6 +5271,8 @@ impl NavHistory {
                     timestamp: state.next_timestamp.fetch_add(1, Ordering::SeqCst),
                     is_preview,
                     row,
+                    column,
+                    reveal_from: None,
                 });
             }
             NavigationMode::GoingForward => {
@@ -5149,6 +5289,8 @@ impl NavHistory {
                     timestamp: state.next_timestamp.fetch_add(1, Ordering::SeqCst),
                     is_preview,
                     row,
+                    column,
+                    reveal_from: None,
                 });
             }
             NavigationMode::ClosingItem if is_preview => return,
@@ -5162,6 +5304,8 @@ impl NavHistory {
                     timestamp: state.next_timestamp.fetch_add(1, Ordering::SeqCst),
                     is_preview,
                     row,
+                    column,
+                    reveal_from: None,
                 });
             }
         }
@@ -5511,6 +5655,8 @@ mod tests {
             timestamp: 0,
             is_preview: false,
             row: None,
+            column: None,
+            reveal_from: None,
         };
         pane.update(cx, |pane, cx| {
             {

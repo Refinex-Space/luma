@@ -22,17 +22,38 @@ use gpui::{
 };
 use language::{Buffer, HighlightId, LanguageAwareStyling};
 use picker::{Picker, PickerDelegate};
-use project::{Location, LocationLink, Project, ProjectPath};
+use project::{
+    Location, LocationLink, Project, ProjectPath,
+    navigation::{NavigationKind, NavigationQuery, NavigationResults, NavigationScope},
+};
 use settings::{GoToDefinitionFallback, Settings as _};
 use text::{Anchor, Point};
 use theme_settings::ThemeSettings;
-use ui::{Divider, FluentBuilder};
+use ui::{Divider, FluentBuilder, Tooltip};
 use ui::{ListItem, ListItemSpacing, prelude::*};
 use util::ResultExt as _;
 use workspace::item::ItemSettings;
 use workspace::notifications::NotificationId;
 use workspace::pane::NavigationEntry;
 use workspace::{ModalView, Toast, Workspace};
+
+gpui::actions!(lsp_locations, [CycleNavigationScope, PinNavigationResults]);
+
+fn scope_label(scope: NavigationScope) -> &'static str {
+    match scope {
+        NavigationScope::Project => ui::t("Project"),
+        NavigationScope::Worktree => ui::t("Worktree"),
+        NavigationScope::File => ui::t("Current File"),
+    }
+}
+
+fn next_scope(scope: NavigationScope) -> NavigationScope {
+    match scope {
+        NavigationScope::Project => NavigationScope::Worktree,
+        NavigationScope::Worktree => NavigationScope::File,
+        NavigationScope::File => NavigationScope::Project,
+    }
+}
 
 pub fn init(cx: &mut App) {
     spring::init(cx);
@@ -234,9 +255,45 @@ fn handle_definition_locations(
         cx.propagate();
         return;
     }
-    let matches = build_location_matches(&action.locations, cx);
-    if matches.len() < 2 {
+    let project = workspace.read(cx).project().clone();
+    let matches = if let Some(proof) = &action.navigation {
+        let results = proof.read(cx);
+        if !results.belongs_to(&project) {
+            return;
+        }
+        let Some(selected) = results.select(action.locations.clone(), cx) else {
+            return;
+        };
+        let Some(locations) = selected.checked(cx) else {
+            return;
+        };
+        Matches {
+            items: build_location_matches(locations, cx),
+            navigation: Some(selected),
+        }
+    } else {
+        let Some((buffer, position)) = editor
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .text_anchor_for_position(action.position, cx)
+        else {
+            return;
+        };
+        let Some(request) = LocationRequest::at(&editor, &project, buffer, position, cx) else {
+            return;
+        };
+        let Some(matches) = request.resolve(action.locations.clone(), cx) else {
+            return;
+        };
+        matches
+    };
+    if matches.items.len() < 2 && matches.omitted() == 0 {
         cx.propagate();
+        return;
+    }
+    if matches.items.is_empty() {
+        workspace.update(cx, |workspace, cx| notify_changed(workspace, cx));
         return;
     }
     let kind = match action.kind {
@@ -248,15 +305,16 @@ fn handle_definition_locations(
     workspace.update(cx, |workspace, cx| {
         let project = workspace.project().clone();
         workspace.toggle_modal(window, cx, |window, cx| {
-            LspLocationsPicker::new(
+            let mut delegate = LspLocationsDelegate::new(
                 kind,
-                matches,
+                matches.items,
                 project,
                 action.editor.clone(),
                 action.origin.clone(),
-                window,
-                cx,
-            )
+            );
+            delegate.navigation = matches.navigation;
+            delegate.requested_split = action.split;
+            LspLocationsPicker::with_delegate(delegate, window, cx)
         });
     });
 }
@@ -288,18 +346,173 @@ async fn run_picker_query(
     }
 }
 
-/// Runs the query for `kind` and builds the displayable, deduped matches.
-async fn run_picker_matches(
-    kind: LspPickerKind,
-    editor: &WeakEntity<Editor>,
-    workspace: &WeakEntity<Workspace>,
-    project: &Entity<Project>,
-    cx: &mut AsyncWindowContext,
-) -> Option<Vec<LocationMatch>> {
-    let locations = run_picker_query(kind, editor, workspace, project, cx).await?;
-    editor
-        .update(cx, |_, cx| build_location_matches(&locations, cx))
-        .ok()
+fn notify_changed(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+    struct LocationsChanged;
+    workspace.show_toast(
+        Toast::new(
+            NotificationId::unique::<LocationsChanged>(),
+            ui::t("Results changed. Run the query again."),
+        )
+        .autohide(),
+        cx,
+    );
+}
+
+struct Matches {
+    items: Vec<LocationMatch>,
+    navigation: Option<NavigationResults>,
+}
+
+impl Matches {
+    fn omitted(&self) -> usize {
+        self.navigation
+            .as_ref()
+            .map_or(0, NavigationResults::omitted)
+    }
+}
+
+#[derive(Default)]
+struct LocationTasks(HashMap<WeakEntity<Workspace>, Task<()>>);
+impl gpui::Global for LocationTasks {}
+
+struct LocationRequest {
+    editor: WeakEntity<Editor>,
+    buffer: Entity<Buffer>,
+    position: Anchor,
+    query: Option<NavigationQuery>,
+}
+
+impl LocationRequest {
+    fn capture(editor: &Entity<Editor>, project: &Entity<Project>, cx: &App) -> Option<Self> {
+        let (buffer, position) = symbol_trace::cursor(editor.read(cx), cx)?;
+        Self::at(editor, project, buffer, position, cx)
+    }
+
+    fn at(
+        editor: &Entity<Editor>,
+        project: &Entity<Project>,
+        buffer: Entity<Buffer>,
+        position: Anchor,
+        cx: &App,
+    ) -> Option<Self> {
+        let query = if project.read(cx).is_local() && !project.read(cx).is_shared() {
+            Some(NavigationQuery::capture(project, &buffer, cx)?)
+        } else {
+            None
+        };
+        Some(Self {
+            editor: editor.downgrade(),
+            buffer,
+            position,
+            query,
+        })
+    }
+
+    fn current(&self, workspace: &Workspace, cx: &App) -> bool {
+        let Some(editor) = self.editor.upgrade() else {
+            return false;
+        };
+        workspace.active_item_as::<Editor>(cx).as_ref() == Some(&editor)
+            && symbol_trace::cursor(editor.read(cx), cx).is_some_and(|(buffer, position)| {
+                self.buffer == buffer && self.position == position
+            })
+            && self.query.as_ref().is_none_or(|query| query.current(cx))
+    }
+
+    fn resolve(&self, locations: Vec<Location>, cx: &App) -> Option<Matches> {
+        if let Some(query) = &self.query {
+            let proof = query.resolve_for_editor(locations, cx)?;
+            Some(Matches {
+                items: build_location_matches(proof.checked(cx)?, cx),
+                navigation: Some(proof),
+            })
+        } else {
+            Some(Matches {
+                items: build_location_matches(&locations, cx),
+                navigation: None,
+            })
+        }
+    }
+
+    async fn run(
+        &self,
+        kind: LspPickerKind,
+        workspace: &WeakEntity<Workspace>,
+        project: &Entity<Project>,
+        cx: &mut AsyncWindowContext,
+    ) -> Option<Matches> {
+        if !workspace
+            .read_with(cx, |workspace, cx| self.current(workspace, cx))
+            .ok()?
+        {
+            return None;
+        }
+        let request = self
+            .editor
+            .update(cx, |editor, cx| {
+                let query = self.query.as_ref()?;
+                let head = if kind == LspPickerKind::References {
+                    self.position
+                } else {
+                    let provider = editor.semantics_provider()?;
+                    if provider.navigation_project().as_ref() != Some(project) {
+                        return None;
+                    }
+                    let (source, position) = editor.definition_query_position(cx)?;
+                    if source != self.buffer {
+                        return None;
+                    }
+                    position
+                };
+                Some((head, query.request(kind.method(), head, cx)))
+            })
+            .ok()?;
+        if let Some((position, task)) = request {
+            let mut response = match task.await {
+                Ok(response) => response,
+                Err(error) => {
+                    workspace
+                        .update(cx, |owner, cx| {
+                            if self.current(owner, cx) {
+                                owner.show_error(error, cx);
+                            }
+                        })
+                        .log_err();
+                    return None;
+                }
+            };
+            return workspace
+                .read_with(cx, |workspace, cx| {
+                    if !self.current(workspace, cx) {
+                        return None;
+                    }
+                    response.links.retain(|link| {
+                        kind == LspPickerKind::References
+                            || editor::hover_links::exclude_link_to_position(
+                                &self.buffer,
+                                &position,
+                                link,
+                                cx,
+                            )
+                    });
+                    let proof = response.verify(self.query.as_ref()?, cx)?;
+                    Some(Matches {
+                        items: build_location_matches(proof.checked(cx)?, cx),
+                        navigation: Some(proof),
+                    })
+                })
+                .ok()?;
+        }
+        let locations = run_picker_query(kind, &self.editor, workspace, project, cx).await?;
+        workspace
+            .read_with(cx, |workspace, cx| {
+                if !self.current(workspace, cx) {
+                    return None;
+                }
+                self.resolve(locations, cx)
+            })
+            .ok()?
+    }
 }
 
 fn show_no_results_toast(
@@ -332,13 +545,33 @@ pub enum LspPickerKind {
 }
 
 impl LspPickerKind {
+    fn method(self) -> NavigationKind {
+        match self {
+            Self::References => NavigationKind::References,
+            Self::Definition => NavigationKind::Definition,
+            Self::Declaration => NavigationKind::Declaration,
+            Self::Implementation => NavigationKind::Implementation,
+            Self::TypeDefinition => NavigationKind::TypeDefinition,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::References => ui::t("References"),
+            Self::Declaration => ui::t("Declarations"),
+            Self::Definition => ui::t("Definitions"),
+            Self::Implementation => ui::t("Implementations"),
+            Self::TypeDefinition => ui::t("Types"),
+        }
+    }
+
     fn placeholder(self) -> &'static str {
         match self {
-            LspPickerKind::References => "Filter references…",
-            LspPickerKind::Definition => "Filter definitions…",
-            LspPickerKind::Declaration => "Filter declarations…",
-            LspPickerKind::Implementation => "Filter implementations…",
-            LspPickerKind::TypeDefinition => "Filter type definitions…",
+            LspPickerKind::References => ui::t("Filter references…"),
+            LspPickerKind::Definition => ui::t("Filter definitions…"),
+            LspPickerKind::Declaration => ui::t("Filter declarations…"),
+            LspPickerKind::Implementation => ui::t("Filter implementations…"),
+            LspPickerKind::TypeDefinition => ui::t("Filter type definitions…"),
         }
     }
 
@@ -346,11 +579,11 @@ impl LspPickerKind {
     /// appear to silently do nothing.
     fn empty_message(self) -> &'static str {
         match self {
-            LspPickerKind::References => "No references found",
-            LspPickerKind::Definition => "No definitions found",
-            LspPickerKind::Declaration => "No declarations found",
-            LspPickerKind::Implementation => "No implementations found",
-            LspPickerKind::TypeDefinition => "No type definitions found",
+            LspPickerKind::References => ui::t("No references found"),
+            LspPickerKind::Definition => ui::t("No definitions found"),
+            LspPickerKind::Declaration => ui::t("No declarations found"),
+            LspPickerKind::Implementation => ui::t("No implementations found"),
+            LspPickerKind::TypeDefinition => ui::t("No type definitions found"),
         }
     }
 
@@ -382,7 +615,7 @@ impl LspPickerKind {
 
 pub struct LspLocationsPicker {
     picker: Entity<Picker<LspLocationsDelegate>>,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl LspLocationsPicker {
@@ -416,8 +649,12 @@ impl LspLocationsPicker {
     ) {
         let project = workspace.project().clone();
         let fallback = EditorSettings::get_global(cx).go_to_definition_fallback;
+        let Some(request) = LocationRequest::capture(&editor, &project, cx) else {
+            notify_changed(workspace, cx);
+            return;
+        };
         let editor = editor.downgrade();
-        cx.spawn_in(window, async move |workspace, cx| {
+        let task = cx.spawn_in(window, async move |workspace, cx| {
             // The kind the user invoked, kept for user-facing messages even if
             // the query below falls back to references.
             let invoked_kind = kind;
@@ -427,45 +664,88 @@ impl LspLocationsPicker {
             // range and exclude fileless results, so a single distinct result
             // jumps directly and a fileless-only result reports "no results"
             // instead of opening a blank picker.
-            let Some(mut matches) =
-                run_picker_matches(kind, &editor, &workspace, &project, cx).await
-            else {
+            let Some(mut matches) = request.run(kind, &workspace, &project, cx).await else {
                 return;
             };
+            // A single read-only class is deliberately absent from file
+            // matches. Use its verified attachment without creating a file row.
+            if matches.items.is_empty()
+                && matches.omitted() == 0
+                && let Some(proof) = &matches.navigation
+                && let Some(target) = workspace
+                    .read_with(cx, |owner, cx| {
+                        if !request.current(owner, cx) {
+                            return None;
+                        }
+                        let [target] = proof.checked(cx)? else {
+                            return None;
+                        };
+                        target
+                            .buffer
+                            .read(cx)
+                            .file()
+                            .is_none()
+                            .then(|| target.clone())
+                    })
+                    .ok()
+                    .flatten()
+            {
+                if let Ok(task) = editor.update_in(cx, |editor, window, cx| {
+                    editor.open_semantic_location(target, proof.clone(), false, window, cx)
+                }) {
+                    task.await.log_err();
+                }
+                return;
+            }
 
-            if matches.is_empty()
+            if matches.items.is_empty()
+                && matches.omitted() == 0
                 && kind == LspPickerKind::Definition
                 && fallback == GoToDefinitionFallback::FindAllReferences
             {
                 kind = LspPickerKind::References;
-                let Some(references) =
-                    run_picker_matches(kind, &editor, &workspace, &project, cx).await
-                else {
+                let Some(references) = request.run(kind, &workspace, &project, cx).await else {
                     return;
                 };
                 matches = references;
             }
 
-            if matches.is_empty() {
-                show_no_results_toast(&workspace, invoked_kind, cx);
-                return;
-            }
-
-            if matches.len() == 1 {
-                if let Some(location_match) = matches.into_iter().next() {
-                    let location = Location {
-                        buffer: location_match.buffer,
-                        range: location_match.anchor_range,
-                    };
-                    if let Ok(task) = editor.update_in(cx, |editor, window, cx| {
-                        editor.open_location(location, false, window, cx)
-                    }) {
-                        task.await.log_err();
-                    }
+            if matches.items.is_empty() {
+                if matches.omitted() > 0 {
+                    workspace
+                        .update(cx, |owner, cx| notify_changed(owner, cx))
+                        .log_err();
+                } else {
+                    show_no_results_toast(&workspace, invoked_kind, cx);
                 }
                 return;
             }
 
+            if !workspace
+                .update_in(cx, |workspace, window, cx| {
+                    request.current(workspace, cx) && !workspace.has_active_modal(window, cx)
+                })
+                .unwrap_or(false)
+            {
+                return;
+            }
+            // A single surviving candidate is not necessarily unique when
+            // another location was filtered or changed during the query.
+            if matches.items.len() == 1 && matches.omitted() == 0 {
+                if let Some(item) = matches.items.into_iter().next()
+                    && let Ok(task) = editor.update_in(cx, |editor, window, cx| {
+                        let location = item.location();
+                        if let Some(results) = matches.navigation {
+                            editor.open_semantic_location(location, results, false, window, cx)
+                        } else {
+                            editor.open_location(location, false, window, cx)
+                        }
+                    })
+                {
+                    task.await.log_err();
+                }
+                return;
+            }
             workspace
                 .update_in(cx, |workspace, window, cx| {
                     workspace.toggle_modal(window, cx, |window, cx| {
@@ -473,20 +753,34 @@ impl LspLocationsPicker {
                     });
                 })
                 .log_err();
-        })
-        .detach();
+        });
+        // A second request in the same workspace supersedes even a reply
+        // that would otherwise still match the current cursor and version.
+        let owner = cx.weak_entity();
+        if cx
+            .default_global::<LocationTasks>()
+            .0
+            .insert(owner.clone(), task)
+            .is_none()
+        {
+            cx.on_release(move |_, cx| {
+                cx.default_global::<LocationTasks>().0.remove(&owner);
+            })
+            .detach();
+        }
     }
 
     fn new(
         kind: LspPickerKind,
-        matches: Vec<LocationMatch>,
+        matches: Matches,
         project: Entity<Project>,
         editor: WeakEntity<Editor>,
         origin: Option<NavigationEntry>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let delegate = LspLocationsDelegate::new(kind, matches, project, editor, origin);
+        let mut delegate = LspLocationsDelegate::new(kind, matches.items, project, editor, origin);
+        delegate.navigation = matches.navigation;
         Self::with_delegate(delegate, window, cx)
     }
 
@@ -497,20 +791,103 @@ impl LspLocationsPicker {
     ) -> Self {
         let preview = picker_preview::editor_preview(delegate.project.clone(), window, cx);
         let reopenable = delegate.trace.is_none();
+        let owner = delegate.project.clone();
+        let guarded = delegate.navigation.is_some() && delegate.trace.is_none();
         let picker = cx.new(|cx| {
             Picker::list_with_preview(delegate, preview, window, cx).reopenable(reopenable, cx)
         });
-        let subscription = cx.subscribe(&picker, |_, _, _: &DismissEvent, cx| {
-            cx.emit(DismissEvent);
-        });
+        let subscription = cx.subscribe_in(
+            &picker,
+            window,
+            |_, picker, _: &DismissEvent, window, cx| {
+                // The picker is a child of this modal. Hand off focus only after
+                // the parent has notified the workspace that it is closing.
+                cx.emit(DismissEvent);
+                if let Some((owner, title, results)) =
+                    picker.update(cx, |picker, _| picker.delegate.pending_pin.take())
+                    && let Some(workspace) = owner.upgrade()
+                {
+                    editor::semantic_results::pin(&workspace, title, results, window, cx);
+                }
+            },
+        );
+        let mut subscriptions = vec![subscription];
+        if guarded {
+            let check = |this: &Self, cx: &mut Context<Self>| {
+                if !this.picker.read(cx).delegate.trace_current(cx) {
+                    this.picker.update(cx, |picker, cx| {
+                        let delegate = &mut picker.delegate;
+                        delegate.filter_sequence += 1;
+                        delegate.pending_pin = None;
+                        delegate.all_matches.clear();
+                        delegate.matches.clear();
+                        delegate.entries.clear();
+                        delegate.candidates = Arc::default();
+                        picker.retire(cx);
+                    });
+                }
+            };
+            let delegate = &picker.read(cx).delegate;
+            let source = delegate
+                .navigation
+                .as_ref()
+                .and_then(|results| owner.read(cx).get_open_buffer(results.source_path(), cx));
+            let buffers = delegate
+                .all_matches
+                .iter()
+                .map(|item| item.buffer.clone())
+                .chain(source)
+                .collect::<collections::HashSet<_>>();
+            for buffer in buffers {
+                subscriptions.push(cx.subscribe(
+                    &buffer,
+                    move |this, _, event: &language::BufferEvent, cx| {
+                        if matches!(
+                            event,
+                            language::BufferEvent::LanguageChanged(_)
+                                | language::BufferEvent::Reloaded
+                                | language::BufferEvent::FileHandleChanged
+                        ) {
+                            check(this, cx);
+                        }
+                    },
+                ));
+            }
+            subscriptions.push(
+                cx.subscribe(&owner, move |this, _, _: &project::Event, cx| {
+                    check(this, cx)
+                }),
+            );
+            subscriptions.push(cx.observe(&owner, move |this, _, cx| check(this, cx)));
+            subscriptions.push(
+                cx.observe_global::<settings::SettingsStore>(move |this, cx| check(this, cx)),
+            );
+            if let Some(trust) = project::trusted_worktrees::TrustedWorktrees::try_get_global(cx) {
+                subscriptions.push(cx.subscribe(
+                    &trust,
+                    move |this, _, _: &project::trusted_worktrees::TrustedWorktreesEvent, cx| {
+                        check(this, cx)
+                    },
+                ));
+            }
+        }
         Self {
             picker,
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         }
     }
 }
 
-impl ModalView for LspLocationsPicker {}
+impl ModalView for LspLocationsPicker {
+    fn on_before_dismiss(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> workspace::DismissDecision {
+        self.picker
+            .update(cx, |picker, cx| picker.on_before_dismiss(window, cx))
+    }
+}
 
 impl EventEmitter<DismissEvent> for LspLocationsPicker {}
 
@@ -521,8 +898,17 @@ impl Focusable for LspLocationsPicker {
 }
 
 impl Render for LspLocationsPicker {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().child(self.picker.clone())
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .key_context("LspLocationsPicker")
+            .on_action(cx.listener(|this, _: &CycleNavigationScope, window, cx| {
+                this.picker
+                    .update(cx, |picker, cx| picker.delegate.change_scope(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &PinNavigationResults, _, cx| {
+                this.picker.update(cx, |picker, cx| picker.delegate.pin(cx));
+            }))
+            .child(self.picker.clone())
     }
 }
 
@@ -545,8 +931,23 @@ enum Entry {
     Separator,
 }
 
+impl LocationMatch {
+    fn location(&self) -> Location {
+        Location {
+            buffer: self.buffer.clone(),
+            range: self.anchor_range.clone(),
+        }
+    }
+}
+
 struct LspLocationsDelegate {
     kind: LspPickerKind,
+    navigation: Option<NavigationResults>,
+    scope: NavigationScope,
+    requested_split: bool,
+    filter_sequence: u64,
+    filtering: bool,
+    pending_pin: Option<(WeakEntity<Workspace>, SharedString, NavigationResults)>,
     trace: Option<symbol_trace::Trace>,
     project: Entity<Project>,
     editor: WeakEntity<Editor>,
@@ -586,6 +987,12 @@ impl LspLocationsDelegate {
         let matches = (0..all_matches.len()).collect();
         let mut this = Self {
             kind,
+            navigation: None,
+            scope: NavigationScope::Project,
+            requested_split: false,
+            filter_sequence: 0,
+            filtering: false,
+            pending_pin: None,
             trace: None,
             project,
             editor,
@@ -601,6 +1008,57 @@ impl LspLocationsDelegate {
         this
     }
 
+    fn change_scope(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        if self.navigation.is_none() || !self.trace_current(cx) {
+            return;
+        }
+        self.scope = next_scope(self.scope);
+        self.rebuild_entries();
+        cx.defer_in(window, |picker, window, cx| picker.refresh(window, cx));
+        cx.notify();
+    }
+
+    fn pin(&mut self, cx: &mut Context<Picker<Self>>) {
+        if !editor::semantic_results::available(cx) || self.filtering || !self.trace_current(cx) {
+            return;
+        }
+        let Some(results) = self.navigation.as_ref() else {
+            return;
+        };
+        let Some(workspace) = self
+            .editor
+            .upgrade()
+            .and_then(|editor| editor.read(cx).workspace())
+        else {
+            return;
+        };
+        let targets = self.entries.iter().filter_map(|entry| {
+            let Entry::Match(index) = entry else {
+                return None;
+            };
+            self.all_matches.get(*index).map(LocationMatch::location)
+        });
+        let Some(selected) = results.select(targets, cx) else {
+            return;
+        };
+        if selected.checked(cx).is_none_or(|items| items.is_empty()) {
+            return;
+        }
+        let title = if self.trace.is_some() {
+            ui::t("Trace Symbol Origins")
+        } else {
+            self.kind.title()
+        };
+        let title = selected
+            .source_path()
+            .path
+            .file_name()
+            .map(|file| format!("{title} · {file}"))
+            .unwrap_or_else(|| title.to_owned());
+        self.pending_pin = Some((workspace.downgrade(), title.into(), selected));
+        cx.emit(DismissEvent);
+    }
+
     /// Rebuilds the grouped [`Self::entries`] from the filtered [`Self::matches`]:
     /// one header per file, its matches, and a separator before every group
     /// after the first. Selection snaps to the first selectable row.
@@ -609,7 +1067,21 @@ impl LspLocationsDelegate {
         let mut last_path: Option<&ProjectPath> = None;
         let mut max_line_number = 0;
         for &match_index in &self.matches {
-            let location_match = &self.all_matches[match_index];
+            let Some(location_match) = self.all_matches.get(match_index) else {
+                continue;
+            };
+            if let Some(results) = &self.navigation {
+                let origin = results.source_path();
+                match self.scope {
+                    NavigationScope::File if origin != &location_match.path => continue,
+                    NavigationScope::Worktree
+                        if origin.worktree_id != location_match.path.worktree_id =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if last_path != Some(&location_match.path) {
                 if last_path.is_some() {
                     entries.push(Entry::Separator);
@@ -639,6 +1111,14 @@ impl LspLocationsDelegate {
     }
 
     fn open_selected(&mut self, split: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let split = split || self.requested_split;
+        if self.filtering {
+            return;
+        }
+        if !self.trace_current(cx) {
+            cx.emit(DismissEvent);
+            return;
+        }
         let Some(location_match) = self.selected_location_match() else {
             return;
         };
@@ -656,7 +1136,16 @@ impl LspLocationsDelegate {
         };
         editor
             .update(cx, |editor, cx| {
-                if let Some(origin) = self.origin.take() {
+                if let Some(results) = &self.navigation {
+                    editor.open_semantic_location_from(
+                        location,
+                        results.clone(),
+                        self.origin.take(),
+                        split,
+                        window,
+                        cx,
+                    )
+                } else if let Some(origin) = self.origin.take() {
                     editor.navigate_to_hover_links(
                         None,
                         vec![HoverLink::Text(LocationLink {
@@ -748,7 +1237,12 @@ fn build_location_matches(locations: &[Location], cx: &App) -> Vec<LocationMatch
 
     // Group by file and order by position so the grouped display list is stable,
     // then drop exact-duplicate ranges a server may report more than once.
-    matches.sort_by(|a, b| a.path.cmp(&b.path).then(a.range.start.cmp(&b.range.start)));
+    matches.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then(a.range.start.cmp(&b.range.start))
+            .then(a.range.end.cmp(&b.range.end))
+    });
     matches.dedup_by(|a, b| a.path == b.path && a.range == b.range);
     matches
 }
@@ -768,7 +1262,70 @@ impl PickerDelegate for LspLocationsDelegate {
     }
 
     fn render_header(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
-        self.trace.as_ref().map(|trace| trace.header(cx))
+        if !self.trace_current(cx) {
+            return None;
+        }
+        let header = self.trace.as_ref().map(|trace| trace.header(cx));
+        let Some(results) = self.navigation.as_ref() else {
+            return header;
+        };
+        let count = self
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Match(_)))
+            .count();
+        let pin = ui::t("Show in Find Window");
+        let omitted = results.omitted();
+        let actions = h_flex()
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .min_w_0()
+            .child(
+                div().flex_1().min_w_0().child(
+                    Label::new(format!("{}  {count}", self.kind.title()))
+                        .size(LabelSize::Small)
+                        .truncate(),
+                ),
+            )
+            .when(omitted > 0, |bar| {
+                bar.child(
+                    Icon::new(IconName::Warning)
+                        .color(Color::Warning)
+                        .size(IconSize::Small),
+                )
+                .child(
+                    Label::new(ui::t("Partial results"))
+                        .color(Color::Warning)
+                        .size(LabelSize::Small),
+                )
+            })
+            .child(
+                Button::new("navigation-scope", scope_label(self.scope))
+                    .label_size(LabelSize::Small)
+                    .tooltip(|_, cx| {
+                        Tooltip::for_action(ui::t("Change Scope"), &CycleNavigationScope, cx)
+                    })
+                    .on_click(cx.listener(|picker, _, window, cx| {
+                        picker.delegate.change_scope(window, cx)
+                    })),
+            )
+            .when(editor::semantic_results::available(cx), |bar| {
+                bar.child(
+                    IconButton::toolbar("pin-navigation-results", IconName::Pin, pin)
+                        .disabled(count == 0 || self.filtering)
+                        .tooltip(move |_, cx| Tooltip::for_action(pin, &PinNavigationResults, cx))
+                        .on_click(cx.listener(|picker, _, _, cx| picker.delegate.pin(cx))),
+                )
+            });
+        Some(
+            v_flex()
+                .w_full()
+                .children(header)
+                .child(actions)
+                .into_any_element(),
+        )
     }
 
     fn match_count(&self) -> usize {
@@ -776,7 +1333,7 @@ impl PickerDelegate for LspLocationsDelegate {
     }
 
     fn can_select(&self, ix: usize, _window: &mut Window, _cx: &mut Context<Picker<Self>>) -> bool {
-        matches!(self.entries.get(ix), Some(Entry::Match(_)))
+        !self.filtering && matches!(self.entries.get(ix), Some(Entry::Match(_)))
     }
 
     fn selected_index(&self) -> usize {
@@ -802,6 +1359,9 @@ impl PickerDelegate for LspLocationsDelegate {
         _window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
+        self.filter_sequence += 1;
+        self.filtering = true;
+        let revision = self.filter_sequence;
         let query = query.trim().to_owned();
         let candidates = self.candidates.clone();
         cx.spawn(async move |picker, cx| {
@@ -828,11 +1388,15 @@ impl PickerDelegate for LspLocationsDelegate {
             };
             picker
                 .update(cx, |picker, cx| {
-                    picker.delegate.matches = matches;
-                    picker.delegate.rebuild_entries();
-                    cx.notify();
+                    let delegate = &mut picker.delegate;
+                    if delegate.filter_sequence == revision {
+                        delegate.filtering = false;
+                        delegate.matches = matches;
+                        delegate.rebuild_entries();
+                        cx.notify();
+                    }
                 })
-                .ok();
+                .log_err();
         })
     }
 
@@ -845,7 +1409,7 @@ impl PickerDelegate for LspLocationsDelegate {
     }
 
     fn try_get_preview_data_for_match(&self, cx: &App) -> Option<picker::PreviewUpdate> {
-        if !self.trace_current(cx) {
+        if self.filtering || !self.trace_current(cx) {
             return None;
         }
         let location_match = self.selected_location_match()?;
@@ -865,6 +1429,9 @@ impl PickerDelegate for LspLocationsDelegate {
         _window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
+        if !self.trace_current(cx) {
+            return None;
+        }
         match self.entries.get(ix)? {
             Entry::Separator => Some(
                 div()
@@ -879,12 +1446,33 @@ impl PickerDelegate for LspLocationsDelegate {
                     .file_name()
                     .map(|name| name.to_string())
                     .unwrap_or_default();
-                let directory = path
+                let project = self.project.read(cx);
+                let parent = path
                     .path
                     .parent()
                     .map(|parent| parent.display(path_style))
-                    .map(SharedString::new)
                     .unwrap_or_default();
+                let directory = if project.visible_worktrees(cx).nth(1).is_some()
+                    && let Some(root) = project.worktree_for_id(path.worktree_id, cx)
+                {
+                    let root = root.read(cx);
+                    let duplicate = project.visible_worktrees(cx).any(|other| {
+                        let other = other.read(cx);
+                        other.id() != root.id() && other.root_name() == root.root_name()
+                    });
+                    let name = if duplicate {
+                        root.abs_path().display().to_string()
+                    } else {
+                        root.root_name_str().to_owned()
+                    };
+                    SharedString::from(if parent.is_empty() {
+                        name
+                    } else {
+                        format!("{name} · {parent}")
+                    })
+                } else {
+                    SharedString::new(parent)
+                };
                 let file_icon = ItemSettings::get_global(cx)
                     .file_icons
                     .then(|| FileIcons::get_icon(path.path.as_std_path(), cx))
@@ -1070,6 +1658,347 @@ mod tests {
             let xyz = abc;
         }
     "#};
+
+    #[derive(Default)]
+    pub(super) struct Pins(pub Vec<NavigationResults>);
+    impl gpui::Global for Pins {}
+
+    pub(super) fn install_pins(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(editor::semantic_results::OpenSemanticResults(
+                |workspace, title, results, window, cx| {
+                    assert!(!title.is_empty());
+                    assert!(results.belongs_to(workspace.project()));
+                    assert!(
+                        !workspace.has_active_modal(window, cx),
+                        "pinning left the old modal focused"
+                    );
+                    cx.default_global::<Pins>().0.push(results);
+                },
+            ));
+        });
+    }
+
+    #[gpui::test]
+    async fn navigation_picker_does_not_materialize_external_or_private_documents(
+        cx: &mut TestAppContext,
+    ) {
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state(SOURCE);
+        let project = cx.update_workspace(|workspace, _, _| workspace.project().clone());
+        let fs = cx.update(|_, cx| project.read(cx).fs().as_fake());
+        let root = EditorLspTestContext::root_path();
+        let private = root.join("withheld.rs");
+        let external = root.with_file_name("unrelated.rs");
+        fs.insert_file(&private, b"abc".to_vec()).await;
+        fs.insert_file(&external, b"abc".to_vec()).await;
+        cx.update(|_, cx| {
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(r#"{"private_files":["**/withheld.rs"]}"#, cx)
+                    .expect("private path policy");
+            });
+        });
+        cx.run_until_parked();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let _subscription = project.update(&mut **cx, |project, cx| {
+            let opened = opened.clone();
+            cx.subscribe(project.buffer_store(), move |_, _, event, _| {
+                if matches!(
+                    event,
+                    project::buffer_store::BufferStoreEvent::BufferAdded(_)
+                ) {
+                    opened.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        });
+        let rejected = [private, external].map(|file| lsp::Uri::from_file_path(file).expect("URI"));
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(move |params, _| {
+                let mut hits = references(
+                    params.text_document_position.text_document.uri,
+                    &[(2, 14, 17)],
+                );
+                for uri in &rejected {
+                    hits.extend(references(uri.clone(), &[(0, 0, 3)]));
+                }
+                async move { Ok(Some(hits)) }
+            });
+        open(&mut cx, LspPickerKind::References);
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            0,
+            "filter before BufferAdded"
+        );
+        let picker = active_picker(&mut cx).expect("partial matches must not auto-jump");
+        cx.update(|_, cx| {
+            let delegate = &picker.read(cx).picker.read(cx).delegate;
+            let scope = delegate.navigation.as_ref().expect("validated");
+            assert_eq!(scope.omitted(), 2);
+            assert_eq!(scope.checked(cx).expect("matches").len(), 1);
+            assert_eq!(project.read(cx).worktrees(cx).count(), 1);
+        });
+        cx.assert_editor_state(SOURCE);
+    }
+
+    #[gpui::test]
+    async fn navigation_picker_rejects_reversed_or_invalid_utf16_before_deduplication(
+        cx: &mut TestAppContext,
+    ) {
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                definition_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        let source = "fn use_it() { coˇst(); }\n// 😀 cost";
+        cx.set_state(source);
+        cx.lsp
+            .set_request_handler::<lsp::request::GotoDefinition, _, _>(async move |params, _| {
+                let uri = params.text_document_position_params.text_document.uri;
+                let targets = references(
+                    uri,
+                    &[(1, 6, 10), (1, 10, 6), (1, 4, 10), (1, 6, 110), (100, 0, 1)],
+                );
+                Ok(Some(lsp::GotoDefinitionResponse::Array(targets)))
+            });
+        open(&mut cx, LspPickerKind::Definition);
+        let picker = active_picker(&mut cx).expect("one valid and four omitted");
+        cx.update(|_, cx| {
+            let delegate = &picker.read(cx).picker.read(cx).delegate;
+            let scope = delegate.navigation.as_ref().expect("validated");
+            assert_eq!(scope.omitted(), 4);
+            let [location] = scope.checked(cx).expect("matches") else {
+                panic!("one surviving item")
+            };
+            assert_eq!(
+                location.range.to_point(location.buffer.read(cx)),
+                Point::new(1, 8)..Point::new(1, 12)
+            );
+        });
+        cx.assert_editor_state(source);
+    }
+
+    #[gpui::test]
+    async fn navigation_closed_picker_cannot_reopen_an_invalid_preview(cx: &mut TestAppContext) {
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state(SOURCE);
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                Ok(Some(references(
+                    params.text_document_position.text_document.uri,
+                    &[(1, 8, 11), (2, 14, 17)],
+                )))
+            });
+        open(&mut cx, LspPickerKind::References);
+        assert!(active_picker(&mut cx).is_some());
+        cx.update_workspace(|workspace, window, cx| assert!(workspace.hide_modal(window, cx)));
+        cx.run_until_parked();
+        assert!(active_picker(&mut cx).is_none());
+        cx.set_state("fn updated() {ˇ}");
+        cx.run_until_parked();
+        cx.dispatch_action(workspace::ReopenLastPicker);
+        cx.run_until_parked();
+        assert!(
+            active_picker(&mut cx).is_none(),
+            "retired picker was reopened"
+        );
+    }
+    #[gpui::test]
+    async fn navigation_picker_pins_only_filtered_locations_after_dismissal(
+        cx: &mut TestAppContext,
+    ) {
+        install_pins(cx);
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state(SOURCE);
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                let uri = params.text_document_position.text_document.uri;
+                Ok(Some(references(uri, &[(1, 8, 11), (2, 14, 17)])))
+            });
+        open(&mut cx, LspPickerKind::References);
+        let picker = active_picker(&mut cx).expect("locations");
+        cx.update(|window, cx| {
+            picker
+                .read(cx)
+                .picker
+                .clone()
+                .update(cx, |picker, cx| picker.set_query("xyz", window, cx));
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(CycleNavigationScope);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let delegate = &picker.read(cx).picker.read(cx).delegate;
+            assert_eq!(delegate.scope, NavigationScope::Worktree);
+            assert_eq!(delegate.matches.len(), 1);
+        });
+        cx.dispatch_action(PinNavigationResults);
+        cx.run_until_parked();
+        assert!(active_picker(&mut cx).is_none());
+        cx.update(|_, cx| {
+            let pins = &cx.global::<Pins>().0;
+            let [one] = pins.as_slice() else {
+                panic!("one pinned result expected")
+            };
+            let [location] = one.checked(cx).expect("current") else {
+                panic!("one filtered match expected")
+            };
+            assert_eq!(
+                location.range.to_point(location.buffer.read(cx)),
+                Point::new(2, 14)..Point::new(2, 17)
+            );
+        });
+        cx.assert_editor_state(SOURCE);
+        cx.set_state("fn updated() {ˇ}");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(cx.global::<Pins>().0.iter().all(|pin| !pin.current(cx))));
+    }
+
+    #[gpui::test]
+    async fn navigation_change_after_confirmation_must_not_create_a_split(cx: &mut TestAppContext) {
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state(SOURCE);
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                let uri = params.text_document_position.text_document.uri;
+                Ok(Some(references(uri, &[(1, 8, 11), (2, 14, 17)])))
+            });
+        open(&mut cx, LspPickerKind::References);
+        let picker = active_picker(&mut cx).expect("matches");
+        let buffer = cx.multibuffer(|buffer, _| buffer.as_singleton().expect("buffer"));
+        cx.update(|window, cx| {
+            picker
+                .read(cx)
+                .picker
+                .clone()
+                .update(cx, |picker, cx| picker.delegate.confirm(true, window, cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, "// current\n")], None, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update_workspace(|workspace, _, _| assert_eq!(workspace.panes().len(), 1));
+        cx.update(|_, cx| {
+            assert!(
+                picker
+                    .read(cx)
+                    .picker
+                    .read(cx)
+                    .delegate
+                    .try_get_preview_data_for_match(cx)
+                    .is_none()
+            )
+        });
+    }
+
+    #[gpui::test]
+    async fn navigation_drops_a_late_reference_reply_when_the_origin_has_changed(
+        cx: &mut TestAppContext,
+    ) {
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state(SOURCE);
+        let delay = Duration::from_secs(1);
+        let replies = Arc::new(AtomicUsize::new(0));
+        let completed = replies.clone();
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(move |params, app| {
+                let completed = completed.clone();
+                async move {
+                    app.background_executor().timer(delay).await;
+                    completed.fetch_add(1, Ordering::SeqCst);
+                    let uri = params.text_document_position.text_document.uri;
+                    Ok(Some(references(uri, &[(1, 8, 11), (2, 14, 17)])))
+                }
+            });
+        open(&mut cx, LspPickerKind::References);
+        cx.set_state("fn changed() { let xˇyz = 2; }\n");
+        cx.executor().advance_clock(delay);
+        cx.run_until_parked();
+        assert_eq!(replies.load(Ordering::SeqCst), 1);
+        assert!(
+            active_picker(&mut cx).is_none(),
+            "a reply for the old document took over the active editor"
+        );
+        cx.assert_editor_state("fn changed() { let xˇyz = 2; }\n");
+    }
+
+    #[gpui::test]
+    async fn navigation_back_and_forward_restore_individual_columns(cx: &mut TestAppContext) {
+        let mut cx = rust_cx(Default::default(), cx).await;
+        cx.set_state("fn f() { ˇf(); f(); f(); }");
+        let pane = cx.update_workspace(|workspace, _, cx| {
+            let pane = workspace.active_pane().clone();
+            pane.update(cx, |pane, cx| pane.nav_history_mut().clear(cx));
+            pane
+        });
+        for column in [14, 19] {
+            cx.update_editor(|editor, window, cx| {
+                editor.create_nav_history_entry(cx);
+                editor.change_selections(
+                    editor::SelectionEffects::default().nav_history(false),
+                    window,
+                    cx,
+                    |s| s.select_ranges([Point::new(0, column)..Point::new(0, column)]),
+                );
+            });
+        }
+        for (back, expected) in [
+            (true, "fn f() { f(); ˇf(); f(); }"),
+            (true, "fn f() { ˇf(); f(); f(); }"),
+            (false, "fn f() { f(); ˇf(); f(); }"),
+            (false, "fn f() { f(); f(); ˇf(); }"),
+        ] {
+            cx.update_workspace(|workspace, window, cx| {
+                if back {
+                    workspace.go_back(pane.downgrade(), window, cx)
+                } else {
+                    workspace.go_forward(pane.downgrade(), window, cx)
+                }
+            })
+            .await
+            .expect("history");
+            cx.run_until_parked();
+            cx.assert_editor_state(expected);
+        }
+    }
 
     #[gpui::test]
     async fn test_multiple_references_open_picker(cx: &mut TestAppContext) {
@@ -1304,6 +2233,49 @@ mod tests {
             cx.update(|window, _| window.remove_window());
             cx.run_until_parked();
         }
+    }
+
+    #[gpui::test]
+    async fn navigation_split_click_requires_an_explicit_choice_for_partial_results(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(crate::init);
+        let (mut cx, requests) =
+            cmd_click_request_with_split(cx, false, &[(2, 14, 17), (2, 17, 14)], true).await;
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        cx.update_workspace(|workspace, _, _| {
+            assert_eq!(
+                workspace.panes().len(),
+                1,
+                "an omitted target must not imply a unique result"
+            )
+        });
+        let modal = active_picker(&mut cx).expect("partial results picker");
+        cx.update(|window, cx| {
+            let picker = modal.read(cx).picker.clone();
+            picker.update(cx, |picker, cx| {
+                assert_eq!(
+                    picker
+                        .delegate
+                        .navigation
+                        .as_ref()
+                        .expect("proof")
+                        .omitted(),
+                    1
+                );
+                picker.delegate.confirm(false, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update_workspace(|workspace, _, _| {
+            assert_eq!(
+                workspace.panes().len(),
+                2,
+                "the confirmed jump keeps the requested split"
+            )
+        });
     }
 
     #[gpui::test]
@@ -1632,6 +2604,15 @@ mod tests {
         empty_hover: bool,
         targets: &[(u32, u32, u32)],
     ) -> (EditorLspTestContext, Arc<AtomicUsize>) {
+        cmd_click_request_with_split(cx, empty_hover, targets, false).await
+    }
+
+    async fn cmd_click_request_with_split(
+        cx: &mut TestAppContext,
+        empty_hover: bool,
+        targets: &[(u32, u32, u32)],
+        split: bool,
+    ) -> (EditorLspTestContext, Arc<AtomicUsize>) {
         let mut cx = rust_cx(
             lsp::ServerCapabilities {
                 definition_provider: Some(lsp::OneOf::Left(true)),
@@ -1678,7 +2659,10 @@ mod tests {
             let modifiers = cx.read(Modifiers::secondary_key);
             cx.simulate_mouse_move(position, None, modifiers);
         }
-        let modifiers = cx.read(Modifiers::secondary_key);
+        let modifiers = Modifiers {
+            alt: split,
+            ..cx.read(Modifiers::secondary_key)
+        };
         cx.simulate_click(position, modifiers);
         cx.simulate_modifiers_change(Modifiers::none());
         (cx, requests)

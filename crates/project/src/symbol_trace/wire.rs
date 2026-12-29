@@ -52,7 +52,7 @@ pub(super) fn query(
     }
 }
 
-fn path(raw: &str, tree: &worktree::Snapshot) -> Option<ProjectPath> {
+pub(crate) fn path(raw: &str, tree: &worktree::Snapshot) -> Option<ProjectPath> {
     if raw.len() > 4096 || raw.trim() != raw || raw.contains(['?', '#']) {
         return None;
     }

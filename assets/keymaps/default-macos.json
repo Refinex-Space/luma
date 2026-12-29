@@ -1540,8 +1540,19 @@
     "use_key_equivalents": true,
     "bindings": {
       "cmd-k cmd-h": "call_hierarchy::ToggleDirection",
+      "cmd-k g": "call_hierarchy::ToggleCallSites",
+      "cmd-k f": "call_hierarchy::CycleCallScope",
+      "cmd-k enter": "call_hierarchy::PinCallSites",
       "cmd-k right": "menu::SelectChild",
       "cmd-k left": "menu::SelectParent",
+    },
+  },
+  {
+    "context": "LspLocationsPicker > Picker > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-k f": "lsp_locations::CycleNavigationScope",
+      "cmd-k enter": "lsp_locations::PinNavigationResults",
     },
   },
   {

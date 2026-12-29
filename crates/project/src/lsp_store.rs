@@ -7198,6 +7198,35 @@ impl LspStore {
             );
         }
 
+        self.request_local_lsp(buffer, server, request, R::response_from_lsp, cx)
+    }
+
+    // Some callers must verify provider coordinates and access before a
+    // response materializes a buffer. Keep transport, routing and cancellation
+    // identical to other local requests and substitute only the final decoder.
+    pub(crate) fn request_local_lsp<R, T, F>(
+        &mut self,
+        buffer: Entity<Buffer>,
+        server: LanguageServerToQuery,
+        request: R,
+        decode: impl FnOnce(
+            R,
+            <R::LspRequest as lsp::request::Request>::Result,
+            Entity<Self>,
+            Entity<Buffer>,
+            LanguageServerId,
+            AsyncApp,
+        ) -> F
+        + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<T>>
+    where
+        R: LspCommand,
+        <R::LspRequest as lsp::request::Request>::Result: Send,
+        <R::LspRequest as lsp::request::Request>::Params: Send,
+        T: From<R::Response> + 'static,
+        F: Future<Output = Result<T>> + 'static,
+    {
         let query_outcome = buffer.update(cx, |buffer, cx| {
             let mut early_response = None;
             if let Some(local) = self.as_local() {
@@ -7240,13 +7269,15 @@ impl LspStore {
         });
         let language_server = match query_outcome {
             LanguageServerQueryOutcome::Query(language_server) => language_server,
-            LanguageServerQueryOutcome::Respond(response) => return Task::ready(Ok(response)),
+            LanguageServerQueryOutcome::Respond(response) => {
+                return Task::ready(Ok(response.into()));
+            }
         };
 
         let file = File::from_dyn(buffer.read(cx).file()).and_then(File::as_local);
 
         let Some(file) = file else {
-            return Task::ready(Ok(Default::default()));
+            return Task::ready(Ok(R::Response::default().into()));
         };
 
         let lsp_params =
@@ -7325,15 +7356,15 @@ impl LspStore {
                 err.context(context)
             })?;
 
-            request
-                .response_from_lsp(
-                    response,
-                    this.upgrade().context("no app context")?,
-                    buffer,
-                    language_server.server_id(),
-                    cx.clone(),
-                )
-                .await
+            decode(
+                request,
+                response,
+                this.upgrade().context("no app context")?,
+                buffer,
+                language_server.server_id(),
+                cx.clone(),
+            )
+            .await
         })
     }
 
@@ -8659,6 +8690,121 @@ impl LspStore {
         }
     }
 
+    pub fn prepare_call_hierarchy_with_status(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        position: PointUtf16,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<CallHierarchyResponse<CallHierarchyItem>>> {
+        if let Err(error) = self.check_call_hierarchy_source(buffer, cx) {
+            return Task::ready(Err(error));
+        }
+        let request = PrepareCallHierarchy { position };
+        let scope = buffer.read(cx).snapshot().language_scope_at(position);
+        let mut servers = self
+            .language_server_ids_for_request(buffer, &request, cx)
+            .into_iter()
+            .filter(|id| {
+                scope.as_ref().is_none_or(|scope| {
+                    self.language_server_adapter_for_id(*id)
+                        .is_some_and(|adapter| scope.language_allowed(&adapter.name))
+                })
+            })
+            .collect::<Vec<_>>();
+        servers.sort_unstable();
+        let requests = servers
+            .into_iter()
+            .map(|id| {
+                self.request_lsp(
+                    buffer.clone(),
+                    LanguageServerToQuery::Other(id),
+                    request.clone(),
+                    cx,
+                )
+            })
+            .collect::<Vec<_>>();
+        cx.background_spawn(async move {
+            let mut batch = CallHierarchyResponse::default();
+            let mut failure = None;
+            for response in join_all(requests).await {
+                match response {
+                    Ok(response) => {
+                        batch.items.extend(response.items);
+                        batch.omitted += response.omitted;
+                    }
+                    Err(error) => {
+                        batch.omitted += 1;
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+            if batch.items.is_empty()
+                && let Some(error) = failure
+            {
+                return Err(error);
+            }
+            batch.items = dedup_call_hierarchy_items(batch.items);
+            Ok(batch)
+        })
+    }
+
+    fn check_call_hierarchy_source(&self, buffer: &Entity<Buffer>, cx: &App) -> Result<()> {
+        let document = buffer.read(cx);
+        let file = File::from_dyn(document.file()).context("Missing call hierarchy source")?;
+        let path = ProjectPath::from_file(file, cx);
+        anyhow::ensure!(
+            file.is_local()
+                && !file.is_private()
+                && !document.has_conflict()
+                && self.buffer_store.read(cx).get_by_path(&path).as_ref() == Some(buffer)
+                && self.local_symbol_file(&path, cx).is_some(),
+            "Call hierarchy source is not available"
+        );
+        Ok(())
+    }
+
+    fn check_call_hierarchy_route(&self, item: &CallHierarchyItem, cx: &mut App) -> Result<()> {
+        self.check_call_hierarchy_source(&item.buffer, cx)?;
+        let active = item.buffer.update(cx, |buffer, cx| {
+            self.language_server_for_local_buffer(buffer, item.server_id, cx)
+                .is_some_and(|(_, server)| server.is_connected())
+        });
+        anyhow::ensure!(active, "Call hierarchy service unavailable");
+        Ok(())
+    }
+
+    pub fn incoming_calls_with_status(
+        &mut self,
+        item: CallHierarchyItem,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<CallHierarchyResponse<IncomingCall>>> {
+        if let Err(error) = self.check_call_hierarchy_route(&item, cx) {
+            return Task::ready(Err(error));
+        }
+        self.request_lsp(
+            item.buffer.clone(),
+            LanguageServerToQuery::Other(item.server_id),
+            GetIncomingCalls { item },
+            cx,
+        )
+    }
+
+    pub fn outgoing_calls_with_status(
+        &mut self,
+        item: CallHierarchyItem,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<CallHierarchyResponse<OutgoingCall>>> {
+        if let Err(error) = self.check_call_hierarchy_route(&item, cx) {
+            return Task::ready(Err(error));
+        }
+        self.request_lsp(
+            item.buffer.clone(),
+            LanguageServerToQuery::Other(item.server_id),
+            GetOutgoingCalls { item },
+            cx,
+        )
+    }
+
     pub fn prepare_call_hierarchy(
         &mut self,
         buffer: &Entity<Buffer>,
@@ -8702,23 +8848,14 @@ impl LspStore {
                 Ok(Some(dedup_call_hierarchy_items(
                     items
                         .into_iter()
-                        .collect::<Result<Vec<Vec<_>>>>()?
+                        .collect::<Result<Vec<_>>>()?
                         .into_iter()
-                        .flatten(),
+                        .flat_map(|batch| batch.items),
                 )))
             })
         } else {
-            let task = self.request_multiple_lsp_locally(
-                buffer,
-                Some(position),
-                PrepareCallHierarchy { position },
-                cx,
-            );
-            cx.background_spawn(async move {
-                Ok(Some(dedup_call_hierarchy_items(
-                    task.await.into_iter().flat_map(|(_, items)| items),
-                )))
-            })
+            let task = self.prepare_call_hierarchy_with_status(buffer, position, cx);
+            cx.background_spawn(async move { Ok(Some(task.await?.verified()?)) })
         }
     }
 
@@ -8761,20 +8898,15 @@ impl LspStore {
                 Ok(Some(
                     calls
                         .into_iter()
-                        .collect::<Result<Vec<Vec<_>>>>()?
+                        .collect::<Result<Vec<_>>>()?
                         .into_iter()
-                        .flatten()
+                        .flat_map(|batch| batch.items)
                         .collect(),
                 ))
             })
         } else {
-            let task = self.request_lsp(
-                buffer,
-                LanguageServerToQuery::Other(server_id),
-                GetIncomingCalls { item },
-                cx,
-            );
-            cx.background_spawn(async move { Ok(Some(task.await?)) })
+            let task = self.incoming_calls_with_status(item, cx);
+            cx.background_spawn(async move { Ok(Some(task.await?.verified()?)) })
         }
     }
 
@@ -8817,20 +8949,15 @@ impl LspStore {
                 Ok(Some(
                     calls
                         .into_iter()
-                        .collect::<Result<Vec<Vec<_>>>>()?
+                        .collect::<Result<Vec<_>>>()?
                         .into_iter()
-                        .flatten()
+                        .flat_map(|batch| batch.items)
                         .collect(),
                 ))
             })
         } else {
-            let task = self.request_lsp(
-                buffer,
-                LanguageServerToQuery::Other(server_id),
-                GetOutgoingCalls { item },
-                cx,
-            );
-            cx.background_spawn(async move { Ok(Some(task.await?)) })
+            let task = self.outgoing_calls_with_status(item, cx);
+            cx.background_spawn(async move { Ok(Some(task.await?.verified()?)) })
         }
     }
 
@@ -11674,6 +11801,122 @@ impl LspStore {
         }
     }
 
+    fn local_symbol_file(
+        &self,
+        path: &ProjectPath,
+        cx: &App,
+    ) -> Option<(
+        Entity<Worktree>,
+        Entry,
+        Option<(gpui::EntityId, WorktreeTrustVersion)>,
+    )> {
+        let store = self.worktree_store.read(cx);
+        let tree = store.worktree_for_id(path.worktree_id, cx)?;
+        if !tree.read(cx).is_local()
+            || !crate::symbol_index::can_inspect_worktree_source(
+                &self.worktree_store,
+                path,
+                false,
+                cx,
+            )
+        {
+            return None;
+        }
+        self.buffer_store
+            .read(cx)
+            .generated_java
+            .check_destination(path, store, cx)
+            .ok()?;
+        let trust = if let Some(trust) = TrustedWorktrees::try_get_global(cx) {
+            Some((
+                trust.entity_id(),
+                trust.read(cx).worktree_trust_version(
+                    &self.worktree_store,
+                    path.worktree_id,
+                    cx,
+                )?,
+            ))
+        } else {
+            None
+        };
+        Some((tree, store.entry_for_path(path, cx)?.clone(), trust))
+    }
+
+    pub(crate) fn open_local_symbol_buffer(
+        &mut self,
+        uri: lsp::Uri,
+        server_id: LanguageServerId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Entity<Buffer>>>> {
+        if uri.scheme() == "jdt" {
+            let task = self.open_java_class(uri, server_id, cx);
+            return cx.spawn(async move |_, _| task.await.map(Some));
+        }
+        let Some(server) = self
+            .language_server_for_id(server_id)
+            .filter(|server| server.is_connected())
+        else {
+            return Task::ready(Err(anyhow!("Call hierarchy service unavailable")));
+        };
+        if uri.scheme() != "file" {
+            return Task::ready(Ok(None));
+        }
+        let Ok(absolute) = uri.to_file_path_ext(self.worktree_store.read(cx).path_style()) else {
+            return Task::ready(Ok(None));
+        };
+        let Some(path) = self
+            .worktree_store
+            .read(cx)
+            .project_path_for_absolute_path(&absolute, cx)
+        else {
+            return Task::ready(Ok(None));
+        };
+        let Some(evidence) = self.local_symbol_file(&path, cx) else {
+            return Task::ready(Ok(None));
+        };
+        let Some(local) = self.as_local() else {
+            return Task::ready(Err(anyhow!("No local call hierarchy service")));
+        };
+        let fs = local.fs.clone();
+        let root = evidence.0.read(cx).abs_path();
+        cx.spawn(async move |store, cx| {
+            // A server URI is not authorization to create an invisible worktree.
+            // The directory watcher can also lag behind a symlink replacement.
+            let (Ok(root), Ok(file)) = (
+                fs.canonicalize(&root).await,
+                fs.canonicalize(&absolute).await,
+            ) else {
+                return Ok(None);
+            };
+            if file != root.join(path.path.as_std_path()) {
+                return Ok(None);
+            }
+            let current = |store: &Self, cx: &App| {
+                store
+                    .language_server_for_id(server_id)
+                    .is_some_and(|active| Arc::ptr_eq(&active, &server) && active.is_connected())
+                    && store.local_symbol_file(&path, cx).as_ref() == Some(&evidence)
+            };
+            let task = store.update(cx, |store, cx| {
+                current(store, cx).then(|| {
+                    store
+                        .buffer_store
+                        .update(cx, |buffers, cx| buffers.open_buffer(path.clone(), cx))
+                })
+            })?;
+            let Some(task) = task else {
+                return Ok(None);
+            };
+            let buffer = task.await?;
+            let valid = store.read_with(cx, |store, cx| {
+                current(store, cx)
+                    && store.buffer_store.read(cx).get_by_path(&path).as_ref() == Some(&buffer)
+                    && !buffer.read(cx).has_conflict()
+            })?;
+            Ok(valid.then_some(buffer))
+        })
+    }
+
     pub(crate) fn open_local_buffer_via_lsp(
         &mut self,
         abs_path: lsp::Uri,
@@ -11797,7 +12040,7 @@ impl LspStore {
         })
     }
 
-    fn language_server_ids_for_request<R>(
+    pub(crate) fn language_server_ids_for_request<R>(
         &self,
         buffer: &Entity<Buffer>,
         request: &R,
@@ -17580,17 +17823,33 @@ fn remove_empty_hover_blocks(mut hover: Hover) -> Option<Hover> {
 fn dedup_call_hierarchy_items(
     items: impl IntoIterator<Item = CallHierarchyItem>,
 ) -> Vec<CallHierarchyItem> {
-    let mut seen = HashSet::default();
-    items
-        .into_iter()
-        .filter(|item| {
-            seen.insert((
+    // The opaque data goes back to the server on expansion. Different
+    // overloads can have exactly the same display name and selection.
+    let mut routes = HashMap::default();
+    let mut distinct: Vec<CallHierarchyItem> = Vec::new();
+    for item in items {
+        let indices: &mut Vec<usize> = routes
+            .entry((
+                item.server_id,
                 item.buffer.entity_id(),
                 item.selection_range.clone(),
-                item.name.clone(),
             ))
-        })
-        .collect()
+            .or_default();
+        if indices.iter().any(|&index| {
+            distinct.get(index).is_some_and(|other| {
+                item.kind == other.kind
+                    && item.name == other.name
+                    && item.range == other.range
+                    && item.detail == other.detail
+                    && item.data == other.data
+            })
+        }) {
+            continue;
+        }
+        indices.push(distinct.len());
+        distinct.push(item);
+    }
+    distinct
 }
 
 fn deduplicate_hovers(hovers: Vec<Hover>) -> Vec<Hover> {
@@ -18935,6 +19194,48 @@ mod tests {
     use gpui::TestAppContext;
     use settings::SettingsStore;
     use text::Point;
+
+    #[gpui::test]
+    fn call_hierarchy_preparation_preserves_distinct_routes_at_the_same_position(
+        cx: &mut TestAppContext,
+    ) {
+        let buffer = cx.new(|cx| Buffer::local("fn quote() {}", cx));
+        let range = buffer.read_with(cx, |buffer, _| {
+            buffer.anchor_after(3)..buffer.anchor_before(8)
+        });
+        let item = |server, overload| CallHierarchyItem {
+            buffer: buffer.clone(),
+            server_id: LanguageServerId(server),
+            name: "quote".into(),
+            kind: lsp::SymbolKind::FUNCTION,
+            detail: Some("fn quote()".into()),
+            range: range.clone(),
+            selection_range: range.clone(),
+            data: Some(serde_json::json!({"overload": overload})),
+        };
+        let all =
+            dedup_call_hierarchy_items([item(1, "a"), item(1, "a"), item(2, "a"), item(1, "b")]);
+        assert_eq!(
+            all.len(),
+            3,
+            "distinct service and overload routes must stay addressable"
+        );
+        assert_eq!(
+            all.iter()
+                .map(|item| (
+                    item.server_id,
+                    item.data
+                        .as_ref()
+                        .and_then(|data| data["overload"].as_str())
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (LanguageServerId(1), Some("a")),
+                (LanguageServerId(2), Some("a")),
+                (LanguageServerId(1), Some("b"))
+            ]
+        );
+    }
 
     #[test]
     fn java_runtime_closed_trust_channel_does_not_start_server() {

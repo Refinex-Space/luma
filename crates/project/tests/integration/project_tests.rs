@@ -12209,6 +12209,346 @@ async fn test_lsp_rename_notifications(cx: &mut gpui::TestAppContext) {
     assert_eq!(resolved_workspace_edit.get(), Some(&expected_edit));
 }
 
+fn call_hierarchy_item(path: &str, name: &str) -> lsp::CallHierarchyItem {
+    lsp::CallHierarchyItem {
+        name: name.to_owned(),
+        kind: lsp::SymbolKind::FUNCTION,
+        tags: None,
+        detail: None,
+        uri: Uri::from_file_path(path).expect("valid file URI"),
+        range: call_hierarchy_range(0, 0, 12),
+        selection_range: call_hierarchy_range(0, 3, 3 + name.len() as u32),
+        data: None,
+    }
+}
+
+fn call_hierarchy_range(line: u32, start: u32, end: u32) -> lsp::Range {
+    lsp::Range::new(
+        lsp::Position::new(line, start),
+        lsp::Position::new(line, end),
+    )
+}
+
+const CALL_HIERARCHY_MAIN: &str = "fn main() { /*😀*/ target(); }";
+const CALL_HIERARCHY_CALLER: &str = "fn caller() { /*😀*/ target(); target(); }";
+
+async fn call_hierarchy_fixture(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<Project>,
+    Entity<Buffer>,
+    Arc<FakeFs>,
+    lsp::FakeLanguageServer,
+    project::lsp_store::OpenLspBufferHandle,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            "main.rs": CALL_HIERARCHY_MAIN,
+            "caller.rs": CALL_HIERARCHY_CALLER,
+            "target.rs": "fn target() {}",
+        }),
+    )
+    .await;
+    fs.insert_tree(path!("/other"), json!({"target.rs": "fn target() {}"}))
+        .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(rust_lang());
+    let mut servers = languages.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                call_hierarchy_provider: Some(lsp::CallHierarchyServerCapability::Simple(true)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (source, registration) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/main.rs"), cx)
+        })
+        .await
+        .expect("source");
+    let server = servers.next().await.expect("registered server");
+    cx.executor().run_until_parked();
+    (project, source, fs, server, registration)
+}
+
+#[gpui::test]
+async fn test_call_hierarchy_does_not_open_an_unverified_server_path(cx: &mut TestAppContext) {
+    let (project, source, fs, server, _registration) = call_hierarchy_fixture(cx).await;
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let _observed = project.update(cx, |project, cx| {
+        let opened = opened.clone();
+        cx.subscribe(project.buffer_store(), move |_, _, event, _| {
+            if let project::buffer_store::BufferStoreEvent::BufferAdded(buffer) = event {
+                opened.borrow_mut().push(buffer.entity_id());
+            }
+        })
+    });
+    fs.pause_events();
+    fs.insert_symlink(
+        path!("/dir/target.rs"),
+        PathBuf::from(path!("/other/target.rs")),
+    )
+    .await;
+    let reads = Arc::new(atomic::AtomicUsize::new(0));
+    fs.before_load_bytes(path!("/other/target.rs"), {
+        let reads = reads.clone();
+        async move {
+            reads.fetch_add(1, atomic::Ordering::SeqCst);
+        }
+        .boxed()
+    });
+    server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(|_, _| async move {
+        Ok(Some(vec![
+            call_hierarchy_item(path!("/other/target.rs"), "target"),
+            call_hierarchy_item(path!("/dir/target.rs"), "target"),
+            call_hierarchy_item(path!("/dir/main.rs"), "main"),
+        ]))
+    });
+    let items = project
+        .update(cx, |project, cx| {
+            project.prepare_call_hierarchy(&source, 3, cx)
+        })
+        .await
+        .expect("verified roots")
+        .expect("service");
+    assert_eq!(
+        reads.load(atomic::Ordering::SeqCst),
+        0,
+        "must filter before reading"
+    );
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].buffer, source);
+    assert_eq!(
+        project.read_with(cx, |project, cx| project.worktrees(cx).count()),
+        1
+    );
+    let store = project.read_with(cx, |project, _| project.lsp_store());
+    let status = store
+        .update(cx, |store, cx| {
+            store.prepare_call_hierarchy_with_status(&source, PointUtf16::new(0, 3), cx)
+        })
+        .await
+        .expect("partial result");
+    assert_eq!(status.items.len(), 1);
+    assert_eq!(status.omitted, 2);
+    assert!(opened.borrow().is_empty(), "rejected files must never open");
+}
+
+#[gpui::test]
+async fn test_call_hierarchy_preserves_valid_roots_when_library_provider_rejects_an_item(
+    cx: &mut TestAppContext,
+) {
+    let (project, source, _fs, server, _registration) = call_hierarchy_fixture(cx).await;
+    server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(|_, _| async move {
+        let mut unowned = call_hierarchy_item(path!("/dir/target.rs"), "target");
+        unowned.uri = "jdt://contents/classes.jar/org.example/Factory.java?=project/classes.jar%3Corg.example%28Factory.class"
+            .parse().expect("class URI");
+        Ok(Some(vec![unowned, call_hierarchy_item(path!("/dir/main.rs"), "main")]))
+    });
+    let store = project.read_with(cx, |project, _| project.lsp_store());
+    let result = store
+        .update(cx, |store, cx| {
+            store.prepare_call_hierarchy_with_status(&source, PointUtf16::new(0, 3), cx)
+        })
+        .await
+        .expect("valid roots remain available");
+    assert_eq!(result.omitted, 1);
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].buffer, source);
+}
+
+#[gpui::test]
+async fn test_call_hierarchy_checks_selection_inside_a_valid_declaration(cx: &mut TestAppContext) {
+    let (project, source, _fs, server, _registration) = call_hierarchy_fixture(cx).await;
+    server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(|_, _| async move {
+        let good = call_hierarchy_item(path!("/dir/main.rs"), "main");
+        let mut items = vec![good.clone()];
+        for (range, selection_range) in [
+            (call_hierarchy_range(0, 0, 5), good.selection_range),
+            (
+                call_hierarchy_range(0, 3, 12),
+                call_hierarchy_range(0, 0, 3),
+            ),
+            (call_hierarchy_range(0, 0, 99), good.selection_range),
+            (
+                call_hierarchy_range(0, 0, 22),
+                call_hierarchy_range(0, 15, 16),
+            ),
+            (call_hierarchy_range(0, 7, 3), good.selection_range),
+            (good.range, call_hierarchy_range(0, 7, 3)),
+            (call_hierarchy_range(7, 1, 3), call_hierarchy_range(7, 1, 2)),
+        ] {
+            items.push(lsp::CallHierarchyItem {
+                range,
+                selection_range,
+                ..good.clone()
+            });
+        }
+        items.push(lsp::CallHierarchyItem {
+            selection_range: call_hierarchy_range(0, 3, 3),
+            ..good
+        });
+        Ok(Some(items))
+    });
+    let items = project
+        .update(cx, |project, cx| {
+            project.prepare_call_hierarchy(&source, 3, cx)
+        })
+        .await
+        .expect("verified roots")
+        .expect("service");
+    assert_eq!(items.len(), 2, "only the valid name and point selection");
+    assert_eq!(items[1].selection_range.start, items[1].selection_range.end);
+}
+
+#[gpui::test]
+async fn test_call_hierarchy_checks_each_site_in_the_callers_document(cx: &mut TestAppContext) {
+    let (project, source, _fs, server, _registration) = call_hierarchy_fixture(cx).await;
+    server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(|_, _| async move {
+        Ok(Some(vec![
+            call_hierarchy_item(path!("/dir/main.rs"), "main"),
+            call_hierarchy_item(path!("/dir/target.rs"), "target"),
+        ]))
+    });
+    server.set_request_handler::<lsp::request::CallHierarchyIncomingCalls, _, _>(
+        |_, _| async move {
+            Ok(Some(vec![lsp::CallHierarchyIncomingCall {
+                from: call_hierarchy_item(path!("/dir/caller.rs"), "caller"),
+                from_ranges: vec![
+                    call_hierarchy_range(0, 21, 27),
+                    call_hierarchy_range(0, 17, 18),
+                    call_hierarchy_range(0, 31, 37),
+                    call_hierarchy_range(0, 11, 9),
+                    call_hierarchy_range(8, 1, 7),
+                ],
+            }]))
+        },
+    );
+    server.set_request_handler::<lsp::request::CallHierarchyOutgoingCalls, _, _>(
+        |_, _| async move {
+            let to = call_hierarchy_item(path!("/dir/target.rs"), "target");
+            Ok(Some(vec![
+                lsp::CallHierarchyOutgoingCall {
+                    to: to.clone(),
+                    from_ranges: vec![
+                        call_hierarchy_range(0, 15, 16),
+                        call_hierarchy_range(0, 19, 25),
+                        call_hierarchy_range(0, 2, 90),
+                    ],
+                },
+                lsp::CallHierarchyOutgoingCall {
+                    to,
+                    from_ranges: vec![call_hierarchy_range(7, 0, 1)],
+                },
+            ]))
+        },
+    );
+    let items = project
+        .update(cx, |project, cx| {
+            project.prepare_call_hierarchy(&source, 3, cx)
+        })
+        .await
+        .expect("roots")
+        .expect("service");
+    let root = |name: &str| {
+        items
+            .iter()
+            .find(|item| item.name == name)
+            .expect("root")
+            .clone()
+    };
+    let incoming = project
+        .update(cx, |project, cx| project.incoming_calls(root("target"), cx))
+        .await
+        .expect("incoming")
+        .expect("service");
+    let outgoing = project
+        .update(cx, |project, cx| project.outgoing_calls(root("main"), cx))
+        .await
+        .expect("outgoing")
+        .expect("service");
+    let text = |location: &language::Location| {
+        location.buffer.read_with(cx, |buffer, _| {
+            buffer
+                .text_for_range(location.range.clone())
+                .collect::<String>()
+        })
+    };
+    assert_eq!(incoming.len(), 1);
+    assert_eq!(
+        outgoing.len(),
+        1,
+        "do not turn invalid sites into declarations"
+    );
+    assert_eq!(
+        incoming[0]
+            .from_ranges
+            .iter()
+            .map(&text)
+            .collect::<Vec<_>>(),
+        ["target", "target"]
+    );
+    assert_eq!(
+        outgoing[0]
+            .from_ranges
+            .iter()
+            .map(&text)
+            .collect::<Vec<_>>(),
+        ["target"]
+    );
+    assert_eq!(outgoing[0].from_ranges[0].buffer, source);
+    assert_ne!(outgoing[0].to.buffer, source);
+}
+
+#[gpui::test]
+async fn test_call_hierarchy_prepare_failure_and_missing_route_are_not_empty_results(
+    cx: &mut TestAppContext,
+) {
+    let (project, source, _fs, server, _registration) = call_hierarchy_fixture(cx).await;
+    server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(|_, _| async move {
+        anyhow::bail!("call hierarchy fixture error")
+    });
+    let failure = project
+        .update(cx, |project, cx| {
+            project.prepare_call_hierarchy(&source, 3, cx)
+        })
+        .await;
+    assert!(
+        failure.is_err(),
+        "a provider failure must stay distinguishable from no symbol"
+    );
+    server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(|_, _| async move {
+        Ok(Some(vec![call_hierarchy_item(
+            path!("/dir/main.rs"),
+            "main",
+        )]))
+    });
+    let mut item = project
+        .update(cx, |project, cx| {
+            project.prepare_call_hierarchy(&source, 3, cx)
+        })
+        .await
+        .expect("root")
+        .expect("service")
+        .into_iter()
+        .next()
+        .expect("main");
+    item.server_id = LanguageServerId(usize::MAX);
+    assert!(
+        project
+            .update(cx, |project, cx| project.incoming_calls(item, cx))
+            .await
+            .is_err()
+    );
+}
+
 #[gpui::test]
 async fn test_dynamic_call_hierarchy_followups_use_prepared_server(cx: &mut gpui::TestAppContext) {
     init_test(cx);

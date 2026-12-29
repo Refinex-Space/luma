@@ -1,14 +1,23 @@
+mod call_results;
 mod type_hierarchy;
 
+use call_results::{CallBatch, same_item};
+use project::{
+    navigation::{NavigationQuery, NavigationResults, NavigationScope},
+    trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
+};
+
 use std::{
+    collections::HashSet,
     ops::Range,
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
 };
 
 use editor::{
-    Editor, RowHighlightOptions, SelectionEffects,
+    Editor, EditorEvent, RowHighlightOptions,
     scroll::{Autoscroll, ScrollOffset},
+    semantic_results,
 };
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
@@ -17,19 +26,31 @@ use gpui::{
     Subscription, Task, TextRun, WeakEntity, Window,
 };
 use language::{
-    Buffer, CodeLabel, File as _, Language, LanguageServerId, Location, Rope, ToOffset, ToPoint,
-    lsp_to_symbol_kind,
+    Buffer, BufferEvent, CodeLabel, File as _, Language, LanguageServerId, Location, Rope,
+    ToOffset, ToPoint, ToPointUtf16, lsp_to_symbol_kind,
 };
 use picker::{Picker, PickerDelegate};
-use project::{CallHierarchyItem, LspStoreEvent, Project};
+use project::{CallHierarchyItem, LspStoreEvent, Project, lsp_command::CallHierarchyResponse};
 use settings::Settings;
 use theme_settings::ThemeSettings;
 use ui::{
-    KeyBinding, ListItem, ListItemSpacing, prelude::*, tooltip_container, utils::buffer_text_style,
+    ListItem, ListItemSpacing, Tooltip, prelude::*, tooltip_container, utils::buffer_text_style,
 };
 use util::{ResultExt, paths::PathExt};
 use workspace::{DismissDecision, ModalView, Workspace};
 pub use zed_actions::{ShowIncomingCalls, ShowOutgoingCalls, ToggleDirection};
+
+gpui::actions!(
+    call_hierarchy,
+    [
+        /// Toggles between grouped callers or callees and individual call sites.
+        ToggleCallSites,
+        /// Cycles through the project, source worktree and source file.
+        CycleCallScope,
+        /// Pins the currently filtered call sites in the Find window.
+        PinCallSites,
+    ]
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CallHierarchyMode {
@@ -39,6 +60,13 @@ pub enum CallHierarchyMode {
 }
 
 impl CallHierarchyMode {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Incoming => ui::t("Incoming Calls"),
+            Self::Outgoing => ui::t("Outgoing Calls"),
+        }
+    }
+
     fn opposite(self) -> Self {
         match self {
             CallHierarchyMode::Incoming => CallHierarchyMode::Outgoing,
@@ -51,6 +79,7 @@ impl CallHierarchyMode {
 pub struct Call {
     pub item: CallHierarchyItem,
     pub target: Location,
+    pub sites: Vec<Location>,
     pub site_count: usize,
     pub label: Option<Arc<CodeLabel>>,
     pub label_includes_detail: bool,
@@ -69,6 +98,9 @@ pub struct CallDisplay {
 }
 
 const BASE_MODAL_WIDTH: Rems = Rems(42.0);
+// Each parent retains an entire response and its source evidence for Back.
+// Alternating directions can revisit a valid edge indefinitely.
+const MAX_CALL_HISTORY: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, settings::RegisterSetting)]
 pub struct CallHierarchySettings {
@@ -90,73 +122,33 @@ pub async fn fetch_calls(
     mode: CallHierarchyMode,
     cx: &mut AsyncWindowContext,
 ) -> Vec<Call> {
-    let raw_calls = match mode {
-        CallHierarchyMode::Incoming => {
-            let task = project.update(cx, |project, cx| project.incoming_calls(item.clone(), cx));
-            task.await
-                .log_err()
-                .flatten()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|call| (call.from, call.from_ranges))
-                .collect::<Vec<_>>()
+    let query = project.read_with(cx, |owner, cx| {
+        if owner.is_local() {
+            NavigationQuery::capture(project, &item.buffer, cx).map(Some)
+        } else {
+            Some(None)
         }
-        CallHierarchyMode::Outgoing => {
-            let task = project.update(cx, |project, cx| project.outgoing_calls(item.clone(), cx));
-            task.await
-                .log_err()
-                .flatten()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|call| (call.to, call.from_ranges))
-                .collect::<Vec<_>>()
-        }
+    });
+    let Some(query) = query else {
+        return Vec::new();
     };
-
-    let mut calls = cx
-        .update(|_, cx| {
-            raw_calls
-                .into_iter()
-                .map(|(item, mut sites)| {
-                    sites.sort_by_key(|site| {
-                        let buffer = site.buffer.read(cx);
-                        site.range.start.to_offset(buffer)
-                    });
-                    let site_count = sites.len().max(1);
-                    let target = sites
-                        .into_iter()
-                        .next()
-                        .unwrap_or_else(|| item_location(&item));
-                    Call {
-                        item,
-                        target,
-                        site_count,
-                        label: None,
-                        label_includes_detail: false,
-                        display: CallDisplay::default(),
-                    }
-                })
-                .collect::<Vec<_>>()
-        })
-        .ok()
-        .unwrap_or_default();
-
-    attach_labels(&mut calls, project, cx).await;
-    cx.update(|_, cx| {
-        for call in calls.iter_mut() {
-            call.display = compute_call_display(call, cx);
-        }
-        calls.sort_by_cached_key(|call| {
-            let offset = call
-                .target
-                .range
-                .start
-                .to_offset(call.target.buffer.read(cx));
-            (call.display.path.clone(), offset)
-        });
-    })
-    .ok();
-    calls
+    let Some(edges) = call_results::request(item, project, mode, cx)
+        .await
+        .log_err()
+    else {
+        return Vec::new();
+    };
+    let Some(mut batch) = cx
+        .update(|_, cx| CallBatch::resolve(edges, &[item_location(item)], query.as_ref(), mode, cx))
+        .log_err()
+        .flatten()
+    else {
+        return Vec::new();
+    };
+    if batch.prepare_display(project, cx).await.log_err().is_none() {
+        return Vec::new();
+    }
+    batch.calls
 }
 
 pub fn init(cx: &mut App) {
@@ -166,8 +158,7 @@ pub fn init(cx: &mut App) {
 
 pub struct CallHierarchyView {
     picker: Entity<Picker<CallHierarchyDelegate>>,
-    mode: CallHierarchyMode,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: Vec<Subscription>,
 }
 
 impl CallHierarchyView {
@@ -205,6 +196,7 @@ impl CallHierarchyView {
         let prev_scroll_position = editor.update(cx, |editor, cx| Some(editor.scroll_position(cx)));
         let project_subscription =
             cx.subscribe_in(&project, window, |view, _, event, window, cx| {
+                view.check_source(window, cx);
                 if let project::Event::LanguageServerBufferRegistered { buffer_id, .. } = event {
                     view.picker.update(cx, |picker, cx| {
                         let delegate = &mut picker.delegate;
@@ -220,7 +212,7 @@ impl CallHierarchyView {
                                 delegate.pending_refetch = Some(Refetch::AfterRegistration)
                             }
                             FetchState::NoSymbol => delegate.fetch_root(true, window, cx),
-                            FetchState::Loaded => {}
+                            _ => {}
                         }
                     });
                 }
@@ -229,6 +221,9 @@ impl CallHierarchyView {
             &project.read(cx).lsp_store(),
             window,
             |view, _, event, window, cx| {
+                if let LspStoreEvent::LanguageServerRemoved(_) = event {
+                    view.check_source(window, cx);
+                }
                 let LspStoreEvent::LanguageServerUpdate {
                     language_server_id,
                     message,
@@ -302,11 +297,51 @@ impl CallHierarchyView {
                             delegate.retried_servers.push(*language_server_id);
                             delegate.fetch_root(false, window, cx);
                         }
-                        FetchState::Loaded => {}
+                        _ => {}
                     }
                 });
             },
         );
+        let mut subscriptions = vec![project_subscription, lsp_store_subscription];
+        if project.read(cx).is_local() {
+            subscriptions.push(
+                cx.subscribe_in(&editor, window, |view, _, event, window, cx| {
+                    if matches!(
+                        event,
+                        EditorEvent::BufferEdited
+                            | EditorEvent::FileHandleChanged
+                            | EditorEvent::SelectionsChanged { .. }
+                    ) {
+                        view.check_source(window, cx);
+                    }
+                }),
+            );
+            if let Some(workspace) = workspace.upgrade() {
+                subscriptions.push(cx.subscribe_in(
+                    &workspace,
+                    window,
+                    |view, _, event, window, cx| {
+                        if matches!(event, workspace::Event::ActiveItemChanged) {
+                            view.check_source(window, cx);
+                        }
+                    },
+                ));
+            }
+            if let Some(trust) = TrustedWorktrees::try_get_global(cx) {
+                subscriptions.push(cx.subscribe_in(
+                    &trust,
+                    window,
+                    |view, _, _: &TrustedWorktreesEvent, window, cx| {
+                        view.check_source(window, cx);
+                    },
+                ));
+            }
+        }
+
+        let preview = project
+            .read(cx)
+            .is_local()
+            .then(|| picker_preview::editor_preview(project.clone(), window, cx));
         let delegate = CallHierarchyDelegate::new(
             cx.entity().downgrade(),
             editor,
@@ -315,6 +350,7 @@ impl CallHierarchyView {
             mode,
             prev_scroll_position,
             cx.focus_handle(),
+            preview.clone(),
         );
         let modal_width = CallHierarchySettings::get_global(cx)
             .modal_max_width
@@ -323,7 +359,11 @@ impl CallHierarchyView {
                 window.viewport_size().width,
             );
         let picker = cx.new(|cx| {
-            Picker::uniform_list(delegate, window, cx)
+            let picker = match preview {
+                Some(preview) => Picker::uniform_list_with_preview(delegate, preview, window, cx),
+                None => Picker::uniform_list(delegate, window, cx),
+            };
+            picker
                 .initial_width(Rems::from_pixels(modal_width, window))
                 .show_scrollbar(true)
                 .max_height(Rems::from_pixels(
@@ -340,26 +380,63 @@ impl CallHierarchyView {
 
         CallHierarchyView {
             picker,
-            mode,
-            _subscriptions: [project_subscription, lsp_store_subscription],
+            _subscriptions: subscriptions,
         }
     }
 
+    fn check_source(&self, window: &mut Window, cx: &mut App) {
+        self.picker.update(cx, |picker, cx| {
+            if picker.delegate.query.is_some() && !picker.delegate.current(cx) {
+                picker.delegate.invalidate(window, cx);
+                picker.refresh_placeholder(window, cx);
+                picker.refresh(window, cx);
+            }
+        });
+    }
+
     fn set_mode(&mut self, mode: CallHierarchyMode, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode == mode {
+        if self.picker.read(cx).delegate.mode == mode {
             cx.emit(DismissEvent);
             return;
         }
-        self.mode = mode;
         self.picker.update(cx, |picker, cx| {
             picker.delegate.mode = mode;
-            if let Some(root_item) = picker.delegate.root_item.clone() {
-                picker.delegate.load_calls(root_item, None, window, cx);
+            if picker.delegate.root_item.is_some() {
+                picker.delegate.load_calls(window, cx);
+                picker.set_query("", window, cx);
+                picker.refresh(window, cx);
             }
-            picker.set_query("", window, cx);
             picker.refresh_placeholder(window, cx);
         });
         cx.notify();
+    }
+
+    fn change_projection(&self, scope: bool, window: &mut Window, cx: &mut App) {
+        self.picker.update(cx, |picker, cx| {
+            let delegate = &mut picker.delegate;
+            if delegate.root_item.is_none()
+                || delegate.query.is_none()
+                || delegate.state != FetchState::Loaded
+            {
+                return;
+            }
+            if !delegate.current(cx) {
+                delegate.invalidate(window, cx);
+                picker.refresh(window, cx);
+                return;
+            }
+            if scope {
+                delegate.projection.scope = match delegate.projection.scope {
+                    NavigationScope::Project => NavigationScope::Worktree,
+                    NavigationScope::Worktree => NavigationScope::File,
+                    NavigationScope::File => NavigationScope::Project,
+                };
+            } else {
+                delegate.projection.split = !delegate.projection.split;
+            }
+            delegate.rebuild_rows(cx);
+            picker.refresh(window, cx);
+        });
     }
 }
 
@@ -379,6 +456,8 @@ impl ModalView for CallHierarchyView {
     ) -> DismissDecision {
         self.picker.update(cx, |picker, cx| {
             picker.delegate.restore_editor(window, cx);
+            picker.delegate.prev_scroll_position = None;
+            picker.delegate.filter_generation += 1;
             if picker.delegate.state != FetchState::Loaded {
                 picker.delegate.fetch_task = None;
                 workspace::deregister_reopenable_picker(&picker.focus_handle(cx), cx);
@@ -389,7 +468,20 @@ impl ModalView for CallHierarchyView {
 }
 
 impl Render for CallHierarchyView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A loaded picker may be retained for Reopen Last Picker. Its former
+        // filter was cancelled on dismissal, even if its text did not change.
+        if self.picker.read(cx).delegate.prev_scroll_position.is_none() {
+            self.picker.update(cx, |picker, cx| {
+                picker.delegate.prev_scroll_position = Some(
+                    picker
+                        .delegate
+                        .editor
+                        .update(cx, |editor, cx| editor.scroll_position(cx)),
+                );
+                picker.refresh(window, cx);
+            });
+        }
         v_flex()
             .key_context("CallHierarchyPicker")
             .on_action(cx.listener(|view, _: &ShowIncomingCalls, window, cx| {
@@ -399,10 +491,47 @@ impl Render for CallHierarchyView {
                 view.set_mode(CallHierarchyMode::Outgoing, window, cx);
             }))
             .on_action(cx.listener(|view, _: &ToggleDirection, window, cx| {
-                view.set_mode(view.mode.opposite(), window, cx);
+                let mode = view.picker.read(cx).delegate.mode.opposite();
+                view.set_mode(mode, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ToggleCallSites, window, cx| {
+                view.change_projection(false, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &CycleCallScope, window, cx| {
+                view.change_projection(true, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &PinCallSites, window, cx| {
+                if let Some((workspace, title, results)) =
+                    view.picker.read(cx).delegate.pin_selection(cx)
+                {
+                    cx.emit(DismissEvent);
+                    semantic_results::pin(&workspace, title, results, window, cx);
+                }
             }))
             .child(self.picker.clone())
     }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct CallRow {
+    group: usize,
+    site: Option<usize>,
+}
+
+#[derive(Default)]
+struct Projection {
+    scope: NavigationScope,
+    split: bool,
+    selected: Option<CallRow>,
+    filter: String,
+}
+
+struct Parent {
+    root: Option<CallHierarchyItem>,
+    mode: CallHierarchyMode,
+    projection: Projection,
+    calls: Vec<Call>,
+    results: Option<NavigationResults>,
 }
 
 pub struct CallHierarchyDelegate {
@@ -414,7 +543,16 @@ pub struct CallHierarchyDelegate {
     state: FetchState,
     fetch_task: Option<Task<()>>,
     root_item: Option<CallHierarchyItem>,
-    root_stack: Vec<CallHierarchyItem>,
+    root_stack: Vec<Parent>,
+    query: Option<NavigationQuery>,
+    source_position: Option<language::Anchor>,
+    results: Option<NavigationResults>,
+    subscriptions: Vec<Subscription>,
+    projection: Projection,
+    rows: Vec<CallRow>,
+    preview: Option<Arc<dyn picker::PreviewBackend>>,
+    fetch_generation: usize,
+    filter_generation: usize,
     prev_scroll_position: Option<Point<ScrollOffset>>,
     focus_handle: FocusHandle,
     queried_buffer: Option<Entity<Buffer>>,
@@ -438,6 +576,7 @@ impl CallHierarchyDelegate {
         mode: CallHierarchyMode,
         prev_scroll_position: Option<Point<ScrollOffset>>,
         focus_handle: FocusHandle,
+        preview: Option<Arc<dyn picker::PreviewBackend>>,
     ) -> Self {
         Self {
             view,
@@ -449,6 +588,15 @@ impl CallHierarchyDelegate {
             fetch_task: None,
             root_item: None,
             root_stack: Vec::new(),
+            query: None,
+            source_position: None,
+            results: None,
+            subscriptions: Vec::new(),
+            projection: Projection::default(),
+            rows: Vec::new(),
+            preview,
+            fetch_generation: 0,
+            filter_generation: 0,
             prev_scroll_position,
             focus_handle,
             queried_buffer: None,
@@ -470,81 +618,124 @@ impl CallHierarchyDelegate {
             self.retried_servers.clear();
             self.servers_finished_earlier_work.clear();
         }
-        let editor_anchor = self.editor.update(cx, |editor, cx| {
-            let selection = editor.selections.newest_anchor().head();
-            editor
-                .buffer()
-                .read(cx)
-                .text_anchor_for_position(selection, cx)
-        });
-        let Some((buffer, position)) = editor_anchor else {
+        let editor = self.editor.read(cx);
+        let Some((buffer, position)) = editor
+            .buffer()
+            .read(cx)
+            .text_anchor_for_position(editor.selections.newest_anchor().head(), cx)
+        else {
             self.state = FetchState::NoSymbol;
             cx.notify();
             return;
         };
-        self.queried_buffer = Some(buffer.clone());
-        self.state = FetchState::Loading;
-        cx.notify();
-
-        let prepare_task = self.project.update(cx, |project, cx| {
-            project.prepare_call_hierarchy(&buffer, position, cx)
-        });
-
-        self.fetch_task = Some(cx.spawn_in(window, async move |picker, mut cx| {
-            let root_item = match prepare_task.await {
-                Ok(items) => items.unwrap_or_default().into_iter().next(),
-                Err(error) => {
-                    log::error!("failed to prepare call hierarchy: {error:#}");
-                    picker
-                        .update_in(cx, |picker, window, cx| {
-                            picker
-                                .delegate
-                                .workspace
-                                .update(cx, |workspace, cx| workspace.show_error(error, cx))
-                                .ok();
-                            picker.delegate.dismissed(window, cx);
-                        })
-                        .ok();
-                    return;
-                }
-            };
-            let Some(root_item) = root_item else {
-                picker
-                    .update_in(cx, |picker, window, cx| {
-                        match picker.delegate.pending_refetch.take() {
-                            Some(Refetch::AfterRegistration) => {
-                                picker.delegate.fetch_root(true, window, cx)
-                            }
-                            Some(Refetch::AfterServerWork(idle_servers)) => {
-                                let still_idle = idle_servers
-                                    .into_iter()
-                                    .filter(|server_id| picker.delegate.server_idle(*server_id, cx))
-                                    .collect::<Vec<_>>();
-                                if still_idle.is_empty() {
-                                    picker.delegate.state = FetchState::NoSymbol;
-                                    cx.notify();
-                                } else {
-                                    picker.delegate.retried_servers.extend(still_idle);
-                                    picker.delegate.fetch_root(false, window, cx);
-                                }
-                            }
-                            None => {
-                                picker.delegate.state = FetchState::NoSymbol;
-                                cx.notify();
-                            }
-                        }
-                    })
-                    .ok();
+        if self.source_position.is_some() && !self.same_cursor(cx) {
+            self.invalidate(window, cx);
+            return;
+        }
+        if self.project.read(cx).is_local() {
+            let Some(query) = NavigationQuery::capture(&self.project, &buffer, cx) else {
+                self.state = FetchState::Unavailable;
+                cx.notify();
                 return;
             };
+            self.query = Some(query);
+        }
+        self.queried_buffer = Some(buffer.clone());
+        self.source_position = Some(position);
+        self.state = FetchState::Loading;
+        cx.notify();
+        let prepare = if self.query.is_some() {
+            let position = position.to_point_utf16(buffer.read(cx));
+            self.project.read(cx).lsp_store().update(cx, |store, cx| {
+                store.prepare_call_hierarchy_with_status(&buffer, position, cx)
+            })
+        } else {
+            let task = self.project.update(cx, |project, cx| {
+                project.prepare_call_hierarchy(&buffer, position, cx)
+            });
+            cx.background_spawn(async move {
+                Ok(CallHierarchyResponse {
+                    items: task.await?.unwrap_or_default(),
+                    omitted: 0,
+                })
+            })
+        };
+        self.fetch_task = Some(cx.spawn_in(window, async move |picker, cx| {
+            let response = prepare.await;
             picker
                 .update_in(cx, |picker, window, cx| {
-                    picker.delegate.root_item = Some(root_item.clone());
+                    let delegate = &mut picker.delegate;
+                    if !delegate.current(cx) {
+                        delegate.invalidate(window, cx);
+                        return;
+                    }
+                    let response = match response {
+                        Ok(response) => response,
+                        Err(error) => {
+                            delegate.state = FetchState::request_error(&error);
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    if response.items.is_empty() && response.omitted == 0 {
+                        delegate.retry_empty(window, cx);
+                        return;
+                    }
+                    delegate.pending_refetch = None;
+                    let edges = CallHierarchyResponse {
+                        items: response
+                            .items
+                            .into_iter()
+                            .map(|item| (item, Vec::new()))
+                            .collect(),
+                        omitted: response.omitted,
+                    };
+                    let Some(mut batch) =
+                        CallBatch::resolve(edges, &[], delegate.query.as_ref(), delegate.mode, cx)
+                    else {
+                        delegate.invalidate(window, cx);
+                        return;
+                    };
+                    if (batch.calls.len() == 1 || delegate.query.is_none())
+                        && let Some(root) = batch.calls.first()
+                        && batch
+                            .results
+                            .as_ref()
+                            .is_none_or(|results| results.omitted() == 0)
+                    {
+                        delegate.root_item = Some(root.item.clone());
+                        delegate.results = batch.results;
+                        delegate.load_calls(window, cx);
+                    } else {
+                        for call in &mut batch.calls {
+                            call.display = compute_call_display(call, cx);
+                        }
+                        delegate.apply_batch(batch, window, cx);
+                        picker.refresh(window, cx);
+                    }
                     picker.refresh_placeholder(window, cx);
                 })
                 .ok();
-            load_and_apply_calls(picker, root_item, None, &mut cx).await;
         }));
+    }
+
+    fn retry_empty(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        self.state = FetchState::NoSymbol;
+        match self.pending_refetch.take() {
+            Some(Refetch::AfterRegistration) => self.fetch_root(true, window, cx),
+            Some(Refetch::AfterServerWork(idle_servers)) => {
+                let still_idle = idle_servers
+                    .into_iter()
+                    .filter(|server_id| self.server_idle(*server_id, cx))
+                    .collect::<Vec<_>>();
+                if !still_idle.is_empty() {
+                    self.retried_servers.extend(still_idle);
+                    self.fetch_root(false, window, cx);
+                }
+            }
+            None => {}
+        }
+        cx.notify();
     }
 
     fn server_has_queried_buffer(&self, server_id: LanguageServerId, cx: &App) -> bool {
@@ -580,67 +771,401 @@ impl CallHierarchyDelegate {
         retries < allowed_retries
     }
 
-    fn load_calls(
-        &mut self,
-        root_item: CallHierarchyItem,
-        select_item: Option<CallHierarchyItem>,
-        window: &mut Window,
-        cx: &mut Context<Picker<Self>>,
-    ) {
-        self.state = FetchState::Loading;
+    fn same_cursor(&self, cx: &App) -> bool {
+        let editor = self.editor.read(cx);
+        editor
+            .buffer()
+            .read(cx)
+            .text_anchor_for_position(editor.selections.newest_anchor().head(), cx)
+            .is_some_and(|(buffer, position)| {
+                self.queried_buffer.as_ref() == Some(&buffer)
+                    && self.source_position == Some(position)
+            })
+    }
+
+    fn current(&self, cx: &App) -> bool {
+        if self.state == FetchState::Stale {
+            return false;
+        }
+        self.query.as_ref().is_none_or(|query| {
+            self.same_cursor(cx)
+                && self.workspace.upgrade().is_some_and(|workspace| {
+                    let workspace = workspace.read(cx);
+                    workspace.project() == &self.project
+                        && workspace.active_item_as::<Editor>(cx).as_ref() == Some(&self.editor)
+                })
+                && query.current(cx)
+                && self
+                    .results
+                    .as_ref()
+                    .is_none_or(|results| results.current(cx))
+                && self.root_stack.iter().all(|parent| {
+                    parent
+                        .results
+                        .as_ref()
+                        .is_none_or(|results| results.current(cx))
+                })
+        })
+    }
+
+    fn clear_rows(&mut self, cx: &mut Context<Picker<Self>>) {
+        self.filter_generation += 1;
         self.calls.clear();
+        self.rows.clear();
+        self.candidates = Arc::default();
         self.matches.clear();
         self.selected_index = 0;
+        self.projection.selected = None;
+        if let Some(preview) = &self.preview {
+            preview.clear(cx);
+        }
+        self.editor.update(cx, |editor, _| {
+            editor.clear_row_highlights::<CallHierarchyPreview>()
+        });
         cx.notify();
+    }
 
-        self.fetch_task = Some(cx.spawn_in(window, async move |picker, mut cx| {
-            load_and_apply_calls(picker, root_item, select_item, &mut cx).await;
+    fn invalidate(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        self.state = FetchState::Stale;
+        self.fetch_task = None;
+        self.pending_refetch = None;
+        self.root_item = None;
+        self.root_stack.clear();
+        self.query = None;
+        self.results = None;
+        self.subscriptions.clear();
+        self.clear_rows(cx);
+        self.restore_editor(window, cx);
+        workspace::deregister_reopenable_picker(&self.focus_handle, cx);
+    }
+
+    fn load_calls(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let Some(item) = self.root_item.clone() else {
+            return;
+        };
+        if !self.current(cx) {
+            self.invalidate(window, cx);
+            return;
+        }
+        self.state = FetchState::Loading;
+        self.clear_rows(cx);
+        let project = self.project.clone();
+        let mode = self.mode;
+        let query = self.query.clone();
+        let route = self
+            .root_stack
+            .iter()
+            .filter_map(|parent| parent.root.as_ref().map(item_location))
+            .chain(std::iter::once(item_location(&item)))
+            .collect::<Vec<_>>();
+        self.fetch_generation += 1;
+        let generation = self.fetch_generation;
+        self.fetch_task = Some(cx.spawn_in(window, async move |picker, cx| {
+            let fetch = async {
+                let edges = call_results::request(&item, &project, mode, cx)
+                    .await
+                    .map_err(|error| FetchState::request_error(&error))?;
+                let mut batch = cx
+                    .update(|_, cx| CallBatch::resolve(edges, &route, query.as_ref(), mode, cx))
+                    .ok()
+                    .flatten()
+                    .ok_or(FetchState::Stale)?;
+                batch
+                    .prepare_display(&project, cx)
+                    .await
+                    .map_err(|_| FetchState::Stale)?;
+                Ok(batch)
+            }
+            .await;
+            picker
+                .update_in(cx, |picker, window, cx| {
+                    let delegate = &mut picker.delegate;
+                    if delegate.fetch_generation != generation || delegate.mode != mode {
+                        return;
+                    }
+                    if !delegate.current(cx) || matches!(fetch, Err(FetchState::Stale)) {
+                        delegate.invalidate(window, cx);
+                    } else {
+                        match fetch {
+                            Ok(batch) => delegate.apply_batch(batch, window, cx),
+                            Err(state) => delegate.state = state,
+                        }
+                    }
+                    picker.refresh_placeholder(window, cx);
+                    picker.refresh(window, cx);
+                    cx.notify();
+                })
+                .ok();
         }));
     }
 
+    fn apply_batch(
+        &mut self,
+        mut batch: CallBatch,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        measure_labels(&mut batch.calls, self.modal_width, window, cx);
+        self.calls = batch.calls;
+        self.results = batch.results;
+        self.state = FetchState::Loaded;
+        self.watch_results(window, cx);
+        self.rebuild_rows(cx);
+    }
+
+    fn watch_results(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        self.subscriptions.clear();
+        let Some(locations) = self
+            .results
+            .as_ref()
+            .and_then(|results| results.checked(cx))
+        else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        for location in locations {
+            if !seen.insert(location.buffer.entity_id()) {
+                continue;
+            }
+            self.subscriptions.push(cx.subscribe_in(
+                &location.buffer,
+                window,
+                |picker, _, event, window, cx| {
+                    if matches!(
+                        event,
+                        BufferEvent::Edited { .. }
+                            | BufferEvent::LanguageChanged(_)
+                            | BufferEvent::FileHandleChanged
+                    ) {
+                        picker.delegate.invalidate(window, cx);
+                        picker.refresh_placeholder(window, cx);
+                        picker.refresh(window, cx);
+                    }
+                },
+            ));
+        }
+    }
+
+    fn rebuild_rows(&mut self, cx: &App) {
+        self.rows.clear();
+        let mut candidates = Vec::new();
+        for (group, call) in self.calls.iter().enumerate() {
+            let mut add = |target: &Location, site: Option<usize>| {
+                if self
+                    .results
+                    .as_ref()
+                    .is_none_or(|results| results.in_scope(target, self.projection.scope, cx))
+                {
+                    candidates.push(StringMatchCandidate::new(self.rows.len(), &call.item.name));
+                    self.rows.push(CallRow { group, site });
+                }
+            };
+            if self.projection.split {
+                for (site, location) in call.sites.iter().enumerate() {
+                    add(location, Some(site));
+                }
+            } else {
+                add(&call.target, None);
+            }
+        }
+        self.candidates = Arc::new(candidates);
+    }
+
+    fn row(&self, index: usize) -> Option<CallRow> {
+        let entry = self.matches.get(index)?;
+        self.rows.get(entry.candidate_id).copied()
+    }
+
     fn selected_call(&self) -> Option<&Call> {
-        let mat = self.matches.get(self.selected_index)?;
-        self.calls.get(mat.candidate_id)
+        self.calls.get(self.row(self.selected_index)?.group)
+    }
+
+    fn target(&self, row: CallRow) -> Option<&Location> {
+        let call = self.calls.get(row.group)?;
+        match row.site {
+            Some(index) => call.sites.get(index),
+            None => Some(&call.target),
+        }
+    }
+
+    fn selected_target(&self) -> Option<&Location> {
+        self.target(self.row(self.selected_index)?)
+    }
+
+    fn recursive(&self, item: &CallHierarchyItem) -> bool {
+        // A direction change can follow the same edge back. Only a contiguous
+        // path in one direction can demonstrate a cycle.
+        let ancestors = self
+            .root_stack
+            .iter()
+            .rev()
+            .take_while(|parent| parent.mode == self.mode)
+            .filter_map(|parent| parent.root.as_ref());
+        self.root_item
+            .iter()
+            .chain(ancestors)
+            .any(|root| same_item(root, item))
     }
 
     fn expand_selected(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
-        let Some(new_root) = self.selected_call().map(|call| call.item.clone()) else {
+        if !self.current(cx) {
+            self.invalidate(window, cx);
+            return false;
+        }
+        let Some(call) = self.selected_call() else {
             return false;
         };
-        if let Some(previous_root) = self.root_item.replace(new_root.clone()) {
-            self.root_stack.push(previous_root);
+        if self.root_stack.len() >= MAX_CALL_HISTORY || self.recursive(&call.item) {
+            return false;
         }
-        self.load_calls(new_root, None, window, cx);
+        let root = call.item.clone();
+        let next = Projection {
+            scope: self.projection.scope,
+            split: self.projection.split,
+            ..Projection::default()
+        };
+        self.root_stack.push(Parent {
+            root: self.root_item.replace(root),
+            mode: self.mode,
+            projection: std::mem::replace(&mut self.projection, next),
+            calls: std::mem::take(&mut self.calls),
+            results: self.results.take(),
+        });
+        self.load_calls(window, cx);
         true
     }
 
-    fn collapse_to_parent(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
-        let Some(parent) = self.root_stack.pop() else {
-            return false;
-        };
-        let child = self.root_item.replace(parent.clone());
-        self.load_calls(parent, child, window, cx);
-        true
+    fn collapse_to_parent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<String> {
+        if !self.current(cx) {
+            self.invalidate(window, cx);
+            return None;
+        }
+        let parent = self.root_stack.pop()?;
+        self.fetch_task = None;
+        self.fetch_generation += 1;
+        self.root_item = parent.root;
+        self.mode = parent.mode;
+        self.projection = parent.projection;
+        self.calls = parent.calls;
+        self.results = parent.results;
+        self.state = FetchState::Loaded;
+        self.watch_results(window, cx);
+        self.rebuild_rows(cx);
+        // The text editor can elide a same-value set_query. Refresh explicitly
+        // so that returning between two unfiltered levels also restores focus.
+        cx.defer_in(window, |picker, window, cx| {
+            picker.refresh_placeholder(window, cx);
+            picker.refresh(window, cx);
+        });
+        Some(self.projection.filter.clone())
+    }
+
+    fn filtered_sites<'a>(
+        &'a self,
+        results: &'a NavigationResults,
+        cx: &'a App,
+    ) -> impl Iterator<Item = (&'a Call, &'a Location)> {
+        self.matches
+            .iter()
+            .filter_map(|entry| {
+                let row = self.rows.get(entry.candidate_id)?;
+                let call = self.calls.get(row.group)?;
+                let sites = match row.site {
+                    Some(site) => std::slice::from_ref(call.sites.get(site)?),
+                    None => call.sites.as_slice(),
+                };
+                Some((call, sites))
+            })
+            .flat_map(|(call, sites)| sites.iter().map(move |site| (call, site)))
+            .filter(|(_, site)| results.in_scope(site, self.projection.scope, cx))
+    }
+
+    fn pin_selection(
+        &self,
+        cx: &App,
+    ) -> Option<(Entity<Workspace>, SharedString, NavigationResults)> {
+        let workspace = self.workspace.upgrade()?;
+        let root = self.root_item.as_ref()?;
+        let results = self.results.as_ref()?;
+        if !semantic_results::available(cx) || !self.current(cx) {
+            return None;
+        }
+        let mut declarations = self
+            .root_stack
+            .iter()
+            .filter_map(|parent| parent.root.as_ref().map(item_location))
+            .chain(std::iter::once(item_location(root)))
+            .collect::<HashSet<_>>();
+        let mut sites = Vec::new();
+        for (call, site) in self.filtered_sites(results, cx) {
+            declarations.insert(item_location(&call.item));
+            sites.push(site.clone());
+        }
+        if sites.is_empty() {
+            return None;
+        }
+        let evidence = results.select(declarations, cx)?;
+        let selected = results
+            .select(sites, cx)?
+            .with_guard(move |cx| evidence.current(cx));
+        let title = format!("{} · {}", self.mode.title(), root.name);
+        Some((workspace, title.into(), selected))
+    }
+
+    fn remember_selection(&mut self, index: usize) {
+        self.selected_index = index;
+        if let Some(row) = self.row(index)
+            && (row.site.is_some()
+                || self
+                    .projection
+                    .selected
+                    .is_none_or(|selected| selected.group != row.group))
+        {
+            self.projection.selected = Some(row);
+        }
+    }
+
+    fn apply_matches(&mut self, matches: Vec<StringMatch>, cx: &mut Context<Picker<Self>>) {
+        self.matches = matches;
+        let restored = self.projection.selected.and_then(|selected| {
+            self.matches.iter().position(|entry| {
+                self.rows.get(entry.candidate_id).is_some_and(|row| {
+                    row.group == selected.group
+                        && (row.site.is_none()
+                            || selected.site.is_none()
+                            || row.site == selected.site)
+                })
+            })
+        });
+        self.remember_selection(restored.unwrap_or_default());
+        if self.state == FetchState::Loaded {
+            self.preview_selected(cx);
+        }
+        cx.notify();
     }
 
     fn preview_selected(&self, cx: &mut Context<Picker<Self>>) {
-        let call = self.selected_call();
+        let location = self.selected_target();
         self.editor.update(cx, |editor, cx| {
             editor.clear_row_highlights::<CallHierarchyPreview>();
-            let Some(call) = call else {
+            let Some(location) = location else {
                 return;
             };
             let snapshot = editor.buffer().read(cx).snapshot(cx);
             let Some(buffer_snapshot) = snapshot.as_singleton() else {
                 return;
             };
-            if buffer_snapshot.remote_id() != call.target.buffer.read(cx).remote_id() {
+            if buffer_snapshot.remote_id() != location.buffer.read(cx).remote_id() {
                 return;
             }
-            let Some(start) = snapshot.anchor_in_buffer(call.target.range.start) else {
+            let Some(start) = snapshot.anchor_in_buffer(location.range.start) else {
                 return;
             };
-            let Some(end) = snapshot.anchor_in_buffer(call.target.range.end) else {
+            let Some(end) = snapshot.anchor_in_buffer(location.range.end) else {
                 return;
             };
             editor.highlight_rows::<CallHierarchyPreview>(
@@ -675,12 +1200,15 @@ impl PickerDelegate for CallHierarchyDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
+        if self.root_item.is_none() && self.state == FetchState::Loaded {
+            return ui::t("Choose a call hierarchy root…").into();
+        }
         match (&self.root_item, self.mode) {
             (Some(root), CallHierarchyMode::Incoming) => {
-                Arc::from(format!("Search calls to `{}`...", root.name))
+                Arc::from(ui::t("Search calls to `{}`...").replace("{}", &root.name))
             }
             (Some(root), CallHierarchyMode::Outgoing) => {
-                Arc::from(format!("Search calls from `{}`...", root.name))
+                Arc::from(ui::t("Search calls from `{}`...").replace("{}", &root.name))
             }
             (None, CallHierarchyMode::Incoming) => Arc::from(ui::t("Search incoming calls...")),
             (None, CallHierarchyMode::Outgoing) => Arc::from(ui::t("Search outgoing calls...")),
@@ -699,12 +1227,25 @@ impl PickerDelegate for CallHierarchyDelegate {
         Some(SharedString::new_static(match self.state {
             FetchState::Loading => ui::t("Fetching call hierarchy…"),
             FetchState::NoSymbol => ui::t("No callable symbol under the cursor"),
+            FetchState::Failed => ui::t("Call hierarchy request failed"),
+            FetchState::Cancelled => ui::t("Call hierarchy request cancelled"),
+            FetchState::Stale => ui::t("Call hierarchy is no longer current"),
+            FetchState::Unavailable => ui::t("Call hierarchy unavailable"),
             FetchState::Loaded => {
-                if self.calls.is_empty() {
+                if self.calls.is_empty()
+                    && self
+                        .results
+                        .as_ref()
+                        .is_some_and(|results| results.omitted() > 0)
+                {
+                    ui::t("Some calls could not be verified")
+                } else if self.calls.is_empty() {
                     match self.mode {
                         CallHierarchyMode::Incoming => ui::t("No incoming calls found"),
                         CallHierarchyMode::Outgoing => ui::t("No outgoing calls found"),
                     }
+                } else if self.rows.is_empty() {
+                    ui::t("No call sites in this scope")
                 } else {
                     ui::t("No matches")
                 }
@@ -715,89 +1256,137 @@ impl PickerDelegate for CallHierarchyDelegate {
     fn set_selected_index(
         &mut self,
         ix: usize,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) {
-        self.selected_index = ix;
+        if !self.current(cx) {
+            self.invalidate(window, cx);
+            return;
+        }
+        self.remember_selection(ix);
         self.preview_selected(cx);
+    }
+
+    fn try_get_preview_data_for_match(&self, cx: &App) -> Option<picker::PreviewUpdate> {
+        let target = self.selected_target()?;
+        if !self.current(cx) {
+            return None;
+        }
+        let buffer = target.buffer.read(cx);
+        Some(picker::PreviewUpdate::from_buffer(
+            target.buffer.clone(),
+            picker::MatchLocation {
+                anchor_range: target.range.clone(),
+                range: target.range.start.to_offset(buffer)..target.range.end.to_offset(buffer),
+            },
+        ))
     }
 
     fn update_matches(
         &mut self,
         query: String,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
-        if query.is_empty() {
-            self.matches = identity_matches(self.calls.len());
-            self.selected_index = 0;
+        self.filter_generation += 1;
+        if self.state != FetchState::Loaded {
+            self.matches.clear();
             return Task::ready(());
         }
-
+        if !self.current(cx) {
+            self.invalidate(window, cx);
+            return Task::ready(());
+        }
+        if self.projection.filter != query {
+            self.projection.selected = None;
+            self.projection.filter = query.clone();
+        }
+        if query.is_empty() {
+            self.apply_matches(identity_matches(self.rows.len()), cx);
+            return Task::ready(());
+        }
+        self.matches.clear();
+        self.preview_selected(cx);
+        let generation = self.filter_generation;
         let candidates = self.candidates.clone();
         let executor = cx.background_executor().clone();
-        cx.spawn(async move |picker, cx| {
-            let matches = fuzzy::match_strings(
+        cx.spawn_in(window, async move |picker, cx| {
+            let mut matches = fuzzy::match_strings(
                 candidates.as_slice(),
                 &query,
                 true,
                 true,
-                100,
+                candidates.len(),
                 &AtomicBool::new(false),
                 executor,
             )
             .await;
-
+            // The fuzzy matcher breaks ties by descending candidate id, which
+            // otherwise reverses all of the sites of the very same caller.
+            matches.sort_unstable_by(|left, right| {
+                right
+                    .score
+                    .total_cmp(&left.score)
+                    .then_with(|| left.candidate_id.cmp(&right.candidate_id))
+            });
             picker
-                .update(cx, |picker, cx| {
-                    picker.delegate.matches = matches;
-                    picker.delegate.selected_index = 0;
-                    cx.notify();
+                .update_in(cx, |picker, window, cx| {
+                    let delegate = &mut picker.delegate;
+                    if generation != delegate.filter_generation {
+                        return;
+                    }
+                    if !delegate.current(cx) {
+                        delegate.invalidate(window, cx);
+                        return;
+                    }
+                    delegate.apply_matches(matches, cx);
                 })
                 .ok();
         })
     }
 
+    fn confirm_update_query(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<String> {
+        if self.root_item.is_none() && self.state == FetchState::Loaded {
+            self.select_child(window, cx)
+        } else {
+            None
+        }
+    }
+
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        let Some(call) = self.selected_call() else {
+        if !self.current(cx) {
+            self.invalidate(window, cx);
+            return;
+        }
+        if matches!(self.state, FetchState::Failed | FetchState::Cancelled) {
+            if self.root_item.is_some() {
+                self.load_calls(window, cx);
+            } else {
+                self.fetch_root(true, window, cx);
+            }
+            return;
+        }
+        let Some(target) = self.selected_target().cloned() else {
             return;
         };
-
-        let buffer = call.target.buffer.clone();
-        let target = call.target.range.start;
+        if self.root_item.is_none() {
+            return;
+        }
+        self.restore_editor(window, cx);
         self.prev_scroll_position = None;
-
-        self.workspace
-            .update(cx, |workspace, cx| {
-                let position = target.to_point(&buffer.read(cx).snapshot());
-                let pane = if secondary {
-                    workspace.adjacent_pane(window, cx)
-                } else {
-                    workspace.active_pane().clone()
-                };
-
-                let editor = workspace.open_project_item::<Editor>(
-                    Some(pane),
-                    buffer,
-                    true,
-                    true,
-                    true,
-                    true,
-                    window,
-                    cx,
-                );
-
-                editor.update(cx, |editor, cx| {
-                    editor.change_selections(
-                        SelectionEffects::scroll(Autoscroll::center()),
-                        window,
-                        cx,
-                        |s| s.select_ranges([position..position]),
-                    );
-                });
+        let results = self.results.clone();
+        self.editor
+            .update(cx, |editor, cx| match results {
+                Some(results) => {
+                    editor.open_semantic_location(target, results, secondary, window, cx)
+                }
+                None => editor.open_location(target, secondary, window, cx),
             })
-            .ok();
-
+            .detach_and_log_err(cx);
         self.dismissed(window, cx);
     }
 
@@ -819,65 +1408,177 @@ impl PickerDelegate for CallHierarchyDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<String> {
-        self.collapse_to_parent(window, cx).then(String::new)
+        self.collapse_to_parent(window, cx)
     }
 
     fn render_footer(
         &self,
         _window: &mut Window,
         cx: &mut Context<Picker<Self>>,
-    ) -> Option<gpui::AnyElement> {
-        if self.calls.is_empty() && self.root_stack.is_empty() {
-            return None;
-        }
-        let focus_handle = self.focus_handle.clone();
-        let expand_label = match self.mode {
-            CallHierarchyMode::Incoming => "Show Callers",
-            CallHierarchyMode::Outgoing => "Show Callees",
+    ) -> Option<AnyElement> {
+        let button = |id, icon, label: &'static str, action: &dyn Action| {
+            let tooltip_action = action.boxed_clone();
+            let action = action.boxed_clone();
+            let focus = self.focus_handle.clone();
+            IconButton::toolbar(id, icon, label)
+                .tooltip(move |_, cx| {
+                    Tooltip::for_action_in(label, tooltip_action.as_ref(), &focus, cx)
+                })
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
         };
+        let loaded = self.state == FetchState::Loaded;
+        let local = loaded && self.query.is_some() && self.root_item.is_some();
+        let recursive = self
+            .selected_call()
+            .is_some_and(|call| self.recursive(&call.item));
+        let depth_limit =
+            self.root_stack.len() >= MAX_CALL_HISTORY && self.selected_call().is_some();
+        let partial = self
+            .results
+            .as_ref()
+            .is_some_and(|results| results.omitted() > 0);
+        let (scope, icon) = match self.projection.scope {
+            NavigationScope::Project => (ui::t("Project"), IconName::FileTree),
+            NavigationScope::Worktree => (ui::t("Worktree"), IconName::Folder),
+            NavigationScope::File => (ui::t("Current File"), IconName::File),
+        };
+        let expand = match self.mode {
+            CallHierarchyMode::Incoming => ui::t("Show Callers"),
+            CallHierarchyMode::Outgoing => ui::t("Show Callees"),
+        };
+        let direction = self.mode.title();
+        let label = if local {
+            format!("{direction} · {scope}")
+        } else {
+            direction.to_owned()
+        };
+        let site_label = if self.projection.split {
+            ui::t("Group Call Sites")
+        } else {
+            ui::t("Show Call Sites")
+        };
+        let can_pin = local
+            && semantic_results::available(cx)
+            && self
+                .results
+                .as_ref()
+                .is_some_and(|results| self.filtered_sites(results, cx).next().is_some());
         Some(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .p_1p5()
                 .gap_0p5()
-                .justify_end()
-                .flex_wrap()
                 .border_t_1()
                 .border_color(cx.theme().colors().border_variant)
-                .when(!self.root_stack.is_empty(), |this| {
+                .when(partial || depth_limit, |this| {
                     this.child(
-                        Button::new("collapse-call", ui::t("Back"))
-                            .key_binding(
-                                KeyBinding::for_action_in(&menu::SelectParent, &focus_handle, cx)
-                                    .map(|key_binding| key_binding.size(rems_from_px(12_f32))),
-                            )
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(menu::SelectParent.boxed_clone(), cx);
-                            }),
-                    )
-                })
-                .when(!self.calls.is_empty(), |this| {
-                    this.child(
-                        Button::new("expand-call", expand_label)
-                            .key_binding(
-                                KeyBinding::for_action_in(&menu::SelectChild, &focus_handle, cx)
-                                    .map(|key_binding| key_binding.size(rems_from_px(12_f32))),
-                            )
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(menu::SelectChild.boxed_clone(), cx);
-                            }),
+                        Icon::new(IconName::CircleAlert)
+                            .color(Color::Warning)
+                            .size(IconSize::Small),
                     )
                 })
                 .child(
-                    Button::new("toggle-direction", ui::t("Switch Direction"))
-                        .key_binding(
-                            KeyBinding::for_action_in(&ToggleDirection, &focus_handle, cx)
-                                .map(|key_binding| key_binding.size(rems_from_px(12_f32))),
-                        )
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(ToggleDirection.boxed_clone(), cx);
-                        }),
+                    div().min_w_0().flex_1().pl_1().child(
+                        Label::new(if depth_limit {
+                            ui::t("Analysis depth or complexity limit reached").to_owned()
+                        } else if partial {
+                            ui::t("Some calls could not be verified").to_owned()
+                        } else {
+                            label
+                        })
+                        .size(LabelSize::Small)
+                        .color(if partial || depth_limit {
+                            Color::Warning
+                        } else {
+                            Color::Muted
+                        })
+                        .truncate(),
+                    ),
                 )
+                .when(!self.root_stack.is_empty(), |this| {
+                    this.child(button(
+                        "collapse-call",
+                        IconName::ArrowLeft,
+                        ui::t("Back"),
+                        &menu::SelectParent,
+                    ))
+                })
+                .when(self.selected_call().is_some(), |this| {
+                    this.child(
+                        button(
+                            "expand-call",
+                            IconName::ArrowRight,
+                            if depth_limit {
+                                ui::t("Analysis depth or complexity limit reached")
+                            } else if recursive {
+                                ui::t("Recursive call")
+                            } else {
+                                expand
+                            },
+                            &menu::SelectChild,
+                        )
+                        .disabled(recursive || depth_limit),
+                    )
+                })
+                .when(
+                    matches!(self.state, FetchState::Failed | FetchState::Cancelled),
+                    |this| {
+                        this.child(button(
+                            "retry-call",
+                            IconName::HistoryRerun,
+                            ui::t("Retry"),
+                            &menu::Confirm,
+                        ))
+                    },
+                )
+                .when(
+                    !matches!(self.state, FetchState::Stale | FetchState::Unavailable),
+                    |this| {
+                        this.child(button(
+                            "toggle-direction",
+                            IconName::ArrowRightLeft,
+                            ui::t("Switch Direction"),
+                            &ToggleDirection,
+                        ))
+                    },
+                )
+                .when(local, |this| {
+                    this.child(button(
+                        "call-scope",
+                        icon,
+                        ui::t("Change Call Scope"),
+                        &CycleCallScope,
+                    ))
+                    .child(
+                        button(
+                            "toggle-call-sites",
+                            IconName::ListNumbered,
+                            site_label,
+                            &ToggleCallSites,
+                        )
+                        .toggle_state(self.projection.split),
+                    )
+                })
+                .when(loaded && self.preview.is_some(), |this| {
+                    this.child(button(
+                        "call-preview",
+                        IconName::Eye,
+                        ui::t("Preview"),
+                        &picker::TogglePreview,
+                    ))
+                })
+                .when(local && semantic_results::available(cx), |this| {
+                    this.child(
+                        button(
+                            "pin-call-sites",
+                            IconName::Pin,
+                            ui::t("Pin Call Sites"),
+                            &PinCallSites,
+                        )
+                        .disabled(!can_pin),
+                    )
+                })
                 .into_any_element(),
         )
     }
@@ -890,13 +1591,44 @@ impl PickerDelegate for CallHierarchyDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
         let mat = self.matches.get(ix)?;
-        let call = self.calls.get(mat.candidate_id)?;
+        let row = self.rows.get(mat.candidate_id)?;
+        let call = self.calls.get(row.group)?;
 
         let (name_styled, detail_styled) = render_item(call, mat.ranges(), cx);
         let tooltip_label = call.label.clone().zip(call.display.label_text.clone());
         let tooltip_max_width = self.modal_width;
         let full_signature = call.display.full_signature.clone();
-        let full_path = call.display.path.clone();
+        let full_path = if row.site.is_some() {
+            let target = self.target(*row)?;
+            let buffer = target.buffer.read(cx);
+            let point = target.range.start.to_point_utf16(buffer);
+            call_display_path(buffer, cx).map(|path| {
+                SharedString::from(format!(
+                    "{}:{}:{}",
+                    path.display(),
+                    point.row + 1,
+                    point.column + 1
+                ))
+            })
+        } else if self.root_item.is_none() {
+            let server = self
+                .project
+                .read(cx)
+                .lsp_store()
+                .read(cx)
+                .language_server_for_id(call.item.server_id)
+                .map(|server| server.name().0.to_string())
+                .unwrap_or_default();
+            call.display.path.as_ref().map(|path| {
+                SharedString::from(format!(
+                    "{} · {server} #{} · {path}",
+                    row.group + 1,
+                    call.item.server_id.0
+                ))
+            })
+        } else {
+            call.display.path.clone()
+        };
         let separate_detail = call.display.separate_detail.clone();
 
         Some(
@@ -913,26 +1645,43 @@ impl PickerDelegate for CallHierarchyDelegate {
                                 .overflow_x_hidden()
                                 .text_size(ThemeSettings::get_global(cx).buffer_font_size(cx))
                                 .child(name_styled)
-                                .children(detail_styled),
+                                .children(detail_styled)
+                                .when(self.recursive(&call.item), |this| {
+                                    this.child(
+                                        Label::new(ui::t("Recursive call"))
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                })
+                                .when(self.root_item.is_some() && call.sites.is_empty(), |this| {
+                                    this.child(
+                                        Label::new(ui::t("Declaration only"))
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                }),
                         )
-                        .children(call.display.path.clone().map(|path| {
+                        .children(full_path.clone().map(|path| {
                             Label::new(path)
                                 .size(LabelSize::Small)
                                 .color(Color::Muted)
                                 .truncate()
                         })),
                 )
-                .when(call.display.needs_tooltip, |this| {
-                    this.tooltip(move |_window, cx| {
-                        AnyView::from(cx.new(|_| CallSignatureTooltip {
-                            label: tooltip_label.clone(),
-                            full_signature: full_signature.clone(),
-                            separate_detail: separate_detail.clone(),
-                            path: full_path.clone(),
-                            max_width: tooltip_max_width,
-                        }))
-                    })
-                }),
+                .when(
+                    call.display.needs_tooltip || row.site.is_some() || self.root_item.is_none(),
+                    |this| {
+                        this.tooltip(move |_window, cx| {
+                            AnyView::from(cx.new(|_| CallSignatureTooltip {
+                                label: tooltip_label.clone(),
+                                full_signature: full_signature.clone(),
+                                separate_detail: separate_detail.clone(),
+                                path: full_path.clone(),
+                                max_width: tooltip_max_width,
+                            }))
+                        })
+                    },
+                ),
         )
     }
 }
@@ -1001,6 +1750,27 @@ enum FetchState {
     Loading,
     NoSymbol,
     Loaded,
+    Failed,
+    Cancelled,
+    Unavailable,
+    Stale,
+}
+
+impl FetchState {
+    fn request_error(error: &anyhow::Error) -> Self {
+        match error
+            .downcast_ref::<lsp::ResponseError>()
+            .map(|error| error.code)
+        {
+            Some(lsp::ResponseErrorCode::ContentModified) => Self::Stale,
+            Some(lsp::ResponseErrorCode::MethodNotFound) => Self::Unavailable,
+            Some(
+                lsp::ResponseErrorCode::ServerCancelled
+                | lsp::ResponseErrorCode::Other(lsp::error_codes::REQUEST_CANCELLED),
+            ) => Self::Cancelled,
+            _ => Self::Failed,
+        }
+    }
 }
 
 struct CallHierarchyPreview;
@@ -1092,99 +1862,57 @@ async fn attach_labels(calls: &mut [Call], project: &Entity<Project>, cx: &mut A
     }
 }
 
-async fn load_and_apply_calls(
-    picker: WeakEntity<Picker<CallHierarchyDelegate>>,
-    root_item: CallHierarchyItem,
-    select_item: Option<CallHierarchyItem>,
-    cx: &mut AsyncWindowContext,
-) {
-    let Ok((project, mode)) = picker.read_with(cx, |picker, _| {
-        (picker.delegate.project.clone(), picker.delegate.mode)
-    }) else {
-        return;
-    };
-    let mut calls = fetch_calls(&root_item, &project, mode, cx).await;
-    picker
-        .update_in(cx, |picker, window, cx| {
-            let row_insets = (DynamicSpacing::Base04.rems(cx).to_pixels(window.rem_size())
-                + DynamicSpacing::Base06.rems(cx).to_pixels(window.rem_size()))
-                * 2.;
-            let available_width = picker.delegate.modal_width - row_insets;
-            let settings = ThemeSettings::get_global(cx);
-            let buffer_font_size = settings.buffer_font_size(cx);
-            let path_font_size = TextSize::Small.rems(cx).to_pixels(window.rem_size());
-            for call in calls.iter_mut() {
-                let name_text = call
-                    .display
-                    .label_text
-                    .as_ref()
-                    .unwrap_or(&call.display.name);
-                let detail_text = if call.label_includes_detail {
-                    None
-                } else {
-                    call.display.detail.as_ref()
-                };
+fn measure_labels(calls: &mut [Call], modal_width: Pixels, window: &Window, cx: &App) {
+    let row_insets = (DynamicSpacing::Base04.rems(cx).to_pixels(window.rem_size())
+        + DynamicSpacing::Base06.rems(cx).to_pixels(window.rem_size()))
+        * 2.;
+    let available_width = modal_width - row_insets;
+    let settings = ThemeSettings::get_global(cx);
+    let buffer_font_size = settings.buffer_font_size(cx);
+    let path_font_size = TextSize::Small.rems(cx).to_pixels(window.rem_size());
+    for call in calls.iter_mut() {
+        let name_text = call
+            .display
+            .label_text
+            .as_ref()
+            .unwrap_or(&call.display.name);
+        let detail_text = if call.label_includes_detail {
+            None
+        } else {
+            call.display.detail.as_ref()
+        };
 
-                let gap = rems(0.25).to_pixels(window.rem_size());
-                let name_width = shaped_width(
-                    name_text.clone(),
+        let gap = rems(0.25).to_pixels(window.rem_size());
+        let name_width = shaped_width(
+            name_text.clone(),
+            settings.buffer_font.clone(),
+            buffer_font_size,
+            window,
+        )
+        .ceil();
+        let detail_width = match detail_text {
+            Some(detail) => {
+                shaped_width(
+                    detail.clone(),
                     settings.buffer_font.clone(),
                     buffer_font_size,
                     window,
                 )
-                .ceil();
-                let detail_width = match detail_text {
-                    Some(detail) => {
-                        shaped_width(
-                            detail.clone(),
-                            settings.buffer_font.clone(),
-                            buffer_font_size,
-                            window,
-                        )
-                        .ceil()
-                            + gap
-                    }
-                    None => px(0.),
-                };
-                let signature_width = name_width + detail_width;
+                .ceil()
+                    + gap
+            }
+            None => px(0.),
+        };
+        let signature_width = name_width + detail_width;
 
-                let path_width = call
-                    .display
-                    .path
-                    .clone()
-                    .map(|path| {
-                        shaped_width(path, settings.ui_font.clone(), path_font_size, window)
-                    })
-                    .unwrap_or_default();
-                call.display.needs_tooltip = signature_width.max(path_width) > available_width;
-            }
-            picker.delegate.state = FetchState::Loaded;
-            picker.delegate.calls = calls;
-            picker.delegate.candidates = Arc::new(
-                picker
-                    .delegate
-                    .calls
-                    .iter()
-                    .enumerate()
-                    .map(|(id, call)| StringMatchCandidate::new(id, &call.item.name))
-                    .collect(),
-            );
-            picker.delegate.matches = identity_matches(picker.delegate.calls.len());
-            picker.delegate.selected_index = 0;
-            let restored_index = select_item.and_then(|target| {
-                picker.delegate.calls.iter().position(|call| {
-                    call.item.buffer == target.buffer
-                        && call.item.selection_range == target.selection_range
-                        && call.item.name == target.name
-                })
-            });
-            if let Some(restored_index) = restored_index {
-                picker.set_selected_index(restored_index, None, true, window, cx);
-            }
-            picker.refresh_placeholder(window, cx);
-            cx.notify();
-        })
-        .ok();
+        let path_width = call
+            .display
+            .path
+            .clone()
+            .map(|path| shaped_width(path, settings.ui_font.clone(), path_font_size, window))
+            .unwrap_or_default();
+        call.display.needs_tooltip = signature_width.max(path_width) > available_width;
+    }
 }
 
 fn call_display_path(buffer: &Buffer, cx: &App) -> Option<PathBuf> {
@@ -1292,7 +2020,10 @@ fn compute_call_display(call: &Call, cx: &App) -> CallDisplay {
     let path = call_display_path(buffer, cx).map(|path| {
         let path = path.to_string_lossy();
         SharedString::from(if call.site_count > 1 {
-            format!("{path}:{line_number} ({} calls)", call.site_count)
+            format!(
+                "{path}:{line_number} ({})",
+                ui::t("{} calls").replace("{}", &call.site_count.to_string())
+            )
         } else {
             format!("{path}:{line_number}")
         })
@@ -2225,7 +2956,7 @@ mod tests {
                 delegate
                     .root_stack
                     .iter()
-                    .map(|item| item.name.as_str())
+                    .filter_map(|parent| parent.root.as_ref().map(|item| item.name.as_str()))
                     .collect::<Vec<_>>(),
                 vec!["main"]
             );
@@ -3138,6 +3869,1015 @@ mod tests {
         });
     }
 
+    fn helper_site(column: u32) -> lsp::Range {
+        lsp::Range::new(
+            lsp::Position::new(0, column),
+            lsp::Position::new(0, column + 6),
+        )
+    }
+
+    #[gpui::test]
+    async fn test_call_hierarchy_retains_distinct_sites_across_records(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (workspace, server, uri, cx) = setup_modal_test(
+            "fn main() { helper(); helper(); helper(); }\nfn helper() {}\n",
+            cx,
+        )
+        .await;
+        server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
+            let root = make_lsp_call_hierarchy_item("helper", uri.clone(), 1);
+            move |_, _| {
+                let root = root.clone();
+                async move { Ok(Some(vec![root])) }
+            }
+        });
+        server.set_request_handler::<lsp::request::CallHierarchyIncomingCalls, _, _>({
+            let from = make_lsp_call_hierarchy_item("main", uri, 0);
+            move |_, _| {
+                let from = from.clone();
+                async move {
+                    Ok(Some(vec![
+                        lsp::CallHierarchyIncomingCall {
+                            from: from.clone(),
+                            from_ranges: vec![helper_site(32), helper_site(12)],
+                        },
+                        lsp::CallHierarchyIncomingCall {
+                            from,
+                            from_ranges: vec![helper_site(22), helper_site(12)],
+                        },
+                    ]))
+                }
+            }
+        });
+        cx.dispatch_action(ShowIncomingCalls);
+        cx.executor().run_until_parked();
+        let modal = workspace
+            .update(cx, |workspace, cx| {
+                workspace.active_modal::<CallHierarchyView>(cx)
+            })
+            .expect("call hierarchy");
+        modal.read_with(cx, |view, cx| {
+            let delegate = &view.picker.read(cx).delegate;
+            assert_eq!(delegate.calls.len(), 1, "one caller across LSP records");
+            assert_eq!(delegate.calls[0].site_count, 3);
+        });
+
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "cmd-k s",
+                ToggleCallSites,
+                Some("CallHierarchyPicker > Picker > Editor"),
+            )]);
+        });
+        cx.simulate_keystrokes("cmd-k s");
+        cx.executor().run_until_parked();
+        cx.simulate_input("mai");
+        cx.executor().run_until_parked();
+        cx.dispatch_action(picker::SetPreviewRight);
+        for (index, offset) in [12, 22, 32].into_iter().enumerate() {
+            if index > 0 {
+                cx.dispatch_action(menu::SelectNext);
+            }
+            cx.executor().run_until_parked();
+            modal.read_with(cx, |view, cx| {
+                let delegate = &view.picker.read(cx).delegate;
+                assert_eq!(delegate.match_count(), 3);
+                let preview = delegate
+                    .try_get_preview_data_for_match(cx)
+                    .expect("preview");
+                let target = delegate.selected_target().expect("site");
+                assert_eq!(
+                    preview.match_location.expect("range").range,
+                    offset..offset + 6
+                );
+                assert_eq!(target.range.start.to_offset(target.buffer.read(cx)), offset);
+            });
+        }
+        cx.dispatch_action(ToggleCallSites);
+        cx.dispatch_action(ToggleCallSites);
+        cx.executor().run_until_parked();
+        modal.read_with(cx, |view, cx| {
+            assert_eq!(view.picker.read(cx).delegate.selected_index, 2);
+        });
+
+        cx.dispatch_action(menu::SelectChild);
+        cx.executor().run_until_parked();
+        cx.dispatch_action(menu::SelectChild);
+        cx.executor().run_until_parked();
+        modal.read_with(cx, |view, cx| {
+            let delegate = &view.picker.read(cx).delegate;
+            assert_eq!(delegate.root_stack.len(), 1, "direct recursion must stop");
+            assert_eq!(delegate.root_item.as_ref().expect("root").name, "main");
+        });
+        server.set_request_handler::<lsp::request::CallHierarchyOutgoingCalls, _, _>(
+            move |_, _| async move { Ok(Some(Vec::new())) },
+        );
+        cx.dispatch_action(ToggleDirection);
+        cx.executor().run_until_parked();
+        cx.dispatch_action(menu::SelectParent);
+        cx.executor().run_until_parked();
+        let editor = modal.read_with(cx, |view, cx| {
+            let picker = view.picker.read(cx);
+            let delegate = &picker.delegate;
+            assert_eq!(picker.query(cx), "mai");
+            assert_eq!(delegate.mode, CallHierarchyMode::Incoming);
+            assert_eq!(delegate.selected_index, 2);
+            assert_eq!(delegate.root_item.as_ref().expect("root").name, "helper");
+            delegate.editor.clone()
+        });
+        assert_eq!(selection_start(&editor, cx), language::Point::new(0, 0));
+        cx.dispatch_action(menu::Confirm);
+        cx.executor().run_until_parked();
+        assert_eq!(selection_start(&editor, cx), language::Point::new(0, 32));
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.go_back(workspace.active_pane().downgrade(), window, cx)
+            })
+            .await
+            .expect("back");
+        cx.executor().run_until_parked();
+        assert_eq!(selection_start(&editor, cx), language::Point::new(0, 0));
+    }
+
+    fn selection_start(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> language::Point {
+        editor.update(cx, |editor, cx| {
+            let display = editor.display_snapshot(cx);
+            editor.selections.newest::<language::Point>(&display).start
+        })
+    }
+
+    #[gpui::test]
+    async fn test_call_hierarchy_outgoing_keeps_declaration_separate(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (workspace, server, uri, cx) = setup_modal_test("fn main() { helper(); }\n", cx).await;
+        server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
+            let root = make_lsp_call_hierarchy_item("main", uri, 0);
+            move |_, _| {
+                let root = root.clone();
+                async move { Ok(Some(vec![root])) }
+            }
+        });
+        let uri = lsp::Uri::from_file_path(path!("/test/src/external.rs")).expect("file URI");
+        server.set_request_handler::<lsp::request::CallHierarchyOutgoingCalls, _, _>({
+            let to = make_lsp_call_hierarchy_item("helper", uri, 0);
+            move |_, _| {
+                let to = to.clone();
+                async move {
+                    Ok(Some(vec![lsp::CallHierarchyOutgoingCall {
+                        to,
+                        from_ranges: vec![helper_site(12)],
+                    }]))
+                }
+            }
+        });
+        cx.dispatch_action(ShowOutgoingCalls);
+        cx.executor().run_until_parked();
+        let modal = workspace
+            .update(cx, |workspace, cx| {
+                workspace.active_modal::<CallHierarchyView>(cx)
+            })
+            .expect("call hierarchy");
+        modal.read_with(cx, |view, cx| {
+            let delegate = &view.picker.read(cx).delegate;
+            let call = delegate.selected_call().expect("callee");
+            assert_eq!(
+                call.target.buffer, call.item.buffer,
+                "display the callee file"
+            );
+            assert_eq!(call.target.range, call.item.selection_range);
+            assert_eq!(call.sites.len(), 1);
+            assert_ne!(call.target.buffer, call.sites[0].buffer);
+            let preview = delegate.try_get_preview_data_for_match(cx).expect("declaration preview");
+            assert!(matches!(preview.source, picker::PreviewSource::Buffer(buffer) if buffer == call.target.buffer));
+            assert_eq!(preview.match_location.expect("declaration").range, 3..9);
+        });
+        cx.dispatch_action(picker::SetPreviewBelow);
+        cx.dispatch_action(CycleCallScope);
+        cx.dispatch_action(CycleCallScope);
+        cx.executor().run_until_parked();
+        modal.read_with(cx, |view, cx| {
+            let delegate = &view.picker.read(cx).delegate;
+            assert_eq!(delegate.projection.scope, NavigationScope::File);
+            assert_eq!(
+                delegate.match_count(),
+                0,
+                "callee declared in a different file"
+            );
+            assert!(delegate.try_get_preview_data_for_match(cx).is_none());
+        });
+        cx.dispatch_action(ToggleCallSites);
+        cx.executor().run_until_parked();
+        let (source, destination) = modal.read_with(cx, |view, cx| {
+            let delegate = &view.picker.read(cx).delegate;
+            let preview = delegate
+                .try_get_preview_data_for_match(cx)
+                .expect("site preview");
+            let source = delegate.queried_buffer.as_ref().expect("source");
+            assert!(
+                matches!(preview.source, picker::PreviewSource::Buffer(buffer) if buffer == *source)
+            );
+            assert_eq!(preview.match_location.expect("site").range, 12..18);
+            (
+                delegate.editor.clone(),
+                delegate
+                    .selected_call()
+                    .expect("callee")
+                    .item
+                    .buffer
+                    .clone(),
+            )
+        });
+        cx.dispatch_action(CycleCallScope);
+        cx.dispatch_action(ToggleCallSites);
+        cx.executor().run_until_parked();
+        cx.dispatch_action(menu::Confirm);
+        cx.executor().run_until_parked();
+        let target = workspace
+            .update(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+            .expect("editor");
+        assert_ne!(source, target);
+        target.read_with(cx, |editor, cx| {
+            assert_eq!(editor.buffer().read(cx).as_singleton(), Some(destination));
+        });
+        assert_eq!(selection_start(&target, cx), language::Point::new(0, 3));
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.go_back(workspace.active_pane().downgrade(), window, cx)
+            })
+            .await
+            .expect("back");
+        cx.executor().run_until_parked();
+        assert_eq!(
+            workspace.update(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx)),
+            Some(source)
+        );
+    }
+
+    #[gpui::test]
+    async fn test_call_hierarchy_prepare_waits_for_root_choice(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (workspace, server, uri, cx) =
+            setup_modal_test("fn main() { helper(); }\nfn helper() {}\n", cx).await;
+        server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
+            move |_, _| {
+                let uri = uri.clone();
+                async move {
+                    Ok(Some(vec![
+                        make_lsp_call_hierarchy_item("main", uri.clone(), 0),
+                        make_lsp_call_hierarchy_item("helper", uri, 1),
+                    ]))
+                }
+            }
+        });
+        let requests = Arc::new(AtomicUsize::new(0));
+        server.set_request_handler::<lsp::request::CallHierarchyIncomingCalls, _, _>({
+            let requests = requests.clone();
+            move |_, _| {
+                requests.fetch_add(1, Ordering::AcqRel);
+                async move { Ok(Some(vec![])) }
+            }
+        });
+        cx.dispatch_action(ShowIncomingCalls);
+        cx.executor().run_until_parked();
+        let modal = workspace
+            .update(cx, |workspace, cx| {
+                workspace.active_modal::<CallHierarchyView>(cx)
+            })
+            .expect("call hierarchy");
+        assert_eq!(requests.load(Ordering::Acquire), 0);
+        modal.read_with(cx, |view, cx| {
+            let delegate = &view.picker.read(cx).delegate;
+            assert!(delegate.root_item.is_none());
+            assert_eq!(delegate.match_count(), 2);
+        });
+        cx.dispatch_action(menu::SelectNext);
+        cx.dispatch_action(menu::Confirm);
+        cx.executor().run_until_parked();
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        modal.read_with(cx, |view, cx| {
+            let delegate = &view.picker.read(cx).delegate;
+            assert_eq!(
+                delegate.root_item.as_ref().expect("chosen root").name,
+                "helper"
+            );
+            assert!(delegate.calls.is_empty());
+        });
+        cx.dispatch_action(menu::SelectParent);
+        cx.executor().run_until_parked();
+        modal.read_with(cx, |view, cx| {
+            let delegate = &view.picker.read(cx).delegate;
+            assert!(delegate.root_item.is_none());
+            assert_eq!(delegate.selected_index, 1);
+            assert_eq!(
+                delegate.selected_call().expect("selected root").item.name,
+                "helper"
+            );
+        });
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+    }
+
+    #[gpui::test]
+    async fn test_call_hierarchy_ignores_reply_after_source_edit(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (workspace, server, uri, cx) =
+            setup_modal_test("fn main() { helper(); }\nfn helper() {}\n", cx).await;
+        server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
+            let root = make_lsp_call_hierarchy_item("helper", uri.clone(), 1);
+            move |_, _| {
+                let root = root.clone();
+                async move { Ok(Some(vec![root])) }
+            }
+        });
+        let (release, wait) = futures::channel::oneshot::channel::<()>();
+        let mut wait = Some(wait);
+        server.set_request_handler::<lsp::request::CallHierarchyIncomingCalls, _, _>({
+            let from = make_lsp_call_hierarchy_item("main", uri, 0);
+            move |_, _| {
+                let from = from.clone();
+                let wait = wait.take().expect("only one request");
+                async move {
+                    wait.await?;
+                    Ok(Some(vec![lsp::CallHierarchyIncomingCall {
+                        from,
+                        from_ranges: vec![helper_site(12)],
+                    }]))
+                }
+            }
+        });
+        cx.dispatch_action(ShowIncomingCalls);
+        cx.executor().run_until_parked();
+        let modal = workspace
+            .update(cx, |workspace, cx| {
+                workspace.active_modal::<CallHierarchyView>(cx)
+            })
+            .expect("call hierarchy");
+        let editor = modal.read_with(cx, |view, cx| view.picker.read(cx).delegate.editor.clone());
+        let start = language::Point::new(0, 0);
+        editor.update(cx, |editor, cx| editor.edit([(start..start, " ")], cx));
+        let _cancelled = release.send(()).is_err();
+        cx.executor().run_until_parked();
+        modal.read_with(cx, |view, cx| {
+            let delegate = &view.picker.read(cx).delegate;
+            assert!(
+                delegate.calls.is_empty(),
+                "reply refers to the previous source"
+            );
+            assert_ne!(delegate.state, FetchState::Loaded);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_call_hierarchy_routes_selected_server_and_opaque_overload(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (workspace, mut receivers, cx) = open_modal_test_editor(
+            "fn main() {}\n",
+            vec![
+                call_hierarchy_adapter(None),
+                FakeLspAdapter {
+                    name: "second-rust-service",
+                    ..call_hierarchy_adapter(None)
+                },
+            ],
+            cx,
+        )
+        .await;
+        let mut servers = Vec::new();
+        let mut counts = Vec::new();
+        for (service, receiver) in receivers.iter_mut().enumerate() {
+            let server = receiver.next().await.expect("server");
+            let uri = lsp::Uri::from_file_path(path!("/test/src/main.rs")).expect("file URI");
+            server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(move |_, _| {
+                let uri = uri.clone();
+                async move {
+                    let roots = [0, 1, 1]
+                        .into_iter()
+                        .map(|overload| {
+                            let mut item = make_lsp_call_hierarchy_item("main", uri.clone(), 0);
+                            item.data = Some(json!([service, overload]));
+                            item
+                        })
+                        .collect();
+                    Ok(Some(roots))
+                }
+            });
+            let counter = Arc::new(AtomicUsize::new(0));
+            counts.push(counter.clone());
+            server.set_request_handler::<lsp::request::CallHierarchyIncomingCalls, _, _>(
+                move |params, _| {
+                    assert_eq!(
+                        params.item.data,
+                        Some(json!([service, 1])),
+                        "must send data back to the issuing service"
+                    );
+                    counter.fetch_add(1, Ordering::AcqRel);
+                    async move { Ok(Some(vec![])) }
+                },
+            );
+            servers.push(server);
+        }
+        cx.executor().run_until_parked();
+        cx.dispatch_action(ShowIncomingCalls);
+        cx.executor().run_until_parked();
+        let modal = workspace
+            .update(cx, |workspace, cx| {
+                workspace.active_modal::<CallHierarchyView>(cx)
+            })
+            .expect("call hierarchy");
+        let picker = modal.read_with(cx, |view, _| view.picker.clone());
+        let index = picker.update_in(cx, |picker, window, cx| {
+            let delegate = &picker.delegate;
+            assert_eq!(delegate.match_count(), 4);
+            let index = delegate
+                .calls
+                .iter()
+                .position(|call| call.item.data == Some(json!([1, 1])))
+                .expect("second overload");
+            picker.set_selected_index(index, None, true, window, cx);
+            index
+        });
+        cx.dispatch_action(menu::Confirm);
+        cx.executor().run_until_parked();
+        assert_eq!(
+            counts
+                .iter()
+                .map(|counter| counter.load(Ordering::Acquire))
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+        cx.dispatch_action(menu::SelectParent);
+        cx.executor().run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(picker.delegate.selected_index, index);
+            assert_eq!(
+                picker
+                    .delegate
+                    .selected_call()
+                    .expect("selected route")
+                    .item
+                    .data,
+                Some(json!([1, 1]))
+            );
+        });
+    }
+
+    struct PinnedCalls(SharedString, NavigationResults);
+    impl gpui::Global for PinnedCalls {}
+
+    #[gpui::test]
+    async fn test_call_hierarchy_pins_only_verified_filtered_sites(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (workspace, server, uri, cx) = setup_modal_test(
+            "fn main() { helper(); helper(); }\nfn helper() {}\nfn other() { helper(); }\nfn main2() {}\n", cx
+        ).await;
+        cx.update(|_, cx| {
+            cx.set_global(semantic_results::OpenSemanticResults(
+                |workspace, title, results, _, cx| {
+                    assert!(results.belongs_to(workspace.project()));
+                    assert!(workspace.active_modal::<CallHierarchyView>(cx).is_none());
+                    cx.set_global(PinnedCalls(title, results));
+                },
+            ))
+        });
+        server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
+            let root = make_lsp_call_hierarchy_item("helper", uri.clone(), 1);
+            move |_, _| {
+                let root = root.clone();
+                async move { Ok(Some(vec![root])) }
+            }
+        });
+        server.set_request_handler::<lsp::request::CallHierarchyIncomingCalls, _, _>({
+            move |_, _| {
+                let uri = uri.clone();
+                async move {
+                    let mut overload = make_lsp_call_hierarchy_item("main", uri.clone(), 0);
+                    overload.data = Some(json!(1));
+                    Ok(Some(vec![
+                        lsp::CallHierarchyIncomingCall {
+                            from: make_lsp_call_hierarchy_item("main", uri.clone(), 0),
+                            from_ranges: vec![helper_site(12), helper_site(22), helper_site(99)],
+                        },
+                        lsp::CallHierarchyIncomingCall {
+                            from: overload,
+                            from_ranges: vec![helper_site(12)],
+                        },
+                        lsp::CallHierarchyIncomingCall {
+                            from: make_lsp_call_hierarchy_item("main2", uri.clone(), 3),
+                            from_ranges: vec![],
+                        },
+                        lsp::CallHierarchyIncomingCall {
+                            from: make_lsp_call_hierarchy_item("other", uri, 2),
+                            from_ranges: vec![lsp::Range::new(
+                                lsp::Position::new(2, 13),
+                                lsp::Position::new(2, 19),
+                            )],
+                        },
+                    ]))
+                }
+            }
+        });
+        cx.dispatch_action(ShowIncomingCalls);
+        cx.executor().run_until_parked();
+        cx.simulate_input("main");
+        cx.executor().run_until_parked();
+        let source = workspace.update(cx, |workspace, cx| {
+            let modal = workspace
+                .active_modal::<CallHierarchyView>(cx)
+                .expect("modal");
+            let delegate = &modal.read(cx).picker.read(cx).delegate;
+            assert_eq!(
+                delegate.match_count(),
+                3,
+                "both overloads and a declaration remain"
+            );
+            delegate.editor.clone()
+        });
+        cx.dispatch_action(PinCallSites);
+        cx.executor().run_until_parked();
+        cx.update(|_, cx| {
+            let PinnedCalls(title, results) = cx.global::<PinnedCalls>();
+            assert!(title.contains("helper"));
+            assert_eq!(results.omitted(), 1, "partial result survives pinning");
+            let starts = results
+                .checked(cx)
+                .expect("current sites")
+                .iter()
+                .map(|location| location.range.start.to_offset(location.buffer.read(cx)))
+                .collect::<Vec<_>>();
+            assert_eq!(starts, [12, 22]);
+        });
+        source.update(cx, |editor, cx| {
+            let start = language::Point::new(0, 0);
+            editor.edit([(start..start, " ")], cx);
+        });
+        cx.executor().run_until_parked();
+        cx.update(|_, cx| assert!(cx.global::<PinnedCalls>().1.checked(cx).is_none()));
+    }
+
+    #[gpui::test]
+    async fn test_call_hierarchy_failed_request_can_retry_to_true_empty(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (workspace, server, uri, cx) = setup_modal_test("fn main() {}\n", cx).await;
+        server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
+            let root = make_lsp_call_hierarchy_item("main", uri, 0);
+            move |_, _| {
+                let root = root.clone();
+                async move { Ok(Some(vec![root])) }
+            }
+        });
+        let mut first = true;
+        server.set_request_handler::<lsp::request::CallHierarchyIncomingCalls, _, _>(
+            move |_, _| {
+                let fail = std::mem::take(&mut first);
+                async move {
+                    anyhow::ensure!(!fail, "failed request");
+                    Ok(Some(vec![]))
+                }
+            },
+        );
+        cx.dispatch_action(ShowIncomingCalls);
+        cx.executor().run_until_parked();
+        let modal = workspace
+            .update(cx, |workspace, cx| {
+                workspace.active_modal::<CallHierarchyView>(cx)
+            })
+            .expect("call hierarchy");
+        modal.read_with(cx, |view, cx| {
+            assert_eq!(view.picker.read(cx).delegate.state, FetchState::Failed)
+        });
+        cx.dispatch_action(menu::Confirm);
+        cx.executor().run_until_parked();
+        modal.read_with(cx, |view, cx| {
+            let delegate = &view.picker.read(cx).delegate;
+            assert_eq!(delegate.state, FetchState::Loaded);
+            assert_eq!(delegate.match_count(), 0);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_call_hierarchy_omits_unverified_files_before_grouping(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({"main.rs": source()}))
+            .await;
+        fs.insert_tree(path!("/other"), json!({"main.rs": source()}))
+            .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let local = make_call(
+            "same",
+            path!("/test/main.rs").as_ref(),
+            0,
+            None,
+            &project,
+            cx,
+        )
+        .await;
+        let outside = make_call(
+            "same",
+            path!("/other/main.rs").as_ref(),
+            0,
+            None,
+            &project,
+            cx,
+        )
+        .await;
+        cx.update(|cx| {
+            let query =
+                NavigationQuery::capture(&project, &local.item.buffer, cx).expect("project source");
+            let batch = CallBatch::resolve(
+                CallHierarchyResponse {
+                    items: vec![
+                        (outside.item, vec![outside.target.clone()]),
+                        (local.item, vec![local.target.clone()]),
+                    ],
+                    omitted: 0,
+                },
+                &[],
+                Some(&query),
+                CallHierarchyMode::Incoming,
+                cx,
+            )
+            .expect("authorized subset");
+            assert_eq!(batch.calls.len(), 1);
+            assert_eq!(batch.calls[0].sites, vec![local.target.clone()]);
+            let results = batch.results.expect("checked results");
+            assert!(results.omitted() > 0);
+            assert_eq!(
+                results.checked(cx),
+                Some(std::slice::from_ref(&local.target))
+            );
+            assert!(results.select([outside.target], cx).is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_call_hierarchy_dismiss_does_not_reapply_pending_filter(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (workspace, server, uri, cx) =
+            setup_modal_test("fn main() { helper(); }\nfn helper() {}\n", cx).await;
+        server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
+            let root = make_lsp_call_hierarchy_item("helper", uri.clone(), 1);
+            move |_, _| {
+                let root = root.clone();
+                async move { Ok(Some(vec![root])) }
+            }
+        });
+        server.set_request_handler::<lsp::request::CallHierarchyIncomingCalls, _, _>(
+            move |_, _| {
+                let from = make_lsp_call_hierarchy_item("main", uri.clone(), 0);
+                async move {
+                    Ok(Some(vec![lsp::CallHierarchyIncomingCall {
+                        from,
+                        from_ranges: vec![helper_site(12)],
+                    }]))
+                }
+            },
+        );
+        cx.dispatch_action(ShowIncomingCalls);
+        cx.executor().run_until_parked();
+        let modal = workspace
+            .update(cx, |workspace, cx| {
+                workspace.active_modal::<CallHierarchyView>(cx)
+            })
+            .expect("modal");
+        let picker = modal.read_with(cx, |view, _| view.picker.clone());
+        let editor = picker.read_with(cx, |picker, _| picker.delegate.editor.clone());
+        let pending = picker.update_in(cx, |picker, window, cx| {
+            let pending = picker.delegate.update_matches("mai".to_owned(), window, cx);
+            picker.cancel(&menu::Cancel, window, cx);
+            pending
+        });
+        pending.await;
+        cx.executor().run_until_parked();
+        assert!(
+            workspace
+                .update(cx, |workspace, cx| workspace
+                    .active_modal::<CallHierarchyView>(cx))
+                .is_none()
+        );
+        assert!(
+            highlighted_display_rows(&editor, cx).is_empty(),
+            "closed picker's filter must not scroll the source"
+        );
+        cx.dispatch_action(workspace::ReopenLastPicker);
+        cx.executor().run_until_parked();
+        assert_eq!(
+            picker.read_with(cx, |picker, _| picker.delegate.match_count()),
+            1
+        );
+    }
+
+    #[gpui::test]
+    async fn test_call_hierarchy_pin_keeps_chosen_declaration_but_not_filtered_out_documents(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (workspace, server, uri, cx) =
+            setup_modal_test("fn main() { helper(); extra(); }\n", cx).await;
+        cx.update(|_, cx| {
+            cx.set_global(semantic_results::OpenSemanticResults(
+                |_, title, results, _, cx| cx.set_global(PinnedCalls(title, results)),
+            ))
+        });
+        server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(move |_, _| {
+            let root = make_lsp_call_hierarchy_item("main", uri.clone(), 0);
+            async move { Ok(Some(vec![root])) }
+        });
+        server.set_request_handler::<lsp::request::CallHierarchyOutgoingCalls, _, _>(
+            move |_, _| async move {
+                let helper =
+                    lsp::Uri::from_file_path(path!("/test/src/external.rs")).expect("helper uri");
+                let extra =
+                    lsp::Uri::from_file_path(path!("/test/src/extra.rs")).expect("extra uri");
+                Ok(Some(vec![
+                    lsp::CallHierarchyOutgoingCall {
+                        to: make_lsp_call_hierarchy_item("helper", helper, 0),
+                        from_ranges: vec![helper_site(12)],
+                    },
+                    lsp::CallHierarchyOutgoingCall {
+                        to: make_lsp_call_hierarchy_item("extra", extra, 0),
+                        from_ranges: vec![lsp::Range::new(
+                            lsp::Position::new(0, 22),
+                            lsp::Position::new(0, 27),
+                        )],
+                    },
+                ]))
+            },
+        );
+        cx.dispatch_action(ShowOutgoingCalls);
+        cx.executor().run_until_parked();
+        let (chosen, excluded) = workspace.update(cx, |workspace, cx| {
+            let modal = workspace
+                .active_modal::<CallHierarchyView>(cx)
+                .expect("modal");
+            let delegate = &modal.read(cx).picker.read(cx).delegate;
+            let buffer = |name| {
+                delegate
+                    .calls
+                    .iter()
+                    .find(|call| call.item.name == name)
+                    .expect("bound declaration")
+                    .item
+                    .buffer
+                    .clone()
+            };
+            (buffer("helper"), buffer("extra"))
+        });
+        cx.simulate_input("helper");
+        cx.executor().run_until_parked();
+        cx.dispatch_action(PinCallSites);
+        cx.executor().run_until_parked();
+        let pinned = cx.update(|_, cx| cx.global::<PinnedCalls>().1.clone());
+        excluded.update(cx, |buffer, cx| buffer.edit([(0..0, " ")], None, cx));
+        cx.executor().run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                pinned
+                    .checked(cx)
+                    .expect("excluded files do not invalidate")
+                    .len(),
+                1
+            )
+        });
+        chosen.update(cx, |buffer, cx| buffer.edit([(0..0, " ")], None, cx));
+        cx.executor().run_until_parked();
+        cx.update(|_, cx| {
+            assert!(
+                pinned.checked(cx).is_none(),
+                "callee declaration is part of the evidence"
+            )
+        });
+    }
+
+    #[gpui::test]
+    async fn test_call_hierarchy_reverse_lookup_is_not_recursion(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (workspace, server, uri, cx) = setup_modal_test(
+            "fn quote() {}\nfn checkout() { quote(); quote(); quote(); }\n",
+            cx,
+        )
+        .await;
+        let mut quote = make_lsp_call_hierarchy_item("quote", uri.clone(), 0);
+        quote.data = Some(json!("quote"));
+        let mut checkout = make_lsp_call_hierarchy_item("checkout", uri, 1);
+        checkout.data = Some(json!("checkout"));
+        checkout.range.end.character = 44;
+        let sites = [16, 25, 34].map(|column| {
+            lsp::Range::new(
+                lsp::Position::new(1, column),
+                lsp::Position::new(1, column + 5),
+            )
+        });
+        server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
+            let quote = quote.clone();
+            move |_, _| {
+                let quote = quote.clone();
+                async move { Ok(Some(vec![quote])) }
+            }
+        });
+        server.set_request_handler::<lsp::request::CallHierarchyIncomingCalls, _, _>(
+            move |request, _| {
+                let checkout = checkout.clone();
+                async move {
+                    if request.item.data == Some(json!("checkout")) {
+                        return Ok(Some(Vec::new()));
+                    }
+                    assert_eq!(request.item.data, Some(json!("quote")));
+                    Ok(Some(vec![lsp::CallHierarchyIncomingCall {
+                        from: checkout,
+                        from_ranges: sites.to_vec(),
+                    }]))
+                }
+            },
+        );
+        server.set_request_handler::<lsp::request::CallHierarchyOutgoingCalls, _, _>(
+            move |request, _| {
+                let quote = quote.clone();
+                async move {
+                    if request.item.data == Some(json!("quote")) {
+                        return Ok(Some(Vec::new()));
+                    }
+                    assert_eq!(request.item.data, Some(json!("checkout")));
+                    Ok(Some(vec![lsp::CallHierarchyOutgoingCall {
+                        to: quote,
+                        from_ranges: sites.to_vec(),
+                    }]))
+                }
+            },
+        );
+        cx.dispatch_action(ShowIncomingCalls);
+        cx.executor().run_until_parked();
+        let modal = workspace
+            .update(cx, |workspace, cx| {
+                workspace.active_modal::<CallHierarchyView>(cx)
+            })
+            .expect("call hierarchy");
+        let picker = modal.read_with(cx, |view, _| view.picker.clone());
+        cx.dispatch_action(menu::SelectChild);
+        cx.executor().run_until_parked();
+        cx.dispatch_action(ToggleDirection);
+        cx.executor().run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            let delegate = &picker.delegate;
+            let call = delegate.selected_call().expect("checkout calls quote");
+            assert_eq!(call.item.name, "quote");
+            assert_eq!(call.site_count, 3);
+            assert!(
+                !delegate.recursive(&call.item),
+                "reversing the view does not create a cycle"
+            );
+        });
+        cx.dispatch_action(ToggleCallSites);
+        cx.dispatch_action(menu::SelectNext);
+        cx.dispatch_action(menu::SelectChild);
+        cx.executor().run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            let delegate = &picker.delegate;
+            assert_eq!(delegate.mode, CallHierarchyMode::Outgoing);
+            assert_eq!(delegate.root_item.as_ref().expect("quote").name, "quote");
+            assert!(delegate.calls.is_empty());
+        });
+        cx.dispatch_action(menu::SelectParent);
+        cx.executor().run_until_parked();
+        picker.read_with(cx, |picker, cx| {
+            let delegate = &picker.delegate;
+            assert_eq!(delegate.mode, CallHierarchyMode::Outgoing);
+            assert_eq!(
+                delegate.root_item.as_ref().expect("checkout").name,
+                "checkout"
+            );
+            let selected = delegate.selected_target().expect("second site");
+            assert_eq!(
+                selected.range.start.to_point(selected.buffer.read(cx)),
+                language::Point::new(1, 25)
+            );
+        });
+        cx.dispatch_action(menu::SelectParent);
+        cx.executor().run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            let delegate = &picker.delegate;
+            assert_eq!(delegate.mode, CallHierarchyMode::Incoming);
+            assert_eq!(delegate.root_item.as_ref().expect("quote").name, "quote");
+            assert_eq!(
+                delegate.selected_call().expect("caller").item.name,
+                "checkout"
+            );
+        });
+
+        // Repeatedly crossing the same edge changes the browsing history,
+        // but never turns the pair into a mutually recursive call chain.
+        for depth in 1..=MAX_CALL_HISTORY {
+            cx.dispatch_action(menu::SelectChild);
+            cx.executor().run_until_parked();
+            cx.dispatch_action(ToggleDirection);
+            cx.executor().run_until_parked();
+            picker.read_with(cx, |picker, _| {
+                let delegate = &picker.delegate;
+                assert_eq!(delegate.root_stack.len(), depth);
+                assert!(!delegate.recursive(&delegate.selected_call().expect("reverse edge").item));
+            });
+        }
+        cx.dispatch_action(menu::SelectChild);
+        cx.executor().run_until_parked();
+        picker.read_with(cx, |picker, cx| {
+            assert_eq!(picker.delegate.root_stack.len(), MAX_CALL_HISTORY);
+            assert!(picker.delegate.try_get_preview_data_for_match(cx).is_some());
+        });
+        cx.dispatch_action(menu::SelectParent);
+        cx.executor().run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(picker.delegate.root_stack.len(), MAX_CALL_HISTORY - 1);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_call_hierarchy_recursion_requires_the_same_binding_on_one_path(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (workspace, server, uri, cx) =
+            setup_modal_test("fn quote() { calc(); }\nfn calc() { quote(); }\n", cx).await;
+        let mut quote = make_lsp_call_hierarchy_item("quote", uri.clone(), 0);
+        quote.data = Some(json!({"binding": 1}));
+        let calc = make_lsp_call_hierarchy_item("calc", uri, 1);
+        server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
+            let quote = quote.clone();
+            move |_, _| {
+                let quote = quote.clone();
+                async move { Ok(Some(vec![quote])) }
+            }
+        });
+        server.set_request_handler::<lsp::request::CallHierarchyOutgoingCalls, _, _>(
+            move |request, _| {
+                let quote = quote.clone();
+                let calc = calc.clone();
+                async move {
+                    let targets = if request.item.name == "calc" {
+                        let mut other = quote.clone();
+                        other.data = Some(json!({"binding": 2}));
+                        vec![quote, other]
+                    } else if request.item.data == Some(json!({"binding": 1})) {
+                        vec![calc]
+                    } else {
+                        assert_eq!(request.item.data, Some(json!({"binding": 2})));
+                        vec![request.item]
+                    };
+                    Ok(Some(
+                        targets
+                            .into_iter()
+                            .map(|to| lsp::CallHierarchyOutgoingCall {
+                                to,
+                                from_ranges: vec![],
+                            })
+                            .collect(),
+                    ))
+                }
+            },
+        );
+        cx.dispatch_action(ShowOutgoingCalls);
+        cx.executor().run_until_parked();
+        let picker = workspace.update(cx, |workspace, cx| {
+            workspace
+                .active_modal::<CallHierarchyView>(cx)
+                .expect("modal")
+                .read(cx)
+                .picker
+                .clone()
+        });
+        cx.dispatch_action(menu::SelectChild);
+        cx.executor().run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            let delegate = &picker.delegate;
+            let first = &delegate.selected_call().expect("cycle").item;
+            assert_eq!(first.data, Some(json!({"binding": 1})));
+            assert!(delegate.recursive(first), "quote → calc → quote must stop");
+            let mut different_server = first.clone();
+            different_server.server_id = LanguageServerId(first.server_id.0 + 1);
+            assert!(!delegate.recursive(&different_server));
+        });
+        cx.dispatch_action(menu::SelectChild);
+        cx.executor().run_until_parked();
+        cx.dispatch_action(menu::SelectNext);
+        picker.read_with(cx, |picker, _| {
+            let delegate = &picker.delegate;
+            assert_eq!(delegate.root_stack.len(), 1);
+            let other = &delegate.selected_call().expect("overload").item;
+            assert_eq!(other.data, Some(json!({"binding": 2})));
+            assert!(
+                !delegate.recursive(other),
+                "different binding remains expandable"
+            );
+        });
+        cx.dispatch_action(menu::SelectChild);
+        cx.executor().run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            let delegate = &picker.delegate;
+            assert_eq!(delegate.root_stack.len(), 2);
+            assert!(delegate.recursive(&delegate.selected_call().expect("self call").item));
+        });
+    }
+
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let _state = AppState::test(cx);
@@ -3261,6 +5001,7 @@ mod tests {
                 data: None,
             },
             target,
+            sites: Vec::new(),
             site_count: 1,
             label: None,
             label_includes_detail: false,
@@ -3318,8 +5059,11 @@ mod tests {
         &'a mut VisualTestContext,
     ) {
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(path!("/test"), json!({"src": {"main.rs": source_text}}))
-            .await;
+        fs.insert_tree(
+            path!("/test"),
+            json!({"src": {"main.rs": source_text, "external.rs": "fn helper() {}\n", "extra.rs": "fn extra() {}\n"}}),
+        )
+        .await;
 
         let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
         project.read_with(cx, |project, _| project.languages().add(rust_lang()));

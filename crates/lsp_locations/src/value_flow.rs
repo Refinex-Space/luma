@@ -1,15 +1,17 @@
+use crate::{CycleNavigationScope, PinNavigationResults};
 use editor::{
     Editor,
     actions::{ShowValueSinks, ShowValueSources},
 };
-use gpui::{DismissEvent, Entity, Task, WeakEntity};
+use gpui::{Action as _, DismissEvent, Entity, Task, WeakEntity};
 use language::{
     Buffer, BufferEvent, BufferSnapshot,
     value_flow::{Direction, IncompleteReason, Kind, Step, Trace},
 };
 use picker::{Picker, PickerDelegate, PreviewUpdate};
 use project::{
-    Event, File, Project, ProjectPath,
+    Event, File, Location, Project, ProjectPath,
+    navigation::NavigationQuery,
     symbol_trace::value_flow::ValueTrace,
     trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
 };
@@ -22,6 +24,20 @@ use workspace::{Toast, Workspace, notifications::NotificationId};
 
 pub(super) fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
+        workspace.register_action(|workspace, _: &PinNavigationResults, window, cx| {
+            if let Some(picker) = workspace.active_modal::<Picker<Flow>>(cx) {
+                picker.update(cx, |picker, cx| picker.delegate.pin(window, cx));
+            } else {
+                cx.propagate();
+            }
+        });
+        workspace.register_action(|workspace, _: &CycleNavigationScope, window, cx| {
+            if let Some(picker) = workspace.active_modal::<Picker<Flow>>(cx) {
+                picker.update(cx, |picker, cx| picker.delegate.toggle_scope(window, cx));
+            } else {
+                cx.propagate();
+            }
+        });
         let pending = Rc::new(RefCell::new(None));
         workspace.register_action({
             let pending = pending.clone();
@@ -452,6 +468,7 @@ struct Flow {
     origin: Origin,
     result: Rc<ValueTrace>,
     multiple_files: bool,
+    current_file: bool,
     _cancellation: Task<()>,
     direction: Direction,
     partial: Option<SharedString>,
@@ -475,13 +492,13 @@ impl Flow {
         let cancellation = cx.spawn(async move |picker, cx| {
             cancelled.await;
             if let Some(picker) = picker.upgrade() {
-                picker.update(cx, |_, cx| cx.emit(DismissEvent));
+                picker.update(cx, |picker, cx| picker.retire(cx));
             }
         });
         let multiple_files = trace.steps.iter().any(|step| step.document != 0);
         let partial = partial_results(trace).map(SharedString::from);
         for buffer in buffers {
-            cx.subscribe(buffer, |_, _, event: &BufferEvent, cx| {
+            cx.subscribe(buffer, |picker, _, event: &BufferEvent, cx| {
                 if matches!(
                     event,
                     BufferEvent::Edited { .. }
@@ -489,7 +506,7 @@ impl Flow {
                         | BufferEvent::Reloaded
                         | BufferEvent::LanguageChanged(_)
                 ) {
-                    cx.emit(DismissEvent);
+                    picker.retire(cx);
                 }
             })
             .detach();
@@ -500,7 +517,7 @@ impl Flow {
                 Event::RemoteIdChanged(_) | Event::Closed | Event::WorktreeRemoved(_)
             ) || !picker.delegate.current(cx)
             {
-                cx.emit(DismissEvent);
+                picker.retire(cx);
             }
         })
         .detach();
@@ -516,14 +533,14 @@ impl Flow {
                             .worktree_store()
                             .downgrade()
                 {
-                    cx.emit(DismissEvent);
+                    picker.retire(cx);
                 }
             })
             .detach();
         }
         cx.observe_global::<SettingsStore>(|picker, cx| {
             if !picker.delegate.current(cx) {
-                cx.emit(DismissEvent);
+                picker.retire(cx);
             }
         })
         .detach();
@@ -646,6 +663,7 @@ impl Flow {
                 partial,
                 implementations,
                 multiple_files,
+                current_file: false,
                 _cancellation: cancellation,
                 rows,
                 visible,
@@ -662,6 +680,72 @@ impl Flow {
     }
     fn current(&self, cx: &App) -> bool {
         self.origin.current(cx) && self.result.current(&self.origin.project, cx)
+    }
+
+    fn toggle_scope(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        if self.multiple_files && self.current(cx) {
+            self.current_file = !self.current_file;
+            cx.defer_in(window, |picker, window, cx| picker.refresh(window, cx));
+            cx.notify();
+        }
+    }
+
+    fn pin(&self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        if !editor::semantic_results::available(cx) || self.visible.is_empty() || !self.current(cx)
+        {
+            return;
+        }
+        let Some(workspace) = self
+            .origin
+            .editor
+            .upgrade()
+            .and_then(|editor| editor.read(cx).workspace())
+        else {
+            return;
+        };
+        let Some((_, buffers)) = self.result.checked(&self.origin.project, cx) else {
+            return;
+        };
+        let Some(query) = NavigationQuery::capture(&self.origin.project, &self.origin.buffer, cx)
+        else {
+            return;
+        };
+        let locations = self.visible.iter().filter_map(|&index| {
+            let step = &self.rows.get(index)?.step;
+            let buffer = buffers.get(step.document)?;
+            Some(Location {
+                buffer: buffer.clone(),
+                range: buffer
+                    .read(cx)
+                    .as_text_snapshot()
+                    .anchor_range_inside(step.range.clone()),
+            })
+        });
+        let Some(results) = query.resolve(locations, cx) else {
+            return;
+        };
+        let trace = self.result.clone();
+        let project = self.origin.project.downgrade();
+        // The originating cursor can move after pinning. The actual call
+        // path, service versions and manifests are still required.
+        let mut results = results.with_guard(move |cx| {
+            project
+                .upgrade()
+                .is_some_and(|project| trace.current(&project, cx))
+        });
+        if let Some(reason) = &self.partial {
+            results = results.with_incomplete_reason(reason.clone());
+        }
+        let title = title(self.direction);
+        let title = self
+            .origin
+            .path
+            .path
+            .file_name()
+            .map(|name| format!("{title} · {name}"))
+            .unwrap_or_else(|| title.to_owned());
+        cx.emit(DismissEvent);
+        editor::semantic_results::pin(&workspace, title.into(), results, window, cx);
     }
 
     fn active(&self) -> Option<&Row> {
@@ -702,7 +786,9 @@ impl PickerDelegate for Flow {
             .rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| row.matches(&needle))
+            .filter(|(_, row)| {
+                (!self.current_file || row.step.document == 0) && row.matches(&needle)
+            })
             .map(|(index, _)| index)
             .collect();
         // Keep the trace in traversal order, but don't jump to a matching
@@ -758,16 +844,17 @@ impl PickerDelegate for Flow {
                     let Some(buffer) = buffers.get(step.document).cloned() else {
                         return;
                     };
-                    let document = buffer.read(cx);
-                    let range = document.offset_to_point(step.range.start)
-                        ..document.offset_to_point(step.range.end);
-                    let pane = secondary.then(|| workspace.adjacent_pane(window, cx));
-                    let editor = workspace.open_project_item::<Editor>(
-                        pane, buffer, true, true, true, false, window, cx,
+                    let range = buffer
+                        .read(cx)
+                        .as_text_snapshot()
+                        .anchor_range_inside(step.range);
+                    editor::semantic_results::open(
+                        workspace,
+                        Location { buffer, range },
+                        secondary,
+                        window,
+                        cx,
                     );
-                    editor.update(cx, |editor, cx| {
-                        editor.go_to_singleton_buffer_range(range, window, cx)
-                    });
                 });
             });
         }
@@ -795,16 +882,44 @@ impl PickerDelegate for Flow {
             },
         ))
     }
+    fn actions_menu(
+        &self,
+        _: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Vec<picker::PickerAction> {
+        let mut actions = Vec::new();
+        if self.multiple_files {
+            actions.push(
+                picker::PickerAction::button(
+                    ui::t("Current File"),
+                    CycleNavigationScope.boxed_clone(),
+                )
+                .toggled(self.current_file),
+            );
+        }
+        if self.current(cx) && !self.visible.is_empty() && editor::semantic_results::available(cx) {
+            actions.push(picker::PickerAction::button(
+                ui::t("Show in Find Window"),
+                PinNavigationResults.boxed_clone(),
+            ));
+        }
+        actions
+    }
+
     fn render_header(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
         if !self.current(cx) {
             return None;
         }
-        let selected = self.active()?;
-        let location = if selected.candidate.is_some() {
-            format!("{}:{}:{}", selected.path, selected.line, selected.column).into()
-        } else {
-            selected.path.clone()
-        };
+        let selected = self.active();
+        let location = selected
+            .map(|selected| {
+                if selected.candidate.is_some() {
+                    format!("{}:{}:{}", selected.path, selected.line, selected.column).into()
+                } else {
+                    selected.path.clone()
+                }
+            })
+            .unwrap_or_default();
         let heading = h_flex()
             .px_3()
             .py_1()
@@ -819,7 +934,32 @@ impl PickerDelegate for Flow {
                 .color(Color::Muted),
             )
             .child(Label::new(title(self.direction)).weight(gpui::FontWeight::SEMIBOLD))
-            .child(Label::new(location).truncate_start().color(Color::Muted));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Label::new(location).truncate_start().color(Color::Muted)),
+            )
+            .when(self.multiple_files, |row| {
+                row.child(
+                    IconButton::toolbar("flow-current-file", IconName::File, ui::t("Current File"))
+                        .toggle_state(self.current_file)
+                        .tooltip(Tooltip::text(ui::t("Current File")))
+                        .on_click(cx.listener(|picker, _, window, cx| {
+                            picker.delegate.toggle_scope(window, cx)
+                        })),
+                )
+            })
+            .when(editor::semantic_results::available(cx), |row| {
+                row.child(
+                    IconButton::toolbar("flow-pin", IconName::Pin, ui::t("Show in Find Window"))
+                        .disabled(self.visible.is_empty())
+                        .tooltip(Tooltip::text(ui::t("Show in Find Window")))
+                        .on_click(
+                            cx.listener(|picker, _, window, cx| picker.delegate.pin(window, cx)),
+                        ),
+                )
+            });
         let heading = v_flex().w_full().min_w_0().child(heading).when_some(
             self.partial.as_ref(),
             |header, details| {
@@ -849,7 +989,7 @@ impl PickerDelegate for Flow {
         let Some(implementations) = &self.implementations else {
             return Some(heading.into_any_element());
         };
-        let context = if let Some(candidate) = &selected.candidate {
+        let context = if let Some(candidate) = selected.and_then(|row| row.candidate.as_ref()) {
             format!(
                 "{}  {}   ·   {}  {}",
                 ui::t("Declaration"),
@@ -1026,6 +1166,49 @@ mod tests {
                 .update(cx, |trust, cx| {
                     trust.trust(&store, [PathTrust::Worktree(id)].into_iter().collect(), cx);
                 });
+        });
+    }
+
+    #[gpui::test]
+    async fn data_flow_pinned_values_keep_proof_after_the_picker_closes(cx: &mut TestAppContext) {
+        crate::tests::install_pins(cx);
+        cx.update(crate::init);
+        let mut context = EditorLspTestContext::new_rust(Default::default(), cx).await;
+        trust_project(&mut context);
+        context.set_state("fn main() { let rate = 8; let cost = rate; let total = coˇst; }");
+        context.run_until_parked();
+        context.dispatch_action(ShowValueSources);
+        context.run_until_parked();
+        assert!(
+            context
+                .update_workspace(|workspace, _, cx| workspace.active_modal::<Picker<Flow>>(cx))
+                .is_some()
+        );
+        context.dispatch_action(crate::PinNavigationResults);
+        context.run_until_parked();
+        assert!(
+            context
+                .update_workspace(|workspace, _, cx| workspace.active_modal::<Picker<Flow>>(cx))
+                .is_none()
+        );
+        context.update(|_, cx| {
+            let pins = &cx.global::<crate::tests::Pins>().0;
+            assert_eq!(pins.len(), 1);
+            assert!(
+                pins.first()
+                    .and_then(|pin| pin.checked(cx))
+                    .is_some_and(|positions| positions.len() >= 2)
+            );
+        });
+        context.set_state("fn changed() {ˇ}");
+        context.run_until_parked();
+        context.update(|_, cx| {
+            assert!(
+                cx.global::<crate::tests::Pins>()
+                    .0
+                    .iter()
+                    .all(|pin| !pin.current(cx))
+            )
         });
     }
 

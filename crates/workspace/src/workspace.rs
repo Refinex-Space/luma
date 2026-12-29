@@ -3518,6 +3518,15 @@ impl Workspace {
                     // Retrieve the weak item handle from the history.
                     let entry = cb(pane.nav_history_mut(), cx)?;
 
+                    if entry.reveal_from == Some(cx.entity_id())
+                        && let Some(owner) = self.pane_for_item_id(entry.item.id())
+                        && owner.entity_id() != cx.entity_id()
+                        && self.panes.contains(&owner)
+                        && pane.navigate_to_revealed_item(&owner, &entry, mode, window, cx)
+                    {
+                        break None;
+                    }
+
                     // If the item is still present in this pane, then activate it.
                     if let Some(index) = entry
                         .item

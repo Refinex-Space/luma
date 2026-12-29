@@ -1,23 +1,25 @@
-use editor::{
-    Editor, EditorSettings, MultiBufferOffset, SelectionEffects, actions::FindAllReferences,
-    scroll::Autoscroll,
-};
+use collections::{HashMap, IndexMap};
+use editor::{Editor, EditorSettings, actions::FindAllReferences};
 use file_icons::FileIcons;
 use gpui::{
     Action, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle, ScrollStrategy,
     StyledText, Subscription, UniformListScrollHandle, WeakEntity, container_query, uniform_list,
 };
 use language::{Buffer, BufferEvent};
-use project::Search;
+use picker::{MatchLocation, PreviewBackend, PreviewLayout, PreviewSource, PreviewUpdate};
+use project::{
+    Project, Search, WorktreeId, navigation::NavigationResults, trusted_worktrees::TrustedWorktrees,
+};
 use settings::Settings;
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 use text::{Anchor, Bias, ToOffset};
 use ui::{
     ContextMenu, KeyBinding, KeyBindingStyle, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*,
 };
 use workspace::{
-    HideStatusItem, SplitDirection, Workspace,
+    HideStatusItem, Toast, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
+    notifications::NotificationId,
 };
 use zed_actions::search::{
     FindInFiles, OpenFindInFiles, ReplaceInFiles, SearchEverywhere, ToggleFindPanel,
@@ -68,30 +70,139 @@ pub fn show_results(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    show_tab(workspace, files, window, cx, |_, _| {
+        ResultSource::Text(query)
+    });
+}
+
+pub(super) fn show_semantic_results(
+    workspace: &mut Workspace,
+    title: SharedString,
+    results: NavigationResults,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let project = workspace.project().clone();
+    if !results.can_pin() || !results.belongs_to(&project) {
+        return;
+    }
+    let Some(locations) = results
+        .checked(cx)
+        .filter(|locations| !locations.is_empty())
+    else {
+        return;
+    };
+    if locations.len() > Search::MAX_SEARCH_RESULT_RANGES {
+        limit_notice(workspace, true, cx);
+        return;
+    }
+
+    // The order belongs to the provider. Non-adjacent locations in the same buffer
+    // share a group, even when another root has exactly the same display path.
+    let mut groups = IndexMap::default();
+    for location in locations {
+        groups
+            .entry(location.buffer.clone())
+            .or_insert_with(Vec::new)
+            .push(location.range.clone());
+    }
+    show_tab(
+        workspace,
+        groups.into_iter().collect(),
+        window,
+        cx,
+        |window, cx| {
+            ResultSource::Pinned(Box::new(Pinned::new(title, results, project, window, cx)))
+        },
+    );
+}
+
+struct FindResultsLimit;
+
+fn limit_notice(workspace: &mut Workspace, oversized: bool, cx: &mut Context<Workspace>) {
+    let message = if oversized {
+        ui::t("These results exceed the Find window limit. Narrow the search.")
+    } else {
+        ui::t("Close a results tab before opening more results.")
+    };
+    workspace.show_toast(
+        Toast::new(NotificationId::unique::<FindResultsLimit>(), message).autohide(),
+        cx,
+    );
+}
+
+fn show_tab(
+    workspace: &mut Workspace,
+    mut files: Vec<FileResults>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+    source: impl FnOnce(&mut Window, &mut Context<FindPanel>) -> ResultSource,
+) {
+    files.retain(|(_, ranges)| !ranges.is_empty());
+    if files.is_empty() {
+        return;
+    }
+    let count = files.iter().map(|(_, ranges)| ranges.len()).sum::<usize>();
+    if files.len() > Search::MAX_SEARCH_RESULT_FILES || count > Search::MAX_SEARCH_RESULT_RANGES {
+        limit_notice(workspace, true, cx);
+        return;
+    }
     add_to_workspace(workspace, window, cx);
-    if let Some(panel) = workspace.focus_panel::<FindPanel>(window, cx) {
-        panel.update(cx, |panel, cx| {
-            let tab = Results::new(panel.next_tab_id, query, files, cx);
-            if tab.files.is_empty() {
-                return;
+    let Some(panel) = workspace.panel::<FindPanel>(cx) else {
+        return;
+    };
+    let opened = panel.update(cx, |panel, cx| {
+        panel.expire(cx);
+        // Keep the existing bound of one full search across tabs. Plan the entire
+        // eviction before dropping a text search, so a rejected pin changes nothing.
+        let mut retained_files = files.len();
+        let mut retained_hits = count;
+        let mut retained_tabs = 1;
+        for tab in &panel.tabs {
+            retained_files += tab.files.len();
+            retained_hits += tab.count;
+            retained_tabs += 1;
+        }
+        let mut evict = Vec::new();
+        let mut candidates = panel
+            .tabs
+            .iter()
+            .filter(|tab| matches!(tab.source, ResultSource::Text(_)));
+        while retained_tabs > MAX_TABS
+            || retained_files > Search::MAX_SEARCH_RESULT_FILES
+            || retained_hits > Search::MAX_SEARCH_RESULT_RANGES
+        {
+            let Some(tab) = candidates.next() else {
+                return false;
+            };
+            evict.push(tab.id);
+            retained_tabs -= 1;
+            retained_files -= tab.files.len();
+            retained_hits -= tab.count;
+        }
+        let mut source = source(window, cx);
+        if let ResultSource::Pinned(pin) = &mut source {
+            let base = pin.title.clone();
+            let mut suffix = 2;
+            while panel.tabs.iter().any(|tab| tab.title() == pin.title) {
+                pin.title = format!("{base} · #{suffix}");
+                suffix += 1;
             }
-            panel.results_menu.hide(cx);
-            panel.next_tab_id += 1;
-            panel.tabs.push(tab);
-            // Pinned tabs keep unsaved buffers alive. Bound their combined footprint to
-            // one project search, dropping entire old tabs rather than partial results.
-            while panel.tabs.len() > 1
-                && (panel.tabs.len() > MAX_TABS
-                    || panel.tabs.iter().map(|tab| tab.files.len()).sum::<usize>()
-                        > Search::MAX_SEARCH_RESULT_FILES
-                    || panel.tabs.iter().map(|tab| tab.count).sum::<usize>()
-                        > Search::MAX_SEARCH_RESULT_RANGES)
-            {
-                panel.tabs.remove(0);
-            }
-            panel.active = panel.tabs.len() - 1;
-            cx.notify();
-        });
+        }
+        let tab = Results::new(panel.next_tab_id, source, files, cx);
+        tab.update_preview(window, cx);
+        panel.results_menu.hide(cx);
+        panel.tabs.retain(|tab| !evict.contains(&tab.id));
+        panel.next_tab_id += 1;
+        panel.tabs.push(tab);
+        panel.active = panel.tabs.len() - 1;
+        cx.notify();
+        true
+    });
+    if opened {
+        workspace.focus_panel::<FindPanel>(window, cx);
+    } else {
+        limit_notice(workspace, false, cx);
     }
 }
 
@@ -119,9 +230,94 @@ struct Row {
     hit: Option<usize>,
 }
 
+enum ResultSource {
+    Text(OpenFindInFiles),
+    Pinned(Box<Pinned>),
+    Expired,
+}
+
+struct Pinned {
+    title: String,
+    roots: HashMap<WorktreeId, SharedString>,
+    results: NavigationResults,
+    preview: Arc<dyn PreviewBackend>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Pinned {
+    fn new(
+        title: SharedString,
+        results: NavigationResults,
+        project: Entity<Project>,
+        window: &mut Window,
+        cx: &mut Context<FindPanel>,
+    ) -> Self {
+        let owner = project.read(cx);
+        let (ids, paths): (Vec<_>, Vec<_>) = owner
+            .visible_worktrees(cx)
+            .map(|tree| {
+                let tree = tree.read(cx);
+                (tree.id(), tree.abs_path())
+            })
+            .unzip();
+        let names = project::git_store::disambiguated_display_names(&paths, owner.path_style(cx));
+        let roots: HashMap<_, _> = ids.into_iter().zip(names).collect();
+        let root = roots.get(&results.source_path().worktree_id);
+        let title = title.replace(['\n', '\r'], " ");
+        let title = root
+            .map(|root| format!("{title} · {root}"))
+            .unwrap_or(title);
+        let source = owner.get_open_buffer(results.source_path(), cx);
+        let mut subscriptions = vec![
+            cx.observe(&project, |panel, _, cx| panel.expire(cx)),
+            cx.subscribe(&project, |panel, _, event, cx| {
+                if matches!(
+                    event,
+                    project::Event::WorktreeUpdatedEntries(_, _)
+                        | project::Event::WorktreeRemoved(_)
+                        | project::Event::WorktreeAdded(_)
+                        | project::Event::WorktreePathsChanged { .. }
+                        | project::Event::RemoteIdChanged(_)
+                        | project::Event::LanguageServerRemoved(_)
+                        | project::Event::LanguageServerAdded(..)
+                        | project::Event::Closed
+                        | project::Event::BufferEdited { .. }
+                ) {
+                    panel.expire(cx);
+                }
+            }),
+            cx.observe_global::<settings::SettingsStore>(FindPanel::expire),
+        ];
+        if let Some(trust) = TrustedWorktrees::try_get_global(cx) {
+            subscriptions.push(cx.subscribe(&trust, |panel, _, _, cx| panel.expire(cx)));
+        }
+        if let Some(source) = source {
+            subscriptions.push(cx.subscribe(&source, |panel, _, event, cx| {
+                if matches!(
+                    event,
+                    BufferEvent::Edited { .. }
+                        | BufferEvent::FileHandleChanged
+                        | BufferEvent::Reloaded
+                        | BufferEvent::LanguageChanged(_)
+                        | BufferEvent::Saved
+                ) {
+                    panel.expire(cx);
+                }
+            }));
+        }
+        Self {
+            title,
+            roots,
+            results,
+            preview: picker_preview::editor_preview(project, window, cx),
+            _subscriptions: subscriptions,
+        }
+    }
+}
+
 struct Results {
     id: usize,
-    query: OpenFindInFiles,
+    source: ResultSource,
     files: Vec<FileGroup>,
     count: usize,
     rows: Vec<Row>,
@@ -132,19 +328,23 @@ struct Results {
 impl Results {
     fn new(
         id: usize,
-        query: OpenFindInFiles,
+        source: ResultSource,
         files: Vec<FileResults>,
         cx: &mut Context<FindPanel>,
     ) -> Self {
         let files: Vec<_> = files
             .into_iter()
-            .filter(|(_, ranges)| !ranges.is_empty())
             .map(|(buffer, ranges)| FileGroup {
-                _subscription: cx.subscribe(&buffer, |_, _, event, cx| {
+                _subscription: cx.subscribe(&buffer, |panel, _, event, cx| {
                     if matches!(
                         event,
-                        BufferEvent::Edited { .. } | BufferEvent::FileHandleChanged
+                        BufferEvent::Edited { .. }
+                            | BufferEvent::FileHandleChanged
+                            | BufferEvent::Reloaded
+                            | BufferEvent::LanguageChanged(_)
+                            | BufferEvent::Saved
                     ) {
+                        panel.expire(cx);
                         cx.notify();
                     }
                 }),
@@ -156,7 +356,7 @@ impl Results {
         let count = files.iter().map(|file| file.ranges.len()).sum();
         let mut tab = Self {
             id,
-            query,
+            source,
             rows: Vec::with_capacity(files.len() + count),
             files,
             count,
@@ -169,10 +369,37 @@ impl Results {
     }
 
     fn title(&self) -> String {
-        self.query.query.replace(['\n', '\r'], " ")
+        match &self.source {
+            ResultSource::Text(query) => query.query.replace(['\n', '\r'], " "),
+            ResultSource::Pinned(pin) => pin.title.clone(),
+            ResultSource::Expired => format!("{} · #{}", ui::t("Unavailable"), self.id + 1),
+        }
     }
 
-    fn actions(&self) -> [(IconName, &'static str, ResultAction); 3] {
+    fn update_preview(&self, window: &mut Window, cx: &mut App) {
+        let ResultSource::Pinned(pin) = &self.source else {
+            return;
+        };
+        let selected = self.rows.get(self.selected).and_then(|row| {
+            let file = self.files.get(row.file)?;
+            let anchors = file.ranges.get(row.hit?)?;
+            let range = resolve(file.buffer.read(cx), anchors)?;
+            Some(PreviewUpdate {
+                source: PreviewSource::Buffer(file.buffer.clone()),
+                match_location: Some(MatchLocation {
+                    anchor_range: anchors.clone(),
+                    range,
+                }),
+            })
+        });
+        if let Some(selected) = selected {
+            pin.preview.update(selected, window, cx);
+        } else {
+            pin.preview.clear(cx);
+        }
+    }
+
+    fn actions(&self) -> Vec<(IconName, &'static str, ResultAction)> {
         let fold = if self.files.iter().any(|file| file.expanded) {
             (
                 IconName::FoldVertical,
@@ -186,24 +413,50 @@ impl Results {
                 ResultAction::Expand(true),
             )
         };
-        [
-            (
-                IconName::MagnifyingGlass,
-                ui::t("Edit Search"),
-                ResultAction::Edit,
-            ),
-            fold,
-            (
-                IconName::Eraser,
-                ui::t("Clear Search Results"),
-                ResultAction::Close,
-            ),
-        ]
+        let close = (IconName::Close, ui::t("Close Tab"), ResultAction::Close);
+        match &self.source {
+            ResultSource::Text(_) => vec![
+                (
+                    IconName::MagnifyingGlass,
+                    ui::t("Edit Search"),
+                    ResultAction::Edit,
+                ),
+                fold,
+                (
+                    IconName::Eraser,
+                    ui::t("Clear Search Results"),
+                    ResultAction::Close,
+                ),
+            ],
+            ResultSource::Pinned(_)
+                if self
+                    .rows
+                    .get(self.selected)
+                    .is_some_and(|row| row.hit.is_some()) =>
+            {
+                vec![
+                    (
+                        IconName::ArrowUpRight,
+                        ui::t("Open File"),
+                        ResultAction::Open(false),
+                    ),
+                    (
+                        IconName::Split,
+                        ui::t("Open in Right Split"),
+                        ResultAction::Open(true),
+                    ),
+                    fold,
+                    close,
+                ]
+            }
+            ResultSource::Pinned(_) => vec![fold, close],
+            ResultSource::Expired => vec![close],
+        }
     }
 
     fn tab_width(&self, window: &Window, cx: &App) -> Pixels {
         let rem = window.rem_size();
-        let title = format!("{} {}", self.title(), self.count);
+        let title = format!("{} ({})", self.title(), self.count);
         let run = window.text_style().to_run(title.len());
         let text = window.text_system().shape_line(
             title.into(),
@@ -211,7 +464,12 @@ impl Results {
             &[run],
             None,
         );
-        (text.width + rems(1.25) * rem).min(MAX_TAB_WIDTH * rem)
+        let padding = if matches!(self.source, ResultSource::Pinned(_)) {
+            2.5
+        } else {
+            1.25
+        };
+        (text.width + rems(padding) * rem).min(MAX_TAB_WIDTH * rem)
     }
 
     fn rebuild(&mut self, selected_file: usize) {
@@ -271,6 +529,7 @@ impl Results {
 enum ResultAction {
     Select,
     Edit,
+    Open(bool),
     Expand(bool),
     Close,
 }
@@ -309,9 +568,34 @@ fn snippet(snapshot: &text::BufferSnapshot, range: Range<usize>) -> (String, Ran
 }
 
 impl FindPanel {
-    fn navigate(&mut self, change: impl FnOnce(&mut Results), cx: &mut Context<Self>) {
+    fn expire(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            if let ResultSource::Pinned(pin) = &tab.source
+                && !pin.results.current(cx)
+            {
+                // PreviewBackend::clear only changes its placeholder. Drop the
+                // preview editor, buffers, title and subscriptions together.
+                *tab = Results::new(tab.id, ResultSource::Expired, Vec::new(), cx);
+                changed = true;
+            }
+        }
+        if changed {
+            self.results_menu.hide(cx);
+            cx.notify();
+        }
+    }
+
+    fn navigate(
+        &mut self,
+        change: impl FnOnce(&mut Results),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.expire(cx);
         if let Some(tab) = self.tabs.get_mut(self.active) {
             change(tab);
+            tab.update_preview(window, cx);
             cx.notify();
         } else {
             cx.propagate();
@@ -323,6 +607,7 @@ impl FindPanel {
             cx.propagate();
             return;
         }
+        self.expire(cx);
         let Some(tab) = self.tabs.get_mut(self.active) else {
             cx.propagate();
             return;
@@ -336,43 +621,42 @@ impl FindPanel {
         let Some(hit) = row.hit else {
             file.expanded = !file.expanded;
             tab.rebuild(row.file);
+            tab.update_preview(window, cx);
             cx.notify();
             return;
         };
-        let Some(anchors) = file.ranges.get(hit).cloned() else {
-            return;
-        };
-        let Some(workspace) = self.workspace.upgrade() else {
-            return;
-        };
-        let buffer = file.buffer.clone();
-        window.defer(cx, move |window, cx| {
-            let Some(range) = resolve(buffer.read(cx), &anchors) else {
+        let id = tab.id;
+        cx.defer_in(window, move |this, window, cx| {
+            this.expire(cx);
+            let Some(tab) = this.tabs.get(this.active) else {
                 return;
             };
+            if tab.id != id
+                || tab.rows.get(tab.selected) != Some(&row)
+                || !this.focus.is_focused(window)
+            {
+                return;
+            }
+            let Some(file) = tab.files.get(row.file) else {
+                return;
+            };
+            let Some(anchors) = file.ranges.get(hit) else {
+                return;
+            };
+            let Some(workspace) = this.workspace.upgrade() else {
+                return;
+            };
+            let location = project::Location {
+                buffer: file.buffer.clone(),
+                range: anchors.clone(),
+            };
             workspace.update(cx, |workspace, cx| {
-                let pane = split.then(|| {
-                    workspace.split_pane(
-                        workspace.active_pane().clone(),
-                        SplitDirection::Right,
-                        window,
-                        cx,
-                    )
-                });
-                let editor = workspace
-                    .open_project_item::<Editor>(pane, buffer, true, true, true, false, window, cx);
-                editor.update(cx, |editor, cx| {
-                    editor.change_selections(
-                        SelectionEffects::scroll(Autoscroll::center()),
-                        window,
-                        cx,
-                        |selections| {
-                            selections.select_ranges([
-                                MultiBufferOffset(range.start)..MultiBufferOffset(range.end)
-                            ])
-                        },
-                    );
-                });
+                if let ResultSource::Pinned(pin) = &tab.source
+                    && !pin.results.belongs_to(workspace.project())
+                {
+                    return;
+                }
+                editor::semantic_results::open(workspace, location, split, window, cx);
             });
         });
     }
@@ -385,6 +669,7 @@ impl FindPanel {
         let buffer = file.buffer.read(cx);
         let colors = cx.theme().colors();
         let selected = index == tab.selected;
+        let preview = matches!(tab.source, ResultSource::Pinned(_)) && row.hit.is_some();
         let item = h_flex()
             .id(match row.hit {
                 Some(hit) => (
@@ -420,15 +705,24 @@ impl FindPanel {
                         return;
                     }
                     window.focus(&this.focus, cx);
-                    this.navigate(|tab| tab.select(index), cx);
-                    this.confirm(event.modifiers().alt, window, cx);
+                    this.navigate(|tab| tab.select(index), window, cx);
+                    if !preview || event.click_count() > 1 || event.modifiers().alt {
+                        this.confirm(event.modifiers().alt, window, cx);
+                    }
                 }),
             );
 
         let Some(hit) = row.hit else {
             let path = buffer
                 .file()
-                .map(|file| file.full_path(cx))
+                .map(|file| {
+                    if let ResultSource::Pinned(pin) = &tab.source
+                        && let Some(root) = pin.roots.get(&file.worktree_id(cx))
+                    {
+                        return std::path::Path::new(root.as_ref()).join(file.path().as_std_path());
+                    }
+                    file.full_path(cx)
+                })
                 .unwrap_or_else(|| ui::t("Untitled").into());
             let name = path
                 .file_name()
@@ -625,6 +919,7 @@ impl FindPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.expire(cx);
         // Queries can repeat and indices move when another search is closed or evicted.
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
@@ -637,15 +932,24 @@ impl FindPanel {
                     self.active = self.active.saturating_sub(1);
                 }
             }
-            ResultAction::Edit | ResultAction::Expand(_) if self.active != index => return,
+            _ if self.active != index => return,
             ResultAction::Edit => {
-                if let Some(tab) = self.tabs.get(index) {
+                if let Some(Results {
+                    source: ResultSource::Text(query),
+                    ..
+                }) = self.tabs.get(index)
+                {
                     window.focus(&self.focus, cx);
-                    window.dispatch_action(tab.query.boxed_clone(), cx);
+                    window.dispatch_action(query.boxed_clone(), cx);
                 }
                 return;
             }
-            ResultAction::Expand(expand) => self.navigate(|tab| tab.expand_all(expand), cx),
+            ResultAction::Open(split) => {
+                window.focus(&self.focus, cx);
+                self.confirm(split, window, cx);
+                return;
+            }
+            ResultAction::Expand(expand) => self.navigate(|tab| tab.expand_all(expand), window, cx),
         }
         window.focus(&self.focus, cx);
         cx.notify();
@@ -665,7 +969,11 @@ impl FindPanel {
         let count = ui::t("{count} matches in {files} files")
             .replace("{count}", &tab.count.to_string())
             .replace("{files}", &tab.files.len().to_string());
-        let label = format!("{title}  {count}");
+        let label = match &tab.source {
+            ResultSource::Text(_) => format!("{title}  {count}"),
+            ResultSource::Pinned(_) => format!("{} · {title}  {count}", ui::t("Pinned")),
+            ResultSource::Expired => ui::t("Results changed. Run the query again.").to_owned(),
+        };
         h_flex()
             .id(("find-panel-tab", id))
             .debug_selector(move || format!("find-panel-tab-{index}"))
@@ -688,10 +996,17 @@ impl FindPanel {
             .when(!selected, |tab| {
                 tab.hover(|tab| tab.bg(colors.element_hover))
             })
+            .when(matches!(tab.source, ResultSource::Pinned(_)), |tab| {
+                tab.child(
+                    Icon::new(IconName::Pin)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+            })
             .child(Label::new(title).size(LabelSize::Small).truncate_middle())
-            .when(count_visible, |tab_element| {
+            .when(count_visible && tab.count > 0, |tab_element| {
                 tab_element.child(
-                    Label::new(tab.count.to_string())
+                    Label::new(format!("({})", tab.count))
                         .size(LabelSize::Small)
                         .color(Color::Muted)
                         .flex_none(),
@@ -875,6 +1190,7 @@ impl FindPanel {
 
 impl Render for FindPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.expire(cx);
         // The default keymaps bind Tab and Down to SelectNext. Keep Tab available
         // for controls without swallowing a custom binding or a popup's own keys.
         let handle = window.window_handle();
@@ -923,17 +1239,17 @@ impl Render for FindPanel {
             .size_full()
             .overflow_hidden()
             .bg(cx.theme().colors().panel_background)
-            .on_action(cx.listener(|this, _: &menu::SelectPrevious, _, cx| {
-                this.navigate(|tab| tab.select(tab.selected.saturating_sub(1)), cx);
+            .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
+                this.navigate(|tab| tab.select(tab.selected.saturating_sub(1)), window, cx);
             }))
-            .on_action(cx.listener(|this, _: &menu::SelectNext, _, cx| {
-                this.navigate(|tab| tab.select(tab.selected + 1), cx);
+            .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
+                this.navigate(|tab| tab.select(tab.selected + 1), window, cx);
             }))
-            .on_action(cx.listener(|this, _: &menu::SelectParent, _, cx| {
-                this.navigate(|tab| tab.expand(false), cx);
+            .on_action(cx.listener(|this, _: &menu::SelectParent, window, cx| {
+                this.navigate(|tab| tab.expand(false), window, cx);
             }))
-            .on_action(cx.listener(|this, _: &menu::SelectChild, _, cx| {
-                this.navigate(|tab| tab.expand(true), cx);
+            .on_action(cx.listener(|this, _: &menu::SelectChild, window, cx| {
+                this.navigate(|tab| tab.expand(true), window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
                 this.confirm(false, window, cx);
@@ -943,25 +1259,114 @@ impl Render for FindPanel {
             }))
             .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| this.close(window, cx)))
             .child(self.render_header(cx));
-        if let Some(tab) = self.tabs.get(self.active) {
-            panel.child(
-                uniform_list(
-                    ("find-panel-results", tab.id),
-                    tab.rows.len(),
-                    cx.processor(|this, range: Range<usize>, _, cx| {
-                        range
-                            .filter_map(|index| this.render_row(index, cx))
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(&tab.scroll)
-                .min_h_0()
-                .flex_1()
-                .w_full(),
-            )
-        } else {
-            panel.child(self.render_empty(window, cx))
+        let Some(tab) = self.tabs.get(self.active) else {
+            return panel.child(self.render_empty(window, cx));
+        };
+        if matches!(tab.source, ResultSource::Expired) {
+            let message = ui::t("Results changed. Run the query again.");
+            return panel.child(
+                v_flex()
+                    .id("find-panel-expired")
+                    .role(gpui::Role::Status)
+                    .aria_label(message)
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .px_2()
+                    .child(Label::new(message).color(Color::Muted)),
+            );
         }
+        let list = uniform_list(
+            ("find-panel-results", tab.id),
+            tab.rows.len(),
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                range
+                    .filter_map(|index| this.render_row(index, cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&tab.scroll)
+        .min_h_0()
+        .min_w_0()
+        .flex_1();
+        let ResultSource::Pinned(pin) = &tab.source else {
+            return panel.child(list.w_full());
+        };
+        let preview = pin.preview.clone();
+        let omitted = pin.results.omitted();
+        let warning = match (pin.results.incomplete_reason(), omitted) {
+            (None, 0) => None,
+            (Some(reason), 0) => Some(reason.clone()),
+            (reason, count) => {
+                let label = ui::t("{count} unverified locations omitted")
+                    .replace("{count}", &count.to_string());
+                Some(reason.map_or_else(
+                    || label.clone().into(),
+                    |reason| format!("{reason} · {label}").into(),
+                ))
+            }
+        };
+        let panel = panel.when_some(warning, |panel, label: SharedString| {
+            panel.child(
+                h_flex()
+                    .id("find-panel-partial")
+                    .tooltip(Tooltip::text(label.clone()))
+                    .role(gpui::Role::Status)
+                    .aria_label(label.clone())
+                    .px_2()
+                    .h_6()
+                    .flex_none()
+                    .child(
+                        Label::new(label)
+                            .color(Color::Warning)
+                            .size(LabelSize::Small)
+                            .truncate(),
+                    ),
+            )
+        });
+        panel.child(
+            container_query(move |size, window, cx| {
+                let right = size.width >= rems(36.) * window.rem_size();
+                let layout = if right {
+                    PreviewLayout::Right
+                } else {
+                    PreviewLayout::Below
+                };
+                let body = if right { h_flex() } else { v_flex() };
+                body.size_full()
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .id("find-panel-tree")
+                            .role(gpui::Role::Tree)
+                            .aria_label(ui::t("Search Results"))
+                            .min_h_0()
+                            .min_w_0()
+                            .flex_1()
+                            .when(right, |tree| tree.h_full())
+                            .child(list.w_full()),
+                    )
+                    .child(
+                        div()
+                            .id("find-panel-preview")
+                            .role(gpui::Role::Region)
+                            .aria_label(ui::t("Preview"))
+                            .flex_none()
+                            .overflow_hidden()
+                            .when(right, |preview| {
+                                preview.w(relative(0.5)).h_full().border_l_1()
+                            })
+                            .when(!right, |preview| {
+                                preview.h(relative(0.4)).w_full().border_t_1()
+                            })
+                            .border_color(cx.theme().colors().border_variant)
+                            .child(preview.render(layout, cx)),
+                    )
+            })
+            .min_w_0()
+            .min_h_0()
+            .flex_1(),
+        )
     }
 }
 

@@ -331,6 +331,22 @@ impl Drop for Connection {
     }
 }
 impl Connection {
+    #[cfg(test)]
+    pub(super) fn for_navigation_test(
+        server: LanguageServer,
+        executor: BackgroundExecutor,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            server: Arc::new(server),
+            listener: Arc::new(Mutex::new(Listener {
+                active: Some("sts4.classpath.AbcDEfgh".into()),
+                ..Listener::default()
+            })),
+            executor,
+            home: Mutex::new(None),
+        })
+    }
+
     pub(super) fn stop(&self) {
         self.listener.lock().active = None;
         let Some(home) = self.home.lock().take() else {

@@ -1,5 +1,7 @@
 mod hierarchy_replay;
 mod limits;
+#[cfg(unix)]
+mod navigation_replay;
 
 use super::*;
 use crate::{
@@ -218,6 +220,8 @@ impl Fixture {
                         )),
                         definition_provider: Some(lsp::OneOf::Left(true)),
                         references_provider: values.then_some(lsp::OneOf::Left(true)),
+                        call_hierarchy_provider: corpus
+                            .then_some(lsp::CallHierarchyServerCapability::Simple(true)),
                         implementation_provider: (!typescript || values)
                             .then_some(lsp::ImplementationProviderCapability::Simple(true)),
                         ..Default::default()

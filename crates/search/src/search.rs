@@ -31,6 +31,9 @@ pub fn init(cx: &mut App) {
     project_search::init(cx);
     text_finder::init(cx);
     find_in_files::init(cx);
+    cx.set_global(editor::semantic_results::OpenSemanticResults(
+        find_panel::show_semantic_results,
+    ));
 }
 
 actions!(

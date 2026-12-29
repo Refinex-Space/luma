@@ -4,12 +4,13 @@ use crate::{
     editor_settings::GoToDefinitionFallback, scroll::ScrollAmount,
 };
 use gpui::{
-    Action, App, AsyncWindowContext, Context, Entity, Focusable, HighlightStyle, Modifiers, Pixels,
-    Task, UnderlineStyle, WeakEntity, Window, px,
+    Action, App, AppContext as _, AsyncWindowContext, Context, Entity, Focusable, HighlightStyle,
+    Modifiers, Pixels, Task, TaskExt as _, UnderlineStyle, WeakEntity, Window, px,
 };
 use language::{Bias, ToOffset};
 use linkify::{LinkFinder, LinkKind};
 use lsp::LanguageServerId;
+use project::navigation::{NavigationKind, NavigationQuery, NavigationResults};
 use project::{InlayId, Location, LocationLink, Project, ProjectPath, ResolvedPath};
 use regex::Regex;
 use settings::{OpenResultsIn, Settings};
@@ -34,6 +35,8 @@ pub struct DefinitionLocations {
     pub position: Anchor,
     pub kind: GotoDefinitionKind,
     pub locations: Vec<Location>,
+    pub navigation: Option<Entity<NavigationResults>>,
+    pub split: bool,
     pub origin: Option<NavigationEntry>,
 }
 
@@ -49,6 +52,7 @@ pub struct HoveredLinkState {
     pub preferred_kind: GotoDefinitionKind,
     pub symbol_range: Option<RangeInEditor>,
     pub links: Vec<HoverLink>,
+    navigation: Option<Entity<NavigationResults>>,
     pub task: Option<Task<Option<()>>>,
 }
 
@@ -153,6 +157,66 @@ impl TriggerPoint {
     }
 }
 
+struct Definitions {
+    links: Vec<LocationLink>,
+    navigation: Option<Entity<NavigationResults>>,
+}
+
+fn definitions_at(
+    provider: &dyn crate::SemanticsProvider,
+    buffer: &Entity<language::Buffer>,
+    position: text::Anchor,
+    kind: GotoDefinitionKind,
+    cx: &mut App,
+) -> Option<Task<anyhow::Result<Definitions>>> {
+    if EditorSettings::get_global(cx).lsp_results_location == OpenResultsIn::Picker
+        && let Some(project) = provider.navigation_project()
+        && project.read(cx).is_local()
+        && !project.read(cx).is_shared()
+        && buffer.read(cx).file().is_some()
+    {
+        let query = NavigationQuery::capture(&project, buffer, cx)?;
+        let method = match kind {
+            GotoDefinitionKind::Symbol => NavigationKind::Definition,
+            GotoDefinitionKind::Declaration => NavigationKind::Declaration,
+            GotoDefinitionKind::Implementation => NavigationKind::Implementation,
+            GotoDefinitionKind::Type => NavigationKind::TypeDefinition,
+        };
+        let response = query.request(method, position, cx);
+        return Some(cx.spawn(async move |cx| {
+            let response = response.await?;
+            cx.update(|cx| {
+                let navigation = response.verify(&query, cx).ok_or_else(|| {
+                    anyhow::anyhow!("{}", ui::t("Results changed. Run the query again."))
+                })?;
+                let allowed = navigation
+                    .checked(cx)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("{}", ui::t("Results changed. Run the query again."))
+                    })?
+                    .iter()
+                    .collect::<collections::HashSet<_>>();
+                let links = response
+                    .links
+                    .into_iter()
+                    .filter(|link| allowed.contains(&link.target))
+                    .collect();
+                Ok(Definitions {
+                    links,
+                    navigation: Some(cx.new(|_| navigation)),
+                })
+            })
+        }));
+    }
+    let request = provider.definitions(buffer, position, kind, cx)?;
+    Some(cx.spawn(async move |_| {
+        Ok(Definitions {
+            links: request.await?.unwrap_or_default(),
+            navigation: None,
+        })
+    }))
+}
+
 pub fn exclude_link_to_position(
     buffer: &Entity<language::Buffer>,
     current_position: &text::Anchor,
@@ -245,10 +309,18 @@ impl Editor {
         self.hide_hovered_link(cx);
         let refresh = cached.as_ref().is_none_or(|state| {
             state.links.is_empty()
+                || state
+                    .navigation
+                    .as_ref()
+                    .is_some_and(|results| !results.read(cx).current(cx))
                 || (matches!(state.last_trigger_point, TriggerPoint::Text(_))
                     && (state.preferred_kind != kind
                         || state.task.as_ref().is_some_and(|task| !task.is_ready())))
         });
+        let navigation = cached
+            .as_ref()
+            .filter(|_| !refresh)
+            .and_then(|state| state.navigation.clone());
         let mut links = cached.map(|state| state.links).unwrap_or_default();
         if refresh || !self.lsp_data_enabled() {
             links.retain(|link| {
@@ -292,18 +364,29 @@ impl Editor {
         });
         let definitions = (refresh && self.lsp_data_enabled() && point.as_valid().is_some())
             .then(|| {
-                self.semantics_provider
-                    .as_ref()?
-                    .definitions(&buffer, anchor, kind, cx)
+                definitions_at(
+                    self.semantics_provider.as_deref()?,
+                    &buffer,
+                    anchor,
+                    kind,
+                    cx,
+                )
             })
             .flatten();
         if let Some(definitions) = definitions {
             let workspace = self.workspace().map(|workspace| workspace.downgrade());
             cx.spawn_in(window, async move |editor, cx| {
-                let definitions = definitions.await.log_err().flatten().unwrap_or_default();
+                let Some(definitions) = definitions.await.log_err() else {
+                    return;
+                };
+                let navigation = definitions.navigation;
+                let definitions = definitions.links;
                 editor
                     .update_in(cx, |editor, window, cx| {
                         if editor.workspace().map(|workspace| workspace.downgrade()) != workspace
+                            || navigation
+                                .as_ref()
+                                .is_some_and(|proof| !proof.read(cx).current(cx))
                             || !editor.buffer.read(cx).snapshot(cx).can_resolve(&position)
                         {
                             return;
@@ -322,14 +405,15 @@ impl Editor {
                                 matches!(link, HoverLink::Url(_) | HoverLink::File(_))
                             });
                         }
-                        editor
-                            .reveal_clicked_links(kind, links, position, origin, split, window, cx);
+                        editor.reveal_clicked_links(
+                            kind, links, position, origin, navigation, split, window, cx,
+                        );
                     })
                     .ok();
             })
             .detach();
         } else {
-            self.reveal_clicked_links(kind, links, position, origin, split, window, cx);
+            self.reveal_clicked_links(kind, links, position, origin, navigation, split, window, cx);
         }
     }
 
@@ -352,6 +436,43 @@ impl Editor {
                 .can_resolve(&action.position)
         {
             return;
+        }
+        if let Some(proof) = &action.navigation {
+            let results = proof.read(cx).clone();
+            if !results.current(cx) || results.omitted() != 0 {
+                return;
+            }
+            if let [target] = action.locations.as_slice() {
+                // A pending click in this file may finish after the user
+                // switches tabs. Update that file's selection in place without
+                // activating it or navigating the newly active tab.
+                if self.workspace().is_some_and(|workspace| {
+                    workspace
+                        .read(cx)
+                        .active_item(cx)
+                        .is_some_and(|item| item.item_id() != cx.entity_id())
+                }) {
+                    if self.buffer.read(cx).as_singleton().as_ref() == Some(&target.buffer)
+                        && results
+                            .checked(cx)
+                            .is_some_and(|items| items.contains(target))
+                    {
+                        let range = target.range.to_point(target.buffer.read(cx));
+                        self.go_to_singleton_buffer_range(self.range_for_match(&range), window, cx);
+                    }
+                    return;
+                }
+                self.open_semantic_location_from(
+                    target.clone(),
+                    results,
+                    action.origin.clone(),
+                    false,
+                    window,
+                    cx,
+                )
+                .detach_and_log_err(cx);
+                return;
+            }
         }
         let links = action
             .locations
@@ -397,11 +518,34 @@ impl Editor {
         links: Vec<HoverLink>,
         position: Anchor,
         origin: Option<NavigationEntry>,
+        navigation: Option<Entity<NavigationResults>>,
         split: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !split
+        let partial = navigation
+            .as_ref()
+            .is_some_and(|proof| proof.read(cx).omitted() != 0);
+        if split
+            && !partial
+            && let Some(proof) = &navigation
+            && let [HoverLink::Text(link)] = links.as_slice()
+        {
+            let results = proof.read(cx).clone();
+            self.open_semantic_location_from(
+                link.target.clone(),
+                results,
+                origin,
+                true,
+                window,
+                cx,
+            )
+            .detach_and_log_err(cx);
+            return;
+        }
+        // A split is a destination choice, not permission to infer uniqueness
+        // from an incomplete service response.
+        if (!split || partial)
             && self.lsp_data_enabled()
             && self.workspace().is_some()
             && EditorSettings::get_global(cx).lsp_results_location == OpenResultsIn::Picker
@@ -411,6 +555,8 @@ impl Editor {
                 editor: cx.weak_entity(),
                 position,
                 kind,
+                navigation,
+                split,
                 locations: links
                     .into_iter()
                     .filter_map(|link| match link {
@@ -497,6 +643,7 @@ pub fn show_link_definition(
                     symbol_range: None,
                     preferred_kind,
                     links: vec![],
+                    navigation: None,
                     task: None,
                 },
                 false,
@@ -573,6 +720,7 @@ pub fn show_link_definition(
                     });
             drop(snapshot);
 
+            let mut navigation = None;
             let result = match &trigger_point {
                 TriggerPoint::Text(_) => {
                     let mut links = Vec::new();
@@ -613,11 +761,13 @@ pub fn show_link_definition(
                     // carries both a document link and a definition).
                     if let Some(provider) = provider {
                         let task = cx.update(|_, cx| {
-                            provider.definitions(&buffer, anchor, preferred_kind, cx)
+                            definitions_at(provider.as_ref(), &buffer, anchor, preferred_kind, cx)
                         })?;
                         if let Some(task) = task
-                            && let Some(definition_result) = task.await.ok().flatten()
+                            && let Some(definition_result) = task.await.log_err()
                         {
+                            navigation = definition_result.navigation;
+                            let definition_result = definition_result.links;
                             if symbol_range.is_none() {
                                 let snapshot = this.read_with(cx, |editor, cx| {
                                     editor.buffer.read(cx).snapshot(cx)
@@ -654,6 +804,14 @@ pub fn show_link_definition(
                     editor.hide_hovered_link(cx);
                     return;
                 };
+                if navigation
+                    .as_ref()
+                    .is_some_and(|proof| !proof.read(cx).current(cx))
+                {
+                    editor.hide_hovered_link(cx);
+                    return;
+                }
+                hovered_link_state.navigation = navigation;
                 hovered_link_state.preferred_kind = preferred_kind;
                 hovered_link_state.symbol_range = result
                     .as_ref()
@@ -3386,6 +3544,7 @@ mod tests {
                     links.to_vec(),
                     position,
                     origin,
+                    None,
                     false,
                     window,
                     cx,

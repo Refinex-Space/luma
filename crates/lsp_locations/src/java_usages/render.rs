@@ -48,38 +48,131 @@ fn empty(icon: IconName, label: &'static str, color: Color) -> Div {
 }
 
 impl JavaUsagesPanel {
-    fn origin(&self, cx: &App) -> Option<String> {
-        let anchor = self.query.as_ref()?.anchor;
-        let buffer = self
-            .project
-            .read(cx)
-            .buffer_store()
-            .read(cx)
-            .get(anchor.buffer_id)?;
-        let text = buffer.read(cx);
+    fn origin(&self, tab: &UsageTab, cx: &App) -> Option<String> {
+        let query = tab.query.as_ref()?;
+        let anchor = query.anchor;
+        let text = query.source.read(cx);
         let snapshot = text.as_text_snapshot();
         if !anchor.is_valid(snapshot) {
             return None;
         }
+        let project = self.project.read(cx);
+        let tree = project.worktree_for_id(query.symbol.worktree_id(), cx)?;
+        let label = if query.symbol.uri().scheme() == "jdt" {
+            project
+                .lsp_store()
+                .read(cx)
+                .java_class_title(&query.source)?
+        } else {
+            text.file()?.path().as_unix_str().to_owned()
+        };
         let point = anchor.to_point_utf16(snapshot);
         Some(format!(
-            "{}:{}:{}",
-            text.file()?.path().as_unix_str(),
+            "{} / {}:{}:{}",
+            tree.read(cx).root_name_str(),
+            label,
             u64::from(point.row) + 1,
             u64::from(point.column) + 1
         ))
     }
 
+    fn tabs(&self, cx: &Context<Self>) -> impl IntoElement {
+        let selected = self.tab.id;
+        let mut tabs = self
+            .other_tabs
+            .iter()
+            .chain([&self.tab])
+            .collect::<Vec<_>>();
+        tabs.sort_by_key(|tab| tab.id);
+        let colors = cx.theme().colors();
+        h_flex()
+            .id("java-usage-tabs")
+            .role(Role::TabList)
+            .aria_label(ui::t("Java Usages"))
+            .w_full()
+            .gap_1()
+            .pb_1()
+            .children(tabs.into_iter().map(|tab| {
+                let id = tab.id;
+                let kind = match tab.kind {
+                    JavaUsageKind::References => ui::t("References"),
+                    JavaUsageKind::Implementations => ui::t("Implementations"),
+                };
+                let title = match &tab.query {
+                    Some(query) => format!("#{id}  {} · {kind}", query.symbol.spelling()),
+                    None if tab.state == State::Expired => {
+                        format!("#{id}  {}", ui::t("Results changed. Run the query again."))
+                    }
+                    None => format!("#{id}  {kind}"),
+                };
+                let mut label = title.clone();
+                if let Some(origin) = self.origin(tab, cx) {
+                    label.push_str(&format!("  {origin}"));
+                }
+                if tab.pinned {
+                    label.push_str(&format!("  · {}", ui::t("Pinned")));
+                }
+                h_flex()
+                    .id(("java-usage-tab", id))
+                    .debug_selector(move || format!("java-usage-tab-{id}"))
+                    .role(Role::Tab)
+                    .tab_index(0_isize)
+                    .aria_selected(id == selected)
+                    .aria_label(label.clone())
+                    .tooltip(Tooltip::text(label))
+                    .min_w_0()
+                    .max_w(rems(16.))
+                    .flex_1()
+                    .h_6()
+                    .gap_1()
+                    .px_1p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .focus_visible(|tab| tab.border_color(colors.border_focused))
+                    .cursor_pointer()
+                    .when(id == selected, |tab| tab.bg(colors.element_selected))
+                    .when(id != selected, |tab| {
+                        tab.hover(|tab| tab.bg(colors.element_hover))
+                    })
+                    .when(tab.pinned, |tab| {
+                        tab.child(
+                            Icon::new(IconName::Pin)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                    })
+                    .child(small(title).truncate())
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.select_tab(id, window, cx);
+                        panel.focus.focus(window, cx);
+                    }))
+            }))
+            .child(
+                div()
+                    .debug_selector(|| "java-usage-close-tab".into())
+                    .child(
+                        icon_button("java-usage-close-tab", IconName::Close, ui::t("Close Tab"))
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                if panel.tab.id == selected {
+                                    panel.close_tab(window, cx);
+                                }
+                            })),
+                    ),
+            )
+    }
+
     fn scope_menu(&self, cx: &Context<Self>) -> PopoverMenu<ContextMenu> {
         let owner = cx.weak_entity();
-        let scope = self.tree.scope;
+        let revision = self.revision;
+        let scope = self.tab.tree.scope;
         let title = scope_name(scope);
         let choices = std::iter::once(None)
-            .chain(self.tree.groups.iter().map(|group| Some(group.scope)))
+            .chain(self.tab.tree.groups.iter().map(|group| Some(group.scope)))
             .map(|item| {
                 let name = scope_name(item);
                 let label = if self.has_results() {
-                    format!("{name}  {}", self.tree.count(item))
+                    format!("{name}  {}", self.tab.tree.count(item))
                 } else {
                     name.to_owned()
                 };
@@ -116,6 +209,9 @@ impl JavaUsagesPanel {
                             move |window, cx| {
                                 owner
                                     .update(cx, |panel, cx| {
+                                        if panel.revision != revision {
+                                            return;
+                                        }
                                         panel.set_scope(item, window, cx);
                                         panel.focus.focus(window, cx);
                                     })
@@ -153,9 +249,9 @@ impl JavaUsagesPanel {
                         Button::new(id, title)
                             .label_size(LabelSize::Small)
                             .tab_index(0_isize)
-                            .toggle_state(self.kind == kind)
+                            .toggle_state(self.tab.kind == kind)
                             .tooltip(Tooltip::text(format!("{title}  ({key})")))
-                            .disabled(self.query.is_none())
+                            .disabled(self.tab.query.is_none())
                             .on_click(cx.listener(move |panel, _, window, cx| {
                                 panel.set_kind(kind, window, cx);
                                 panel.focus.focus(window, cx);
@@ -174,8 +270,14 @@ impl JavaUsagesPanel {
     }
 
     fn header(&self, cx: &Context<Self>) -> Div {
-        let busy = self.state == State::Loading;
-        let blocked = match self.state {
+        let busy = self.tab.state == State::Loading;
+        let revision = self.revision;
+        let (pin_icon, pin_label) = if self.tab.pinned {
+            (IconName::Unpin, ui::t("Unpin Tab"))
+        } else {
+            (IconName::Pin, ui::t("Pin Tab"))
+        };
+        let blocked = match self.tab.state {
             State::Blocked(JavaSemanticState::AwaitingBuildSync) => {
                 Some(ui::t("Waiting for Java build synchronization…"))
             }
@@ -188,9 +290,11 @@ impl JavaUsagesPanel {
         let refresh = if busy {
             icon_button("stop-java-usages", IconName::Stop, ui::t("Cancel search"))
                 .icon_color(Color::Error)
-                .on_click(cx.listener(|panel, _, window, cx| {
-                    panel.cancel(cx);
-                    panel.focus.focus(window, cx);
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    if panel.revision == revision && panel.tab.state == State::Loading {
+                        panel.suspend(cx);
+                        panel.focus.focus(window, cx);
+                    }
                 }))
         } else {
             icon_button(
@@ -198,21 +302,21 @@ impl JavaUsagesPanel {
                 IconName::RotateCw,
                 blocked.unwrap_or_else(|| ui::t("Refresh")),
             )
-            .disabled(self.query.is_none() || blocked.is_some())
+            .disabled(self.tab.query.is_none() || blocked.is_some())
             .on_click(cx.listener(|panel, _, window, cx| {
                 panel.rerun(window, cx);
                 panel.focus.focus(window, cx);
             }))
         };
-        let preview_label = match (self.preview_enabled, self.compact) {
+        let preview_label = match (self.tab.preview_enabled, self.compact) {
             (true, true) => ui::t("Back to results"),
             (true, false) => ui::t("Hide usage preview"),
-            (false, _) if self.tree.current().is_none() => {
+            (false, _) if self.tab.tree.current().is_none() => {
                 ui::t("Select a usage to preview its source")
             }
             _ => ui::t("Preview Usages"),
         };
-        let preview_icon = if self.preview_enabled && self.compact {
+        let preview_icon = if self.tab.preview_enabled && self.compact {
             IconName::ArrowLeft
         } else {
             IconName::PanelRightOpen
@@ -224,6 +328,9 @@ impl JavaUsagesPanel {
             .px_2()
             .border_b_1()
             .border_color(cx.theme().colors().border)
+            .when(self.tab.pinned || !self.other_tabs.is_empty(), |header| {
+                header.child(self.tabs(cx))
+            })
             .child(
                 h_flex()
                     .w_full()
@@ -244,7 +351,7 @@ impl JavaUsagesPanel {
                                     .weight(FontWeight::SEMIBOLD)
                                     .flex_none(),
                             )
-                            .when_some(self.query.as_ref(), |title, query| {
+                            .when_some(self.tab.query.as_ref(), |title, query| {
                                 title.child(
                                     Label::new(query.symbol.spelling().to_owned())
                                         .weight(FontWeight::MEDIUM)
@@ -254,12 +361,12 @@ impl JavaUsagesPanel {
                             })
                             .when(self.has_results(), |title| {
                                 title.child(
-                                    small(self.tree.count(self.tree.scope).to_string())
+                                    small(self.tab.tree.count(self.tab.tree.scope).to_string())
                                         .color(Color::Muted)
                                         .flex_none(),
                                 )
                             })
-                            .when_some(self.origin(cx), |title, origin| {
+                            .when_some(self.origin(&self.tab, cx), |title, origin| {
                                 title.tooltip(Tooltip::text(origin.clone())).when(
                                     !self.compact,
                                     |title| {
@@ -271,11 +378,26 @@ impl JavaUsagesPanel {
                             }),
                     )
                     .when(!self.compact, |bar| bar.child(self.filters(cx)))
+                    .child(
+                        div().debug_selector(|| "java-usage-pin".into()).child(
+                            icon_button("java-usage-pin", pin_icon, pin_label)
+                                .disabled(!self.tab.pinned && !self.has_results())
+                                .toggle_state(self.tab.pinned)
+                                .on_click(cx.listener(move |panel, _, window, cx| {
+                                    if panel.revision == revision {
+                                        panel.toggle_pin(cx);
+                                        panel.focus.focus(window, cx);
+                                    }
+                                })),
+                        ),
+                    )
                     .child(refresh)
                     .child(
                         icon_button("java-usage-preview", preview_icon, preview_label)
-                            .toggle_state(self.preview_enabled)
-                            .disabled(!self.preview_enabled && self.tree.current().is_none())
+                            .toggle_state(self.tab.preview_enabled)
+                            .disabled(
+                                !self.tab.preview_enabled && self.tab.tree.current().is_none(),
+                            )
                             .on_click(cx.listener(|panel, _, window, cx| {
                                 panel.toggle_preview(window, cx);
                                 panel.focus.focus(window, cx);
@@ -290,7 +412,7 @@ impl JavaUsagesPanel {
     }
 
     fn open_error(&self) -> &'static str {
-        if self.tree.scope == Some(JavaUsageScope::Library) {
+        if self.tab.tree.scope == Some(JavaUsageScope::Library) {
             ui::t("Could not open this class. Check its source attachment.")
         } else {
             ui::t("Could not open this Java location")
@@ -298,11 +420,11 @@ impl JavaUsagesPanel {
     }
 
     fn status(&self, cx: &App) -> Div {
-        let partial = self.tree.items.is_partial();
-        let omitted = self.tree.items.omitted;
-        let detail = if self.state == State::OpenFailed {
+        let partial = self.tab.tree.items.is_partial();
+        let omitted = self.tab.tree.items.omitted;
+        let detail = if self.tab.state == State::OpenFailed {
             Some((self.open_error().to_owned(), Color::Error))
-        } else if self.semantics == Some(JavaSemanticState::Untracked) {
+        } else if self.tab.semantics == Some(JavaSemanticState::Untracked) {
             Some((ui::t("Java project not imported").to_owned(), Color::Muted))
         } else if omitted > 0 {
             Some((
@@ -310,7 +432,7 @@ impl JavaUsagesPanel {
                 Color::Muted,
             ))
         } else {
-            self.tree.current().map(|usage| {
+            self.tab.tree.current().map(|usage| {
                 (
                     format!("{}  {}", usage.label, position(usage)),
                     Color::Muted,
@@ -349,7 +471,7 @@ impl JavaUsagesPanel {
     }
 
     fn empty_results(&self) -> Div {
-        let (icon, message, color) = match self.state {
+        let (icon, message, color) = match self.tab.state {
             State::Blocked(JavaSemanticState::Loading) => (
                 IconName::Clock,
                 ui::t("Importing Java project…"),
@@ -385,6 +507,11 @@ impl JavaUsagesPanel {
                 ui::t("Querying JDT LS…"),
                 Color::Muted,
             ),
+            State::Expired => (
+                IconName::Warning,
+                ui::t("Results changed. Run the query again."),
+                Color::Warning,
+            ),
             State::Failed => (
                 IconName::Warning,
                 ui::t(
@@ -394,7 +521,7 @@ impl JavaUsagesPanel {
             ),
             State::Cancelled => (IconName::Stop, ui::t("Search cancelled"), Color::Muted),
             State::OpenFailed => (IconName::Warning, self.open_error(), Color::Error),
-            State::Ready if self.tree.items.is_partial() => (
+            State::Ready if self.tab.tree.items.is_partial() => (
                 IconName::Info,
                 ui::t("No matches in the available results"),
                 Color::Muted,
@@ -411,10 +538,19 @@ impl JavaUsagesPanel {
     pub(super) fn snippet_text(&self, row: Row, window: &Window) -> Option<JavaUsageSnippet> {
         let index = row.project_index()?;
         let snippet = self.snippets.get(&index)?.as_ref()?;
-        let usage = self.tree.items.project.get(index)?;
+        let usage = self.tab.tree.items.project.get(index)?;
         // Estimate the available monospace columns from the list itself, including
         // split previews and scaled fonts. Measurement passes may not have a width yet.
-        let width = self.scroll.0.try_borrow().ok()?.last_item_size?.item.width / window.rem_size();
+        let width = self
+            .tab
+            .scroll
+            .0
+            .try_borrow()
+            .ok()?
+            .last_item_size?
+            .item
+            .width
+            / window.rem_size();
         let file = (width * 0.25).min(6.);
         let module = if self.show_module(usage) || usage.source_set.is_some() {
             width * 0.2
@@ -428,8 +564,9 @@ impl JavaUsagesPanel {
 
     fn show_module(&self, usage: &JavaUsage) -> bool {
         usage.module.is_some()
-            && (self.tree.scope.is_some()
+            && (self.tab.tree.scope.is_some()
                 || self
+                    .tab
                     .tree
                     .group(usage.scope)
                     .is_none_or(|group| group.module.is_none()))
@@ -448,9 +585,9 @@ impl JavaUsagesPanel {
     }
 
     fn row(&self, index: usize, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
-        let row = *self.tree.rows.get(index)?;
+        let row = *self.tab.tree.rows.get(index)?;
         let revision = self.revision;
-        let selected = self.tree.cursor == index;
+        let selected = self.tab.tree.cursor == index;
         let colors = cx.theme().colors();
         let item = h_flex()
             .id(("java-usage", index))
@@ -471,7 +608,7 @@ impl JavaUsagesPanel {
             })
             .on_click(
                 cx.listener(move |panel, event: &gpui::ClickEvent, window, cx| {
-                    let target = if panel.preview_enabled && event.click_count() == 1 {
+                    let target = if panel.tab.preview_enabled && event.click_count() == 1 {
                         Target::Preview
                     } else {
                         Target::Editor
@@ -480,7 +617,7 @@ impl JavaUsagesPanel {
                 }),
             );
         if let Row::Group(scope) = row {
-            let group = self.tree.group(scope)?;
+            let group = self.tab.tree.group(scope)?;
             let name = scope_name(Some(scope));
             let chevron = if group.collapsed {
                 IconName::ChevronRight
@@ -510,7 +647,7 @@ impl JavaUsagesPanel {
                     .into_any_element(),
             );
         }
-        let usage = self.tree.hit(index)?;
+        let usage = self.tab.tree.hit(index)?;
         let position = position(usage);
         let (path, file) = usage
             .label
@@ -554,7 +691,7 @@ impl JavaUsagesPanel {
         let item = item
             .aria_label(label.clone())
             .tooltip(Tooltip::text(label))
-            .when(self.tree.scope.is_none(), |item| item.pl_7())
+            .when(self.tab.tree.scope.is_none(), |item| item.pl_7())
             .child(icon.size(IconSize::Small))
             .child(
                 div()
@@ -604,6 +741,7 @@ impl JavaUsagesPanel {
                                 ui::t("Jump to Source"),
                                 IconName::ArrowUpRight,
                             ),
+                            (Target::Split, ui::t("Open in Right Split"), IconName::Split),
                             (
                                 Target::Preview,
                                 ui::t("Preview Usages"),
@@ -643,7 +781,7 @@ impl JavaUsagesPanel {
             .child(
                 uniform_list(
                     "java-usages",
-                    self.tree.rows.len(),
+                    self.tab.tree.rows.len(),
                     cx.processor(|panel, range: Range<usize>, window, cx| {
                         panel.queue_snippets(range.clone(), window, cx);
                         range
@@ -651,15 +789,15 @@ impl JavaUsagesPanel {
                             .collect::<Vec<_>>()
                     }),
                 )
-                .track_scroll(&self.scroll)
+                .track_scroll(&self.tab.scroll)
                 .size_full(),
             )
-            .vertical_scrollbar_for(&self.scroll, window, cx)
+            .vertical_scrollbar_for(&self.tab.scroll, window, cx)
     }
 
     fn preview(&self, cx: &mut Context<Self>) -> Div {
         let content = match &self.preview {
-            Preview::Empty if self.tree.current().is_none() => empty(
+            Preview::Empty if self.tab.tree.current().is_none() => empty(
                 IconName::FileCode,
                 ui::t("Select a usage to preview its source"),
                 Color::Muted,
@@ -684,7 +822,7 @@ impl JavaUsagesPanel {
                     .border_l_1()
                     .border_color(cx.theme().colors().border)
             })
-            .when_some(self.tree.current(), |pane, usage| {
+            .when_some(self.tab.tree.current(), |pane, usage| {
                 pane.child(
                     h_flex()
                         .h_6()
@@ -713,6 +851,7 @@ impl JavaUsagesPanel {
 
 impl Render for JavaUsagesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.expire_tabs(cx);
         let compact = self.compact;
         let owner = cx.entity();
         v_flex()
@@ -748,13 +887,15 @@ impl Render for JavaUsagesPanel {
                     .min_h_0()
                     .overflow_hidden()
                     .map(|body| {
-                        if self.tree.rows.is_empty() {
+                        if self.tab.tree.rows.is_empty() {
                             return body.child(self.empty_results());
                         }
-                        body.when(!self.compact || !self.preview_enabled, |body| {
+                        body.when(!self.compact || !self.tab.preview_enabled, |body| {
                             body.child(self.results(window, cx))
                         })
-                        .when(self.preview_enabled, |body| body.child(self.preview(cx)))
+                        .when(self.tab.preview_enabled, |body| {
+                            body.child(self.preview(cx))
+                        })
                     }),
             )
             .when(self.has_results(), |panel| panel.child(self.status(cx)))

@@ -1254,3 +1254,9 @@ ShowValueSources	查看值来源
 ShowValueSinks	查看值去向
 NextView	下一个视图
 PreviousView	上一个视图
+ToggleCallSites	切换调用点分组
+CycleCallScope	切换调用范围
+PinCallSites	固定调用点
+CycleNavigationScope	切换导航范围
+PinNavigationResults	在查找窗口中固定结果
+lsp_locations	代码导航

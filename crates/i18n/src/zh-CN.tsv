@@ -8451,3 +8451,36 @@ Some sources are unavailable	部分源目录不可用
 Sources attached	已附加源码
 No modules found	未找到模块
 No packages found	未找到包
+Call hierarchy is no longer current	调用层级已过期
+Call hierarchy request cancelled	调用层级请求已取消
+Call hierarchy request failed	调用层级请求失败
+Call hierarchy unavailable	调用层级不可用
+Change Call Scope	切换调用范围
+Choose a call hierarchy root…	选择调用层级的起始符号…
+Declaration only	仅有声明
+Group Call Sites	合并调用点
+Incoming Calls	传入调用
+No call sites in this scope	此范围内没有调用点
+Outgoing Calls	传出调用
+Pin Call Sites	固定调用点
+Recursive call	递归调用
+Search calls from `{}`...	搜索 `{}` 发起的调用…
+Search calls to `{}`...	搜索对 `{}` 的调用…
+Show Call Sites	逐个显示调用点
+Show Callees	显示被调用方
+Show Callers	显示调用者
+Some calls could not be verified	部分调用无法验证
+{} calls	{} 次调用
+Close a results tab before opening more results.	请先关闭一个结果标签页，再打开更多结果。
+These results exceed the Find window limit. Narrow the search.	结果超出查找窗口上限，请缩小搜索范围。
+{count} unverified locations omitted	已略过 {count} 个无法验证的位置
+Filter references…	筛选引用…
+Filter definitions…	筛选定义…
+Filter declarations…	筛选声明…
+Filter implementations…	筛选实现…
+Filter type definitions…	筛选类型定义…
+No references found	未找到引用
+No definitions found	未找到定义
+No declarations found	未找到声明
+No implementations found	未找到实现
+No type definitions found	未找到类型定义

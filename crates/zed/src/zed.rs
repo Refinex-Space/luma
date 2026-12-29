@@ -6861,6 +6861,7 @@ mod tests {
                 "language_selector",
                 "line_ending_selector",
                 "lsp_command_selector",
+                "lsp_locations",
                 "lsp_tool",
                 "markdown",
                 "menu",

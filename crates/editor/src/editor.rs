@@ -79,6 +79,7 @@ mod markdown_table;
 mod navigation;
 mod rewrap;
 mod selection;
+pub mod semantic_results;
 
 pub(crate) use actions::*;
 pub use clipboard::ClipboardSelection;
@@ -12282,6 +12283,12 @@ impl CollaborationHub for Entity<Project> {
 }
 
 pub trait SemanticsProvider {
+    /// Custom providers may implement a different definition lookup. Only a
+    /// provider backed by this project can use its checked transport directly.
+    fn navigation_project(&self) -> Option<Entity<Project>> {
+        None
+    }
+
     fn hover(
         &self,
         buffer: &Entity<Buffer>,
@@ -12366,6 +12373,10 @@ pub trait SemanticsProvider {
 }
 
 impl SemanticsProvider for WeakEntity<Project> {
+    fn navigation_project(&self) -> Option<Entity<Project>> {
+        self.upgrade()
+    }
+
     fn hover(
         &self,
         buffer: &Entity<Buffer>,

@@ -10,8 +10,8 @@ use ui::{
 
 use crate::shape::Shape;
 use crate::{
-    ElementContainer, Picker, PickerDelegate, PickerEditorPosition, Presentation, Preview,
-    ToggleMultiSelect,
+    ElementContainer, Picker, PickerDelegate, PickerEditorPosition, PickerState, Presentation,
+    Preview, ToggleMultiSelect,
     head::Head,
     preview::Layout,
     render::window_controls::{Bottom, Left, LeftCorner, Middle, Right, RightCorner},
@@ -27,6 +27,16 @@ pub mod window_controls;
 
 impl<D: PickerDelegate> Render for Picker<D> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.state {
+            PickerState::Retired => return div(),
+            PickerState::Dismissed => {
+                self.state = PickerState::Active;
+                if self.pending_update_matches.is_none() {
+                    self.update_preview(window, cx);
+                }
+            }
+            PickerState::Active => {}
+        }
         self.finish_any_completed_resize(window, cx);
         // toggle between BelowForced and Right based on whether it'd clamp if
         // horizontal

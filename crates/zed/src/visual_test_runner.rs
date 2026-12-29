@@ -36,7 +36,8 @@
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
 //!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, compact, rust,
 //!   transfer, split-dark, split-light, symbols-dark, symbols-light, selection-dark,
-//!   selection-light, scope-dark, scope-light, structure-dark or structure-light directory.
+//!   selection-light, scope-dark, scope-light, structure-dark, structure-light,
+//!   navigation-dark or navigation-light directory.
 //!     Use activity/{light,dark,compact} with the packaged Code Quality runtime to exercise analysis.
 //!     Use dense or scaled for narrow toolbars, long result titles and keyboard overflow.
 //!   LUMA_SEARCH_VISUAL - Capture native search interactions in a light, dark or compact directory.
@@ -94,6 +95,10 @@ mod annotation_processing;
 mod git_workbench;
 
 #[cfg(target_os = "macos")]
+#[path = "visual_test_runner/navigation.rs"]
+mod navigation;
+
+#[cfg(target_os = "macos")]
 #[path = "visual_test_runner/project_views.rs"]
 mod project_views;
 
@@ -123,6 +128,7 @@ fn in_memory_workbench(output: &std::path::Path) -> bool {
         || symbol_selection::requested(output)
         || symbol_scope::requested(output)
         || project_views::requested(output)
+        || navigation::requested(output)
 }
 
 #[cfg(target_os = "macos")]
@@ -668,6 +674,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         }
         if project_views::requested(Path::new(&output)) {
             return project_views::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if navigation::requested(Path::new(&output)) {
+            return navigation::preview(Path::new(&output), app_state, &mut cx);
         }
         return run_tool_window_preview(&project_path, Path::new(&output), app_state, &mut cx);
     }
