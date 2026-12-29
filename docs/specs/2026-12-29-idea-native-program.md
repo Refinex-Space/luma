@@ -8,7 +8,7 @@
 
 - 从 IDEA 可执行的动作追到负责状态和数据的代码，再看上游测试。用同样的工程、光标位置、输入和故障复现 Luma 的差距。版本更新时复核原判断。
 - 对照 [IDEA 动作系统](https://plugins.jetbrains.com/docs/intellij/action-system.html)、[工程模型](https://plugins.jetbrains.com/docs/intellij/workspace-model.html)、[PSI](https://plugins.jetbrains.com/docs/intellij/psi.html)和[索引](https://plugins.jetbrains.com/docs/intellij/indexing-and-psi-stubs.html)，复用本仓 GPUI 焦点树、工作树、Rope、Tree-sitter、语言服务及调试适配器。以查询、编辑、运行和恢复的结果判定等效程度。
-- [Zed 的语言支持](https://zed.dev/docs/languages)、[调试](https://zed.dev/docs/debugger)和 [VS Code 语言功能接口](https://code.visualstudio.com/api/language-extensions/programmatic-language-features)提供另外两组参照。保留 Luma 的键位可配置性、Agent 工作流、原生响应和跨语言能力。声称领先须有相同环境、输入、有效结果和测量边界的直接对照。
+- 默认操作遵循 JetBrains IDE 在相应系统上的习惯。保留 Luma 的逐动作改键、Agent 工作流、原生响应和跨语言能力。声称领先须有相同环境、输入、有效结果和测量边界的直接对照。
 - Community 可核对的范围以该提交为准。商业功能只引用公开规范及能复现的行为，分别标出产品实测、服务采样、受控回放和模拟。持续纳入实际工作中发现的新缺口。
 
 ## 第一组　动作、键位和焦点
@@ -69,6 +69,31 @@
 | AC23 | 对照 `GitLogProvider`，多仓筛选能找到初始 150 条之后的唯一提交，延迟返回不覆盖新查询。单仓失败明确影响范围，记录重命名、部分暂存与验证版本的差异。只在临时仓库做写入测试。 |
 | AC24 | 框架导航串联请求、代码、配置、Bean、Mapper 与授权的表列缓存。存在多个匹配时选择，失效或断连时停止。保留返回路径，查找本身不发 SQL，不隐式启动服务。 |
 | AC25 | 以真实工程复测从入口到交付的全链路。固定小样例和大仓验证冷启动、首次输入、跳转、内存、并发取消和恢复。复测多窗口、长文本、键盘、缩放、图标与明暗主题。公开已核对范围、未覆盖能力和可重放证据，未通过项保持开放。 |
+
+## 增补目标　开箱即用的 JetBrains 操作方式
+
+首次启动直接进入项目工作台。开发者可以立即打开项目，用熟悉的动作进入代码、查找类和符号、改键、配置和运行。平台默认值由应用提供。去掉编辑器流派选择和从 VS Code、Cursor 导入设置的整个流程。现有用户的个人绑定、文档和工程内容留在原位。取消的预设不再参与动作解析，升级不重写用户配置文件。
+
+对照 IDEA 的 [工作区结构](https://www.jetbrains.com/help/idea/guided-tour-around-the-user-interface.html)、[快捷键](https://www.jetbrains.com/help/idea/mastering-keyboard-shortcuts.html)、[逐动作改键](https://www.jetbrains.com/help/idea/configuring-keyboard-and-mouse-shortcuts.html)和[设置界面](https://www.jetbrains.com/help/idea/settings-preferences-dialog.html)。只提供一套平台默认方案是 Luma 的产品决定。首个进入点、交互提示和实际执行结果必须一致。
+
+| 编号 | 当前反例与交付判据 |
+| --- | --- |
+| AC26 | 冷启动、再次打开欢迎页、恢复旧入门标签和空工作区都能直接打开项目。区分无记录、加载中、有记录、已移走和失败重试。能用键盘操作并从项目进入设置。去掉基础键位选择与外部编辑器设置导入的控件、注册、后台处理和旧提示。核对命令搜索、旧动作、主题、窄窗与首次打开时传入路径。 |
+| AC27 | 对照平台默认 XML、系统差异与实际 GPUI 分派。新装、旧预设、重载与恢复默认值都按对应平台的 JetBrains 操作。检查双 Shift、动作、类、文件、符号、最近文件、跳转和返回、用法、意图、补全、参数、格式化、重命名、重构、运行调试、断点、步进、工具窗口和设置。菜单、帮助、按键搜索及文档沿用同一默认值。保留个人改键、禁用、取消、撤销、显式输入模式和非英文布局。 |
+| AC28 | 设置从分类、搜索、定位、修改、失败恢复到重置都走原生控件。检查工作区和个人范围、键盘焦点、深浅色及窄窗。删除旧方案选择、迁移文案与未使用的预设资源。消除隐式导入第三方编辑器的运行调试和任务配置，原文件不改动。标准语言服务、调试协议、真实工具链及 Luma 自有任务保持可用。 |
+
+## 增补目标　Java 和 Spring 的日常开发
+
+以新用户打开真实 Maven 与 Gradle 工程为起点。普通配置的成功路径、错误定位与修复都能在原生面板完成，无需手写设置或参数数组。检查[项目与模块 SDK](https://www.jetbrains.com/help/idea/sdk.html)、[Java 应用配置](https://www.jetbrains.com/help/idea/run-debug-configuration-java-application.html)、[断点](https://www.jetbrains.com/help/idea/using-breakpoints.html)、[指定调用步入](https://www.jetbrains.com/help/idea/stepping-through-the-program.html)、[Spring Boot](https://www.jetbrains.com/help/idea/spring-boot.html)和[启动配置](https://www.jetbrains.com/help/idea/run-debug-configuration-spring-boot.html)。Spring 商业功能以公开行为和真实应用结果为依据。
+
+| 编号 | 当前反例与交付判据 |
+| --- | --- |
+| AC29 | 导入时发现本地 JDK 和构建工具，显示工程与模块的选择依据、覆盖关系及实际运行时。无可用版本、多个候选、无 Wrapper、路径失效、受限或导入失败时能定位到对应设置，修复后只重载受影响的根。验证源码、依赖、同名类型的跳转及返回。 |
+| AC30 | 从 Spring Boot 主类、运行配置和服务工具窗口选中同一模块。普通运行、调试、停止与重启使用正确的 JDK、类路径、工作目录、参数和活动配置。支持键盘编辑、校验、取消、保存和重开。临时重建索引保留草稿，项目变化或撤权后禁止旧草稿误启动。缺少框架工具时说明仍可用的能力并提供修复入口。 |
+
+在 AC19–22 和 AC24 中，以真实 Java 开发任务为主要验收路径。验证编辑和运行配置、启动前编译、断点命中、变量与求值、逐语句和指定调用步入、异常恢复、参数化失败测试重跑、Bean 选择、配置键来源、请求映射及返回。AC25 从空用户目录打开项目贯穿复验。核对手写配置次数、人工选择次数、正确目标、可用时间和恢复成功率。缺少工具链时单列未验证路径。
+
+执行顺序保留 AC01–15 的验证与提交，随后完成 AC26–28，再进入 AC16–18、AC29、AC19、AC30、AC20–24，最后以 AC25 复验。扩展任务保留独立提交和反例。
 
 ## 验收与权限
 
