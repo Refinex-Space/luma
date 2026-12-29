@@ -67,6 +67,14 @@ pub enum JavaRootKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JavaSourceImpact {
+    Affected,
+    Independent,
+    /// An incomplete graph or ambiguous ownership cannot rule out a dependent.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JavaOrigin {
     Jdt,
     Build,
@@ -281,13 +289,24 @@ impl JavaProjectSnapshot {
             .map(|(path, origin)| (path.as_path(), *origin))
     }
 
-    /// Restricts background inspection work to consumers of the changed APIs.
-    /// A partial graph cannot justify excluding any other open source in the tree.
+    /// A partial graph cannot justify excluding another source in the tree.
     pub fn affected_java_sources<'a>(
         &self,
         changed: &BTreeSet<PathBuf>,
         open: impl Iterator<Item = &'a PathBuf>,
     ) -> BTreeSet<PathBuf> {
+        let impact = self.java_source_impact(changed);
+        open.filter(|path| impact(path) != JavaSourceImpact::Independent)
+            .cloned()
+            .collect()
+    }
+
+    /// Compute the reverse closure once so discovery can stream the worktree
+    /// without materializing all its absolute paths before applying a file limit.
+    pub fn java_source_impact<'a>(
+        &'a self,
+        changed: &'a BTreeSet<PathBuf>,
+    ) -> impl Fn(&Path) -> JavaSourceImpact + 'a {
         let mut production = BTreeSet::new();
         let mut tests = BTreeSet::new();
         let mut unknown = !self.unresolved.is_empty();
@@ -305,22 +324,24 @@ impl JavaProjectSnapshot {
         }
         let consumers = self.graph.affected(&production);
         let test_consumers = self.graph.affected(&tests);
-        open.filter(|path| {
-            if !path.starts_with(self.root.as_ref()) || changed.contains(*path) {
-                return false;
+        move |path| {
+            if !path.starts_with(self.root.as_ref()) || changed.contains(path) {
+                return JavaSourceImpact::Independent;
             }
             match self.source_ownership(path) {
-                Some((_, Some(root))) if root.generated.is_some() => false,
-                Some((module, Some(root))) => {
-                    unknown
-                        || consumers.contains(&module.directory)
+                Some((_, Some(root))) if root.generated.is_some() => JavaSourceImpact::Independent,
+                Some((module, Some(root))) if !unknown => {
+                    if consumers.contains(&module.directory)
                         || (root.test && test_consumers.contains(&module.directory))
+                    {
+                        JavaSourceImpact::Affected
+                    } else {
+                        JavaSourceImpact::Independent
+                    }
                 }
-                _ => true,
+                _ => JavaSourceImpact::Unknown,
             }
-        })
-        .cloned()
-        .collect()
+        }
     }
 
     pub fn graph(&self) -> &JavaDependencyGraph {

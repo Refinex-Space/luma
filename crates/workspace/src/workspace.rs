@@ -5295,9 +5295,9 @@ impl Workspace {
         }
         let mut result_panel = None;
         let mut serialize = false;
+        let mut focus_center = false;
         for dock in self.all_docks() {
             if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
-                let mut focus_center = false;
                 let panel = dock.update(cx, |dock, cx| {
                     dock.activate_panel(panel_index, window, cx);
 
@@ -5313,17 +5313,21 @@ impl Workspace {
                     panel
                 });
 
-                if focus_center {
-                    self.active_pane
-                        .update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx))
-                }
-
                 result_panel = panel;
                 serialize = true;
                 break;
             }
         }
 
+        if focus_center {
+            // Waiting for the pane's FocusIn during draw loses a following
+            // edit command dispatched in the same frame.
+            if let Some(pane) = self.navigation_pane(window, cx) {
+                self.focus_navigation_pane(&pane, window, cx);
+            } else {
+                self.active_pane.focus_handle(cx).focus(window, cx);
+            }
+        }
         if serialize {
             self.serialize_workspace(window, cx);
         }

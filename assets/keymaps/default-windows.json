@@ -1677,7 +1677,7 @@
     },
   },
   {
-    "context": "Diagnostics",
+    "context": "Diagnostics || (Diagnostics > Editor && multibuffer)",
     "use_key_equivalents": true,
     "bindings": {
       "ctrl-r": "diagnostics::ToggleDiagnosticsRefresh",

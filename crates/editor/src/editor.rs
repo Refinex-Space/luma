@@ -83,7 +83,7 @@ pub mod semantic_results;
 
 pub(crate) use actions::*;
 pub use clipboard::ClipboardSelection;
-pub use code_actions::CodeActionProvider;
+pub use code_actions::{CodeActionProvider, PresentedCodeActionError};
 use collections::TypeIdHashMap;
 pub use completions::CompletionProvider;
 #[cfg(test)]

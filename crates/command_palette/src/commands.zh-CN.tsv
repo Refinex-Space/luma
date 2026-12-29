@@ -141,8 +141,11 @@ AllowAlways	始终允许
 AllowOnce	允许一次
 AlternateFile	切换关联文件
 Amend	修补提交
+AnalyzeAffectedJavaFiles	分析受影响的 Java 文件
+AnalyzeChangedFiles	分析改动行
 AnalyzeCurrentFile	分析当前文件
 AnalyzeOpenFiles	分析已打开的文件
+AnalyzeVisibleRange	分析可见区域
 AnalyzeWorkspace	分析工作区
 ApplyAllDiffHunks	应用所有差异块
 ApplyCurrentStash	应用当前储藏

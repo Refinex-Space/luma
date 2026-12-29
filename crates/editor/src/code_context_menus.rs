@@ -2355,7 +2355,7 @@ impl CodeActionsMenu {
                                     window,
                                     cx,
                                 ) {
-                                    editor.detach_and_notify_err(task, window, cx);
+                                    editor.detach_code_action(task, window, cx);
                                 }
                             }))
                     })

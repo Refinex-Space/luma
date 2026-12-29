@@ -35,6 +35,790 @@ fn init_logger() {
     zlog::init_test();
 }
 
+async fn diagnostic_status_context(cx: &mut TestAppContext) -> EditorLspTestContext {
+    init_test(cx);
+    let mut cx = EditorLspTestContext::new_rust(Default::default(), cx).await;
+    cx.set_state("fn ˇmain() {}");
+    cx.simulate_accessibility_activation();
+    let workspace = cx.workspace.clone();
+    workspace.update_in(&mut cx.cx.cx, |workspace, window, cx| {
+        let toolbar = cx.new(|_| ToolbarControls::new());
+        workspace
+            .active_pane()
+            .read(cx)
+            .toolbar()
+            .clone()
+            .update(cx, |bar, cx| {
+                bar.add_item(toolbar, window, cx);
+            });
+        let indicator = cx.new(|cx| items::DiagnosticIndicator::new(workspace, cx));
+        workspace.status_bar().update(cx, |bar, cx| {
+            bar.add_right_item(indicator, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx
+}
+
+fn publish_diagnostic_status(
+    cx: &mut EditorLspTestContext,
+    severity: Option<lsp::DiagnosticSeverity>,
+) {
+    publish_report(
+        cx,
+        severity.map(|severity| lsp::Diagnostic {
+            severity: Some(severity),
+            message: lsp::DiagnosticMessage::from("reported finding"),
+            ..Default::default()
+        }),
+    );
+}
+
+fn publish_report(cx: &mut EditorLspTestContext, diagnostic: Option<lsp::Diagnostic>) {
+    let server_id = cx.lsp.server.server_id();
+    let uri = cx.buffer_lsp_url.clone();
+    let diagnostics = diagnostic
+        .into_iter()
+        .map(|mut diagnostic| {
+            diagnostic.range = lsp::Range::new(lsp::Position::new(0, 3), lsp::Position::new(0, 7));
+            diagnostic
+        })
+        .collect();
+    cx.update_editor(|editor, _, cx| {
+        let store = editor.project().expect("project").read(cx).lsp_store();
+        store.update(cx, |store, cx| {
+            store
+                .update_diagnostics(
+                    server_id,
+                    lsp::PublishDiagnosticsParams {
+                        uri,
+                        version: None,
+                        diagnostics,
+                    },
+                    None,
+                    DiagnosticSourceKind::Pushed,
+                    &[],
+                    cx,
+                )
+                .expect("publish diagnostics")
+        })
+    });
+    cx.run_until_parked();
+}
+
+fn assert_diagnostic_block(editor: &Entity<Editor>, cx: &mut VisualTestContext) {
+    // The accessibility tree is built by the real window. Drawing an isolated
+    // editor a second time would bypass the root of that tree.
+    editor.update_in(cx, |editor, window, cx| {
+        let snapshot = editor.snapshot(window, cx);
+        assert!(editor.display_text(cx).contains("fn main() {}"));
+        assert_eq!(
+            snapshot
+                .blocks_in_range(DisplayRow(0)..DisplayRow(snapshot.max_point().row().0 + 1))
+                .filter(|(_, block)| matches!(block, editor::display_map::Block::Custom(_)))
+                .count(),
+            1
+        );
+        assert!(
+            snapshot
+                .buffer_snapshot()
+                .diagnostics_in_range::<MultiBufferOffset>(
+                    MultiBufferOffset(0)..snapshot.buffer_snapshot().len()
+                )
+                .any(|entry| entry.diagnostic.message.as_str() == "reported finding")
+        );
+    });
+}
+
+fn diagnostic_labels(cx: &mut VisualTestContext) -> Vec<String> {
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.update(|window, _| {
+        let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+        let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+        tree["nodes"]
+            .as_object()
+            .expect("nodes")
+            .values()
+            .filter_map(|node| node["aria"]["label"].as_str().map(str::to_string))
+            .collect()
+    })
+}
+
+fn assert_diagnostic_labels(cx: &mut VisualTestContext, expected: &[&str]) {
+    let labels = diagnostic_labels(cx);
+    for expected in expected {
+        assert!(
+            labels.iter().any(|label| label == expected),
+            "{expected} missing in {labels:?}"
+        );
+    }
+}
+
+fn diagnostic_editor(cx: &EditorLspTestContext) -> Entity<Editor> {
+    cx.read(|app| {
+        let editor = cx
+            .workspace
+            .read(app)
+            .active_item_as::<Editor>(app)
+            .expect("excerpt editor");
+        assert_ne!(editor.entity_id(), cx.editor.entity_id());
+        editor
+    })
+}
+
+fn click_show_warnings(cx: &mut VisualTestContext) {
+    let show = test_layout::bounds(cx, "diagnostics-show-warnings");
+    cx.simulate_click(show.center(), gpui::Modifiers::none());
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+}
+
+#[gpui::test]
+async fn project_diagnostics_empty_is_not_workspace_success(cx: &mut TestAppContext) {
+    let mut cx = diagnostic_status_context(cx).await;
+    cx.dispatch_action(Deploy);
+    cx.simulate_resize(gpui::size(px(440.), px(460.)));
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_diagnostic_labels(&mut cx, &[ui::t("No diagnostic reports available")]);
+    cx.read(|app| {
+        let project = cx.workspace.read(app).project().read(app);
+        let status = DiagnosticStatus::project(
+            project,
+            published_summary(project, app),
+            true,
+            &ExcerptRefresh::Idle,
+            app,
+        );
+        assert!(matches!(
+            status.icon,
+            Some((IconName::Circle, Color::Muted))
+        ));
+    });
+    assert!(
+        cx.debug_bounds("ICON-Check").is_none(),
+        "no report must not produce a success checkmark"
+    );
+    publish_diagnostic_status(&mut cx, Some(lsp::DiagnosticSeverity::HINT));
+    cx.dispatch_action(ToggleDiagnosticsRefresh);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_diagnostic_labels(&mut cx, &[ui::t("No errors or warnings reported")]);
+    assert!(
+        !diagnostic_labels(&mut cx)
+            .iter()
+            .any(|label| label.contains(ui::t("No diagnostic reports available"))),
+        "project tab and indicator must agree about retained reports"
+    );
+    assert!(
+        !diagnostic_labels(&mut cx)
+            .iter()
+            .any(|label| label.contains(ui::t("No problems in workspace")))
+    );
+}
+
+#[gpui::test]
+async fn diagnostic_indicator_distinguishes_absence_and_checking(cx: &mut TestAppContext) {
+    let mut cx = diagnostic_status_context(cx).await;
+    let assert_indicator = |cx: &mut VisualTestContext, message: &str| {
+        let labels = diagnostic_labels(cx);
+        let title = ui::t("Project Diagnostics");
+        let expected = format!("{title} · {message}");
+        assert!(
+            labels.iter().any(|label| label.starts_with(&expected)),
+            "{labels:?}"
+        );
+        assert!(
+            !labels
+                .iter()
+                .any(|label| label == "Project diagnostics: no problems")
+        );
+    };
+    assert_indicator(&mut cx, ui::t("No diagnostic reports available"));
+    let server_id = cx.lsp.server.server_id();
+    let store =
+        cx.update_editor(|editor, _, cx| editor.project().expect("project").read(cx).lsp_store());
+    store.update(&mut cx.cx.cx, |store, cx| {
+        store.disk_based_diagnostics_started(server_id, cx)
+    });
+    assert_indicator(&mut cx, ui::t("Checking for problems…"));
+    store.update(&mut cx.cx.cx, |store, cx| {
+        store.disk_based_diagnostics_finished(server_id, cx)
+    });
+    assert_indicator(&mut cx, ui::t("No diagnostic reports available"));
+    publish_diagnostic_status(&mut cx, Some(lsp::DiagnosticSeverity::ERROR));
+    let labels = diagnostic_labels(&mut cx);
+    assert!(
+        !labels
+            .iter()
+            .any(|label| label.contains(ui::t("No errors or warnings reported"))),
+        "{labels:?}"
+    );
+    cx.executor()
+        .advance_clock(DIAGNOSTICS_SUMMARY_UPDATE_DEBOUNCE);
+    assert_indicator(&mut cx, ui::t("Latest published diagnostics"));
+}
+
+#[gpui::test(iterations = 5)]
+async fn diagnostic_indicator_drops_a_message_cleared_before_debounce(cx: &mut TestAppContext) {
+    let mut cx = diagnostic_status_context(cx).await;
+    publish_diagnostic_status(&mut cx, Some(lsp::DiagnosticSeverity::WARNING));
+    publish_diagnostic_status(&mut cx, None);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    let labels = diagnostic_labels(&mut cx);
+    assert!(
+        !labels.iter().any(|label| label == "reported finding"),
+        "{labels:?}"
+    );
+}
+
+#[gpui::test]
+async fn buffer_diagnostics_hidden_warnings_can_be_restored(cx: &mut TestAppContext) {
+    let mut cx = diagnostic_status_context(cx).await;
+    cx.update(|_, cx| cx.set_global(IncludeWarnings(false)));
+    publish_diagnostic_status(&mut cx, Some(lsp::DiagnosticSeverity::WARNING));
+    cx.dispatch_action(buffer_diagnostics::DeployCurrentFile);
+    cx.simulate_resize(gpui::size(px(440.), px(460.)));
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    let diagnostics = cx.read(|app| {
+        cx.workspace
+            .read(app)
+            .active_item_as::<BufferDiagnosticsEditor>(app)
+            .expect("file diagnostics")
+    });
+    cx.update(|window, cx| {
+        assert!(diagnostics.focus_handle(cx).contains_focused(window, cx));
+        assert!(!diagnostics.read(cx).include_warnings);
+        assert_eq!(diagnostics.read(cx).summary().warning_count, 1);
+    });
+    let hidden = [
+        ui::t("Show 1 warning"),
+        ui::t("No errors reported. Warnings hidden."),
+        ui::t("Include Warnings"),
+    ];
+    assert_diagnostic_labels(&mut cx, &hidden);
+    assert!(
+        !diagnostic_labels(&mut cx)
+            .iter()
+            .any(|label| label == "reported finding"),
+        "a hidden warning must not leak from the previous editor into the status bar"
+    );
+    cx.dispatch_action(ToggleWarnings);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    cx.run_until_parked();
+    let editor = diagnostic_editor(&cx);
+    assert_diagnostic_block(&editor, &mut cx);
+    cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+    cx.dispatch_action(ToggleWarnings);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_diagnostic_labels(&mut cx, &hidden);
+    cx.update(|window, cx| assert!(diagnostics.focus_handle(cx).is_focused(window)));
+    click_show_warnings(&mut cx);
+    assert_diagnostic_block(&editor, &mut cx);
+}
+
+#[gpui::test]
+async fn project_diagnostics_hidden_warning_recovery_preserves_unsaved_text(
+    cx: &mut TestAppContext,
+) {
+    let mut cx = diagnostic_status_context(cx).await;
+    cx.update(|_, cx| cx.set_global(IncludeWarnings(true)));
+    publish_diagnostic_status(&mut cx, Some(lsp::DiagnosticSeverity::WARNING));
+    cx.dispatch_action(Deploy);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    let editor = diagnostic_editor(&cx);
+    assert_diagnostic_block(&editor, &mut cx);
+    cx.dispatch_action(ToggleWarnings);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_diagnostic_labels(
+        &mut cx,
+        &[
+            ui::t("Show 1 warning"),
+            ui::t("No errors reported. Warnings hidden."),
+        ],
+    );
+    click_show_warnings(&mut cx);
+    assert_diagnostic_block(&editor, &mut cx);
+    assert_eq!(cx.buffer_text(), "fn main() {}");
+}
+
+#[gpui::test(iterations = 5)]
+async fn project_diagnostics_refresh_cancel_and_retry_keep_reports(cx: &mut TestAppContext) {
+    let mut cx = diagnostic_status_context(cx).await;
+    publish_diagnostic_status(&mut cx, Some(lsp::DiagnosticSeverity::ERROR));
+    cx.dispatch_action(Deploy);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    let editor = diagnostic_editor(&cx);
+    assert_diagnostic_block(&editor, &mut cx);
+    cx.dispatch_action(ToggleDiagnosticsRefresh);
+    assert_diagnostic_labels(&mut cx, &[ui::t("Stop Diagnostics Update")]);
+    assert!(
+        diagnostic_labels(&mut cx)
+            .iter()
+            .any(|label| label.contains(ui::t("Refreshing diagnostics…")))
+    );
+    assert_diagnostic_block(&editor, &mut cx);
+    cx.dispatch_action(ToggleDiagnosticsRefresh);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert!(
+        diagnostic_labels(&mut cx)
+            .iter()
+            .any(|label| label.contains(ui::t("Diagnostics refresh stopped")))
+    );
+    cx.dispatch_action(ToggleDiagnosticsRefresh);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert!(
+        !diagnostic_labels(&mut cx)
+            .iter()
+            .any(|label| label.contains(ui::t("Diagnostics refresh stopped")))
+    );
+    assert_diagnostic_block(&editor, &mut cx);
+}
+
+#[gpui::test]
+async fn buffer_diagnostics_observes_empty_report_and_server_shutdown(cx: &mut TestAppContext) {
+    let mut cx = diagnostic_status_context(cx).await;
+    cx.dispatch_action(buffer_diagnostics::DeployCurrentFile);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    publish_diagnostic_status(&mut cx, None);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_diagnostic_labels(&mut cx, &[ui::t("No errors or warnings reported")]);
+    let store =
+        cx.update_editor(|editor, _, cx| editor.project().expect("project").read(cx).lsp_store());
+    let server_id = cx.lsp.server.server_id();
+    store.update(&mut cx.cx.cx, |store, cx| {
+        store.disk_based_diagnostics_started(server_id, cx)
+    });
+    assert_diagnostic_labels(
+        &mut cx,
+        &[
+            ui::t("Checking for problems…"),
+            ui::t("Refresh Diagnostics"),
+        ],
+    );
+    assert!(
+        !diagnostic_labels(&mut cx)
+            .iter()
+            .any(|label| label == ui::t("Stop Diagnostics Update"))
+    );
+    store.update(&mut cx.cx.cx, |store, cx| {
+        store.stop_all_language_servers(cx)
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_diagnostic_labels(&mut cx, &[ui::t("No diagnostic reports available")]);
+}
+
+#[gpui::test]
+async fn buffer_diagnostics_receives_first_report_while_focused(cx: &mut TestAppContext) {
+    let mut cx = diagnostic_status_context(cx).await;
+    cx.update(|_, cx| cx.set_global(IncludeWarnings(true)));
+    cx.dispatch_action(buffer_diagnostics::DeployCurrentFile);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    publish_diagnostic_status(&mut cx, Some(lsp::DiagnosticSeverity::ERROR));
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    let editor = diagnostic_editor(&cx);
+    assert_diagnostic_block(&editor, &mut cx);
+    publish_diagnostic_status(&mut cx, None);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_diagnostic_labels(&mut cx, &[ui::t("No errors or warnings reported")]);
+    assert!(cx.read(|app| editor.read(app).is_empty(app)));
+}
+
+#[gpui::test(iterations = 5)]
+async fn buffer_diagnostics_stop_during_filter_does_not_retain_stale_blocks(
+    cx: &mut TestAppContext,
+) {
+    let mut cx = diagnostic_status_context(cx).await;
+    cx.update(|_, cx| cx.set_global(IncludeWarnings(true)));
+    publish_diagnostic_status(&mut cx, Some(lsp::DiagnosticSeverity::WARNING));
+    cx.dispatch_action(buffer_diagnostics::DeployCurrentFile);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    let editor = diagnostic_editor(&cx);
+    assert_diagnostic_block(&editor, &mut cx);
+    cx.dispatch_action(ToggleWarnings);
+    cx.dispatch_action(ToggleDiagnosticsRefresh);
+    assert!(
+        diagnostic_labels(&mut cx)
+            .iter()
+            .any(|label| label.contains(ui::t("Diagnostics refresh stopped")))
+    );
+    publish_diagnostic_status(&mut cx, None);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert!(
+        cx.read(|app| editor.read(app).is_empty(app)),
+        "old warning must be removed even when the filter refresh was cancelled"
+    );
+}
+
+#[gpui::test]
+async fn buffer_diagnostics_unrelated_server_does_not_resume_refresh(cx: &mut TestAppContext) {
+    let mut cx = diagnostic_status_context(cx).await;
+    cx.dispatch_action(buffer_diagnostics::DeployCurrentFile);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    cx.dispatch_action(ToggleDiagnosticsRefresh);
+    cx.dispatch_action(ToggleDiagnosticsRefresh);
+    let store =
+        cx.update_editor(|editor, _, cx| editor.project().expect("project").read(cx).lsp_store());
+    store.update(&mut cx.cx.cx, |store, cx| {
+        store.disk_based_diagnostics_started(LanguageServerId(11), cx);
+        store.disk_based_diagnostics_finished(LanguageServerId(11), cx);
+    });
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_diagnostic_labels(&mut cx, &[ui::t("Diagnostics refresh stopped")]);
+}
+
+#[gpui::test]
+async fn buffer_diagnostics_file_link_returns_to_source_with_enter(cx: &mut TestAppContext) {
+    let mut cx = diagnostic_status_context(cx).await;
+    cx.dispatch_action(buffer_diagnostics::DeployCurrentFile);
+    cx.simulate_resize(gpui::size(px(340.), px(440.)));
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_diagnostic_labels(&mut cx, &[ui::t("No diagnostic reports available")]);
+    cx.update(|window, cx| window.focus_next(cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").expect("enter"),
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|app| cx.workspace.read(app).active_item_as::<Editor>(app)),
+        Some(cx.editor.clone())
+    );
+}
+
+#[gpui::test]
+async fn buffer_diagnostics_warning_button_returns_focus_to_editor(cx: &mut TestAppContext) {
+    let mut cx = diagnostic_status_context(cx).await;
+    cx.update(|_, cx| cx.set_global(IncludeWarnings(false)));
+    publish_diagnostic_status(&mut cx, Some(lsp::DiagnosticSeverity::WARNING));
+    cx.dispatch_action(buffer_diagnostics::DeployCurrentFile);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_diagnostic_labels(&mut cx, &[ui::t("Show 1 warning")]);
+    let editor = diagnostic_editor(&cx);
+    cx.update(|window, cx| {
+        window.focus_next(cx);
+        window.focus_next(cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").expect("enter"),
+    });
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_diagnostic_block(&editor, &mut cx);
+    cx.update(|window, cx| {
+        assert!(
+            editor.focus_handle(cx).is_focused(window),
+            "the recovery button disappeared and should return keyboard focus to the result"
+        )
+    });
+}
+
+#[gpui::test]
+async fn buffer_diagnostics_retry_when_source_becomes_available(cx: &mut TestAppContext) {
+    let mut cx = diagnostic_status_context(cx).await;
+    let workspace = cx.workspace.clone();
+    let project = cx.read(|app| workspace.read(app).project().clone());
+    let source_path =
+        cx.update_editor(|editor, _, cx| editor.active_project_path(cx).expect("source file"));
+    let path = ProjectPath {
+        worktree_id: source_path.worktree_id,
+        path: rel_path("dir/later.rs").into(),
+    };
+    workspace.update_in(&mut cx.cx.cx, |workspace, window, cx| {
+        let view = cx.new(|cx| {
+            BufferDiagnosticsEditor::new(path.clone(), project.clone(), None, true, window, cx)
+        });
+        workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
+    });
+    assert_diagnostic_labels(
+        &mut cx,
+        &[
+            ui::t("Some diagnostics could not be displayed"),
+            ui::t("Refresh Diagnostics"),
+        ],
+    );
+    let source = project
+        .update(&mut cx.cx.cx, |project, cx| project.open_buffer(path, cx))
+        .await
+        .expect("open file");
+    cx.dispatch_action(ToggleDiagnosticsRefresh);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_diagnostic_labels(&mut cx, &[ui::t("No diagnostic reports available")]);
+    assert!(cx.read(|app| source.read(app).file().is_some()));
+}
+
+#[gpui::test]
+async fn buffer_diagnostics_pending_report_applies_on_manual_refresh(cx: &mut TestAppContext) {
+    let mut cx = diagnostic_status_context(cx).await;
+    cx.update(|_, cx| cx.set_global(IncludeWarnings(true)));
+    publish_diagnostic_status(&mut cx, Some(lsp::DiagnosticSeverity::ERROR));
+    cx.dispatch_action(buffer_diagnostics::DeployCurrentFile);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    let editor = diagnostic_editor(&cx);
+    let view = cx.read(|app| {
+        cx.workspace
+            .read(app)
+            .active_item_as::<BufferDiagnosticsEditor>(app)
+            .expect("file diagnostics")
+    });
+    let severity = |cx: &EditorLspTestContext| {
+        cx.read(|app| {
+            view.read(app)
+                .diagnostics
+                .first()
+                .map(|item| item.diagnostic.severity)
+        })
+    };
+    publish_diagnostic_status(&mut cx, Some(lsp::DiagnosticSeverity::WARNING));
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_eq!(severity(&cx), Some(lsp::DiagnosticSeverity::ERROR));
+    cx.dispatch_action(ToggleDiagnosticsRefresh);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_eq!(severity(&cx), Some(lsp::DiagnosticSeverity::WARNING));
+    cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+}
+
+async fn check_diagnostic_report_wraps(cx: &mut TestAppContext, project: bool) {
+    let mut cx = diagnostic_status_context(cx).await;
+    cx.update(|_, cx| cx.set_global(IncludeWarnings(true)));
+    // The scrollable source can be much wider than the visible pane.
+    cx.set_state(&format!("fn ˇmain() {{}} // {}\n", "x".repeat(210)));
+    let report = |message: &'static str| {
+        Some(lsp::Diagnostic {
+            severity: Some(lsp::DiagnosticSeverity::WARNING),
+            message: lsp::DiagnosticMessage::from(message),
+            source: Some("Analyzer".into()),
+            code: Some(lsp::NumberOrString::String("python:S5795".into())),
+            ..Default::default()
+        })
+    };
+    let cases = [
+        (
+            "Replace this identity operator with an equality check to compare the values of the two objects.",
+            2,
+        ),
+        ("Replace this identity operator with an equality check.", 2),
+        ("Use equality to compare values.", 1),
+    ];
+    if project {
+        cx.dispatch_action(Deploy);
+    } else {
+        cx.dispatch_action(buffer_diagnostics::DeployCurrentFile);
+    }
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    let editor = diagnostic_editor(&cx);
+    let measure = |cx: &mut EditorLspTestContext, width| {
+        cx.simulate_resize(gpui::size(px(width), px(720.)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let (viewport, height) = editor.update_in(&mut cx.cx.cx, |editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let block = snapshot
+                .blocks_in_range(DisplayRow(0)..DisplayRow(snapshot.max_point().row().0 + 1))
+                .find_map(|(_, block)| match block {
+                    editor::display_map::Block::Custom(block) => block.height,
+                    _ => None,
+                })
+                .expect("diagnostic block");
+            (*editor.last_bounds().expect("editor bounds"), block)
+        });
+        let copy = test_layout::bounds(cx, "copy-diagnostic");
+        assert!(
+            copy.right() <= viewport.right(),
+            "copy button {copy:?} outside {viewport:?} at {width}"
+        );
+        height
+    };
+    // Even a wide viewport retains the diagnostic renderer's 120 em cap.
+    for (message, wide_rows) in cases {
+        publish_report(&mut cx, report(message));
+        if !project && !cx.read(|app| editor.read(app).is_empty(app)) {
+            cx.dispatch_action(ToggleDiagnosticsRefresh);
+        }
+        cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+        let narrow = measure(&mut cx, 520.);
+        let wide = measure(&mut cx, 1800.);
+        assert!(narrow > wide, "narrow={narrow}, wide={wide} for {message}");
+        assert_eq!(wide, wide_rows, "wide rows for {message}");
+        assert_eq!(measure(&mut cx, 520.), narrow);
+    }
+}
+
+#[gpui::test]
+async fn project_diagnostics_wrap_long_report_on_resize(cx: &mut TestAppContext) {
+    check_diagnostic_report_wraps(cx, true).await;
+}
+
+#[gpui::test]
+async fn buffer_diagnostics_wrap_long_report_on_resize(cx: &mut TestAppContext) {
+    check_diagnostic_report_wraps(cx, false).await;
+}
+
+#[gpui::test]
+async fn buffer_diagnostics_wrap_long_file_name_for_single_file_worktree(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let name = "单个文件-availability-with-a-long-name-in-a-narrow-window.rs";
+    fs.insert_tree(path!("/root"), json!({(name): "fn main() {}"}))
+        .await;
+    let path = Path::new(path!("/root")).join(name);
+    let project = Project::test(fs, [path.as_path()], cx).await;
+    let root = project.read_with(cx, |project, cx| {
+        ProjectPath::root_path(
+            project
+                .worktrees(cx)
+                .next()
+                .expect("worktree")
+                .read(cx)
+                .id(),
+        )
+    });
+    let buffer = project
+        .update(cx, |project, cx| project.open_buffer(root.clone(), cx))
+        .await
+        .expect("file");
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        BufferDiagnosticsEditor::new(root, project, Some(buffer), true, window, cx)
+    });
+    cx.simulate_accessibility_activation();
+    cx.simulate_resize(gpui::size(px(320.), px(480.)));
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_diagnostic_labels(cx, &[name]);
+    assert!(cx.read(|app| {
+        view.read(app)
+            .tab_tooltip_text(app)
+            .is_some_and(|title| title.contains(name))
+    }));
+}
+
+#[gpui::test]
+async fn diagnostic_indicator_long_message_keeps_full_accessible_name(cx: &mut TestAppContext) {
+    let mut cx = diagnostic_status_context(cx).await;
+    cx.simulate_resize(gpui::size(px(520.), px(720.)));
+    cx.run_until_parked();
+    let message = "Move this trailing comment on the previous empty line.\nKeep this second line available in the tooltip.";
+    publish_report(
+        &mut cx,
+        Some(lsp::Diagnostic {
+            severity: Some(lsp::DiagnosticSeverity::WARNING),
+            message: lsp::DiagnosticMessage::from(message),
+            ..Default::default()
+        }),
+    );
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_diagnostic_labels(&mut cx, &[message]);
+    let indicator = test_layout::bounds(&mut cx, "status-project-diagnostics");
+    let preview = test_layout::bounds(&mut cx, "status-diagnostic-message");
+    assert!(
+        preview.size.width > px(100.) && preview.right() <= indicator.right(),
+        "{preview:?} in {indicator:?}"
+    );
+}
+
+#[gpui::test]
+async fn diagnostics_refresh_shortcut_wins_in_report_editors_only(cx: &mut TestAppContext) {
+    let mut cx = diagnostic_status_context(cx).await;
+    let source = cx.update(|window, _| window.context_stack());
+    cx.dispatch_action(buffer_diagnostics::DeployCurrentFile);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    cx.run_until_parked();
+    let empty = cx.update(|window, _| window.context_stack());
+    publish_diagnostic_status(&mut cx, Some(lsp::DiagnosticSeverity::ERROR));
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    cx.run_until_parked();
+    let file = cx.update(|window, _| window.context_stack());
+    let other_multibuffer = file
+        .iter()
+        .filter(|context| !context.contains("Diagnostics"))
+        .cloned()
+        .collect::<Vec<_>>();
+    cx.dispatch_action(Deploy);
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    cx.run_until_parked();
+    let project = cx.update(|window, _| window.context_stack());
+    let mut winners = Vec::new();
+    cx.update(|_, app| {
+        let refresh = gpui::Keystroke::parse("ctrl-r").expect("refresh");
+        for platform in ["macos", "windows", "linux"] {
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                &format!("keymaps/default-{platform}.json"),
+                app,
+            )
+            .expect("platform keymap");
+            let mut keymap = gpui::Keymap::new(bindings);
+            let resolve = |map: &gpui::Keymap, contexts: &[gpui::KeyContext]| {
+                map.bindings_for_input(std::slice::from_ref(&refresh), contexts)
+                    .0
+                    .first()
+                    .expect("Ctrl+R")
+                    .action()
+                    .name()
+                    .to_owned()
+            };
+            assert_eq!(
+                resolve(&keymap, &source),
+                "buffer_search::DeployReplace",
+                "{platform}"
+            );
+            assert_eq!(
+                resolve(&keymap, &other_multibuffer),
+                "buffer_search::DeployReplace",
+                "{platform}"
+            );
+            assert_eq!(
+                resolve(&keymap, &empty),
+                "diagnostics::ToggleDiagnosticsRefresh",
+                "{platform}"
+            );
+            for contexts in [&file, &project] {
+                winners.push((platform, resolve(&keymap, contexts)));
+            }
+            keymap.add_bindings([gpui::KeyBinding::new(
+                "ctrl-r",
+                ToggleWarnings,
+                Some("Editor && mode == full"),
+            )]);
+            assert_eq!(
+                resolve(&keymap, &file),
+                "diagnostics::ToggleWarnings",
+                "user binding on {platform}"
+            );
+        }
+    });
+    assert!(
+        winners
+            .iter()
+            .all(|(_, name)| name == "diagnostics::ToggleDiagnosticsRefresh"),
+        "{winners:?} for {file:?}, {project:?}"
+    );
+    cx.update(|_, app| {
+        let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+            settings::DEFAULT_KEYMAP_PATH,
+            app,
+        )
+        .expect("default keymap");
+        app.bind_keys(bindings);
+    });
+    cx.simulate_keystrokes("ctrl-r");
+    assert_diagnostic_labels(&mut cx, &[ui::t("Stop Diagnostics Update")]);
+    cx.simulate_keystrokes("ctrl-r");
+    assert!(
+        diagnostic_labels(&mut cx)
+            .iter()
+            .any(|label| label.contains(ui::t("Diagnostics refresh stopped")))
+    );
+    cx.simulate_keystrokes("ctrl-r");
+    cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE);
+    assert_diagnostic_labels(&mut cx, &[ui::t("Refresh Diagnostics")]);
+    assert!(
+        !diagnostic_labels(&mut cx)
+            .iter()
+            .any(|label| label.contains(ui::t("Diagnostics refresh stopped")))
+    );
+}
+
 #[gpui::test]
 async fn test_diagnostics(cx: &mut TestAppContext) {
     init_test(cx);

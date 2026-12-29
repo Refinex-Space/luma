@@ -172,7 +172,13 @@ impl QualityService {
             anyhow::bail!("{message}");
         }
         self.project.update(cx, |project, cx| {
-            project.java_quality_input(self.policy.user.clone(), self.policy.local.clone(), cx)
+            let local = self
+                .policy
+                .local
+                .iter()
+                .map(|(id, directory, options)| (*id, directory.clone(), options.config.clone()))
+                .collect();
+            project.java_quality_input(self.policy.user.config.clone(), local, cx)
         })
     }
 
@@ -331,7 +337,11 @@ impl QualityService {
         // A user rule toggle can reapply a previously requested review. Changes
         // to roots, report lists or visibility must never grant a new read.
         let mut previous = self.policy.clone();
-        previous.user.rules.clone_from(&policy.user.rules);
+        previous
+            .user
+            .config
+            .rules
+            .clone_from(&policy.user.config.rules);
         let reapply = self.review.active && self.review.batch.is_some() && previous == policy;
         let imported = std::mem::take(&mut self.review.imported);
         let scanned = self.review.scanned;
@@ -419,19 +429,40 @@ impl QualityService {
         self.review.status = ui::t("Reading local Java reports…").into();
         let cancel = Arc::new(AtomicBool::new(false));
         self.review.stop = cancel.clone();
+        let prepare = scan.then(|| self.prepare_discovery(&super::Scope::Workspace, None, cx));
         self.review.scan = Some(cx.spawn(async move |service, cx| {
             let task = cancel.clone();
-            let result = cx
-                .background_spawn(async move {
-                    input.run(
+            let result = async {
+                let (input, complete) = if let Some(prepare) = prepare {
+                    let complete = prepare.await?;
+                    let input = service.update(cx, |this, cx| {
+                        ensure!(
+                            !task.load(Ordering::Acquire)
+                                && Arc::ptr_eq(&task, &this.review.stop)
+                                && this.policy.current_roots(this.project.read(cx), cx),
+                            "{}",
+                            stale()
+                        );
+                        this.review_input(cx)
+                    })??;
+                    (input, complete)
+                } else {
+                    (input, true)
+                };
+                cx.background_spawn(async move {
+                    let mut batch = input.run(
                         previous.as_deref(),
                         &requested,
                         scan_sources,
                         scan_sources,
                         &task,
-                    )
+                    )?;
+                    batch.report.omitted += usize::from(!complete);
+                    anyhow::Ok(batch)
                 })
-                .await;
+                .await
+            }
+            .await;
             service
                 .update(cx, |this, cx| {
                     if cancel.load(Ordering::Acquire) || !Arc::ptr_eq(&cancel, &this.review.stop) {
@@ -469,9 +500,7 @@ impl QualityService {
                                 );
                                 if !files.is_empty() {
                                     this.review.awaiting_sonar = true;
-                                    let limit =
-                                        this.policy.user.max_files.unwrap_or(500).clamp(1, 5000)
-                                            as usize;
+                                    let limit = this.analysis_limit();
                                     this.enqueue(files, limit, false, cx);
                                 }
                             }

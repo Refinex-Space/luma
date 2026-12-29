@@ -1,5 +1,5 @@
 mod java;
-use super::{Issue, QualityService, Recheck, Scope, agent::Intent};
+use super::{Issue, QualityService, Recheck, Scope, agent::Intent, scope::Run};
 use editor::{Editor, EditorEvent};
 use gpui::{
     Action, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, ScrollStrategy,
@@ -33,6 +33,17 @@ pub(super) fn register(
     java::register(workspace);
     let panel = cx.new(|cx: &mut Context<QualityPanel>| {
         cx.observe(&service, |this, _, cx| {
+            let request = this.service.read(cx).run.as_ref().map(|run| run.id);
+            if this.request != request {
+                this.request = request;
+                this.view = if request.is_some() {
+                    ReportView::Latest
+                } else {
+                    ReportView::All
+                };
+                this.details = false;
+                this.collapsed.clear();
+            }
             if this.active && this.java.enabled {
                 this.refresh_java_view(cx);
             } else if this.active {
@@ -47,7 +58,8 @@ pub(super) fn register(
             focus: cx.focus_handle(),
             active: false,
             search: None,
-            current_only: false,
+            view: ReportView::All,
+            request: None,
             filters: Filters::default(),
             collapsed: BTreeSet::new(),
             results: Results::default(),
@@ -145,13 +157,51 @@ struct Row {
     stamp: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportView {
+    Latest,
+    All,
+    Current,
+}
+
+impl ReportView {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Latest => ui::t("Latest Inspection"),
+            Self::All => ui::t("Analyzed Files"),
+            Self::Current => ui::t("Current File"),
+        }
+    }
+
+    fn run(self, service: &QualityService) -> Option<&Run> {
+        service.run.as_ref().filter(|_| self == Self::Latest)
+    }
+
+    fn includes(self, service: &QualityService, path: &std::path::Path, stamp: u64) -> bool {
+        match self {
+            Self::Latest => service
+                .run
+                .as_ref()
+                .is_some_and(|run| run.includes(path, stamp)),
+            Self::Current => service.current.as_deref() == Some(path),
+            Self::All => true,
+        }
+    }
+
+    fn shows(self, service: &QualityService, path: &std::path::Path, issue: &Issue) -> bool {
+        self.run(service)
+            .is_none_or(|run| run.shows(path, issue.range))
+    }
+}
+
 struct QualityPanel {
     java: java::View,
     service: Entity<QualityService>,
     focus: FocusHandle,
     active: bool,
     search: Option<Entity<Editor>>,
-    current_only: bool,
+    view: ReportView,
+    request: Option<u64>,
     filters: Filters,
     collapsed: BTreeSet<PathBuf>,
     results: Results,
@@ -189,11 +239,10 @@ impl QualityPanel {
         let service = self.service.read(cx);
         let mut results = Results::default();
         for (path, file) in service.results.iter() {
-            if self.current_only && Some(path) != service.current.as_ref() {
+            if !self.view.includes(service, path, file.stamp) {
                 continue;
             }
             results.files += 1;
-            results.total += file.issues.len();
             let path_matches = !self.filters.query.is_empty()
                 && path
                     .to_string_lossy()
@@ -203,6 +252,10 @@ impl QualityPanel {
             let collapsed = self.collapsed.contains(path.as_ref());
             let before = results.visible;
             for (index, issue) in file.issues.iter().enumerate() {
+                if !self.view.shows(service, &path, issue) {
+                    continue;
+                }
+                results.total += 1;
                 if !self.filters.matches(issue, path_matches) {
                     continue;
                 }
@@ -289,19 +342,26 @@ impl QualityPanel {
         cx.notify();
     }
 
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.java.enabled {
+            self.java_key("escape", window, cx);
+        } else {
+            self.details = false;
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.modified() {
             return;
         }
         let key = event.keystroke.key.as_str();
-        if self.java.enabled {
+        if key == "escape" {
+            self.cancel(window, cx);
+        } else if self.java.enabled {
             self.java_key(key, window, cx);
             return;
-        }
-        if key == "escape" {
-            self.details = false;
-            window.focus(&self.focus, cx);
-            cx.notify();
         } else if !self.focus.is_focused(window) {
             return;
         } else if key == "/" {
@@ -374,13 +434,18 @@ impl QualityPanel {
                         );
                         let panel = panel.clone();
                         menu = menu.submenu(label, move |mut menu, _, cx| {
-                            let values = panel
-                                .read(cx)
-                                .service
-                                .read(cx)
+                            let current_panel = panel.read(cx);
+                            let service = current_panel.service.read(cx);
+                            let view = current_panel.view;
+                            let values = service
                                 .results
-                                .values()
-                                .flat_map(|file| &file.issues)
+                                .iter()
+                                .filter(|(path, file)| view.includes(service, path, file.stamp))
+                                .flat_map(|(path, file)| {
+                                    file.issues
+                                        .iter()
+                                        .filter(move |issue| view.shows(service, path, issue))
+                                })
                                 .map(|issue| filter.value(issue))
                                 .collect::<BTreeSet<_>>();
                             for value in std::iter::once(None).chain(values.into_iter().map(Some)) {
@@ -457,7 +522,18 @@ impl QualityPanel {
                     .tracked
                     .values()
                     .any(|(path, _)| available.config(path, cx).is_some());
+                let java_ready = current_ready
+                    && available.current.as_deref().and_then(super::language_for) == Some("java");
                 menu.item(
+                    ui::ContextMenuEntry::for_action(
+                        Scope::Visible.label(),
+                        Box::new(super::AnalyzeVisibleRange),
+                    )
+                    .when(!current_ready, |item| {
+                        item.disabled_with_reason(ui::t("No visible source range"))
+                    }),
+                )
+                .item(
                     ui::ContextMenuEntry::for_action(
                         ui::t("Current File"),
                         Box::new(super::AnalyzeCurrentFile),
@@ -475,6 +551,17 @@ impl QualityPanel {
                         item.disabled_with_reason(ui::t("No eligible files"))
                     }),
                 )
+                .action(Scope::Changes.label(), Box::new(super::AnalyzeChangedFiles))
+                .item(
+                    ui::ContextMenuEntry::for_action(
+                        Scope::Affected.label(),
+                        Box::new(super::AnalyzeAffectedJavaFiles),
+                    )
+                    .when(!java_ready, |item| {
+                        item.disabled_with_reason(ui::t("Open a Java source file"))
+                    }),
+                )
+                .separator()
                 .when_some(directory, |menu, directory| {
                     menu.entry(ui::t("Current File’s Directory"), None, move |_, cx| {
                         service.update(cx, |service, cx| {
@@ -529,12 +616,9 @@ impl QualityPanel {
     }
 
     fn scope_menu(&self, cx: &Context<Self>) -> impl IntoElement {
-        let current = self.current_only;
-        let title = if current {
-            ui::t("Current File")
-        } else {
-            ui::t("Analyzed Files")
-        };
+        let current = self.view;
+        let title = current.label();
+        let latest = self.service.read(cx).run.is_some();
         let panel = cx.weak_entity();
         PopoverMenu::new("quality-scope")
             .trigger(
@@ -546,20 +630,20 @@ impl QualityPanel {
             .menu(move |window, cx| {
                 let panel = panel.upgrade()?;
                 Some(ContextMenu::build(window, cx, |mut menu, _, cx| {
-                    for (only_current, label) in [
-                        (false, ui::t("Analyzed Files")),
-                        (true, ui::t("Current File")),
-                    ] {
+                    for view in [ReportView::Latest, ReportView::All, ReportView::Current] {
+                        if !latest && view == ReportView::Latest {
+                            continue;
+                        }
                         let panel = panel.clone();
                         menu = menu.toggleable_entry(
-                            label,
-                            current == only_current,
+                            view.label(),
+                            current == view,
                             IconPosition::Start,
                             None,
                             move |window, cx| {
                                 panel.update(cx, |panel, cx| {
-                                    if panel.current_only != only_current {
-                                        panel.current_only = only_current;
+                                    if panel.view != view {
+                                        panel.view = view;
                                         panel.refilter(cx);
                                     }
                                     window.focus(&panel.focus, cx);
@@ -567,7 +651,7 @@ impl QualityPanel {
                             },
                         );
                     }
-                    if panel.read(cx).has_java(cx) {
+                    if !panel.read(cx).java.enabled && panel.read(cx).has_java(cx) {
                         menu = menu.separator().entry(
                             ui::t("Java Inspections"),
                             None,
@@ -631,13 +715,17 @@ impl QualityPanel {
             }))
     }
 
-    fn hide_button(&self, cx: &Context<Self>) -> IconButton {
-        IconButton::toolbar("quality-hide", IconName::Dash, ui::t("Hide Tool Window"))
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Close)))
+    fn hide_button(&self, cx: &Context<Self>) -> impl IntoElement {
+        crate::measure_in_tests(
+            "quality-hide",
+            IconButton::toolbar("quality-hide", IconName::Dash, ui::t("Hide Tool Window"))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Close))),
+        )
     }
 
     fn toolbar(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
         let running = self.service.read(cx).activity() == PanelActivity::Running;
+        let show_menu = compact || self.service.read(cx).run.is_some();
         ui::tool_window_header(ui::t("Code Quality"), cx)
             .child(
                 div()
@@ -650,32 +738,33 @@ impl QualityPanel {
                             .truncate(),
                     ),
             )
-            .when(compact, |bar| bar.child(self.scope_menu(cx)))
+            .when(show_menu, |bar| bar.child(self.scope_menu(cx)))
             .when(!compact, |bar| {
-                bar.children(
-                    [
-                        (false, ui::t("Analyzed Files")),
-                        (true, ui::t("Current File")),
-                    ]
-                    .into_iter()
-                    .map(|(current, title)| {
-                        Button::new(
-                            if current {
-                                "quality-current"
-                            } else {
-                                "quality-analyzed"
-                            },
-                            title,
-                        )
-                        .toggle_state(current == self.current_only)
-                        .tab_index(0_isize)
-                        .label_size(LabelSize::Small)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.current_only = current;
-                            this.refilter(cx);
-                        }))
-                    }),
-                )
+                bar.when(!show_menu, |bar| {
+                    bar.children(
+                        [ReportView::All, ReportView::Current]
+                            .into_iter()
+                            .map(|view| {
+                                Button::new(
+                                    if view == ReportView::Current {
+                                        "quality-current"
+                                    } else {
+                                        "quality-analyzed"
+                                    },
+                                    view.label(),
+                                )
+                                .toggle_state(view == self.view)
+                                .tab_index(0_isize)
+                                .label_size(LabelSize::Small)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.view = view;
+                                        this.refilter(cx);
+                                    },
+                                ))
+                            }),
+                    )
+                })
                 .child(self.filter_bar(false, cx))
                 .when(self.has_java(cx), |bar| {
                     bar.child(
@@ -954,10 +1043,18 @@ impl QualityPanel {
                         )
                     })
                     .child(
-                        Label::new(file.issues.len().to_string())
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .flex_none(),
+                        Label::new(
+                            file.issues
+                                .iter()
+                                .filter(|issue| {
+                                    self.view.shows(self.service.read(cx), &row.path, issue)
+                                })
+                                .count()
+                                .to_string(),
+                        )
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .flex_none(),
                     ),
             )
             .tooltip(move |_, cx| match &degraded {
@@ -1166,28 +1263,20 @@ impl QualityPanel {
                         .color(Color::Muted)
                     }))
                     .child(
-                        Button::new(("apply-fix", fix_index), ui::t("Apply Quick Fix"))
+                        Button::new(("apply-fix", fix_index), ui::t("Review Quick Fix"))
                             .tab_index(0_isize)
                             .style(ButtonStyle::Outlined)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                // A queued click must never apply a different fix after a rescan.
-                                if this
-                                    .service
-                                    .read(cx)
-                                    .results
-                                    .get(&path)
-                                    .is_some_and(|file| file.stamp == stamp)
-                                {
-                                    this.service.update(cx, |service, cx| {
-                                        service.apply_fix(
-                                            path.clone(),
-                                            index,
-                                            fix_index,
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }
+                                this.service.update(cx, |service, cx| {
+                                    service.preview_fix(
+                                        path.clone(),
+                                        stamp,
+                                        index,
+                                        fix_index,
+                                        window,
+                                        cx,
+                                    );
+                                });
                             })),
                     ),
             );
@@ -1275,30 +1364,137 @@ impl QualityPanel {
         )
     }
 
+    fn inspection_status(&self, service: &QualityService, status: &str) -> String {
+        let Some(run) = self.view.run(service) else {
+            return status.to_owned();
+        };
+        let mut summary = run.description();
+        if status != ui::t("Ready")
+            && status != ui::t("Stopped")
+            && status != ui::t("No eligible files")
+            && status != ui::t("Finding files…")
+        {
+            summary.push_str(" · ");
+            summary.push_str(status);
+        }
+        summary
+    }
+
+    fn status_bar(
+        &self,
+        status: String,
+        summary: String,
+        activity: PanelActivity,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let service = self.service.read(cx);
+        let retry = self.view.run(service).filter(|run| {
+            activity == PanelActivity::Failed
+                && service.activity() == PanelActivity::Failed
+                && service.blocked(cx).is_none()
+                && run.failed_paths().next().is_some_and(|first| {
+                    !matches!(run.scope, Scope::Visible)
+                        || service.current.as_deref() == Some(first)
+                })
+        });
+        h_flex()
+            .id("quality-status")
+            .w_full()
+            .flex_shrink_0()
+            .px_2()
+            .py_0p5()
+            .gap_2()
+            .border_t_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                div()
+                    .id("inspection-status")
+                    .role(gpui::Role::Status)
+                    .aria_label(status.clone())
+                    .aria_description(summary.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        Label::new(status.clone())
+                            .size(LabelSize::Small)
+                            .color(activity_color(activity))
+                            .truncate(),
+                    )
+                    .tooltip(Tooltip::text(status)),
+            )
+            .when_some(retry, |bar, run| {
+                let request = run.id;
+                let files = run
+                    .failed_paths()
+                    .take(5)
+                    .filter(|path| {
+                        let Some((location, _, _)) = service.config(path, cx) else {
+                            return false;
+                        };
+                        super::scope::Source::capture(service, path, cx).is_some_and(|source| {
+                            run.retry_matches(service, path, &location, &source, cx)
+                        })
+                    })
+                    .map(|path| service.display_path(path, cx))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                bar.child(crate::measure_in_tests(
+                    "retry-failed-inspections",
+                    Button::new("retry-failed-inspections", ui::t("Retry failed"))
+                        .label_size(LabelSize::Small)
+                        .start_icon(Icon::new(IconName::RefreshTitle).size(IconSize::Small))
+                        .tab_index(0_isize)
+                        .aria_description(files.clone())
+                        .tooltip(Tooltip::text(files))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.service
+                                .update(cx, |service, cx| service.retry_failed(request, cx));
+                        })),
+                ))
+            })
+            .child(
+                Label::new(summary)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .truncate(),
+            )
+    }
+
     fn content(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         if self.java.enabled {
             return self.java_content(compact, cx);
         }
         let service = self.service.read(cx);
-        let status = service.status.clone();
-        let activity = service.activity();
+        let run = self.view.run(service);
+        let status = self.inspection_status(service, service.status_text(cx));
+        let activity = run.map_or_else(|| service.activity(), Run::activity);
         let failed = activity == PanelActivity::Failed;
-        let empty = if failed && self.results.files == 0 {
+        let empty = if failed && (self.results.files == 0 || run.is_some()) {
             ui::t("Analysis failed")
         } else if let Some(reason) = service.blocked(cx) {
             reason
-        } else if self.current_only && service.current.is_none() {
+        } else if run.is_some() && activity == PanelActivity::Stopped {
+            ui::t("Inspection stopped")
+        } else if run.is_some() && activity == PanelActivity::Incomplete {
+            ui::t("Inspection coverage is incomplete")
+        } else if run.is_some() && activity == PanelActivity::Running {
+            ui::t("Analyzing…")
+        } else if run.is_some() && activity == PanelActivity::Idle {
+            ui::t("No eligible files")
+        } else if self.view == ReportView::Current && service.current.is_none() {
             ui::t("No active file")
         } else if self.results.files == 0 {
             if activity == PanelActivity::Running {
                 ui::t("Analyzing…")
-            } else if self.current_only {
+            } else if self.view == ReportView::Current {
                 ui::t("Current file has not been analyzed")
             } else {
                 ui::t("No files analyzed yet")
             }
         } else if self.filters.active() {
             ui::t("No matching issues")
+        } else if run.is_some() {
+            ui::t("No issues in this inspection scope")
         } else {
             ui::t("No issues in analyzed files")
         };
@@ -1343,31 +1539,7 @@ impl QualityPanel {
             .when(compact, |this| this.child(self.filter_bar(true, cx).mt_1()))
             .children(self.fix_status(cx))
             .child(body.children(details))
-            .child(
-                h_flex()
-                    .id("quality-status")
-                    .w_full()
-                    .flex_shrink_0()
-                    .px_2()
-                    .py_0p5()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(cx.theme().colors().border_variant)
-                    .child(
-                        Label::new(status.clone())
-                            .size(LabelSize::Small)
-                            .color(if failed { Color::Error } else { Color::Muted })
-                            .truncate()
-                            .flex_1(),
-                    )
-                    .child(
-                        Label::new(self.results.summary())
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .truncate(),
-                    )
-                    .tooltip(move |_, cx| Tooltip::simple(status.clone(), cx)),
-            )
+            .child(self.status_bar(status, self.results.summary(), activity, cx))
     }
 }
 
@@ -1393,6 +1565,15 @@ pub(super) fn update_rule(settings: &mut SettingsContent, rule: String, enabled:
         .enabled = Some(enabled);
 }
 
+fn activity_color(activity: PanelActivity) -> Color {
+    match activity {
+        PanelActivity::Incomplete | PanelActivity::Unknown => Color::Warning,
+        PanelActivity::Failed => Color::Error,
+        PanelActivity::Running => Color::Accent,
+        _ => Color::Muted,
+    }
+}
+
 fn location([line, column, _, _]: [u32; 4]) -> String {
     format!("{}:{}", line.saturating_add(1), column.saturating_add(1))
 }
@@ -1405,6 +1586,12 @@ impl Render for QualityPanel {
             .track_focus(&self.focus)
             .size_full()
             .overflow_hidden()
+            .on_action(
+                cx.listener(|this, _: &editor::actions::Cancel, window, cx| {
+                    this.cancel(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(
                 |this, _: &zed_actions::agent::AddSelectionToThread, window, cx| {
                     if this.java.enabled {
@@ -1807,10 +1994,12 @@ mod tests {
         service.update(cx, |view, cx| {
             view.publish(&path, std::slice::from_ref(&finding), cx)
                 .expect("diagnostic");
+            let source = super::super::scope::Source::capture(view, &path, cx);
             view.results.insert(
                 path.clone(),
                 FileResult {
                     stamp: 42,
+                    source,
                     buffer: Some((buffer.entity_id(), buffer.read(cx).version())),
                     issues: vec![finding],
                     ..Default::default()
@@ -1847,7 +2036,11 @@ mod tests {
                 provider.apply_code_action(buffer.clone(), action.clone(), true, window, cx)
             })
         };
-        apply(cx).await.expect("valid fix");
+        let pending = apply(cx);
+        cx.run_until_parked();
+        assert_eq!(buffer.read_with(&*cx, |buffer, _| buffer.text()), original);
+        cx.dispatch_action(menu::Confirm);
+        pending.await.expect("valid fix");
         buffer.update(cx, |buffer, cx| {
             assert_eq!(buffer.text(), "# comment\nprint('😀')");
             buffer.undo(cx).expect("one undo");
@@ -1914,6 +2107,101 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn code_quality_failed_scan_offers_a_retry_for_its_sources(cx: &mut TestAppContext) {
+        use crate::code_quality::inspection_actions::tests::setup;
+        use gpui::UpdateGlobal as _;
+        let (mut cx, service) = setup(cx).await;
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    let config = settings.project.code_quality.get_or_insert_default();
+                    config.automatic = Some(false);
+                    config.max_file_kb = Some(1);
+                });
+            });
+        });
+        cx.simulate_accessibility_activation();
+        cx.update_workspace(|workspace, window, cx| {
+            workspace
+                .focus_panel::<QualityPanel>(window, cx)
+                .expect("panel")
+        });
+        cx.update_buffer(|buffer, cx| buffer.edit([(0..0, " ".repeat(1025))], None, cx));
+        cx.update(|_, cx| service.update(cx, |service, cx| service.scan(Scope::Current, cx)));
+        cx.run_until_parked();
+        let (id, sequence) = cx.read(|cx| {
+            let service = service.read(cx);
+            assert_eq!(service.activity(), PanelActivity::Failed);
+            (service.request_id, service.sequence)
+        });
+        let button = crate::test_layout::bounds(&mut cx, "retry-failed-inspections");
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().expect("controls"));
+        assert!(tree.contains(ui::t("Retry failed")));
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let service = service.read(cx);
+            assert_eq!(service.sequence, sequence + 1);
+            assert_ne!(service.request_id, id);
+            assert_eq!(service.activity(), PanelActivity::Failed);
+        });
+    }
+
+    #[gpui::test]
+    async fn code_quality_manual_mode_recognizes_a_supported_document(cx: &mut TestAppContext) {
+        use crate::code_quality::inspection_actions::tests::setup;
+        use gpui::UpdateGlobal as _;
+        let (mut cx, service) = setup(cx).await;
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    let quality = settings.project.code_quality.get_or_insert_default();
+                    quality.enabled = Some(true);
+                    quality.automatic = Some(false);
+                });
+            });
+        });
+        cx.simulate_accessibility_activation();
+        let panel = cx.update_workspace(|workspace, window, cx| {
+            workspace
+                .focus_panel::<QualityPanel>(window, cx)
+                .expect("quality")
+        });
+        for java in [false, true] {
+            if java {
+                cx.dispatch_action(editor::actions::OpenInspections);
+            }
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let service = service.read(cx);
+                assert_eq!(service.activity(), PanelActivity::Idle);
+                assert_eq!(panel.read(cx).java.enabled, java);
+                assert_eq!(service.status_text(cx), ui::t("Manual"));
+                let current = service.current.as_ref().expect("active editor");
+                assert_eq!(
+                    service.config(current, cx).expect("supported").2.automatic,
+                    Some(false)
+                );
+                let tree = window.debug_a11y_tree_json().expect("controls");
+                let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+                let nodes = tree["nodes"].as_object().expect("nodes");
+                assert!(
+                    nodes.values().any(|node| node["aria"]["role"] == "Status"
+                        && node["aria"]["label"] == ui::t("Manual")),
+                    "missing manual status in Java view={java}"
+                );
+                assert!(
+                    !tree
+                        .to_string()
+                        .contains(ui::t("Waiting for a supported file"))
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     async fn quality_toolbar_disables_analysis_and_hides_without_discarding_filters(
         cx: &mut TestAppContext,
     ) {
@@ -1965,9 +2253,7 @@ mod tests {
             ui::t("Disabled")
         );
         assert!(named(ui::t("Hide Tool Window")).is_some());
-        let hide = cx
-            .debug_bounds("ICON-Dash")
-            .expect("hide inspection window");
+        let hide = crate::test_layout::bounds(&mut cx, "quality-hide");
         cx.simulate_click(hide.center(), gpui::Modifiers::none());
         cx.run_until_parked();
         workspace.update_in(&mut cx, |workspace, window, cx| {
@@ -2022,10 +2308,12 @@ mod tests {
         finding.range = [1, 4, 1, 19];
         service.update(cx, |view, cx| {
             view.current = Some(util::path!("/root/Main.java").into());
+            let source = super::super::scope::Source::capture(view, &path, cx);
             view.results.insert(
                 path.clone(),
                 FileResult {
                     stamp: 7,
+                    source,
                     buffer: Some((buffer.entity_id(), buffer.read(cx).version())),
                     digest: Some(ring::digest::digest(&ring::digest::SHA256, code.as_bytes())),
                     issues: vec![finding],
@@ -2054,6 +2342,45 @@ mod tests {
             assert!(!summary.contains("Main.java"));
             assert_eq!(snippet, "if (value === value) show();");
         });
+        // The last unsaved change can disappear while Git is still computing
+        // its diff. A later request must keep its own queue for the same path.
+        for replaced in [false, true] {
+            let check = service.update(cx, |service, cx| {
+                let source = super::super::scope::Source::capture(service, &path, cx)
+                    .expect("current source");
+                let stamp = service.sequence;
+                service.active_analysis = Some(path.clone());
+                service.tracked_fix.as_mut().expect("tracking").state = Recheck::Analyzing(stamp);
+                let mut run = Run::new(service.request_id, Scope::Changes, false);
+                run.plan(std::slice::from_ref(&path), &Default::default(), 0);
+                if !replaced {
+                    run.start(&path, stamp, source.identity());
+                }
+                service.run = Some(run);
+                let snapshot = buffer.read(cx).text_snapshot();
+                let path = path.clone();
+                let buffer = buffer.clone();
+                cx.spawn(async move |this, cx| {
+                    QualityService::project_changes(
+                        &this, &buffer, &path, stamp, &source, &snapshot, cx,
+                    )
+                    .await
+                })
+            });
+            assert!(
+                check.await.is_err(),
+                "no changed lines must stop the old worker"
+            );
+            service.update(cx, |service, _| {
+                let run = service.run.take().expect("scope");
+                assert_eq!(run.exclusive(&path), replaced);
+                assert!(service.active_analysis.is_none());
+                assert_eq!(
+                    service.tracked_fix.as_ref().expect("tracking").state,
+                    Recheck::NoCoverage
+                );
+            });
+        }
         draft(cx, 6);
         buffer.update(cx, |buffer, cx| {
             buffer.edit([(0..0, "// changed\n")], None, cx);
@@ -2101,6 +2428,26 @@ mod tests {
         service.read_with(&*cx, |service, cx| {
             assert!(!service.agent_available(&path, cx));
             assert_eq!(cx.global::<Drafts>().0.len(), 1);
+        });
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .project
+                        .code_quality
+                        .get_or_insert_default()
+                        .exclude = Some(vec!["*.js".into()]);
+                })
+            })
+        });
+        cx.run_until_parked();
+        service.update(cx, |service, cx| {
+            assert!(service.config(&path, cx).is_none());
+            service.recheck_fix(cx);
+            assert_eq!(
+                service.tracked_fix.as_ref().expect("fix").state,
+                Recheck::NoCoverage
+            );
         });
     }
 
@@ -2194,7 +2541,31 @@ mod tests {
                 "24 changes, 1 native Sonar dispatch, {} reports, S1128 fix",
                 service.results.len()
             );
-            service.apply_fix(path.clone(), index, 0, window, cx);
+            service.preview_fix(path.clone(), file.stamp, index, 0, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(buffer.read_with(&*cx, |buffer, _| buffer.text()), before);
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        cx.condition(&service, |service, _| {
+            !service.running && service.sequence > start + 1
+        })
+        .await;
+        service.read_with(&*cx, |service, _| {
+            assert_eq!(service.sequence, start + 2);
+            assert!(service.timers.is_empty());
+            assert!(service.pending.is_empty());
+            assert_eq!(service.last_error, None);
+            let report = service
+                .results
+                .get(&path)
+                .expect("rechecked after confirming");
+            assert!(
+                !report
+                    .issues
+                    .iter()
+                    .any(|item| item.rule == "java:S1128" && item.message.contains("HashMap"))
+            );
         });
         assert!(!buffer.read_with(&*cx, |buffer, _| {
             buffer.text().contains("import java.util.HashMap;")
@@ -2308,11 +2679,35 @@ mod tests {
         service.update(cx, QualityService::recheck_fix);
         cx.condition(&service, |service, _| !service.running).await;
         assert_eq!(state(cx), Recheck::Present);
-        service.update_in(cx, |service, window, cx| {
-            service.apply_fix(path.clone(), index, 0, window, cx)
+        buffer.update(cx, |buffer, cx| {
+            buffer.finalize_last_transaction();
+            buffer.edit([(0..0, "# unrelated edit\n")], None, cx);
+            buffer.finalize_last_transaction();
         });
         cx.run_until_parked();
         assert_eq!(state(cx), Recheck::Stale);
+        buffer.update(cx, |buffer, cx| buffer.undo(cx).expect("undo edit"));
+        cx.run_until_parked();
+        assert_eq!(state(cx), Recheck::Stale);
+        service.update(cx, QualityService::recheck_fix);
+        cx.condition(&service, |service, _| !service.running).await;
+        assert_eq!(state(cx), Recheck::Present);
+        let stamp = service.update_in(cx, |service, window, cx| {
+            let stamp = service.results.get(&path).expect("rechecked").stamp;
+            service.preview_fix(path.clone(), stamp, index, 0, window, cx);
+            stamp
+        });
+        cx.run_until_parked();
+        assert_eq!(state(cx), Recheck::Present);
+        assert_eq!(buffer.read_with(&*cx, |buffer, _| buffer.text()), code);
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        cx.condition(&service, |service, _| {
+            !service.running && service.sequence > stamp
+        })
+        .await;
+        assert_eq!(state(cx), Recheck::Absent);
+        service.read_with(&*cx, |service, _| assert_eq!(service.sequence, stamp + 1));
         service.update(cx, QualityService::recheck_fix);
         cx.condition(&service, |service, _| !service.running).await;
         assert_eq!(state(cx), Recheck::Absent);
@@ -2334,6 +2729,23 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn code_quality_toggle_returns_focus_before_the_next_command(cx: &mut TestAppContext) {
+        let (mut cx, service) = crate::code_quality::inspection_actions::tests::setup(cx).await;
+        cx.update(|_, cx| service.update(cx, QualityService::cancel));
+        cx.update_workspace(|workspace, window, cx| {
+            workspace
+                .focus_panel::<QualityPanel>(window, cx)
+                .expect("panel");
+        });
+        cx.run_until_parked();
+        cx.update_workspace(|workspace, window, cx| {
+            let editor = workspace.active_item_as::<Editor>(cx).expect("document");
+            assert!(!workspace.toggle_panel_focus::<QualityPanel>(window, cx));
+            assert!(editor.focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
     async fn code_quality_scope_filters_and_details(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings = SettingsStore::test(cx);
@@ -2341,6 +2753,10 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             crate::init(cx);
             editor::init(cx);
+            cx.bind_keys([
+                gpui::KeyBinding::new("escape", menu::Cancel, None),
+                gpui::KeyBinding::new("escape", editor::actions::Cancel, Some("Editor")),
+            ]);
         });
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
@@ -2379,10 +2795,10 @@ mod tests {
         cx.run_until_parked();
         panel.update_in(cx, |panel, window, cx| {
             assert_eq!((panel.results.files, panel.results.visible), (2, 3));
-            panel.current_only = true;
+            panel.view = ReportView::Current;
             panel.refilter(cx);
             assert_eq!((panel.results.files, panel.results.total), (1, 2));
-            panel.current_only = false;
+            panel.view = ReportView::All;
             panel.filters.values.insert(Filter::Source, "python".into());
             panel.refilter(cx);
             assert_eq!(panel.results.visible, 2);
@@ -2403,8 +2819,23 @@ mod tests {
             assert_eq!((panel.results.visible, panel.results.total), (1, 3));
             window.focus(&panel.focus, cx);
         });
+        cx.simulate_keystrokes("/ p");
+        panel.update_in(cx, |panel, window, cx| {
+            assert!(
+                panel
+                    .search
+                    .as_ref()
+                    .expect("search")
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert_eq!(panel.filters.query, "p");
+        });
+        cx.dispatch_action(editor::actions::Cancel);
         cx.simulate_keystrokes("space");
         panel.update_in(cx, |panel, window, cx| {
+            assert!(panel.focus.is_focused(window));
+            assert_eq!(panel.filters.query, "p");
             assert!(panel.details);
             assert!(panel.issue_details(cx).is_some());
             assert_eq!(location([0, 2, 0, 3]), "1:3");

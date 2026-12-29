@@ -5,6 +5,17 @@ use workspace::ActionAvailability;
 #[cfg(test)]
 mod tests;
 
+/// A provider can display the failure in its still-open preview. Retain the
+/// original error for callers without also presenting a workspace notification.
+#[derive(Debug)]
+pub struct PresentedCodeActionError(pub String);
+
+impl std::fmt::Display for PresentedCodeActionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct CodeActionTarget {
     generation: u64,
@@ -557,11 +568,24 @@ impl Editor {
                         )
                     {
                         // Once confirmed, application outlives the presentation request.
-                        editor.detach_and_notify_err(task, window, cx);
+                        editor.detach_code_action(task, window, cx);
                     }
                 })
                 .log_err();
         });
+    }
+
+    pub(super) fn detach_code_action(
+        &self,
+        task: Task<Result<()>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let notification = cx.spawn(async move |_, _| match task.await {
+            Err(error) if error.is::<PresentedCodeActionError>() => Ok(()),
+            result => result,
+        });
+        self.detach_and_notify_err(notification, window, cx);
     }
 
     pub(super) fn cancel_pending_code_action_menu(&mut self) -> bool {

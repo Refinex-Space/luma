@@ -262,6 +262,8 @@ Analysis Delay (ms)	分析延迟（毫秒）
 Analysis failed	分析失败
 Analysis paused or file read-only	分析已暂停或文件为只读
 Analysis target is no longer available	分析目标已不存在
+Check Java syntax and compiled dependencies, then retry.	请检查 Java 语法和已编译的依赖，再重试。
+Could not parse or index this file.	无法解析此文件或为其建立索引。
 Analyze	分析
 Cancel Analysis	取消分析
 Analyze files automatically. Turn this off to run only manual scans.	自动分析文件。关闭后仅在手动扫描时分析。
@@ -8484,3 +8486,29 @@ No definitions found	未找到定义
 No declarations found	未找到声明
 No implementations found	未找到实现
 No type definitions found	未找到类型定义
+No diagnostic reports available	暂无诊断报告
+No errors or warnings reported	已收到的报告中没有错误或警告
+No errors reported. Warnings hidden.	未报告错误，警告已隐藏
+Checking for problems…	正在检查问题…
+Refreshing diagnostics…	正在刷新诊断…
+Diagnostics refresh stopped	已停止刷新诊断
+Some diagnostics could not be displayed	部分诊断无法显示
+This fix is too large to preview safely	此修复改动过大，无法安全预览
+No visible source range	当前没有可见的源代码
+Java dependency graph unavailable	Java 依赖关系尚不可用
+Git status is updating	Git 状态正在更新
+Git unavailable in some roots · unsaved changes only there	部分项目根无 Git 信息，仅检查其中未保存的改动
+Some folders have not been scanned	部分文件夹尚未扫描
+Incomplete dependency graph · expanded scope	依赖信息不完整，已扩大检查范围
+Visible Range	可见区域
+Changed Lines	改动行
+Affected Java Files	受影响的 Java 文件
+Selected File or Folder	选中的文件或文件夹
+Inspection complete	检查完成
+Partial analysis	部分完成
+Latest Inspection	最近一次检查
+Open a Java source file	请打开 Java 源文件
+Inspection stopped	已停止检查
+Inspection coverage is incomplete	检查未覆盖全部目标
+No issues in this inspection scope	本次检查范围内未发现问题
+Git status changed · rerun the inspection	Git 状态已变化，请重新检查

@@ -5017,6 +5017,7 @@ dependencies = [
  "log",
  "lsp",
  "markdown",
+ "menu",
  "paths",
  "pretty_assertions",
  "project",

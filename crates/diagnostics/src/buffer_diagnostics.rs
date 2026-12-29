@@ -1,10 +1,12 @@
 use crate::{
-    DIAGNOSTICS_UPDATE_DEBOUNCE, IncludeWarnings, ToggleWarnings, context_range_for_entry,
+    DIAGNOSTICS_UPDATE_DEBOUNCE, DiagnosticStatus, ExcerptRefresh, IncludeWarnings,
+    ToggleDiagnosticsRefresh, ToggleWarnings, context_range_for_entry,
     diagnostic_renderer::{DiagnosticBlock, DiagnosticRenderer},
+    diagnostics_are_unchanged,
     toolbar_controls::DiagnosticsToolbarEditor,
 };
 use anyhow::Result;
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use editor::{
     Editor, EditorEvent, ExcerptRange, MultiBuffer, PathKey,
     display_map::{BlockPlacement, BlockProperties, BlockStyle, CustomBlockId},
@@ -27,8 +29,9 @@ use std::{
     ops::Range,
     sync::Arc,
 };
-use text::{Anchor, BufferSnapshot, OffsetRangeExt};
-use ui::{Button, ButtonStyle, Icon, IconName, Label, Tooltip, h_flex, prelude::*};
+use text::{Anchor, OffsetRangeExt};
+use ui::{Button, ButtonStyle, Tooltip, prelude::*};
+use util::ResultExt;
 use workspace::{
     ItemHandle, ItemNavHistory, Workspace,
     item::{Item, ItemEvent, TabContentParams},
@@ -70,9 +73,9 @@ pub(crate) struct BufferDiagnosticsEditor {
     /// Whether to include warnings in the list of diagnostics shown in the
     /// editor.
     pub(crate) include_warnings: bool,
-    /// Keeps track of whether there's a background task already running to
-    /// update the excerpts, in order to avoid firing multiple tasks for this purpose.
-    pub(crate) update_excerpts_task: Option<Task<Result<()>>>,
+    rendered_include_warnings: bool,
+    refresh: ExcerptRefresh,
+    reporting_servers: HashSet<lsp::LanguageServerId>,
     /// The project's subscription, responsible for processing events related to
     /// diagnostics.
     _subscription: Subscription,
@@ -94,30 +97,38 @@ impl BufferDiagnosticsEditor {
         let project_event_subscription = cx.subscribe_in(
             &project_handle,
             window,
-            |buffer_diagnostics_editor, _project, event, window, cx| match event {
+            |this, _project, event, window, cx| match event {
                 Event::DiskBasedDiagnosticsStarted { .. } => {
+                    cx.emit(EditorEvent::TitleChanged);
                     cx.notify();
                 }
-                Event::DiskBasedDiagnosticsFinished { .. } => {
-                    buffer_diagnostics_editor.update_all_excerpts(window, cx);
+                Event::DiskBasedDiagnosticsFinished { language_server_id } => {
+                    this.update_diagnostic_summary(cx);
+                    if matches!(this.refresh, ExcerptRefresh::Deferred)
+                        && this.uses_server(*language_server_id, cx)
+                    {
+                        this.update_all_excerpts(window, cx);
+                    }
                 }
-                Event::DiagnosticsUpdated {
-                    paths,
-                    language_server_id,
-                } => {
-                    // When diagnostics have been updated, the
-                    // `BufferDiagnosticsEditor` should update its state only if
-                    // one of the paths matches its `project_path`, otherwise
-                    // the event should be ignored.
-                    if paths.contains(&buffer_diagnostics_editor.project_path) {
-                        buffer_diagnostics_editor.update_diagnostic_summary(cx);
-
-                        if buffer_diagnostics_editor.editor.focus_handle(cx).contains_focused(window, cx) || buffer_diagnostics_editor.focus_handle.contains_focused(window, cx) {
-                            log::debug!("diagnostics updated for server {language_server_id}. recording change");
-                        } else {
-                            log::debug!("diagnostics updated for server {language_server_id}. updating excerpts");
-                            buffer_diagnostics_editor.update_all_excerpts(window, cx);
-                        }
+                Event::LanguageServerRemoved(server_id) => {
+                    this.update_diagnostic_summary(cx);
+                    if this.reporting_servers.remove(server_id) && !this.diagnostics.is_empty() {
+                        this.update_all_excerpts(window, cx);
+                    }
+                }
+                Event::DiagnosticsUpdated { paths, .. } if paths.contains(&this.project_path) => {
+                    this.update_diagnostic_summary(cx);
+                    // Preserve the selection while editing an excerpt. An empty
+                    // view has no selection to protect and must accept its first report.
+                    if this.multibuffer.read(cx).is_empty()
+                        || !this.editor.focus_handle(cx).contains_focused(window, cx)
+                        || this.refresh.is_updating()
+                        || this.summary.error_count == 0
+                            && (!this.include_warnings || this.summary.warning_count == 0)
+                    {
+                        this.update_all_excerpts(window, cx);
+                    } else {
+                        this.refresh = ExcerptRefresh::Deferred;
                     }
                 }
                 _ => {}
@@ -179,7 +190,12 @@ impl BufferDiagnosticsEditor {
                             window.focus(&buffer_diagnostics_editor.focus_handle, cx);
                         }
                     }
-                    EditorEvent::Blurred => {
+                    EditorEvent::Blurred
+                        if matches!(
+                            buffer_diagnostics_editor.refresh,
+                            ExcerptRefresh::Deferred
+                        ) =>
+                    {
                         buffer_diagnostics_editor.update_all_excerpts(window, cx)
                     }
                     _ => {}
@@ -189,7 +205,6 @@ impl BufferDiagnosticsEditor {
         .detach();
 
         let diagnostics = vec![];
-        let update_excerpts_task = None;
         let mut buffer_diagnostics_editor = Self {
             project: project_handle,
             focus_handle,
@@ -197,15 +212,20 @@ impl BufferDiagnosticsEditor {
             diagnostics,
             blocks: Default::default(),
             multibuffer,
-            buffer,
+            buffer: None,
             project_path,
             summary,
             include_warnings,
-            update_excerpts_task,
+            rendered_include_warnings: include_warnings,
+            refresh: ExcerptRefresh::Idle,
+            reporting_servers: HashSet::default(),
             _subscription: project_event_subscription,
         };
 
-        buffer_diagnostics_editor.update_all_diagnostics(window, cx);
+        if let Some(buffer) = buffer {
+            buffer_diagnostics_editor.attach_buffer(buffer, cx);
+        }
+        buffer_diagnostics_editor.update_all_excerpts(window, cx);
         buffer_diagnostics_editor
     }
 
@@ -261,47 +281,139 @@ impl BufferDiagnosticsEditor {
         workspace.register_action(Self::deploy);
     }
 
-    fn update_all_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.update_all_excerpts(window, cx);
+    fn attach_buffer(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
+        // A first empty report emits no project summary event. Track its
+        // source only while this view and the publishing server are live.
+        cx.subscribe(&buffer, |this, _, event, cx| match event {
+            language::BufferEvent::Operation {
+                operation: language::Operation::UpdateDiagnostics { server_id, .. },
+                ..
+            } if this.reporting_servers.insert(*server_id) => {
+                cx.emit(EditorEvent::TitleChanged);
+                cx.notify();
+            }
+            language::BufferEvent::Edited { .. } | language::BufferEvent::FileHandleChanged
+                if !this.reporting_servers.is_empty() =>
+            {
+                this.reporting_servers.clear();
+                cx.emit(EditorEvent::TitleChanged);
+                cx.notify();
+            }
+            _ => {}
+        })
+        .detach();
+        self.buffer = Some(buffer);
+    }
+
+    fn uses_server(&self, id: lsp::LanguageServerId, cx: &App) -> bool {
+        self.reporting_servers.contains(&id)
+            || self.buffer.as_ref().is_some_and(|buffer| {
+                self.project
+                    .read(cx)
+                    .lsp_store()
+                    .read(cx)
+                    .language_server_ids_for_opened_buffer(buffer.read(cx).remote_id())
+                    .is_some_and(|servers| servers.contains(&id))
+            })
+    }
+
+    fn display_path(&self, cx: &App) -> String {
+        let project = self.project.read(cx);
+        if self.project_path.path.is_empty() {
+            // A file opened as its own worktree has no relative path.
+            return project
+                .worktree_for_id(self.project_path.worktree_id, cx)
+                .map(|tree| tree.read(cx).root_name_str().to_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| ui::t("Open File").to_owned());
+        }
+        self.project_path
+            .path
+            .display(project.path_style(cx))
+            .to_string()
+    }
+
+    fn status(&self, cx: &App) -> DiagnosticStatus {
+        let project = self.project.read(cx);
+        let checking = project
+            .language_servers_running_disk_based_diagnostics(cx)
+            .any(|id| self.uses_server(id, cx));
+        let has_report = !self.diagnostics.is_empty()
+            || project
+                .language_server_statuses(cx)
+                .any(|(id, _)| self.reporting_servers.contains(&id));
+        DiagnosticStatus::new(
+            self.summary,
+            self.include_warnings,
+            has_report,
+            checking,
+            &self.refresh,
+        )
     }
 
     fn update_diagnostic_summary(&mut self, cx: &mut Context<Self>) {
-        let project = self.project.read(cx);
-
-        self.summary = project.diagnostic_summary_for_path(&self.project_path, cx);
+        self.summary = self
+            .project
+            .read(cx)
+            .diagnostic_summary_for_path(&self.project_path, cx);
+        cx.emit(EditorEvent::TitleChanged);
+        cx.notify();
     }
 
-    /// Enqueue an update to the excerpts and diagnostic blocks being shown in
-    /// the editor.
-    pub(crate) fn update_all_excerpts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // If there's already a task updating the excerpts, early return and let
-        // the other task finish.
-        if self.update_excerpts_task.is_some() {
-            return;
+    fn toggle_diagnostics_refresh(
+        &mut self,
+        _: &ToggleDiagnosticsRefresh,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refresh.is_updating() {
+            self.refresh = ExcerptRefresh::Stopped;
+            cx.emit(EditorEvent::TitleChanged);
+            cx.notify();
+        } else {
+            self.update_diagnostic_summary(cx);
+            self.update_all_excerpts(window, cx);
         }
+    }
 
-        let buffer = self.buffer.clone();
-
-        self.update_excerpts_task = Some(cx.spawn_in(window, async move |editor, cx| {
+    fn update_all_excerpts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.buffer.is_none()
+            && let Some(buffer) = self
+                .project
+                .read(cx)
+                .get_open_buffer(&self.project_path, cx)
+        {
+            self.attach_buffer(buffer, cx);
+        }
+        let Some(buffer) = self.buffer.clone() else {
+            self.refresh = ExcerptRefresh::Failed;
+            cx.emit(EditorEvent::TitleChanged);
+            cx.notify();
+            return;
+        };
+        let task = cx.spawn_in(window, async move |editor, cx| {
             cx.background_executor()
                 .timer(DIAGNOSTICS_UPDATE_DEBOUNCE)
                 .await;
-
-            if let Some(buffer) = buffer {
-                editor
-                    .update_in(cx, |editor, window, cx| {
-                        editor.update_excerpts(buffer, window, cx)
-                    })?
-                    .await?;
-            };
-
-            let _ = editor.update(cx, |editor, cx| {
-                editor.update_excerpts_task = None;
+            let result = editor
+                .update_in(cx, |editor, window, cx| {
+                    editor.update_excerpts(buffer, window, cx)
+                })?
+                .await;
+            editor.update(cx, |editor, cx| {
+                editor.refresh = if result.log_err().is_some() {
+                    ExcerptRefresh::Idle
+                } else {
+                    ExcerptRefresh::Failed
+                };
+                cx.emit(EditorEvent::TitleChanged);
                 cx.notify();
-            });
-
+            })?;
             Ok(())
-        }));
+        });
+        self.refresh = ExcerptRefresh::Updating { _task: task };
+        cx.emit(EditorEvent::TitleChanged);
+        cx.notify();
     }
 
     /// Updates the excerpts in the `BufferDiagnosticsEditor` for a single
@@ -329,22 +441,22 @@ impl BufferDiagnosticsEditor {
                 .diagnostics_in_range::<_, Anchor>(Point::zero()..buffer_snapshot_max, false)
                 .collect::<Vec<_>>();
 
-            let unchanged =
-                buffer_diagnostics_editor.update(cx, |buffer_diagnostics_editor, _cx| {
-                    if buffer_diagnostics_editor
-                        .diagnostics_are_unchanged(&diagnostics, &buffer_snapshot)
-                    {
-                        return true;
-                    }
-
-                    buffer_diagnostics_editor.set_diagnostics(&diagnostics);
-                    return false;
-                })?;
-
+            let unchanged = buffer_diagnostics_editor.read_with(cx, |editor, _| {
+                editor.include_warnings == editor.rendered_include_warnings
+                    && diagnostics_are_unchanged(
+                        &editor.diagnostics,
+                        &diagnostics,
+                        &buffer_snapshot,
+                    )
+            })?;
             if unchanged {
                 return Ok(());
             }
 
+            let entries = diagnostics
+                .iter()
+                .map(DiagnosticEntryRef::to_owned)
+                .collect();
             // Mapping between the Group ID and a vector of DiagnosticEntry.
             let mut grouped: HashMap<usize, Vec<_>> = HashMap::default();
             for entry in diagnostics {
@@ -589,40 +701,21 @@ impl BufferDiagnosticsEditor {
                     }
                 }
 
+                buffer_diagnostics_editor.diagnostics = entries;
+                buffer_diagnostics_editor.rendered_include_warnings =
+                    buffer_diagnostics_editor.include_warnings;
                 buffer_diagnostics_editor.blocks = block_ids;
+                if buffer_diagnostics_editor.multibuffer.read(cx).is_empty()
+                    && buffer_diagnostics_editor
+                        .editor
+                        .focus_handle(cx)
+                        .is_focused(window)
+                {
+                    window.focus(&buffer_diagnostics_editor.focus_handle, cx);
+                }
                 cx.notify()
             })
         })
-    }
-
-    fn set_diagnostics(&mut self, diagnostics: &[DiagnosticEntryRef<'_, Anchor>]) {
-        self.diagnostics = diagnostics
-            .iter()
-            .map(DiagnosticEntryRef::to_owned)
-            .collect();
-    }
-
-    fn diagnostics_are_unchanged(
-        &self,
-        diagnostics: &Vec<DiagnosticEntryRef<'_, Anchor>>,
-        snapshot: &BufferSnapshot,
-    ) -> bool {
-        if self.diagnostics.len() != diagnostics.len() {
-            return false;
-        }
-
-        self.diagnostics
-            .iter()
-            .zip(diagnostics.iter())
-            .all(|(existing, new)| {
-                existing.diagnostic.severity == new.diagnostic.severity
-                    && existing.diagnostic.is_primary == new.diagnostic.is_primary
-                    && existing.range.to_offset(snapshot) == new.range.to_offset(snapshot)
-                    && existing
-                        .diagnostic
-                        .message
-                        .rendered_eq(&new.diagnostic.message)
-            })
     }
 
     fn focus_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -635,7 +728,9 @@ impl BufferDiagnosticsEditor {
     }
 
     fn focus_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus_handle.is_focused(window) && !self.editor.focus_handle(cx).is_focused(window)
+        if matches!(self.refresh, ExcerptRefresh::Deferred)
+            && !self.focus_handle.is_focused(window)
+            && !self.editor.focus_handle(cx).is_focused(window)
         {
             self.update_all_excerpts(window, cx);
         }
@@ -655,8 +750,7 @@ impl BufferDiagnosticsEditor {
         });
 
         self.include_warnings = include_warnings;
-        self.diagnostics.clear();
-        self.update_all_diagnostics(window, cx);
+        self.update_all_excerpts(window, cx);
     }
 
     fn max_diagnostics_severity(include_warnings: bool) -> DiagnosticSeverity {
@@ -822,46 +916,14 @@ impl Item for BufferDiagnosticsEditor {
         })
     }
 
-    // Builds the content to be displayed in the tab.
     fn tab_content(&self, params: TabContentParams, _window: &Window, cx: &App) -> AnyElement {
-        let path_style = self.project.read(cx).path_style(cx);
-        let error_count = self.summary.error_count;
-        let warning_count = self.summary.warning_count;
-        let label = Label::new(
-            self.project_path
-                .path
-                .file_name()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| self.project_path.path.display(path_style).to_string()),
-        );
-
-        h_flex()
-            .gap_1()
-            .child(label)
-            .when(error_count == 0 && warning_count == 0, |parent| {
-                parent.child(
-                    h_flex()
-                        .gap_1()
-                        .child(Icon::new(IconName::Check).color(Color::Success)),
-                )
-            })
-            .when(error_count > 0, |parent| {
-                parent.child(
-                    h_flex()
-                        .gap_1()
-                        .child(Icon::new(IconName::XCircle).color(Color::Error))
-                        .child(Label::new(error_count.to_string()).color(params.text_color())),
-                )
-            })
-            .when(warning_count > 0, |parent| {
-                parent.child(
-                    h_flex()
-                        .gap_1()
-                        .child(Icon::new(IconName::Warning).color(Color::Warning))
-                        .child(Label::new(warning_count.to_string()).color(params.text_color())),
-                )
-            })
-            .into_any_element()
+        let filename = self
+            .project_path
+            .path
+            .file_name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| self.display_path(cx));
+        self.status(cx).tab(params, Some(filename.into()))
     }
 
     fn tab_content_text(&self, _detail: usize, _app: &App) -> SharedString {
@@ -869,21 +931,11 @@ impl Item for BufferDiagnosticsEditor {
     }
 
     fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
-        let path_style = self.project.read(cx).path_style(cx);
-        Some(
-            if ui::is_chinese() {
-                format!(
-                    "缓冲区诊断 - {}",
-                    self.project_path.path.display(path_style)
-                )
-            } else {
-                format!(
-                    "Buffer Diagnostics - {}",
-                    self.project_path.path.display(path_style)
-                )
-            }
-            .into(),
-        )
+        Some(self.status(cx).description(&format!(
+            "{} - {}",
+            ui::t("Buffer Diagnostics"),
+            self.display_path(cx)
+        )))
     }
 
     fn telemetry_event_text(&self) -> Option<&'static str> {
@@ -897,86 +949,39 @@ impl Item for BufferDiagnosticsEditor {
 
 impl Render for BufferDiagnosticsEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let path_style = self.project.read(cx).path_style(cx);
-        let filename = self.project_path.path.display(path_style).to_string();
-        let error_count = self.summary.error_count;
-        let warning_count = match self.include_warnings {
-            true => self.summary.warning_count,
-            false => 0,
-        };
-
-        let child = if error_count + warning_count == 0 {
-            let label = match warning_count {
-                0 => ui::t("No problems in"),
-                _ => ui::t("No errors in"),
-            };
-
-            v_flex()
-                .key_context("EmptyPane")
-                .size_full()
-                .gap_1()
-                .justify_center()
-                .items_center()
-                .text_center()
-                .bg(cx.theme().colors().editor_background)
-                .child(
-                    div()
-                        .h_flex()
-                        .child(Label::new(label).color(Color::Muted))
-                        .child(
-                            Button::new("open-file", filename)
-                                .style(ButtonStyle::Transparent)
-                                .tooltip(Tooltip::text(ui::t("Open File")))
-                                .on_click(cx.listener(|buffer_diagnostics, _, window, cx| {
-                                    if let Some(workspace) = Workspace::for_window(window, cx) {
-                                        workspace.update(cx, |workspace, cx| {
-                                            workspace
-                                                .open_path(
-                                                    buffer_diagnostics.project_path.clone(),
-                                                    None,
-                                                    true,
-                                                    window,
-                                                    cx,
-                                                )
-                                                .detach_and_log_err(cx);
-                                        })
-                                    }
-                                })),
-                        ),
-                )
-                .when(self.summary.warning_count > 0, |div| {
-                    let label = match self.summary.warning_count {
-                        1 => ui::t("Show 1 warning").into(),
-                        warning_count => {
-                            if ui::is_chinese() {
-                                format!("显示 {} 条警告", warning_count)
-                            } else {
-                                format!("Show {} warnings", warning_count)
-                            }
-                        }
-                    };
-
-                    div.child(
-                        Button::new("diagnostics-show-warning-label", label).on_click(cx.listener(
-                            |buffer_diagnostics_editor, _, window, cx| {
-                                buffer_diagnostics_editor.toggle_warnings(
-                                    &Default::default(),
-                                    window,
-                                    cx,
-                                );
-                                cx.notify();
-                            },
-                        )),
-                    )
-                })
-        } else {
-            div().size_full().child(self.editor.clone())
-        };
+        let editor = (!self.multibuffer.read(cx).is_empty()).then(|| self.editor.clone());
+        let file = editor.is_none().then(|| {
+            Button::new("open-file", self.display_path(cx))
+                .style(ButtonStyle::Transparent)
+                .aria_description(ui::t("Open File"))
+                .tab_index(0isize)
+                .truncate(true)
+                .tooltip(Tooltip::text(ui::t("Open File")))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(workspace) = Workspace::for_window(window, cx) {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace
+                                .open_path(this.project_path.clone(), None, true, window, cx)
+                                .detach_and_log_err(cx);
+                        });
+                    }
+                }))
+        });
+        let child = self.status(cx).content(
+            editor,
+            file,
+            cx.listener(|this, _, window, cx| {
+                this.toggle_warnings(&ToggleWarnings, window, cx);
+            }),
+            cx,
+        );
 
         div()
             .key_context("Diagnostics")
             .track_focus(&self.focus_handle(cx))
             .size_full()
+            .on_action(cx.listener(Self::toggle_warnings))
+            .on_action(cx.listener(Self::toggle_diagnostics_refresh))
             .child(child)
     }
 }
@@ -990,35 +995,22 @@ impl DiagnosticsToolbarEditor for WeakEntity<BufferDiagnosticsEditor> {
     }
 
     fn is_updating(&self, cx: &App) -> bool {
-        self.read_with(cx, |buffer_diagnostics_editor, cx| {
-            buffer_diagnostics_editor.update_excerpts_task.is_some()
-                || buffer_diagnostics_editor
-                    .project
-                    .read(cx)
-                    .language_servers_running_disk_based_diagnostics(cx)
-                    .next()
-                    .is_some()
+        self.read_with(cx, |editor, _| editor.refresh.is_updating())
+            .unwrap_or(false)
+    }
+
+    fn toggle_refresh(&self, window: &mut Window, cx: &mut App) {
+        self.update(cx, |editor, cx| {
+            editor.toggle_diagnostics_refresh(&ToggleDiagnosticsRefresh, window, cx);
         })
-        .unwrap_or(false)
-    }
-
-    fn stop_updating(&self, cx: &mut App) {
-        let _ = self.update(cx, |buffer_diagnostics_editor, cx| {
-            buffer_diagnostics_editor.update_excerpts_task = None;
-            cx.notify();
-        });
-    }
-
-    fn refresh_diagnostics(&self, window: &mut Window, cx: &mut App) {
-        let _ = self.update(cx, |buffer_diagnostics_editor, cx| {
-            buffer_diagnostics_editor.update_all_excerpts(window, cx);
-        });
+        .log_err();
     }
 
     fn toggle_warnings(&self, window: &mut Window, cx: &mut App) {
-        let _ = self.update(cx, |buffer_diagnostics_editor, cx| {
-            buffer_diagnostics_editor.toggle_warnings(&Default::default(), window, cx);
-        });
+        self.update(cx, |editor, cx| {
+            editor.toggle_warnings(&ToggleWarnings, window, cx);
+        })
+        .log_err();
     }
 
     fn get_diagnostics_for_buffer(

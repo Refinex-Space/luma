@@ -1429,6 +1429,83 @@ async fn check_dirty_document_revision(cx: &mut TestAppContext, replace: bool) {
 }
 
 #[gpui::test]
+async fn symbol_source_scope_keeps_leaf_checks_when_siblings_share_a_directory(
+    cx: &mut TestAppContext,
+) {
+    use util::rel_path::rel_path;
+    let (fs, project) = setup(cx).await;
+    fs.insert_tree(
+        path!("/alpha/second"),
+        json!({
+            "data.rs":"", "hidden.rs":"", "third":{"data.rs":""}
+        }),
+    )
+    .await;
+    fs.insert_tree(
+        path!("/alpha/inner"),
+        json!({
+            "denied.rs":"", "private":{"data.rs":""}, "third":{"data.rs":""}
+        }),
+    )
+    .await;
+    wait(cx);
+    let root = project.read_with(cx, |project, cx| {
+        project
+            .find_project_path(path!("/alpha/types.rs"), cx)
+            .expect("worktree")
+            .worktree_id
+    });
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        let local = json!({
+            "private_files": ["**/denied.rs", "**/private"],
+            "file_scan_exclusions": ["**/third"]
+        });
+        store
+            .set_local_settings(
+                root,
+                settings::LocalSettingsPath::InWorktree(rel_path("inner").into()),
+                settings::LocalSettingsKind::Settings,
+                Some(&local.to_string()),
+                cx,
+            )
+            .expect("folder policy");
+        store.update_user_settings(cx, |settings| {
+            settings.project.worktree.private_files =
+                Some(serde_json::from_value(json!(["**/hidden.rs"])).expect("leaf"));
+        });
+    });
+    wait(cx);
+    project.read_with(cx, |project, cx| {
+        let visible = source_scope(project, root, cx).expect("source scope");
+        let checks = [
+            ("types.rs", true),
+            ("ignored.rs", false),
+            ("inner/data.rs", true),
+            ("inner/denied.rs", false),
+            ("inner/private/data.rs", false),
+            ("inner/third/data.rs", false),
+            ("second/third/data.rs", true),
+            ("second/data.rs", true),
+            ("second/hidden.rs", false),
+            ("alias/data.rs", false),
+            ("missing.rs", false),
+        ];
+        for (name, expected) in checks.into_iter().chain(checks.into_iter().rev()) {
+            let location = ProjectPath {
+                worktree_id: root,
+                path: rel_path(name).into(),
+            };
+            assert_eq!(visible(&location), expected, "{name}");
+            assert_eq!(
+                can_inspect_source(project, &location, false, cx),
+                expected,
+                "{name}"
+            );
+        }
+    });
+}
+
+#[gpui::test]
 async fn symbol_source_scope_considers_other_roots_before_the_result_limit(
     cx: &mut TestAppContext,
 ) {

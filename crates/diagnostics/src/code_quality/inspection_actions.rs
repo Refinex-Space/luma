@@ -1,6 +1,5 @@
 use super::{
-    Options, Policy, QualityService, buffer_path, eligible, file_limit, fixes, language_for,
-    lsp_range,
+    Options, Policy, QualityService, buffer_path, file_limit, fixes, language_for, lsp_range,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use editor::display_map::is_invisible;
@@ -144,7 +143,7 @@ impl QualityService {
             return None;
         }
         let (location, root, config) = self.config(path, cx)?;
-        let global = &Options::get_global(cx).0;
+        let global = Options::get_global(cx);
         let project = self.project.read(cx);
         let tree = project.worktree_for_id(location.worktree_id, cx)?;
         let buffer = project.get_open_buffer(&location, cx)?;
@@ -153,9 +152,9 @@ impl QualityService {
         if !disk.exists()
             || document.read_only()
             || document.has_conflict()
-            || document.len() > file_limit(&config).min(file_limit(global))
+            || document.len() > file_limit(&config).min(file_limit(&global.config))
             || buffer_path(document, cx).as_deref() != Some(path)
-            || !eligible(path.strip_prefix(root).ok()?, global)
+            || !global.eligible(path.strip_prefix(root).ok()?)
             || !location.path.ancestors().all(|ancestor| {
                 tree.read(cx).entry_for_path(ancestor).is_some_and(|entry| {
                     !entry.is_external && !entry.is_private && entry.canonical_path.is_none()
@@ -210,7 +209,7 @@ impl QualityService {
         let mut sources = Vec::new();
         let policy = Arc::new(self.policy.clone());
         let limit = Options::get_global(cx)
-            .0
+            .config
             .max_files
             .unwrap_or(500)
             .clamp(1, MAX_FILES as u32) as usize;

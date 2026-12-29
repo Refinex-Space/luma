@@ -872,7 +872,7 @@ impl EditorElement {
             });
             register_action(editor, window, |editor, action, window, cx| {
                 if let Some(task) = editor.confirm_code_action(action, window, cx) {
-                    editor.detach_and_notify_err(task, window, cx);
+                    editor.detach_code_action(task, window, cx);
                 } else {
                     cx.propagate();
                 }

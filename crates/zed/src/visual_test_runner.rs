@@ -41,6 +41,7 @@
 //!     Completion previews read LUMA_JDT_COMPLETION_REPLAY (with signature and hover
 //!     responses for each example) and the grammar in LUMA_JAVA_TEST_GRAMMAR.
 //!     Use activity/{light,dark,compact} with the packaged Code Quality runtime to exercise analysis.
+//!     Use {en,zh-CN}/inspection-{light,dark} for offline inspection scopes and quick fixes.
 //!     Use dense or scaled for narrow toolbars, long result titles and keyboard overflow.
 //!   LUMA_SEARCH_VISUAL - Capture native search interactions in a light, dark or compact directory.
 //!   LUMA_MARKDOWN_VISUAL - Exercise the Markdown document in an absolute light, dark or compact directory.
@@ -99,6 +100,10 @@ mod completion;
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/git_workbench.rs"]
 mod git_workbench;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/inspection_scope.rs"]
+mod inspection_scope;
 
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/navigation.rs"]
@@ -368,9 +373,20 @@ fn main() {
             }
             std::env::set_var("PATH", home.join("bin"));
         }
-        ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
+        let inspections = inspection_scope::requested(Path::new(&output));
+        ui::i18n::init(
+            if inspections
+                && Path::new(&output)
+                    .parent()
+                    .is_some_and(|path| path.ends_with("en"))
+            {
+                ui::i18n::Locale::English
+            } else {
+                ui::i18n::Locale::SimplifiedChinese
+            },
+        );
         assert!(paths::settings_file().starts_with(&home) && paths::data_dir().starts_with(&home));
-        if in_memory_workbench(Path::new(&output)) {
+        if inspections || in_memory_workbench(Path::new(&output)) {
             if let Err(error) = run_visual_tests(project_path, false) {
                 eprintln!("Workbench preview failed: {error:#}");
                 std::process::exit(1);
@@ -687,6 +703,14 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         }
         if completion::requested(Path::new(&output)) {
             return completion::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if inspection_scope::requested(Path::new(&output)) {
+            return inspection_scope::preview(
+                &project_path,
+                Path::new(&output),
+                app_state,
+                &mut cx,
+            );
         }
         return run_tool_window_preview(&project_path, Path::new(&output), app_state, &mut cx);
     }

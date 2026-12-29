@@ -132,7 +132,17 @@ impl QualityPanel {
         self.java.enabled = enabled;
         self.details = false;
         self.selection = None;
-        self.current_only = false;
+        self.view = if self
+            .service
+            .read(cx)
+            .run
+            .as_ref()
+            .is_some_and(|run| run.java_only == enabled)
+        {
+            ReportView::Latest
+        } else {
+            ReportView::All
+        };
         self.filters = Filters::default();
         if let Some(search) = &self.search {
             search.update(cx, |editor, cx| editor.set_text("", window, cx));
@@ -192,7 +202,7 @@ impl QualityPanel {
         let query = &self.filters.query;
         if service.blocked(cx).is_none() {
             for (path, report) in &service.java.files {
-                if self.current_only && service.current.as_ref() != Some(path) {
+                if self.view == ReportView::Current && service.current.as_ref() != Some(path) {
                     continue;
                 }
                 let path_query =
@@ -203,6 +213,14 @@ impl QualityPanel {
                     };
                 let path = Arc::new(path.clone());
                 for (group, items) in report.groups.iter().enumerate() {
+                    if let Some(run) = self.view.run(service)
+                        && !service.results.get(path.as_ref()).is_some_and(|file| {
+                            run.includes(&path, file.stamp)
+                                && items.iter().any(|item| run.shows(&path, item.range))
+                        })
+                    {
+                        continue;
+                    }
                     total += 1;
                     for item in items {
                         match item.source() {
@@ -477,8 +495,11 @@ impl QualityPanel {
                 };
                 let reason = panel.read(cx).service.read(cx).blocked(cx);
                 for (label, scope) in [
+                    (Scope::Visible.label(), Scope::Visible),
                     (ui::t("Current File"), Scope::Current),
                     (ui::t("Open Java files"), Scope::Open),
+                    (Scope::Changes.label(), Scope::Changes),
+                    (Scope::Affected.label(), Scope::Affected),
                     (ui::t("Java files in workspace"), Scope::Workspace),
                 ] {
                     let panel = panel.clone();
@@ -525,7 +546,7 @@ impl QualityPanel {
     fn java_toolbar(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
         let service = self.service.read(cx);
         let busy = service.activity() == PanelActivity::Running;
-        let current = self.current_only;
+        let current = self.view == ReportView::Current;
         let filters = h_flex()
             .gap_1()
             .min_w_0()
@@ -565,16 +586,23 @@ impl QualityPanel {
                             .truncate(),
                     ),
             )
-            .child(
-                Button::new("java-current", ui::t("Current File"))
-                    .toggle_state(current)
-                    .label_size(LabelSize::Small)
-                    .tab_index(0_isize)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.current_only = !current;
-                        this.refilter(cx);
-                    })),
-            );
+            .when(service.run.is_some(), |bar| bar.child(self.scope_menu(cx)))
+            .when(service.run.is_none(), |bar| {
+                bar.child(
+                    Button::new("java-current", ui::t("Current File"))
+                        .toggle_state(current)
+                        .label_size(LabelSize::Small)
+                        .tab_index(0_isize)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.view = if current {
+                                ReportView::All
+                            } else {
+                                ReportView::Current
+                            };
+                            this.refilter(cx);
+                        })),
+                )
+            });
         let second = if compact {
             Some(filters.w_full().flex_none().px_2().py_1())
         } else {
@@ -799,6 +827,7 @@ impl QualityPanel {
                         .filter(|file| file.stamp == *stamp)?;
                     let issue = file.issues.get(*issue_index)?;
                     let issue_index = *issue_index;
+                    let stamp = *stamp;
                     if let Some(reason) = &file.degraded {
                         details = details.child(
                             Label::new(format!("{} · {reason}", ui::t("Limited analysis")))
@@ -820,8 +849,9 @@ impl QualityPanel {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.service.update(cx, |service, cx| {
                                         if row.current(service) {
-                                            service.apply_fix(
+                                            service.preview_fix(
                                                 row.path.as_ref().clone(),
+                                                stamp,
                                                 issue_index,
                                                 fix,
                                                 window,
@@ -1029,6 +1059,21 @@ impl QualityPanel {
         if !compact || details.is_none() {
             if self.java.rows.is_empty() || service.blocked(cx).is_some() {
                 let message = service.blocked(cx).unwrap_or_else(|| {
+                    if let Some(run) = self.view.run(service) {
+                        match run.activity() {
+                            PanelActivity::Failed => return ui::t("Analysis failed"),
+                            PanelActivity::Stopped => return ui::t("Inspection stopped"),
+                            PanelActivity::Incomplete => {
+                                return ui::t("Inspection coverage is incomplete");
+                            }
+                            PanelActivity::Running => return ui::t("Analyzing…"),
+                            PanelActivity::Idle => return ui::t("No eligible files"),
+                            _ if self.java.total == 0 => {
+                                return ui::t("No issues in this inspection scope");
+                            }
+                            _ => {}
+                        }
+                    }
                     if self.java.total > 0 {
                         ui::t("No matching issues")
                     } else if service.activity() == PanelActivity::Running {
@@ -1071,7 +1116,7 @@ impl QualityPanel {
         } else if self.java.total > 0
             && !service.running
             && service.discovery.is_none()
-            && (service.status == ui::t("Waiting for a supported file")
+            && (service.status.is_empty()
                 || service.status == ui::t("Waiting for analysis")
                 || service.status == ui::t("Ready"))
         {
@@ -1080,34 +1125,21 @@ impl QualityPanel {
                 self.java.compiler, self.java.sonar
             )
         } else {
-            service.status.clone()
+            service.status_text(cx).to_owned()
         };
+        let status = self.inspection_status(service, &status);
+        let activity = self
+            .view
+            .run(service)
+            .map_or_else(|| service.activity(), Run::activity);
         root.child(self.java_toolbar(compact, cx))
             .child(body.children(details))
-            .child(
-                h_flex()
-                    .id("inspection-status")
-                    .w_full()
-                    .flex_shrink_0()
-                    .px_2()
-                    .py_0p5()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(cx.theme().colors().border_variant)
-                    .child(
-                        Label::new(status.clone())
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .truncate()
-                            .flex_1(),
-                    )
-                    .child(
-                        Label::new(format!("{} / {}", self.java.rows.len(), self.java.total))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .tooltip(Tooltip::text(status)),
-            )
+            .child(self.status_bar(
+                status,
+                format!("{} / {}", self.java.rows.len(), self.java.total),
+                activity,
+                cx,
+            ))
     }
 }
 

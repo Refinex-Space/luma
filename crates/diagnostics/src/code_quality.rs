@@ -7,6 +7,9 @@ mod inspections;
 mod panel;
 pub mod review;
 mod review_store;
+mod scope;
+#[cfg(test)]
+mod scope_tests;
 
 use agent::{Recheck, TrackedFix};
 use anyhow::{Context as _, Result};
@@ -36,6 +39,12 @@ actions!(
     [
         /// Compare local Java inspection results and build reports.
         ShowJavaQuality,
+        /// Inspect issues that intersect the visible lines in the active editor.
+        AnalyzeVisibleRange,
+        /// Inspect lines changed since HEAD, including unsaved edits.
+        AnalyzeChangedFiles,
+        /// Inspect the active Java file and files in dependent modules and source sets.
+        AnalyzeAffectedJavaFiles,
         /// Analyze the active file with the local engine.
         AnalyzeCurrentFile,
         /// Analyze files open in this workspace.
@@ -83,6 +92,7 @@ struct Edit {
 #[derive(Default)]
 struct FileResult {
     issues: Vec<Issue>,
+    source: Option<scope::Source>,
     degraded: Option<String>,
     stamp: u64,
     digest: Option<ring::digest::Digest>,
@@ -130,22 +140,88 @@ impl AnalysisResults {
 
 #[derive(Clone)]
 enum Scope {
+    Visible,
+    Changes,
+    Affected,
     Current,
     Open,
     Workspace,
     Directory(PathBuf),
 }
 
-struct Options(Config);
+#[derive(Clone)]
+struct Options {
+    config: Config,
+    exclusions: Option<std::sync::Arc<[globset::GlobMatcher]>>,
+}
+
+impl PartialEq for Options {
+    fn eq(&self, other: &Self) -> bool {
+        self.config == other.config
+    }
+}
+
+impl Options {
+    fn new(config: Config) -> Self {
+        // Compile once for this settings revision. An invalid exclusion must
+        // never widen the set of source files handed to the local engine.
+        let exclusions = config
+            .exclude
+            .iter()
+            .flatten()
+            .map(|pattern| {
+                globset::Glob::new(pattern)
+                    .ok()
+                    .map(|glob| glob.compile_matcher())
+            })
+            .collect();
+        Self { config, exclusions }
+    }
+
+    fn eligible(&self, path: &Path) -> bool {
+        let config = &self.config;
+        if config.enabled == Some(false) || language_for(path).is_none() {
+            return false;
+        }
+        let key = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("docker")
+            .to_ascii_lowercase();
+        if config.languages.as_ref().and_then(|map| map.get(&key)) == Some(&false) {
+            return false;
+        }
+        !Self::excluded_path(path, false) && self.permits(path)
+    }
+
+    fn excluded_path(path: &Path, directory: bool) -> bool {
+        path.iter().any(|part| match part.to_str() {
+            Some("target") if directory => {
+                !project::java_quality::target_is_package_directory(path)
+            }
+            Some("target") => !project::java_quality::target_is_java_package(path),
+            Some("node_modules" | ".git" | ".gradle" | "vendor" | ".venv" | "dist") => true,
+            _ => false,
+        })
+    }
+
+    fn permits(&self, path: &Path) -> bool {
+        self.exclusions
+            .as_ref()
+            .is_some_and(|patterns| !patterns.iter().any(|pattern| pattern.is_match(path)))
+    }
+}
+
 impl Settings for Options {
     fn from_settings(content: &settings::SettingsContent) -> Self {
-        Self(content.project.code_quality.clone().unwrap_or_default())
+        Self::new(content.project.code_quality.clone().unwrap_or_default())
     }
 }
 
 #[derive(Clone, PartialEq)]
 struct Policy {
-    user: Config,
+    roots: BTreeMap<EntityId, std::sync::Arc<Path>>,
+    user: Options,
     visibility: project::WorktreeSettings,
     local_visibility: Vec<(
         settings::WorktreeId,
@@ -155,20 +231,74 @@ struct Policy {
     local: Vec<(
         settings::WorktreeId,
         std::sync::Arc<util::rel_path::RelPath>,
-        Config,
+        Options,
     )>,
 }
+
 impl Policy {
+    fn visible_roots(project: &Project, cx: &App) -> BTreeMap<EntityId, std::sync::Arc<Path>> {
+        project
+            .visible_worktrees(cx)
+            .map(|tree| (tree.entity_id(), tree.read(cx).abs_path()))
+            .collect()
+    }
+
+    fn current_roots(&self, project: &Project, cx: &App) -> bool {
+        self.roots == Self::visible_roots(project, cx)
+    }
+
+    fn permits_directory(&self, tree: project::WorktreeId, path: &util::rel_path::RelPath) -> bool {
+        let relative = path.as_std_path();
+        if Options::excluded_path(relative, true) {
+            return false;
+        }
+        let directory = relative.join("");
+        let allows = |options: &Options| {
+            options.config.enabled != Some(false)
+                && options.permits(relative)
+                && options.permits(&directory)
+        };
+        allows(&self.user)
+            && self
+                .local
+                .iter()
+                .all(|(id, dir, options)| *id != tree || !path.starts_with(dir) || allows(options))
+    }
+
+    fn source(&self, tree: project::WorktreeId, path: &util::rel_path::RelPath) -> Option<&Config> {
+        let relative = path.as_std_path();
+        let mut effective = &self.user;
+        let mut depth = 0;
+        // Local rule overrides are allowed, but a child's exclusion list must
+        // not opt a file back into a scan its parent explicitly excluded.
+        for (owner, directory, options) in &self.local {
+            if *owner != tree || !path.starts_with(directory) {
+                continue;
+            }
+            if directory.as_unix_str().len() >= depth {
+                if !effective.permits(relative) {
+                    return None;
+                }
+                effective = options;
+                depth = directory.as_unix_str().len();
+            } else if !options.permits(relative) {
+                return None;
+            }
+        }
+        effective.eligible(relative).then_some(&effective.config)
+    }
+
     fn read(project: &Project, cx: &App) -> Self {
         let local = cx
             .global::<SettingsStore>()
             .get_all_locals::<Options>()
             .into_iter()
             .filter(|(id, _, _)| project.worktree_for_id(*id, cx).is_some())
-            .map(|(id, path, options)| (id, path, options.0.clone()))
+            .map(|(id, path, options)| (id, path, options.clone()))
             .collect();
         Self {
-            user: Options::get_global(cx).0.clone(),
+            roots: Self::visible_roots(project, cx),
+            user: Options::get_global(cx).clone(),
             visibility: project::WorktreeSettings::get_global(cx).clone(),
             local_visibility: cx
                 .global::<SettingsStore>()
@@ -193,7 +323,10 @@ struct QualityService {
     last_outcome: PanelActivity,
     running: bool,
     current: Option<PathBuf>,
+    active_editor: Option<WeakEntity<Editor>>,
     results: AnalysisResults,
+    run: Option<scope::Run>,
+    request_id: u64,
     tracked_fix: Option<TrackedFix>,
     engine: Option<Engine>,
     pending: VecDeque<PathBuf>,
@@ -203,6 +336,9 @@ struct QualityService {
     signatures: HashMap<PathBuf, u64>,
     signature_checks: HashMap<PathBuf, Task<()>>,
     active_analysis: Option<PathBuf>,
+    impact_jobs: HashMap<project::WorktreeId, scope::ImpactJob>,
+    java_models: HashMap<project::WorktreeId, project::java_project::JavaSemanticState>,
+    background_limitation: Option<&'static str>,
     task: Option<Task<()>>,
     idle: Option<Task<()>>,
     tracked: HashMap<EntityId, (PathBuf, Subscription)>,
@@ -225,6 +361,30 @@ fn register(workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Con
     let handle = cx.weak_entity();
     let service = cx.new(|cx: &mut Context<QualityService>| {
         cx.subscribe(&project, QualityService::on_project).detach();
+        cx.subscribe(
+            &project.read(cx).git_store().clone(),
+            QualityService::on_git,
+        )
+        .detach();
+        cx.observe(&project, |service, project, cx| {
+            let project = project.read(cx);
+            let changed = service
+                .java_models
+                .iter_mut()
+                .filter_map(|(tree, known)| {
+                    let current = project.java_semantic_state(*tree, None);
+                    if *known == current {
+                        return None;
+                    }
+                    *known = current;
+                    Some(*tree)
+                })
+                .collect::<Vec<_>>();
+            for tree in changed {
+                service.java_model_changed(tree, cx);
+            }
+        })
+        .detach();
         cx.observe_global::<SettingsStore>(|service, cx| {
             let policy = Policy::read(service.project.read(cx), cx);
             if policy != service.policy {
@@ -253,12 +413,15 @@ fn register(workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Con
             project,
             workspace: handle,
             server,
-            status: ui::t("Waiting for a supported file").into(),
+            status: String::new(),
             last_outcome: PanelActivity::Idle,
             running: false,
             results: AnalysisResults::default(),
+            run: None,
+            request_id: 0,
             tracked_fix: None,
             current: None,
+            active_editor: None,
             engine: None,
             pending: VecDeque::new(),
             discovery: None,
@@ -267,6 +430,9 @@ fn register(workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Con
             signatures: HashMap::new(),
             signature_checks: HashMap::new(),
             active_analysis: None,
+            impact_jobs: HashMap::new(),
+            java_models: HashMap::new(),
+            background_limitation: None,
             task: None,
             idle: None,
             tracked: HashMap::new(),
@@ -283,6 +449,7 @@ fn register(workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Con
                 .await;
             this.update(cx, |this, cx| {
                 this.optional = optional;
+                cx.notify();
                 if this.activity() == PanelActivity::Stopped {
                     return;
                 }
@@ -332,6 +499,9 @@ fn register(workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Con
             });
         }};
     }
+    register!(AnalyzeVisibleRange, scan, Scope::Visible);
+    register!(AnalyzeChangedFiles, scan, Scope::Changes);
+    register!(AnalyzeAffectedJavaFiles, scan, Scope::Affected);
     register!(AnalyzeCurrentFile, scan, Scope::Current);
     register!(AnalyzeOpenFiles, scan, Scope::Open);
     register!(AnalyzeWorkspace, scan, Scope::Workspace);
@@ -391,49 +561,44 @@ fn severity(level: &str) -> u8 {
     }
 }
 
-fn eligible(path: &Path, config: &Config) -> bool {
-    if config.enabled == Some(false) || language_for(path).is_none() {
-        return false;
-    }
-    let key = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("docker")
-        .to_ascii_lowercase();
-    if config.languages.as_ref().and_then(|map| map.get(&key)) == Some(&false) {
-        return false;
-    }
-    if path.components().any(|part| {
-        matches!(
-            part.as_os_str().to_str(),
-            Some("node_modules" | ".git" | "target" | ".gradle" | "vendor" | ".venv" | "dist")
-        )
-    }) {
-        return false;
-    }
-    !config.exclude.iter().flatten().any(|pattern| {
-        globset::Glob::new(pattern)
-            .map(|glob| glob.compile_matcher().is_match(path))
-            .unwrap_or(true)
-    })
-}
-
 impl QualityService {
+    fn status_text(&self, cx: &App) -> &str {
+        if !self.status.is_empty() {
+            return &self.status;
+        }
+        match self
+            .current
+            .as_deref()
+            .and_then(|path| self.config(path, cx))
+        {
+            Some((_, _, config)) if config.automatic == Some(false) => ui::t("Manual"),
+            Some(_) => ui::t("Waiting for analysis"),
+            None => ui::t("Waiting for a supported file"),
+        }
+    }
+
     fn activity(&self) -> PanelActivity {
         if self.running
             || self.discovery.is_some()
+            || !self.impact_jobs.is_empty()
             || !self.pending.is_empty()
             || !self.timers.is_empty()
         {
             PanelActivity::Running
+        } else if self.last_outcome == PanelActivity::Failed {
+            PanelActivity::Failed
         } else {
-            self.last_outcome
+            self.run
+                .as_ref()
+                .map(scope::Run::activity)
+                .filter(|activity| *activity != PanelActivity::Idle)
+                .unwrap_or(self.last_outcome)
         }
     }
 
     fn blocked(&self, cx: &App) -> Option<&'static str> {
         let project = self.project.read(cx);
-        if Options::get_global(cx).0.enabled == Some(false) {
+        if Options::get_global(cx).config.enabled == Some(false) {
             Some(ui::t("Disabled"))
         } else if project.is_shared() || !project.is_local() {
             Some(ui::t("Paused in shared or remote projects"))
@@ -463,39 +628,36 @@ impl QualityService {
             _ => {}
         }
         let location = project.project_path_for_absolute_path(path, cx)?;
-        let entry = project.entry_for_path(&location, cx)?;
-        if entry.is_ignored
-            || entry.is_private
-            || entry.is_external
-            || entry.is_fifo
-            || entry.canonical_path.is_some()
-        {
+        if !project::symbol_index::can_inspect_source(project, &location, false, cx) {
             return None;
         }
-        let config = &Options::get(
+        let options = Options::get(
             Some(SettingsLocation {
                 worktree_id: location.worktree_id,
                 path: &location.path,
             }),
             cx,
-        )
-        .0;
+        );
         let tree = project.worktree_for_id(location.worktree_id, cx)?;
         let tree = tree.read(cx);
         if !tree.is_visible() || !tree.root_entry()?.is_dir() {
             return None;
         }
         let root = tree.abs_path().to_path_buf();
-        if !eligible(path.strip_prefix(&root).ok()?, config) {
+        let expected = self.policy.source(location.worktree_id, &location.path)?;
+        if &options.config != expected
+            || path.strip_prefix(&root).ok()? != location.path.as_std_path()
+        {
             return None;
         }
-        Some((location, root, config.clone()))
+        Some((location, root, options.config.clone()))
     }
 
     fn refresh(&mut self, workspace: &Workspace, cx: &mut Context<Self>) {
         let mut tracked = HashMap::new();
         let active = workspace.active_item_as::<Editor>(cx);
         self.current = None;
+        self.active_editor = active.as_ref().map(Entity::downgrade);
         for editor in workspace.items_of_type::<Editor>(cx).collect::<Vec<_>>() {
             let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() else {
                 continue;
@@ -509,7 +671,15 @@ impl QualityService {
             if language_for(&path).is_none() {
                 continue;
             }
-            let id = editor.entity_id();
+            // Splits have independent action providers but share one mutable document.
+            let provider = Rc::new(fixes::Provider(cx.weak_entity()));
+            editor.update(cx, |editor, _| {
+                editor.register_code_action_provider(provider)
+            });
+            let id = buffer.entity_id();
+            if tracked.contains_key(&id) {
+                continue;
+            }
             let subscription = if let Some((previous, subscription)) = self.tracked.remove(&id) {
                 if previous != path {
                     self.invalidate(&previous, cx);
@@ -519,12 +689,7 @@ impl QualityService {
                 subscription
             } else {
                 self.compare_java_signature(&buffer, &path, true, cx);
-                let provider = Rc::new(fixes::Provider(cx.weak_entity()));
-                editor.update(cx, |editor, _| {
-                    editor.register_code_action_provider(provider)
-                });
-                self.invalidate(&path, cx);
-                self.schedule(path.clone(), cx);
+                self.reconcile_open(&path, &buffer, cx);
                 cx.subscribe(&buffer, move |service, buffer, event: &BufferEvent, cx| {
                     if !matches!(
                         event,
@@ -595,9 +760,16 @@ impl QualityService {
                 self.java_diagnostics_changed(*language_server_id, paths, cx);
             }
             project::Event::LanguageServerRemoved(server) => self.java_server_removed(*server, cx),
-            project::Event::RemoteIdChanged(_)
+            project::Event::RemoteIdChanged(_) | project::Event::Closed => self.reconfigure(cx),
+            project::Event::WorktreeAdded(_)
             | project::Event::WorktreeRemoved(_)
-            | project::Event::Closed => self.reconfigure(cx),
+            | project::Event::WorktreePathsChanged { .. } => {
+                let project = self.project.read(cx);
+                if !self.policy.current_roots(project, cx) {
+                    self.policy = Policy::read(project, cx);
+                    self.inputs_changed(cx);
+                }
+            }
             project::Event::WorktreeUpdatedEntries(id, changes) => {
                 let Some(tree) = self.project.read(cx).worktree_for_id(*id, cx) else {
                     return;
@@ -648,6 +820,8 @@ impl QualityService {
                         return;
                     }
                     if (self.results.contains_key(&path)
+                        || self.active_analysis.as_ref() == Some(&path)
+                        || self.pending.contains(&path)
                         || self
                             .tracked_fix
                             .as_ref()
@@ -660,7 +834,7 @@ impl QualityService {
                         }
                     }
                 }
-                if !external.is_empty() {
+                if !external.is_empty() && self.java_models.contains_key(id) {
                     self.recheck_java_consumers(*id, &external, cx);
                 }
             }
@@ -681,7 +855,17 @@ impl QualityService {
         let Some((location, _, config)) = self.config(path, cx) else {
             return;
         };
+        self.watch_java_model(location.worktree_id, cx);
         if config.automatic == Some(false) || buffer.read(cx).len() > file_limit(&config) {
+            // No declaration comparison is allowed. Retract consumers on a
+            // possible API change without reading or dispatching their text.
+            if !initial && (!self.results.is_empty() || self.active_analysis.is_some()) {
+                self.invalidate_java_consumers(
+                    location.worktree_id,
+                    &BTreeSet::from([path.to_owned()]),
+                    cx,
+                );
+            }
             return;
         }
         let path = path.to_owned();
@@ -730,41 +914,10 @@ impl QualityService {
         );
     }
 
-    fn recheck_java_consumers(
-        &mut self,
-        tree: project::WorktreeId,
-        changed: &BTreeSet<PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.blocked(cx).is_some() {
-            return;
-        }
-        let project = self.project.read(cx);
-        let Some(state) = project.java_project(tree) else {
-            return;
-        };
-        let Some(snapshot) = state.snapshot().filter(|_| {
-            matches!(
-                state.status(),
-                project::java_project::JavaImportStatus::Ready
-            )
-        }) else {
-            return;
-        };
-        let candidates = self.tracked.values().map(|(path, _)| path).filter(|path| {
-            language_for(path) == Some("java")
-                && self.config(path, cx).is_some_and(|(location, _, config)| {
-                    location.worktree_id == tree && config.automatic != Some(false)
-                })
-        });
-        let affected = snapshot.affected_java_sources(changed, candidates);
-        for path in affected {
-            self.invalidate(&path, cx);
-            self.schedule(path, cx);
-        }
-    }
-
     fn invalidate(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(run) = self.run.as_mut() {
+            run.invalidate(path);
+        }
         if self.active_analysis.as_deref() == Some(path) {
             self.active_analysis = None;
         }
@@ -813,9 +966,13 @@ impl QualityService {
                     this.timers.remove(&path);
                     this.pending.retain(|queued| queued != &path);
                     if !this.running {
+                        this.background_limitation = None;
                         this.failures = 0;
                         this.last_error = None;
                         this.skipped = 0;
+                    }
+                    if let Some(run) = &mut this.run {
+                        run.share(&path);
                     }
                     this.pending.push_front(path);
                     this.next(cx);
@@ -827,6 +984,9 @@ impl QualityService {
 
     fn reconfigure(&mut self, cx: &mut Context<Self>) {
         self.cancel(cx);
+        self.java_models.clear();
+        self.signatures.clear();
+        self.run = None;
         self.last_outcome = PanelActivity::Idle;
         self.reset_review(cx);
         self.reset_java_reports();
@@ -842,22 +1002,30 @@ impl QualityService {
             });
         }
         self.load_inspections(cx);
-        self.status = self
-            .blocked(cx)
-            .unwrap_or(ui::t("Waiting for analysis"))
-            .into();
+        self.status = self.blocked(cx).unwrap_or_default().into();
         for path in self
             .tracked
             .values()
             .map(|(path, _)| path.clone())
             .collect::<Vec<_>>()
         {
+            // Re-enabling automatic checks needs the same baseline as opening
+            // the file. A body-only edit must not fan out to the whole module.
+            if language_for(&path) == Some("java")
+                && let Some((location, _, _)) = self.config(&path, cx)
+                && let Some(buffer) = self.project.read(cx).get_open_buffer(&location, cx)
+            {
+                self.compare_java_signature(&buffer, &path, true, cx);
+            }
             self.schedule(path, cx);
         }
         cx.notify();
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some(run) = self.run.as_mut() {
+            run.stop();
+        }
         self.review.stop();
         if let Some(fix) = &mut self.tracked_fix
             && matches!(fix.state, Recheck::Analyzing(_))
@@ -865,10 +1033,12 @@ impl QualityService {
             fix.state = Recheck::Stopped;
         }
         self.sequence += 1;
+        self.request_id += 1;
         self.pending.clear();
         self.timers.clear();
-        self.signatures.clear();
         self.signature_checks.clear();
+        self.impact_jobs.clear();
+        self.background_limitation = None;
         self.active_analysis = None;
         self.task = None;
         self.idle = None;
@@ -889,129 +1059,92 @@ impl QualityService {
         self.reconfigure(cx);
         self.scan(Scope::Open, cx);
     }
-    fn scan(&mut self, scope: Scope, cx: &mut Context<Self>) {
-        self.scan_files(scope, false, cx);
-    }
 
-    fn scan_files(&mut self, scope: Scope, java_only: bool, cx: &mut Context<Self>) {
+    fn recheck_applied_fix(&mut self, path: PathBuf, in_scope: bool, cx: &mut Context<Self>) {
         if let Some(reason) = self.blocked(cx) {
             self.status = reason.into();
             cx.notify();
             return;
         }
-        let limit = Options::get_global(cx)
-            .0
-            .max_files
-            .unwrap_or(500)
-            .clamp(1, 5000) as usize;
-        let mut paths = Vec::new();
-        match &scope {
-            Scope::Current => paths.extend(self.current.clone()),
-            Scope::Open => paths.extend(self.tracked.values().map(|(path, _)| path.clone())),
-            Scope::Workspace | Scope::Directory(_) => {
-                let trees = self
-                    .project
-                    .read(cx)
-                    .visible_worktrees(cx)
-                    .map(|tree| tree.read(cx).snapshot())
-                    .collect::<Vec<_>>();
-                let optional = self.optional;
-                let policy = self.policy.clone();
-                self.status = ui::t("Finding files…").into();
-                self.discovery = Some(cx.spawn(async move |this, cx| {
-                    let paths = cx
-                        .background_spawn(async move {
-                            let mut paths = Vec::new();
-                            for snapshot in trees {
-                                for entry in snapshot.files(false, 0) {
-                                    if entry.is_external
-                                        || entry.is_private
-                                        || entry.is_fifo
-                                        || entry.canonical_path.is_some()
-                                    {
-                                        continue;
-                                    }
-                                    let path = snapshot.absolutize(&entry.path);
-                                    if java_only && language_for(&path) != Some("java") {
-                                        continue;
-                                    }
-                                    if let Scope::Directory(dir) = &scope
-                                        && !path.starts_with(dir)
-                                    {
-                                        continue;
-                                    }
-                                    match language_for(&path) {
-                                        None => continue,
-                                        Some("web") if !optional.0 => continue,
-                                        Some("yaml" | "json" | "docker" | "terraform")
-                                            if !optional.1 =>
-                                        {
-                                            continue;
-                                        }
-                                        _ => {}
-                                    }
-                                    let relative = path
-                                        .strip_prefix(snapshot.abs_path().as_ref())
-                                        .unwrap_or(&path);
-                                    let options = policy
-                                        .local
-                                        .iter()
-                                        .rev()
-                                        .find(|(id, dir, _)| {
-                                            *id == snapshot.id() && entry.path.starts_with(dir)
-                                        })
-                                        .map(|(_, _, options)| options)
-                                        .unwrap_or(&policy.user);
-                                    if eligible(relative, options)
-                                        && entry.size <= file_limit(options) as u64
-                                    {
-                                        paths.push(path);
-                                        if paths.len() > limit {
-                                            return paths;
-                                        }
-                                    }
-                                }
-                            }
-                            paths
-                        })
-                        .await;
-                    this.update(cx, |this, cx| {
-                        this.discovery = None;
-                        this.enqueue(paths, limit, false, cx);
-                    })
-                    .log_err();
-                }));
-                cx.notify();
-                return;
-            }
+        self.timers.remove(&path);
+        if in_scope {
+            self.include_fix_recheck(&path, cx);
         }
-        if java_only {
-            paths.retain(|path| language_for(path) == Some("java"));
-        }
-        self.enqueue(paths, limit, matches!(scope, Scope::Current), cx);
+        self.enqueue(vec![path], 1, true, cx);
+    }
+
+    fn scan(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        self.scan_files(scope, false, cx);
     }
 
     fn enqueue(
         &mut self,
-        mut paths: Vec<PathBuf>,
+        paths: Vec<PathBuf>,
         limit: usize,
         priority: bool,
         cx: &mut Context<Self>,
     ) {
-        paths.sort();
+        self.enqueue_batch(paths, limit, priority, false, cx);
+    }
+
+    fn enqueue_batch(
+        &mut self,
+        mut paths: Vec<PathBuf>,
+        limit: usize,
+        priority: bool,
+        manual: bool,
+        cx: &mut Context<Self>,
+    ) {
+        paths.sort_unstable();
         paths.dedup();
         if !self.running {
+            self.background_limitation = None;
             self.failures = 0;
             self.skipped = 0;
             self.last_error = None;
         }
+        let requested = paths.len();
+        paths.retain(|path| {
+            let eligible = self.config(path, cx).is_some_and(|(location, _, config)| {
+                self.project
+                    .read(cx)
+                    .entry_for_path(&location, cx)
+                    .is_some_and(|entry| entry.size <= file_limit(&config) as u64)
+            });
+            if !eligible
+                && let Some(fix) = self.tracked_fix.as_mut().filter(|fix| fix.path == *path)
+            {
+                fix.state = Recheck::NoCoverage;
+            }
+            eligible
+        });
+        self.skipped += requested - paths.len();
         if paths.len() > limit {
             self.skipped += paths.len() - limit;
             paths.truncate(limit);
         }
+        let queued = self
+            .pending
+            .iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
+        if let Some(run) = &mut self.run {
+            if manual {
+                run.plan(&paths, &queued, requested - paths.len());
+            } else {
+                for path in &paths {
+                    run.share(path);
+                }
+            }
+        }
+        if priority {
+            self.pending
+                .retain(|path| paths.binary_search(path).is_err());
+            paths.reverse();
+        }
         for path in paths {
             self.timers.remove(&path);
-            if !self.pending.contains(&path) {
+            if priority || !queued.contains(&path) {
                 if priority {
                     self.pending.push_front(path);
                 } else {
@@ -1019,11 +1152,26 @@ impl QualityService {
                 }
             }
         }
+        if manual
+            && let Some(active) = self.current.as_ref()
+            && let Some(index) = self.pending.iter().position(|path| path == active)
+            && let Some(path) = self.pending.remove(index)
+        {
+            self.pending.push_front(path);
+        }
         if self.pending.is_empty() && !self.running {
-            self.last_outcome = PanelActivity::Idle;
+            self.last_outcome = if self.skipped > 0 {
+                PanelActivity::Incomplete
+            } else {
+                PanelActivity::Idle
+            };
             self.status = ui::t("No eligible files").into();
+            self.finish_review(cx);
             cx.notify();
             return;
+        }
+        if self.running {
+            cx.notify();
         }
         self.next(cx);
     }
@@ -1037,44 +1185,61 @@ impl QualityService {
             return;
         }
         while let Some(path) = self.pending.pop_front() {
-            let (Some((location, root, config)), Some(language)) =
-                (self.config(&path, cx), language_for(&path))
-            else {
+            let source = scope::Source::capture(self, &path, cx);
+            let (Some((location, root, config)), Some(language), Some(source)) = (
+                self.config(&path, cx),
+                language_for(&path),
+                source.filter(|source| source.within_limit()),
+            ) else {
                 if let Some(fix) = self.tracked_fix.as_mut().filter(|fix| fix.path == path) {
                     fix.state = Recheck::NoCoverage;
+                }
+                if let Some(run) = &mut self.run {
+                    run.invalidate(&path);
                 }
                 self.skipped += 1;
                 continue;
             };
-            let tracked = self.tracked_fix.as_mut().filter(|fix| fix.path == path);
-            if self
-                .project
-                .read(cx)
-                .entry_for_path(&location, cx)
-                .is_some_and(|entry| entry.size > file_limit(&config) as u64)
+            if language == "java" {
+                self.watch_java_model(location.worktree_id, cx);
+            }
+            if let Some(run) = &self.run
+                && run.retrying(&path)
+                && !run.retry_matches(self, &path, &location, &source, cx)
             {
-                if let Some(fix) = tracked {
-                    fix.state = Recheck::NoCoverage;
+                if let Some(run) = &mut self.run {
+                    run.invalidate(&path);
                 }
                 self.skipped += 1;
                 continue;
             }
             self.sequence += 1;
             let stamp = self.sequence;
-            if let Some(fix) = tracked {
+            if let Some(run) = &mut self.run {
+                run.start(&path, stamp, source.identity());
+            }
+            if let Some(fix) = self.tracked_fix.as_mut().filter(|fix| fix.path == path) {
                 fix.state = Recheck::Analyzing(stamp);
             }
             self.idle = None;
             self.running = true;
             self.active_analysis = Some(path.clone());
 
-            let engine = self.engine.take();
-            let state = if engine.is_none() {
+            let changed_lines = self
+                .run
+                .as_ref()
+                .is_some_and(|run| run.checking_changes(&path, stamp));
+            let state = if self.engine.is_none() {
                 ui::t("Initializing")
             } else {
                 ui::t("Analyzing")
             };
-            self.status = format!("{state} · {} remaining", self.pending.len() + 1);
+            let remaining = self.pending.len() + 1;
+            self.status = if ui::is_chinese() {
+                format!("{state} · 剩余 {remaining} 个文件")
+            } else {
+                format!("{state} · {remaining} remaining")
+            };
             cx.notify();
             let open = self
                 .project
@@ -1089,7 +1254,8 @@ impl QualityService {
                                 && service.active_analysis.as_ref() == Some(&path)
                                 && service.blocked(cx).is_none()
                                 && buffer_path(buffer, cx).as_ref() == Some(&path)
-                                && service.config(&path, cx).is_some(),
+                                && scope::Source::capture(service, &path, cx).as_ref()
+                                    == Some(&source),
                             ui::t("Analysis target is no longer available")
                         );
                         Ok::<_, anyhow::Error>(buffer.text_snapshot())
@@ -1098,6 +1264,11 @@ impl QualityService {
                         snapshot.len() <= file_limit(&config),
                         ui::t("File exceeds analysis limit")
                     );
+                    if changed_lines {
+                        Self::project_changes(&this, &buffer, &path, stamp, &source, &snapshot, cx)
+                            .await?;
+                    }
+                    let engine = this.update(cx, |service, _| service.engine.take())?;
                     let version = snapshot.version().clone();
                     let request_path = path.clone();
                     let heap = config.heap_mb.unwrap_or(1024).clamp(384, 4096);
@@ -1135,6 +1306,7 @@ impl QualityService {
                     }
                     let result = result.map(|mut result| {
                         result.buffer = Some((buffer.entity_id(), version));
+                        result.source = Some(source);
                         result.stamp = stamp;
                         result
                     });
@@ -1166,6 +1338,8 @@ impl QualityService {
                     let checking = this.tracked_fix.as_ref().is_some_and(|fix| {
                         fix.path == path && fix.state == Recheck::Analyzing(stamp)
                     });
+                    let worker_exited =
+                        result.as_ref().is_ok_and(|(engine, _, _)| engine.is_none());
                     let outcome = result.and_then(|(engine, result, buffer)| {
                         this.engine = engine;
                         let mut result = result?;
@@ -1173,6 +1347,7 @@ impl QualityService {
                         if (result.unsaved && !this.tracked.values().any(|(open, _)| open == &path))
                             || buffer_path(buffer.read(cx), cx).as_ref() != Some(&path)
                             || !result.matches(&buffer, cx)
+                            || !result.source_current(this, &path, cx)
                         {
                             this.skipped += 1;
                             return Ok(Recheck::Stale);
@@ -1197,18 +1372,39 @@ impl QualityService {
                     if let Some(fix) = this.tracked_fix.as_mut().filter(|_| checking) {
                         fix.state = outcome.as_ref().copied().unwrap_or(Recheck::Failed);
                     }
+                    if let Some(run) = &mut this.run {
+                        run.finish(&path, stamp, this.results.get(&path), outcome.is_err());
+                    }
                     if let Err(error) = outcome {
                         if this.results.remove(&path).is_some() {
                             this.refresh_java_report(&path, false, cx);
                             this.publish(&path, &[], cx).log_err();
                         }
                         this.failures += 1;
-                        this.last_error = Some(error.to_string());
-                        if this.engine.is_none() {
+                        let error = error.to_string();
+                        this.last_error =
+                            Some(if error == "Analyzer could not parse or index this file" {
+                                if language == "java" {
+                                    ui::t(
+                                        "Check Java syntax and compiled dependencies, then retry.",
+                                    )
+                                    .into()
+                                } else {
+                                    ui::t("Could not parse or index this file.").into()
+                                }
+                            } else {
+                                error
+                            });
+                        if worker_exited {
                             if let Some(fix) = &mut this.tracked_fix
                                 && this.pending.contains(&fix.path)
                             {
                                 fix.state = Recheck::Failed;
+                            }
+                            if let Some(run) = &mut this.run {
+                                for pending in &this.pending {
+                                    run.invalidate(pending);
+                                }
                             }
                             this.pending.clear();
                         }
@@ -1234,6 +1430,9 @@ impl QualityService {
             } else {
                 format!("Partial · {}+ skipped", self.skipped)
             }
+        } else if let Some(limitation) = self.background_limitation {
+            self.last_outcome = PanelActivity::Incomplete;
+            limitation.into()
         } else if partial > 0 {
             self.last_outcome = PanelActivity::Incomplete;
             if ui::is_chinese() {
@@ -1386,6 +1585,7 @@ mod tests {
 
     #[test]
     fn code_quality_filters_before_launch() {
+        let eligible = |path: &Path, config: &Config| Options::new(config.clone()).eligible(path);
         let mut config = Config::default();
         assert_eq!(language_for(Path::new("entry.tsx")), Some("ts"));
         assert_eq!(language_for(Path::new("a.kt")), Some("kotlin"));
@@ -1394,6 +1594,10 @@ mod tests {
         assert!(!eligible(Path::new("node_modules/app.js"), &config));
         config.exclude = Some(vec!["**/generated/**".into()]);
         assert!(!eligible(Path::new("src/generated/App.java"), &config));
+        assert!(eligible(Path::new("src/App.java"), &config));
+        let mut invalid = config.clone();
+        invalid.exclude = Some(vec!["[".into()]);
+        assert!(!eligible(Path::new("src/App.java"), &invalid));
         config.languages = Some(BTreeMap::from([("java".into(), false)]));
         assert!(!eligible(Path::new("src/App.java"), &config));
         config.enabled = Some(false);

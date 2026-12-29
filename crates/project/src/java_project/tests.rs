@@ -194,6 +194,22 @@ async fn java_project_affected_sources_follow_dependency_direction_and_test_scop
         BTreeSet::from([test.clone(), other.clone()])
     );
     assert_eq!(affected(&test), BTreeSet::from([other]));
+    let changes = BTreeSet::from([lib.clone()]);
+    let impact = snapshot.java_source_impact(&changes);
+    assert_eq!(impact(&app), JavaSourceImpact::Affected);
+    assert_eq!(impact(&test), JavaSourceImpact::Affected);
+    assert_eq!(impact(&lib), JavaSourceImpact::Independent);
+    assert_eq!(
+        impact(&root.join("unowned/src/App.java")),
+        JavaSourceImpact::Unknown
+    );
+    let unknown = BTreeSet::from([root.join("unowned/Source.java")]);
+    let impact = snapshot.java_source_impact(&unknown);
+    assert_eq!(impact(&app), JavaSourceImpact::Unknown);
+    assert_eq!(
+        impact(&root.join("application/apt/Generated.java")),
+        JavaSourceImpact::Independent
+    );
 }
 
 #[gpui::test]

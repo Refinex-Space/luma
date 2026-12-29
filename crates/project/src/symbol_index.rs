@@ -1177,7 +1177,7 @@ pub(crate) fn can_check_manifest(project: &Project, path: &ProjectPath, cx: &App
         })
 }
 
-fn visible_source_settings(
+pub(crate) fn visible_source_settings(
     settings: &crate::WorktreeSettings,
     path: &RelPath,
     writable: bool,
@@ -1202,6 +1202,15 @@ fn visible_source_entry(entry: &Entry) -> bool {
 pub fn source_scope(
     project: &Project,
     id: WorktreeId,
+    cx: &App,
+) -> Option<impl Fn(&ProjectPath) -> bool + Send + Sync + 'static + use<>> {
+    captured_source_scope(project, id, false, cx)
+}
+
+fn captured_source_scope(
+    project: &Project,
+    id: WorktreeId,
+    directory: bool,
     cx: &App,
 ) -> Option<impl Fn(&ProjectPath) -> bool + Send + Sync + 'static + use<>> {
     let store = project.worktree_store();
@@ -1232,11 +1241,15 @@ pub fn source_scope(
         .collect::<Vec<_>>();
     let policies = directory_policies(id, cx);
     let tree = tree.snapshot();
+    // A worktree walk visits siblings together. Retain just the last parent
+    // in this immutable snapshot, never a file's authorization or a live grant.
+    let last_parent = Mutex::new(None::<(Arc<RelPath>, bool)>);
     Some(move |path: &ProjectPath| {
         if path.worktree_id != id || path.path.as_unix_str().chars().any(char::is_control) {
             return false;
         }
-        let check_generated = path.path.extension() == Some("java") && !generated.is_empty();
+        let check_generated =
+            (directory || path.path.extension() == Some("java")) && !generated.is_empty();
         if !nested.is_empty() || check_generated {
             let absolute = root.join(path.path.as_std_path());
             if nested.iter().any(|root| absolute.starts_with(root))
@@ -1245,15 +1258,194 @@ pub fn source_scope(
                 return false;
             }
         }
-        tree.entry_for_path(&path.path)
-            .is_some_and(|entry| eligible(entry, false))
-            && policies.iter().all(|(scope, policy)| {
-                !path.path.starts_with(scope) || visible_source_settings(policy, &path.path, false)
-            })
-            && path
-                .path
-                .ancestors()
-                .all(|part| tree.entry_for_path(part).is_some_and(visible_source_entry))
+        if !tree.entry_for_path(&path.path).is_some_and(|entry| {
+            let kind = if directory {
+                entry.kind.is_unloaded()
+            } else {
+                eligible(entry, false)
+            };
+            kind && visible_source_entry(entry)
+        }) {
+            return false;
+        }
+        if let Some(parent) = path.path.parent() {
+            let mut cached = last_parent.lock();
+            if let Some((previous, allowed)) = cached.as_ref()
+                && previous.as_ref() == parent
+            {
+                if !allowed {
+                    return false;
+                }
+            } else {
+                let Some(directory) = tree.entry_for_path(parent) else {
+                    return false;
+                };
+                let allowed = visible_source_entry(directory)
+                    && parent
+                        .ancestors()
+                        .skip(1)
+                        .all(|part| tree.entry_for_path(part).is_some_and(visible_source_entry))
+                    && policies.iter().all(|(scope, policy)| {
+                        !parent.starts_with(scope) || visible_source_settings(policy, parent, false)
+                    });
+                *cached = Some((directory.path.clone(), allowed));
+                if !allowed {
+                    return false;
+                }
+            }
+        }
+        policies.iter().all(|(scope, policy)| {
+            if !path.path.starts_with(scope) {
+                return true;
+            }
+            // A setting scoped to this exact path was not checked on its parent.
+            if &path.path == scope {
+                return visible_source_settings(policy, &path.path, false);
+            }
+            !policy.private_files.is_match(&path.path)
+                && !policy.file_scan_exclusions.is_match(&path.path)
+                && !policy.hidden_files.is_match(&path.path)
+        })
+    })
+}
+
+/// Expand only metadata which an explicit inspection needs. This follows the
+/// worktree's deferred scan mechanism, without expanding the user's project tree.
+pub fn prepare_inspection_sources(
+    project: &Entity<Project>,
+    include: impl Fn(WorktreeId, &std::path::Path, &RelPath) -> bool + Send + Sync + 'static,
+    cx: &App,
+) -> Task<anyhow::Result<bool>> {
+    use anyhow::{Context as _, ensure};
+    let changed = i18n::t("Analysis target is no longer available");
+    let trust = |project: &Project, id: WorktreeId, cx: &App| {
+        if let Some(store) = TrustedWorktrees::try_get_global(cx) {
+            let revision =
+                store
+                    .read(cx)
+                    .worktree_trust_version(&project.worktree_store(), id, cx)?;
+            Some(Some((store.entity_id(), revision)))
+        } else {
+            Some(None)
+        }
+    };
+    let roots = project
+        .read(cx)
+        .visible_worktrees(cx)
+        .filter_map(|tree| {
+            let owner = tree.read(cx);
+            if !owner.is_local()
+                || owner.is_single_file()
+                || (owner.completed_scan_id() == owner.scan_id()
+                    && owner.snapshot().deferred_scan_dir_count() == 0)
+            {
+                return None;
+            }
+            let id = owner.id();
+            Some((
+                tree.clone(),
+                id,
+                owner.abs_path(),
+                trust(project.read(cx), id, cx),
+            ))
+        })
+        .collect::<Vec<_>>();
+    if roots.is_empty() {
+        return Task::ready(Ok(true));
+    }
+    let include = Arc::new(include);
+    let project = project.clone();
+    cx.spawn(async move |cx| {
+        let mut complete = true;
+        for (tree, id, root, version) in roots {
+            let version = version.context(changed)?;
+            let allowed = |owner: &Project, cx: &App| {
+                owner.is_local()
+                    && !owner.is_shared()
+                    && !owner.is_disconnected(cx)
+                    && owner.worktree_for_id(id, cx).as_ref() == Some(&tree)
+                    && tree.read(cx).abs_path() == root
+                    && trust(owner, id, cx) == Some(version)
+            };
+            let initial = tree.read_with(cx, |tree, _| {
+                tree.as_local().map(|local| local.scan_complete())
+            });
+            initial.context(changed)?.await;
+            let mut visited = HashSet::default();
+            loop {
+                let scope = project.read_with(cx, |owner, cx| {
+                    ensure!(allowed(owner, cx), "{changed}");
+                    let files = tree.read(cx).snapshot();
+                    if files.deferred_scan_dir_count() == 0 {
+                        return anyhow::Ok(None);
+                    }
+                    let visible = captured_source_scope(owner, id, true, cx).context(changed)?;
+                    Ok(Some((files, visible)))
+                })?;
+                let Some((files, visible)) = scope else { break };
+                let candidates = cx
+                    .background_spawn({
+                        let include = include.clone();
+                        let root = root.clone();
+                        async move {
+                            files
+                                .entries(false, 0)
+                                .filter(|entry| entry.kind.is_unloaded() && !entry.path.is_empty())
+                                .filter(|entry| {
+                                    visible(&ProjectPath {
+                                        worktree_id: id,
+                                        path: entry.path.clone(),
+                                    }) && include(id, root.as_ref(), &entry.path)
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>()
+                        }
+                    })
+                    .await;
+                if candidates.is_empty() {
+                    break;
+                }
+                let mut paths = Vec::new();
+                for entry in candidates {
+                    if visited.insert(entry.id) {
+                        paths.push(entry);
+                    } else {
+                        complete = false;
+                    }
+                }
+                if paths.is_empty() {
+                    break;
+                }
+                // Bound work on the foreground thread without truncating the
+                // requested directory set. Each batch rechecks live visibility.
+                for paths in paths.chunks(128) {
+                    let mut request = project.read_with(cx, |owner, cx| {
+                        ensure!(allowed(owner, cx), "{changed}");
+                        let visible =
+                            captured_source_scope(owner, id, true, cx).context(changed)?;
+                        let tree = tree.read(cx);
+                        for entry in paths {
+                            ensure!(
+                                tree.entry_for_id(entry.id) == Some(entry)
+                                    && visible(&ProjectPath {
+                                        worktree_id: id,
+                                        path: entry.path.clone()
+                                    }),
+                                "{changed}"
+                            );
+                        }
+                        let paths = paths.iter().map(|entry| entry.path.clone()).collect();
+                        anyhow::Ok(
+                            tree.as_local()
+                                .context(changed)?
+                                .refresh_entries_for_paths(paths),
+                        )
+                    })?;
+                    request.next().await;
+                }
+            }
+        }
+        Ok(complete)
     })
 }
 

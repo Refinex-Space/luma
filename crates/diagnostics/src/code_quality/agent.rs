@@ -255,7 +255,9 @@ impl QualityService {
                         let report = service
                             .results
                             .get(&path)
-                            .filter(|report| report.stamp == stamp)
+                            .filter(|report| {
+                                report.stamp == stamp && report.source_current(service, &path, cx)
+                            })
                             .context(ui::t("Issue changed. Analyze the file again"))?;
                         // A workspace scan can release a closed buffer. Reopening it assigns a new ID.
                         ensure!(
