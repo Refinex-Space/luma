@@ -23,12 +23,20 @@ pub(super) struct WritingState {
     pub(super) editor: Option<Entity<Editor>>,
     pub(super) source: Option<Entity<Editor>>,
     pub(super) language_picker: Option<language_picker::LanguagePicker>,
+    pub(super) pending_selection: Option<WindowSelection>,
     cell: bool,
     content: Content,
     range: Option<Range<language::Anchor>>,
     snapshots: Vec<(SharedString, TextBufferSnapshot)>,
     decorations: decorations::Decorations,
     subscription: Option<Subscription>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct WindowSelection {
+    excerpt: Range<language::Anchor>,
+    selection: Range<language::Anchor>,
+    content: Content,
 }
 
 impl WritingState {
@@ -40,6 +48,7 @@ impl WritingState {
             editor: None,
             source: None,
             language_picker: None,
+            pending_selection: None,
             cell: false,
             content: Content::Block,
             range: None,
@@ -52,6 +61,35 @@ impl WritingState {
     pub(super) fn active_editor(&self) -> Option<&Entity<Editor>> {
         self.range.as_ref()?;
         self.editor.as_ref().filter(|_| self.enabled)
+    }
+
+    pub(super) fn window_selection(&self, cx: &App) -> Result<Option<WindowSelection>> {
+        let Some(writer) = self.active_editor() else {
+            return Ok(self.pending_selection.clone());
+        };
+        let editor = writer.read(cx);
+        anyhow::ensure!(
+            editor.selections.count() == 1
+                && editor.selections.pending_anchor().is_none()
+                && editor
+                    .text_highlights(editor::HighlightKey::InputComposition, cx)
+                    .is_none(),
+            "unfinished Markdown selection"
+        );
+        // Only document anchors survive replacing a window's excerpt editor.
+        let selection = editor.selections.newest_anchor();
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let (tail, _) = snapshot
+            .anchor_to_buffer_anchor(selection.tail())
+            .context("missing selection tail")?;
+        let (head, _) = snapshot
+            .anchor_to_buffer_anchor(selection.head())
+            .context("missing selection head")?;
+        Ok(Some(WindowSelection {
+            excerpt: self.range.clone().context("missing writing block")?,
+            selection: tail..head,
+            content: self.content,
+        }))
     }
 
     pub(super) fn mode(&self) -> MarkdownOpenMode {
@@ -957,6 +995,7 @@ impl MarkdownPreviewView {
             return;
         }
         self.writing.range = None;
+        self.writing.pending_selection = None;
         self.writing.enabled = mode == MarkdownOpenMode::Write && !owner.read(cx).read_only(cx);
         self.writing.needs_initial_block = self.writing.enabled;
         self.writing.source = (mode == MarkdownOpenMode::Source).then(|| {
@@ -975,6 +1014,33 @@ impl MarkdownPreviewView {
         // even bisect a UTF-8 character in the old text). The parse observer retries.
         if !self.matches_source(&parsed, cx) {
             return;
+        }
+        // A formula or table cell cannot be reconstructed from its caret alone.
+        // Delay creating the editable excerpt until this window owns the document.
+        if let Some(pending) = self.writing.pending_selection.take()
+            && let Some(snapshot) = self.writing.snapshot(&parsed)
+            && snapshot.can_resolve(&pending.excerpt.start)
+            && snapshot.can_resolve(&pending.excerpt.end)
+            && snapshot.can_resolve(&pending.selection.start)
+            && snapshot.can_resolve(&pending.selection.end)
+        {
+            let start = pending.excerpt.start.to_offset(snapshot);
+            let end = pending.excerpt.end.to_offset(snapshot);
+            let tail = pending.selection.start.to_offset(snapshot);
+            let head = pending.selection.end.to_offset(snapshot);
+            if start <= tail.min(head) && tail.max(head) <= end {
+                self.edit_content(
+                    tail.min(head),
+                    Some((start..end, pending.content)),
+                    &parsed,
+                    window,
+                    cx,
+                );
+                if let Some(editor) = self.writing.active_editor() {
+                    Self::select_source_range(editor, tail - start..head - start, window, cx);
+                }
+                return;
+            }
         }
         let Some(owner) = self
             .active_editor

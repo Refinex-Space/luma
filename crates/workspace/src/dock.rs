@@ -1,4 +1,5 @@
 use crate::focus_follows_mouse::FocusFollowsMouse as _;
+use crate::pane_group::PaneGroup;
 use crate::persistence::model::DockData;
 use crate::status_bar::HideStatusItem;
 use crate::{DraggedDock, Event, ModalLayer, Pane, WorkspaceSettings};
@@ -184,6 +185,43 @@ impl PanelStatus {
 }
 
 pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
+    /// Panels with live item views opt in even when collapsed. Returning an
+    /// error keeps the original window intact during a pending operation.
+    fn validate_window_restore(&self, _id: crate::WorkspaceId, _cx: &App) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn window_panes(&self, _cx: &App) -> anyhow::Result<Option<(PaneGroup, Entity<Pane>)>> {
+        Ok(None)
+    }
+
+    fn create_window_pane(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> anyhow::Result<Entity<Pane>> {
+        anyhow::bail!("This panel cannot recreate a split")
+    }
+
+    fn set_window_panes(
+        &mut self,
+        _center: PaneGroup,
+        _active: Entity<Pane>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("This panel cannot restore its tabs")
+    }
+
+    fn window_binding_changed(
+        &mut self,
+        _attached: bool,
+        _previous: Option<Entity<Self>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
     fn persistent_name() -> &'static str;
     fn panel_key() -> &'static str;
     /// The `Focusable::focus_handle` root identifies the panel's subtree for containment checks
@@ -259,6 +297,24 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
 }
 
 pub trait PanelHandle: Send + Sync {
+    fn validate_window_restore(&self, id: crate::WorkspaceId, cx: &App) -> anyhow::Result<()>;
+    fn window_panes(&self, cx: &App) -> anyhow::Result<Option<(PaneGroup, Entity<Pane>)>>;
+    fn create_window_pane(&self, window: &mut Window, cx: &mut App)
+    -> anyhow::Result<Entity<Pane>>;
+    fn set_window_panes(
+        &self,
+        center: PaneGroup,
+        active: Entity<Pane>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> anyhow::Result<()>;
+    fn window_binding_changed(
+        &self,
+        attached: bool,
+        previous: Option<&Entity<Workspace>>,
+        window: &mut Window,
+        cx: &mut App,
+    );
     fn panel_id(&self) -> EntityId;
     fn persistent_name(&self) -> &'static str;
     fn panel_key(&self) -> &'static str;
@@ -310,6 +366,47 @@ impl<T> PanelHandle for Entity<T>
 where
     T: Panel,
 {
+    fn validate_window_restore(&self, id: crate::WorkspaceId, cx: &App) -> anyhow::Result<()> {
+        self.read(cx).validate_window_restore(id, cx)
+    }
+
+    fn window_panes(&self, cx: &App) -> anyhow::Result<Option<(PaneGroup, Entity<Pane>)>> {
+        self.read(cx).window_panes(cx)
+    }
+
+    fn create_window_pane(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Pane>> {
+        self.update(cx, |panel, cx| panel.create_window_pane(window, cx))
+    }
+
+    fn set_window_panes(
+        &self,
+        center: PaneGroup,
+        active: Entity<Pane>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> anyhow::Result<()> {
+        self.update(cx, |panel, cx| {
+            panel.set_window_panes(center, active, window, cx)
+        })
+    }
+
+    fn window_binding_changed(
+        &self,
+        attached: bool,
+        previous: Option<&Entity<Workspace>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let previous = previous.and_then(|previous| previous.read(cx).panel::<T>(cx));
+        self.update(cx, |panel, cx| {
+            panel.window_binding_changed(attached, previous, window, cx)
+        })
+    }
+
     fn panel_id(&self) -> EntityId {
         Entity::entity_id(self)
     }

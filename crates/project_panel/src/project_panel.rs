@@ -2453,6 +2453,7 @@ impl ProjectPanel {
         let worktree = self.project.read(cx).worktree_for_id(worktree_id, cx)?;
         let entry = worktree.read(cx).entry_for_id(edit_state.entry_id)?.clone();
 
+        let pending = self.undo_manager.pending_change();
         let edit_task;
         let edited_entry_id;
         let new_project_path: ProjectPath;
@@ -2528,6 +2529,7 @@ impl ProjectPanel {
         cx.notify();
 
         Some(cx.spawn_in(window, async move |project_panel, cx| {
+            let _pending = pending;
             let new_entry = edit_task.await;
             project_panel.update(cx, |project_panel, cx| {
                 project_panel.state.edit_state = None;
@@ -3286,8 +3288,10 @@ impl ProjectPanel {
             } else {
                 None
             };
+            let pending = self.undo_manager.pending_change();
             let next_selection = self.find_next_selection_after_deletion(items_to_delete, cx);
             cx.spawn_in(window, async move |panel, cx| {
+                let _pending = pending;
                 if let Some(answer) = answer
                     && answer.await != Ok(0)
                 {
@@ -4059,6 +4063,7 @@ impl ProjectPanel {
                 },
             }
 
+            let pending = self.undo_manager.pending_change();
             let mut transfer_tasks = Vec::new();
             let mut disambiguation_range = None;
             for source_entry in &entries {
@@ -4094,6 +4099,7 @@ impl ProjectPanel {
             let workspace = self.workspace.clone();
 
             cx.spawn_in(window, async move |project_panel, mut cx| {
+                let _pending = pending;
                 let mut last_succeed = None;
                 let mut changes = Vec::new();
 
@@ -5498,7 +5504,9 @@ impl ProjectPanel {
             }
         }
 
+        let pending = self.undo_manager.pending_change();
         cx.spawn_in(window, async move |this, cx| {
+            let _pending = pending;
             async move {
                 for (filename, original_path) in &paths_to_replace {
                     let prompt_message = if ui::is_chinese() {
@@ -5719,6 +5727,7 @@ impl ProjectPanel {
                     .entry_for_id(target_entry_id)?
                     .clone();
 
+                let pending = self.undo_manager.pending_change();
                 let mut copy_tasks = Vec::new();
                 let mut disambiguation_range = None;
                 for selection in &entries {
@@ -5738,6 +5747,7 @@ impl ProjectPanel {
                 let item_count = copy_tasks.len();
 
                 cx.spawn_in(window, async move |project_panel, cx| {
+                    let _pending = pending;
                     let mut last_succeed = None;
                     let mut changes = Vec::new();
                     for task in copy_tasks.into_iter() {
@@ -5826,6 +5836,7 @@ impl ProjectPanel {
 
             let path_style = self.project.read(cx).path_style(cx);
 
+            let pending = self.undo_manager.pending_change();
             let mut move_tasks: Vec<(
                 ProjectEntryId,
                 Option<(String, String)>,
@@ -5853,6 +5864,7 @@ impl ProjectPanel {
             let workspace = self.workspace.clone();
             if folded_selection_info.is_empty() {
                 cx.spawn_in(window, async move |project_panel, mut cx| {
+                    let _pending = pending;
                     let mut changes = Vec::new();
                     for (entry_id, names, task) in move_tasks {
                         if let Some(CreatedEntry::Included(new_entry)) = task
@@ -5879,6 +5891,7 @@ impl ProjectPanel {
                 .detach();
             } else {
                 cx.spawn_in(window, async move |project_panel, mut cx| {
+                    let _pending = pending;
                     // Await all move tasks and collect successful results
                     let mut move_results: Vec<(ProjectEntryId, Entry)> = Vec::new();
                     let mut operations = Vec::new();
@@ -9017,6 +9030,52 @@ impl EventEmitter<Event> for ProjectPanel {}
 impl EventEmitter<PanelEvent> for ProjectPanel {}
 
 impl Panel for ProjectPanel {
+    fn window_panes(
+        &self,
+        _cx: &App,
+    ) -> Result<Option<(workspace::pane_group::PaneGroup, Entity<workspace::Pane>)>> {
+        anyhow::ensure!(
+            self.state.edit_state.is_none() && self.undo_manager.can_transfer(),
+            "Project tree has a pending operation"
+        );
+        Ok(None)
+    }
+
+    fn window_binding_changed(
+        &mut self,
+        attached: bool,
+        previous: Option<Entity<Self>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !attached {
+            return;
+        }
+        if let Some(previous) = previous.filter(|panel| panel.read(cx).project == self.project) {
+            previous.update(cx, |previous, _| {
+                self.undo_manager.take_history(&mut previous.undo_manager);
+                self.state = State::derive(&previous.state, previous.state.auto_fold_dirs);
+                self.state.ancestors.clone_from(&previous.state.ancestors);
+                self.selection = previous.selection;
+                self.marked_entries.clone_from(&previous.marked_entries);
+                self.clipboard = previous.clipboard.take();
+                self.scroll_handle
+                    .set_offset(previous.scroll_handle.offset());
+            });
+            self.update_visible_entries(None, false, false, window, cx);
+        }
+        // A transferred Project already has the active entry. It will not
+        // emit ActiveEntryChanged a second time for a replacement view.
+        if self.selection.is_none()
+            && ProjectPanelSettings::get_global(cx).auto_reveal_entries
+            && let Some(entry) = self.project.read(cx).active_entry()
+        {
+            self.reveal_entry(self.project.clone(), entry, true, window, cx)
+                .log_err();
+        }
+        cx.notify();
+    }
+
     fn position(&self, _: &Window, cx: &App) -> DockPosition {
         match ProjectPanelSettings::get_global(cx).dock {
             DockSide::Left => DockPosition::Left,

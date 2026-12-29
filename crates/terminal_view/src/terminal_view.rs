@@ -53,6 +53,7 @@ use workspace::{
     ToolbarItemLocation, Workspace, WorkspaceId, delete_unloaded_items,
     item::{
         HighlightedText, Item, ItemEvent, SerializableItem, TabContentParams, TabTooltipContent,
+        WindowItemTransfer,
     },
     register_serializable_item,
     searchable::{
@@ -139,6 +140,7 @@ pub struct TerminalView {
     hover: Option<HoverTarget>,
     hover_tooltip_update: Task<()>,
     workspace_id: Option<WorkspaceId>,
+    preparing_transfer: bool,
     show_breadcrumbs: bool,
     scroll_handle: TerminalScrollHandle,
     ime_state: Option<ImeState>,
@@ -275,6 +277,7 @@ impl TerminalView {
             read_only: false,
             show_workspace_actions: None,
             workspace_id,
+            preparing_transfer: false,
             show_breadcrumbs: TerminalSettings::get_global(cx).toolbar.breadcrumbs,
             scroll_handle,
             needs_serialize: false,
@@ -659,9 +662,11 @@ impl TerminalView {
         let old_cursor_shape = self.cursor_shape;
         if old_cursor_shape != new_cursor_shape {
             self.cursor_shape = new_cursor_shape;
-            self.terminal.update(cx, |term, _| {
-                term.set_cursor_shape(self.cursor_shape);
-            });
+            if !self.preparing_transfer {
+                self.terminal.update(cx, |term, _| {
+                    term.set_cursor_shape(self.cursor_shape);
+                });
+            }
         }
 
         self.blink_manager.update(
@@ -1132,6 +1137,18 @@ impl TerminalView {
         cx.notify();
     }
 
+    fn can_transfer(&self, cx: &App) -> bool {
+        // A task's completion and replacement callbacks still own the original view.
+        matches!(self.mode, TerminalMode::Standalone)
+            && self.terminal.read(cx).task().is_none()
+            && !self.is_renaming()
+            && self.ime_state.is_none()
+            && self
+                .project
+                .upgrade()
+                .is_some_and(|project| project.read(cx).is_local())
+    }
+
     fn rerun_button(&self, task: &TaskState) -> Option<IconButton> {
         if self.read_only || !task.spawned_task.show_rerun {
             return None;
@@ -1175,6 +1192,11 @@ fn subscribe_for_terminal_events(
         terminal,
         window,
         move |terminal_view, terminal, event, window, cx| {
+            // The source alone must handle navigation, the system bell and close events
+            // while the destination is being checked.
+            if terminal_view.preparing_transfer {
+                return;
+            }
             let current_cwd = terminal.read(cx).working_directory();
             if current_cwd != previous_cwd {
                 previous_cwd = current_cwd;
@@ -1369,6 +1391,9 @@ impl TerminalView {
     }
 
     fn focus_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preparing_transfer {
+            return;
+        }
         self.terminal.update(cx, |terminal, _| {
             terminal.set_cursor_shape(self.cursor_shape);
             if !self.read_only {
@@ -1391,6 +1416,9 @@ impl TerminalView {
     }
 
     fn focus_out(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.preparing_transfer {
+            return;
+        }
         self.blink_manager.update(cx, BlinkManager::disable);
         self.terminal.update(cx, |terminal, _| {
             if !self.read_only {
@@ -1404,6 +1432,10 @@ impl TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // TerminalElement changes the PTY dimensions during layout.
+        if self.preparing_transfer {
+            return div().id("terminal-view").size_full();
+        }
         // TODO: this should be moved out of render
         self.scroll_handle.update(self.terminal.read(cx));
 
@@ -1539,6 +1571,79 @@ impl Render for TerminalView {
 
 impl Item for TerminalView {
     type Event = ItemEvent;
+
+    fn window_transfer(&self, source: WeakEntity<Self>, cx: &App) -> Option<WindowItemTransfer> {
+        if self.preparing_transfer || !self.can_transfer(cx) {
+            return Some(WindowItemTransfer::unavailable());
+        }
+        let terminal = self.terminal.clone();
+        let project = self.project.clone();
+        let custom_title = self.custom_title.clone();
+        let has_bell = self.has_bell;
+        let read_only = self.read_only;
+        let blinking = self.blinking_terminal_enabled;
+        let matches = move |view: &Self, cx: &App| {
+            view.can_transfer(cx)
+                && view.terminal == terminal
+                && view.project == project
+                && view.custom_title == custom_title
+                && view.has_bell == has_bell
+                && view.read_only == read_only
+                && view.blinking_terminal_enabled == blinking
+        };
+        let check = matches.clone();
+        Some(WindowItemTransfer::new(
+            move |workspace, window, cx| {
+                source.update(cx, |view, cx| {
+                    anyhow::ensure!(check(view, cx), "terminal changed during window transfer");
+                    anyhow::ensure!(
+                        view.workspace != workspace.downgrade()
+                            && view.workspace.upgrade().is_some()
+                            && workspace.read(cx).project().downgrade() == view.project
+                            && workspace.read(cx).database_id().is_none(),
+                        "invalid terminal transfer destination"
+                    );
+                    Ok(cx.new(|cx| {
+                        let mut moved = Self::new(
+                            view.terminal.clone(),
+                            workspace.downgrade(),
+                            None,
+                            view.project.clone(),
+                            window,
+                            cx,
+                        );
+                        moved.preparing_transfer = true;
+                        moved.read_only = view.read_only;
+                        moved.custom_title = view.custom_title.clone();
+                        moved.has_bell = view.has_bell;
+                        moved.blinking_terminal_enabled = view.blinking_terminal_enabled;
+                        moved.show_workspace_actions = view.show_workspace_actions;
+                        moved.background_corner_radii = view.background_corner_radii;
+                        moved.content_top_padding = view.content_top_padding;
+                        // The replacement has a fresh item id even if the title never changed.
+                        moved.needs_serialize = true;
+                        moved
+                    }))
+                })?
+            },
+            matches,
+        ))
+    }
+
+    fn window_binding_changed(&mut self, database_id: Option<WorkspaceId>, cx: &mut Context<Self>) {
+        // A destination without persistence also receives None. Only the original
+        // view should stop handling focus and terminal events after the handoff.
+        if self.preparing_transfer {
+            self.preparing_transfer = false;
+            cx.notify();
+        } else if database_id.is_none() {
+            // An input method may retain the old view until its final callback.
+            self.read_only = true;
+            self._subscriptions.clear();
+            self._terminal_subscriptions.clear();
+        }
+        self.workspace_id = database_id;
+    }
 
     fn tab_tooltip_content(&self, cx: &App) -> Option<TabTooltipContent> {
         Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
@@ -1963,7 +2068,7 @@ impl SerializableItem for TerminalView {
 
     fn serialize(
         &mut self,
-        _workspace: &mut Workspace,
+        workspace: &mut Workspace,
         item_id: workspace::ItemId,
         _closing: bool,
         cx: &mut Context<Self>,
@@ -1977,7 +2082,11 @@ impl SerializableItem for TerminalView {
             return None;
         }
 
-        let workspace_id = self.workspace_id?;
+        let workspace_id = if self.preparing_transfer {
+            workspace.database_id()?
+        } else {
+            self.workspace_id?
+        };
         let cwd = terminal.working_directory();
         let custom_title = self.custom_title.clone();
         self.needs_serialize = false;
@@ -2006,6 +2115,16 @@ impl SerializableItem for TerminalView {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<anyhow::Result<Entity<Self>>> {
+        // A live transfer reuses the Terminal. Restoring this saved tab in a
+        // hidden window would start a new process before the move can succeed.
+        if workspace
+            .read_with(cx, |workspace, _| workspace.persistence_suspended())
+            .unwrap_or(true)
+        {
+            return Task::ready(Err(anyhow::anyhow!(
+                "Terminal restoration requires an active workspace"
+            )));
+        }
         window.spawn(cx, async move |cx| {
             let (cwd, custom_title) = cx
                 .update(|_window, cx| {
@@ -2275,8 +2394,157 @@ mod tests {
     use std::path::{Path, PathBuf};
     use util::paths::PathStyle;
     use util::rel_path::RelPath;
+    use workspace::item::ItemHandle as _;
     use workspace::item::test::{TestItem, TestProjectItem};
     use workspace::{AppState, MultiWorkspace, SelectedEntry};
+
+    fn window_for_transfer(
+        origin: &Entity<Workspace>,
+        cx: &mut TestAppContext,
+    ) -> gpui::WindowHandle<MultiWorkspace> {
+        cx.add_window(|window, cx| {
+            let state = origin.read(cx).app_state().clone();
+            let project = origin.read(cx).project().clone();
+            let workspace = cx.new(|cx| Workspace::new(None, project, state, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        })
+    }
+
+    #[gpui::test]
+    async fn window_transfer_keeps_the_terminal_session_and_tab_state(cx: &mut TestAppContext) {
+        let (project, origin, window) = init_test_with_window(cx).await;
+        let (_, terminal, source) = add_display_only_terminal(&project, window, false, true, cx);
+        source.update(cx, |view, cx| {
+            view.set_custom_title(Some("编译".into()), cx);
+            view.has_bell = true;
+        });
+        let transfer = cx.update(|cx| source.window_transfer(cx).expect("terminal transfer"));
+        let other = window_for_transfer(&origin, cx);
+        let replacement = other
+            .update(cx, |destination, window, cx| {
+                let workspace = destination.workspace();
+                assert!(transfer.rebuild(&origin, window, cx).is_err());
+                let item = transfer
+                    .rebuild(workspace, window, cx)
+                    .expect("same project");
+                assert!(transfer.matches(&source, cx));
+                assert!(transfer.matches(item.as_ref(), cx));
+                let replacement = item.downcast::<TerminalView>().expect("terminal view");
+                let view = replacement.read(cx);
+                assert_eq!(view.workspace, workspace.downgrade());
+                assert_eq!(view.workspace_id, None);
+                assert_eq!(view.terminal, terminal);
+                assert_ne!(view.focus_handle, source.read(cx).focus_handle);
+                assert_eq!(view.custom_title(), Some("编译"));
+                assert!(view.is_read_only() && view.has_bell());
+                assert!(
+                    terminal
+                        .update(cx, |term, _| term.take_input_log())
+                        .is_empty()
+                );
+                assert!(
+                    terminal
+                        .update(cx, |term, _| term.take_pty_write_log())
+                        .is_empty()
+                );
+                let id = WorkspaceId::from_i64(17);
+                source.window_binding_changed(None, cx);
+                item.window_binding_changed(Some(id), cx);
+                assert_eq!(source.read(cx).workspace_id, None);
+                assert_eq!(replacement.read(cx).workspace_id, Some(id));
+                assert!(replacement.read(cx).needs_serialize);
+                replacement
+            })
+            .expect("destination");
+        terminal.update(cx, |_, cx| cx.emit(Event::BlinkChanged(true)));
+        cx.run_until_parked();
+        assert!(replacement.read_with(cx, |view, _| view.blinking_terminal_enabled));
+        assert!(!source.read_with(cx, |view, _| view.blinking_terminal_enabled));
+    }
+
+    #[gpui::test]
+    async fn window_transfer_routes_events_only_to_the_owner_without_persistence(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, origin, window) = init_test_with_window(cx).await;
+        let (_, terminal, source) = add_display_only_terminal(&project, window, false, false, cx);
+        let other = window_for_transfer(&origin, cx);
+        let prepare = |cx: &mut TestAppContext| {
+            other
+                .update(cx, |destination, window, cx| {
+                    let transfer = source.window_transfer(cx).expect("terminal transfer");
+                    let item = transfer
+                        .rebuild(destination.workspace(), window, cx)
+                        .expect("same project");
+                    (
+                        transfer,
+                        item.downcast::<TerminalView>().expect("terminal view"),
+                    )
+                })
+                .expect("destination")
+        };
+        let (transfer, abandoned) = prepare(cx);
+        terminal.update(cx, |_, cx| cx.emit(Event::BlinkChanged(true)));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(source.read(cx).blinking_terminal_enabled);
+            assert!(!abandoned.read(cx).blinking_terminal_enabled);
+            assert!(!transfer.matches(&source, cx));
+        });
+        drop(abandoned);
+        let (_, replacement) = prepare(cx);
+        cx.update(|cx| {
+            source.window_binding_changed(None, cx);
+            replacement.window_binding_changed(None, cx);
+        });
+        source.update(cx, |source, cx| source.commit_text("late input", cx));
+        terminal.update(cx, |_, cx| cx.emit(Event::BlinkChanged(false)));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(source.read(cx).blinking_terminal_enabled);
+            assert!(!replacement.read(cx).blinking_terminal_enabled);
+            assert!(
+                terminal
+                    .update(cx, |term, _| term.take_pty_write_log())
+                    .is_empty()
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn window_transfer_rejects_an_unfinished_or_changed_terminal(cx: &mut TestAppContext) {
+        let (project, workspace, window) = init_test_with_window(cx).await;
+        let (_, terminal, source) = add_display_only_terminal(&project, window, false, false, cx);
+        let transfer = cx.update(|cx| source.window_transfer(cx).expect("terminal transfer"));
+        window
+            .update(cx, |_, window, cx| {
+                source.update(cx, |view, cx| {
+                    view.rename_terminal(&RenameTerminal, window, cx)
+                });
+                let blocked = source.window_transfer(cx).expect("rename veto");
+                assert!(!blocked.matches(&source, cx));
+                assert!(!transfer.matches(&source, cx));
+                source.update(cx, |view, cx| {
+                    view.finish_renaming(false, window, cx);
+                    view.set_marked_text("输入".into(), cx);
+                });
+                let blocked = source.window_transfer(cx).expect("composition veto");
+                assert!(!blocked.matches(&source, cx));
+                source.update(cx, |view, cx| {
+                    view.clear_marked_text(cx);
+                    view.set_custom_title(Some("changed".into()), cx);
+                });
+                assert!(!transfer.matches(&source, cx));
+                assert_eq!(source.read(cx).workspace, workspace.downgrade());
+                assert_eq!(source.read(cx).terminal, terminal);
+                assert!(
+                    terminal
+                        .update(cx, |term, _| term.take_input_log())
+                        .is_empty()
+                );
+            })
+            .expect("source window");
+    }
 
     fn expected_drop_text(paths: &[PathBuf]) -> String {
         let mut text = String::new();

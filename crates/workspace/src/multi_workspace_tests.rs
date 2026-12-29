@@ -1884,3 +1884,1049 @@ async fn test_nearest_retained_workspace_skips_disconnected_workspace(cx: &mut T
         );
     });
 }
+
+#[gpui::test]
+async fn move_project_keeps_every_linked_root_and_pinned_draft(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        cx.set_global(db::AppDatabase::test_new());
+        register_serializable_item::<TestItem>(cx);
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/other"), json!({"keep": ""})).await;
+    fs.insert_tree(path!("/checkout"), json!({
+        ".git":{"worktrees":{"feature":{"commondir":"../../","HEAD":"ref: refs/heads/feature"}}},
+        "main.rs":"base"
+    })).await;
+    fs.insert_tree(
+        path!("/feature"),
+        json!({
+            ".git": format!("gitdir: {}",path!("/checkout/.git/worktrees/feature")),
+            "main.rs":"base"
+        }),
+    )
+    .await;
+    fs.add_linked_worktree_for_repo(
+        Path::new(path!("/checkout/.git")),
+        false,
+        git::repository::Worktree {
+            path: PathBuf::from(path!("/feature")),
+            ref_name: Some("refs/heads/feature".into()),
+            sha: "fixture".into(),
+            is_main: false,
+            is_bare: false,
+        },
+    )
+    .await;
+    let other = Project::test(fs.clone(), [Path::new(path!("/other"))], cx).await;
+    let main = Project::test(fs.clone(), [Path::new(path!("/checkout"))], cx).await;
+    let feature = Project::test(fs, [Path::new(path!("/feature"))], cx).await;
+    for project in [&main, &feature] {
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+    }
+    let key = main.read_with(cx, |project, cx| project.project_group_key(cx));
+    assert_eq!(
+        key,
+        feature.read_with(cx, |project, cx| project.project_group_key(cx))
+    );
+    let (source, cx) = setup_multi_workspace(&[other.clone(), main, feature], cx);
+    let original = source.read_with(cx, |multi, cx| {
+        assert_eq!(multi.project_group_keys().len(), 2);
+        multi
+            .workspaces_for_project_group(&key, cx)
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(original.len(), 2);
+    for (index, workspace) in original.iter().enumerate() {
+        workspace.update_in(cx, |workspace, window, cx| {
+            let item = cx.new(|cx| {
+                let mut item = TestItem::new(cx)
+                    .with_label("main.rs")
+                    .with_dirty(true)
+                    .with_serialize(|| Some(Task::ready(Ok(()))));
+                item.state = format!("draft {index}");
+                item
+            });
+            workspace.add_item_to_active_pane(Box::new(item), None, false, window, cx);
+            workspace
+                .active_pane()
+                .update(cx, |pane, _| pane.set_pinned_count(1));
+        });
+    }
+    cx.run_until_parked();
+    let source_window = cx.update(|window, _| window.window_handle());
+    let moved = source.update_in(cx, |multi, window, cx| {
+        multi.open_project_group_in_new_window(&key, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    moved.await.expect("transfer");
+    cx.run_until_parked();
+    let target = cx
+        .windows()
+        .into_iter()
+        .find(|handle| *handle != source_window)
+        .and_then(|window| window.downcast::<MultiWorkspace>())
+        .expect("second window");
+    target
+        .read_with(&*cx, |multi, cx| {
+            assert_eq!(multi.workspaces().count(), 2, "lost a linked workspace");
+            assert_eq!(multi.workspaces_for_project_group(&key, cx).count(), 2);
+            for (index, source) in original.iter().enumerate() {
+                let roots = source.read(cx).root_paths(cx);
+                let workspace = multi
+                    .workspaces()
+                    .find(|workspace| workspace.read(cx).root_paths(cx) == roots)
+                    .expect("same physical roots");
+                assert_ne!(workspace, source);
+                let workspace = workspace.read(cx);
+                let item = workspace.active_item_as::<TestItem>(cx).expect("draft");
+                assert_eq!(item.read(cx).state, format!("draft {index}"));
+                assert!(item.read(cx).is_dirty);
+                assert_eq!(workspace.active_pane().read(cx).pinned_count(), 1);
+            }
+        })
+        .expect("read new window");
+    source.read_with(cx, |multi, cx| {
+        assert_eq!(multi.workspaces().count(), 1);
+        assert_eq!(multi.workspace().read(cx).project(), &other);
+        assert!(!multi.project_group_keys().contains(&key));
+    });
+}
+
+#[gpui::test]
+async fn move_project_rejects_failed_item_serialization_before_removing_source(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    cx.update(|cx| {
+        cx.set_global(db::AppDatabase::test_new());
+        register_serializable_item::<TestItem>(cx);
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/stay"), json!({})).await;
+    fs.insert_tree(path!("/move"), json!({"a":""})).await;
+    let stay = Project::test(fs.clone(), [Path::new(path!("/stay"))], cx).await;
+    let moving = Project::test(fs, [Path::new(path!("/move"))], cx).await;
+    let key = moving.read_with(cx, |project, cx| project.project_group_key(cx));
+    let (source, cx) = setup_multi_workspace(&[stay, moving], cx);
+    let workspace = source.read_with(cx, |multi, _| multi.workspace().clone());
+    let item = cx.new(|cx| {
+        TestItem::new(cx)
+            .with_label("a")
+            .with_serialize(|| Some(Task::ready(Err(anyhow::anyhow!("test write failed")))))
+    });
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+    });
+    cx.run_until_parked();
+    let result = source
+        .update_in(cx, |multi, window, cx| {
+            multi.open_project_group_in_new_window(&key, window, cx)
+        })
+        .await;
+    assert!(result.is_err(), "a failed snapshot cannot be moved");
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    source.read_with(cx, |multi, cx| {
+        assert_eq!(multi.workspace(), &workspace);
+        assert_eq!(multi.workspaces_for_project_group(&key, cx).count(), 1);
+        assert_eq!(
+            workspace.read(cx).active_item_as::<TestItem>(cx),
+            Some(item)
+        );
+    });
+}
+
+struct PendingMove<'a> {
+    source: Entity<MultiWorkspace>,
+    original: Entity<Workspace>,
+    item: Entity<TestItem>,
+    key: ProjectGroupKey,
+    task: Task<Result<()>>,
+    release: futures::channel::oneshot::Sender<Result<()>>,
+    cx: &'a mut VisualTestContext,
+}
+
+async fn pending_move(cx: &mut TestAppContext) -> PendingMove<'_> {
+    init_test(cx);
+    cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/stay"), json!({"other":""})).await;
+    fs.insert_tree(path!("/move"), json!({"a":""})).await;
+    let stay = Project::test(fs.clone(), [Path::new(path!("/stay"))], cx).await;
+    let moving = Project::test(fs, [Path::new(path!("/move"))], cx).await;
+    let key = moving.read_with(cx, |project, cx| project.project_group_key(cx));
+    let (source, cx) = setup_multi_workspace(&[stay, moving], cx);
+    let original = source.read_with(cx, |multi, _| multi.workspace().clone());
+    let item = cx.new(|cx| TestItem::new(cx).with_dirty(true).with_label("a"));
+    original.update_in(cx, |workspace, window, cx| {
+        workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+    });
+    let (release, wait) = futures::channel::oneshot::channel::<Result<()>>();
+    let wait = std::cell::Cell::new(Some(wait));
+    let observer = cx.update(|_, cx| {
+        cx.observe_new(move |workspace: &mut Workspace, _, cx| {
+            if workspace.persistence_suspended() {
+                assert_eq!(workspace.database_id(), None);
+                let wait = wait.take().expect("only one provisional workspace");
+                workspace.set_panels_task(cx.spawn(async move |_, _| wait.await?));
+            }
+        })
+    });
+    let task = source.update_in(cx, |multi, window, cx| {
+        multi.open_project_group_in_new_window(&key, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+    assert!(!task.is_ready());
+    source.read_with(cx, |multi, cx| {
+        assert_eq!(multi.workspace(), &original);
+        assert!(multi.is_workspace_retained(&original));
+        assert_eq!(
+            original.read(cx).active_item_as::<TestItem>(cx),
+            Some(item.clone())
+        );
+    });
+    drop(observer);
+    PendingMove {
+        source,
+        original,
+        item,
+        key,
+        task,
+        release,
+        cx,
+    }
+}
+
+#[gpui::test]
+async fn move_project_rolls_back_panel_failure_and_allows_retry(cx: &mut TestAppContext) {
+    let PendingMove {
+        source,
+        original,
+        item,
+        key,
+        task,
+        release,
+        cx,
+    } = pending_move(cx).await;
+    let duplicate = source.update_in(cx, |multi, window, cx| {
+        multi.open_project_group_in_new_window(&key, window, cx)
+    });
+    assert!(duplicate.await.is_err());
+    release
+        .send(Err(anyhow::anyhow!("injected panel error")))
+        .expect("notify");
+    assert!(task.await.is_err());
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    source.read_with(cx, |multi, cx| {
+        assert_eq!(multi.workspace(), &original);
+        assert!(multi.is_workspace_retained(&original));
+        assert_eq!(original.read(cx).active_item_as::<TestItem>(cx), Some(item));
+    });
+    source
+        .update_in(cx, |multi, window, cx| {
+            multi.open_project_group_in_new_window(&key, window, cx)
+        })
+        .await
+        .expect("retry");
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+}
+
+#[gpui::test]
+async fn move_project_preserves_a_later_edit(cx: &mut TestAppContext) {
+    let PendingMove {
+        source,
+        original,
+        item,
+        task,
+        release,
+        cx,
+        ..
+    } = pending_move(cx).await;
+    item.update(cx, |item, cx| item.set_state("later text".into(), cx));
+    release.send(Ok(())).expect("notify");
+    assert!(task.await.is_err());
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    source.read_with(cx, |multi, cx| {
+        assert_eq!(multi.workspace(), &original);
+        assert_eq!(item.read(cx).state, "later text");
+        assert!(item.read(cx).is_dirty);
+    });
+}
+
+#[gpui::test]
+async fn move_project_cancellation_releases_hidden_window_during_loading(cx: &mut TestAppContext) {
+    let PendingMove {
+        source,
+        original,
+        task,
+        release,
+        cx,
+        ..
+    } = pending_move(cx).await;
+    drop(task);
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    assert!(release.is_canceled());
+    source.read_with(cx, |multi, _| assert_eq!(multi.workspace(), &original));
+}
+
+#[gpui::test]
+async fn move_project_keeps_provisional_windows_out_of_lookups(cx: &mut TestAppContext) {
+    let PendingMove {
+        source,
+        original,
+        task,
+        release,
+        cx,
+        ..
+    } = pending_move(cx).await;
+    let store = original.read_with(&*cx, |workspace, _| {
+        workspace.app_state.workspace_store.clone()
+    });
+    let source_id = cx.update(|window, _| window.window_handle().window_id());
+    source.read_with(&*cx, |_, cx| {
+        let windows = workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            windows.len(),
+            1,
+            "a hidden window must not accept open requests"
+        );
+        assert_eq!(
+            windows.first().map(|handle| handle.window_id()),
+            Some(source_id)
+        );
+        assert_eq!(store.read(cx).workspaces().count(), 1);
+    });
+    release.send(Ok(())).expect("complete");
+    task.await.expect("move");
+    cx.run_until_parked();
+    let new_owner = store.read_with(&*cx, |store, _| {
+        let mut owners = store.workspaces().filter_map(|weak| weak.upgrade());
+        let moved = owners.next().expect("replacement registered");
+        assert!(owners.next().is_none());
+        moved
+    });
+    assert_ne!(new_owner, original);
+    source.read_with(&*cx, |multi, _| {
+        assert!(!multi.is_workspace_retained(&original))
+    });
+}
+
+#[gpui::test]
+async fn move_project_handles_source_window_closing_during_preparation(cx: &mut TestAppContext) {
+    let PendingMove {
+        task, release, cx, ..
+    } = pending_move(cx).await;
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(task.is_ready());
+    assert!(task.await.is_err());
+    assert!(release.is_canceled());
+    assert!(cx.windows().is_empty());
+}
+
+#[gpui::test]
+async fn move_project_opens_an_unloaded_local_group_before_removing_the_row(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/stay"), json!({})).await;
+    fs.insert_tree(path!("/unloaded"), json!({"file":""})).await;
+    let stay = Project::test(fs, [Path::new(path!("/stay"))], cx).await;
+    let (source, cx) = setup_multi_workspace(std::slice::from_ref(&stay), cx);
+    for (path, exists) in [(path!("/missing"), false), (path!("/unloaded"), true)] {
+        let key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from(path)]));
+        let task = source.update_in(cx, |multi, window, cx| {
+            multi.test_add_project_group(ProjectGroup {
+                key: key.clone(),
+                workspaces: Vec::new(),
+                expanded: false,
+            });
+            multi.open_project_group_in_new_window(&key, window, cx)
+        });
+        let result = task.await;
+        cx.run_until_parked();
+        assert_eq!(result.is_ok(), exists, "{result:?}");
+        assert_eq!(cx.windows().len(), if exists { 2 } else { 1 });
+        source.read_with(&*cx, |multi, cx| {
+            assert_eq!(multi.workspace().read(cx).project(), &stay);
+            assert_eq!(multi.project_group_keys().contains(&key), !exists);
+        });
+    }
+}
+
+#[gpui::test]
+async fn move_project_hands_off_one_durable_owner_and_the_split_layout(cx: &mut TestAppContext) {
+    init_test(cx);
+    let db = cx.update(|cx| {
+        cx.set_global(db::AppDatabase::test_new());
+        register_serializable_item::<TestItem>(cx);
+        WorkspaceDb::global(cx)
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/main"), json!({"file":""})).await;
+    let project = Project::test(fs, [Path::new(path!("/main"))], cx).await;
+    let key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+    let id = db.next_id().await.expect("allocate workspace");
+    let (source, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let old = source.read_with(&*cx, |multi, _| multi.workspace().clone());
+    let tab = old.update_in(cx, |workspace, window, cx| {
+        workspace.database_id = Some(id);
+        let first = workspace.active_pane().clone();
+        let tab = cx.new(|cx| {
+            TestItem::new_deserialized(id, cx)
+                .with_label("draft")
+                .with_project_items(&[crate::item::test::TestProjectItem::new(1, "file", cx)])
+                .with_dirty(true)
+        });
+        workspace.add_item_to_active_pane(Box::new(tab.clone()), None, true, window, cx);
+        let preview = cx.new(|cx| TestItem::new_deserialized(id, cx).with_label("preview"));
+        workspace.add_item_to_active_pane(Box::new(preview.clone()), None, true, window, cx);
+        first.update(cx, |pane, cx| {
+            pane.set_pinned_count(1);
+            pane.set_preview_item_id(Some(preview.entity_id()), cx);
+        });
+        workspace.split_pane_without_focus(first, SplitDirection::Right, window, cx);
+        tab
+    });
+    cx.run_until_parked();
+    let source_id = cx.update(|window, _| window.window_handle().window_id());
+    source
+        .update_in(cx, |multi, window, cx| {
+            assert!(!multi.is_workspace_retained(&old));
+            multi.open_project_group_in_new_window(&key, window, cx)
+        })
+        .await
+        .expect("move unpinned project");
+    cx.run_until_parked();
+    let destination = cx
+        .windows()
+        .into_iter()
+        .find(|handle| handle.window_id() != source_id)
+        .and_then(|handle| handle.downcast::<MultiWorkspace>())
+        .expect("destination");
+    let target = destination
+        .read_with(&*cx, |multi, _| multi.workspace().clone())
+        .expect("active project");
+    let target_tab_id = target.read_with(&*cx, |workspace, cx| {
+        assert_eq!(workspace.database_id(), Some(id));
+        assert_eq!(workspace.center.panes().len(), 2);
+        let pane = workspace.active_pane.read(cx);
+        assert_eq!(pane.pinned_count(), 1);
+        assert_eq!(pane.preview_item_idx(), Some(1));
+        let restored = pane
+            .items()
+            .next()
+            .and_then(|item| item.downcast::<TestItem>())
+            .expect("draft");
+        assert_eq!(restored.read(cx).workspace_id, Some(id));
+        assert!(restored.read(cx).is_dirty);
+        restored.entity_id().as_u64()
+    });
+    old.update_in(cx, |workspace, window, cx| {
+        assert!(workspace.persistence_suspended());
+        assert!(workspace.database_id().is_none());
+        assert!(tab.read(cx).workspace_id.is_none());
+        workspace.flush_serialization(window, cx)
+    })
+    .await;
+    cx.run_until_parked();
+    let saved = db.workspace_for_id(id).expect("new owner saved");
+    assert_eq!(saved.window_id, Some(destination.window_id().as_u64()));
+    let SerializedPaneGroup::Group { children, .. } = saved.center_group else {
+        panic!("expected a saved split");
+    };
+    let Some(SerializedPaneGroup::Pane(first)) = children.first() else {
+        panic!("expected first pane");
+    };
+    assert_eq!(
+        first.children.first().map(|item| item.item_id),
+        Some(target_tab_id)
+    );
+    assert_eq!(first.pinned_count, 1);
+    assert!(first.children.get(1).is_some_and(|item| item.preview));
+    old.update_in(cx, |workspace, window, cx| {
+        assert!(tab.can_autosave(cx));
+        workspace.deferred_save_items.push(tab.downgrade_item());
+        workspace.flush_deferred_saves(window, cx);
+        assert_eq!(
+            tab.read(cx).save_count,
+            0,
+            "a retired editor cannot autosave"
+        );
+    });
+    old.update(cx, |_, cx| cx.emit(Event::Activate));
+    cx.run_until_parked();
+    source.read_with(&*cx, |multi, cx| {
+        assert_ne!(multi.workspace(), &old);
+        assert!(multi.workspace().read(cx).root_paths(cx).is_empty());
+        assert!(!multi.project_group_keys().contains(&key));
+    });
+}
+
+#[gpui::test]
+async fn move_project_refuses_to_overwrite_another_persisted_owner(cx: &mut TestAppContext) {
+    init_test(cx);
+    let db = cx.update(|cx| {
+        cx.set_global(db::AppDatabase::test_new());
+        WorkspaceDb::global(cx)
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/conflict"), json!({})).await;
+    let project = Project::test(fs, [Path::new(path!("/conflict"))], cx).await;
+    let key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+    let (source, cx) = setup_multi_workspace(&[project], cx);
+    let original = source.read_with(&*cx, |multi, _| multi.workspace().clone());
+    let other_id = db.next_id().await.expect("other");
+    let original_id = db.next_id().await.expect("source");
+    let snapshot = original.update_in(cx, |workspace, window, cx| {
+        workspace.database_id = Some(original_id);
+        let mut snapshot = workspace.workspace_snapshot(window, cx).expect("snapshot");
+        snapshot.id = other_id;
+        snapshot.window_id = Some(42);
+        snapshot
+    });
+    db.save_workspace(snapshot).await;
+    let before = db.workspace_for_id(other_id).expect("other session");
+    let result = source
+        .update_in(cx, |multi, window, cx| {
+            multi.open_project_group_in_new_window(&key, window, cx)
+        })
+        .await;
+    cx.run_until_parked();
+    assert!(result.is_err());
+    assert_eq!(cx.windows().len(), 1);
+    assert_eq!(db.workspace_for_id(other_id), Some(before));
+    source.read_with(&*cx, |multi, cx| {
+        assert_eq!(multi.workspace(), &original);
+        assert_eq!(original.read(cx).database_id(), Some(original_id));
+    });
+}
+
+#[gpui::test]
+async fn move_project_aborts_partial_saved_tabs_without_losing_the_saved_record(
+    cx: &mut TestAppContext,
+) {
+    use crate::persistence::model::{SerializedItem, SerializedPane, SerializedPaneGroup};
+    init_test(cx);
+    let db = cx.update(|cx| {
+        cx.set_global(db::AppDatabase::test_new());
+        register_serializable_item::<TestItem>(cx);
+        WorkspaceDb::global(cx)
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/stay"), json!({})).await;
+    fs.insert_tree(path!("/saved"), json!({"test":""})).await;
+    let stay = Project::test(fs, [Path::new(path!("/stay"))], cx).await;
+    let (source, cx) = setup_multi_workspace(&[stay], cx);
+    let key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from(path!("/saved"))]));
+    let id = db.next_id().await.expect("allocated");
+    let mut saved = source.update_in(cx, |multi, window, cx| {
+        multi.test_add_project_group(ProjectGroup {
+            key: key.clone(),
+            workspaces: Vec::new(),
+            expanded: false,
+        });
+        multi.workspace().update(cx, |workspace, cx| {
+            workspace.database_id = Some(id);
+            let mut snapshot = workspace.workspace_snapshot(window, cx).expect("template");
+            workspace.database_id = None;
+            snapshot.paths = key.path_list().clone();
+            snapshot.identity_paths = Some(snapshot.paths.clone());
+            snapshot
+        })
+    });
+    for (kind, complete) in [("Missing", false), ("TestItem", true)] {
+        saved.center_group = SerializedPaneGroup::Pane(SerializedPane::new(
+            vec![
+                SerializedItem::new("TestItem", 1, true, false),
+                SerializedItem::new(kind, 2, false, true),
+            ],
+            true,
+            1,
+        ));
+        db.save_workspace(saved.clone()).await;
+        let before = db.workspace_for_id(id).expect("prepared saved state");
+        let result = source
+            .update_in(cx, |multi, window, cx| {
+                multi.open_project_group_in_new_window(&key, window, cx)
+            })
+            .await;
+        cx.run_until_parked();
+        assert_eq!(result.is_ok(), complete, "{result:?}");
+        assert_eq!(cx.windows().len(), if complete { 2 } else { 1 });
+        source.read_with(&*cx, |multi, _| {
+            assert_eq!(multi.project_group_keys().contains(&key), !complete)
+        });
+        if !complete {
+            assert_eq!(db.workspace_for_id(id), Some(before));
+        }
+    }
+}
+
+#[gpui::test]
+async fn move_project_quit_cancels_loading_without_prompting_on_a_hidden_window(
+    cx: &mut TestAppContext,
+) {
+    let PendingMove {
+        source,
+        original,
+        item,
+        task,
+        release,
+        cx,
+        ..
+    } = pending_move(cx).await;
+    item.update(cx, |item, _| item.is_dirty = false);
+    let source_window = cx.update(|window, _| {
+        window
+            .window_handle()
+            .downcast::<MultiWorkspace>()
+            .expect("root")
+    });
+    assert!(prepare_windows_to_quit(&[source_window], &mut cx.to_async()).await);
+    cx.run_until_parked();
+    assert!(
+        task.is_ready(),
+        "quit left a transferable project in flight"
+    );
+    assert!(task.await.is_err());
+    assert!(release.is_canceled());
+    assert_eq!(cx.windows().len(), 1);
+    source.read_with(&*cx, |multi, _| assert_eq!(multi.workspace(), &original));
+}
+
+#[gpui::test]
+async fn move_project_does_not_steal_a_session_rebound_during_loading(cx: &mut TestAppContext) {
+    let PendingMove {
+        source,
+        original,
+        key,
+        task,
+        release,
+        cx,
+        ..
+    } = pending_move(cx).await;
+    drop(task);
+    cx.run_until_parked();
+    assert!(release.is_canceled());
+    let db = source.read_with(&*cx, |_, cx| WorkspaceDb::global(cx));
+    let id = db.next_id().await.expect("workspace id");
+    original.update(cx, |workspace, _| workspace.database_id = Some(id));
+    let (finish, wait) = futures::channel::oneshot::channel::<Result<()>>();
+    let wait = std::cell::Cell::new(Some(wait));
+    let _observer = cx.update(|_, cx| {
+        cx.observe_new(move |workspace: &mut Workspace, _, cx| {
+            if workspace.persistence_suspended() {
+                let wait = wait.take().expect("one provisional window");
+                workspace.set_panels_task(cx.spawn(async move |_, _| wait.await?));
+            }
+        })
+    });
+    let task = source.update_in(cx, |multi, window, cx| {
+        multi.open_project_group_in_new_window(&key, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+    db.set_session_binding(id, Some("fixture".into()), Some(99))
+        .await
+        .expect("new binding");
+    finish.send(Ok(())).expect("signal");
+    assert!(task.await.is_err());
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    assert_eq!(
+        db.workspace_for_id(id).expect("session").window_id,
+        Some(99)
+    );
+    source.read_with(&*cx, |multi, _| assert_eq!(multi.workspace(), &original));
+}
+
+#[gpui::test]
+async fn move_project_window_creation_failure_is_retryable(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/open"), json!({"draft":""})).await;
+    let project = Project::test(fs, [Path::new(path!("/open"))], cx).await;
+    let key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+    let (source, cx) = setup_multi_workspace(&[project], cx);
+    let original = source.read_with(&*cx, |multi, _| multi.workspace().clone());
+    let item = original.update_in(cx, |workspace, window, cx| {
+        let item = cx.new(|cx| TestItem::new(cx).with_dirty(true).with_label("draft"));
+        workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+        item
+    });
+    let result = source
+        .update_in(cx, |multi, window, cx| {
+            multi.move_project_group_with(
+                &key,
+                |_, options, _| {
+                    assert!(!options.focus && !options.show);
+                    Task::ready(Err(anyhow::anyhow!("injected native allocation failure")))
+                },
+                true,
+                window,
+                cx,
+            )
+        })
+        .await;
+    assert_eq!(
+        result.expect_err("create failed").to_string(),
+        "Could not create the destination window"
+    );
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    source.read_with(&*cx, |multi, cx| {
+        assert_eq!(multi.workspace(), &original);
+        assert_eq!(original.read(cx).active_item_as::<TestItem>(cx), Some(item));
+    });
+    source
+        .update_in(cx, |multi, window, cx| {
+            multi.open_project_group_in_new_window(&key, window, cx)
+        })
+        .await
+        .expect("retry after failed open");
+}
+
+#[gpui::test]
+async fn move_project_binding_claim_is_atomic_and_rollback_respects_a_newer_writer(
+    cx: &mut TestAppContext,
+) {
+    use crate::persistence::WindowBinding;
+    init_test(cx);
+    let db = cx.update(|cx| {
+        cx.set_global(db::AppDatabase::test_new());
+        WorkspaceDb::global(cx)
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/checkout"), json!({})).await;
+    let project = Project::test(fs, [Path::new(path!("/checkout"))], cx).await;
+    let (source, cx) = setup_multi_workspace(&[project], cx);
+    let mut records = Vec::new();
+    for path in [path!("/checkout"), path!("/feature")] {
+        let id = db.next_id().await.expect("allocated");
+        let saved = source.update_in(cx, |multi, window, cx| {
+            multi.workspace().update(cx, |workspace, cx| {
+                workspace.database_id = Some(id);
+                let mut snapshot = workspace.workspace_snapshot(window, cx).expect("snapshot");
+                workspace.database_id = None;
+                snapshot.paths = PathList::new(&[PathBuf::from(path)]);
+                snapshot.session_id = Some("local".into());
+                snapshot.window_id = Some(1);
+                snapshot
+            })
+        });
+        db.save_workspace(saved.clone()).await;
+        records.push(WindowBinding {
+            workspace: id,
+            session: saved.session_id,
+            paths: saved.paths,
+        });
+    }
+    let first = records.first().expect("main").workspace;
+    let second = records.last().expect("linked").workspace;
+    db.set_session_binding(second, Some("local".into()), Some(3))
+        .await
+        .expect("race");
+    assert!(
+        db.move_window_bindings(records.clone(), Some(1), Some(2), false)
+            .await
+            .is_err()
+    );
+    assert_eq!(db.workspace_for_id(first).expect("main").window_id, Some(1));
+    assert_eq!(
+        db.workspace_for_id(second).expect("linked").window_id,
+        Some(3)
+    );
+    db.set_session_binding(second, Some("local".into()), Some(1))
+        .await
+        .expect("back");
+    db.move_window_bindings(records.clone(), Some(1), Some(2), false)
+        .await
+        .expect("both");
+    assert_eq!(db.workspace_for_id(first).expect("main").window_id, Some(2));
+    assert_eq!(
+        db.workspace_for_id(second).expect("linked").window_id,
+        Some(2)
+    );
+    db.set_session_binding(second, Some("another".into()), Some(4))
+        .await
+        .expect("newer owner");
+    db.move_window_bindings(records, Some(2), Some(1), true)
+        .await
+        .expect("cancelled");
+    assert_eq!(db.workspace_for_id(first).expect("main").window_id, Some(1));
+    assert_eq!(
+        db.workspace_for_id(second).expect("linked").window_id,
+        Some(4)
+    );
+}
+
+#[gpui::test]
+async fn move_project_cannot_acquire_a_different_live_session_before_loading(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let db = cx.update(|cx| {
+        cx.set_global(db::AppDatabase::test_new());
+        register_serializable_item::<TestItem>(cx);
+        WorkspaceDb::global(cx)
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/occupied"), json!({})).await;
+    let project = Project::test(fs, [Path::new(path!("/occupied"))], cx).await;
+    let key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+    let (source, cx) = setup_multi_workspace(&[project], cx);
+    let id = db.next_id().await.expect("id");
+    let original = source.read_with(&*cx, |multi, _| multi.workspace().clone());
+    let body = std::rc::Rc::new(std::cell::Cell::new("not saved"));
+    let mut snapshot = original.update_in(cx, |workspace, window, cx| {
+        workspace.database_id = Some(id);
+        let bytes = body.clone();
+        let item = cx.new(|cx| {
+            TestItem::new_deserialized(id, cx)
+                .with_dirty(true)
+                .with_serialize(move || {
+                    bytes.set("source draft");
+                    Some(Task::ready(Ok(())))
+                })
+        });
+        workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+        workspace.workspace_snapshot(window, cx).expect("snapshot")
+    });
+    snapshot.window_id = Some(92);
+    snapshot.session_id = Some("another".into());
+    cx.run_until_parked();
+    db.save_workspace(snapshot).await;
+    body.set("other session");
+    let result = source
+        .update_in(cx, |multi, window, cx| {
+            multi.open_project_group_in_new_window(&key, window, cx)
+        })
+        .await;
+    assert!(result.is_err());
+    cx.run_until_parked();
+    assert_eq!(body.get(), "other session");
+    assert_eq!(db.workspace_for_id(id).expect("keep").window_id, Some(92));
+    assert_eq!(cx.windows().len(), 1);
+}
+
+#[gpui::test]
+async fn move_project_checks_rebuilt_tab_writes_before_committing(cx: &mut TestAppContext) {
+    init_test(cx);
+    let db = cx.update(|cx| {
+        cx.set_global(db::AppDatabase::test_new());
+        register_serializable_item::<TestItem>(cx);
+        WorkspaceDb::global(cx)
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/saved"), json!({})).await;
+    let project = Project::test(fs, [Path::new(path!("/saved"))], cx).await;
+    let key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+    let (source, cx) = setup_multi_workspace(&[project], cx);
+    let id = db.next_id().await.expect("allocate");
+    let old = source.read_with(&*cx, |multi, _| multi.workspace().clone());
+    let tab = old.update_in(cx, |workspace, window, cx| {
+        workspace.database_id = Some(id);
+        let item = cx.new(|cx| {
+            TestItem::new_deserialized(id, cx)
+                .with_label("memo")
+                .with_dirty(true)
+                .with_serialize(|| Some(Task::ready(Ok(()))))
+        });
+        workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+        item
+    });
+    cx.run_until_parked();
+    let source_id = cx.update(|window, _| window.window_handle().window_id().as_u64());
+    let _observer = cx.update(|_, cx| {
+        cx.observe_new(|item: &mut TestItem, _, cx| {
+            let replica = std::mem::replace(item, TestItem::new(cx));
+            *item = replica.with_serialize(|| {
+                Some(Task::ready(Err(anyhow::anyhow!(
+                    "injected destination serialization failure"
+                ))))
+            });
+        })
+    });
+    let result = source
+        .update_in(cx, |multi, window, cx| {
+            multi.open_project_group_in_new_window(&key, window, cx)
+        })
+        .await;
+    cx.run_until_parked();
+    assert!(result.is_err());
+    let saved = db.workspace_for_id(id).expect("preserved");
+    assert_eq!(saved.window_id, Some(source_id));
+    let SerializedPaneGroup::Pane(pane) = saved.center_group else {
+        panic!("single pane")
+    };
+    assert_eq!(
+        pane.children.first().map(|entry| entry.item_id),
+        Some(tab.entity_id().as_u64())
+    );
+    assert_eq!(cx.windows().len(), 1);
+    assert!(tab.read_with(&*cx, |tab, _| tab.is_dirty));
+}
+
+#[gpui::test]
+async fn move_project_preparation_cannot_publish_another_active_entry(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/active"), json!({"selected":"","other":""}))
+        .await;
+    let project = Project::test(fs, [Path::new(path!("/active"))], cx).await;
+    let (source, cx) = setup_multi_workspace(std::slice::from_ref(&project), cx);
+    let app = source.read_with(&*cx, |multi, cx| {
+        multi.workspace().read(cx).app_state.clone()
+    });
+    let selected = project.read_with(&*cx, |project, cx| {
+        project
+            .find_project_path(Path::new(path!("/active/selected")), cx)
+            .expect("selected")
+    });
+    let provisional = cx.update(|window, cx| {
+        cx.new(|cx| Workspace::new_for_window(None, project.clone(), app, true, window, cx))
+    });
+    project.update(cx, |project, cx| {
+        project.set_active_path(Some(selected), cx)
+    });
+    let before = project.read_with(&*cx, |project, _| project.active_entry());
+    assert!(before.is_some());
+    provisional.update_in(cx, |workspace, window, cx| {
+        workspace.active_item_path_changed(true, window, cx)
+    });
+    assert_eq!(
+        project.read_with(&*cx, |project, _| project.active_entry()),
+        before
+    );
+}
+
+#[gpui::test]
+async fn move_project_finishing_during_quit_confirmation_still_prompts_for_the_draft(
+    cx: &mut TestAppContext,
+) {
+    let PendingMove {
+        task, release, cx, ..
+    } = pending_move(cx).await;
+    let before = cx.cx.update(workspace_windows_for_quit);
+    assert_eq!(before.len(), 1);
+    release.send(Ok(())).expect("finish");
+    task.await.expect("move during prompt");
+    cx.run_until_parked();
+    let current = cx.cx.update(workspace_windows_for_quit);
+    assert_eq!(current.len(), 2);
+    let target = current
+        .into_iter()
+        .find(|handle| !before.contains(handle))
+        .expect("new owner");
+    target
+        .update(&mut *cx, |_, window, _| window.activate_window())
+        .expect("active");
+    let quit = cx
+        .cx
+        .update(|cx| cx.spawn(async move |cx| prepare_windows_to_quit(&before, cx).await));
+    cx.run_until_parked();
+    assert!(
+        cx.has_pending_prompt(),
+        "new draft skipped by stale window list"
+    );
+    cx.simulate_prompt_answer("Cancel");
+    assert!(!quit.await);
+    target
+        .read_with(&*cx, |multi, cx| {
+            let draft = multi
+                .workspace()
+                .read(cx)
+                .active_item_as::<TestItem>(cx)
+                .expect("draft");
+            assert!(draft.read(cx).is_dirty);
+        })
+        .expect("owner after cancellation");
+}
+
+#[gpui::test]
+async fn move_project_cancellation_only_releases_its_own_unused_reservation(
+    cx: &mut TestAppContext,
+) {
+    let db = cx.update(|cx| {
+        cx.set_global(db::AppDatabase::test_new());
+        WorkspaceDb::global(cx)
+    });
+    let id = db.reserve_transfer_window(12).await.expect("reserve");
+    let exists = || {
+        db.select_row_bound::<_, WorkspaceId>(db::sqlez_macros::sql!(
+            SELECT workspace_id FROM workspaces WHERE workspace_id = ?1
+        ))
+        .expect("query")(id)
+        .expect("read reservation")
+        .is_some()
+    };
+    db.release_transfer_reservation(id, 13)
+        .await
+        .expect("another move cancelled");
+    assert!(exists());
+    db.release_transfer_reservation(id, 12)
+        .await
+        .expect("cancelled");
+    assert!(!exists());
+    let reused = db.reserve_transfer_window(14).await.expect("reserve");
+    db.set_session_binding(reused, Some("owned".into()), Some(14))
+        .await
+        .expect("claim");
+    db.release_transfer_reservation(reused, 14)
+        .await
+        .expect("stale cleanup");
+    assert!(db.workspace_for_id(reused).is_some());
+}
+
+#[gpui::test]
+async fn move_project_rejects_a_missing_panel_even_if_window_creation_succeeded(
+    cx: &mut TestAppContext,
+) {
+    use crate::dock::test::TestPanel;
+    init_test(cx);
+    cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/panels"), json!({})).await;
+    let project = Project::test(fs, [Path::new(path!("/panels"))], cx).await;
+    let key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+    let (source, cx) = setup_multi_workspace(&[project], cx);
+    let old = source.read_with(&*cx, |multi, _| multi.workspace().clone());
+    let original = old.update_in(cx, |workspace, window, cx| {
+        let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 0, cx));
+        workspace.add_panel(panel.clone(), window, cx);
+        workspace.open_panel::<TestPanel>(window, cx);
+        panel
+    });
+    cx.run_until_parked();
+    let result = source
+        .update_in(cx, |multi, window, cx| {
+            multi.open_project_group_in_new_window(&key, window, cx)
+        })
+        .await;
+    assert!(
+        result.is_err(),
+        "target silently dropped an open source panel"
+    );
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    source.read_with(&*cx, |multi, cx| {
+        assert_eq!(multi.workspace(), &old);
+        assert_eq!(old.read(cx).panel::<TestPanel>(cx), Some(original));
+    });
+}

@@ -1,3 +1,5 @@
+mod window_transfer;
+
 use anyhow::{Context as _, Result};
 use fs::Fs;
 
@@ -342,6 +344,8 @@ struct HeldWorkspace {
 
 pub struct MultiWorkspace {
     window_id: WindowId,
+    moving_project: Option<futures::channel::oneshot::Receiver<()>>,
+    pub(super) preparing_window: bool,
     held: Vec<HeldWorkspace>,
     project_groups: Vec<ProjectGroupState>,
     /// Source of truth for which workspace is presented in this window, shared
@@ -413,6 +417,8 @@ impl MultiWorkspace {
         });
         Self {
             window_id: window.window_handle().window_id(),
+            moving_project: None,
+            preparing_window: false,
             held: vec![HeldWorkspace {
                 workspace,
                 pinned: false,
@@ -704,7 +710,9 @@ impl MultiWorkspace {
         .detach();
 
         cx.subscribe_in(workspace, window, |this, workspace, event, window, cx| {
-            if let WorkspaceEvent::Activate = event {
+            if let WorkspaceEvent::Activate = event
+                && !workspace.read(cx).persistence_suspended()
+            {
                 this.activate(workspace.clone(), None, window, cx);
             }
         })
@@ -1179,51 +1187,6 @@ impl MultiWorkspace {
             .find_map(|key| self.live_member_for_group(&key, excluded_workspaces, cx))
     }
 
-    /// Goes through sqlite: serialize -> close -> open new window
-    /// This avoids issues with pending tasks having the wrong window
-    pub fn open_project_group_in_new_window(
-        &mut self,
-        key: &ProjectGroupKey,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        let paths: Vec<PathBuf> = key.path_list().ordered_paths().cloned().collect();
-        if paths.is_empty() {
-            return Task::ready(Ok(()));
-        }
-
-        let app_state = self.workspace().read(cx).app_state().clone();
-
-        let workspaces: Vec<_> = self
-            .workspaces_for_project_group(key, cx)
-            .cloned()
-            .collect();
-        let mut serialization_tasks = Vec::new();
-        for workspace in &workspaces {
-            serialization_tasks.push(workspace.update(cx, |workspace, inner_cx| {
-                workspace.flush_serialization(window, inner_cx)
-            }));
-        }
-
-        let remove_task = self.remove_project_group(key, window, cx);
-
-        cx.spawn(async move |_this, cx| {
-            futures::future::join_all(serialization_tasks).await;
-
-            let removed = remove_task.await?;
-            if !removed {
-                return Ok(());
-            }
-
-            cx.update(|cx| {
-                Workspace::new_local(paths, app_state, None, None, None, OpenMode::NewWindow, cx)
-            })
-            .await?;
-
-            Ok(())
-        })
-    }
-
     /// Finds an existing workspace whose root paths and host exactly match.
     pub fn workspace_for_paths(
         &self,
@@ -1231,6 +1194,9 @@ impl MultiWorkspace {
         host: Option<&RemoteConnectionOptions>,
         cx: &App,
     ) -> Option<Entity<Workspace>> {
+        if self.preparing_window {
+            return None;
+        }
         self.workspaces()
             .find(|workspace| {
                 let workspace = workspace.read(cx);
@@ -1488,6 +1454,9 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if workspace.read(cx).persistence_suspended() && !self.preparing_window {
+            return;
+        }
         if self.workspace() == &workspace {
             self.focus_active_workspace(window, cx);
             return;
@@ -1617,6 +1586,9 @@ impl MultiWorkspace {
     }
 
     pub fn serialize(&mut self, cx: &mut Context<Self>) {
+        if self.preparing_window {
+            return;
+        }
         self._serialize_task = Some(cx.spawn(async move |this, cx| {
             let Ok(task) = this.update(cx, |this, cx| this.serialize_now(cx)) else {
                 return;
@@ -1651,6 +1623,9 @@ impl MultiWorkspace {
     /// Used by the quit handler to ensure pending DB writes
     /// complete before the process exits.
     pub fn flush_serialization(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        if self.preparing_window {
+            return Task::ready(());
+        }
         self._serialize_task.take();
         let serialization = self.serialize_now(cx);
         cx.spawn(async move |_, _| serialization.await)
@@ -2233,6 +2208,9 @@ impl MultiWorkspace {
 
 impl Render for MultiWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.preparing_window {
+            return div().id("preparing-window").size_full();
+        }
         let sidebar_side = self.sidebar_side(cx);
         let sidebar_on_right = sidebar_side == SidebarSide::Right;
 

@@ -141,7 +141,7 @@ use gpui::{
 use markdown::{Markdown, MarkdownElement};
 use project::Project;
 use project::{ProjectPath, WorktreeId};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{collections::VecDeque, sync::Arc};
 use ui::{App, TextSize};
 use util::{paths::PathStyle, rel_path::RelPath};
@@ -343,16 +343,38 @@ struct Inner {
     limit: usize,
     can_undo: Arc<AtomicBool>,
     can_redo: Arc<AtomicBool>,
-    rx: mpsc::Receiver<UndoMessage>,
+    rx: mpsc::Receiver<UndoRequest>,
 }
 
-/// pls arc this
+pub(super) struct PendingChange(Arc<AtomicUsize>);
+
+impl Drop for PendingChange {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct UndoRequest {
+    message: UndoMessage,
+    workspace: WeakEntity<Workspace>,
+    panel: WeakEntity<ProjectPanel>,
+    _pending: PendingChange,
+}
+
 #[derive(Clone)]
-pub struct UndoManager {
-    tx: mpsc::Sender<UndoMessage>,
-    is_via_collab: bool,
+struct UndoQueue {
+    tx: mpsc::Sender<UndoRequest>,
     can_undo: Arc<AtomicBool>,
     can_redo: Arc<AtomicBool>,
+    pending: Arc<AtomicUsize>,
+}
+
+#[derive(Clone)]
+pub struct UndoManager {
+    workspace: WeakEntity<Workspace>,
+    panel: WeakEntity<ProjectPanel>,
+    is_via_collab: bool,
+    queue: UndoQueue,
 }
 
 impl UndoManager {
@@ -363,13 +385,17 @@ impl UndoManager {
         cx: &App,
     ) -> Self {
         let (tx, rx) = mpsc::channel(1024);
-        let inner = Inner::new(workspace, panel, rx);
-
+        let inner = Inner::new(workspace.clone(), panel.clone(), rx);
         let this = Self {
-            tx,
+            workspace,
+            panel,
             is_via_collab,
-            can_undo: Arc::clone(&inner.can_undo),
-            can_redo: Arc::clone(&inner.can_redo),
+            queue: UndoQueue {
+                tx,
+                can_undo: Arc::clone(&inner.can_undo),
+                can_redo: Arc::clone(&inner.can_redo),
+                pending: Arc::default(),
+            },
         };
 
         cx.spawn(async move |cx| inner.manage_undo_and_redo(cx.clone()).await)
@@ -378,16 +404,45 @@ impl UndoManager {
         this
     }
 
+    pub(super) fn can_transfer(&self) -> bool {
+        self.queue.pending.load(Ordering::Acquire) == 0 && !self.queue.tx.is_closed()
+    }
+
+    pub(super) fn take_history(&mut self, previous: &mut Self) {
+        // History belongs to the project. Requests must use the new panel's
+        // focus, notifications and confirmation window, even after a redo.
+        std::mem::swap(&mut self.queue, &mut previous.queue);
+        previous.queue.tx.disconnect();
+    }
+
+    // Confirmation and filesystem I/O precede insertion into the undo queue.
+    // Cancellation must release ownership just as a completed operation does.
+    pub(super) fn pending_change(&self) -> PendingChange {
+        self.queue.pending.fetch_add(1, Ordering::AcqRel);
+        PendingChange(self.queue.pending.clone())
+    }
+
+    fn enqueue(&mut self, message: UndoMessage) -> Result<()> {
+        let request = UndoRequest {
+            message,
+            workspace: self.workspace.clone(),
+            panel: self.panel.clone(),
+            _pending: self.pending_change(),
+        };
+        self.queue
+            .tx
+            .try_send(request)
+            .context("Undo and redo task can not keep up")
+    }
+
     pub fn undo(&mut self) -> Result<()> {
-        self.tx
-            .try_send(UndoMessage::Undo)
-            .context("Undo and redo task can not keep up")
+        self.enqueue(UndoMessage::Undo)
     }
+
     pub fn redo(&mut self) -> Result<()> {
-        self.tx
-            .try_send(UndoMessage::Redo)
-            .context("Undo and redo task can not keep up")
+        self.enqueue(UndoMessage::Redo)
     }
+
     pub fn record(&mut self, changes: impl IntoIterator<Item = Change>) -> Result<()> {
         // In a collab session, undoing or redoing can send `TrashProjectEntry`
         // or `RestoreProjectEntry`, for example, undoing a create or undoing a
@@ -400,19 +455,17 @@ impl UndoManager {
             return Ok(());
         }
 
-        self.tx
-            .try_send(UndoMessage::Changed(changes.into_iter().collect()))
-            .context("Undo and redo task can not keep up")
+        self.enqueue(UndoMessage::Changed(changes.into_iter().collect()))
     }
     /// just for the UI, an undo may still fail if there are concurrent file
     /// operations happening.
     pub fn can_undo(&self) -> bool {
-        self.can_undo.load(Ordering::Relaxed)
+        self.queue.can_undo.load(Ordering::Relaxed)
     }
     /// just for the UI, an undo may still fail if there are concurrent file
     /// operations happening.
     pub fn can_redo(&self) -> bool {
-        self.can_redo.load(Ordering::Relaxed)
+        self.queue.can_redo.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -471,8 +524,10 @@ impl Inner {
                 return;
             };
 
-            let error_title = new.error_title();
-            let res = match new {
+            self.workspace = new.workspace;
+            self.panel = new.panel;
+            let error_title = new.message.error_title();
+            let res = match new.message {
                 UndoMessage::Changed(changes) => {
                     self.record(changes);
                     Ok(())
@@ -506,7 +561,7 @@ impl Inner {
     pub fn new(
         workspace: WeakEntity<Workspace>,
         panel: WeakEntity<ProjectPanel>,
-        rx: mpsc::Receiver<UndoMessage>,
+        rx: mpsc::Receiver<UndoRequest>,
     ) -> Self {
         Self::new_with_limit(workspace, panel, MAX_UNDO_OPERATIONS, rx)
     }
@@ -515,7 +570,7 @@ impl Inner {
         workspace: WeakEntity<Workspace>,
         panel: WeakEntity<ProjectPanel>,
         limit: usize,
-        rx: mpsc::Receiver<UndoMessage>,
+        rx: mpsc::Receiver<UndoRequest>,
     ) -> Self {
         Self {
             workspace,

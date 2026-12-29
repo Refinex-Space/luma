@@ -83,6 +83,7 @@ type OpenCodeCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 type SelectionCallback = Box<dyn Fn(Option<MarkdownSelection>, &mut App)>;
 type TextLayoutCallback = Box<dyn Fn(TextLayout<'_>, &mut Window, &mut App)>;
 
+#[derive(Clone, PartialEq)]
 pub struct MarkdownSelection {
     pub range: Range<usize>,
     pub reversed: bool,
@@ -1239,6 +1240,43 @@ impl Markdown {
 
     pub fn has_selection(&self) -> bool {
         self.selection.end > self.selection.start
+    }
+
+    /// A mouse drag and a table selection both depend on the original layout.
+    pub fn window_selection(&self) -> Option<Range<usize>> {
+        if self.selection.pending || self.selected_cells.is_some() {
+            return None;
+        }
+        let selection = &self.selection;
+        self.source.get(selection.start..selection.end)?;
+        Some(if selection.reversed {
+            selection.end..selection.start
+        } else {
+            selection.start..selection.end
+        })
+    }
+
+    /// Preserve the selection against its exact text without sharing focus or starting
+    /// a language lookup before the destination window displays the document.
+    pub fn for_new_window(&self, cx: &mut Context<Self>) -> Self {
+        let mut document = Self::new_with_options(
+            self.source.clone(),
+            self.language_registry.clone(),
+            self.fallback_code_block_language.clone(),
+            MarkdownOptions {
+                defer_parsing: true,
+                ..self.options
+            },
+            cx,
+        );
+        document.selection = self.selection.clone();
+        // A selection in the source of a diagram must not be hidden by its preview.
+        for (&offset, view) in &self.mermaid_views {
+            if view.showing_code {
+                document.toggle_mermaid_tab(offset);
+            }
+        }
+        document
     }
 
     pub fn selected_source(&self) -> Option<&str> {

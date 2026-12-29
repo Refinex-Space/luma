@@ -1146,6 +1146,13 @@ impl Domain for WorkspaceDb {
 
 db::static_connection!(WorkspaceDb, []);
 
+#[derive(Clone)]
+pub(crate) struct WindowBinding {
+    pub workspace: WorkspaceId,
+    pub session: Option<String>,
+    pub paths: PathList,
+}
+
 impl WorkspaceDb {
     /// Returns a serialized workspace for the given worktree_roots. If the passed array
     /// is empty, the most recent workspace is returned instead. If no workspace for the
@@ -1155,6 +1162,101 @@ impl WorkspaceDb {
         worktree_roots: &[P],
     ) -> Option<SerializedWorkspace> {
         self.workspace_for_roots_internal(worktree_roots, None)
+    }
+
+    pub(crate) fn verify_transfer_owner(
+        conn: &Connection,
+        id: WorkspaceId,
+        paths: &str,
+        session: Option<&str>,
+        window: Option<u64>,
+    ) -> Result<()> {
+        let conflict: Option<WorkspaceId> = conn.select_row_bound(sql!(
+            SELECT workspace_id FROM workspaces
+            WHERE (workspace_id != ?1 AND paths IS ?2 AND remote_connection_id IS NULL)
+                OR (workspace_id = ?1 AND (
+                    remote_connection_id IS NOT NULL
+                    OR (paths IS NOT NULL AND paths IS NOT ?2)
+                    OR (session_id IS NOT NULL AND session_id IS NOT ?3)
+                    OR (window_id IS NOT NULL AND window_id IS NOT ?4)
+                ))
+            LIMIT 1
+        ))?((id, paths, session, window))?;
+        if conflict.is_some() {
+            bail!("Workspace already belongs to another window");
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn reserve_transfer_window(&self, window: u64) -> Result<WorkspaceId> {
+        self.write(move |conn| {
+            conn.select_row_bound(sql!(
+                INSERT INTO workspaces(window_id) VALUES (?1) RETURNING workspace_id
+            ))?(window)?
+            .context("Failed to reserve a new workspace")
+        })
+        .await
+    }
+
+    query! {
+        pub(crate) async fn release_transfer_reservation(workspace: WorkspaceId, window: u64) -> Result<()> {
+            DELETE FROM workspaces WHERE workspace_id = ?1 AND window_id = ?2
+                AND paths IS NULL AND session_id IS NULL AND remote_connection_id IS NULL
+                AND NOT EXISTS (SELECT pane_id FROM panes WHERE workspace_id = ?1)
+        }
+    }
+
+    pub(crate) async fn move_window_bindings(
+        &self,
+        bindings: Vec<WindowBinding>,
+        from: Option<u64>,
+        to: Option<u64>,
+        restoring: bool,
+    ) -> Result<()> {
+        self.write(move |conn| {
+            conn.with_savepoint("move_local_group", || {
+                let mut rebind = conn.select_row_bound(sql!(
+                    UPDATE workspaces SET window_id = ?1
+                    WHERE workspace_id = ?2 AND session_id IS ?3 AND window_id IS ?4
+                        AND remote_connection_id IS NULL AND paths IS ?5
+                    RETURNING workspace_id
+                ))?;
+                for binding in bindings {
+                    let id: Option<WorkspaceId> = rebind((
+                        to,
+                        binding.workspace,
+                        binding.session,
+                        from,
+                        binding.paths.serialize().paths,
+                    ))?;
+                    // On cancellation a newer binding may already have replaced
+                    // ours. Leave that owner alone while returning the rest.
+                    if !restoring && id != Some(binding.workspace) {
+                        bail!("The workspace session changed while moving");
+                    }
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    pub(crate) fn workspace_for_transfer(
+        &self,
+        roots: &PathList,
+    ) -> Result<Option<SerializedWorkspace>> {
+        // A failed lookup must not turn a saved project into a new empty one.
+        let row: Option<(WorkspaceId,Option<String>)> = self.select_row_bound(sql!(
+            SELECT workspace_id, session_id FROM workspaces WHERE paths IS ?1 AND remote_connection_id IS NULL
+        ))?(roots.serialize().paths)?;
+        row.map(|(id, session_id)| {
+            let mut saved = self
+                .workspace_for_id(id)
+                .context("Cannot load saved local project")?;
+            saved.session_id = session_id;
+            Ok(saved)
+        })
+        .transpose()
     }
 
     pub fn has_workspace_for_roots<P: AsRef<Path>>(&self, worktree_roots: &[P]) -> bool {
@@ -1557,12 +1659,29 @@ impl WorkspaceDb {
         ret
     }
 
+    #[cfg(test)]
     pub(crate) async fn save_workspace(&self, workspace: SerializedWorkspace) {
+        self.persist_workspace(workspace, Default::default(), false)
+            .await
+            .expect("save workspace");
+    }
+
+    pub(crate) async fn persist_workspace(
+        &self,
+        workspace: SerializedWorkspace,
+        suspended: Arc<std::sync::atomic::AtomicBool>,
+        moving: bool,
+    ) -> Result<()> {
         let paths = workspace.paths.serialize();
         let identity_paths = workspace.identity_paths.map(|paths| paths.serialize());
         let path_style = serialize_path_style(workspace.path_style);
         log::debug!("Saving workspace at location: {:?}", workspace.location);
         self.write(move |conn| {
+            // A queued write can outlive its view. Check inside the serial
+            // writer, after any ownership transfer, before touching any rows.
+            if suspended.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
             conn.with_savepoint("update_worktrees", || {
                 let remote_connection_id = match &workspace.location {
                     SerializedWorkspaceLocation::Local => None,
@@ -1573,6 +1692,12 @@ impl WorkspaceDb {
                         )?.0)
                     }
                 };
+
+                if moving {
+                    // Normal reopening deduplicates old rows. A move must never
+                    // destroy another owner's recoverable state.
+                    Self::verify_transfer_owner(conn, workspace.id, &paths.paths, workspace.session_id.as_deref(), workspace.window_id)?;
+                }
 
                 // Clear out panes and pane_groups
                 conn.exec_bound(sql!(
@@ -1620,6 +1745,7 @@ impl WorkspaceDb {
                             Ok(_) => {
                                 log::debug!("Stored breakpoint at row: {} in path: {}", bp.row, path.to_string_lossy())
                             }
+                            Err(err) if moving => return Err(err).context("Saving breakpoint for transfer"),
                             Err(err) => {
                                 log::error!("{err}");
                                 continue;
@@ -1645,6 +1771,9 @@ impl WorkspaceDb {
                         let args = (remote_connection_id, workspace_id.unwrap_or(WorkspaceId(0)), worktree_root_path.unwrap_or_default(), relative_worktree_path.unwrap_or_default(),
                         toolchain.language_name.as_ref().to_owned(), toolchain.name.to_string(), toolchain.path.to_string(), toolchain.as_json.to_string());
                         if let Err(err) = conn.exec_bound(query)?(args) {
+                            if moving {
+                                return Err(err).context("Saving toolchain for transfer");
+                            }
                             log::error!("{err}");
                             continue;
                         }
@@ -1654,7 +1783,7 @@ impl WorkspaceDb {
                 // Clear out old workspaces with the same paths.
                 // Skip this for empty workspaces - they are identified by workspace_id, not paths.
                 // Multiple empty workspaces with different content should coexist.
-                if !paths.paths.is_empty() {
+                if !moving && !paths.paths.is_empty() {
                     conn.exec_bound(sql!(
                         DELETE
                         FROM workspaces
@@ -1751,9 +1880,7 @@ impl WorkspaceDb {
 
                 Ok(())
             })
-            .log_err();
-        })
-        .await;
+        }).await
     }
 
     pub(crate) async fn get_or_create_remote_connection(

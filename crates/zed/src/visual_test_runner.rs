@@ -34,7 +34,7 @@
 //!
 //!   UPDATE_BASELINE - Set to update baseline images instead of comparing
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
-//!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, compact, or rust directory.
+//!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, compact, rust, or transfer directory.
 //!     Use activity/{light,dark,compact} with the packaged Code Quality runtime to exercise analysis.
 //!     Use dense or scaled for narrow toolbars, long result titles and keyboard overflow.
 //!   LUMA_SEARCH_VISUAL - Capture native search interactions in a light, dark or compact directory.
@@ -94,6 +94,10 @@ mod git_workbench;
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/search_workbench.rs"]
 mod search_workbench;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/window_transfer.rs"]
+mod window_transfer;
 
 #[cfg(target_os = "macos")]
 #[path = "zed"]
@@ -610,6 +614,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         return run_jdk_preview(&project_path, Path::new(&output), app_state, &mut cx);
     }
     if let Some(output) = std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL") {
+        if Path::new(&output).ends_with("transfer") {
+            return window_transfer::preview(&project_path, Path::new(&output), app_state, &mut cx);
+        }
         return run_tool_window_preview(&project_path, Path::new(&output), app_state, &mut cx);
     }
     if let Some(output) = std::env::var_os("LUMA_SEARCH_VISUAL") {
@@ -1397,7 +1404,15 @@ fn init_app_state(cx: &mut App) -> Arc<AppState> {
         languages,
         user_store,
         workspace_store,
-        build_window_options: |_, _| Default::default(),
+        build_window_options: |_, _| {
+            if std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL")
+                .is_some_and(|out| Path::new(&out).ends_with("transfer"))
+            {
+                window_transfer::options()
+            } else {
+                WindowOptions::default()
+            }
+        },
         session,
     });
     AppState::set_global(app_state.clone(), cx);

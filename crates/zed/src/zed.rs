@@ -41,8 +41,8 @@ use gpui::{
     Action, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, DismissEvent,
     Element, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, ParentElement,
     PathPromptOptions, PromptLevel, ReadGlobal, SharedString, Size, Task, TaskExt, TitlebarOptions,
-    UpdateGlobal, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
-    actions, image_cache, img, point, px, retain_all,
+    UpdateGlobal, WeakEntity, Window, WindowBounds, WindowKind, WindowOptions, actions,
+    image_cache, img, point, px, retain_all,
 };
 use image_viewer::ImageInfo;
 use language::Capability;
@@ -1803,18 +1803,7 @@ fn quit(_: &Quit, cx: &mut App) {
 
     let should_confirm = WorkspaceSettings::get_global(cx).confirm_quit;
     cx.spawn(async move |cx| {
-        let mut workspace_windows: Vec<WindowHandle<MultiWorkspace>> = cx.update(|cx| {
-            cx.windows()
-                .into_iter()
-                .filter_map(|window| window.downcast::<MultiWorkspace>())
-                .collect::<Vec<_>>()
-        });
-
-        // If multiple windows have unsaved changes, and need a save prompt,
-        // prompt in the active window before switching to a different window.
-        cx.update(|cx| {
-            workspace_windows.sort_by_key(|window| window.is_active(cx) == Some(false));
-        });
+        let workspace_windows = cx.update(workspace::workspace_windows_for_quit);
 
         if should_confirm && let Some(multi_workspace) = workspace_windows.first() {
             let answer = multi_workspace
@@ -9691,6 +9680,82 @@ mod tests {
                 (Vec::new(), vec![("UNSAVED".to_owned(), true)]),
             ]
         );
+    }
+
+    #[gpui::test]
+    async fn move_project_action_keeps_one_dirty_draft_after_session_restart(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "other":{"note.txt":"note"}, "project":{"file.txt":"project file"}
+                }),
+            )
+            .await;
+        let source =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/other"))], app_state.clone(), cx)
+                .await
+                .window;
+        source
+            .update(cx, |multi, _, cx| multi.open_sidebar(cx))
+            .expect("sidebar");
+        let original = cx
+            .update(|cx| {
+                Workspace::new_local(
+                    vec![PathBuf::from(path!("/project"))],
+                    app_state.clone(),
+                    Some(source),
+                    None,
+                    None,
+                    workspace::OpenMode::Activate,
+                    cx,
+                )
+            })
+            .await
+            .expect("second folder")
+            .workspace;
+        add_unsaved_buffer(source, "project draft", cx).await;
+        source
+            .read_with(cx, |multi, _| {
+                assert_eq!(multi.workspace(), &original);
+                assert_eq!(multi.project_group_keys().len(), 2);
+            })
+            .expect("source");
+        let database = original
+            .read_with(cx, |workspace, _| workspace.database_id())
+            .expect("persistent id");
+        cx.dispatch_action(source.into(), workspace::MoveProjectToNewWindow);
+        cx.run_until_parked();
+        let expected = vec![
+            other_window(),
+            project_window_with(&[("project draft", true)]),
+        ];
+        assert_eq!(startup_windows(cx), expected);
+        let destination = cx
+            .windows()
+            .into_iter()
+            .find(|window| window.window_id() != source.window_id())
+            .and_then(|window| window.downcast::<MultiWorkspace>())
+            .expect("destination");
+        destination
+            .read_with(cx, |multi, cx| {
+                let target = multi.workspace().read(cx);
+                assert_eq!(target.database_id(), Some(database));
+                assert_eq!(target.project(), original.read(cx).project());
+                assert!(original.read(cx).database_id().is_none());
+                assert!(target.panel::<TerminalPanel>(cx).is_some());
+            })
+            .expect("loaded project");
+        drop(original);
+        restart_startup_test_session(&app_state, cx).await;
+        let (request, _cli) = cli_request(&[], cli::OpenBehavior::Default);
+        open_on_startup(request, &app_state, cx).await;
+        assert_eq!(startup_windows(cx), expected);
     }
 
     #[gpui::test]

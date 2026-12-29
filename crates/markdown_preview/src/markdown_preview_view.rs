@@ -11,6 +11,7 @@ use std::cmp::min;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,6 +51,7 @@ use util::{
 };
 use workspace::item::{
     Item, ItemBufferKind, ItemHandle, SaveOptions, SerializableItem, TabContentParams,
+    WindowItemTransfer,
 };
 use workspace::notifications::{NotifyResultExt, NotifyTaskExt};
 use workspace::path_link::{PathMatching, resolve_open_target};
@@ -133,6 +135,109 @@ impl MarkdownPreviewMode {
 struct EditorState {
     editor: Entity<Editor>,
     _subscription: Subscription,
+}
+
+struct MarkdownWindowTransfer {
+    owner: WindowItemTransfer,
+    source: Option<WindowItemTransfer>,
+    mode: MarkdownPreviewMode,
+    document_mode: MarkdownOpenMode,
+    owns_edits: bool,
+    writing_selection: Option<writing::WindowSelection>,
+    selection: Range<usize>,
+    reader_selection: Option<markdown::MarkdownSelection>,
+}
+
+impl MarkdownWindowTransfer {
+    fn matches(&self, view: &MarkdownPreviewView, cx: &App) -> bool {
+        view.mode == self.mode
+            && view.writing.mode() == self.document_mode
+            && view.writing.owns_edits == self.owns_edits
+            && view.writing.language_picker.is_none()
+            && view.markdown.read(cx).window_selection().as_ref() == Some(&self.selection)
+            && view.reader_selection == self.reader_selection
+            && view
+                .writing
+                .window_selection(cx)
+                .is_ok_and(|selection| selection == self.writing_selection)
+            && view
+                .active_editor
+                .as_ref()
+                .is_some_and(|owner| self.owner.matches(&owner.editor, cx))
+            && match (&self.source, &view.writing.source) {
+                (Some(expected), Some(editor)) => expected.matches(editor, cx),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    fn rebuild(
+        &self,
+        original: &Entity<MarkdownPreviewView>,
+        workspace: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Entity<MarkdownPreviewView>> {
+        let view = original.read(cx);
+        anyhow::ensure!(
+            self.matches(view, cx),
+            "Markdown changed during window transfer"
+        );
+        anyhow::ensure!(
+            view.workspace != workspace.downgrade()
+                && view.workspace.upgrade().is_some()
+                && view.active_editor.as_ref().is_some_and(|owner| {
+                    owner.editor.read(cx).project() == Some(workspace.read(cx).project())
+                })
+                && workspace.read(cx).database_id().is_none(),
+            "invalid Markdown transfer destination"
+        );
+        let markdown = view.markdown.clone();
+        let scroll_offset = view.scroll_handle.offset();
+        let rebuild_editor = |editor: &WindowItemTransfer, window: &mut Window, cx: &mut App| {
+            editor
+                .rebuild(workspace, window, cx)?
+                .downcast::<Editor>()
+                .context("missing Markdown editor")
+        };
+        // A preview may be the only remaining owner of a document, or its
+        // canonical editor tab may have been restored in an earlier pane.
+        let owner = workspace
+            .read(cx)
+            .items_of_type::<Editor>(cx)
+            .find(|editor| self.owner.matches(editor, cx));
+        let owner = match owner {
+            Some(editor) => editor,
+            None => rebuild_editor(&self.owner, window, cx)?,
+        };
+        let source = self
+            .source
+            .as_ref()
+            .map(|editor| rebuild_editor(editor, window, cx))
+            .transpose()?;
+        if let Some(source) = &source {
+            outline::install_source_outline(source, window, cx);
+        }
+        let markdown = markdown.update(cx, |markdown, cx| cx.new(|cx| markdown.for_new_window(cx)));
+        let moved = MarkdownPreviewView::with_markdown(
+            self.mode,
+            owner,
+            workspace.downgrade(),
+            markdown,
+            window,
+            cx,
+        );
+        moved.update(cx, |view, _| {
+            view.writing =
+                writing::WritingState::new(self.document_mode == MarkdownOpenMode::Write);
+            view.writing.source = source;
+            view.writing.owns_edits = self.owns_edits;
+            view.writing.pending_selection = self.writing_selection.clone();
+            view.reader_selection = self.reader_selection.clone();
+            view.scroll_handle.set_offset(scroll_offset);
+        });
+        Ok(moved)
+    }
 }
 
 #[derive(Default)]
@@ -482,23 +587,34 @@ impl MarkdownPreviewView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                SharedString::default(),
+                Some(language_registry),
+                None,
+                MarkdownOptions {
+                    parse_html: true,
+                    document_extensions: true,
+                    render_mermaid_diagrams: true,
+                    parse_heading_slugs: true,
+                    render_metadata_blocks: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        Self::with_markdown(mode, active_editor, workspace, markdown, window, cx)
+    }
+
+    fn with_markdown(
+        mode: MarkdownPreviewMode,
+        active_editor: Entity<Editor>,
+        workspace: WeakEntity<Workspace>,
+        markdown: Entity<Markdown>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
         cx.new(|cx| {
-            let markdown = cx.new(|cx| {
-                Markdown::new_with_options(
-                    SharedString::default(),
-                    Some(language_registry),
-                    None,
-                    MarkdownOptions {
-                        parse_html: true,
-                        document_extensions: true,
-                        render_mermaid_diagrams: true,
-                        parse_heading_slugs: true,
-                        render_metadata_blocks: true,
-                        ..Default::default()
-                    },
-                    cx,
-                )
-            });
             let mut this = Self {
                 outline: outline::Outline::new(window, cx),
                 active_editor: None,
@@ -698,7 +814,10 @@ impl MarkdownPreviewView {
             _subscription: subscription,
         });
         self.enforce_read_only(window, cx);
-        self.update_markdown_from_active_editor(false, true, window, cx);
+        // A transferred preview has its own viewport, independent of the
+        // source editor's last cursor position.
+        let reveal_selection = !self.markdown.read(cx).options().defer_parsing;
+        self.update_markdown_from_active_editor(false, reveal_selection, window, cx);
         if had_active_editor {
             cx.emit(MarkdownPreviewEvent::SourceEditorChanged);
         }
@@ -823,6 +942,32 @@ impl MarkdownPreviewView {
                 view.pending_update_task = None;
                 cx.notify();
             })
+        })
+    }
+
+    fn transfer_state(&self, cx: &App) -> Option<MarkdownWindowTransfer> {
+        let editor = &self.active_editor.as_ref()?.editor;
+        let markdown = self.markdown.read(cx);
+        if self.writing.language_picker.is_some()
+            || editor.read(cx).buffer().read(cx).as_singleton().is_none()
+            || (markdown.has_selection()
+                && !self.matches_source(&markdown.parsed_markdown_snapshot(), cx))
+        {
+            return None;
+        }
+        let source = match &self.writing.source {
+            Some(source) => Some(source.window_transfer(cx)?),
+            None => None,
+        };
+        Some(MarkdownWindowTransfer {
+            owner: editor.window_transfer(cx)?,
+            source,
+            mode: self.mode,
+            document_mode: self.writing.mode(),
+            owns_edits: self.writing.owns_edits,
+            writing_selection: self.writing.window_selection(cx).ok()?,
+            selection: markdown.window_selection()?,
+            reader_selection: self.reader_selection.clone(),
         })
     }
 
@@ -2235,6 +2380,21 @@ impl EventEmitter<SearchEvent> for MarkdownPreviewView {}
 impl Item for MarkdownPreviewView {
     type Event = MarkdownPreviewEvent;
 
+    fn window_transfer(&self, source: WeakEntity<Self>, cx: &App) -> Option<WindowItemTransfer> {
+        let Some(state) = self.transfer_state(cx) else {
+            return Some(WindowItemTransfer::unavailable());
+        };
+        let state = Rc::new(state);
+        let check = state.clone();
+        Some(WindowItemTransfer::new(
+            move |workspace, window, cx| {
+                let original = source.upgrade().context("Markdown view closed")?;
+                state.rebuild(&original, workspace, window, cx)
+            },
+            move |view, cx| check.matches(view, cx),
+        ))
+    }
+
     fn act_as_type<'a>(
         &'a self,
         type_id: TypeId,
@@ -3143,6 +3303,291 @@ mod tests {
     use super::{
         MarkdownOpenMode, MarkdownPreviewView, open_preview_url, reset_persisted_font_size,
     };
+
+    fn window_for_transfer(
+        origin: &Entity<Workspace>,
+        cx: &mut TestAppContext,
+    ) -> WindowHandle<MultiWorkspace> {
+        cx.add_window(|window, cx| {
+            let state = origin.read(cx).app_state().clone();
+            let project = origin.read(cx).project().clone();
+            let workspace = cx.new(|cx| Workspace::new(None, project, state, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        })
+    }
+
+    async fn transfer_document(
+        text: &str,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Workspace>,
+        WindowHandle<MultiWorkspace>,
+        Entity<MarkdownPreviewView>,
+    ) {
+        let (project, origin, window) =
+            markdown_workspace(cx, json!({"note.md": text}), false).await;
+        open_project_file(cx, &project, &window, "note.md", None, true).await;
+        let source = origin.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item_as::<MarkdownPreviewView>(cx)
+                .expect("document")
+        });
+        (origin, window, source)
+    }
+
+    fn move_document(
+        origin: &Entity<Workspace>,
+        source: &Entity<MarkdownPreviewView>,
+        cx: &mut TestAppContext,
+    ) -> Entity<MarkdownPreviewView> {
+        let transfer = cx.update(|cx| source.window_transfer(cx).expect("document transfer"));
+        let other = window_for_transfer(origin, cx);
+        let replacement = other
+            .update(cx, |destination, window, cx| {
+                let workspace = destination.workspace();
+                let item = transfer
+                    .rebuild(workspace, window, cx)
+                    .expect("same project");
+                assert!(transfer.matches(source, cx));
+                assert!(transfer.matches(item.as_ref(), cx));
+                let replacement = item.downcast::<MarkdownPreviewView>().expect("document");
+                workspace.update(cx, |workspace, cx| {
+                    workspace.add_item_to_active_pane(item, None, false, window, cx);
+                });
+                replacement.window_binding_changed(None, cx);
+                window.focus(&replacement.focus_handle(cx), cx);
+                replacement
+            })
+            .expect("destination");
+        cx.run_until_parked();
+        replacement
+    }
+
+    #[gpui::test]
+    async fn window_transfer_rebinds_preview_to_its_destination_editor(cx: &mut TestAppContext) {
+        let (project, origin, window) =
+            markdown_workspace(cx, json!({"note.md": "# title"}), false).await;
+        cx.update(|cx| set_auto_preview_enabled(cx, false));
+        let editor = open_project_file(cx, &project, &window, "note.md", None, true)
+            .await
+            .downcast::<Editor>()
+            .expect("editor");
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        let other = window_for_transfer(&origin, cx);
+        let (moved, owner, transfer) = other
+            .update(cx, |destination, window, cx| {
+                let workspace = destination.workspace();
+                let transfer = preview.window_transfer(cx).expect("preview transfer");
+                let document = transfer
+                    .rebuild(workspace, window, cx)
+                    .expect("same project");
+                let moved = document.downcast::<MarkdownPreviewView>().expect("preview");
+                let source = editor
+                    .window_transfer(cx)
+                    .expect("editor transfer")
+                    .rebuild(workspace, window, cx)
+                    .expect("source editor");
+                let owner = source.downcast::<Editor>().expect("new editor");
+                workspace.update(cx, |workspace, cx| {
+                    workspace.set_restoring_workspace(true);
+                    workspace.add_item_to_active_pane(document, None, false, window, cx);
+                    workspace.add_item_to_active_pane(source, None, false, window, cx);
+                });
+                (moved, owner, transfer)
+            })
+            .expect("destination");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let view = moved.read(cx);
+            assert!(transfer.matches(&moved, cx));
+            assert_eq!(view.active_editor.as_ref().expect("owner").editor, owner);
+            assert_ne!(owner, editor);
+            assert!(!view.writing.owns_edits);
+        });
+    }
+
+    #[gpui::test]
+    async fn window_transfer_preserves_finished_reader_selection(cx: &mut TestAppContext) {
+        let (origin, window, source) =
+            transfer_document(&"示例文本 Markdown text ".repeat(20), cx).await;
+        let selected = {
+            let visual = &mut VisualTestContext::from_window(window.into(), cx);
+            visual.run_until_parked();
+            let page = visual
+                .debug_bounds("markdown-document-content")
+                .expect("page");
+            let left = page.origin + gpui::point(px(40.), px(9.));
+            let right = left + gpui::point(px(144.), px(0.));
+            visual.simulate_mouse_down(right, MouseButton::Left, Modifiers::default());
+            visual.simulate_mouse_move(left, Some(MouseButton::Left), Modifiers::default());
+            visual.run_until_parked();
+            visual.update(|_, cx| {
+                let blocked = source.window_transfer(cx).expect("drag veto");
+                assert!(!blocked.matches(&source, cx));
+            });
+            visual.simulate_mouse_up(left, MouseButton::Left, Modifiers::default());
+            visual.run_until_parked();
+            visual.update(|_, cx| {
+                let view = source.read(cx);
+                let selected = view
+                    .markdown
+                    .read(cx)
+                    .selected_source()
+                    .expect("range")
+                    .to_owned();
+                assert!(view.reader_selection.as_ref().expect("selection").reversed);
+                selected
+            })
+        };
+        let replacement = move_document(&origin, &source, cx);
+        replacement.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.markdown.read(cx).selected_source(),
+                Some(selected.as_str())
+            );
+            assert!(view.reader_selection.as_ref().expect("selection").reversed);
+        });
+    }
+
+    #[gpui::test]
+    async fn window_transfer_keeps_unsaved_markdown_source_and_selection(cx: &mut TestAppContext) {
+        let (origin, window, source) = transfer_document("# Title\n\nBody", cx).await;
+        let fs = origin.read_with(cx, |workspace, cx| {
+            workspace.project().read(cx).fs().as_fake()
+        });
+        let writes = fs.write_count_for_path(path!("/project/note.md"));
+        let editor = window
+            .update(cx, |_, window, cx| {
+                source.update(cx, |view, cx| {
+                    view.set_document_mode(MarkdownOpenMode::Source, window, cx);
+                    let editor = view.writing.source.clone().expect("source editor");
+                    editor.update(cx, |editor, cx| {
+                        editor.insert("未存\n", window, cx);
+                        editor.change_selections(Default::default(), window, cx, |selections| {
+                            selections.select_ranges([
+                                editor::MultiBufferOffset(0)..editor::MultiBufferOffset(6)
+                            ]);
+                        });
+                    });
+                    editor
+                })
+            })
+            .expect("source window");
+        cx.run_until_parked();
+        let transfer = cx.update(|cx| source.window_transfer(cx).expect("document transfer"));
+        let other = window_for_transfer(&origin, cx);
+        let replacement = other
+            .update(cx, |destination, window, cx| {
+                let workspace = destination.workspace();
+                assert!(transfer.rebuild(&origin, window, cx).is_err());
+                let item = transfer
+                    .rebuild(workspace, window, cx)
+                    .expect("same project");
+                assert!(transfer.matches(&source, cx));
+                assert!(transfer.matches(item.as_ref(), cx));
+                let replacement = item.downcast::<MarkdownPreviewView>().expect("document");
+                let view = replacement.read(cx);
+                assert_eq!(view.workspace, workspace.downgrade());
+                assert_eq!(view.writing.mode(), MarkdownOpenMode::Source);
+                assert!(view.is_dirty(cx));
+                assert!(view.markdown.read(cx).options().defer_parsing);
+                let new_editor = view.writing.source.as_ref().expect("new source editor");
+                assert_ne!(new_editor, &editor);
+                assert_ne!(new_editor.focus_handle(cx), editor.focus_handle(cx));
+                assert_eq!(new_editor.read(cx).buffer(), editor.read(cx).buffer());
+                assert_eq!(new_editor.read(cx).text(cx), "未存\n# Title\n\nBody");
+                assert_eq!(
+                    new_editor.read(cx).selections.disjoint_anchors(),
+                    editor.read(cx).selections.disjoint_anchors()
+                );
+                replacement
+            })
+            .expect("destination");
+        window
+            .update(cx, |_, window, cx| {
+                editor.update(cx, |editor, cx| editor.insert("新", window, cx));
+                assert!(!transfer.matches(&source, cx));
+                assert!(!transfer.matches(&replacement, cx));
+                assert_eq!(source.read(cx).workspace, origin.downgrade());
+                assert_eq!(editor.read(cx).text(cx), "新\n# Title\n\nBody");
+            })
+            .expect("source window");
+        cx.run_until_parked();
+        assert_eq!(fs.write_count_for_path(path!("/project/note.md")), writes);
+    }
+
+    #[gpui::test]
+    async fn window_transfer_preserves_a_selected_formula(cx: &mut TestAppContext) {
+        let formula = "$$x^2$$";
+        let (origin, window, source) = transfer_document(formula, cx).await;
+        window
+            .update(cx, |_, window, cx| {
+                source.update(cx, |view, cx| {
+                    view.set_document_mode(MarkdownOpenMode::Write, window, cx);
+                    let parsed = view.markdown.read(cx).parsed_markdown_snapshot();
+                    view.edit_formula(0..formula.len(), true, &parsed, window, cx);
+                    let writer = view.writing.active_editor().expect("formula editor");
+                    writer.update(cx, |editor, cx| {
+                        editor.change_selections(Default::default(), window, cx, |selections| {
+                            selections.select_ranges([
+                                editor::MultiBufferOffset(3)..editor::MultiBufferOffset(1)
+                            ]);
+                        });
+                    });
+                });
+            })
+            .expect("source window");
+        let replacement = move_document(&origin, &source, cx);
+        let writer = replacement.read_with(cx, |view, _| {
+            view.writing
+                .active_editor()
+                .expect("restored formula editor")
+                .clone()
+        });
+        writer.update(cx, |editor, cx| {
+            assert_eq!(editor.text(cx), "x^2");
+            let display = editor.display_snapshot(cx);
+            let selection = editor
+                .selections
+                .newest::<editor::MultiBufferOffset>(&display);
+            assert_eq!(selection.tail(), editor::MultiBufferOffset(3));
+            assert_eq!(selection.head(), editor::MultiBufferOffset(1));
+        });
+    }
+
+    #[gpui::test]
+    async fn window_transfer_preserves_the_active_markdown_writing_block(cx: &mut TestAppContext) {
+        let (origin, window, source) = transfer_document("# Heading\n\nBody", cx).await;
+        window
+            .update(cx, |_, window, cx| {
+                source.update(cx, |view, cx| {
+                    view.set_document_mode(MarkdownOpenMode::Write, window, cx);
+                    let parsed = view.markdown.read(cx).parsed_markdown_snapshot();
+                    view.edit_block(12, &parsed, window, cx);
+                    let writer = view.writing.active_editor().expect("writing block");
+                    writer.update(cx, |editor, cx| editor.insert("文", window, cx));
+                });
+            })
+            .expect("source window");
+        let replacement = move_document(&origin, &source, cx);
+        let writer = replacement.read_with(cx, |view, _| {
+            assert_eq!(view.writing.mode(), MarkdownOpenMode::Write);
+            view.writing
+                .active_editor()
+                .expect("restored writing block")
+                .clone()
+        });
+        writer.update(cx, |editor, cx| {
+            assert_eq!(editor.text(cx), "B文ody");
+            let snapshot = editor.display_snapshot(cx);
+            let caret = editor
+                .selections
+                .newest::<editor::MultiBufferOffset>(&snapshot)
+                .head();
+            assert_eq!(caret, editor::MultiBufferOffset(4));
+        });
+    }
 
     #[gpui::test]
     async fn document_width_in_preview_and_writing(cx: &mut TestAppContext) {

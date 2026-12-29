@@ -52,7 +52,9 @@ use util::{
     paths::{PathExt, UrlExt as _},
     rel_path::RelPath,
 };
-use workspace::item::{Dedup, ItemSettings, SerializableItem, TabContentParams};
+use workspace::item::{
+    Dedup, ItemSettings, SerializableItem, TabContentParams, WindowItemTransfer,
+};
 use workspace::{
     CollaboratorId, ItemId, ItemNavHistory, OpenOptions, OpenVisible, ToolbarItemLocation, ViewId,
     Workspace, WorkspaceId,
@@ -636,8 +638,150 @@ fn deserialize_anchor(anchor: proto::EditorAnchor, buffer: &MultiBufferSnapshot)
     }
 }
 
+#[derive(PartialEq)]
+struct EditorTransferBuffer {
+    id: EntityId,
+    path: Option<ProjectPath>,
+    version: clock::Global,
+    saved_version: clock::Global,
+    saved_mtime: Option<MTime>,
+    capability: Capability,
+    dirty: bool,
+    conflict: bool,
+}
+
+#[derive(PartialEq)]
+struct EditorTransferState {
+    project: EntityId,
+    model: EntityId,
+    edit_count: usize,
+    buffers: Vec<EditorTransferBuffer>,
+    selections: Arc<[Selection<Anchor>]>,
+    pending: Option<Selection<Anchor>>,
+    line_mode: bool,
+    next_selection_id: usize,
+    scroll: ScrollAnchor,
+    folded_buffers: HashSet<BufferId>,
+    capability: Capability,
+    read_only: bool,
+    serialization: Option<BufferSerialization>,
+}
+
+impl EditorTransferState {
+    fn capture(editor: &Editor, cx: &App) -> Option<Self> {
+        let project = editor.project()?;
+        let display_map = editor.display_map.read(cx);
+        if !project.read(cx).is_local()
+            || !editor.mode.is_full()
+            || display_map.masked
+            || display_map.companion().is_some()
+            || editor.leader_id().is_some()
+            || editor.ime_transaction.is_some()
+            || display_map
+                .text_highlights(HighlightKey::InputComposition)
+                .is_some()
+            || display_map
+                .text_highlights(HighlightKey::PendingInput)
+                .is_some()
+        {
+            return None;
+        }
+
+        // An edit can reach a document before the MultiBuffer observes it. Check
+        // each live document as well as changes to the set of excerpts.
+        let model = editor.buffer().read(cx);
+        let mut buffers = Vec::new();
+        model.for_each_buffer(&mut |buffer| {
+            let document = buffer.read(cx);
+            buffers.push(EditorTransferBuffer {
+                id: buffer.entity_id(),
+                path: document.project_path(cx),
+                version: document.version(),
+                saved_version: document.saved_version().clone(),
+                saved_mtime: document.saved_mtime(),
+                capability: document.capability(),
+                dirty: document.is_dirty(),
+                conflict: document.has_conflict(),
+            });
+        });
+        Some(Self {
+            project: project.entity_id(),
+            model: editor.buffer().entity_id(),
+            edit_count: model.read(cx).edit_count(),
+            buffers,
+            selections: editor.selections.disjoint_anchors_arc(),
+            pending: editor.selections.pending_anchor().copied(),
+            line_mode: editor.selections.line_mode(),
+            next_selection_id: editor.selections.next_selection_id(),
+            scroll: editor.scroll_manager.shared_scroll_anchor(cx).scroll_anchor,
+            folded_buffers: display_map.folded_buffers().clone(),
+            capability: model.capability(),
+            read_only: editor.read_only,
+            serialization: editor.buffer_serialization,
+        })
+    }
+
+    fn matches(&self, editor: &Editor, cx: &App) -> bool {
+        Self::capture(editor, cx).as_ref() == Some(self)
+    }
+
+    fn rebuild(&self, editor: &Editor, window: &mut Window, cx: &mut Context<Editor>) -> Editor {
+        let mut moved = editor.clone(window, cx);
+        // A split starts its own history. A move must also restore the
+        // selections associated with each undo/redo transaction.
+        let history = &editor.selection_history;
+        moved.selection_history = crate::SelectionHistory {
+            selections_by_transaction: history.selections_by_transaction.clone(),
+            mode: history.mode,
+            undo_stack: history.undo_stack.clone(),
+            redo_stack: history.redo_stack.clone(),
+        };
+        moved.buffer_serialization = self.serialization;
+        if !self.folded_buffers.is_empty() {
+            moved.display_map.update(cx, |display_map, cx| {
+                display_map.fold_buffers(self.folded_buffers.iter().copied(), cx);
+            });
+        }
+        moved
+    }
+}
+
 impl Item for Editor {
     type Event = EditorEvent;
+
+    fn window_transfer(&self, source: WeakEntity<Self>, cx: &App) -> Option<WindowItemTransfer> {
+        let Some(snapshot) = EditorTransferState::capture(self, cx) else {
+            return Some(WindowItemTransfer::unavailable());
+        };
+        let snapshot = Arc::new(snapshot);
+        let check = snapshot.clone();
+        Some(WindowItemTransfer::new(
+            move |workspace, window, cx| {
+                let source = source.upgrade().context("source editor closed")?;
+                let destination = workspace.read(cx);
+                anyhow::ensure!(
+                    destination.project().entity_id() == snapshot.project
+                        && destination.database_id().is_none()
+                        && source.read(cx).workspace().as_ref() != Some(workspace),
+                    "invalid editor transfer destination"
+                );
+                anyhow::ensure!(
+                    snapshot.matches(source.read(cx), cx),
+                    "source editor changed"
+                );
+                Ok(source.update(cx, |editor, cx| {
+                    cx.new(|cx| snapshot.rebuild(editor, window, cx))
+                }))
+            },
+            move |editor, cx| check.matches(editor, cx),
+        ))
+    }
+
+    fn window_binding_changed(&mut self, database_id: Option<WorkspaceId>, _: &mut Context<Self>) {
+        if let Some((_, cached_id)) = &mut self.workspace {
+            *cached_id = database_id;
+        }
+    }
 
     fn action_check(&self, item: WeakEntity<Self>, cx: &App) -> Option<workspace::ItemActionCheck> {
         Some(self.capture_action_check(item, cx))
@@ -1317,9 +1461,7 @@ impl SerializableItem for Editor {
                 return Task::ready(Err(error));
             }
         };
-        log::debug!(
-            "Deserialized editor {item_id:?} in workspace {workspace_id:?}, {serialized_editor:?}"
-        );
+        log::debug!("Deserialized editor {item_id:?} in workspace {workspace_id:?}");
 
         match serialized_editor {
             SerializedEditor {

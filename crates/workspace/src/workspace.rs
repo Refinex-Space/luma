@@ -1773,6 +1773,7 @@ pub struct Workspace {
     active_call: Option<(GlobalAnyActiveCall, Vec<Subscription>)>,
     leader_updates_tx: mpsc::UnboundedSender<(PeerId, proto::UpdateFollowers)>,
     database_id: Option<WorkspaceId>,
+    window_persistence_suspended: Arc<AtomicBool>,
     app_state: Arc<AppState>,
     dispatching_keystrokes: Rc<RefCell<DispatchingKeystrokes>>,
     _subscriptions: Vec<Subscription>,
@@ -1866,6 +1867,17 @@ impl Workspace {
         workspace_id: Option<WorkspaceId>,
         project: Entity<Project>,
         app_state: Arc<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_for_window(workspace_id, project, app_state, false, window, cx)
+    }
+
+    fn new_for_window(
+        workspace_id: Option<WorkspaceId>,
+        project: Entity<Project>,
+        app_state: Arc<AppState>,
+        preparing_window: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -2098,12 +2110,13 @@ impl Workspace {
 
         cx.emit(Event::PaneAdded(center_pane.clone()));
 
-        let any_window_handle = window.window_handle();
-        app_state.workspace_store.update(cx, |store, _| {
-            store
-                .workspaces
-                .insert((any_window_handle, weak_handle.clone()));
-        });
+        if !preparing_window {
+            app_state.workspace_store.update(cx, |store, _| {
+                store
+                    .workspaces
+                    .insert((window.window_handle(), weak_handle.clone()));
+            });
+        }
 
         let mut current_user = app_state.user_store.read(cx).watch_current_user();
         let mut connection_status = app_state.client.status();
@@ -2307,6 +2320,7 @@ impl Workspace {
             dirty_items: Default::default(),
             active_call,
             database_id: workspace_id,
+            window_persistence_suspended: Arc::new(AtomicBool::new(preparing_window)),
             app_state,
             _observe_current_user,
             _apply_leader_updates,
@@ -2346,6 +2360,56 @@ impl Workspace {
             restoring_from: Rc::default(),
             keeps_saved_state_while_restoring: false,
         }
+    }
+
+    async fn restore_local_toolchains(
+        project_handle: &Entity<Project>,
+        app_state: &AppState,
+        workspace_id: WorkspaceId,
+        serialized_workspace: Option<&SerializedWorkspace>,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let toolchains = cx
+            .update(|cx| WorkspaceDb::global(cx))
+            .toolchains(workspace_id)
+            .await?;
+
+        for (toolchain, worktree_path, path) in toolchains {
+            let toolchain_path = PathBuf::from(toolchain.path.to_string());
+            let Some(worktree_id) = project_handle.read_with(cx, |this, cx| {
+                this.find_worktree(&worktree_path, cx)
+                    .and_then(|(worktree, rel_path)| {
+                        if rel_path.is_empty() {
+                            Some(worktree.read(cx).id())
+                        } else {
+                            None
+                        }
+                    })
+            }) else {
+                // We did not find a worktree with a given path, but that's whatever.
+                continue;
+            };
+            if !app_state.fs.is_file(toolchain_path.as_path()).await {
+                continue;
+            }
+
+            project_handle
+                .update(cx, |this, cx| {
+                    this.activate_toolchain(ProjectPath { worktree_id, path }, toolchain, cx)
+                })
+                .await;
+        }
+        if let Some(workspace) = serialized_workspace {
+            project_handle.update(cx, |this, cx| {
+                for (scope, toolchains) in &workspace.user_toolchains {
+                    for toolchain in toolchains {
+                        this.add_toolchain(toolchain.clone(), scope.clone(), cx);
+                    }
+                }
+            });
+        }
+
+        Ok(())
     }
 
     pub fn new_local(
@@ -2414,42 +2478,14 @@ impl Workspace {
                 db.next_id().await.unwrap_or_else(|_| Default::default())
             };
 
-            let toolchains = db.toolchains(workspace_id).await?;
-
-            for (toolchain, worktree_path, path) in toolchains {
-                let toolchain_path = PathBuf::from(toolchain.path.to_string());
-                let Some(worktree_id) = project_handle.read_with(cx, |this, cx| {
-                    this.find_worktree(&worktree_path, cx)
-                        .and_then(|(worktree, rel_path)| {
-                            if rel_path.is_empty() {
-                                Some(worktree.read(cx).id())
-                            } else {
-                                None
-                            }
-                        })
-                }) else {
-                    // We did not find a worktree with a given path, but that's whatever.
-                    continue;
-                };
-                if !app_state.fs.is_file(toolchain_path.as_path()).await {
-                    continue;
-                }
-
-                project_handle
-                    .update(cx, |this, cx| {
-                        this.activate_toolchain(ProjectPath { worktree_id, path }, toolchain, cx)
-                    })
-                    .await;
-            }
-            if let Some(workspace) = serialized_workspace.as_ref() {
-                project_handle.update(cx, |this, cx| {
-                    for (scope, toolchains) in &workspace.user_toolchains {
-                        for toolchain in toolchains {
-                            this.add_toolchain(toolchain.clone(), scope.clone(), cx);
-                        }
-                    }
-                });
-            }
+            Self::restore_local_toolchains(
+                &project_handle,
+                &app_state,
+                workspace_id,
+                serialized_workspace.as_ref(),
+                cx,
+            )
+            .await?;
 
             let window_to_replace = match open_mode {
                 OpenMode::NewWindow => None,
@@ -3974,30 +4010,26 @@ impl Workspace {
                 }
             })?;
 
-            let workspace_count = cx.update(|_window, cx| {
-                cx.windows()
-                    .iter()
-                    .filter(|window| window.downcast::<MultiWorkspace>().is_some())
-                    .count()
-            })?;
-
-            let (remaining_workspaces, closing_last_window_quits) = cx.update(|window, cx| {
-                let current_window = window.window_handle();
-                let remaining_workspaces =
-                    cx.windows()
-                        .into_iter()
-                        .filter(|window| *window != current_window)
-                        .filter_map(|window| window.downcast::<MultiWorkspace>())
-                        .filter_map(|multi_workspace| {
-                            multi_workspace.read(cx).ok().map(|multi_workspace| {
-                                multi_workspace.workspace().read(cx).removing
-                            })
-                        })
-                        .filter(|removing| !removing)
-                        .count();
-
-                (remaining_workspaces, closing_last_window_quits_app(cx))
-            })?;
+            let (workspace_count, remaining_workspaces, closing_last_window_quits) =
+                cx.update(|window, cx| {
+                    let current_window = window.window_handle();
+                    // The current window is leased during this callback. It cannot
+                    // be discovered by reading the other available window roots.
+                    let mut count = 1;
+                    let mut remaining = 0;
+                    for other in workspace_windows(cx)
+                        .filter(|other| other.window_id() != current_window.window_id())
+                    {
+                        count += 1;
+                        if other
+                            .read(cx)
+                            .is_ok_and(|multi| !multi.workspace().read(cx).removing)
+                        {
+                            remaining += 1;
+                        }
+                    }
+                    (count, remaining, closing_last_window_quits_app(cx))
+                })?;
 
             let save_last_workspace = close_intent != CloseIntent::ReplaceWindow
                 && remaining_workspaces == 0
@@ -6817,6 +6849,9 @@ impl Workspace {
     }
 
     fn flush_deferred_saves(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.persistence_suspended() {
+            return;
+        }
         let deferred = std::mem::take(&mut self.deferred_save_items);
         for weak_item in deferred {
             let Some(item) = weak_item.upgrade() else {
@@ -7425,6 +7460,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.persistence_suspended() {
+            return;
+        }
         cx.emit(Event::ActiveItemChanged);
         let active_entry = self.active_project_path(cx);
         let active_project_path_changed =
@@ -7476,6 +7514,9 @@ impl Workspace {
     /// simply compare against our own id. A workspace with no shared cell (e.g.
     /// a plain test window) owns its window unconditionally.
     fn owns_window_chrome(&self) -> bool {
+        if self.persistence_suspended() {
+            return false;
+        }
         match &self.active_workspace_id {
             Some(active_workspace_id) => active_workspace_id.get() == self.weak_self.entity_id(),
             None => true,
@@ -8254,6 +8295,9 @@ impl Workspace {
     }
 
     pub fn on_window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.persistence_suspended() {
+            return;
+        }
         if self.has_project_gradient() {
             cx.notify();
         }
@@ -8338,7 +8382,16 @@ impl Workspace {
         self.session_id.clone()
     }
 
+    /// A provisional or retired workspace cannot save data for its project.
+    pub fn persistence_suspended(&self) -> bool {
+        self.window_persistence_suspended
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn save_window_bounds(&self, window: &mut Window, cx: &mut App) -> Task<()> {
+        if self.persistence_suspended() {
+            return Task::ready(());
+        }
         let Some(display) = window.display(cx) else {
             return Task::ready(());
         };
@@ -8384,6 +8437,9 @@ impl Workspace {
     /// to the DB immediately. Returns a task the caller can await to ensure the
     /// writes complete before the process exits.
     pub fn flush_serialization(&mut self, window: &mut Window, cx: &mut App) -> Task<()> {
+        if self.persistence_suspended() {
+            return Task::ready(());
+        }
         self._schedule_serialize_workspace.take();
         self._serialize_workspace_task.take();
         self.bounds_save_task_queued.take();
@@ -8497,7 +8553,7 @@ impl Workspace {
     }
 
     fn serialize_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self._schedule_serialize_workspace.is_none() {
+        if !self.persistence_suspended() && self._schedule_serialize_workspace.is_none() {
             self._schedule_serialize_workspace =
                 Some(cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
@@ -8514,9 +8570,37 @@ impl Workspace {
     }
 
     fn serialize_workspace_internal(&self, window: &mut Window, cx: &mut App) -> Task<()> {
-        let Some(database_id) = self.database_id() else {
+        if self.persistence_suspended() || self.database_id().is_none() {
             return Task::ready(());
-        };
+        }
+        let db = WorkspaceDb::global(cx);
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        if let Some(workspace) = self.workspace_snapshot(window, cx) {
+            let save_defaults = workspace.paths.is_empty()
+                && workspace.location == SerializedWorkspaceLocation::Local;
+            let suspended = self.window_persistence_suspended.clone();
+            cx.background_spawn(async move {
+                if save_defaults {
+                    persistence::write_default_dock_state(&kvp, workspace.docks.clone())
+                        .await
+                        .log_err();
+                }
+                db.persist_workspace(workspace, suspended, false)
+                    .await
+                    .log_err();
+            })
+        } else {
+            let docks = self.capture_dock_state(window, cx);
+            cx.background_spawn(async move {
+                persistence::write_default_dock_state(&kvp, docks)
+                    .await
+                    .log_err();
+            })
+        }
+    }
+
+    fn workspace_snapshot(&self, window: &mut Window, cx: &mut App) -> Option<SerializedWorkspace> {
+        let database_id = self.database_id()?;
         fn build_serialized_pane_group(
             pane_group: &Member,
             window: &mut Window,
@@ -8587,9 +8671,6 @@ impl Workspace {
                         breakpoint.row
                     });
                 }
-                let default_docks = (paths.is_empty()
-                    && location == SerializedWorkspaceLocation::Local)
-                    .then(|| docks.clone());
                 let window_bounds = Some(SerializedWindowBounds(window.window_bounds()));
                 let identity_paths_hint = self.project_group_key(cx).path_list().clone();
                 let recent_navigation_history = self.persisted_recent_navigation_history.clone();
@@ -8614,27 +8695,9 @@ impl Workspace {
                     path_style,
                 };
 
-                let db = WorkspaceDb::global(cx);
-                let kvp = db::kvp::KeyValueStore::global(cx);
-                cx.background_spawn(async move {
-                    if let Some(docks) = default_docks {
-                        persistence::write_default_dock_state(&kvp, docks)
-                            .await
-                            .log_err();
-                    }
-                    db.save_workspace(serialized_workspace).await;
-                })
+                Some(serialized_workspace)
             }
-            WorkspaceLocation::None => {
-                // Save dock state for empty non-local workspaces
-                let docks = build_serialized_docks(self, window, cx);
-                let kvp = db::kvp::KeyValueStore::global(cx);
-                cx.background_spawn(async move {
-                    persistence::write_default_dock_state(&kvp, docks)
-                        .await
-                        .log_err();
-                })
-            }
+            WorkspaceLocation::None => None,
         }
     }
 
@@ -8685,9 +8748,12 @@ impl Workspace {
             // We use into_iter() here so that the references to the items are moved into
             // the tasks and not kept alive while we're sleeping.
             for (_, item) in unique_items.into_iter() {
-                if let Ok(Some(task)) =
-                    this.update(cx, |workspace, cx| item.serialize(workspace, false, cx))
-                {
+                if let Ok(Some(task)) = this.update(cx, |workspace, cx| {
+                    if workspace.persistence_suspended() {
+                        return None;
+                    }
+                    item.serialize(workspace, false, cx)
+                }) {
                     cx.background_spawn(async move { task.await.log_err() })
                         .detach();
                 }
@@ -8705,6 +8771,9 @@ impl Workspace {
         &mut self,
         item: Box<dyn SerializableItemHandle>,
     ) -> Result<()> {
+        if self.persistence_suspended() {
+            return Ok(());
+        }
         self.serializable_items_tx
             .unbounded_send(item)
             .map_err(|err| anyhow!("failed to send serializable item over channel: {err}"))
@@ -8890,6 +8959,12 @@ impl Workspace {
             workspace.update(cx, |workspace, _| {
                 workspace.restoring_from.borrow_mut().take();
             })?;
+
+            // A provisional window must leave the saved item IDs available for
+            // the next attempt if even one of its siblings fails to restore.
+            if workspace.read_with(cx, |workspace, _| workspace.persistence_suspended())? {
+                return Ok(opened_items);
+            }
 
             // Clean up all the items that have _not_ been loaded. Our ItemIds aren't stable. That means
             // after loading the items, we might have different items and in order to avoid
@@ -12157,17 +12232,31 @@ pub async fn get_any_active_multi_workspace(
     activate_any_workspace_window(&mut cx).context("could not open zed")
 }
 
+/// Hidden transfer windows do not own the projects they are preparing.
+/// They must never receive open requests or present an application quit prompt.
+pub fn workspace_windows(cx: &App) -> impl Iterator<Item = WindowHandle<MultiWorkspace>> + '_ {
+    cx.windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<MultiWorkspace>())
+        .filter(|window| window.read(cx).is_ok_and(|multi| !multi.preparing_window))
+}
+
 pub fn activate_any_workspace_window(cx: &mut AsyncApp) -> Option<WindowHandle<MultiWorkspace>> {
     cx.update(|cx| {
         if let Some(workspace_window) = cx
             .active_window()
             .and_then(|window| window.downcast::<MultiWorkspace>())
+            .filter(|window| window.read(cx).is_ok_and(|multi| !multi.preparing_window))
         {
             return Some(workspace_window);
         }
 
         for window in cx.windows() {
-            if let Some(workspace_window) = window.downcast::<MultiWorkspace>() {
+            if let Some(workspace_window) = window.downcast::<MultiWorkspace>()
+                && workspace_window
+                    .read(cx)
+                    .is_ok_and(|multi| !multi.preparing_window)
+            {
                 workspace_window
                     .update(cx, |_, window, _| window.activate_window())
                     .ok();
@@ -12244,24 +12333,21 @@ pub fn workspace_windows_for_location<'a>(
     serialized_location: &'a SerializedWorkspaceLocation,
     cx: &'a App,
 ) -> impl Iterator<Item = WindowHandle<MultiWorkspace>> + 'a {
-    cx.windows()
-        .into_iter()
-        .filter_map(|window| window.downcast::<MultiWorkspace>())
-        .filter(move |multi_workspace| {
-            multi_workspace.read(cx).is_ok_and(|multi_workspace| {
-                multi_workspace.workspaces().any(|workspace| {
-                    let project = workspace.read(cx).project.read(cx);
+    workspace_windows(cx).filter(move |multi_workspace| {
+        multi_workspace.read(cx).is_ok_and(|multi_workspace| {
+            multi_workspace.workspaces().any(|workspace| {
+                let project = workspace.read(cx).project.read(cx);
 
-                    match (project.remote_connection_options(cx), serialized_location) {
-                        (Some(connection), SerializedWorkspaceLocation::Remote(requested)) => {
-                            matches_remote_location(connection, requested)
-                        }
-                        (None, SerializedWorkspaceLocation::Local) => project.is_local(),
-                        _ => false,
+                match (project.remote_connection_options(cx), serialized_location) {
+                    (Some(connection), SerializedWorkspaceLocation::Remote(requested)) => {
+                        matches_remote_location(connection, requested)
                     }
-                })
+                    (None, SerializedWorkspaceLocation::Local) => project.is_local(),
+                    _ => false,
+                }
             })
         })
+    })
 }
 
 fn preferred_workspace_target(
@@ -12271,6 +12357,9 @@ fn preferred_workspace_target(
 ) -> Option<WorkspaceOpenTarget> {
     let target_for_window = |window: WindowHandle<MultiWorkspace>| {
         let multi_workspace = window.read(cx).ok()?;
+        if multi_workspace.preparing_window {
+            return None;
+        }
         let active_workspace = multi_workspace.workspace();
         let matches_host = |workspace: &Entity<Workspace>| {
             matches_requested_host(workspace.read(cx).project.read(cx), host, cx)
@@ -12300,9 +12389,7 @@ fn preferred_workspace_target(
     {
         Some(target)
     } else {
-        cx.windows()
-            .into_iter()
-            .filter_map(|window| window.downcast::<MultiWorkspace>())
+        workspace_windows(cx)
             .filter(|window| Some(*window) != active_window)
             .find_map(target_for_window)
     }
@@ -12341,11 +12428,7 @@ pub fn find_existing_workspace(
         let active_window = cx.active_window();
 
         if open_options.workspace_matching != WorkspaceMatching::None {
-            for window in cx
-                .windows()
-                .into_iter()
-                .filter_map(|window| window.downcast::<MultiWorkspace>())
-            {
+            for window in workspace_windows(cx) {
                 if let Ok(multi_workspace) = window.read(cx) {
                     let active_workspace = multi_workspace.workspace();
                     for workspace in std::iter::once(active_workspace).chain(
@@ -13202,18 +13285,15 @@ pub fn join_in_room_project(
     })
 }
 
+pub fn workspace_windows_for_quit(cx: &mut App) -> Vec<WindowHandle<MultiWorkspace>> {
+    let mut windows = workspace_windows(cx).collect::<Vec<_>>();
+    windows.sort_by_key(|window| window.is_active(cx) == Some(false));
+    windows
+}
+
 pub fn reload(cx: &mut App) {
     let should_confirm = WorkspaceSettings::get_global(cx).confirm_quit;
-    let mut workspace_windows = cx
-        .windows()
-        .into_iter()
-        .filter_map(|window| window.downcast::<MultiWorkspace>())
-        .collect::<Vec<_>>();
-
-    // If multiple windows have unsaved changes, and need a save prompt,
-    // prompt in the active window before switching to a different window.
-    workspace_windows.sort_by_key(|window| window.is_active(cx) == Some(false));
-
+    let workspace_windows = workspace_windows_for_quit(cx);
     let mut prompt = None;
     if let (true, Some(window)) = (should_confirm, workspace_windows.first()) {
         prompt = window
@@ -13253,6 +13333,20 @@ pub async fn prepare_windows_to_quit(
     workspace_windows: &[WindowHandle<MultiWorkspace>],
     cx: &mut AsyncApp,
 ) -> bool {
+    // An OS confirmation may have been open while a project finished moving.
+    // Include the current owners before presenting the first save prompt.
+    let current = cx.update(workspace_windows_for_quit);
+    let workspace_windows = if current.is_empty() {
+        workspace_windows
+    } else {
+        current.as_slice()
+    };
+    // Stop other handoffs before awaiting even the first window's prompt.
+    for window in workspace_windows {
+        window
+            .update(cx, |multi, _, _| multi.cancel_project_move())
+            .log_err();
+    }
     // If the user cancels any save prompt, then keep the app open.
     let mut prepared_windows = Vec::new();
     let mut cancelled = false;
@@ -13290,7 +13384,9 @@ pub async fn prepare_windows_to_quit(
     // session_id/window_id are up-to-date in the database.
     flush_windows_serialization(workspace_windows, cx).await;
 
-    true
+    // Another window can be created while a different window is displaying
+    // its save dialog. It has not negotiated the loss of its unsaved edits.
+    cx.update(|cx| self::workspace_windows(cx).all(|window| workspace_windows.contains(&window)))
 }
 
 pub(crate) async fn prepare_window_to_close(
@@ -13300,15 +13396,20 @@ pub(crate) async fn prepare_window_to_close(
 ) -> Result<bool> {
     let active_and_workspaces = window
         .update(cx, |multi_workspace, window, _cx| {
+            if multi_workspace.preparing_window {
+                return None;
+            }
+            multi_workspace.cancel_project_move();
             if close_intent == CloseIntent::Quit {
                 window.activate_window();
             }
-            (
+            Some((
                 multi_workspace.workspace().clone(),
                 multi_workspace.workspaces().cloned().collect::<Vec<_>>(),
-            )
+            ))
         })
-        .log_err();
+        .log_err()
+        .flatten();
 
     let Some((originally_active, workspaces)) = active_and_workspaces else {
         return Ok(true);

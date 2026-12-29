@@ -1158,6 +1158,391 @@ fn test_clone(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn window_transfer_editor_preserves_dirty_model_and_view(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    let saved = "one\ntwo\nthree\nfour\nfive";
+    fs.insert_tree(path!("/root"), json!({ "file.txt": saved }))
+        .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    let worktree_id = project.read_with(cx, |project, cx| {
+        project
+            .worktrees(cx)
+            .next()
+            .expect("test root")
+            .read(cx)
+            .id()
+    });
+    let source = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let original = source
+        .update(cx, |multi, window, cx| {
+            multi.workspace().update(cx, |workspace, cx| {
+                workspace.open_path((worktree_id, rel_path("file.txt")), None, true, window, cx)
+            })
+        })
+        .expect("source window")
+        .await
+        .expect("test file")
+        .downcast::<Editor>()
+        .expect("source editor");
+    let transfer = source
+        .update(cx, |_, window, cx| {
+            original.update(cx, |editor, cx| {
+                editor.set_should_serialize(false, cx);
+                select_ranges(editor, "«oneˇ»\ntwo\nthree\nfour\nfive", window, cx);
+                editor.insert("draft", window, cx);
+                editor.finalize_last_transaction(cx);
+                select_ranges(editor, "«ˇdraft»\ntwo\nthree\nfour\n«fiveˇ»", window, cx);
+                editor.fold_creases(
+                    vec![Crease::simple(
+                        Point::new(1, 0)..Point::new(2, 0),
+                        FoldPlaceholder::test(),
+                    )],
+                    true,
+                    window,
+                    cx,
+                );
+                editor.set_scroll_position(gpui::point(0., 1.5), window, cx);
+                assert!(editor.is_dirty(cx));
+                editor.window_transfer(cx.weak_entity(), cx)
+            })
+        })
+        .expect("source window")
+        .expect("a live editor can move to a new window");
+    let origin = source
+        .read_with(cx, |multi, _| multi.workspace().clone())
+        .expect("source workspace");
+    let destination = cx.add_window(|window, cx| {
+        let state = origin.read(cx).app_state().clone();
+        let workspace = cx.new(|cx| Workspace::new(None, project, state, window, cx));
+        MultiWorkspace::new(workspace, window, cx)
+    });
+    let moved = destination
+        .update(cx, |multi, window, cx| {
+            assert!(transfer.rebuild(&origin, window, cx).is_err());
+            let workspace = multi.workspace();
+            let item = transfer.rebuild(workspace, window, cx).expect("new view");
+            let moved = item.downcast::<Editor>().expect("target editor");
+            workspace.update(cx, |workspace, cx| {
+                workspace.add_item_to_active_pane(item, None, true, window, cx)
+            });
+            moved
+        })
+        .expect("attach target editor");
+    destination
+        .update(cx, |multi, window, cx| {
+            let workspace = multi.workspace();
+            assert_ne!(original, moved);
+            assert_ne!(original.focus_handle(cx), moved.focus_handle(cx));
+            assert!(transfer.matches(&original, cx));
+            assert!(transfer.matches(&moved, cx));
+            let database_id = Some(workspace::WorkspaceId::from_i64(17));
+            original.window_binding_changed(database_id, cx);
+            original.window_binding_changed(None, cx);
+            moved.window_binding_changed(database_id, cx);
+            assert_eq!(
+                original
+                    .read(cx)
+                    .workspace
+                    .as_ref()
+                    .and_then(|entry| entry.1),
+                None
+            );
+            assert_eq!(
+                moved.read(cx).workspace.as_ref().and_then(|entry| entry.1),
+                database_id
+            );
+            moved.window_binding_changed(None, cx);
+            moved.update(cx, |editor, cx| {
+                let source = original.read(cx);
+                assert_eq!(editor.workspace().as_ref(), Some(workspace));
+                assert_eq!(editor.buffer(), source.buffer());
+                assert!(editor.is_dirty(cx));
+                assert!(!editor.should_serialize_buffer());
+                assert_eq!(
+                    editor.selections.disjoint_anchors(),
+                    source.selections.disjoint_anchors()
+                );
+                assert_eq!(editor.scroll_position(cx), gpui::point(0., 1.5));
+                let snapshot = editor.display_snapshot(cx);
+                assert_eq!(
+                    snapshot
+                        .folds_in_range(MultiBufferOffset(0)..snapshot.buffer_snapshot().len())
+                        .count(),
+                    1
+                );
+                assert_text_with_selections(editor, "«ˇdraft»\ntwo\nthree\nfour\n«fiveˇ»", cx);
+                editor.undo(&Undo, window, cx);
+                assert_text_with_selections(editor, "«oneˇ»\ntwo\nthree\nfour\nfive", cx);
+                editor.redo(&Redo, window, cx);
+                assert_text_with_selections(editor, "draftˇ\ntwo\nthree\nfour\nfive", cx);
+            });
+            assert!(!transfer.matches(&original, cx));
+        })
+        .expect("destination window");
+    assert_eq!(
+        fs.load(path!("/root/file.txt").as_ref())
+            .await
+            .expect("saved file"),
+        saved
+    );
+}
+
+#[gpui::test]
+async fn window_transfer_editor_rejects_stale_or_foreign_views(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs.clone(), [], cx).await;
+    let other = Project::test(fs, [], cx).await;
+    let buffer = cx.new(|cx| language::Buffer::local("one two", cx));
+    let source = cx.add_window(|window, cx| {
+        Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
+    });
+    let original = source.root(cx).expect("embedded editor");
+    let transfer = source
+        .update(cx, |editor, window, cx| {
+            select_ranges(editor, "«oneˇ» «twoˇ»", window, cx);
+            editor.window_transfer(cx.weak_entity(), cx)
+        })
+        .expect("source window")
+        .expect("embedded editor transfer");
+    let destination = cx.add_window(|window, cx| MultiWorkspace::test_new(other, window, cx));
+    let workspace = destination
+        .update(cx, |multi, window, cx| {
+            assert!(transfer.rebuild(multi.workspace(), window, cx).is_err());
+            let workspace = multi.test_add_workspace(project, window, cx);
+            let moved = transfer
+                .rebuild(&workspace, window, cx)
+                .expect("same project");
+            assert!(transfer.matches(moved.as_ref(), cx));
+            workspace
+        })
+        .expect("destination window");
+    source
+        .update(cx, |editor, window, cx| {
+            let newest = *editor.selections.newest_anchor();
+            let mut selections = editor.selections.disjoint_anchors().to_vec();
+            let oldest = selections.first_mut().expect("first selection");
+            oldest.reversed = !oldest.reversed;
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |collection| {
+                collection.select_anchors(selections);
+            });
+            assert_eq!(editor.selections.newest_anchor(), &newest);
+        })
+        .expect("source window");
+    destination
+        .update(cx, |_, window, cx| {
+            assert!(!transfer.matches(&original, cx));
+            assert!(transfer.rebuild(&workspace, window, cx).is_err());
+            let transfer = original.window_transfer(cx).expect("new selection");
+            let moved = transfer.rebuild(&workspace, window, cx).expect("new view");
+            buffer.update(cx, |buffer, cx| buffer.edit([(7..7, "!")], None, cx));
+            assert!(!transfer.matches(&original, cx));
+            assert!(!transfer.matches(moved.as_ref(), cx));
+            assert!(transfer.rebuild(&workspace, window, cx).is_err());
+            let transfer = original.window_transfer(cx).expect("updated text");
+            let same_text = transfer
+                .rebuild(&workspace, window, cx)
+                .expect("updated view")
+                .downcast::<Editor>()
+                .expect("editor");
+            assert!(transfer.matches(&same_text, cx));
+            same_text.update(cx, |editor, cx| {
+                editor.buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+            });
+            assert!(!transfer.matches(&same_text, cx));
+            original.update(cx, |editor, _| editor.set_read_only(true));
+            assert!(!transfer.matches(&original, cx));
+            let transfer = original.window_transfer(cx).expect("read-only view");
+            let moved = transfer
+                .rebuild(&workspace, window, cx)
+                .expect("read-only view");
+            assert!(
+                moved
+                    .downcast::<Editor>()
+                    .expect("editor")
+                    .read(cx)
+                    .read_only(cx)
+            );
+            workspace.update(cx, |workspace, _| workspace.set_random_database_id());
+            assert!(transfer.rebuild(&workspace, window, cx).is_err());
+            assert_eq!(original.read(cx).text(cx), "one two!");
+        })
+        .expect("destination window");
+}
+
+#[gpui::test]
+async fn window_transfer_editor_blocks_path_fallback_during_composition_and_masking(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let window = cx.add_window(|window, cx| {
+        let buffer = cx.new(|cx| language::Buffer::local("base", cx));
+        Editor::for_buffer(buffer, Some(project), window, cx)
+    });
+    let source = window.root(cx).expect("editor");
+    let masked = window
+        .update(cx, |editor, _, cx| {
+            editor.set_masked(true, cx);
+            editor.window_transfer(cx.weak_entity(), cx)
+        })
+        .expect("window")
+        .expect("masked editors cannot fall back to disk");
+    cx.update(|cx| assert!(!masked.matches(&source, cx)));
+    let composing = window
+        .update(cx, |editor, window, cx| {
+            editor.set_masked(false, cx);
+            editor.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            assert!(editor.marked_text_range(window, cx).is_some());
+            editor.window_transfer(cx.weak_entity(), cx)
+        })
+        .expect("window")
+        .expect("IME input cannot fall back to disk");
+    cx.update(|cx| assert!(!composing.matches(&source, cx)));
+    window
+        .update(cx, |editor, window, cx| {
+            editor.unmark_text(window, cx);
+        })
+        .expect("window");
+    cx.update(|cx| {
+        assert!(
+            source
+                .window_transfer(cx)
+                .expect("unmarked text")
+                .matches(&source, cx)
+        )
+    });
+}
+
+#[gpui::test]
+async fn window_transfer_editor_moves_linked_worktree_drafts(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/stay"), json!({})).await;
+    fs.insert_tree(path!("/main"), json!({".git": {}, "same.txt": "base"}))
+        .await;
+    fs.insert_tree(path!("/feature"), json!({"same.txt": "base"}))
+        .await;
+    fs.add_linked_worktree_for_repo(
+        Path::new(path!("/main/.git")),
+        false,
+        ::git::repository::Worktree {
+            path: PathBuf::from(path!("/feature")),
+            ref_name: Some("refs/heads/feature".into()),
+            sha: "fixture".into(),
+            is_main: false,
+            is_bare: false,
+        },
+    )
+    .await;
+    let stay = Project::test(fs.clone(), [Path::new(path!("/stay"))], cx).await;
+    let main = Project::test(fs.clone(), [Path::new(path!("/main"))], cx).await;
+    let feature = Project::test(fs.clone(), [Path::new(path!("/feature"))], cx).await;
+    for project in [&main, &feature] {
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+    }
+    let key = main.read_with(cx, |project, cx| project.project_group_key(cx));
+    assert_eq!(
+        key,
+        feature.read_with(cx, |project, cx| project.project_group_key(cx))
+    );
+    let (source, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(stay.clone(), window, cx));
+    let mut drafts = Vec::new();
+    for (project, text, selected) in [
+        (main, "main draft", "«ˇmain» draft"),
+        (feature, "feature draft", "feature «draftˇ»"),
+    ] {
+        let workspace = source.update_in(cx, |multi, window, cx| {
+            multi.test_add_workspace(project.clone(), window, cx)
+        });
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project
+                .worktrees(cx)
+                .next()
+                .expect("worktree")
+                .read(cx)
+                .id()
+        });
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path((worktree_id, rel_path("same.txt")), None, true, window, cx)
+            })
+            .await
+            .expect("file")
+            .downcast::<Editor>()
+            .expect("editor");
+        let model = editor.update_in(cx, |editor, window, cx| {
+            select_ranges(editor, "«baseˇ»", window, cx);
+            editor.insert(text, window, cx);
+            editor.finalize_last_transaction(cx);
+            select_ranges(editor, selected, window, cx);
+            assert!(editor.is_dirty(cx));
+            editor.buffer().clone()
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .active_pane()
+                .update(cx, |pane, _| pane.set_pinned_count(1));
+        });
+        drafts.push((project, model, editor.entity_id(), selected));
+    }
+    source.update(cx, |multi, cx| multi.open_sidebar(cx));
+    cx.run_until_parked();
+    let source_window = cx.update(|window, _| window.window_handle());
+    let transfer = source.update_in(cx, |multi, window, cx| {
+        assert_eq!(multi.workspaces_for_project_group(&key, cx).count(), 2);
+        multi.open_project_group_in_new_window(&key, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    transfer.await.expect("group transfer");
+    cx.run_until_parked();
+    source.read_with(cx, |multi, cx| {
+        assert_eq!(multi.workspaces().count(), 1);
+        assert_eq!(multi.workspace().read(cx).project(), &stay);
+    });
+    let destination = cx
+        .windows()
+        .into_iter()
+        .find(|handle| *handle != source_window)
+        .and_then(|window| window.downcast::<MultiWorkspace>())
+        .expect("destination");
+    for file in [path!("/main/same.txt"), path!("/feature/same.txt")] {
+        assert_eq!(fs.load(Path::new(file)).await.expect("saved file"), "base");
+    }
+    destination
+        .update(cx, |multi, window, cx| {
+            assert_eq!(multi.workspaces_for_project_group(&key, cx).count(), 2);
+            for (project, model, old_view, selected) in drafts {
+                let workspace = multi
+                    .workspaces()
+                    .find(|workspace| workspace.read(cx).project() == &project)
+                    .expect("original project");
+                assert_eq!(workspace.read(cx).active_pane().read(cx).pinned_count(), 1);
+                let editor = workspace
+                    .read(cx)
+                    .active_item_as::<Editor>(cx)
+                    .expect("moved editor");
+                assert_ne!(editor.entity_id(), old_view);
+                editor.update(cx, |editor, cx| {
+                    assert_eq!(editor.workspace().as_ref(), Some(workspace));
+                    assert_eq!(editor.buffer(), &model);
+                    assert!(editor.is_dirty(cx));
+                    assert_text_with_selections(editor, selected, cx);
+                    editor.undo(&Undo, window, cx);
+                    assert_text_with_selections(editor, "«baseˇ»", cx);
+                });
+            }
+        })
+        .expect("inspect destination");
+}
+
+#[gpui::test]
 fn test_toggle_breadcrumb_does_not_change_settings(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     update_test_editor_settings(cx, &|settings| {
