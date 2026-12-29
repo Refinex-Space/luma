@@ -233,6 +233,7 @@ pub(crate) struct GetHover {
 
 #[derive(Debug)]
 pub(crate) struct GetCompletions {
+    pub origin: Option<Arc<crate::lsp_store::CompletionOrigin>>,
     pub position: Anchor,
     pub context: CompletionContext,
     pub server_id: Option<lsp::LanguageServerId>,
@@ -3501,7 +3502,11 @@ impl LspCommand for GetCompletions {
                     // If the language server provides a range to overwrite, then
                     // check that the range is valid.
                     Some(completion_text_edit) => {
-                        match parse_completion_text_edit(&completion_text_edit, &snapshot) {
+                        let input = self
+                            .origin
+                            .as_deref()
+                            .map_or(&snapshot.text, |origin| origin.snapshot());
+                        match parse_completion_text_edit(&completion_text_edit, input) {
                             Ok(edit) => edit,
                             Err(out_of_range) => {
                                 out_of_range_summary.record(out_of_range);
@@ -3580,6 +3585,7 @@ impl LspCommand for GetCompletions {
                     replace_range: edit.replace_range,
                     new_text: edit.new_text,
                     source: CompletionSource::Lsp {
+                        origin: self.origin.clone(),
                         insert_range: edit.insert_range,
                         server_id,
                         lsp_completion: Box::new(lsp_completion),
@@ -3630,6 +3636,7 @@ impl LspCommand for GetCompletions {
             .update(&mut cx, |buffer, _| buffer.wait_for_anchors([position]))
             .await?;
         Ok(Self {
+            origin: None,
             position,
             context: CompletionContext {
                 trigger_kind: match &message.trigger_character {
@@ -3727,7 +3734,7 @@ impl fmt::Display for OutOfRangeCompletionEdit {
 
 pub(crate) fn parse_completion_text_edit(
     edit: &lsp::CompletionTextEdit,
-    snapshot: &BufferSnapshot,
+    snapshot: &text::BufferSnapshot,
 ) -> std::result::Result<ParsedCompletionEdit, OutOfRangeCompletionEdit> {
     let (replace_range, insert_range, new_text) = match edit {
         lsp::CompletionTextEdit::Edit(edit) => (edit.range, None, &edit.new_text),
@@ -3736,6 +3743,17 @@ pub(crate) fn parse_completion_text_edit(
         }
     };
 
+    if let Some(insert) = insert_range
+        && (insert.start != replace_range.start || insert.end > replace_range.end)
+    {
+        let range = point_from_lsp(insert.start)..point_from_lsp(insert.end);
+        return Err(OutOfRangeCompletionEdit {
+            kind: CompletionEditRangeKind::Insert,
+            start: point_from_lsp(replace_range.start).0,
+            end: point_from_lsp(replace_range.end).0,
+            range,
+        });
+    }
     let replace_range =
         parse_completion_range(replace_range, CompletionEditRangeKind::Replace, snapshot)?;
 
@@ -3800,12 +3818,12 @@ impl OutOfRangeCompletionSummary {
 fn parse_completion_range(
     lsp_range: lsp::Range,
     kind: CompletionEditRangeKind,
-    snapshot: &BufferSnapshot,
+    snapshot: &text::BufferSnapshot,
 ) -> std::result::Result<Range<Anchor>, OutOfRangeCompletionEdit> {
-    let range = range_from_lsp(lsp_range);
+    let range = point_from_lsp(lsp_range.start)..point_from_lsp(lsp_range.end);
     let start = snapshot.clip_point_utf16(range.start, Bias::Left);
     let end = snapshot.clip_point_utf16(range.end, Bias::Left);
-    if start != range.start.0 || end != range.end.0 {
+    if start != range.start.0 || end != range.end.0 || start > end || start.row != end.row {
         return Err(OutOfRangeCompletionEdit {
             kind,
             start,
@@ -3816,7 +3834,7 @@ fn parse_completion_range(
     Ok(snapshot.anchor_before(start)..snapshot.anchor_after(end))
 }
 
-fn completion_text_edit(
+pub(crate) fn completion_text_edit(
     lsp_completion: &lsp::CompletionItem,
     lsp_defaults: Option<&lsp::CompletionListItemDefaults>,
 ) -> Option<lsp::CompletionTextEdit> {

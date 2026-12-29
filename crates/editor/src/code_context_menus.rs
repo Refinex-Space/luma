@@ -247,6 +247,8 @@ pub struct CompletionsMenu {
     pub id: CompletionId,
     pub source: CompletionsMenuSource,
     pub(super) jdt_server: Option<lsp::LanguageServerId>,
+    pub(super) documentation: Option<project::lsp_store::DocumentationContext>,
+    pub(super) secondary_cursors: Arc<[usize]>,
     sort_completions: bool,
     pub initial_position: Anchor,
     pub initial_query: Option<Arc<String>>,
@@ -278,13 +280,8 @@ pub struct CompletionsMenu {
 
 #[derive(Clone, Debug, PartialEq)]
 enum MarkdownCacheKey {
-    ForCandidate {
-        candidate_id: usize,
-    },
-    ForCompletionMatch {
-        new_text: String,
-        markdown_source: SharedString,
-    },
+    ForCandidate { candidate_id: usize },
+    ForSource(SharedString),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -352,6 +349,12 @@ impl ui::scrollbars::ScrollbarVisibility for CompletionMenuScrollBarSetting {
 }
 
 impl CompletionsMenu {
+    pub(super) fn active(&self, cx: &App) -> bool {
+        self.documentation
+            .as_ref()
+            .is_none_or(|context| context.active(cx))
+    }
+
     pub fn new(
         id: CompletionId,
         source: CompletionsMenuSource,
@@ -395,6 +398,8 @@ impl CompletionsMenu {
             id,
             source,
             jdt_server: None,
+            secondary_cursors: Arc::default(),
+            documentation: None,
             sort_completions,
             initial_position,
             initial_query,
@@ -499,6 +504,8 @@ impl CompletionsMenu {
             language_registry: None,
             language: None,
             jdt_server: None,
+            secondary_cursors: Arc::default(),
+            documentation: None,
             display_options: CompletionDisplayOptions::default(),
             snippet_sort_order,
         }
@@ -766,6 +773,7 @@ impl CompletionsMenu {
             self.buffer.clone(),
             candidate_ids,
             self.completions.clone(),
+            self.secondary_cursors.clone(),
             cx,
         );
 
@@ -818,9 +826,10 @@ impl CompletionsMenu {
         let candidate_id = entries[index].as_match()?.candidate_id;
         let completions = self.completions.borrow();
         match &completions[candidate_id].documentation {
-            Some(CompletionDocumentation::MultiLineMarkdown(source)) if !source.is_empty() => self
-                .get_or_create_markdown(candidate_id, Some(source), false, &completions, cx)
-                .map(|(_, markdown)| markdown),
+            Some(CompletionDocumentation::MultiLineMarkdown(source)) if !source.is_empty() => Some(
+                self.get_or_create_markdown(candidate_id, source, false, cx)
+                    .1,
+            ),
             Some(_) => None,
             _ => None,
         }
@@ -829,48 +838,21 @@ impl CompletionsMenu {
     fn get_or_create_markdown(
         &self,
         candidate_id: usize,
-        source: Option<&SharedString>,
+        source: &SharedString,
         is_render: bool,
-        completions: &[Completion],
         cx: &mut Context<Editor>,
-    ) -> Option<(bool, Entity<Markdown>)> {
+    ) -> (bool, Entity<Markdown>) {
         let mut markdown_cache = self.markdown_cache.borrow_mut();
 
-        let mut has_completion_match_cache_entry = false;
-        let mut matching_entry = markdown_cache.iter().find_position(|(key, _)| match key {
+        // Equal insertion text says nothing about the selected overload. Across
+        // requests, only reuse a parsed document after matching its actual source.
+        let matching_entry = markdown_cache.iter().find_position(|(key, _)| match key {
             MarkdownCacheKey::ForCandidate { candidate_id: id } => *id == candidate_id,
-            MarkdownCacheKey::ForCompletionMatch { .. } => {
-                has_completion_match_cache_entry = true;
-                false
-            }
+            MarkdownCacheKey::ForSource(previous) => previous == source,
         });
-
-        if has_completion_match_cache_entry && matching_entry.is_none() {
-            if let Some(source) = source {
-                matching_entry = markdown_cache.iter().find_position(|(key, _)| {
-                    matches!(key, MarkdownCacheKey::ForCompletionMatch { markdown_source, .. }
-                                if markdown_source == source)
-                });
-            } else {
-                // Heuristic guess that documentation can be reused when new_text matches. This is
-                // to mitigate documentation flicker while typing. If this is wrong, then resolution
-                // should cause the correct documentation to be displayed soon.
-                let completion = &completions[candidate_id];
-                matching_entry = markdown_cache.iter().find_position(|(key, _)| {
-                    matches!(key, MarkdownCacheKey::ForCompletionMatch { new_text, .. }
-                                if new_text == &completion.new_text)
-                });
-            }
-        }
-
-        if let Some((cache_index, (key, markdown))) = matching_entry {
+        if let Some((cache_index, (_, markdown))) = matching_entry {
             let markdown = markdown.clone();
-
-            // Since the markdown source matches, the key can now be ForCandidate.
-            if source.is_some() && matches!(key, MarkdownCacheKey::ForCompletionMatch { .. }) {
-                markdown_cache[cache_index].0 = MarkdownCacheKey::ForCandidate { candidate_id };
-            }
-
+            markdown_cache[cache_index].0 = MarkdownCacheKey::ForCandidate { candidate_id };
             if is_render && cache_index != 0 {
                 // Move the current selection's cache entry to the front.
                 markdown_cache.rotate_right(1);
@@ -879,20 +861,11 @@ impl CompletionsMenu {
             }
 
             let is_parsing = markdown.update(cx, |markdown, cx| {
-                if let Some(source) = source {
-                    // `reset` is called as it's possible for documentation to change due to resolve
-                    // requests. It does nothing if `source` is unchanged.
-                    markdown.reset(source.clone(), cx);
-                }
+                markdown.reset(source.clone(), cx);
                 markdown.is_parsing()
             });
-            return Some((is_parsing, markdown));
+            return (is_parsing, markdown);
         }
-
-        let Some(source) = source else {
-            // Can't create markdown as there is no source.
-            return None;
-        };
 
         if markdown_cache.len() < MARKDOWN_CACHE_MAX_SIZE {
             let markdown = cx.new(|cx| {
@@ -910,7 +883,7 @@ impl CompletionsMenu {
                 MarkdownCacheKey::ForCandidate { candidate_id },
                 markdown.clone(),
             ));
-            Some((true, markdown))
+            (true, markdown)
         } else {
             debug_assert_eq!(markdown_cache.capacity(), MARKDOWN_CACHE_MAX_SIZE);
             // Moves the last cache entry to the start. The ring buffer is full, so this does no
@@ -919,7 +892,7 @@ impl CompletionsMenu {
             markdown_cache[0].0 = MarkdownCacheKey::ForCandidate { candidate_id };
             let markdown = &markdown_cache[0].1;
             markdown.update(cx, |markdown, cx| markdown.reset(source.clone(), cx));
-            Some((true, markdown.clone()))
+            (true, markdown.clone())
         }
     }
 
@@ -938,10 +911,16 @@ impl CompletionsMenu {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> AnyElement {
+        if !self.active(cx) {
+            return div().into_any_element();
+        }
         let show_completion_documentation = self.show_completion_documentation;
         let editor_settings = EditorSettings::get_global(cx);
         let completion_detail_alignment = editor_settings.completion_detail_alignment;
         let completion_menu_item_kind = editor_settings.completion_menu_item_kind;
+        let width = completion_width(window.viewport_size().width, window.rem_size());
+        let java = self.jdt_server.is_some();
+        let text_width = (width - window.rem_size() * 3.25).max(Pixels::ZERO);
         let widest_completion_ix = if self.display_options.dynamic_width {
             let completions = self.completions.borrow();
             let widest_completion_ix = self
@@ -988,7 +967,7 @@ impl CompletionsMenu {
         let list = uniform_list(
             "completions",
             self.entries.borrow().len(),
-            cx.processor(move |_editor, range: Range<usize>, _window, cx| {
+            cx.processor(move |_editor, range: Range<usize>, window, cx| {
                 last_rendered_range.borrow_mut().replace(range.clone());
                 let start_ix = range.start;
                 let completions_guard = completions.borrow_mut();
@@ -1084,7 +1063,7 @@ impl CompletionsMenu {
 
                         let highlights: Vec<_> = highlights.collect();
 
-                        let ((main_text, main_highlights), (suffix_text, suffix_highlights)) =
+                        let ((main_text, main_highlights), (suffix_text, mut suffix_highlights)) =
                             split_completion_label(
                                 &completion.label.text,
                                 &completion.label.filter_range,
@@ -1098,8 +1077,47 @@ impl CompletionsMenu {
                                 color: cx.theme().colors().text_muted,
                                 ..style.text.clone()
                             };
+                            let mut suffix = suffix_text.to_string();
+                            if java && suffix_text.starts_with('(') {
+                                let mut wrapper = window.text_system().line_wrapper(
+                                    style.text.font(),
+                                    style.text.font_size.to_pixels(window.rem_size()),
+                                );
+                                if let Some(removed) = wrapper.truncation_range(
+                                    &completion.label.text,
+                                    text_width,
+                                    "…",
+                                    gpui::TruncateFrom::Middle,
+                                ) && removed.start >= main_text.len()
+                                {
+                                    let mut cut = removed.start - main_text.len()
+                                        ..removed.end - main_text.len();
+                                    // The last argument often distinguishes adjacent overloads.
+                                    // Include it in the reserved width even with a long return type.
+                                    if let Some(last) = java_overload_tail(&suffix)
+                                        && last < cut.end
+                                        && let Some(tail) = suffix.get(last..)
+                                        && let Some(range) = wrapper.truncation_range(
+                                            &completion.label.text,
+                                            text_width,
+                                            &format!("…{tail}"),
+                                            gpui::TruncateFrom::End,
+                                        )
+                                        && range.start > main_text.len()
+                                        && range.start < last + main_text.len()
+                                    {
+                                        cut = range.start - main_text.len()..last;
+                                    }
+                                    let cut = java_argument_boundaries(&suffix, cut);
+                                    elide_completion_suffix(
+                                        &mut suffix,
+                                        &mut suffix_highlights,
+                                        cut,
+                                    );
+                                }
+                            }
                             Some(
-                                StyledText::new(suffix_text.to_string())
+                                StyledText::new(suffix)
                                     .with_default_highlights(&suffix_text_style, suffix_highlights),
                             )
                         } else {
@@ -1179,8 +1197,8 @@ impl CompletionsMenu {
                         };
 
                         div()
-                            .min_w(COMPLETION_MENU_MIN_WIDTH)
-                            .max_w(COMPLETION_MENU_MAX_WIDTH)
+                            .min_w(COMPLETION_MENU_MIN_WIDTH.min(width))
+                            .max_w(width)
                             .child(
                                 ListItem::new(mat.candidate_id)
                                     .inset(true)
@@ -1201,6 +1219,8 @@ impl CompletionsMenu {
                                     .child(
                                         h_flex()
                                             .flex_grow_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
                                             .when(left_aligned_suffix, |this| this.justify_start())
                                             .when(right_aligned_suffix, |this| {
                                                 this.justify_between()
@@ -1211,8 +1231,17 @@ impl CompletionsMenu {
                                                     .whitespace_nowrap()
                                                     .child(main_label),
                                             )
+                                            .max_w(text_width)
                                             .when_some(suffix_label, |this, suffix| {
-                                                this.child(div().truncate().child(suffix))
+                                                this.child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .when(java, |this| {
+                                                            this.text_ellipsis_middle()
+                                                        })
+                                                        .child(suffix),
+                                                )
                                             }),
                                     )
                                     .when_some(documentation_label, |this, doc| {
@@ -1236,9 +1265,9 @@ impl CompletionsMenu {
         .with_sizing_behavior(ListSizingBehavior::Infer)
         .map(|this| {
             if self.display_options.dynamic_width {
-                this.with_width_from_item(widest_completion_ix)
+                this.max_w(width).with_width_from_item(widest_completion_ix)
             } else {
-                this.w(rems(34.))
+                this.w(width)
             }
         });
 
@@ -1261,14 +1290,12 @@ impl CompletionsMenu {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> Option<AnyElement> {
-        if !self.show_completion_documentation {
+        if !self.show_completion_documentation || !self.active(cx) {
             return None;
         }
 
         let entries = self.entries.borrow();
-        let Some(mat) = entries[self.selected_item].as_match() else {
-            return None;
-        };
+        let mat = entries.get(self.selected_item)?.as_match()?;
         let completions = self.completions.borrow();
         let multiline_docs = match completions[mat.candidate_id].documentation.as_ref() {
             Some(CompletionDocumentation::NonInteractiveMarkdown(source)) => {
@@ -1280,31 +1307,14 @@ impl CompletionsMenu {
                 ..
             }) => div().child(text.clone()),
             Some(CompletionDocumentation::MultiLineMarkdown(source)) if !source.is_empty() => {
-                let Some((false, markdown)) = self.get_or_create_markdown(
-                    mat.candidate_id,
-                    Some(source),
-                    true,
-                    &completions,
-                    cx,
-                ) else {
-                    return None;
-                };
-                Self::render_markdown(markdown, window, cx)
-            }
-            None => {
-                // Handle the case where documentation hasn't yet been resolved but there's a
-                // `new_text` match in the cache.
-                //
-                // TODO: It's inconsistent that documentation caching based on matching `new_text`
-                // only works for markdown. Consider generally caching the results of resolving
-                // completions.
-                let Some((false, markdown)) =
-                    self.get_or_create_markdown(mat.candidate_id, None, true, &completions, cx)
+                let (false, markdown) =
+                    self.get_or_create_markdown(mat.candidate_id, source, true, cx)
                 else {
                     return None;
                 };
                 Self::render_markdown(markdown, window, cx)
             }
+            None => return None,
             Some(CompletionDocumentation::MultiLineMarkdown(_)) => return None,
             Some(CompletionDocumentation::SingleLine(_)) => return None,
             Some(CompletionDocumentation::Undocumented) => return None,
@@ -1644,22 +1654,21 @@ impl CompletionsMenu {
     }
 
     pub fn preserve_markdown_cache(&mut self, prev_menu: CompletionsMenu) {
+        if self.buffer != prev_menu.buffer || self.language != prev_menu.language {
+            return;
+        }
         self.markdown_cache = prev_menu.markdown_cache.clone();
 
-        // Convert ForCandidate cache keys to ForCompletionMatch keys.
         let prev_completions = prev_menu.completions.borrow();
         self.markdown_cache
             .borrow_mut()
             .retain_mut(|(key, _markdown)| match key {
-                MarkdownCacheKey::ForCompletionMatch { .. } => true,
+                MarkdownCacheKey::ForSource(_) => true,
                 MarkdownCacheKey::ForCandidate { candidate_id } => {
                     if let Some(completion) = prev_completions.get(*candidate_id) {
                         match &completion.documentation {
                             Some(CompletionDocumentation::MultiLineMarkdown(source)) => {
-                                *key = MarkdownCacheKey::ForCompletionMatch {
-                                    new_text: completion.new_text.clone(),
-                                    markdown_source: source.clone(),
-                                };
+                                *key = MarkdownCacheKey::ForSource(source.clone());
                                 true
                             }
                             _ => false,
@@ -1687,6 +1696,79 @@ impl CompletionsMenu {
         cx.notify();
         self.scroll_handle_aside.set_offset(offset);
     }
+}
+
+fn completion_width(viewport: Pixels, rem_size: Pixels) -> Pixels {
+    (viewport - MENU_GAP * 12.)
+        .max(Pixels::ZERO)
+        .min(COMPLETION_MENU_MAX_WIDTH)
+        .min(rem_size * 34.)
+}
+
+fn java_overload_tail(suffix: &str) -> Option<usize> {
+    let (parameters, _) = suffix.split_once(')')?;
+    let mut depth = 0usize;
+    for (offset, ch) in parameters.char_indices().rev() {
+        match ch {
+            '>' => depth += 1,
+            '<' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => return Some(offset),
+            _ => {}
+        }
+    }
+    None
+}
+
+// Eliding a name within "T value" can leave "T…", which reads like a
+// vararg. Widen the removed portion to complete parameters when possible.
+fn java_argument_boundaries(suffix: &str, removed: Range<usize>) -> Range<usize> {
+    let mut depth = 0usize;
+    let mut first = None;
+    for (offset, ch) in suffix.char_indices() {
+        match ch {
+            ')' => break,
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if offset >= removed.end {
+                    return first.map_or(removed, |start| start..offset);
+                }
+                if let Some(rest) = suffix.get(offset + 1..) {
+                    let start = suffix.len() - rest.trim_start().len();
+                    if start <= removed.start {
+                        first = Some(start);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    removed
+}
+
+fn elide_completion_suffix(
+    text: &mut String,
+    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+    removed: Range<usize>,
+) {
+    if removed.is_empty() || text.get(removed.clone()).is_none() {
+        return;
+    }
+    let after = removed.start + "…".len();
+    // Ranges are byte offsets. A style spanning the omitted segment still
+    // covers both ends, including the ellipsis. Internal runs disappear.
+    highlights.retain_mut(|(range, _)| {
+        if range.start >= removed.start {
+            range.start = after + range.start.saturating_sub(removed.end);
+        }
+        if range.end >= removed.end {
+            range.end = after + (range.end - removed.end);
+        } else {
+            range.end = range.end.min(removed.start);
+        }
+        range.start < range.end
+    });
+    text.replace_range(removed, "…");
 }
 
 fn render_completion_kind_letter(
@@ -2349,6 +2431,110 @@ impl CodeActionsMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_elision_does_not_leave_a_false_vararg() {
+        let mut label = "(E 首, Map<K, V> m, E e3, E e4) : List<E>".to_string();
+        let start = label.find("V>").expect("type argument");
+        let end = label.find("e3").expect("third argument");
+        let range = java_argument_boundaries(&label, start..end);
+        assert_eq!(label.get(range.clone()), Some("Map<K, V> m, E e3"));
+        elide_completion_suffix(&mut label, &mut Vec::new(), range);
+        assert_eq!(label, "(E 首, …, E e4) : List<E>");
+        assert_eq!(java_argument_boundaries("(E... elements)", 3..8), 3..8);
+    }
+
+    #[test]
+    fn completion_elision_preserves_highlighted_unicode_overload_tails() {
+        for index in [8, 9, 10] {
+            let mut text = format!("(E 第一, E 第二, E 第三, Map<K, V> e{index}) : List<E>");
+            let last = java_overload_tail(&text).expect("last argument");
+            let start = text.find("第二").expect("middle argument");
+            let mut runs = vec![
+                (0..text.len(), colored()),
+                (start..last, bold()),
+                (last..text.len(), bold()),
+            ];
+            elide_completion_suffix(&mut text, &mut runs, start..last);
+            let tail = format!(", Map<K, V> e{index}) : List<E>");
+            assert_eq!(text, format!("(E 第一, E …{tail}"));
+            assert_eq!(runs.len(), 2);
+            assert_eq!(
+                runs.first().map(|(range, _)| range.clone()),
+                Some(0..text.len())
+            );
+            assert_eq!(
+                runs.last().and_then(|(range, _)| text.get(range.clone())),
+                Some(tail.as_str())
+            );
+        }
+        assert_eq!(java_overload_tail("(Map<K, V> map) : V"), None);
+    }
+
+    #[test]
+    fn completion_menu_stays_inside_the_window_at_large_font_sizes() {
+        assert_eq!(completion_width(px(520.), px(16.)), px(472.));
+        assert_eq!(completion_width(px(260.), px(22.)), px(212.));
+        assert_eq!(completion_width(px(16.), px(16.)), px(0.));
+        assert_eq!(
+            completion_width(px(1160.), px(22.)),
+            COMPLETION_MENU_MAX_WIDTH
+        );
+    }
+
+    #[gpui::test]
+    async fn completion_documentation_does_not_reuse_an_unresolved_overload(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::editor_tests::init_test(cx, |_| {});
+        let mut cx = crate::test::editor_lsp_test_context::EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                completion_provider: Some(lsp::CompletionOptions::default()),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state("foˇ");
+        let mut cached = None;
+        for (signature, has_docs) in [("format(int)", true), ("format(String)", false)] {
+            cx.lsp
+                .set_request_handler::<lsp::request::Completion, _, _>(move |_, _| async move {
+                    Ok(Some(lsp::CompletionResponse::Array(vec![
+                        lsp::CompletionItem {
+                            label: "format".into(),
+                            detail: Some(signature.into()),
+                            documentation: has_docs.then(|| {
+                                lsp::Documentation::MarkupContent(lsp::MarkupContent {
+                                    kind: lsp::MarkupKind::Markdown,
+                                    value: "## Integer overload\n\nAn integer formatter.".into(),
+                                })
+                            }),
+                            ..Default::default()
+                        },
+                    ])))
+                });
+            cx.update_editor(|editor, window, cx| {
+                editor.disable_word_completions();
+                editor.show_completions(&crate::ShowCompletions, window, cx);
+            });
+            cx.run_until_parked();
+            cx.update_editor(|editor, window, cx| {
+                let Some(CodeContextMenu::Completions(mut menu)) =
+                    editor.context_menu.borrow_mut().take()
+                else {
+                    panic!("expected completions");
+                };
+                menu.show_completion_documentation = true;
+                if let Some(previous) = cached.take() {
+                    menu.preserve_markdown_cache(previous);
+                }
+                let aside = menu.render_aside(gpui::size(px(420.), px(300.)), window, cx);
+                assert_eq!(aside.is_some(), has_docs, "{signature}");
+                cached = Some(menu);
+            });
+        }
+    }
 
     fn bold() -> HighlightStyle {
         FontWeight::BOLD.into()

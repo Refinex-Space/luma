@@ -34,6 +34,39 @@ pub struct EditorLspTestContext {
 }
 
 #[cfg(test)]
+pub(crate) fn java_test_language(with_grammar: bool) -> Language {
+    let grammar = std::env::var_os("LUMA_JAVA_TEST_GRAMMAR")
+        .filter(|_| with_grammar)
+        .map(|path| {
+            let path = std::path::Path::new(&path);
+            let name = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .expect("grammar name");
+            let bytes = std::fs::read(path).expect("Java grammar");
+            language::with_parser(|parser| {
+                let mut store = parser.take_wasm_store().expect("WASM store");
+                let loaded =
+                    store.load_language(name.strip_prefix("tree-sitter-").unwrap_or(name), &bytes);
+                parser.set_wasm_store(store).expect("restore WASM store");
+                loaded.expect("Java grammar")
+            })
+        });
+    Language::new(
+        LanguageConfig {
+            name: "Java".into(),
+            matcher: LanguageMatcher {
+                path_suffixes: vec!["java".into()],
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        },
+        grammar,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn git_commit_lang() -> Arc<Language> {
     Arc::new(Language::new(
         LanguageConfig {

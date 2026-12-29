@@ -23902,6 +23902,90 @@ async fn test_signature_help_delay_only_for_auto(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_revoke_while_signature_help_and_hover_wait_for_display(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    update_test_editor_settings(cx, &|settings| {
+        settings.hover_popover_delay = Some(DelayMs(600));
+        settings.auto_signature_help = Some(false);
+        settings.show_signature_help_after_edits = Some(false);
+    });
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
+            signature_help_provider: Some(lsp::SignatureHelpOptions::default()),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("fn main() { print(ˇ1); }");
+    let returned = Arc::new(AtomicUsize::new(0));
+    cx.lsp
+        .set_request_handler::<lsp::request::SignatureHelpRequest, _, _>({
+            let returned = returned.clone();
+            move |_, _| {
+                returned.fetch_add(1, atomic::Ordering::SeqCst);
+                async move {
+                    Ok(Some(serde_json::from_value(serde_json::json!({
+                        "signatures": [{"label": "print(i32)"}]
+                    }))?))
+                }
+            }
+        });
+    cx.lsp
+        .set_request_handler::<lsp::request::HoverRequest, _, _>({
+            let returned = returned.clone();
+            move |_, _| {
+                returned.fetch_add(1, atomic::Ordering::SeqCst);
+                async move {
+                    Ok(Some(lsp::Hover {
+                        contents: lsp::HoverContents::Scalar(lsp::MarkedString::String(
+                            "obsolete docs".into(),
+                        )),
+                        range: None,
+                    }))
+                }
+            }
+        });
+    cx.update_editor(|editor, window, cx| {
+        editor.show_signature_help_auto(window, cx);
+        let anchor = editor
+            .buffer
+            .read(cx)
+            .snapshot(cx)
+            .anchor_before(MultiBufferOffset(14));
+        crate::hover_popover::hover_at(editor, Some(anchor), None, window, cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(350));
+    cx.run_until_parked();
+    assert_eq!(returned.load(atomic::Ordering::SeqCst), 2);
+    cx.update_editor(|editor, _, cx| {
+        assert!(!editor.signature_help_state.is_shown());
+        assert!(editor.hover_state.info_popovers.is_empty());
+        let buffer = editor.buffer.read(cx).as_singleton().expect("document");
+        editor
+            .project()
+            .expect("project")
+            .update(cx, |project, cx| {
+                project.stop_language_servers_for_buffers(vec![buffer], HashSet::default(), cx);
+            });
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    cx.editor(|editor, _, _| {
+        assert_eq!(
+            (
+                editor.signature_help_state.is_shown(),
+                editor.hover_state.info_popovers.len()
+            ),
+            (false, 0)
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_signature_help_after_edits_no_delay(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
@@ -31092,6 +31176,341 @@ async fn check_completion_additional_edits(
     .unwrap();
     apply_additional_edits.await.unwrap();
     cx.assert_editor_state(state_after_additional_edits);
+}
+
+fn completion_edit_on_first_line(start: u32, end: u32, text: &str) -> lsp::TextEdit {
+    lsp::TextEdit::new(
+        lsp::Range::new(lsp::Position::new(0, start), lsp::Position::new(0, end)),
+        text.to_owned(),
+    )
+}
+
+#[gpui::test]
+async fn test_completion_additional_edits_after_replacement_use_the_request_text(
+    cx: &mut TestAppContext,
+) {
+    check_completion_additional_edits(
+        "fˇ old",
+        "o",
+        lsp::CompletionItem {
+            label: "format".into(),
+            text_edit: Some(lsp::CompletionTextEdit::Edit(
+                completion_edit_on_first_line(0, 2, "format"),
+            )),
+            additional_text_edits: Some(vec![completion_edit_on_first_line(3, 6, "new")]),
+            ..Default::default()
+        },
+        "formatˇ old",
+        "formatˇ new",
+        cx,
+    )
+    .await;
+}
+
+#[gpui::test]
+async fn test_completion_additional_edits_reject_malformed_batch(cx: &mut TestAppContext) {
+    check_completion_additional_edits(
+        "a 🔎 fˇ",
+        "o",
+        lsp::CompletionItem {
+            label: "format".into(),
+            text_edit: Some(lsp::CompletionTextEdit::Edit(
+                completion_edit_on_first_line(5, 7, "format"),
+            )),
+            additional_text_edits: Some(vec![
+                completion_edit_on_first_line(0, 1, "bad"),
+                completion_edit_on_first_line(3, 4, "corrupt"),
+            ]),
+            ..Default::default()
+        },
+        "a 🔎 formatˇ",
+        "a 🔎 formatˇ",
+        cx,
+    )
+    .await;
+}
+
+#[gpui::test]
+async fn test_completion_additional_edits_reject_conflicting_imports(cx: &mut TestAppContext) {
+    check_completion_additional_edits(
+        "use old; fˇ",
+        "o",
+        lsp::CompletionItem {
+            label: "format".into(),
+            text_edit: Some(lsp::CompletionTextEdit::Edit(
+                completion_edit_on_first_line(9, 11, "format"),
+            )),
+            additional_text_edits: Some(vec![
+                completion_edit_on_first_line(4, 7, "new"),
+                completion_edit_on_first_line(5, 6, "another"),
+            ]),
+            ..Default::default()
+        },
+        "use old; formatˇ",
+        "use old; formatˇ",
+        cx,
+    )
+    .await;
+}
+
+async fn open_completion_with_pending_import(
+    cx: &mut TestAppContext,
+) -> (
+    EditorLspTestContext,
+    oneshot::Sender<()>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                commands: vec!["after-completion".into()],
+                ..Default::default()
+            }),
+            completion_provider: Some(lsp::CompletionOptions {
+                resolve_provider: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("use old; foˇ");
+    cx.lsp
+        .set_request_handler::<lsp::request::Completion, _, _>(|_, _| async {
+            Ok(Some(lsp::CompletionResponse::Array(vec![
+                lsp::CompletionItem {
+                    label: "format".into(),
+                    command: Some(lsp::Command {
+                        title: "After completion".into(),
+                        command: "after-completion".into(),
+                        arguments: None,
+                    }),
+                    text_edit: Some(lsp::CompletionTextEdit::Edit(
+                        completion_edit_on_first_line(9, 11, "format"),
+                    )),
+                    ..Default::default()
+                },
+            ])))
+        });
+    let commands = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    cx.lsp
+        .set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+            let commands = commands.clone();
+            move |params, _| {
+                assert_eq!(params.command, "after-completion");
+                commands.fetch_add(1, atomic::Ordering::SeqCst);
+                async move { Ok(None) }
+            }
+        });
+    let (release, pending) = oneshot::channel();
+    let request_counter = requests.clone();
+    let pending = futures::FutureExt::shared(pending);
+    cx.lsp
+        .set_request_handler::<lsp::request::ResolveCompletionItem, _, _>(move |mut item, _| {
+            request_counter.fetch_add(1, atomic::Ordering::SeqCst);
+            let pending = pending.clone();
+            async move {
+                pending.await?;
+                item.additional_text_edits = Some(vec![completion_edit_on_first_line(4, 7, "new")]);
+                Ok(item)
+            }
+        });
+    cx.update_editor(|editor, window, cx| {
+        editor.disable_word_completions();
+        editor
+            .buffer()
+            .update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
+        editor.show_completions(&ShowCompletions, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(completion_menu_state(&mut cx), ["*format"]);
+    (cx, release, commands, requests)
+}
+
+#[gpui::test]
+async fn test_completion_shares_in_flight_resolve_with_import_and_command(cx: &mut TestAppContext) {
+    let (mut cx, release, commands, requests) = open_completion_with_pending_import(cx).await;
+    let pending = cx
+        .update_editor(|editor, window, cx| {
+            editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+        })
+        .expect("confirm completion");
+    cx.run_until_parked();
+    release.send(()).expect("release import");
+    pending.await.expect("apply import");
+    cx.run_until_parked();
+    cx.assert_editor_state("use new; formatˇ");
+    assert_eq!(commands.load(atomic::Ordering::SeqCst), 1);
+    assert_eq!(requests.load(atomic::Ordering::SeqCst), 1);
+    cx.dispatch_action(Undo);
+    cx.assert_editor_state("use old; foˇ");
+}
+
+#[gpui::test]
+async fn test_completion_additional_edits_cannot_land_after_undo(cx: &mut TestAppContext) {
+    let (mut cx, release, commands, _) = open_completion_with_pending_import(cx).await;
+    let pending = cx
+        .update_editor(|editor, window, cx| {
+            editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+        })
+        .expect("confirm completion");
+    cx.assert_editor_state("use old; formatˇ");
+    cx.run_until_parked();
+    cx.dispatch_action(Undo);
+    cx.assert_editor_state("use old; foˇ");
+    release.send(()).expect("release import");
+    pending.await.expect("discard an obsolete import");
+    cx.run_until_parked();
+    assert_eq!(commands.load(atomic::Ordering::SeqCst), 0);
+    cx.assert_editor_state("use old; foˇ");
+}
+
+#[gpui::test]
+async fn test_completion_additional_edits_do_not_overwrite_new_input(cx: &mut TestAppContext) {
+    let (mut cx, release, commands, _) = open_completion_with_pending_import(cx).await;
+    let pending = cx
+        .update_editor(|editor, window, cx| {
+            editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+        })
+        .expect("confirm completion");
+    cx.run_until_parked();
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit([(4..7, "mine")], None, cx);
+    });
+    release.send(()).expect("release import");
+    pending.await.expect("discard an obsolete import");
+    cx.run_until_parked();
+    assert_eq!(commands.load(atomic::Ordering::SeqCst), 0);
+    cx.assert_editor_state("use mine; formatˇ");
+}
+
+#[gpui::test]
+async fn test_completion_clears_documentation_on_language_change(cx: &mut TestAppContext) {
+    let (mut cx, release, _, _) = open_completion_with_pending_import(cx).await;
+    cx.update_buffer(|buffer, cx| buffer.set_language(None, cx));
+    cx.run_until_parked();
+    assert!(!cx.editor(|editor, _, _| editor.has_visible_completions_menu()));
+    drop(release);
+    cx.assert_editor_state("use old; foˇ");
+}
+
+#[gpui::test]
+async fn test_completion_preserves_delayed_documentation_for_actual_multi_cursor_input(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                resolve_provider: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    let query_count = Arc::new(AtomicUsize::new(0));
+    cx.set_state("one.foˇ\ntwo.foˇ");
+    cx.lsp
+        .set_request_handler::<lsp::request::Completion, _, _>({
+            let query_count = query_count.clone();
+            move |_, _| {
+                query_count.fetch_add(1, atomic::Ordering::SeqCst);
+                async move {
+                    Ok(Some(lsp::CompletionResponse::Array(vec![
+                        lsp::CompletionItem {
+                            label: "format".into(),
+                            ..Default::default()
+                        },
+                    ])))
+                }
+            }
+        });
+    let (release, pending) = oneshot::channel::<()>();
+    let pending = futures::FutureExt::shared(pending);
+    cx.lsp
+        .set_request_handler::<lsp::request::ResolveCompletionItem, _, _>(move |mut item, _| {
+            let pending = pending.clone();
+            async move {
+                pending.await?;
+                item.documentation = Some(lsp::Documentation::String("Format a value".into()));
+                Ok(item)
+            }
+        });
+    cx.update_editor(|editor, window, cx| {
+        editor.disable_word_completions();
+        editor.show_completions(&ShowCompletions, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystroke("r");
+    cx.run_until_parked();
+    cx.assert_editor_state("one.forˇ\ntwo.forˇ");
+    assert_eq!(query_count.load(atomic::Ordering::SeqCst), 1);
+    release.send(()).expect("release documentation");
+    cx.run_until_parked();
+    let completions = cx
+        .editor(|editor, _, _| editor.current_completions())
+        .expect("menu");
+    assert!(
+        matches!(completions.first().and_then(|item| item.documentation.as_ref()),
+        Some(project::lsp_store::CompletionDocumentation::SingleLine(text)) if text.as_ref() == "Format a value")
+    );
+    cx.update_editor(|editor, window, cx| {
+        editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+    })
+    .expect("confirm")
+    .await
+    .expect("insert at both cursors");
+    cx.assert_editor_state("one.formatˇ\ntwo.formatˇ");
+}
+
+#[gpui::test]
+async fn test_completion_rejects_menu_from_stopped_provider(cx: &mut TestAppContext) {
+    let (mut cx, release, _, _) = open_completion_with_pending_import(cx).await;
+    cx.update_editor(|editor, window, cx| {
+        let mut context_menu = editor.context_menu.borrow_mut();
+        let Some(CodeContextMenu::Completions(menu)) = context_menu.as_mut() else {
+            panic!("expected a completion menu");
+        };
+        menu.completions
+            .borrow_mut()
+            .first_mut()
+            .expect("single candidate")
+            .documentation = Some(
+            project::lsp_store::CompletionDocumentation::MultiLinePlainText(
+                "previous provider".into(),
+            ),
+        );
+        assert!(
+            context_menu
+                .as_mut()
+                .expect("menu")
+                .render_aside(gpui::size(px(400.), px(200.)), window, cx,)
+                .is_some()
+        );
+    });
+    cx.update_editor(|editor, _, cx| {
+        let buffer = editor.buffer().read(cx).as_singleton().expect("singleton");
+        editor
+            .project()
+            .expect("project")
+            .update(cx, |project, cx| {
+                project.stop_language_servers_for_buffers(vec![buffer], HashSet::default(), cx);
+            });
+    });
+    cx.run_until_parked();
+    drop(release);
+    assert!(!cx.editor(|editor, _, _| editor.has_visible_completions_menu()));
+    let task = cx.update_editor(|editor, window, cx| {
+        editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+    });
+    assert!(task.is_none(), "a stale completion was accepted");
+    cx.assert_editor_state("use old; foˇ");
 }
 
 // rust-analyzer's ref-match completions (`&some_str`) deliver the `&` as a

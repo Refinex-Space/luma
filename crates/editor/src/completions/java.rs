@@ -1,8 +1,15 @@
+mod arguments;
+mod declared_type;
+
+use arguments::{Arguments, arguments};
+use collections::{HashMap, HashSet};
 use fuzzy::StringMatch;
 use gpui::{App, Entity};
-use language::{Buffer, BufferSnapshot, ToOffset};
+use language::{Buffer, BufferSnapshot};
 use lsp::{CompletionItem, CompletionItemKind, LanguageServerId};
 use project::{Completion, CompletionSource, Project};
+use smallvec::SmallVec;
+use std::cmp::Reverse;
 
 pub(crate) fn server(
     project: Option<&Entity<Project>>,
@@ -26,152 +33,176 @@ pub(crate) fn server(
     servers.next().is_none().then_some(server)
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-struct Parameters {
-    count: usize,
+#[derive(Debug, PartialEq, Eq)]
+struct Parameters<'a> {
+    fields: SmallVec<[(&'a str, &'a str); 4]>,
     variadic: bool,
 }
 
-impl Parameters {
-    fn accepts(self, arguments: usize) -> bool {
-        arguments == self.count || self.variadic && arguments >= self.count.saturating_sub(1)
+#[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Fit {
+    wrong_arity: bool,
+    conflicts: usize,
+    expanded: bool,
+    exact: Reverse<usize>,
+    widening: Reverse<usize>,
+    remaining: usize,
+    array: Reverse<bool>,
+}
+
+struct Overload<'a> {
+    fit: Fit,
+    rejected: Option<bool>,
+    relevance: &'a str,
+    item: StringMatch,
+}
+
+impl Parameters<'_> {
+    fn accepts(&self, arguments: usize) -> bool {
+        arguments == self.fields.len()
+            || self.variadic && arguments >= self.fields.len().saturating_sub(1)
+    }
+
+    fn add_bindings(&self, bindings: &mut HashMap<String, String>) {
+        for (index, &(ty, name)) in self.fields.iter().enumerate() {
+            let mut ty = ty.strip_prefix("final ").unwrap_or(ty).to_owned();
+            if self.variadic && index + 1 == self.fields.len() {
+                ty.push_str("[]");
+            }
+            bindings.entry(name.to_owned()).or_insert(ty);
+        }
+    }
+
+    fn fit(&self, arguments: &Arguments, scalar_peer: bool) -> (Fit, Option<bool>) {
+        let count = arguments.types.len();
+        let remaining = self.fields.len().saturating_sub(count);
+        if !self.accepts(count) && (arguments.complete || remaining == 0) {
+            return (
+                Fit {
+                    wrong_arity: true,
+                    ..Default::default()
+                },
+                None,
+            );
+        }
+        let mut fit = Fit {
+            remaining,
+            expanded: self.variadic && count != self.fields.len(),
+            ..Default::default()
+        };
+        let mut known = arguments.complete && !self.variadic;
+        for (index, actual) in arguments.types.iter().enumerate() {
+            let Some(mut actual) = actual.as_deref() else {
+                known = false;
+                continue;
+            };
+            let last = self.fields.len().saturating_sub(1);
+            let Some(&(formal, _)) = self.fields.get(index.min(last)) else {
+                break;
+            };
+            if self.variadic && index >= last {
+                // A T vs T... pair gives a structural preference for the
+                // array slot, even when JDT hasn't substituted T yet. A
+                // primitive array passed to T... can only be a single T.
+                if count == self.fields.len()
+                    && let Some(element) = actual.strip_suffix("[]")
+                    && (element == formal
+                        || !primitive(element)
+                            && (formal == "Object" || scalar_peer && !primitive(formal)))
+                {
+                    actual = element;
+                    fit.array = Reverse(true);
+                } else {
+                    fit.expanded = true;
+                }
+            }
+            let compact = |ch: &char| !ch.is_whitespace();
+            if actual
+                .chars()
+                .filter(compact)
+                .eq(formal.chars().filter(compact))
+            {
+                fit.exact.0 += 1;
+            } else if widens(actual, formal) {
+                fit.widening.0 += 1;
+            } else if primitive(formal)
+                && (primitive(actual) || actual == "String" || actual.ends_with("[]"))
+                || formal.ends_with("[]") && !actual.ends_with("[]")
+            {
+                fit.conflicts += 1;
+            } else if formal != "Object" {
+                // Subtyping, boxing and generic inference are JDT's job.
+                known = false;
+            }
+        }
+        let rejected = known.then_some(fit.conflicts != 0);
+        (fit, rejected)
+    }
+}
+
+fn primitive(ty: &str) -> bool {
+    matches!(
+        ty,
+        "boolean" | "char" | "byte" | "short" | "int" | "long" | "float" | "double"
+    )
+}
+
+fn widens(actual: &str, formal: &str) -> bool {
+    match actual {
+        "byte" => matches!(formal, "short" | "int" | "long" | "float" | "double"),
+        "short" | "char" => matches!(formal, "int" | "long" | "float" | "double"),
+        "int" => matches!(formal, "long" | "float" | "double"),
+        "long" => matches!(formal, "float" | "double"),
+        "float" => formal == "double",
+        _ => false,
     }
 }
 
 // A signature can contain nested types such as Map<K, List<V>>. Only use
 // JDT's structured parameter detail, never the rendered or translated label.
-fn parameters(detail: &str) -> Option<Parameters> {
+fn parameters(detail: &str) -> Option<Parameters<'_>> {
     let content = detail.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
+    let mut result = Parameters {
+        fields: SmallVec::new(),
+        variadic: false,
+    };
     if content.is_empty() {
-        return Some(Parameters {
-            count: 0,
-            variadic: false,
-        });
+        return Some(result);
+    }
+    if content.len() > 4096 {
+        return None;
     }
     let mut depth = 0usize;
-    let mut count = 1;
     let mut start = 0;
-    for (offset, ch) in content.char_indices() {
+    for (offset, ch) in content
+        .char_indices()
+        .chain(std::iter::once((content.len(), ',')))
+    {
         match ch {
             '<' => depth += 1,
             '>' => depth = depth.checked_sub(1)?,
             '(' | ')' | '@' | ';' | '{' | '}' => return None,
             ',' if depth == 0 => {
                 let parameter = content.get(start..offset)?.trim();
-                if parameter.is_empty() || parameter.contains("...") {
+                let (ty, name) = parameter.rsplit_once(char::is_whitespace)?;
+                let mut ty = ty.trim_end();
+                if let Some(element) = ty.strip_suffix("...") {
+                    if offset != content.len() {
+                        return None;
+                    }
+                    ty = element.trim_end();
+                    result.variadic = true;
+                }
+                if ty.is_empty() || ty.contains("...") || !arguments::identifier(name) {
                     return None;
                 }
+                result.fields.push((ty, name));
                 start = offset + 1;
-                count += 1;
             }
             _ => {}
         }
     }
-    let last = content.get(start..)?.trim();
-    (depth == 0 && !last.is_empty()).then_some(Parameters {
-        count,
-        variadic: last.contains("..."),
-    })
-}
-
-// A plain Java buffer can have a running JDT before its grammar is available.
-// Restrict this fallback to balanced, unambiguous argument lists. In particular
-// '<' could be a comparison or open generic arguments, and a text block can
-// contain arbitrary delimiters.
-fn plain_arguments(input: &str) -> Option<usize> {
-    let mut input = input.strip_prefix('(')?.chars().peekable();
-    let mut stack = vec![')'];
-    let mut count = 0;
-    let mut argument = false;
-    while let Some(ch) = input.next() {
-        match ch {
-            ch if ch.is_whitespace() => continue,
-            '/' if input.next_if_eq(&'/').is_some() => {
-                input.find(|ch| *ch == '\n')?;
-                continue;
-            }
-            '/' if input.next_if_eq(&'*').is_some() => {
-                loop {
-                    if input.next()? == '*' && input.next_if_eq(&'/').is_some() {
-                        break;
-                    }
-                }
-                continue;
-            }
-            '"' | '\'' => {
-                if ch == '"' && input.peek() == Some(&'"') && input.clone().nth(1) == Some('"') {
-                    return None;
-                }
-                loop {
-                    match input.next()? {
-                        '\\' => {
-                            input.next()?;
-                        }
-                        '\n' | '\r' => return None,
-                        quote if quote == ch => break,
-                        _ => {}
-                    }
-                }
-            }
-            '(' => stack.push(')'),
-            '[' => stack.push(']'),
-            '{' => stack.push('}'),
-            ')' | ']' | '}' => {
-                if stack.pop()? != ch {
-                    return None;
-                }
-                if stack.is_empty() {
-                    return (argument || count == 0).then_some(count + usize::from(argument));
-                }
-            }
-            ',' if stack.len() == 1 => {
-                if !argument {
-                    return None;
-                }
-                count += 1;
-                argument = false;
-                continue;
-            }
-            '-' if input.next_if_eq(&'>').is_some() => {}
-            ';' | '<' | '>' if stack.len() == 1 => return None,
-            '\\' => return None,
-            _ => {}
-        }
-        argument = true;
-    }
-    None
-}
-
-fn arguments(snapshot: &BufferSnapshot, end: text::Anchor) -> Option<usize> {
-    if !end.is_valid(snapshot) {
-        return None;
-    }
-    let offset = end.to_offset(snapshot);
-    let suffix = snapshot.chars_at(offset).take(4096).collect::<String>();
-    let input = suffix.trim_start();
-    if !input.starts_with('(') {
-        return None;
-    }
-    let open = offset + suffix.len() - input.len();
-    if let Some(mut node) = snapshot.syntax_ancestor(open..open + 1) {
-        if node.kind() == "(" {
-            node = node.parent()?;
-        }
-        if node.kind() != "argument_list"
-            || node.has_error()
-            || node.start_byte() != open
-            || node.parent()?.kind() != "method_invocation"
-        {
-            return None;
-        }
-        let mut cursor = node.walk();
-        return Some(
-            node.named_children(&mut cursor)
-                .filter(|argument| !argument.is_extra())
-                .count(),
-        );
-    }
-    plain_arguments(input)
+    (depth == 0).then_some(result)
 }
 
 pub(crate) fn rank<'query>(
@@ -228,44 +259,85 @@ pub(crate) fn rank<'query>(
         (lsp.kind == Some(CompletionItemKind::METHOD) && completion.new_text == lsp.label)
             .then_some((
                 &lsp.label,
-                &lsp.sort_text,
                 &completion.replace_range,
                 insert_range,
                 completion.match_start,
             ))
     };
     let mut invocation = None;
-    for overloaded in
-        matches.chunk_by_mut(|a, b| family(a).is_some_and(|key| Some(key) == family(b)))
-    {
-        let [first, _, ..] = overloaded else { continue };
-        let Some((completion, _)) = candidate(first) else {
+    let end =
+        |item: &StringMatch| candidate(item).map(|(completion, _)| completion.replace_range.end);
+    for run in matches.chunk_by_mut(|a, b| end(a).is_some_and(|end_a| Some(end_a) == end(b))) {
+        let Some((_, range, _, _)) = run.iter().filter_map(family).nth(1) else {
             continue;
         };
-        let end = completion.replace_range.end;
-        let (cached_end, arity) =
-            *invocation.get_or_insert_with(|| (end, arguments(snapshot, end)));
-        let Some(arity) = arity.filter(|_| cached_end == end) else {
+        let (cached_end, arguments) =
+            invocation.get_or_insert_with(|| (range.end, arguments(snapshot, range.end)));
+        let Some(arguments) = arguments.as_ref().filter(|_| *cached_end == range.end) else {
             continue;
         };
-        let signature = |item: &StringMatch| {
-            parameters(
-                candidate(item)?
-                    .1
-                    .label_details
-                    .as_ref()?
-                    .detail
-                    .as_deref()?,
-            )
-        };
-        if overloaded.iter().all(|item| signature(item).is_some()) {
-            // One argument may be an array or a vararg. Preserve the original
-            // order of every compatible overload and leave resolution to JDT.
-            overloaded.sort_by_cached_key(|item| {
-                signature(item).is_some_and(|params| !params.accepts(arity))
-            });
+        // JDT may interleave unrelated names between two overloads. Keep
+        // those slots, and all explicit selection and group boundaries, fixed.
+        let mut families = HashMap::<_, SmallVec<[&mut StringMatch; 2]>>::default();
+        for item in run {
+            if let Some(key) = family(item) {
+                families.entry(key).or_default().push(item);
+            }
+        }
+        for slots in families.into_values() {
+            if slots.len() < 2 {
+                continue;
+            }
+            let mut fixed = HashSet::default();
+            let Some(signatures) = slots
+                .iter()
+                .map(|item| {
+                    let (_, lsp) = candidate(item)?;
+                    let signature = parameters(lsp.label_details.as_ref()?.detail.as_deref()?)?;
+                    if !signature.variadic
+                        && signature.fields.len() == arguments.types.len()
+                        && let Some(&(ty, _)) = signature.fields.last()
+                    {
+                        fixed.insert((signature.fields.len(), ty));
+                    }
+                    Some((signature, lsp.sort_text.as_deref()?))
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let mut ranked = signatures
+                .into_iter()
+                .zip(&slots)
+                .map(|((signature, relevance), item)| {
+                    let scalar_peer = signature.variadic
+                        && signature
+                            .fields
+                            .last()
+                            .is_some_and(|&(ty, _)| fixed.contains(&(signature.fields.len(), ty)));
+                    let (fit, rejected) = signature.fit(arguments, scalar_peer);
+                    Overload {
+                        fit,
+                        rejected,
+                        relevance,
+                        item: (**item).clone(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            for peers in ranked.chunk_by_mut(|a, b| a.relevance == b.relevance) {
+                peers.sort_by(|a, b| a.fit.cmp(&b.fit));
+            }
+            // Only a known conflict and a known applicable alternative can
+            // outweigh service relevance. Unresolved types are barriers.
+            for peers in ranked.chunk_by_mut(|a, b| a.rejected.is_some() && b.rejected.is_some()) {
+                peers.sort_by_key(|item| item.rejected);
+            }
+            for (slot, overload) in slots.into_iter().zip(ranked) {
+                *slot = overload.item;
+            }
         }
     }
+    declared_type::rank(matches, completions, snapshot, server);
 }
 
 #[cfg(test)]
@@ -274,6 +346,10 @@ mod tests {
 
     #[test]
     fn java_completion_counts_only_unambiguous_arguments() {
+        let plain_arguments = |input| {
+            let arguments = arguments::scan(input, true, |_| None)?;
+            arguments.complete.then_some(arguments.types.len())
+        };
         assert_eq!(plain_arguments("()"), Some(0));
         assert_eq!(
             plain_arguments("(1, Map.of(\"a, b\", 3), (a, b) -> a + b, new int[]{1, 2})"),
@@ -284,6 +360,8 @@ mod tests {
             Some(2)
         );
         assert_eq!(plain_arguments("(x, // nested,\n '\\'')"), Some(2));
+        assert_eq!(plain_arguments("(Map.<K,V>of())"), Some(1));
+        assert_eq!(plain_arguments("(Map.<K,List<V>>of(), 2)"), Some(2));
         for broken in [
             "(",
             "(x, ",
@@ -293,7 +371,9 @@ mod tests {
             "(x]",
             "(x, /* unfinished",
             "(x, \"quoted)",
-            "(Map.<K,V>of())",
+            "(Map.<K,Vof())",
+            "(Map.<K,V> + x)",
+            "(a < b, c > d)",
         ] {
             assert_eq!(plain_arguments(broken), None, "{broken}");
         }
@@ -315,5 +395,55 @@ mod tests {
         ] {
             assert_eq!(parameters(invalid), None);
         }
+    }
+
+    #[test]
+    fn java_completion_separates_array_arguments_from_varargs_expansion() {
+        let fixed = parameters("(Object value)").expect("fixed signature");
+        let spread = parameters("(String... names)").expect("varargs");
+        for (source, use_array) in [
+            ("(\"single\")", false),
+            ("(new String[]{\"first\", \"second\"})", true),
+            ("(new Object[]{\"item\"})", false),
+        ] {
+            let actual = arguments::scan(source, true, |_| None).expect("argument list");
+            assert_eq!(
+                spread.fit(&actual, false).0 < fixed.fit(&actual, false).0,
+                use_array,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn java_completion_keeps_partial_slots_and_rejects_truncated_input() {
+        let input = "(0xFF, -32L, 4.0f, 2e3, true, unknown(), ";
+        let arguments = arguments::scan(input, true, |_| None).expect("open call");
+        assert!(!arguments.complete);
+        assert_eq!(
+            arguments
+                .types
+                .iter()
+                .map(Option::as_deref)
+                .collect::<Vec<_>>(),
+            [
+                Some("int"),
+                Some("long"),
+                Some("float"),
+                Some("double"),
+                Some("boolean"),
+                None,
+                None
+            ]
+        );
+        assert!(arguments::scan(input, false, |_| None).is_none());
+    }
+
+    #[test]
+    fn java_completion_preserves_order_between_equally_inapplicable_methods() {
+        let call = arguments::scan("(unknown())", true, |_| None).expect("argument list");
+        let two = parameters("(int a, long b)").expect("first overload");
+        let none = parameters("()").expect("second overload");
+        assert!(two.fit(&call, false) == none.fit(&call, false));
     }
 }

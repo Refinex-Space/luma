@@ -3,6 +3,14 @@ pub(super) mod java;
 use super::*;
 
 impl Editor {
+    pub(super) fn discard_stale_completions(&mut self, cx: &mut Context<Self>) {
+        let menu = self.context_menu.get_mut();
+        if matches!(menu, Some(CodeContextMenu::Completions(menu)) if !menu.active(cx)) {
+            *menu = None;
+            cx.notify();
+        }
+    }
+
     pub fn set_completion_provider(&mut self, provider: Option<Rc<dyn CompletionProvider>>) {
         self.completion_provider = provider;
     }
@@ -321,6 +329,20 @@ impl Editor {
             Self::completion_query(&multibuffer_snapshot, multibuffer_position)
                 .map(|query| query.into());
 
+        let mut secondary_cursors = Vec::new();
+        if self.selections.count() > 1 {
+            for selection in self.selections.disjoint_anchors() {
+                if selection.id != anchor.id
+                    && let Some((head, document)) =
+                        multibuffer_snapshot.anchor_to_buffer_anchor(selection.head())
+                    && document.remote_id() == buffer_snapshot.remote_id()
+                {
+                    secondary_cursors.push(language::ToOffset::to_offset(&head, document));
+                }
+            }
+            secondary_cursors.sort_unstable();
+            secondary_cursors.dedup();
+        }
         drop(multibuffer_snapshot);
 
         // Hide the current completions menu when query is empty. Without this, cached
@@ -370,7 +392,7 @@ impl Editor {
             // When `is_incomplete` is false, no need to re-query completions when the current query
             // is a suffix of the initial query.
             let was_complete = !menu.is_incomplete;
-            if was_complete && !was_snippets_only {
+            if was_complete && !was_snippets_only && menu.active(cx) {
                 // If the new query is a suffix of the old query (typing more characters) and
                 // the previous result was complete, the existing completions can be filtered.
                 //
@@ -559,6 +581,9 @@ impl Editor {
 
         let snippet_sort_order = EditorSettings::get_global(cx).snippet_sort_order;
 
+        let documentation = self.project().and_then(|project| {
+            project::lsp_store::DocumentationContext::capture(project, &buffer, cx)
+        });
         let id = post_inc(&mut self.next_completion_id);
         let task = cx.spawn_in(window, async move |editor, cx| {
             let Ok(()) = editor.update(cx, |this, _| {
@@ -667,6 +692,8 @@ impl Editor {
                         cx,
                     );
                     menu.jdt_server = jdt_server;
+                    menu.documentation = documentation;
+                    menu.secondary_cursors = secondary_cursors.into();
 
                     let query = if filter_completions { query } else { None };
                     let matches_task = menu.do_async_filtering(
@@ -683,6 +710,9 @@ impl Editor {
                 let matches = matches_task.await;
 
                 let Ok(()) = editor.update_in(cx, |editor, window, cx| {
+                    if !menu.active(cx) {
+                        return;
+                    }
                     // Newer menu already set, so exit.
                     if let Some(CodeContextMenu::Completions(prev_menu)) =
                         editor.context_menu.borrow().as_ref()
@@ -723,6 +753,7 @@ impl Editor {
                 .update_in(cx, |editor, window, cx| {
                     if editor.focus_handle.is_focused(window)
                         && let Some(menu) = menu
+                        && menu.active(cx)
                     {
                         *editor.context_menu.borrow_mut() =
                             Some(CodeContextMenu::Completions(menu));
@@ -799,6 +830,9 @@ impl Editor {
             return None;
         };
 
+        if self.read_only(cx) || !completions_menu.active(cx) {
+            return None;
+        }
         let candidate_id = {
             let entries = completions_menu.entries.borrow();
             let entry = entries.get(item_ix.unwrap_or(completions_menu.selected_item))?;
@@ -817,6 +851,16 @@ impl Editor {
         cx.stop_propagation();
 
         let buffer_handle = completions_menu.buffer.clone();
+        if let Some(project) = self.project()
+            && !project.read(cx).lsp_store().read(cx).completion_is_current(
+                &completion.source,
+                &buffer_handle,
+                &completions_menu.secondary_cursors,
+                cx,
+            )
+        {
+            return None;
+        }
         let multibuffer_snapshot = self.buffer.read(cx).snapshot(cx);
         let (initial_position, _) =
             multibuffer_snapshot.anchor_to_buffer_anchor(completions_menu.initial_position)?;
@@ -898,7 +942,7 @@ impl Editor {
 
             if let Some((buffer_snapshot_2, anchor_range)) =
                 multibuffer_snapshot.anchor_range_to_buffer_anchor_range(start_anchor..end_anchor)
-                && buffer_snapshot_2.remote_id() == buffer_snapshot.remote_id()
+                && buffer_snapshot_2.remote_id() == buffer.remote_id()
             {
                 all_commit_ranges.push(anchor_range.clone());
                 if !self.linked_edit_ranges.is_empty() {
@@ -964,38 +1008,12 @@ impl Editor {
         let provider = self.completion_provider.as_ref()?;
 
         let lsp_store = self.project().map(|project| project.read(cx).lsp_store());
-        let command = lsp_store.as_ref().and_then(|lsp_store| {
-            let CompletionSource::Lsp {
-                lsp_completion,
-                server_id,
-                ..
-            } = &completion.source
-            else {
-                return None;
-            };
-            let lsp_command = lsp_completion.command.as_ref()?;
-            let available_commands = lsp_store
-                .read(cx)
-                .lsp_server_capabilities
-                .get(server_id)
-                .and_then(|server_capabilities| {
-                    server_capabilities
-                        .execute_command_provider
-                        .as_ref()
-                        .map(|options| options.commands.as_slice())
-                })?;
-            if available_commands.contains(&lsp_command.command) {
-                Some(CodeAction {
-                    server_id: *server_id,
-                    range: language::Anchor::min_min_range_for_buffer(buffer.remote_id()),
-                    lsp_action: LspAction::Command(lsp_command.clone()),
-                    resolved: false,
-                })
-            } else {
-                None
+        let command = match &completion.source {
+            CompletionSource::Lsp { lsp_completion, .. } if lsp_completion.command.is_some() => {
+                Some((completion.source.clone(), buffer_handle.read(cx).version()))
             }
-        });
-
+            _ => None,
+        };
         drop(completion);
         let apply_edits = provider.apply_additional_edits_for_completion(
             buffer_handle.clone(),
@@ -1018,17 +1036,31 @@ impl Editor {
         self.buffer
             .update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
 
+        let edit_buffer = self.buffer.clone();
         Some(cx.spawn_in(window, async move |editor, cx| {
             let additional_edits_tx = apply_edits.await?;
-
-            if let Some((lsp_store, command)) = lsp_store.zip(command) {
-                let title = command.lsp_action.title().to_owned();
-                let project_transaction = lsp_store
-                    .update(cx, |lsp_store, cx| {
-                        lsp_store.apply_code_action(buffer_handle, command, false, cx)
-                    })
-                    .await
-                    .context("applying post-completion command")?;
+            if let Some(tx_id) = tx_id
+                && let Some(additional) = &additional_edits_tx
+            {
+                // Merge before a follow-up command can change the editor or fail.
+                edit_buffer.update(cx, |buffer, cx| {
+                    buffer.merge_transactions(additional.id, tx_id, cx)
+                });
+            }
+            if let Some((lsp_store, (source, version))) = lsp_store.zip(command) {
+                let Some((title, apply)) = lsp_store.update(cx, |store, cx| {
+                    store.apply_completion_command(
+                        buffer_handle,
+                        source,
+                        version,
+                        additional_edits_tx.as_ref(),
+                        cx,
+                    )
+                }) else {
+                    return Ok(());
+                };
+                let project_transaction =
+                    apply.await.context("applying post-completion command")?;
                 if let Some(workspace) = editor.read_with(cx, |editor, _| editor.workspace())? {
                     Self::open_project_transaction(
                         &editor,
@@ -1039,18 +1071,6 @@ impl Editor {
                     )
                     .await?;
                 }
-            }
-
-            if let Some(tx_id) = tx_id
-                && let Some(additional_edits_tx) = additional_edits_tx
-            {
-                editor
-                    .update(cx, |editor, cx| {
-                        editor.buffer.update(cx, |buffer, cx| {
-                            buffer.merge_transactions(additional_edits_tx.id, tx_id, cx)
-                        });
-                    })
-                    .context("merge transactions")?;
             }
 
             Ok(())
@@ -1095,6 +1115,7 @@ pub trait CompletionProvider {
         _buffer: Entity<Buffer>,
         _completion_indices: Vec<usize>,
         _completions: Rc<RefCell<Box<[Completion]>>>,
+        _secondary_cursors: Arc<[usize]>,
         _cx: &mut Context<Editor>,
     ) -> Task<Result<bool>> {
         Task::ready(Ok(false))
@@ -1342,6 +1363,7 @@ fn snippet_completions(
                     replace_range: range,
                     new_text: snippet.body.clone(),
                     source: CompletionSource::Lsp {
+                        origin: None,
                         insert_range: None,
                         server_id: LanguageServerId(usize::MAX),
                         resolved: true,
@@ -1418,11 +1440,18 @@ impl CompletionProvider for Entity<Project> {
         buffer: Entity<Buffer>,
         completion_indices: Vec<usize>,
         completions: Rc<RefCell<Box<[Completion]>>>,
+        secondary_cursors: Arc<[usize]>,
         cx: &mut Context<Editor>,
     ) -> Task<Result<bool>> {
         self.update(cx, |project, cx| {
             project.lsp_store().update(cx, |lsp_store, cx| {
-                lsp_store.resolve_completions(buffer, completion_indices, completions, cx)
+                lsp_store.resolve_completions_for_cursors(
+                    buffer,
+                    completion_indices,
+                    completions,
+                    secondary_cursors,
+                    cx,
+                )
             })
         })
     }

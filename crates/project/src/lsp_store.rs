@@ -11,6 +11,8 @@
 //! Most of the interesting work happens at the local layer, as bulk of the complexity is with managing the lifecycle of language servers. The actual implementation of the LSP protocol is handled by [`lsp`] crate.
 pub mod clangd_ext;
 pub mod code_lens;
+mod completion;
+pub use completion::{CompletionOrigin, DocumentationContext};
 mod document_colors;
 mod document_links;
 mod document_symbols;
@@ -5527,8 +5529,17 @@ fn lsp_pull_cancelled_with_retrigger(error: &anyhow::Error) -> bool {
 
 #[derive(Debug, PartialEq)]
 struct ActionSource {
-    buffer: gpui::EntityId,
+    document: ServiceDocument,
     version: clock::Global,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ServiceDocument {
+    buffer: gpui::EntityId,
+    language: Option<language::LanguageId>,
+    entry: Option<ProjectEntryId>,
+    read_only: bool,
+    private: bool,
     path: Option<ProjectPath>,
     root: Option<gpui::EntityId>,
     trust: Option<WorktreeTrustVersion>,
@@ -7560,6 +7571,13 @@ impl LspStore {
     }
 
     fn action_source(&self, buffer: &Entity<Buffer>, cx: &App) -> Option<ActionSource> {
+        Some(ActionSource {
+            document: self.service_document(buffer, cx)?,
+            version: buffer.read(cx).version(),
+        })
+    }
+
+    fn service_document(&self, buffer: &Entity<Buffer>, cx: &App) -> Option<ServiceDocument> {
         let path = buffer
             .read(cx)
             .file()
@@ -7582,9 +7600,12 @@ impl LspStore {
                 )?);
             }
         }
-        Some(ActionSource {
+        Some(ServiceDocument {
             buffer: buffer.entity_id(),
-            version: buffer.read(cx).version(),
+            language: buffer.read(cx).language().map(|language| language.id()),
+            entry: File::from_dyn(buffer.read(cx).file()).and_then(|file| file.entry_id),
+            read_only: buffer.read(cx).read_only(),
+            private: buffer.read(cx).file().is_some_and(|file| file.is_private()),
             path,
             root,
             trust,
@@ -9081,6 +9102,7 @@ impl LspStore {
                         .into_iter()
                         .map(|(id, server_name)| {
                             let request = GetCompletions {
+                                origin: None,
                                 position,
                                 context: context.clone(),
                                 server_id: Some(id),
@@ -9144,7 +9166,11 @@ impl LspStore {
                 return Task::ready(Ok(Vec::new()));
             }
 
+            let Some(document) = self.service_document(buffer, cx) else {
+                return Task::ready(Ok(Vec::new()));
+            };
             let request = GetCompletions {
+                origin: None,
                 position,
                 context: context.clone(),
                 server_id: None,
@@ -9162,7 +9188,7 @@ impl LspStore {
                             .map(|scope| scope.language_allowed(&adapter.name))
                             .unwrap_or(true)
                     })
-                    .map(|(_, server)| server.server_id())
+                    .map(|(_, server)| (server.server_id(), Arc::downgrade(server)))
                     .collect()
             });
 
@@ -9176,7 +9202,17 @@ impl LspStore {
             cx.spawn(async move |this,  cx| {
                 let mut tasks = Vec::with_capacity(server_ids.len());
                 this.update(cx, |lsp_store, cx| {
-                    for server_id in server_ids {
+                    if lsp_store.service_document(&buffer, cx).as_ref() != Some(&document) {
+                        return;
+                    }
+                    let input = Arc::new(buffer.read(cx).text_snapshot());
+                    for (server_id, instance) in server_ids {
+                        if !lsp_store.same_provider(server_id, &instance) {
+                            continue;
+                        }
+                        let origin = Arc::new(CompletionOrigin::new(
+                            document.clone(), instance, input.clone(), position,
+                        ));
                         let lsp_adapter = lsp_store.language_server_adapter_for_id(server_id);
                         let context = lsp_store.completion_context_for_server(
                             buffer.read(cx),
@@ -9199,6 +9235,7 @@ impl LspStore {
                             buffer.clone(),
                             LanguageServerToQuery::Other(server_id),
                             GetCompletions {
+                                origin: Some(origin.clone()),
                                 position,
                                 context,
                                 server_id: Some(server_id),
@@ -9219,11 +9256,11 @@ impl LspStore {
                                 },
                             }
                         });
-                        tasks.push((lsp_adapter, new_task));
+                        tasks.push((server_id, origin, lsp_adapter, new_task));
                     }
                 })?;
 
-                let futures = tasks.into_iter().map(async |(lsp_adapter, task)| {
+                let futures = tasks.into_iter().map(async |(server_id, origin, lsp_adapter, task)| {
                     let completion_response = task.await.ok()??;
                     let completions = populate_labels_for_completions(
                             completion_response.completions,
@@ -9231,16 +9268,27 @@ impl LspStore {
                             lsp_adapter,
                         )
                         .await;
-                    Some(CompletionResponse {
+                    Some((server_id, origin, CompletionResponse {
                         completions,
                         display_options: CompletionDisplayOptions::default(),
                         is_incomplete: completion_response.is_incomplete,
-                    })
+                    }))
                 });
 
-                let responses: Vec<Option<CompletionResponse>> = join_all(futures).await;
-
-                let mut responses = responses.into_iter().flatten().collect::<Vec<_>>();
+                let responses = join_all(futures).await;
+                let mut responses = this.read_with(cx, |store, cx| {
+                    responses.into_iter().flatten().filter_map(|(id, origin, mut response)| {
+                        if !origin.attached(store, id, &buffer, cx) {
+                            return None;
+                        }
+                        if !origin.accepts_input(buffer.read(cx), &[]) {
+                            let count = response.completions.len();
+                            response.completions.retain(|item| !origin.stale_explicit_edit(item, buffer.read(cx)));
+                            response.is_incomplete |= count != response.completions.len();
+                        }
+                        Some(response)
+                    }).collect::<Vec<_>>()
+                })?;
                 buffer.read_with(cx, |buffer, _| {
                     requested_token.retain_valid_completions(&mut responses, &buffer.snapshot())
                 });
@@ -9286,6 +9334,23 @@ impl LspStore {
         buffer: Entity<Buffer>,
         completion_indices: Vec<usize>,
         completions: Rc<RefCell<Box<[Completion]>>>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<bool>> {
+        self.resolve_completions_for_cursors(
+            buffer,
+            completion_indices,
+            completions,
+            Arc::default(),
+            cx,
+        )
+    }
+
+    pub fn resolve_completions_for_cursors(
+        &self,
+        buffer: Entity<Buffer>,
+        completion_indices: Vec<usize>,
+        completions: Rc<RefCell<Box<[Completion]>>>,
+        secondary_cursors: Arc<[usize]>,
         cx: &mut Context<Self>,
     ) -> Task<Result<bool>> {
         let client = self.upstream_client();
@@ -9359,7 +9424,17 @@ impl LspStore {
                             continue;
                         }
                         let server_and_adapter = lsp_store
-                            .read_with(cx, |lsp_store, _| {
+                            .read_with(cx, |lsp_store, cx| {
+                                let completions = completions.borrow();
+                                let source = &completions.get(completion_index)?.source;
+                                if !lsp_store.completion_is_current(
+                                    source,
+                                    &buffer,
+                                    &secondary_cursors,
+                                    cx,
+                                ) {
+                                    return None;
+                                }
                                 let server = lsp_store.language_server_for_id(server_id)?;
                                 let adapter =
                                     lsp_store.language_server_adapter_for_id(server.server_id())?;
@@ -9381,7 +9456,23 @@ impl LspStore {
                         .await
                         .log_err()
                         .is_some();
-                        if resolved {
+                        if resolved
+                            && lsp_store
+                                .read_with(cx, |store, cx| {
+                                    completions
+                                        .borrow()
+                                        .get(completion_index)
+                                        .is_some_and(|item| {
+                                            store.completion_is_current(
+                                                &item.source,
+                                                &buffer,
+                                                &secondary_cursors,
+                                                cx,
+                                            )
+                                        })
+                                })
+                                .unwrap_or(false)
+                        {
                             Self::regenerate_completion_labels(
                                 adapter,
                                 &buffer_snapshot,
@@ -9422,6 +9513,7 @@ impl LspStore {
             match &completion.source {
                 CompletionSource::Lsp {
                     lsp_completion,
+                    origin,
                     resolved,
                     server_id: completion_server_id,
                     ..
@@ -9433,10 +9525,21 @@ impl LspStore {
                         server_id == *completion_server_id,
                         "server_id mismatch, querying completion resolve for {server_id} but completion server id is {completion_server_id}"
                     );
-                    server.request::<lsp::request::ResolveCompletionItem>(
-                        *lsp_completion.clone(),
-                        request_timeout,
-                    )
+                    CompletionOrigin::resolve(origin.as_deref(), completion_index, || {
+                        let request = server.request::<lsp::request::ResolveCompletionItem>(
+                            *lsp_completion.clone(),
+                            request_timeout,
+                        );
+                        async move {
+                            request
+                                .await
+                                .into_response()
+                                .context("resolve completion")
+                                .map(Arc::new)
+                                .map_err(Arc::new)
+                        }
+                        .boxed()
+                    })
                 }
                 CompletionSource::BufferWord { .. }
                 | CompletionSource::Dap { .. }
@@ -9445,10 +9548,7 @@ impl LspStore {
                 }
             }
         };
-        let resolved_completion = request
-            .await
-            .into_response()
-            .context("resolve completion")?;
+        let resolved_completion = request.await.map_err(|error| anyhow!("{error:#}"))?;
 
         let mut completions = completions.borrow_mut();
         let completion = &mut completions[completion_index];
@@ -9456,6 +9556,7 @@ impl LspStore {
             lsp_completion,
             resolved,
             server_id: completion_server_id,
+            lsp_defaults,
             ..
         } = &mut completion.source
         {
@@ -9466,7 +9567,14 @@ impl LspStore {
                 server_id == *completion_server_id,
                 "server_id mismatch, applying completion resolve for {server_id} but completion server id is {completion_server_id}"
             );
-            **lsp_completion = resolved_completion;
+            let mut resolved_item = Arc::unwrap_or_clone(resolved_completion);
+            if server.name() == crate::java_runtime::JDTLS {
+                // JDT drops data on resolve. Selection feedback must refer to
+                // the original proposal and cannot accept a substituted command.
+                resolved_item.data = lsp_completion.data.take();
+                resolved_item.command = lsp_completion.command.take();
+            }
+            **lsp_completion = resolved_item;
             *resolved = true;
 
             // We must not use any data such as sortText, filterText, insertText and textEdit to edit `Completion` since they are not supposed to change during resolve.
@@ -9490,14 +9598,14 @@ impl LspStore {
             // the original response and stay valid across buffer edits. The LSP
             // ranges in the resolved text_edit are stale when completions are
             // cached across keystrokes (see #34094).
-            let resolved_new_text = lsp_completion
-                .text_edit
-                .as_ref()
-                .map(|edit| match edit {
-                    lsp::CompletionTextEdit::Edit(e) => e.new_text.clone(),
-                    lsp::CompletionTextEdit::InsertAndReplace(e) => e.new_text.clone(),
-                })
-                .or_else(|| lsp_completion.insert_text.clone());
+            let resolved_new_text =
+                crate::lsp_command::completion_text_edit(lsp_completion, lsp_defaults.as_deref())
+                    .as_ref()
+                    .map(|edit| match edit {
+                        lsp::CompletionTextEdit::Edit(e) => e.new_text.clone(),
+                        lsp::CompletionTextEdit::InsertAndReplace(e) => e.new_text.clone(),
+                    })
+                    .or_else(|| lsp_completion.insert_text.clone());
             if let Some(mut resolved_new_text) = resolved_new_text {
                 LineEnding::normalize(&mut resolved_new_text);
                 completion.new_text = resolved_new_text;
@@ -9637,7 +9745,7 @@ impl LspStore {
             lsp_completion,
             resolved,
             server_id: completion_server_id,
-            lsp_defaults: _,
+            ..
         } = &mut completion.source
         {
             if replace_range.is_some() {
@@ -9742,6 +9850,17 @@ impl LspStore {
                 return Task::ready(Ok(None));
             };
 
+            let origin = match &completions.borrow()[completion_index].source {
+                CompletionSource::Lsp { origin, .. } => origin.clone(),
+                _ => None,
+            };
+            let committed_source = self.action_source(&buffer_handle, cx);
+            if origin
+                .as_ref()
+                .is_some_and(|input| !input.attached(self, server_id, &buffer_handle, cx))
+            {
+                return Task::ready(Ok(None));
+            }
             cx.spawn(async move |this, cx| {
                 Self::resolve_completion_local(
                     server.clone(),
@@ -9759,6 +9878,51 @@ impl LspStore {
                     .as_ref()
                     .and_then(|lsp_completion| lsp_completion.additional_text_edits.clone());
                 if let Some(edits) = additional_text_edits {
+                    if let Some(origin) = origin {
+                        let Some(committed_source) = committed_source else {
+                            return Ok(None);
+                        };
+                        let Some(current) = this.read_with(cx, |store, cx| {
+                            (origin.attached(store, server_id, &buffer_handle, cx)
+                                && store.action_source(&buffer_handle, cx).as_ref() == Some(&committed_source))
+                                .then(|| buffer_handle.read(cx).text_snapshot())
+                        })? else {
+                            return Ok(None);
+                        };
+                        let checked = cx.background_spawn({
+                            let origin = origin.clone();
+                            async move { origin.additional_edits(&current, &all_commit_ranges, edits) }
+                        }).await;
+                        let Some(checked) = checked else {
+                            log::warn!("Rejected invalid additional edits from completion provider {server_id}");
+                            return Ok(None);
+                        };
+                        if checked.is_empty() {
+                            return Ok(None);
+                        }
+                        let valid = this.read_with(cx, |store, cx| {
+                            store.check_generated_java_buffer(&buffer_handle, cx)?;
+                            anyhow::Ok(origin.attached(store, server_id, &buffer_handle, cx)
+                                && store.action_source(&buffer_handle, cx).as_ref() == Some(&committed_source))
+                        })??;
+                        if !valid {
+                            return Ok(None);
+                        }
+                        return buffer_handle.update(cx, |buffer, cx| {
+                            buffer.finalize_last_transaction();
+                            buffer.start_transaction();
+                            buffer.edit(checked, None, cx);
+                            if buffer.end_transaction(cx).is_none() {
+                                return Ok(None);
+                            }
+                            let transaction = buffer.finalize_last_transaction()
+                                .context("missing completion transaction")?.clone();
+                            if !push_to_history {
+                                buffer.forget_transaction(transaction.id);
+                            }
+                            Ok(Some(transaction))
+                        });
+                    }
                     let edits = this
                         .update(cx, |this, cx| {
                             this.as_local_mut().unwrap().edits_from_lsp(
@@ -10407,6 +10571,100 @@ impl LspStore {
         })
     }
 
+    fn request_documentation<R>(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        position: PointUtf16,
+        request: R,
+        conflicts: fn(&R::Response, &Buffer, PointUtf16) -> bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Vec<(LanguageServerId, R::Response)>>
+    where
+        R: LspCommand + Clone,
+        <R::LspRequest as lsp::request::Request>::Result: Send,
+        <R::LspRequest as lsp::request::Request>::Params: Send,
+    {
+        let Some(source) = self.action_source(buffer, cx) else {
+            return Task::ready(Vec::new());
+        };
+        let id = buffer.read(cx).remote_id();
+        let sessions = self.document_servers(id);
+        let query = self.request_multiple_lsp_locally(buffer, Some(position), request.clone(), cx);
+        let buffer = buffer.clone();
+        cx.spawn(async move |this, cx| {
+            let current =
+                |store: &Self, cx: &App| store.action_source(&buffer, cx).as_ref() == Some(&source);
+            let registered = |store: &Self, server: LanguageServerId| {
+                sessions
+                    .get(&server)
+                    .is_some_and(|instance| store.same_provider(server, instance))
+                    && store
+                        .language_server_ids_for_opened_buffer(id)
+                        .is_some_and(|ids| ids.contains(&server))
+            };
+            let mut replies = query.await;
+            let mut retry = HashSet::default();
+            let Ok(true) = this.read_with(cx, |store, cx| {
+                if !current(store, cx) {
+                    return false;
+                }
+                replies.retain(|(server, response)| {
+                    if !registered(store, *server) {
+                        return false;
+                    }
+                    if store
+                        .language_server_for_id(*server)
+                        .is_some_and(|active| active.name() == crate::java_runtime::JDTLS)
+                        && conflicts(response, buffer.read(cx), position)
+                    {
+                        retry.insert(*server);
+                        return false;
+                    }
+                    true
+                });
+                true
+            }) else {
+                return Vec::new();
+            };
+            if retry.is_empty() {
+                return replies;
+            }
+            // A JDT hover without a range can describe the previous working
+            // copy even after didChange. Only retry a contradictory declaration.
+            // Waiting is not evidence: revalidate the reply and the session.
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            let Ok(Some(query)) = this.update(cx, |store, cx| {
+                if !current(store, cx) {
+                    return None;
+                }
+                retry.retain(|id| registered(store, *id));
+                Some(store.request_filtered_lsp_locally(
+                    &buffer,
+                    Some(position),
+                    request,
+                    Some(&retry),
+                    cx,
+                ))
+            }) else {
+                return Vec::new();
+            };
+            let fresh = query.await;
+            this.read_with(cx, |store, cx| {
+                if !current(store, cx) {
+                    return Vec::new();
+                }
+                replies.retain(|(server, _)| registered(store, *server));
+                replies.extend(fresh.into_iter().filter(|(server, response)| {
+                    registered(store, *server) && !conflicts(response, buffer.read(cx), position)
+                }));
+                replies
+            })
+            .unwrap_or_default()
+        })
+    }
+
     pub fn signature_help<T: ToPointUtf16>(
         &mut self,
         buffer: &Entity<Buffer>,
@@ -10458,10 +10716,11 @@ impl LspStore {
                 Some(signatures)
             })
         } else {
-            let all_actions_task = self.request_multiple_lsp_locally(
+            let all_actions_task = self.request_documentation(
                 buffer,
-                Some(position),
+                position,
                 GetSignatureHelp { position },
+                |_, _, _| false,
                 cx,
             );
             cx.background_spawn(async move {
@@ -10531,10 +10790,11 @@ impl LspStore {
                 Some(deduplicate_hovers(hovers))
             })
         } else {
-            let all_actions_task = self.request_multiple_lsp_locally(
+            let all_actions_task = self.request_documentation(
                 buffer,
-                Some(position),
+                position,
                 GetHover { position },
+                java::conflicting_hover,
                 cx,
             );
             cx.background_spawn(async move {
@@ -15717,6 +15977,7 @@ impl LspStore {
                 lsp_completion,
                 lsp_defaults,
                 resolved,
+                ..
             } => {
                 let (old_insert_start, old_insert_end) = insert_range
                     .as_ref()
@@ -15780,6 +16041,7 @@ impl LspStore {
             source: match proto::completion::Source::try_from(completion.source).ok() {
                 Some(proto::completion::Source::Custom) => CompletionSource::Custom,
                 Some(proto::completion::Source::Lsp) => CompletionSource::Lsp {
+                    origin: None,
                     insert_range,
                     server_id: LanguageServerId::from_proto(completion.server_id),
                     lsp_completion: serde_json::from_slice(&completion.lsp_completion)?,

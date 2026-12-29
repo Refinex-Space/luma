@@ -5,6 +5,7 @@ use crate::{
 };
 use futures::channel::oneshot;
 use gpui::TestAppContext;
+use project::LspAction;
 use std::collections::VecDeque;
 
 struct ControlledActions {

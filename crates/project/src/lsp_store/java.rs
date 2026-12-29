@@ -250,6 +250,56 @@ async fn attachment_exists(fs: &dyn fs::Fs, sources: &Path, archive: &Path) -> b
     false
 }
 
+pub(super) fn conflicting_hover(
+    hover: &Option<crate::Hover>,
+    buffer: &Buffer,
+    position: text::PointUtf16,
+) -> bool {
+    let Some(hover) = hover.as_ref().filter(|hover| hover.range.is_none()) else {
+        return false;
+    };
+    let Some(crate::HoverBlock {
+        kind: crate::HoverBlockKind::Code { language },
+        text,
+    }) = hover.contents.first()
+    else {
+        return false;
+    };
+    if language != "java" || text.starts_with('@') || text.contains(['\n', '{', '=']) {
+        return false;
+    }
+    let snapshot = buffer.snapshot();
+    let (word, _) = snapshot.surrounding_word(position, None);
+    let identifier = snapshot.text_for_range(word).collect::<String>();
+    if identifier.is_empty()
+        || matches!(
+            identifier.as_str(),
+            "this" | "super" | "var" | "new" | "class"
+        )
+    {
+        return false;
+    }
+    let segment = |ch: char| ch != '_' && ch != '$' && !ch.is_alphanumeric();
+    if identifier.starts_with(char::is_numeric) || identifier.contains(segment) {
+        return false;
+    }
+    let header = text
+        .split_once('(')
+        .map_or(text.as_str(), |(header, _)| header);
+    if header.split(segment).any(|name| name == identifier) {
+        return false;
+    }
+    // A qualified type or a Java field/method header names its subject.
+    // Free-form descriptions and other hover encodings are not declarations.
+    header.split_whitespace().next_back().is_some_and(|last| {
+        !last.is_empty()
+            && (header.contains('.') || header.contains(' '))
+            && last
+                .split('.')
+                .all(|name| !name.is_empty() && !name.contains(segment))
+    })
+}
+
 impl LspStore {
     pub(super) fn observe_java_trust(cx: &mut Context<Self>) {
         if let Some(trust) = TrustedWorktrees::try_get_global(cx) {

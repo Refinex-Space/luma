@@ -9249,6 +9249,332 @@ async fn test_unregistering_dynamic_completion_preserves_static_capability(
 }
 
 #[gpui::test]
+async fn test_completion_explicit_edit_cannot_retarget_after_receiver_changes(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({"a.ts": "old.fo"}))
+        .await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(typescript_lang());
+    let mut servers = languages.register_fake_lsp(
+        "TypeScript",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                completion_provider: Some(lsp::CompletionOptions::default()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (buffer, _registration) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/a.ts"), cx)
+        })
+        .await
+        .expect("open document");
+    let server = servers.next().await.expect("connected server");
+    for (edit, expected) in [
+        (vec![(6..6, "r")], Some("for")),
+        (vec![(0..3, "new")], None),
+        (vec![(0..0, "r"), (6..6, "r")], None),
+        (vec![(6..6, ".another")], None),
+    ] {
+        buffer.update(cx, |buffer, cx| buffer.set_text("old.fo", cx));
+        cx.executor().run_until_parked();
+        let (release, pending) = oneshot::channel::<()>();
+        let mut pending = Some(pending);
+        server.set_request_handler::<lsp::request::Completion, _, _>(move |params, _| {
+            let pending = pending.take().expect("one request");
+            async move {
+                assert_eq!(
+                    params.text_document_position.position,
+                    lsp::Position::new(0, 6)
+                );
+                pending.await?;
+                Ok(Some(lsp::CompletionResponse::Array(vec![
+                    lsp::CompletionItem {
+                        label: "format".into(),
+                        text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit::new(
+                            lsp::Range::new(lsp::Position::new(0, 4), lsp::Position::new(0, 6)),
+                            "format".into(),
+                        ))),
+                        ..Default::default()
+                    },
+                ])))
+            }
+        });
+        let task = project.update(cx, |project, cx| {
+            project.completions(&buffer, 6, DEFAULT_COMPLETION_CONTEXT, cx)
+        });
+        cx.executor().run_until_parked();
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit(edit.clone(), None, cx);
+        });
+        release.send(()).expect("release completion");
+        let responses = task.await.expect("completion query");
+        assert_eq!(
+            completion_edit_texts(responses, &buffer, cx),
+            expected
+                .into_iter()
+                .map(|word| (word.to_owned(), None))
+                .collect::<Vec<_>>(),
+            "after {edit:?}",
+        );
+    }
+}
+
+#[gpui::test]
+async fn test_hover_and_signature_help_do_not_attach_to_another_overload(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({"a.ts": "print(1)"}))
+        .await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(typescript_lang());
+    let mut servers = languages.register_fake_lsp(
+        "TypeScript",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
+                signature_help_provider: Some(lsp::SignatureHelpOptions::default()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (buffer, _registration) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/a.ts"), cx)
+        })
+        .await
+        .expect("open document");
+    let server = servers.next().await.expect("connected server");
+    cx.executor().run_until_parked();
+    let (release, pending) = oneshot::channel::<()>();
+    let pending = pending.shared();
+    server.set_request_handler::<lsp::request::HoverRequest, _, _>({
+        let pending = pending.clone();
+        move |_, _| {
+            let pending = pending.clone();
+            async move {
+                pending.await?;
+                Ok(Some(lsp::Hover {
+                    contents: lsp::HoverContents::Scalar(lsp::MarkedString::String(
+                        "print(number)".into(),
+                    )),
+                    range: Some(lsp::Range::new(
+                        lsp::Position::new(0, 0),
+                        lsp::Position::new(0, 5),
+                    )),
+                }))
+            }
+        }
+    });
+    server.set_request_handler::<lsp::request::SignatureHelpRequest, _, _>(move |_, _| {
+        let pending = pending.clone();
+        async move {
+            pending.await?;
+            Ok(Some(serde_json::from_value(json!({
+                "signatures":[{"label":"print(number)"}],"activeSignature":0
+            }))?))
+        }
+    });
+    let (docs, signatures) = project.update(cx, |project, cx| {
+        (
+            project.hover(&buffer, 2usize, cx),
+            project
+                .lsp_store()
+                .update(cx, |store, cx| store.signature_help(&buffer, 6usize, cx)),
+        )
+    });
+    cx.executor().run_until_parked();
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(6..7, "'s'")], None, cx);
+    });
+    release.send(()).expect("release response");
+    let docs = docs.await.unwrap_or_default();
+    let signatures = signatures.await.unwrap_or_default();
+    assert_eq!((docs.len(), signatures.len()), (0, 0));
+}
+
+#[gpui::test]
+async fn test_hover_jdt_rechecks_a_rangeless_declaration_from_an_older_document(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({"Order.java": "class Order { Receipt data; }"}),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(Arc::new(Language::new(
+        LanguageConfig {
+            name: "Java".into(),
+            matcher: Arc::new(LanguageMatcher {
+                path_suffixes: vec!["java".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        None,
+    )));
+    let mut servers = languages.register_fake_lsp(
+        "Java",
+        FakeLspAdapter {
+            name: "jdtls",
+            capabilities: lsp::ServerCapabilities {
+                hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (buffer, _registration) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/Order.java"), cx)
+        })
+        .await
+        .expect("open document");
+    let server = servers.next().await.expect("connected server");
+    cx.executor().run_until_parked();
+    for (stale, edit, expected_requests, expected) in [
+        (0, false, 1, Some("shop.Receipt")),
+        (1, false, 2, Some("shop.Receipt")),
+        (2, false, 2, None),
+        (1, true, 1, None),
+    ] {
+        let count = Arc::new(atomic::AtomicUsize::new(0));
+        server.set_request_handler::<lsp::request::HoverRequest, _, _>({
+            let count = count.clone();
+            move |params, _| {
+                let index = count.fetch_add(1, atomic::Ordering::SeqCst);
+                async move {
+                    assert_eq!(
+                        params.text_document_position_params.position,
+                        lsp::Position::new(0, 20)
+                    );
+                    let name = if index < stale {
+                        "List<BigInteger> totals"
+                    } else {
+                        "shop.Receipt"
+                    };
+                    Ok(Some(serde_json::from_value(json!({"contents":[
+                        {"language":"java", "value":name},
+                        "Source: Order.java"
+                    ]}))?))
+                }
+            }
+        });
+        let response = project.update(cx, |project, cx| project.hover(&buffer, 20usize, cx));
+        cx.executor().run_until_parked();
+        if edit {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(14..21, "Invoice")], None, cx);
+            });
+        }
+        cx.executor().advance_clock(Duration::from_millis(200));
+        let hovers = response.await.unwrap_or_default();
+        assert_eq!(
+            hovers
+                .first()
+                .and_then(|hover| hover.contents.first())
+                .map(|block| block.text.as_str()),
+            expected,
+        );
+        assert_eq!(count.load(atomic::Ordering::SeqCst), expected_requests);
+    }
+
+    if let Some(path) = std::env::var_os("LUMA_JAVA_HOVER_CAPTURE") {
+        let directory = Path::new(&path);
+        let read = |name: &str| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(directory.join(name)).expect("JDT response"))
+                .expect("valid local JDT capture")
+        };
+        let capture = read("signature.json");
+        let probes = read("hover-probe.json");
+        assert_eq!(capture["fixtureHash"], probes["fixtureHash"]);
+        let mut checked = 0;
+        let mut retried = 0;
+        for record in capture["records"].as_array().expect("Java source records") {
+            for case in std::iter::once(record).chain(record.get("edited")) {
+                let text = case["text"].as_str().expect("source");
+                let binding = case["binding"].as_str().expect("javac binding");
+                let subject = binding.split('(').next().expect("declaration");
+                let position: lsp::Position =
+                    serde_json::from_value(case["hover"]["params"]["position"].clone())
+                        .expect("hover position");
+                let initial = case["hover"]["result"].clone();
+                let needs_retry = !initial["contents"][0]["value"]
+                    .as_str()
+                    .expect("Java header")
+                    .contains(subject);
+                let mut responses = vec![initial];
+                if needs_retry {
+                    let confirmed = probes["records"]
+                        .as_array()
+                        .expect("timed probes")
+                        .iter()
+                        .filter(|probe| probe["target"] == text)
+                        .flat_map(|probe| probe["queries"].as_array().expect("probe queries"))
+                        .find(|query| {
+                            query["requested"] == 50
+                                && query["params"]["position"]
+                                    == case["hover"]["params"]["position"]
+                        })
+                        .expect("same source, cursor and subsequent provider reply");
+                    responses.push(confirmed["result"].clone());
+                    retried += 1;
+                }
+                let mut responses = responses.into_iter();
+                server.set_request_handler::<lsp::request::HoverRequest, _, _>(move |params, _| {
+                    assert_eq!(params.text_document_position_params.position, position);
+                    let response = responses
+                        .next()
+                        .expect("only retry contradictory declarations");
+                    async move { Ok(Some(serde_json::from_value(response)?)) }
+                });
+                buffer.update(cx, |buffer, cx| buffer.set_text(text, cx));
+                cx.executor().run_until_parked();
+                let query = project.update(cx, |project, cx| {
+                    project.hover(&buffer, language::point_from_lsp(position).0, cx)
+                });
+                cx.executor().run_until_parked();
+                cx.executor().advance_clock(Duration::from_millis(200));
+                let results = query.await.expect("hover response");
+                let [response] = results.as_slice() else {
+                    panic!("missing unique documentation for {binding}");
+                };
+                assert!(
+                    response
+                        .contents
+                        .first()
+                        .is_some_and(|part| part.text.contains(subject))
+                );
+                assert!(
+                    response
+                        .contents
+                        .iter()
+                        .skip(1)
+                        .any(|part| !part.text.is_empty())
+                );
+                checked += 1;
+            }
+        }
+        eprintln!("JDT hover checked={checked} retried={retried}");
+        assert!(checked > 0 && retried > 0);
+    }
+}
+
+#[gpui::test]
 async fn test_completions_with_edit_ranges(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 

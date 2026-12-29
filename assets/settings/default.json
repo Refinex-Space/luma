@@ -427,10 +427,10 @@
   // of each entry in the completions menu.
   //
   // 1. Do not display item kinds:
-  //   "off" (default)
+  //   "off"
   // 2. Display a single-letter badge, colorized based on the active syntax theme:
-  //   "symbol"
-  "completion_menu_item_kind": "off",
+  //   "symbol" (default)
+  "completion_menu_item_kind": "symbol",
   // How to display diffs in the editor.
   //
   // Default: split

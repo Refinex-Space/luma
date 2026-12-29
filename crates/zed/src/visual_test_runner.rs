@@ -37,7 +37,9 @@
 //!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, compact, rust,
 //!   transfer, split-dark, split-light, symbols-dark, symbols-light, selection-dark,
 //!   selection-light, scope-dark, scope-light, structure-dark, structure-light,
-//!   navigation-dark or navigation-light directory.
+//!   navigation-dark, navigation-light, completion-dark or completion-light directory.
+//!     Completion previews read LUMA_JDT_COMPLETION_REPLAY (with signature and hover
+//!     responses for each example) and the grammar in LUMA_JAVA_TEST_GRAMMAR.
 //!     Use activity/{light,dark,compact} with the packaged Code Quality runtime to exercise analysis.
 //!     Use dense or scaled for narrow toolbars, long result titles and keyboard overflow.
 //!   LUMA_SEARCH_VISUAL - Capture native search interactions in a light, dark or compact directory.
@@ -91,6 +93,10 @@
 mod annotation_processing;
 
 #[cfg(target_os = "macos")]
+#[path = "visual_test_runner/completion.rs"]
+mod completion;
+
+#[cfg(target_os = "macos")]
 #[path = "visual_test_runner/git_workbench.rs"]
 mod git_workbench;
 
@@ -129,6 +135,7 @@ fn in_memory_workbench(output: &std::path::Path) -> bool {
         || symbol_scope::requested(output)
         || project_views::requested(output)
         || navigation::requested(output)
+        || completion::requested(output)
 }
 
 #[cfg(target_os = "macos")]
@@ -677,6 +684,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         }
         if navigation::requested(Path::new(&output)) {
             return navigation::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if completion::requested(Path::new(&output)) {
+            return completion::preview(Path::new(&output), app_state, &mut cx);
         }
         return run_tool_window_preview(&project_path, Path::new(&output), app_state, &mut cx);
     }

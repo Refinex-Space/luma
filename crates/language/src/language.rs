@@ -1599,6 +1599,16 @@ impl CodeLabelExt for CodeLabel {
         let runs = highlight_id
             .map(|highlight_id| vec![(0..label_length, highlight_id)])
             .unwrap_or_default();
+        let java = language.is_some_and(|language| language.name().as_ref() == "Java");
+        if java && let Some(text) = java_completion_label(item) {
+            // JDT searches the whole signature, but only the identifier is the
+            // fixed name column. The provider filter stays on CompletionSource.
+            return CodeLabel {
+                text,
+                runs,
+                filter_range: 0..label_length,
+            };
+        }
         let text = if let Some(detail) = item.detail.as_deref().filter(|detail| detail != label) {
             format!("{label} {detail}")
         } else if let Some(description) = item
@@ -1621,6 +1631,43 @@ impl CodeLabelExt for CodeLabel {
             runs,
             filter_range,
         }
+    }
+}
+
+fn java_completion_label(item: &lsp::CompletionItem) -> Option<String> {
+    let details = item.label_details.as_ref()?;
+    let label = &item.label;
+    let detail = item.detail.as_deref()?;
+    match item.kind? {
+        lsp::CompletionItemKind::METHOD | lsp::CompletionItemKind::CONSTRUCTOR => {
+            let parameters = details.detail.as_deref()?;
+            if !parameters.starts_with('(') || !parameters.ends_with(')') {
+                return None;
+            }
+            let (qualified, tail) = detail.split_once(parameters)?;
+            let (owner, name) = qualified.rsplit_once('.')?;
+            if name != label || owner.is_empty() {
+                return None;
+            }
+            let mut text = format!("{name}{parameters}{tail}");
+            let return_type = details
+                .description
+                .as_deref()
+                .map(|ty| ty.split_once('<').map_or(ty, |(generic, _)| generic));
+            if Some(owner) != return_type {
+                text.push_str("  ");
+                text.push_str(owner);
+            }
+            Some(text)
+        }
+        lsp::CompletionItemKind::CLASS
+        | lsp::CompletionItemKind::INTERFACE
+        | lsp::CompletionItemKind::ENUM => {
+            let package = details.description.as_deref()?;
+            (detail.rsplit_once('.') == Some((package, label.as_str())))
+                .then(|| format!("{label}  {package}"))
+        }
+        _ => None,
     }
 }
 
@@ -2346,6 +2393,71 @@ mod tests {
             format!("{error:#}"),
             r#"Error loading overrides.scm: language LanguageName("Rust") has overrides in config not in query: "string""#
         );
+    }
+
+    #[test]
+    fn java_completion_labels_preserve_the_filter_signature_and_owner() {
+        let java = Language::new(
+            LanguageConfig {
+                name: "Java".into(),
+                ..Default::default()
+            },
+            None,
+        );
+        for (kind, name, detail, parameters, description, expected) in [
+            (
+                lsp::CompletionItemKind::METHOD,
+                "valueOf",
+                "String.valueOf(long l) : String",
+                Some("(long l)"),
+                "String",
+                "valueOf(long l) : String",
+            ),
+            (
+                lsp::CompletionItemKind::METHOD,
+                "get",
+                "List.get(int index) : String",
+                Some("(int index)"),
+                "String",
+                "get(int index) : String  List",
+            ),
+            (
+                lsp::CompletionItemKind::METHOD,
+                "of",
+                "List.of(E e1, E e2) : List<E>",
+                Some("(E e1, E e2)"),
+                "List<E>",
+                "of(E e1, E e2) : List<E>",
+            ),
+            (
+                lsp::CompletionItemKind::CLASS,
+                "Date",
+                "java.util.Date",
+                None,
+                "java.util",
+                "Date  java.util",
+            ),
+        ] {
+            let item = lsp::CompletionItem {
+                kind: Some(kind),
+                label: name.into(),
+                // Captured JDT proposals include the entire signature in filterText.
+                filter_text: parameters.map(|args| format!("{name}{args} : {description}")),
+                detail: Some(detail.into()),
+                label_details: Some(lsp::CompletionItemLabelDetails {
+                    detail: parameters.map(str::to_owned),
+                    description: Some(description.into()),
+                }),
+                ..Default::default()
+            };
+            let label = CodeLabel::fallback_for_completion(&item, Some(&java));
+            assert_eq!(label.text, expected);
+            assert_eq!(label.filter_range, 0..name.len());
+            assert_eq!(
+                CodeLabel::fallback_for_completion(&item, None).text,
+                format!("{name} {detail}")
+            );
+        }
     }
 
     #[gpui::test]

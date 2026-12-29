@@ -652,6 +652,8 @@ pub struct Completion {
 #[derive(Debug, Clone)]
 pub enum CompletionSource {
     Lsp {
+        /// The document and provider that supplied a local list, shared across its items.
+        origin: Option<Arc<lsp_store::CompletionOrigin>>,
         /// The alternate `insert` range, if provided by the LSP server.
         insert_range: Option<Range<Anchor>>,
         /// The id of the language server that produced this completion.
@@ -722,29 +724,11 @@ impl CompletionSource {
                             default_commit_characters.cloned()
                     }
                     if completion_with_defaults.text_edit.is_none() {
-                        match default_edit_range {
-                            Some(lsp::CompletionListItemDefaultsEditRange::Range(range)) => {
-                                completion_with_defaults.text_edit =
-                                    Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
-                                        range: *range,
-                                        new_text: completion_with_defaults.label.clone(),
-                                    }))
-                            }
-                            Some(lsp::CompletionListItemDefaultsEditRange::InsertAndReplace {
-                                insert,
-                                replace,
-                            }) => {
-                                completion_with_defaults.text_edit =
-                                    Some(lsp::CompletionTextEdit::InsertAndReplace(
-                                        lsp::InsertReplaceEdit {
-                                            new_text: completion_with_defaults.label.clone(),
-                                            insert: *insert,
-                                            replace: *replace,
-                                        },
-                                    ))
-                            }
-                            None => {}
-                        }
+                        completion_with_defaults.text_edit =
+                            crate::lsp_command::completion_text_edit(
+                                &completion_with_defaults,
+                                Some(lsp_defaults),
+                            );
                     }
                     if completion_with_defaults.insert_text_format.is_none()
                         && default_insert_text_format.is_some()

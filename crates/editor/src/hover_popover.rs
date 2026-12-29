@@ -256,6 +256,14 @@ fn show_hover(
         .anchor_to_buffer_anchor(anchor)?;
     let buffer = editor.buffer.read(cx).buffer(buffer_position.buffer_id)?;
 
+    let documentation = editor.project().and_then(|project| {
+        project::lsp_store::DocumentationContext::capture(project, &buffer, cx)
+    });
+    let current = move |cx: &App| {
+        documentation
+            .as_ref()
+            .is_none_or(|request| request.current(cx))
+    };
     let language_registry = editor
         .project()
         .map(|project| project.read(cx).languages().clone());
@@ -303,8 +311,11 @@ fn show_hover(
                 total_delay
             };
 
-            let mut hover_request =
-                cx.update(|_, cx| provider.hover(&buffer, buffer_position, cx))?;
+            let mut hover_request = cx.update(|_, cx| {
+                current(cx)
+                    .then(|| provider.hover(&buffer, buffer_position, cx))
+                    .flatten()
+            })?;
             let debugger_request =
                 cx.update(|_, cx| provider.debugger_hover(&buffer, buffer_position, cx))?;
 
@@ -555,7 +566,8 @@ fn show_hover(
                 }
             }
 
-            for hover_result in hovers_response {
+            let display_hover = cx.update(|_, cx| current(cx))?;
+            for hover_result in hovers_response.into_iter().filter(|_| display_hover) {
                 let project::Hover {
                     contents: blocks,
                     range: hover_range,
@@ -654,6 +666,9 @@ fn show_hover(
 
             if let (Some(view_id), Some(request)) = (debugger_view, hover_request) {
                 let lsp_hovers = request.await.unwrap_or_default();
+                if !cx.update(|_, cx| current(cx))? {
+                    return Ok(());
+                }
                 let language = lsp_hovers.iter().find_map(|hover| hover.language.clone());
                 let blocks = lsp_hovers
                     .into_iter()

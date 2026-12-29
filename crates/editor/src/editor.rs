@@ -219,8 +219,8 @@ use persistence::EditorDb;
 use project::{
     BreakpointWithPosition, CodeAction, Completion, CompletionDisplayOptions, CompletionIntent,
     CompletionResponse, CompletionSource, DisableAiSettings, DocumentHighlight, InlayHint, InlayId,
-    InvalidationStrategy, Location, LocationLink, LspAction, PrepareRenameResponse, Project,
-    ProjectItem, ProjectPath, ProjectTransaction,
+    InvalidationStrategy, Location, LocationLink, PrepareRenameResponse, Project, ProjectItem,
+    ProjectPath, ProjectTransaction,
     bookmark_store::BookmarkStore,
     debugger::{
         breakpoint_store::{
@@ -2216,6 +2216,7 @@ impl Editor {
                     }
                     project::Event::LanguageServerRemoved(server) => {
                         editor.code_action_server_removed(*server, cx);
+                        editor.discard_stale_completions(cx);
                         editor.registered_buffers.clear();
                         editor.register_visible_buffers(cx);
                         editor.invalidate_semantic_tokens(None);
@@ -10528,6 +10529,7 @@ impl Editor {
                 self.refresh_runnables(None, window, cx);
             }
             multi_buffer::Event::LanguageChanged(buffer_id, is_fresh_language) => {
+                self.discard_stale_completions(cx);
                 self.invalidate_code_actions();
                 if !is_fresh_language {
                     self.registered_buffers.remove(&buffer_id);
@@ -10564,6 +10566,7 @@ impl Editor {
             multi_buffer::Event::DirtyChanged => cx.emit(EditorEvent::DirtyChanged),
             multi_buffer::Event::Saved => cx.emit(EditorEvent::Saved),
             multi_buffer::Event::FileHandleChanged(buffer_id) => {
+                self.discard_stale_completions(cx);
                 self.invalidate_code_actions();
                 if let Some(buffer) = self.buffer.read(cx).buffer(*buffer_id) {
                     jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
@@ -10573,11 +10576,13 @@ impl Editor {
                 cx.emit(EditorEvent::FileHandleChanged);
             }
             multi_buffer::Event::CapabilityChanged => {
+                self.discard_stale_completions(cx);
                 self.invalidate_code_actions();
                 cx.emit(EditorEvent::CapabilityChanged);
                 cx.notify();
             }
             multi_buffer::Event::Reloaded => {
+                self.discard_stale_completions(cx);
                 self.invalidate_code_actions();
                 cx.emit(EditorEvent::TitleChanged)
             }

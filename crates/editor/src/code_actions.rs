@@ -290,6 +290,7 @@ impl Editor {
             {
                 // Restoring trust cannot revive a proposal collected before revocation.
                 editor.invalidate_code_actions();
+                editor.discard_stale_completions(cx);
                 cx.notify();
             }
         }))
