@@ -46,7 +46,6 @@ ACP Docs	ACP 文档
 ACP Registry	ACP 注册表
 AI	AI
 AI generation is disabled	已禁用 AI 生成
-AI-native developer workbench	AI 原生开发工作台
 API Error	API 错误
 API Key	API 密钥
 API Key Configured	已配置 API 密钥
@@ -181,7 +180,6 @@ Agent Panel Font	智能体面板字体
 Agent Profiles	智能体配置
 Agent Review	智能体审阅
 Agent Servers	智能体服务器
-Agent Setup	配置智能体
 Agent Update Available	智能体有可用更新
 Agent Workspace Width	智能体工作台宽度
 Agent access can be requested again	已恢复智能体请求，后续操作将重新核验
@@ -355,9 +353,7 @@ Automatically close files that have been deleted.	自动关闭已删除的文件
 Automatically compact the agent's context when it grows too large, summarizing earlier messages to free up room in the model's context window.	智能体上下文过长时自动压缩，将较早的消息汇总为摘要，腾出模型上下文空间。
 Automatically download and install stable releases from GitHub in official Luma builds.	Luma 官方稳定版会自动从 GitHub 下载并安装更新。
 Automatically fetch the default branch's remote and the current branch's upstream remote.	自动从默认分支的远程仓库和当前分支的上游远程仓库获取更新。
-Automatically mark all new projects as trusted to unlock all Luma's features	自动将所有新项目标记为可信，启用 Luma 的全部功能
 Automatically open menus in the titlebar on hover.	鼠标悬停在标题栏菜单上时自动打开菜单。
-Automatically pull your settings from other editors	自动从其他编辑器导入设置
 Automatically show a signature help pop-up.	自动弹出签名帮助。
 Autoscroll On Clicks	点击时自动滚动
 Available context is added automatically.	可用的上下文会自动补充。
@@ -706,7 +702,6 @@ Columns	列
 Columns, comma separated	列名，用英文逗号分隔
 Combined	合并
 Comfortable	宽松
-Coming from Neovim? Use our first-class implementation of Vim Mode	习惯使用 Neovim？试试内置的 Vim 模式
 Command	命令
 Command Palette	命令面板
 Command Palette...	命令面板…
@@ -1934,7 +1929,6 @@ Failed to edit debug.json	无法编辑 debug.json
 Failed to grant mic access	无法授予麦克风权限
 Failed to grant write access	无法授予写入权限
 Failed to hang up	无法挂断通话
-Failed to import settings. See log for details	导入设置失败，详情请查看日志
 Failed to invite member	无法邀请成员
 Failed to join channel	加入频道失败
 Failed to join project	加入项目失败
@@ -2050,7 +2044,6 @@ Find in Results	在结果中查找
 Find in page	在页面中查找
 Find references	查找引用
 Finding files…	正在查找文件…
-Finish Setup	完成设置
 Finish the current transaction first	请先结束当前事务
 Finished running tools	工具运行完毕
 First Project Directory	首个项目目录
@@ -2338,7 +2331,6 @@ Implementations	实现
 Import	导入
 Import 1–100 rows with up to 64 columns	每次可导入 1 至 100 行，最多 64 列
 Import External Agent Threads	导入外部智能体会话
-Import Settings	导入设置
 Import Threads	导入会话
 Import Threads from External Agents	从外部智能体导入会话
 Import Threads from Other Channels	从其他渠道导入会话
@@ -2614,7 +2606,6 @@ Lower	小写
 Luma CLI	Luma 命令行工具
 Luma Releases	Luma 发行版
 Luma Repository	Luma 仓库
-Luma can only allow services like language servers, project settings, and MCP servers to run after you mark a new project as trusted.	只有将新项目标记为可信后，Luma 才会启用语言服务器、项目设置和 MCP 服务器等功能。
 Luma comes with basic Git support—more features are coming in the future.	Luma 已支持 Git 基本功能，后续将提供更多功能。
 Luma is running from a temporary location. Move it to Applications to finish installing it.	Luma 正在临时位置运行。移至“应用程序”以完成安装。
 Luma supports linking to a source line on GitHub and others.	Luma 支持链接到 GitHub 等平台上的源代码行。
@@ -3654,7 +3645,6 @@ Resumed Session	已恢复会话
 Retry	重试
 Retry Generation	重新生成
 Retrying. Next attempt in 1 second.	正在重试，1 秒后再次尝试。
-Return to Onboarding	返回初始设置
 Reveal Active File	定位当前文件
 Reveal If Open	定位到已打开的文件
 Reveal In Project Panel	在项目面板中显示
@@ -3902,7 +3892,6 @@ Select Theme...	选择主题…
 Select Toolchain Path	选择工具链路径
 Select a Debug Session	选择调试会话
 Select a Model	选择模型
-Select a base keymap...	选择基础键位方案…
 Select a base table	请选择实体表
 Select a branch…	选择分支…
 Select a column	请选择列
@@ -5011,7 +5000,6 @@ Web Search	网页搜索
 Web Search Failed	网络搜索失败
 Web search queries	网页搜索请求
 Welcome	欢迎
-Welcome back to Luma	欢迎回到 Luma
 Welcome to Luma	欢迎使用 Luma
 Welcome to Zed AI	欢迎使用 Zed AI
 Welcome to Zed Business	欢迎使用 Zed 企业版
@@ -8016,8 +8004,6 @@ Review empty or sensitive project memory before sharing.	项目记忆为空或�
 The draft or memory changed. Preview it again.	草稿或项目记忆已更改，请重新预览。
 This plan is unavailable. Its saved copy has been kept.	此计划暂不可用，已保留保存的副本。
 This removes the steps and your verification notes from this conversation.	这会删除本次会话中的计划步骤和验证笔记。
-Choose Codex, Claude Code, OpenCode or an ACP connection in the workbench.	在工作台选择 Codex、Claude Code、OpenCode 或 ACP 连接。
-Open Agent Workbench	打开智能体工作台
 Read-only history is unavailable in this project.	此项目无法读取旧版会话。
 Sign in here for IDE assistance. To chat with Codex, choose Codex in New Thread.	在此登录以使用 IDE 辅助功能。要与 Codex 对话，请在新建会话时选择 Codex。
 ChatGPT models for IDE assistance	用于 IDE 辅助功能的 ChatGPT 模型
@@ -8512,3 +8498,31 @@ Inspection stopped	已停止检查
 Inspection coverage is incomplete	检查未覆盖全部目标
 No issues in this inspection scope	本次检查范围内未发现问题
 Git status changed · rerun the inspection	Git 状态已变化，请重新检查
+New Project	新建项目
+New Project…	新建项目…
+Project location	项目位置
+Project folder	项目目录
+Creating…	正在创建…
+Opening…	正在打开…
+Enter a valid folder name.	请输入有效的文件夹名称。
+Choose an existing local folder.	请选择已有的本地文件夹。
+A file or folder with this name already exists.	同名文件或文件夹已存在。
+Cannot create the project folder here. Check permissions or choose another location.	无法在此创建项目目录。请检查权限或选择其他位置。
+Could not select a folder. Try again.	无法选择文件夹，请重试。
+The folder was created but could not be opened.	目录已创建，但无法打开。
+Search projects	搜索项目
+Loading recent projects…	正在加载最近的项目…
+Could not load recent projects.	无法加载最近的项目。
+Could not open the project.	无法打开项目。
+No matching projects	没有匹配的项目
+Project folder not found	找不到项目目录
+Cannot access project folder	无法访问项目目录
+Refresh recent projects	刷新最近的项目
+Create a new project or open an existing one.	新建项目或打开已有项目。
+Open a project	打开项目
+Appearance and behavior	外观与行为
+Project settings	项目设置
+Select Theme	选择主题
+Color theme	配色主题
+Open Recent	打开最近的项目
+The folder could not be verified. Select it again using File > Open.	无法确认目录归属，请通过“文件 > 打开”重新选择。

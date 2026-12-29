@@ -5,6 +5,7 @@ pub(crate) mod mac_only_instance;
 mod migrate;
 #[cfg(target_os = "macos")]
 pub(crate) mod move_to_applications;
+mod multibuffer_hint;
 mod open_listener;
 mod open_url_modal;
 mod quick_action_bar;
@@ -52,7 +53,7 @@ use language_tools::lsp_log_view::LspLogToolbarItemView;
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use migrate::{MigrationBanner, MigrationEvent, MigrationNotification, MigrationType};
 use migrator::migrate_keymap;
-use onboarding::multibuffer_hint::MultibufferHint;
+use multibuffer_hint::MultibufferHint;
 pub use open_listener::*;
 use outline_panel::OutlinePanel;
 use paths::{
@@ -429,6 +430,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
     })
     .detach();
 
+    multibuffer_hint::init(cx);
     init_cursor_hide_mode(cx);
     init_app_appearance(cx);
     init_reduce_motion(cx);
@@ -2489,7 +2491,7 @@ fn filter_disabled_bindings(mut bindings: Vec<KeyBinding>, cx: &App) -> Vec<KeyB
 ///
 /// For `EmptyTab` this opens an empty buffer. For `Launchpad` the window is left
 /// without any items so the pane falls back to displaying the Launchpad.
-fn initialize_new_window(
+pub(crate) fn initialize_new_window(
     workspace: &mut Workspace,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -6369,7 +6371,6 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             client::init(&app_state.client, cx);
             workspace::init(app_state.clone(), cx);
-            onboarding::init(cx);
             app_state
         })
     }
@@ -9409,10 +9410,288 @@ mod tests {
         });
     }
 
+    #[test]
+    fn welcome_actions_do_not_expose_retired_onboarding_or_imports() {
+        let names = gpui::generate_list_of_all_registered_actions()
+            .flat_map(|action| {
+                std::iter::once(action.name).chain(action.deprecated_aliases.iter().copied())
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        for retired in [
+            "zed::OpenOnboarding",
+            "zed::ToggleBaseKeymapSelector",
+            "zed::ImportVsCodeSettings",
+            "zed::ImportCursorSettings",
+            "onboarding::SignIn",
+            "onboarding::OpenAccount",
+            "onboarding::Finish",
+        ] {
+            assert!(!names.contains(retired), "{retired} remains callable");
+        }
+        for current in [
+            "zed::ShowWelcome",
+            "workspace::NewProject",
+            "workspace::Open",
+            "zed::OpenSettings",
+            "zed::OpenKeymap",
+            "search::SearchEverywhere",
+        ] {
+            assert!(names.contains(current), "{current} missing");
+        }
+    }
+
+    #[gpui::test]
+    async fn welcome_recent_open_does_not_replace_a_new_project_dialog(cx: &mut TestAppContext) {
+        let app = init_test(cx);
+        cx.update(load_default_keymap);
+        let root = PathBuf::from(path!("/work/Inventory"));
+        app.fs.as_fake().insert_tree(&root, json!({"src":{}})).await;
+        let project = open_test_workspace_paths(vec![root.clone()], app.clone(), cx).await;
+        flush_workspace_serialization(&project.window, cx).await;
+        project
+            .window
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("close");
+        drop(project);
+        cx.run_until_parked();
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.workspace.restore_on_startup =
+                    Some(workspace::RestoreOnStartupBehavior::Launchpad);
+            });
+        });
+        crate::restore_or_create_workspace(app.clone(), &mut cx.to_async())
+            .await
+            .expect("project home");
+        cx.run_until_parked();
+        let handle = cx.windows().into_iter().next().expect("home");
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_accessibility_activation();
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        let controls = window.update(|window, _| window.debug_a11y_tree_json().expect("projects"));
+        assert!(controls.contains("Inventory"));
+        window.update(|window, cx| {
+            window.dispatch_action(
+                Box::new(workspace::welcome::OpenRecentProject { index: 0 }),
+                cx,
+            );
+            window.dispatch_action(Box::new(workspace::welcome::NewProject), cx);
+        });
+        window.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        assert!(window.update(|window, _| {
+            window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains("NewProject"))
+        }));
+        assert_eq!(startup_windows(cx), vec![(Vec::new(), Vec::new())]);
+        window.simulate_keystrokes("escape");
+        window.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        });
+        window.simulate_input("inventory");
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        assert_eq!(startup_windows(cx), vec![(vec![root], Vec::new())]);
+    }
+
+    #[gpui::test]
+    async fn welcome_new_project_uses_the_chosen_parent_and_keeps_existing_files(
+        cx: &mut TestAppContext,
+    ) {
+        let app = init_test(cx);
+        cx.update(load_default_keymap);
+        let parent = PathBuf::from(path!("/work/Projects"));
+        let existing = parent.join("existing/notes.txt");
+        let fs = app.fs.as_fake();
+        fs.insert_tree(&parent, json!({"existing":{"notes.txt":"unchanged"}}))
+            .await;
+        let writes = fs.write_count_for_path(&existing);
+        crate::restore_or_create_workspace(app.clone(), &mut cx.to_async())
+            .await
+            .expect("open");
+        cx.run_until_parked();
+        let handle = cx.windows().into_iter().next().expect("home");
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_accessibility_activation();
+        let new = if cfg!(target_os = "macos") {
+            "cmd-n"
+        } else {
+            "ctrl-n"
+        };
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        let browse = |window: &mut VisualTestContext| {
+            window.simulate_keystrokes("tab tab enter");
+            assert!(window.did_prompt_for_paths(), "choose a project directory");
+        };
+        let pick = |window: &mut VisualTestContext| {
+            window.simulate_path_prompt_response(|options| {
+                assert!(options.directories && !options.files && !options.multiple);
+                Some(vec![parent.clone()])
+            });
+            window.run_until_parked();
+        };
+        window.simulate_keystrokes(new);
+        window.simulate_input("cancelled");
+        browse(&mut window);
+        window.simulate_keystrokes("escape");
+        pick(&mut window);
+        assert!(!fs.path_exists(&parent.join("cancelled")));
+        window.simulate_keystrokes(new);
+        window.simulate_input("existing");
+        browse(&mut window);
+        pick(&mut window);
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        let accessible =
+            window.update(|window, _| window.debug_a11y_tree_json().expect("new project"));
+        assert!(accessible.contains(ui::t("A file or folder with this name already exists.")));
+        assert_eq!(fs.write_count_for_path(&existing), writes);
+        assert_eq!(fs.load(&existing).await.expect("original"), "unchanged");
+        window.simulate_keystrokes(select_all);
+        window.simulate_input("Inventory 目录");
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        let created = parent.join("Inventory 目录");
+        assert!(fs.is_dir(&created).await);
+        assert_eq!(fs.write_count_for_path(&existing), writes);
+        assert_eq!(cx.windows().len(), 1);
+        let roots = handle
+            .downcast::<MultiWorkspace>()
+            .expect("workspace")
+            .read_with(cx, |multi, cx| {
+                multi
+                    .workspace()
+                    .read(cx)
+                    .root_paths(cx)
+                    .iter()
+                    .map(|path| path.to_path_buf())
+                    .collect::<Vec<_>>()
+            })
+            .expect("roots");
+        assert_eq!(roots, vec![created]);
+    }
+
+    #[gpui::test]
+    async fn welcome_keyboard_traversal_opens_user_settings(cx: &mut TestAppContext) {
+        let app = init_test(cx);
+        cx.update(settings_ui::init);
+        cx.update(load_default_keymap);
+        crate::restore_or_create_workspace(app, &mut cx.to_async())
+            .await
+            .expect("project home");
+        cx.run_until_parked();
+        let home = cx.windows().into_iter().next().expect("window");
+        let mut window = VisualTestContext::from_window(home, cx);
+        window.simulate_accessibility_activation();
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        let tree = |window: &mut VisualTestContext| {
+            window.update(|window, _| {
+                let data = window
+                    .debug_a11y_tree_json()
+                    .expect("welcome accessibility");
+                serde_json::from_str::<serde_json::Value>(&data).expect("welcome tree")
+            })
+        };
+        for label in [ui::t("Customize"), ui::t("Open Settings")] {
+            let count = tree(&mut window)["frame"]["tab_stop_count"]
+                .as_u64()
+                .expect("tab stops");
+            let reached = (0..=count).any(|_| {
+                window.simulate_keystrokes("tab");
+                window.run_until_parked();
+                let tree = tree(&mut window);
+                tree["gpui_focus"]
+                    .as_str()
+                    .is_some_and(|id| tree["nodes"][id]["aria"]["label"] == label)
+            });
+            assert!(reached, "cannot reach {label} using Tab");
+            window.simulate_keystrokes("enter");
+            window.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").expect("Enter"),
+            });
+            window.run_until_parked();
+        }
+        assert!(
+            cx.windows()
+                .into_iter()
+                .any(|handle| handle.downcast::<settings_ui::SettingsWindow>().is_some())
+        );
+        assert_eq!(cx.windows().len(), 2);
+    }
+
+    #[gpui::test]
+    async fn welcome_is_the_project_home_from_first_launch(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let database = cx.update(|cx| db::kvp::KeyValueStore::global(cx));
+        assert_eq!(database.read_kvp("first_open").expect("first launch"), None);
+        crate::restore_or_create_workspace(app_state, &mut cx.to_async())
+            .await
+            .expect("first window");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        let handle = cx
+            .windows()
+            .into_iter()
+            .next()
+            .expect("window")
+            .downcast::<MultiWorkspace>()
+            .expect("workspace");
+        let mut window = VisualTestContext::from_window(handle.into(), cx);
+        window.simulate_accessibility_activation();
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        let labels = window.update(|window, _| {
+            window
+                .debug_a11y_tree_json()
+                .expect("accessible project home")
+        });
+        assert!(labels.contains(ui::t("Open Project")));
+        assert!(labels.contains(ui::t("New Project")));
+        for retired in ["VS Code", "Cursor", "Zed", "Base Keymap", "Import Settings"] {
+            assert!(
+                !labels.contains(retired),
+                "retired onboarding entry {retired}"
+            );
+        }
+        for _ in 0..2 {
+            window.dispatch_action(workspace::welcome::ShowWelcome);
+            window.run_until_parked();
+        }
+        handle
+            .update(&mut window, |multi, _, cx| {
+                let workspace = multi.workspace().read(cx);
+                assert!(
+                    workspace
+                        .items_of_type::<workspace::welcome::WelcomePage>(cx)
+                        .count()
+                        <= 1
+                );
+                assert!(workspace.items_of_type::<Editor>(cx).next().is_none());
+            })
+            .expect("workspace");
+        assert_eq!(
+            database.read_kvp("first_open").expect("no setup write"),
+            None
+        );
+    }
+
+    // Exercise saved sessions from profiles which already completed the old setup.
     async fn init_startup_test(cx: &mut TestAppContext) -> Arc<AppState> {
         let app_state = init_test(cx);
         cx.update(|cx| db::kvp::KeyValueStore::global(cx))
-            .write_kvp(onboarding::FIRST_OPEN.to_owned(), "false".to_owned())
+            .write_kvp("first_open".to_owned(), "false".to_owned())
             .await
             .unwrap();
         app_state

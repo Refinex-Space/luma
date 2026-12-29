@@ -28,9 +28,7 @@ There are four types of features in vim mode that use Zed's core functionality, 
 
 ## Enabling and disabling vim mode
 
-When you first open Zed, you'll see a checkbox on the welcome screen that allows you to enable vim mode.
-
-If you missed this, you can toggle vim mode on or off anytime by opening the command palette and using the workspace command {#action workspace::ToggleVimMode}.
+Run {#action workspace::ToggleVimMode} from the [command palette](./command-palette.md) to turn Vim mode on or off.
 
 > **Note**: This command toggles the following
 > [`vim_mode` setting](./reference/all-settings.md#vim) in your user settings:

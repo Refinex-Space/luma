@@ -144,7 +144,8 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             name: menu_title("File").into(),
             disabled: false,
             items: vec![
-                MenuItem::action(ui::t("New"), workspace::NewFile),
+                MenuItem::action(ui::t("New Project…"), workspace::welcome::NewProject),
+                MenuItem::action(ui::t("New File"), workspace::NewFile),
                 MenuItem::action(ui::t("New Window"), workspace::NewWindow),
                 MenuItem::separator(),
                 #[cfg(not(target_os = "macos"))]
@@ -407,7 +408,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 ),
                 MenuItem::action(ui::t("View Telemetry"), zed_actions::OpenTelemetryLog),
                 MenuItem::action(ui::t("View Dependency Licenses"), zed_actions::OpenLicenses),
-                MenuItem::action(ui::t("Show Welcome"), onboarding::ShowWelcome),
+                MenuItem::action(ui::t("Show Welcome"), workspace::welcome::ShowWelcome),
                 MenuItem::separator(),
                 MenuItem::action(
                     ui::t("File Bug Report..."),

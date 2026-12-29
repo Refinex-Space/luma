@@ -41,6 +41,7 @@
 //!     Completion previews read LUMA_JDT_COMPLETION_REPLAY (with signature and hover
 //!     responses for each example) and the grammar in LUMA_JAVA_TEST_GRAMMAR.
 //!     Use activity/{light,dark,compact} with the packaged Code Quality runtime to exercise analysis.
+//!     Use {en,zh-CN}/welcome-{light,dark} for the project home and first-launch controls.
 //!     Use {en,zh-CN}/inspection-{light,dark} for offline inspection scopes and quick fixes.
 //!     Use dense or scaled for narrow toolbars, long result titles and keyboard overflow.
 //!   LUMA_SEARCH_VISUAL - Capture native search interactions in a light, dark or compact directory.
@@ -106,6 +107,10 @@ mod git_workbench;
 mod inspection_scope;
 
 #[cfg(target_os = "macos")]
+#[path = "visual_test_runner/welcome.rs"]
+mod welcome;
+
+#[cfg(target_os = "macos")]
 #[path = "visual_test_runner/navigation.rs"]
 mod navigation;
 
@@ -135,7 +140,8 @@ mod symbol_status;
 
 #[cfg(target_os = "macos")]
 fn in_memory_workbench(output: &std::path::Path) -> bool {
-    symbol_status::requested(output)
+    welcome::requested(output)
+        || symbol_status::requested(output)
         || symbol_selection::requested(output)
         || symbol_scope::requested(output)
         || project_views::requested(output)
@@ -375,7 +381,7 @@ fn main() {
         }
         let inspections = inspection_scope::requested(Path::new(&output));
         ui::i18n::init(
-            if inspections
+            if (inspections || welcome::requested(Path::new(&output)))
                 && Path::new(&output)
                     .parent()
                     .is_some_and(|path| path.ends_with("en"))
@@ -682,6 +688,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     if let Some(output) = std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL") {
         if Path::new(&output).ends_with("transfer") {
             return window_transfer::preview(&project_path, Path::new(&output), app_state, &mut cx);
+        }
+        if welcome::requested(Path::new(&output)) {
+            return welcome::preview(Path::new(&output), app_state, &mut cx);
         }
         if split_dock::requested(Path::new(&output)) {
             return split_dock::preview(&project_path, Path::new(&output), app_state, &mut cx);

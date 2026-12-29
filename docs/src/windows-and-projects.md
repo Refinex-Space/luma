@@ -1,72 +1,66 @@
 ---
 title: Windows & Projects
-description: "How Zed handles multiple projects in windows, including the threads sidebar and options for opening in new windows."
+description: Open, create, and switch projects in Luma. Choose which projects share a window and which folders belong to the same project.
 ---
 
 # Windows & Projects
 
-Zed lets you work on multiple projects in a single window. Projects appear in the threads sidebar on the left, and you can switch between them while keeping your context intact.
-
-Select **Agentic** in the title bar to give the current conversation the main work area. Switch projects and threads on the left. Open **Files** at the top right to browse the active project next to its editor. To return to your editor layout, select **Classic**. [Learn how to review changes alongside a conversation](./ai/parallel-agents.md#agentic-workspace).
-
-Choose **Add Project** above the project list. Pick a recent project or open a local or remote folder. Select a project name to switch to its last active workspace, or select its folder icon to fold the group without switching projects. With a project header selected, press `Enter` to switch or use the left and right arrow keys to collapse and expand.
+Choose **Help → Show Welcome** and select **Projects** to open or create a project. To keep two projects visible side by side, [open a separate window](#opening-in-a-new-window).
 
 ## How Projects Open
 
-By default, when you open a folder in Zed, it opens as a new project in your current window's threads sidebar rather than creating a new window. This keeps related work together and preserves your agent threads and layout.
+| Task                             | Where to start                                                                                                                             |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Create an empty local folder     | **New Project** on the welcome page or **File → New Project…**. [Choose a name and location](./getting-started.md#create-a-local-project). |
+| Open an existing folder          | **Open Project** on the welcome page, shortened to **Open** above recent projects. You can also drag the folder into Luma.                 |
+| Open a Git repository from a URL | **Clone Repository** on the welcome page.                                                                                                  |
+| Reopen a project                 | Select a recent project on the welcome page or choose **File → Open Recent…**.                                                             |
+| Open a remote folder             | **File → Open Remote…**                                                                                                                    |
 
-| Action             | Result                                    |
-| ------------------ | ----------------------------------------- |
-| File > Open        | Opens in current window (threads sidebar) |
-| File > Open Recent | Opens in current window (threads sidebar) |
-| Drag folder to Zed | Opens in current window (threads sidebar) |
-| `zed ~/project`    | Opens in current window (threads sidebar) |
+A recent local project can contain several folders. If a folder is missing or inaccessible, check each path and restore access before reopening the project. Choose **Refresh recent projects** to check again. If you moved the project, use **Open** to select its new location.
+
+Luma opens projects in the current window by default. When you create a project or reopen a recent local project from the welcome page, Luma can reuse an empty window with no unsaved edits even if you prefer new windows.
 
 ## Working with Multiple Projects
 
-When you have multiple projects open:
+Each project has its own file tree, Git state, search scope, tabs, and panel layout. The [Threads Sidebar](./ai/parallel-agents.md#threads-sidebar) groups conversations by project.
 
-- Click a project header to collapse or expand its threads; Cmd+click (macOS) or Ctrl+click (Linux/Windows) to switch to that project
-- Each project has its own file tree, git state, and search scope
-- Agent threads are tied to their project context
-- Your workspace layout (splits, tabs) is preserved per project
+Choose **Layout → Agentic** in the title bar to see the projects and threads on the left. Select **Add Project** to choose a recent project or open a local or remote folder. Select a project name to return to its last active workspace. Select the folder icon to collapse or expand its threads.
 
-Think of projects in the threads sidebar like browser tabs, but for repositories.
+With a project header selected, press `Enter` to switch or use the left and right arrow keys to collapse and expand.
+
+Choose **Files** to browse the active project alongside your [conversation](./ai/parallel-agents.md#agentic-workspace). Choose **Layout → Classic** to return to the editor layout.
 
 ## Opening in a New Window
 
-Sometimes you want a completely separate window. Here's how:
-
 ### From Open Recent
 
-When using File > Open Recent ({#kb projects::OpenRecent}):
-
-- **Enter** or **click** opens in the current window (threads sidebar)
-- **Cmd+Enter** or **Cmd+click** (macOS) / **Ctrl+Enter** or **Ctrl+click** (Linux/Windows) opens in a new window
+Choose **File → Open Recent…** ({#kb projects::OpenRecent}). For a project that is not already open, press `Enter` to use your [opening preference](#via-settings). To open it in a different window, use the window button on the row. Its tooltip tells you which window Luma will use.
 
 ### From the CLI
 
-Use the `-n` flag to force a new window:
+If the Luma CLI is on your path, use `-n` for a new window.
 
 ```sh
-zed -n ~/projects/other-project
+luma -n ~/projects/other-project
 ```
 
-Other CLI options for controlling window behavior:
+| Flag               | Behavior                                                |
+| ------------------ | ------------------------------------------------------- |
+| `-n`, `--new`      | Open in a new window, even if the path is already open. |
+| `-e`, `--existing` | Open in an existing Luma window when available.         |
+| `-a`, `--add`      | Add paths to an existing project.                       |
+| `-r`, `--reuse`    | Replace the active project in an existing window.       |
 
-| Flag            | Behavior                                           |
-| --------------- | -------------------------------------------------- |
-| `-n`, `--new`   | Always open in a new window                        |
-| `-a`, `--add`   | Add to the current window's threads sidebar        |
-| `-r`, `--reuse` | Replace the current project in the existing window |
-
-See [CLI Reference](./reference/cli.md) for full details.
+An explicit opening flag overrides the CLI preference. The [CLI Reference](./reference/cli.md) uses the upstream command name `zed`. Use `luma` with the Luma CLI.
 
 ### Via Settings
 
-You can change the default behavior by setting `cli_default_open_behavior`, which controls CLI opens, and `default_open_behavior`, which controls UI project opens and external open requests, such as macOS Finder's `Open With > Zed`.
+Open the Settings Editor with {#kb zed::OpenSettings}. Search for **Default Open Behavior** (`default_open_behavior`) for the editor and external open requests. **CLI Default Open Behavior** (`cli_default_open_behavior`) controls terminal commands.
 
-To use separate windows, open the Settings Editor and search for `CLI Default Open Behavior` or `Default Open Behavior`, setting either or both to `new_window`. Or add this to your settings.json:
+Both settings default to `existing_window`. Choose `new_window` to open folders in separate windows. A request from another app or the CLI can still open a file in an existing project when it belongs to that project.
+
+To set both preferences in your [personal settings](./getting-started.md#personal-and-project-settings), use the following values.
 
 ```json [settings]
 {
@@ -75,25 +69,15 @@ To use separate windows, open the Settings Editor and search for `CLI Default Op
 }
 ```
 
-Both settings accept the same values:
-
-- `existing_window` (default): Open folders in the current window's threads sidebar. Files outside any open project can also open in an existing window.
-- `new_window`: Prefer a new window. For external or CLI file opens, a non-ignored file inside an already-open project opens in that project's window while an unrelated file opens in a new window.
-
-It's worth noting that explicit flags provided to the CLI will override the CLI setting. In particular, `-n` forces a new window even when a path matches an open project. See [CLI Reference](./reference/cli.md) for the available flags.
-
 ## Adding Folders to a Project
 
-If you want to add a folder to your current project (not as a separate project in the threads sidebar), you have several options:
+To add another root to the current project’s file tree, use any of these actions.
 
-- **File menu**: File > Add Folder to Project
-- **[Project panel](./project-panel.md)**: Right-click in the project panel and choose "Add Folders to Project"
-- **Open Recent**: Select a recent project and click the "Add Folder to this Project" button
-
-This adds the folder as an additional root in your current project's file tree, similar to VS Code's multi-root workspaces.
+- Choose **File → Add Folder to Project…**.
+- Right-click a root folder in the [Project Panel](./project-panel.md) and choose **Add Folders to Project…**.
+- In **Open Recent**, hover over a local entry and choose **Add Folder to this Project**.
 
 ## See Also
 
-- [Threads Sidebar](./ai/parallel-agents.md#threads-sidebar): Managing threads across projects
-- [Getting Started](./getting-started.md): Essential commands and setup
-- [VS Code Migration](./migrate/vs-code.md): How Zed's project model differs from VS Code
+- [Manage threads across projects](./ai/parallel-agents.md#threads-sidebar)
+- [Get started with Luma](./getting-started.md)

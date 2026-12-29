@@ -241,8 +241,6 @@ impl WindowTitleContext {
             "remoteHost" => self.remote_host.as_deref(),
             "appName" => Some(self.app_name),
             "branch" => self.branch.as_deref(),
-            // Unknown placeholders collapse like missing values so imported and
-            // native templates follow the same rendering rules.
             _ => None,
         }
     }
@@ -252,8 +250,6 @@ fn parse_window_title_format(template: &str) -> Vec<WindowTitleTemplatePart<'_>>
     let mut parts = Vec::new();
     let mut start = 0;
 
-    // Keep this placeholder scan in sync with the importer in
-    // settings/src/vscode_import.rs.
     while let Some(offset) = template[start..].find("${") {
         let variable_start = start + offset;
         if variable_start > start {
@@ -1080,6 +1076,7 @@ pub fn prompt_for_open_path_and_open(
 pub fn init(app_state: Arc<AppState>, cx: &mut App) {
     component::init();
     theme_preview::init(cx);
+    welcome::init(cx);
     toast_layer::init(cx);
     history_manager::init(app_state.fs.clone(), cx);
 

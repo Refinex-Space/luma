@@ -1,193 +1,109 @@
 ---
-title: How to Migrate from RustRover to Zed
-description: "Guide for migrating from RustRover to Zed, including settings and keybindings."
+title: Moving from RustRover to Luma
+description: Open a Cargo project in Luma and configure rust-analyzer, tasks, and tests.
 ---
 
-# How to Migrate from RustRover to Zed
+# Moving from RustRover to Luma
 
-This guide covers keybindings, settings, and the differences you'll encounter as a Rust developer switching from RustRover.
-
-## Install Zed
-
-Zed is available on macOS, Windows, and Linux.
-
-For macOS, you can download it from zed.dev/download, or install via Homebrew:
-
-```sh
-brew install --cask zed
-```
-
-For Windows, download the installer from zed.dev/download, or install via winget:
-
-```sh
-winget install Zed.Zed
-```
-
-For most Linux users, the easiest way to install Zed is through our installation script:
-
-```sh
-curl -f https://zed.dev/install.sh | sh
-```
-
-After installation, you can launch Zed from your Applications folder (macOS), Start menu (Windows), or directly from the terminal using:
-`zed .`
-This opens the current directory in Zed.
-
-## Set Up the JetBrains Keymap
-
-If you're coming from RustRover, the fastest way to feel at home is to use the JetBrains keymap. During onboarding, you can select it as your base keymap. If you missed that step, you can change it anytime:
-
-1. Open Settings with `Cmd+,` (macOS) or `Ctrl+,` (Linux/Windows)
-2. Search for `Base Keymap`
-3. Select `JetBrains`
-
-This maps familiar shortcuts like `Shift Shift` for Search Everywhere, `Cmd+O` for Go to Class, and `Cmd+Shift+A` for Find Action.
-
-In editors, the JetBrains keymap also makes `Alt+Left` / `Alt+Right` and `Shift+Alt+Left` / `Shift+Alt+Right` move and select by subword, so identifiers like `camelCase` and `snake_case` behave like RustRover's CamelHumps navigation.
-
-## Set Up Editor Preferences
-
-You can configure most settings in the Settings Editor ({#kb zed::OpenSettings}). For advanced settings, run {#action zed::OpenSettingsFile} from the Command Palette to edit your settings file directly.
-
-Settings RustRover users typically configure first:
-
-| Zed Setting             | What it does                                                                    |
-| ----------------------- | ------------------------------------------------------------------------------- |
-| `format_on_save`        | Auto-format when saving. Set to `"on"` to enable (uses rustfmt by default).     |
-| `soft_wrap`             | Wrap long lines. Options: `"none"`, `"editor_width"`, `"preferred_line_length"` |
-| `preferred_line_length` | Column width for wrapping and rulers. Rust convention is 100.                   |
-| `inlay_hints`           | Show type hints, parameter names, and chaining hints inline.                    |
-| `relative_line_numbers` | Useful if you're coming from IdeaVim.                                           |
-
-Zed also supports per-project settings. Create a `.zed/settings.json` file in your project root to override global settings for that project.
-
-> **Tip:** If you're joining an existing project, check `format_on_save` before making your first commit. Otherwise you might accidentally reformat an entire file when you only meant to change one line.
+[Install Luma](../installation.md#releases-and-updates) and start the desktop app. If Luma restores a previous project, choose **Help → Show Welcome** to return to the [welcome page](../getting-started.md#welcome-page).
 
 ## Open or Create a Project
 
-After setup, press `Cmd+Shift+O` (with JetBrains keymap) to open a folder. This becomes your workspace in Zed.
+Under **Projects**, choose **Open Project** or press {#kb workspace::Open}. The button reads **Open** above the recent projects list.
 
-To start a new project, use Cargo from the terminal:
+Open the folder containing `Cargo.toml`. For a Cargo workspace, open the root manifest's folder to work across member crates.
+
+For a new local folder, choose **Projects → New Project**, enter a **Name**, select its parent in **Location**, and choose **Create**. Run `cargo init` in the empty folder to initialize a binary crate, or `cargo init --lib` for a library.
+
+You can also create the crate with Cargo first. If the Luma CLI is on your path, open the resulting folder from the terminal.
 
 ```sh
 cargo new my_project
 cd my_project
-zed .
+luma .
 ```
 
-Or for a library:
+For a library, use `cargo new --lib my_library`, then open `my_library` in Luma.
 
-```sh
-cargo new --lib my_library
-```
+If Luma cannot create or open the folder, follow the [recovery steps](../getting-started.md#create-a-local-project).
 
-You can also launch Zed from the terminal inside any existing Cargo project with:
-`zed .`
+Use {#kb file_finder::Toggle} to find a file, {#kb project_symbols::Toggle} to find a symbol, and {#kb search::SearchEverywhere} to search across files, symbols, and actions. Press {#kb project_panel::ToggleFocus} to browse the file tree.
 
-Once inside a project:
+## Set Up Editor Preferences
 
-- Use `Cmd+Shift+O` or `Cmd+E` to jump between files quickly (like RustRover's "Recent Files")
-- Use `Cmd+Shift+A` or `Shift Shift` to open the Command Palette (like RustRover's "Search Everywhere")
-- Use `Cmd+O` to search for symbols (like RustRover's "Go to Symbol")
+On the welcome page, choose **Customize → Open Settings** or press {#kb zed::OpenSettings}. To change settings for one project, open the project and choose **File → Project Settings…**.
 
-Open buffers appear as tabs across the top. The Project Panel shows your file tree and Git status. Toggle it with `Cmd+1` (just like RustRover's Project tool window).
+| Luma setting            | What it does                                                                |
+| ----------------------- | --------------------------------------------------------------------------- |
+| `format_on_save`        | Auto-format when saving. Set to `"on"` to enable (uses rustfmt by default). |
+| `soft_wrap`             | Wrap long lines. Choose `"none"`, `"editor_width"`, or `"bounded"`.         |
+| `preferred_line_length` | Column width for wrapping and rulers. Rust convention is 100.               |
+| `inlay_hints`           | Show type hints, parameter names, and chaining hints inline.                |
+| `relative_line_numbers` | Useful if you're coming from IdeaVim.                                       |
+
+Run {#action zed::OpenSettingsFile} to edit your personal `settings.json`. Run {#action zed::OpenProjectSettingsFile} to edit `.zed/settings.json` in the project root. See [personal and project settings](../getting-started.md#personal-and-project-settings) for platform paths.
+
+Check `format_on_save` before editing an existing project to avoid reformatting an entire file when you change one line.
 
 ## Differences in Keybindings
 
-If you chose the JetBrains keymap during onboarding, most of your shortcuts should already feel familiar. Here's a quick reference for how Zed compares to RustRover.
+Open the [Keymap Editor](../key-bindings.md#keymap-editor) with {#kb zed::OpenKeymap} to find or change a shortcut. You can also search for an action in the command palette with {#kb command_palette::Toggle}.
 
-### Common Shared Keybindings
+| Task                              | Luma shortcut                    |
+| --------------------------------- | -------------------------------- |
+| Show recent files                 | {#kb search::SearchEverywhere}   |
+| Show the current file's structure | {#kb outline::Toggle}            |
+| Go to definition                  | {#kb editor::GoToDefinition}     |
+| Find usages                       | {#kb editor::FindAllReferences}  |
+| Go to the next diagnostic         | {#kb editor::GoToDiagnostic}     |
+| Run a task                        | {#kb task::Spawn}                |
+| Start debugging                   | {#kb debugger::Start}            |
+| Stop debugging                    | {#kb debugger::Stop}             |
+| Toggle the right dock             | {#kb workspace::ToggleRightDock} |
+| Split the pane to the right       | {#kb pane::SplitRight}           |
 
-| Action                        | Shortcut                   |
-| ----------------------------- | -------------------------- |
-| Search Everywhere             | `Shift Shift`              |
-| Find Action / Command Palette | `Cmd + Shift + A`          |
-| Go to File                    | `Cmd + Shift + O`          |
-| Go to Symbol                  | `Cmd + O`                  |
-| Recent Files                  | `Cmd + E`                  |
-| Go to Definition              | `Cmd + B`                  |
-| Find Usages                   | `Alt + F7`                 |
-| Rename Symbol                 | `Shift + F6`               |
-| Reformat Code                 | `Cmd + Alt + L`            |
-| Toggle Project Panel          | `Cmd + 1`                  |
-| Toggle Terminal               | `Alt + F12`                |
-| Duplicate Line                | `Cmd + D`                  |
-| Delete Line                   | `Cmd + Backspace`          |
-| Move Line Up/Down             | `Shift + Alt + Up/Down`    |
-| Expand/Shrink Selection       | `Alt + Up/Down`            |
-| Move by subword               | `Alt + Left/Right`         |
-| Select by subword             | `Shift + Alt + Left/Right` |
-| Comment Line                  | `Cmd + /`                  |
-| Go Back / Forward             | `Cmd + [` / `Cmd + ]`      |
-| Toggle Breakpoint             | `Ctrl + F8`                |
-
-### Different Keybindings (RustRover → Zed)
-
-| Action                 | RustRover   | Zed (JetBrains keymap)   |
-| ---------------------- | ----------- | ------------------------ |
-| File Structure         | `Cmd + F12` | `Cmd + F12` (outline)    |
-| Navigate to Next Error | `F2`        | `F2`                     |
-| Run                    | `Ctrl + R`  | `Ctrl + Alt + R` (tasks) |
-| Debug                  | `Ctrl + D`  | `Alt + Shift + F9`       |
-| Stop                   | `Cmd + F2`  | `Ctrl + F2`              |
-| Expand Macro           | `Alt+Enter` | `Cmd + Shift + M`        |
-
-### Unique to Zed
-
-| Action            | Shortcut                   | Notes                          |
-| ----------------- | -------------------------- | ------------------------------ |
-| Toggle Right Dock | `Cmd + R`                  | Agent panel, notifications     |
-| Split Panes       | `Cmd + K`, then arrow keys | Create splits in any direction |
-
-### How to Customize Keybindings
-
-- Open the Command Palette (`Cmd+Shift+A` or `Shift Shift`)
-- Run {#action zed::OpenKeymap}
-
-This opens a list of all available bindings. You can override individual shortcuts or remove conflicts.
-
-Zed also supports key sequences (multi-key shortcuts).
+For more shortcuts, see [editing](../key-bindings.md#editing-shortcuts), [subword navigation](../key-bindings.md#subword-navigation), and [finding files and symbols](../finding-navigating.md#quick-reference).
 
 ## Differences in User Interfaces
 
 ### Different Analysis Engines
 
-RustRover uses its own proprietary code analysis engine for Rust intelligence. Zed uses rust-analyzer via the Language Server Protocol (LSP).
+RustRover uses its own proprietary code analysis engine for Rust intelligence. Luma uses rust-analyzer via the Language Server Protocol (LSP).
 
 What this means for you:
 
-- **Completions, go-to-definition, find usages, type inference** — All available in Zed via rust-analyzer
-- **Macro expansion** — Available in both (use `Cmd+Shift+M` in Zed)
+- **Completions, go-to-definition, find usages, type inference** — All available in Luma via rust-analyzer
+- **Macro expansion** — Run {#action editor::ExpandMacroRecursively} from the command palette
 - **Inlay hints** — Both support type hints, parameter hints, and chaining hints
 
 Where you might notice differences:
 
 - Some refactorings available in RustRover may not have rust-analyzer equivalents
-- RustRover-specific inspections (beyond Clippy) won't exist in Zed
-- rust-analyzer is configured via JSON in Zed, not through a GUI
+- RustRover-specific inspections (beyond Clippy) won't exist in Luma
+- rust-analyzer is configured via JSON in Luma, not through a GUI
 
 **How to adapt:**
 
-- Use `Alt+Enter` for available code actions—rust-analyzer provides many
+- Use {#kb editor::ToggleCodeActions} for available code actions—rust-analyzer provides many
 - Configure rust-analyzer settings in `.zed/settings.json` for project-specific needs
 - Run `cargo clippy` for linting (it integrates with rust-analyzer diagnostics)
 
 ### Project Configuration
 
-Both editors store per-project configuration in a hidden folder. RustRover uses `.idea` (with XML files), Zed uses `.zed` (with JSON files).
+Both editors store per-project configuration in a hidden folder. RustRover uses `.idea` (with XML files), Luma uses `.zed` (with JSON files).
 
-**Run configurations don't transfer.** RustRover stores run/debug configurations in `.idea`. These have no automatic migration path. You'll recreate them as Zed [tasks](../tasks.md) in `.zed/tasks.json` and debug configurations in `.zed/debug.json`.
+**Run configurations don't transfer.** RustRover stores run/debug configurations in `.idea`. These have no automatic migration path. You'll recreate them as Luma [tasks](../tasks.md) in `.zed/tasks.json` and debug configurations in `.zed/debug.json`.
 
-**No Cargo tool window.** RustRover provides a visual tree of your workspace members, targets, features, and dependencies. Zed doesn't have this. You work with `Cargo.toml` and the Cargo CLI directly.
+**No Cargo tool window.** RustRover provides a visual tree of your workspace members, targets, features, and dependencies. Luma doesn't have this. You work with `Cargo.toml` and the Cargo CLI directly.
 
-**Toolchain management is external.** RustRover lets you select and switch toolchains in its settings UI. In Zed, you manage toolchains through `rustup`.
+**Toolchain management is external.** RustRover lets you select and switch toolchains in its settings UI. In Luma, you manage toolchains through `rustup`.
 
-**Configuration is opt-in.** RustRover auto-generates `.idea` when you open a project. Zed doesn't generate anything. You create `.zed/settings.json`, `tasks.json`, and `debug.json` as needed.
+**Project files are optional.** Create `.zed/settings.json`, `.zed/tasks.json`, and `.zed/debug.json` as needed.
 
 **How to adapt:**
 
 - Create a `.zed/settings.json` in your project root for project-specific settings
-- Define common commands in `tasks.json` (open via Command Palette: {#action zed::OpenTasks}):
+- Run {#action zed::OpenProjectTasks} to edit `.zed/tasks.json`. For example, you can define these Cargo tasks.
 
 ```json
 [
@@ -214,14 +130,14 @@ Both editors store per-project configuration in a hidden folder. RustRover uses 
 ]
 ```
 
-- Use `Ctrl+Alt+R` to run tasks quickly
-- Lean on your terminal (`Alt+F12`) for anything tasks don't cover
+- Use {#kb task::Spawn} to run tasks quickly
+- Lean on your terminal ({#kb terminal_panel::Toggle}) for anything tasks don't cover
 
 ### No Cargo Integration UI
 
 RustRover's Cargo tool window provides visual access to your project's targets, dependencies, and common Cargo commands. You can run builds, tests, and benchmarks with a click.
 
-Zed doesn't have a Cargo GUI. You work with Cargo through:
+Luma doesn't have a Cargo GUI. You work with Cargo through:
 
 - **Terminal** — Run any Cargo command directly
 - **Tasks** — Define shortcuts for common commands
@@ -235,36 +151,36 @@ Zed doesn't have a Cargo GUI. You work with Cargo through:
 
 ### Tool Windows vs. Docks
 
-RustRover organizes auxiliary views into numbered tool windows (Project = 1, Cargo = Alt+1, Terminal = Alt+F12, etc.). Zed uses a similar concept called "docks":
+In the Classic layout, open a panel from its toolbar button or use its shortcut.
 
-| RustRover Tool Window | Zed Equivalent | Shortcut (JetBrains keymap) |
-| --------------------- | -------------- | --------------------------- |
-| Project (1)           | Project Panel  | `Cmd + 1`                   |
-| Git (9 or Cmd+0)      | Git Panel      | `Cmd + 0`                   |
-| Terminal (Alt+F12)    | Terminal Panel | `Alt + F12`                 |
-| Structure (7)         | Outline Panel  | `Cmd + 7`                   |
-| Problems (6)          | Diagnostics    | `Cmd + 6`                   |
-| Debug (5)             | Debug Panel    | `Cmd + 5`                   |
+| RustRover Tool Window | Panel          | Luma shortcut                    |
+| --------------------- | -------------- | -------------------------------- |
+| Project               | Project Panel  | {#kb project_panel::ToggleFocus} |
+| Git                   | Git Panel      | {#kb git_panel::ToggleFocus}     |
+| Terminal              | Terminal Panel | {#kb terminal_panel::Toggle}     |
+| Structure             | Outline Panel  | {#kb outline_panel::ToggleFocus} |
+| Problems              | Diagnostics    | {#kb diagnostics::Deploy}        |
+| Debug                 | Debug Panel    | {#kb debug_panel::ToggleFocus}   |
 
-Zed has three dock positions: left, bottom, and right. Panels can be moved between docks by dragging or through settings.
+To move a panel, right-click its button and choose a dock position. See [panel layout](../getting-started.md#panel-layout).
 
-Note that there's no dedicated Cargo tool window in Zed. Use the terminal or define tasks for your common Cargo commands.
+Note that there's no dedicated Cargo tool window in Luma. Use the terminal or define tasks for your common Cargo commands.
 
 ### Debugging
 
-Both RustRover and Zed offer integrated debugging for Rust, but using different backends:
+Both RustRover and Luma offer integrated debugging for Rust, but using different backends:
 
 - RustRover uses its own debugger integration
-- Zed uses **CodeLLDB** (the same debug adapter popular in VS Code)
+- Luma uses **CodeLLDB** (the same debug adapter popular in VS Code)
 
-To debug Rust code in Zed:
+To debug Rust code in Luma:
 
-- Set breakpoints with `Ctrl+F8`
-- Start debugging with `Alt+Shift+F9` or press `F4` and select a debug target
-- Step through code with `F7` (step into), `F8` (step over), `Shift+F8` (step out)
-- Continue execution with `F9`
+- Set breakpoints with {#kb editor::ToggleBreakpoint}
+- Start debugging with {#kb debugger::Start} and select a debug target
+- Step through code with {#kb debugger::StepInto} (step into), {#kb debugger::StepOver} (step over), {#kb debugger::StepOut} (step out)
+- Continue execution with {#kb debugger::Continue}
 
-Zed can automatically detect debuggable targets in your Cargo project. Press `F4` to see available options.
+Luma can automatically detect debuggable targets in your Cargo project. Press {#kb debugger::Start} to see available options.
 
 For more control, create a `.zed/debug.json` file:
 
@@ -299,7 +215,7 @@ For more control, create a `.zed/debug.json` file:
 
 ### Running Tests
 
-RustRover has a dedicated test runner with a visual interface showing pass/fail status for each test. Zed provides test running through:
+RustRover has a dedicated test runner with a visual interface showing pass/fail status for each test. Luma provides test running through:
 
 - **Gutter icons** — Click the play button next to `#[test]` functions or test modules
 - **Tasks** — Define `cargo test` commands in `tasks.json`
@@ -313,15 +229,17 @@ The test output appears in the terminal panel. For more detailed output, use:
 
 ### Extensions vs. Plugins
 
+Choose **Plugins** on the welcome page or press {#kb zed::Extensions} to [browse extensions](../extensions.md).
+
 RustRover has a full JetBrains plugin catalog.
 
-Zed's extension catalog is smaller and more focused:
+In Luma, search for an extension by name or purpose.
 
 - Language support and syntax highlighting
 - Themes
 - Context servers
 
-Several features that might require plugins in other editors are built into Zed:
+Several features that might require plugins in other editors are built into Luma:
 
 - Real-time collaboration with voice chat
 - AI coding assistance
@@ -330,12 +248,10 @@ Several features that might require plugins in other editors are built into Zed:
 - rust-analyzer integration
 - rustfmt formatting
 
-### What's Not in Zed
-
-Here's what RustRover offers that Zed doesn't have:
+### Other development tools
 
 - **Profiler integration** — Use `cargo flamegraph`, `perf`, or external profiling tools
-- **Database tools** — Use DataGrip, DBeaver, or TablePlus
+- **Database tools** — Open the [database workbench](../database.md) in a local project.
 - **HTTP Client** — Use tools like `curl`, `httpie`, or Postman
 - **Coverage visualization** — Use `cargo tarpaulin` or `cargo llvm-cov` externally
 
@@ -343,50 +259,45 @@ Here's what RustRover offers that Zed doesn't have:
 
 On licensing and telemetry:
 
-- **Zed is open source** (primarily GPL-licensed, with Apache-licensed components)
-- **Telemetry is optional** and can be disabled during onboarding or in settings
+- **Upstream Zed is open source** (primarily GPL-licensed, with Apache-licensed components)
+- Luma leaves usage metrics and crash reporting off by default. You can change each option in [Telemetry settings](../telemetry.md).
 
-## Collaboration in Zed vs. RustRover
+## Collaboration in Luma
 
-RustRover offers Code With Me as a separate feature for collaboration. Zed has collaboration built into the core experience.
+[Team collaboration](../collaboration/overview.md) uses Zed services and is off by default. To share a project, enable **Settings → Collaboration → General → Enable Team Collaboration**. Open the Collaboration Panel with {#kb collab_panel::ToggleFocus} and sign in to Zed.
 
-- Open the Collab Panel in the left dock
-- Create a channel and [invite your collaborators](https://zed.dev/docs/collaboration#inviting-a-collaborator) to join
-- [Share your screen or your codebase](https://zed.dev/docs/collaboration#share-a-project) directly
+- Create a channel and [invite collaborators](https://zed.dev/docs/collaboration#inviting-a-collaborator).
+- [Share your screen or project](https://zed.dev/docs/collaboration#share-a-project) with people you trust. Project sharing gives them access to files in that project.
 
-Once connected, you'll see each other's cursors, selections, and edits in real time. Voice chat is included. There's no need for separate tools or third-party logins.
+## Using AI in Luma
 
-## Using AI in Zed
-
-Zed has built-in AI features. If you've used JetBrains AI Assistant, here's how to get set up.
+For a chat, open the Agent Panel with {#kb agent::ToggleFocus} and choose **New Thread**. Select a [native runtime or ACP connection](../ai/agents.md).
 
 ### Configuring GitHub Copilot
 
-1. Open Settings with `Cmd+,` (macOS) or `Ctrl+,` (Linux/Windows)
+1. Open Settings with {#kb zed::OpenSettings}
 2. Navigate to **AI → Edit Predictions**
 3. Click **Configure** next to "Configure Providers"
 4. Under **GitHub Copilot**, click **Sign in to GitHub**
 
-Once signed in, just start typing. Zed will offer suggestions inline for you to accept.
+After signing in, start typing to see inline suggestions.
 
 ### Additional AI Options
 
-To use other AI models in Zed, you have several options:
+For prompt rewrites, summaries, or commit messages, [choose an AI Assistance model](../ai/agent-settings.md#feature-specific-models) separately. See [model providers](../ai/llm-providers.md) for account and API access options.
 
-- Use Zed's hosted models, with higher rate limits. Requires [authentication](https://zed.dev/docs/authentication) and access through [Zed Pro](https://zed.dev/docs/account/zed-hosted-models.html).
-- Bring your own [API keys](https://zed.dev/docs/ai/use-api-access.html), no authentication needed
-- Use [External Agents like Claude Agent](https://zed.dev/docs/ai/external-agents.html)
+If you use upstream Zed services, see the Zed documentation for [sign-in](https://zed.dev/docs/authentication), [hosted models](https://zed.dev/docs/account/zed-hosted-models.html), [API access](https://zed.dev/docs/ai/use-api-access.html), and [external agents](https://zed.dev/docs/ai/external-agents.html).
 
 ## Advanced Config and Productivity Tweaks
 
-Zed exposes advanced settings for power users who want to fine-tune their environment.
+Run {#action zed::OpenSettingsFile} to edit your personal settings. Merge the options you need into the existing JSON object.
 
-Here are a few useful tweaks for Rust developers:
+**Format on save with rustfmt**
 
-**Format on Save (uses rustfmt by default):**
-
-```json
-"format_on_save": "on"
+```json [settings]
+{
+  "format_on_save": "on"
+}
 ```
 
 **Configure inlay hints for Rust:**
@@ -440,10 +351,12 @@ Here are a few useful tweaks for Rust developers:
 
 This tells rust-analyzer to use `target/rust-analyzer` instead of `target`, so IDE analysis doesn't conflict with your manual `cargo build` commands.
 
-**Enable direnv support (useful for Rust projects using direnv):**
+**Enable direnv support**
 
-```json
-"load_direnv": "shell_hook"
+```json [settings]
+{
+  "load_direnv": "shell_hook"
+}
 ```
 
 **Configure linked projects for workspaces:**
@@ -464,11 +377,9 @@ If you work with multiple Cargo projects that aren't in a workspace, you can tel
 
 ## Next Steps
 
-Now that you're set up, here are some resources to help you get the most out of Zed:
-
 - [All Settings](../reference/all-settings.md) — Customize settings, themes, and editor behavior
 - [Key Bindings](../key-bindings.md) — Learn how to customize and extend your keymap
 - [Tasks](../tasks.md) — Set up build and run commands for your projects
-- [AI Features](../ai/overview.md) — Explore Zed's AI capabilities beyond code completion
+- [AI Features](../ai/overview.md) — Explore Luma's AI capabilities beyond code completion
 - [Collaboration](../collaboration/overview.md) — Share your projects and code together in real time
-- [Rust in Zed](../languages/rust.md) — Rust-specific setup and configuration
+- [Rust in Luma](../languages/rust.md) — Rust-specific setup and configuration

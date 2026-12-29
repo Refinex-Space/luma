@@ -13,8 +13,6 @@ pub use settings::{
 use settings::{RegisterSetting, RelativeLineNumbers, Settings};
 use ui::scrollbars::ShowScrollbar;
 
-/// Imports from the VSCode settings at
-/// https://code.visualstudio.com/docs/reference/default-settings
 #[derive(Clone, RegisterSetting)]
 pub struct EditorSettings {
     pub cursor_blink: bool,

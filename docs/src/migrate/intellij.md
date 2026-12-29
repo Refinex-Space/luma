@@ -1,162 +1,89 @@
 ---
-title: How to Migrate from IntelliJ IDEA to Zed
-description: "Guide for migrating from IntelliJ IDEA to Zed, including settings and keybindings."
+title: Moving from IntelliJ IDEA to Luma
+description: Open a Java project, choose a JDK, and inspect Maven or Gradle modules in Luma.
 ---
 
-# How to Migrate from IntelliJ IDEA to Zed
+# Moving from IntelliJ IDEA to Luma
 
-> **Using Luma?** The installation and keymap sections below describe upstream Zed. See [Luma workflows](#luma-workflows) for the
-> [declaration index and Search Everywhere](../finding-navigating.md),
-> [Java project model, JDK manager and build tools](../languages/java.md#project-structure),
-> [Java Usages](../languages/java.md#inspect-java-usages),
-> [Spring navigation](../languages/java.md#spring-tools) and
-> [database workbench](../database.md). Use those guides for the Luma workflows.
-
-This guide covers how to set up Zed if you're coming from IntelliJ IDEA, including keybindings, settings, and the differences you should expect.
-
-## Install Zed
-
-Zed is available on macOS, Windows, and Linux.
-
-For macOS, you can download it from zed.dev/download, or install via Homebrew:
-
-```sh
-brew install --cask zed
-```
-
-For Windows, download the installer from zed.dev/download, or install via winget:
-
-```sh
-winget install Zed.Zed
-```
-
-For most Linux users, the easiest way to install Zed is through our installation script:
-
-```sh
-curl -f https://zed.dev/install.sh | sh
-```
-
-After installation, you can launch Zed from your Applications folder (macOS), Start menu (Windows), or directly from the terminal using:
-`zed .`
-This opens the current directory in Zed.
-
-## Set Up the JetBrains Keymap
-
-If you're coming from IntelliJ, the fastest way to feel at home is to use the JetBrains keymap. During onboarding, you can select it as your base keymap. If you missed that step, you can change it anytime:
-
-1. Open Settings with `Cmd+,` (macOS) or `Ctrl+,` (Linux/Windows)
-2. Search for `Base Keymap`
-3. Select `JetBrains`
-
-This maps familiar shortcuts like `Shift Shift` for Search Everywhere, `Cmd+O` for Go to Class, and `Cmd+Shift+A` for Find Action.
-
-In editors, the JetBrains keymap also makes `Alt+Left` / `Alt+Right` and `Shift+Alt+Left` / `Shift+Alt+Right` move and select by subword, so identifiers like `camelCase` and `snake_case` behave like IntelliJ's CamelHumps navigation.
-
-## Set Up Editor Preferences
-
-You can configure most settings in the Settings Editor ({#kb zed::OpenSettings}). For advanced settings, run {#action zed::OpenSettingsFile} from the Command Palette to edit your settings file directly.
-
-Settings IntelliJ users typically configure first:
-
-| Zed Setting             | What it does                                                                    |
-| ----------------------- | ------------------------------------------------------------------------------- |
-| `format_on_save`        | Auto-format when saving. Set to `"on"` to enable.                               |
-| `soft_wrap`             | Wrap long lines. Options: `"none"`, `"editor_width"`, `"preferred_line_length"` |
-| `preferred_line_length` | Column width for wrapping and rulers. Default is 80.                            |
-| `inlay_hints`           | Show parameter names and type hints inline, like IntelliJ's hints.              |
-| `relative_line_numbers` | Useful if you're coming from IdeaVim.                                           |
-
-Zed also supports per-project settings. Create a `.zed/settings.json` file in your project root to override global settings for that project, similar to how you might use `.idea` folders in IntelliJ.
-
-> **Tip:** If you're joining an existing project, check `format_on_save` before making your first commit. Otherwise you might accidentally reformat an entire file when you only meant to change one line.
+[Install Luma](../installation.md#releases-and-updates) and start the desktop app. If Luma restores a previous project, choose **Help → Show Welcome** to return to the [welcome page](../getting-started.md#welcome-page).
 
 ## Open or Create a Project
 
-After setup, press `Cmd+Shift+O` (with JetBrains keymap) to open a folder. This becomes your workspace in Zed. Unlike IntelliJ, there's no project configuration wizard, no `.iml` files, and no SDK setup required.
+Under **Projects**, choose **Open Project** or press {#kb workspace::Open}. The button reads **Open** above the recent projects list.
 
-To start a new project, create a directory using your terminal or file manager, then open it in Zed. The editor will treat that folder as the root of your project.
+Open the top-level folder containing `pom.xml`, `settings.gradle`, or `settings.gradle.kts` to include sibling modules. For plain Java sources, open the folder containing your source tree.
 
-You can also launch Zed from the terminal inside any folder with:
-`zed .`
+To start a new project in a local, unshared window, follow these steps.
 
-Once inside a project:
+1. Choose **Projects → New Project** or **File → New Project…**.
+2. Enter one folder name in **Name**. In **Location**, enter the full path to an existing parent folder or select it with **Browse**.
+3. Check the path preview and select **Create**. Luma opens the empty folder. Add your Java sources and any Maven or Gradle build files separately.
 
-- Use `Cmd+Shift+O` or `Cmd+E` to jump between files quickly (like IntelliJ's "Recent Files")
-- Use `Cmd+Shift+A` or `Shift Shift` to open the Command Palette (like IntelliJ's "Search Everywhere")
-- Use `Cmd+O` to search for symbols (like IntelliJ's "Go to Class")
+Luma leaves existing files and folders intact. If the name is taken, open the existing project or change the name. Check write access to the parent folder if creation fails.
 
-Open buffers appear as tabs across the top. The Project Panel shows your file tree and Git status. Toggle it with `Cmd+1` (just like IntelliJ's Project tool window).
+If Luma creates the folder but cannot open it, the folder stays on disk. Choose **Open** in the dialog to retry or [select the folder again](../getting-started.md#create-a-local-project).
 
-To [trace a value](../finding-navigating.md#trace-values-inside-a-method), select a local variable or parameter. **Value Sources** follows incoming assignments and **Value Uses** follows outgoing reads. For supported direct calls, the trace crosses files in the same trusted local worktree and shows the matching call site. Java static calls can cross imported module dependencies. Filter by path or method and preview each step before you open it.
+### Check the Java environment
+
+1. Review the repository, its build scripts, and any Maven or Gradle wrapper before [trusting the project](../worktree-trust.md). Build scripts can run project code.
+2. Select **Plugins** on the welcome page or press {#kb zed::Extensions}. Check that the Java extension is installed.
+3. Run {#action jdk::OpenManager} from the command palette. In [JDK Manager](../languages/java.md#jdk-manager), choose **Add JDK** if your installation is missing. Under **Project**, check the active folder and its **Project SDK**. The Java language server (JDT LS) has a separate [launcher JDK](../languages/java.md#assign-java-tools).
+4. Open a Java file to start [project import](../languages/java.md#java-project-import). Choose **File → Project Structure…** and check **Modules** for source roots and dependencies. If a module is missing, check **Problems** and the [import instructions](../languages/java.md#project-structure).
+
+For Maven, Gradle, Spring, and Java navigation, see [Luma workflows for IntelliJ users](#luma-workflows).
+
+Use {#kb file_finder::Toggle} to find a file, {#kb project_symbols::Toggle} to find a symbol, and {#kb search::SearchEverywhere} to search across files, symbols, and actions. Press {#kb project_panel::ToggleFocus} to browse the file tree.
+
+## Set Up Editor Preferences
+
+On the welcome page, choose **Customize → Open Settings** or press {#kb zed::OpenSettings}. To change settings for one project, open the project and choose **File → Project Settings…**.
+
+| Luma setting            | What it does                                                        |
+| ----------------------- | ------------------------------------------------------------------- |
+| `format_on_save`        | Auto-format when saving. Set to `"on"` to enable.                   |
+| `soft_wrap`             | Wrap long lines. Choose `"none"`, `"editor_width"`, or `"bounded"`. |
+| `preferred_line_length` | Column width for wrapping and rulers. Default is 80.                |
+| `inlay_hints`           | Show parameter names and type hints inline, like IntelliJ's hints.  |
+| `relative_line_numbers` | Useful if you're coming from IdeaVim.                               |
+
+Run {#action zed::OpenSettingsFile} to edit your personal `settings.json`. Run {#action zed::OpenProjectSettingsFile} to edit `.zed/settings.json` in the project root. If you launch Luma with `--user-data-dir <dir>`, personal settings and keybindings live in `<dir>/config/`. This leaves your project settings and IntelliJ’s `.idea` files in place. See [personal and project settings](../getting-started.md#personal-and-project-settings) for platform paths.
+
+Check `format_on_save` before editing an existing project to avoid reformatting an entire file when you change one line.
 
 ## Differences in Keybindings
 
-If you chose the JetBrains keymap during onboarding, most of your shortcuts should already feel familiar. Here's a quick reference for how Zed compares to IntelliJ.
+Open the [Keymap Editor](../key-bindings.md#keymap-editor) with {#kb zed::OpenKeymap} to find or change a shortcut. You can also search for an action in the command palette with {#kb command_palette::Toggle}.
 
-### Common Shared Keybindings (Zed with JetBrains keymap ↔ IntelliJ)
+| Task                              | Luma shortcut                    |
+| --------------------------------- | -------------------------------- |
+| Show recent files                 | {#kb search::SearchEverywhere}   |
+| Show the current file's structure | {#kb outline::Toggle}            |
+| Go to definition                  | {#kb editor::GoToDefinition}     |
+| Find usages                       | {#kb editor::FindAllReferences}  |
+| Go to the next diagnostic         | {#kb editor::GoToDiagnostic}     |
+| Run a task                        | {#kb task::Spawn}                |
+| Start debugging                   | {#kb debugger::Start}            |
+| Stop debugging                    | {#kb debugger::Stop}             |
+| Toggle the right dock             | {#kb workspace::ToggleRightDock} |
+| Split the pane to the right       | {#kb pane::SplitRight}           |
 
-| Action                        | Shortcut                   |
-| ----------------------------- | -------------------------- |
-| Search Everywhere             | `Shift Shift`              |
-| Find Action / Command Palette | `Cmd + Shift + A`          |
-| Go to File                    | `Cmd + Shift + O`          |
-| Go to Symbol / Class          | `Cmd + O`                  |
-| Recent Files                  | `Cmd + E`                  |
-| Go to Definition              | `Cmd + B`                  |
-| Find Usages                   | `Alt + F7`                 |
-| Rename Symbol                 | `Shift + F6`               |
-| Reformat Code                 | `Cmd + Alt + L`            |
-| Toggle Project Panel          | `Cmd + 1`                  |
-| Toggle Terminal               | `Alt + F12`                |
-| Duplicate Line                | `Cmd + D`                  |
-| Delete Line                   | `Cmd + Backspace`          |
-| Move Line Up/Down             | `Shift + Alt + Up/Down`    |
-| Expand/Shrink Selection       | `Alt + Up/Down`            |
-| Move by subword               | `Alt + Left/Right`         |
-| Select by subword             | `Shift + Alt + Left/Right` |
-| Comment Line                  | `Cmd + /`                  |
-| Go Back / Forward             | `Cmd + [` / `Cmd + ]`      |
-| Toggle Breakpoint             | `Ctrl + F8`                |
-
-### Different Keybindings (IntelliJ → Zed)
-
-| Action                 | IntelliJ    | Zed (JetBrains keymap)   |
-| ---------------------- | ----------- | ------------------------ |
-| File Structure         | `Cmd + F12` | `Cmd + F12` (outline)    |
-| Navigate to Next Error | `F2`        | `F2`                     |
-| Run                    | `Ctrl + R`  | `Ctrl + Alt + R` (tasks) |
-| Debug                  | `Ctrl + D`  | `Alt + Shift + F9`       |
-| Stop                   | `Cmd + F2`  | `Ctrl + F2`              |
-
-### Unique to Zed
-
-| Action            | Shortcut                   | Notes                          |
-| ----------------- | -------------------------- | ------------------------------ |
-| Toggle Right Dock | `Cmd + R`                  | Agent panel, notifications     |
-| Split Panes       | `Cmd + K`, then arrow keys | Create splits in any direction |
-
-### How to Customize Keybindings
-
-- Open the Command Palette (`Cmd+Shift+A` or `Shift Shift`)
-- Run {#action zed::OpenKeymap}
-
-This opens a list of all available bindings. You can override individual shortcuts or remove conflicts.
-
-Zed also supports key sequences (multi-key shortcuts).
+For more shortcuts, see [editing](../key-bindings.md#editing-shortcuts), [subword navigation](../key-bindings.md#subword-navigation), and [finding files and symbols](../finding-navigating.md#quick-reference).
 
 ## Luma workflows for IntelliJ users {#luma-workflows}
 
 ### Finding files, declarations and usages
 
-Open the repository root. File lookup works while Luma builds a local declaration index. Use Find Class or Find Symbol to locate a declaration. The Java language server resolves type bindings, references and implementations. A dependency change can invalidate those results even when the open document stays unchanged.
+You can [search for files](../finding-navigating.md) while Luma builds a local declaration index. Use Find Class or Find Symbol to locate a declaration. The Java language server resolves type bindings, references and implementations. A dependency change can invalidate those results even when the open document stays unchanged.
 
-For a Java method, open **Find Java Usages**. Switch between references and implementations, filter production or test sources, and inspect the preview. A partial result may omit callers. After an import finishes, review the refreshed results before changing a public API.
+For a Java method, open [Find Java Usages](../languages/java.md#inspect-java-usages). Switch between references and implementations, filter production or test sources, and inspect the preview. A partial result may omit callers. After an import finishes, review the refreshed results before changing a public API.
+
+To [trace a value](../finding-navigating.md#trace-values-inside-a-method), select a local variable or parameter. **Value Sources** follows incoming assignments and **Value Uses** follows outgoing reads. For supported direct calls, the trace crosses files in the same trusted local worktree and shows the matching call site. Java static calls can cross imported module dependencies. Filter by path or method and preview each step before you open it.
 
 ### Project structure and framework navigation
 
-Open **Project Structure** to review source roots, module dependencies and JDKs. Use the Maven or Gradle tool window to inspect the imported build. Build scripts can execute project code, so first review the repository and its wrapper. The [Java guide](../languages/java.md) explains runtime selection and import failures.
+In [Project Structure](../languages/java.md#project-structure), check the path at the top before changing module settings. Use the [Maven](../languages/java.md#maven-projects) or [Gradle](../languages/java.md#gradle-projects) tool window to inspect the imported build. The [Java guide](../languages/java.md) covers runtime selection and import failures.
 
-For Spring projects, use **Spring Beans**, **Spring Bean Graph**, **Spring Configuration** and **REST Endpoint Explorer**. **Java Persistence** shows local mappings. Dynamic registrations can require runtime information. A missing static edge cannot rule out a runtime dependency.
+For [Spring projects](../languages/java.md#spring-tools), use **Spring Beans**, **Spring Bean Graph**, **Spring Configuration** and **REST Endpoint Explorer**. **Java Persistence** shows local mappings. To inspect tables and run queries, open the [database workbench](../database.md). Dynamic registrations can require runtime information. A missing static edge cannot rule out a runtime dependency.
 
 ### Running a configuration
 
@@ -170,46 +97,48 @@ Define project tasks in `.zed/tasks.json` and debug configurations in `.zed/debu
 - **Local History** lists recorded multi-file replacements, approved Agent edits and Java refactorings in a trusted local worktree. Select an operation, then inspect the highlighted changes. A text restore updates the chosen editors and supports undo. Restoring a Java refactoring also saves the entire file operation, including moves.
 - **Commit Options** in the Git panel includes **Run Commit Checks**. Strict verification requires staging explicitly. An unsaved buffer, a partially staged file, a missing diagnostic report or an unverified line keeps the check incomplete. A static relationship to a passing test gives no guarantee that the test executed every branch.
 
-## Tool windows and docks in upstream Zed
+## Tool windows and docks
 
-IntelliJ organizes auxiliary views into numbered tool windows (Project = 1, Git = 9, Terminal = Alt+F12, etc.). Zed uses a similar concept called "docks":
+In the Classic layout, open a panel from its toolbar button or use its shortcut.
 
-| IntelliJ Tool Window | Zed Equivalent | Shortcut (JetBrains keymap) |
-| -------------------- | -------------- | --------------------------- |
-| Project (1)          | Project Panel  | `Cmd + 1`                   |
-| Git (9 or Cmd+0)     | Git Panel      | `Cmd + 0`                   |
-| Terminal (Alt+F12)   | Terminal Panel | `Alt + F12`                 |
-| Structure (7)        | Outline Panel  | `Cmd + 7`                   |
-| Problems (6)         | Diagnostics    | `Cmd + 6`                   |
-| Debug (5)            | Debug Panel    | `Cmd + 5`                   |
+| IntelliJ Tool Window | Panel          | Luma shortcut                    |
+| -------------------- | -------------- | -------------------------------- |
+| Project              | Project Panel  | {#kb project_panel::ToggleFocus} |
+| Git                  | Git Panel      | {#kb git_panel::ToggleFocus}     |
+| Terminal             | Terminal Panel | {#kb terminal_panel::Toggle}     |
+| Structure            | Outline Panel  | {#kb outline_panel::ToggleFocus} |
+| Problems             | Diagnostics    | {#kb diagnostics::Deploy}        |
+| Debug                | Debug Panel    | {#kb debug_panel::ToggleFocus}   |
 
-Zed has three dock positions: left, bottom, and right. Panels can be moved between docks by dragging or through settings.
+To move a panel, right-click its button and choose a dock position. See [panel layout](../getting-started.md#panel-layout).
 
-> **Tip:** IntelliJ has an "Override IDE shortcuts" setting that lets terminal shortcuts like `Ctrl+Left/Right` work normally. In Zed, terminal keybindings are separate—check your keymap if familiar shortcuts aren't working in the terminal panel.
+> **Tip:** IntelliJ has an "Override IDE shortcuts" setting that lets terminal shortcuts like `Ctrl+Left/Right` work normally. In Luma, terminal keybindings are separate—check your keymap if familiar shortcuts aren't working in the terminal panel.
 
 ### Debugging
 
-Both IntelliJ and Zed offer integrated debugging, but the experience differs:
+Both IntelliJ and Luma offer integrated debugging, but the experience differs:
 
-- Zed's [debugger](../debugger.md) uses the Debug Adapter Protocol (DAP), supporting multiple languages
-- Set breakpoints with `Ctrl+F8`
-- Start debugging with `Alt+Shift+F9`
-- Step through code with `F7` (step into), `F8` (step over), `Shift+F8` (step out)
-- Continue execution with `F9`
+- Luma's [debugger](../debugger.md) uses the Debug Adapter Protocol (DAP), supporting multiple languages
+- Set breakpoints with {#kb editor::ToggleBreakpoint}
+- Start debugging with {#kb debugger::Start}
+- Step through code with {#kb debugger::StepInto} (step into), {#kb debugger::StepOver} (step over), {#kb debugger::StepOut} (step out)
+- Continue execution with {#kb debugger::Continue}
 
-The Debug Panel (`Cmd+5`) shows variables, call stack, and breakpoints—similar to IntelliJ's Debug tool window.
+The Debug Panel ({#kb debug_panel::ToggleFocus}) shows variables, call stack, and breakpoints—similar to IntelliJ's Debug tool window.
 
 ### Extensions vs. Plugins
 
+Choose **Plugins** on the welcome page or press {#kb zed::Extensions} to [browse extensions](../extensions.md).
+
 IntelliJ has a large plugin catalog covering everything from language support to database tools to deployment integrations.
 
-Zed's extension catalog is smaller and more focused:
+In Luma, search for an extension by name or purpose.
 
 - Language support and syntax highlighting
 - Themes
 - Context servers
 
-Several features that require plugins in other editors are built into Zed:
+The editor also includes these tools.
 
 - Real-time collaboration with voice chat
 - AI coding assistance
@@ -217,65 +146,64 @@ Several features that require plugins in other editors are built into Zed:
 - Task runner
 - LSP-based code intelligence
 
-You won't find one-to-one replacements for every IntelliJ plugin, especially for framework-specific tools, database clients, or application server integrations. For those workflows, you may need to use external tools alongside Zed.
+Check the built-in [Spring tools](../languages/java.md#spring-tools) and [database workbench](../database.md) before installing additional tools. Some application server integrations require external tools.
 
-## Collaboration in Zed vs. IntelliJ
+## Collaboration in Luma
 
-IntelliJ offers Code With Me as a separate plugin for collaboration. Zed has collaboration built into the core experience.
+[Team collaboration](../collaboration/overview.md) uses Zed services and is off by default. To share a project, enable **Settings → Collaboration → General → Enable Team Collaboration**. Open the Collaboration Panel with {#kb collab_panel::ToggleFocus} and sign in to Zed.
 
-- Open the Collab Panel in the left dock
-- Create a channel and [invite your collaborators](https://zed.dev/docs/collaboration#inviting-a-collaborator) to join
-- [Share your screen or your codebase](https://zed.dev/docs/collaboration#share-a-project) directly
+- Create a channel and [invite collaborators](https://zed.dev/docs/collaboration#inviting-a-collaborator).
+- [Share your screen or project](https://zed.dev/docs/collaboration#share-a-project) with people you trust. Project sharing gives them access to files in that project.
 
-Once connected, you'll see each other's cursors, selections, and edits in real time. Voice chat is included. There's no need for separate tools or third-party logins.
+## Using AI in Luma
 
-## Using AI in Zed
-
-If you're used to AI assistants in IntelliJ (like GitHub Copilot or JetBrains AI), Zed offers similar capabilities with more flexibility.
+For a chat, open the Agent Panel with {#kb agent::ToggleFocus} and choose **New Thread**. Select a [native runtime or ACP connection](../ai/agents.md).
 
 ### Configuring GitHub Copilot
 
-1. Open Settings with `Cmd+,` (macOS) or `Ctrl+,` (Linux/Windows)
+1. Open Settings with {#kb zed::OpenSettings}
 2. Navigate to **AI → Edit Predictions**
 3. Click **Configure** next to "Configure Providers"
 4. Under **GitHub Copilot**, click **Sign in to GitHub**
 
-Once signed in, just start typing. Zed will offer suggestions inline for you to accept.
+After signing in, start typing to see inline suggestions.
 
 ### Additional AI Options
 
-To use other AI models in Zed, you have several options:
+For prompt rewrites, summaries, or commit messages, [choose an AI Assistance model](../ai/agent-settings.md#feature-specific-models) separately. See [model providers](../ai/llm-providers.md) for account and API access options.
 
-- Use Zed's hosted models, with higher rate limits. Requires [authentication](https://zed.dev/docs/authentication) and access through [Zed Pro](https://zed.dev/docs/account/zed-hosted-models.html).
-- Bring your own [API keys](https://zed.dev/docs/ai/use-api-access.html), no authentication needed
-- Use [External Agents like Claude Agent](https://zed.dev/docs/ai/external-agents.html)
+If you use upstream Zed services, see the Zed documentation for [sign-in](https://zed.dev/docs/authentication), [hosted models](https://zed.dev/docs/account/zed-hosted-models.html), [API access](https://zed.dev/docs/ai/use-api-access.html), and [external agents](https://zed.dev/docs/ai/external-agents.html).
 
 ## Advanced Config and Productivity Tweaks
 
-Zed exposes advanced settings for power users who want to fine-tune their environment.
+Run {#action zed::OpenSettingsFile} to edit your personal settings. Merge the options you need into the existing JSON object.
 
-Here are a few useful tweaks:
+**Format on save**
 
-**Format on Save:**
-
-```json
-"format_on_save": "on"
+```json [settings]
+{
+  "format_on_save": "on"
+}
 ```
 
-**Enable direnv support:**
+**Enable direnv support**
 
-```json
-"load_direnv": "shell_hook"
+```json [settings]
+{
+  "load_direnv": "shell_hook"
+}
 ```
 
-**Configure language servers** (requires manual JSON editing): For Java development, you may want to configure the Java language server in your settings:
+**Choose a JDT LS runtime**
+
+For a project-specific launcher, use [JDK Manager](../languages/java.md#assign-java-tools). If there is no project choice, you can set a JDK 25 home in your personal `settings.json`. Replace the example path with your installation. A project-level `java_home` cannot override the launcher.
 
 ```json
 {
   "lsp": {
     "jdtls": {
       "settings": {
-        "java_home": "/path/to/jdk"
+        "java_home": "/path/to/jdk-25"
       }
     }
   }
@@ -284,11 +212,9 @@ Here are a few useful tweaks:
 
 ## Next Steps
 
-Now that you're set up, here are some resources to help you get the most out of Zed:
-
 - [All Settings](../reference/all-settings.md) — Customize settings, themes, and editor behavior
 - [Key Bindings](../key-bindings.md) — Learn how to customize and extend your keymap
 - [Tasks](../tasks.md) — Set up build and run commands for your projects
-- [AI Features](../ai/overview.md) — Explore Zed's AI capabilities beyond code completion
+- [AI Features](../ai/overview.md) — Explore Luma's AI capabilities beyond code completion
 - [Collaboration](../collaboration/overview.md) — Share your projects and code together in real time
 - [Languages](../languages.md) — Language-specific setup guides, including Java and Kotlin

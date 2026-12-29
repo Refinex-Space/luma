@@ -12,7 +12,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use fs::Fs;
 
 use anyhow::{Context as _, Result, bail};
-use collections::{HashMap, HashSet, IndexSet};
+use collections::{HashMap, HashSet, IndexMap, IndexSet};
 use db::{
     kvp::KeyValueStore,
     query,
@@ -2071,7 +2071,7 @@ impl WorkspaceDb {
             WHERE
                 paths IS NOT NULL OR
                 remote_connection_id IS NOT NULL
-            ORDER BY timestamp DESC
+            ORDER BY timestamp DESC, workspace_id DESC
         }
     }
 
@@ -2239,56 +2239,87 @@ impl WorkspaceDb {
         any_dir
     }
 
+    fn recent_project_candidates(&self) -> Result<impl Iterator<Item = RecentWorkspace>> {
+        let remote_connections = self.remote_connections()?;
+        Ok(self.recent_workspaces()?.into_iter().filter_map(
+            move |(
+                id,
+                paths,
+                identity_paths_hint,
+                remote_connection_id,
+                _session_id,
+                path_style,
+                timestamp,
+            )| {
+                let location = if let Some(remote_connection_id) = remote_connection_id {
+                    SerializedWorkspaceLocation::Remote(
+                        remote_connections.get(&remote_connection_id)?.clone(),
+                    )
+                } else {
+                    if paths.is_empty() {
+                        return None;
+                    }
+                    SerializedWorkspaceLocation::Local
+                };
+
+                Some(RecentWorkspace {
+                    workspace_id: id,
+                    location,
+                    identity_paths: identity_paths_hint.unwrap_or_else(|| paths.clone()),
+                    paths,
+                    path_style,
+                    timestamp,
+                })
+            },
+        ))
+    }
+
+    pub(crate) async fn welcome_projects(&self, fs: &dyn Fs) -> Result<Vec<WelcomeProject>> {
+        let mut projects: IndexMap<_, WelcomeProject> = IndexMap::default();
+        for mut workspace in self.recent_project_candidates()? {
+            let Some(availability) = ProjectAvailability::for_workspace(&workspace, fs).await
+            else {
+                continue;
+            };
+            if availability == ProjectAvailability::Available {
+                workspace.resolve_local_identity(fs).await;
+            }
+            // Rows arrive newest first. Keep the group's position even if we need
+            // to fall back to an older checkout with a usable set of roots.
+            let key = workspace.history_key();
+            if projects.get(&key).is_none_or(|current| {
+                current.availability != ProjectAvailability::Available
+                    && availability == ProjectAvailability::Available
+            }) {
+                projects.insert(
+                    key,
+                    WelcomeProject {
+                        workspace,
+                        availability,
+                    },
+                );
+            }
+        }
+        Ok(projects.into_values().collect())
+    }
+
     // Returns the raw recent workspace history. Scratch workspaces (no paths) are filtered
     // out because they are restored separately by `last_session_workspace_locations`.
     pub async fn recent_project_workspaces_ungrouped(
         &self,
         fs: &dyn Fs,
     ) -> Result<Vec<RecentWorkspace>> {
-        let remote_connections = self.remote_connections()?;
         let mut result = Vec::new();
-        for (
-            id,
-            paths,
-            identity_paths_hint,
-            remote_connection_id,
-            _session_id,
-            path_style,
-            timestamp,
-        ) in self.recent_workspaces()?
-        {
-            if let Some(remote_connection_id) = remote_connection_id {
-                if let Some(connection_options) = remote_connections.get(&remote_connection_id) {
-                    result.push(RecentWorkspace {
-                        workspace_id: id,
-                        location: SerializedWorkspaceLocation::Remote(connection_options.clone()),
-                        paths: paths.clone(),
-                        identity_paths: identity_paths_hint.unwrap_or(paths),
-                        path_style,
-                        timestamp,
-                    });
-                }
+        for mut workspace in self.recent_project_candidates()? {
+            if matches!(workspace.location, SerializedWorkspaceLocation::Local)
+                && (contains_wsl_path(&workspace.paths)
+                    || !Self::all_paths_exist_with_a_directory(workspace.paths.paths(), fs).await)
+            {
                 continue;
             }
-
-            if paths.paths().is_empty() || contains_wsl_path(&paths) {
-                continue;
-            }
-
-            if Self::all_paths_exist_with_a_directory(paths.paths(), fs).await {
-                let identity_paths =
-                    local_workspace_identity(fs, &paths, identity_paths_hint).await;
-                result.push(RecentWorkspace {
-                    workspace_id: id,
-                    location: SerializedWorkspaceLocation::Local,
-                    paths,
-                    identity_paths,
-                    path_style,
-                    timestamp,
-                });
-            }
+            workspace.resolve_local_identity(fs).await;
+            result.push(workspace);
         }
-
         Ok(result)
     }
 
@@ -3021,6 +3052,85 @@ fn is_worktree_kept_restricted(
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WelcomeProject {
+    pub workspace: RecentWorkspace,
+    pub availability: ProjectAvailability,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectAvailability {
+    Available,
+    Missing,
+    Inaccessible,
+}
+
+impl ProjectAvailability {
+    fn can_probe_root(path: &Path) -> bool {
+        use std::path::{Component, Prefix};
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => {
+                matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+                    && path.has_root()
+            }
+            Some(Component::RootDir) => true,
+            _ => false,
+        }
+    }
+
+    // A file-only window is not a project. A failed metadata lookup cannot
+    // establish that, so keep the original roots available for retry.
+    async fn for_workspace(workspace: &RecentWorkspace, fs: &dyn Fs) -> Option<Self> {
+        if matches!(workspace.location, SerializedWorkspaceLocation::Remote(_)) {
+            return Some(Self::Available);
+        }
+        // A single metadata lookup on a UNC share can start a network connection.
+        // Check the entire set before probing even the first local root.
+        if workspace
+            .paths
+            .paths()
+            .iter()
+            .any(|path| !Self::can_probe_root(path))
+        {
+            return Some(Self::Inaccessible);
+        }
+        let mut has_directory = false;
+        for path in workspace.paths.paths() {
+            let metadata = match fs.metadata(path).await {
+                Ok(Some(metadata)) => metadata,
+                Ok(None) => return Some(Self::Missing),
+                Err(error) => return Some(Self::from_io_error(&error)),
+            };
+            // RealFs falls back to the link's own metadata when the target
+            // cannot be read. Distinguish that case from a valid link to a file.
+            if metadata.is_symlink
+                && !metadata.is_dir
+                && let Err(error) = fs.canonicalize(path).await
+            {
+                return Some(Self::from_io_error(&error));
+            }
+            has_directory |= metadata.is_dir;
+        }
+        has_directory.then_some(Self::Available)
+    }
+
+    fn from_io_error(error: &anyhow::Error) -> Self {
+        use std::io::{Error, ErrorKind};
+        match error.downcast_ref::<Error>().map(Error::kind) {
+            Some(ErrorKind::NotFound | ErrorKind::NotADirectory) => Self::Missing,
+            _ => Self::Inaccessible,
+        }
+    }
+}
+
+impl WelcomeProject {
+    pub(crate) async fn check(&self, fs: &dyn Fs) -> ProjectAvailability {
+        ProjectAvailability::for_workspace(&self.workspace, fs)
+            .await
+            .unwrap_or(ProjectAvailability::Missing)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct RecentWorkspace {
     pub workspace_id: WorkspaceId,
     pub location: SerializedWorkspaceLocation,
@@ -3031,6 +3141,23 @@ pub struct RecentWorkspace {
 }
 
 impl RecentWorkspace {
+    async fn resolve_local_identity(&mut self, fs: &dyn Fs) {
+        if matches!(self.location, SerializedWorkspaceLocation::Local) {
+            self.identity_paths =
+                local_workspace_identity(fs, &self.paths, Some(self.identity_paths.clone())).await;
+        }
+    }
+
+    fn history_key(&self) -> (Option<RemoteConnectionIdentity<'static>>, PathList) {
+        let remote = match &self.location {
+            SerializedWorkspaceLocation::Local => None,
+            SerializedWorkspaceLocation::Remote(connection) => {
+                Some(RemoteConnectionIdentity::from(connection).into_owned())
+            }
+        };
+        (remote, self.identity_paths.clone())
+    }
+
     pub fn project_group_key(&self) -> ProjectGroupKey {
         let host = match &self.location {
             SerializedWorkspaceLocation::Local => None,
@@ -3104,30 +3231,18 @@ async fn resolve_local_workspace_identity(
 pub fn dedupe_recent_workspaces(
     workspaces: impl IntoIterator<Item = RecentWorkspace>,
 ) -> Vec<RecentWorkspace> {
-    let mut indices_by_key: HashMap<
-        (Option<RemoteConnectionIdentity<'static>>, Vec<PathBuf>),
-        usize,
-    > = HashMap::default();
-    let mut result: Vec<RecentWorkspace> = Vec::new();
+    let mut result: IndexMap<_, RecentWorkspace> = IndexMap::default();
     for workspace in workspaces {
-        let location_identity = match &workspace.location {
-            SerializedWorkspaceLocation::Local => None,
-            SerializedWorkspaceLocation::Remote(connection) => {
-                Some(RemoteConnectionIdentity::from(connection).into_owned())
-            }
-        };
-        let key = (location_identity, workspace.identity_paths.paths().to_vec());
-        if let Some(&existing_index) = indices_by_key.get(&key) {
-            if workspace.timestamp > result[existing_index].timestamp {
-                result[existing_index] = workspace;
-            }
-        } else {
-            indices_by_key.insert(key, result.len());
-            result.push(workspace);
+        let key = workspace.history_key();
+        if result
+            .get(&key)
+            .is_none_or(|current| workspace.timestamp > current.timestamp)
+        {
+            result.insert(key, workspace);
         }
     }
 
-    result
+    result.into_values().collect()
 }
 
 pub fn delete_unloaded_items(
@@ -7442,6 +7557,339 @@ mod tests {
         );
         assert_eq!(result[0].workspace_id, WorkspaceId(2));
         assert_eq!(result[0].timestamp, t1);
+    }
+
+    #[gpui::test]
+    async fn test_welcome_projects_distinguish_read_failure_from_empty_history(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        const NAME: &str = "test_welcome_projects_distinguish_read_failure_from_empty_history";
+        let fs = fs::FakeFs::new(cx.executor());
+        let reader = WorkspaceDb(db::open_test_db::<()>(NAME).await);
+        assert!(reader.welcome_projects(fs.as_ref()).await.is_err());
+
+        let _initialized = WorkspaceDb::open_test_db(NAME).await;
+        assert!(
+            reader
+                .welcome_projects(fs.as_ref())
+                .await
+                .expect("retry the same reader after schema initialization")
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_welcome_projects_keep_incomplete_roots(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let db = WorkspaceDb::open_test_db("test_welcome_projects_keep_incomplete_roots").await;
+        fs.insert_tree("/projects", json!({"app": {}, "notes.txt": "notes"}))
+            .await;
+        let roots = [Path::new("/projects/lib"), Path::new("/projects/app")];
+        db.save_workspace(workspace_with(1, &roots, empty_pane_group(), None))
+            .await;
+        db.save_workspace(workspace_with(
+            2,
+            &[Path::new("/projects/notes.txt")],
+            empty_pane_group(),
+            None,
+        ))
+        .await;
+        db.save_workspace(workspace_with(3, &[], pane_with_items(&[1]), None))
+            .await;
+
+        let saved_rows = db.recent_workspaces().expect("read original history");
+        let projects = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("read welcome history");
+        let [project] = projects.as_slice() else {
+            panic!("only the multi-root workspace should be listed");
+        };
+        assert_eq!(project.workspace.workspace_id, WorkspaceId(1));
+        assert_eq!(
+            project
+                .workspace
+                .paths
+                .ordered_paths()
+                .map(PathBuf::as_path)
+                .collect::<Vec<_>>(),
+            roots
+        );
+        assert_eq!(project.availability, ProjectAvailability::Missing);
+        assert!(
+            db.recent_project_workspaces(fs.as_ref())
+                .await
+                .expect("read available projects")
+                .is_empty()
+        );
+
+        fs.insert_tree("/projects/lib", json!({})).await;
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Available
+        );
+        fs.remove_dir(Path::new("/projects/app"), Default::default())
+            .await
+            .expect("move second root");
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Missing
+        );
+        assert_eq!(db.recent_workspaces().expect("reread history"), saved_rows);
+    }
+
+    #[gpui::test]
+    async fn test_welcome_projects_break_timestamp_ties_by_newest_id(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let db = WorkspaceDb::open_test_db("welcome_timestamp_ties").await;
+        for (id, directory, timestamp) in [
+            (1, "/commerce/orders", "2024-01-01 12:30:00"),
+            (2, "/sandbox/orders", "2024-01-01 12:30:00"),
+            (3, "/archive/orders", "2023-12-31 23:59:59"),
+        ] {
+            fs.insert_tree(directory, json!({})).await;
+            let workspace = workspace_with(id, &[Path::new(directory)], empty_pane_group(), None);
+            let workspace_id = workspace.id;
+            db.save_workspace(workspace).await;
+            db.set_timestamp_for_tests(workspace_id, timestamp.to_owned())
+                .await
+                .expect("set last opened");
+        }
+        let projects = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("load projects");
+        let expected = [WorkspaceId(2), WorkspaceId(1), WorkspaceId(3)];
+        assert_eq!(
+            projects
+                .iter()
+                .map(|row| row.workspace.workspace_id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let recent = db
+            .recent_project_workspaces(fs.as_ref())
+            .await
+            .expect("open recent");
+        assert_eq!(
+            recent
+                .iter()
+                .map(|row| row.workspace_id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[gpui::test]
+    async fn test_welcome_projects_prefer_latest_usable_worktree(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let db =
+            WorkspaceDb::open_test_db("test_welcome_projects_prefer_latest_usable_worktree").await;
+        fs.insert_tree(
+            "/repo",
+            json!({".git": {"worktrees": {"topic": {
+                "commondir": "../../", "HEAD": "ref: refs/heads/topic"
+            }}}}),
+        )
+        .await;
+        fs.insert_tree(
+            "/checkout",
+            json!({".git": "gitdir: /repo/.git/worktrees/topic"}),
+        )
+        .await;
+        fs.insert_tree("/other", json!({})).await;
+        for (id, path) in [
+            (1, "/repo"),
+            (2, "/checkout"),
+            (3, "/other"),
+            (4, "/gone"),
+            (5, r"\\files\share\checkout"),
+        ] {
+            let mut workspace = workspace_with(id, &[Path::new(path)], empty_pane_group(), None);
+            if matches!(path, "/gone" | r"\\files\share\checkout") {
+                workspace.identity_paths = Some(PathList::new(&["/repo"]));
+            }
+            let workspace_id = workspace.id;
+            db.save_workspace(workspace).await;
+            db.set_timestamp_for_tests(workspace_id, format!("2024-01-01 00:00:0{id}"))
+                .await
+                .expect("set order");
+        }
+        let projects = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("read welcome history");
+        let [checkout, other] = projects.as_slice() else {
+            panic!("the worktrees should occupy a single row");
+        };
+        assert_eq!(checkout.availability, ProjectAvailability::Available);
+        assert_eq!(checkout.workspace.workspace_id, WorkspaceId(2));
+        assert_eq!(checkout.workspace.paths, PathList::new(&["/checkout"]));
+        assert_eq!(checkout.workspace.identity_paths, PathList::new(&["/repo"]));
+        assert_eq!(other.workspace.workspace_id, WorkspaceId(3));
+
+        fs.insert_tree("/gone", json!({})).await;
+        let refreshed = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("refresh welcome history");
+        let restored = refreshed.first().expect("restored checkout");
+        assert_eq!(restored.workspace.workspace_id, WorkspaceId(4));
+        assert_eq!(restored.workspace.paths, PathList::new(&["/gone"]));
+    }
+
+    #[gpui::test]
+    async fn test_welcome_projects_do_not_probe_remote_hosts(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let db = WorkspaceDb::open_test_db("test_welcome_projects_do_not_probe_remote_hosts").await;
+        for (id, host) in [(1, "host-a"), (2, "host-b")] {
+            db.save_workspace(SerializedWorkspace {
+                identity_paths: Some(PathList::new(&["/repo"])),
+                path_style: PathStyle::Unix,
+                ..remote_workspace_with(id, host, &[Path::new("/checkout")])
+            })
+            .await;
+        }
+        let projects = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("read remote history");
+        assert_eq!(projects.len(), 2);
+        for project in projects {
+            assert_eq!(project.availability, ProjectAvailability::Available);
+            assert_eq!(
+                project.check(fs.as_ref()).await,
+                ProjectAvailability::Available
+            );
+            assert_eq!(project.workspace.paths, PathList::new(&["/checkout"]));
+            assert_eq!(project.workspace.identity_paths, PathList::new(&["/repo"]));
+            assert_eq!(project.workspace.effective_path_style(), PathStyle::Unix);
+        }
+        assert_eq!(fs.metadata_call_count(), 0);
+    }
+
+    #[gpui::test]
+    async fn test_welcome_projects_never_probe_mixed_unc_roots(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let db =
+            WorkspaceDb::open_test_db("test_welcome_projects_never_probe_mixed_unc_roots").await;
+        let local = if cfg!(windows) { r"C:\app" } else { "/app" };
+        let shares = [
+            r"\\files\share\lib",
+            r"\\?\UNC\files\archive\lib",
+            r"\\wsl.localhost\Distro\lib",
+            #[cfg(windows)]
+            "//files/other/lib",
+        ];
+        for (index, share) in shares.iter().enumerate() {
+            // Deserialization preserves the extended UNC spelling that PathList::new
+            // can simplify on Windows. The local root sorts first.
+            let paths = PathList::deserialize(&SerializedPathList {
+                paths: format!("{local}\n{share}"),
+                order: "0,1".to_owned(),
+            });
+            db.save_workspace(SerializedWorkspace {
+                paths,
+                ..workspace_with(index as u64 + 1, &[], empty_pane_group(), None)
+            })
+            .await;
+        }
+        let projects = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("read shared history");
+        assert_eq!(projects.len(), shares.len());
+        for project in projects {
+            assert_eq!(project.workspace.paths.paths().len(), 2);
+            assert_eq!(project.availability, ProjectAvailability::Inaccessible);
+            assert_eq!(
+                project.check(fs.as_ref()).await,
+                ProjectAvailability::Inaccessible
+            );
+        }
+        assert_eq!(fs.metadata_call_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_welcome_projects_keep_dangling_symlink_roots(cx: &mut gpui::TestAppContext) {
+        let fs = fs::RealFs::new(None, cx.executor());
+        let db =
+            WorkspaceDb::open_test_db("test_welcome_projects_keep_dangling_symlink_roots").await;
+        let temp = tempfile::tempdir().expect("create fixture");
+        let root = temp.path().join("app");
+        let link = temp.path().join("lib");
+        let target = temp.path().join("target");
+        std::fs::create_dir(&root).expect("create first root");
+        std::os::unix::fs::symlink(&target, &link).expect("link missing root");
+        db.save_workspace(workspace_with(1, &[&link, &root], empty_pane_group(), None))
+            .await;
+
+        let projects = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("read welcome history");
+        let project = projects.first().expect("keep the incomplete workspace");
+        assert_eq!(project.availability, ProjectAvailability::Missing);
+        std::fs::create_dir(&target).expect("restore symlink target");
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Available
+        );
+        std::fs::remove_dir(&target).expect("move symlink target");
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Missing
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_welcome_projects_recheck_after_io_failure(cx: &mut gpui::TestAppContext) {
+        let fs = fs::RealFs::new(None, cx.executor());
+        let db = WorkspaceDb::open_test_db("test_welcome_projects_recheck_after_io_failure").await;
+        let temp = tempfile::tempdir().expect("create fixture");
+        let parent = temp.path().join("loop");
+        let root = parent.join("project");
+        // A loop in an ancestor makes stat fail even under privileged test runners.
+        std::os::unix::fs::symlink("loop", &parent).expect("create loop");
+        db.save_workspace(workspace_with(1, &[&root], empty_pane_group(), None))
+            .await;
+        let projects = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("read welcome history");
+        let project = projects.first().expect("inaccessible project");
+        assert_eq!(project.availability, ProjectAvailability::Inaccessible);
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Inaccessible
+        );
+
+        std::fs::remove_file(&parent).expect("remove fixture symlink");
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Missing
+        );
+        std::fs::create_dir_all(&root).expect("restore directory");
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Available
+        );
+        std::fs::remove_dir(&root).expect("move directory");
+        std::fs::write(&root, "not a directory").expect("replace with file");
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Missing
+        );
+        assert!(
+            db.welcome_projects(fs.as_ref())
+                .await
+                .expect("refresh file-only history")
+                .is_empty()
+        );
     }
 
     #[gpui::test]

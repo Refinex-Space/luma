@@ -8,6 +8,21 @@ use ui::{IconButtonShape, Tooltip, prelude::*};
 use workspace::item::{ItemBufferKind, ItemEvent, ItemHandle};
 use workspace::{ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView};
 
+gpui::actions!(
+    onboarding,
+    [
+        /// Resets the hint about editing files in search results.
+        ResetHints
+    ]
+);
+
+pub(super) fn init(cx: &mut App) {
+    cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
+        workspace.register_action(|_, _: &ResetHints, _, cx| MultibufferHint::set_count(0, cx));
+    })
+    .detach();
+}
+
 pub struct MultibufferHint {
     shown_on: HashSet<EntityId>,
     active_item: Option<Box<dyn ItemHandle>>,
@@ -57,7 +72,7 @@ impl MultibufferHint {
         Self::set_count(Self::shown_count(cx) + 1, cx)
     }
 
-    pub(crate) fn set_count(count: usize, cx: &mut App) {
+    fn set_count(count: usize, cx: &mut App) {
         Self::counter(cx).store(count, Ordering::Relaxed);
 
         let kvp = KeyValueStore::global(cx);
@@ -166,7 +181,7 @@ impl Render for MultibufferHint {
                                     .color(Color::Muted),
                             )
                             .on_click(move |_event, _, cx| {
-                                cx.open_url("https://zed.dev/docs/multibuffers")
+                                cx.open_url(&format!("{}/multibuffers.md", super::DOCS_URL))
                             }),
                     ),
             )

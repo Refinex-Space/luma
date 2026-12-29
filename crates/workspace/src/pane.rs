@@ -843,6 +843,10 @@ impl Pane {
         self.should_display_tab_bar = Rc::new(should_display_tab_bar);
     }
 
+    pub(crate) fn welcome_page(&self) -> Option<&Entity<crate::welcome::WelcomePage>> {
+        self.welcome_page.as_ref()
+    }
+
     pub fn set_should_display_welcome_page(&mut self, should_display_welcome_page: bool) {
         self.should_display_welcome_page = should_display_welcome_page;
     }
@@ -1038,10 +1042,20 @@ impl Pane {
             .is_agent_mode()
             .then(|| workspace.agent_editor_tools(window, cx));
         if tools.is_none() && !split && project.read(cx).visible_worktrees(cx).next().is_none() {
+            // The empty pane can receive focus before its first child belongs
+            // to the dispatch tree. Never steal it back from a modal or tab.
+            if self.focus_handle.is_focused(window) {
+                cx.on_next_frame(window, |pane, window, cx| {
+                    if pane.focus_handle.is_focused(window) && pane.active_item().is_none() {
+                        let target = pane.preferred_focus_handle(window, cx);
+                        if target != pane.focus_handle {
+                            target.focus(window, cx);
+                        }
+                    }
+                });
+            }
             let welcome = self.welcome_page.get_or_insert_with(|| {
-                cx.new(|cx| {
-                    crate::welcome::WelcomePage::new(self.workspace.clone(), true, window, cx)
-                })
+                cx.new(|cx| crate::welcome::WelcomePage::new(self.workspace.clone(), window, cx))
             });
             return Some(welcome.clone().into_any_element());
         }

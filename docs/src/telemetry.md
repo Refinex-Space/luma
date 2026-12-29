@@ -5,7 +5,7 @@ description: "How to control usage metrics and crash reporting in Luma."
 
 # Telemetry in Luma
 
-Luma defaults to **off** for both usage metrics and crash reports. Existing explicit preferences still apply. Importing settings from VS Code or Cursor leaves these preferences unchanged.
+Luma defaults to **off** for both usage metrics and crash reports. Existing explicit preferences still apply.
 
 These controls apply to client telemetry. Hosted services such as Zed AI and real-time collaboration process their own requests and account data.
 

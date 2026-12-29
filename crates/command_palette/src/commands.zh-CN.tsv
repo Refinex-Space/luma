@@ -537,6 +537,7 @@ NewChangelist	新建变更列表
 NewDataSource	新建数据源
 NewDirectory	新建目录
 NewFile	新建文件
+NewProject	新建项目
 NewFileSplitHorizontal	在水平拆分窗格中新建文件
 NewFileSplitVertical	在垂直拆分窗格中新建文件
 NewJournalEntry	新建日志条目
@@ -608,7 +609,6 @@ OpenManager	打开管理器
 OpenMarkdownPreview	打开 Markdown 预览
 OpenModifiedFiles	打开已修改的文件
 OpenNotebook	打开笔记本
-OpenOnboarding	打开入门引导
 OpenOutputInEditor	在编辑器中打开输出
 OpenPerformanceProfiler	打开性能分析器
 OpenPermalinkToLine	打开行永久链接
@@ -949,7 +949,6 @@ ToggleAllDocks	切换所有停靠区
 ToggleAllSearchResults	切换所有搜索结果
 ToggleArgumentsFocus	切换参数焦点
 ToggleAutoSignatureHelp	切换自动签名帮助
-ToggleBaseKeymapSelector	切换基础键位方案选择器
 ToggleBlockComments	切换块注释
 ToggleBlockQuote	切换块引用
 ToggleBookmark	切换书签
@@ -1119,8 +1118,6 @@ ExpandExcerptsUp	向上展开代码片段
 FocusCenterPane	聚焦中央窗格
 FoldAtLevel	按级别折叠
 HandleInput	处理输入
-ImportCursorSettings	导入 Cursor 设置
-ImportVsCodeSettings	导入 VS Code 设置
 InitializeDevContainer	初始化开发容器
 InsertSnippet	插入代码片段
 MoveDownByLines	向下移动指定行数

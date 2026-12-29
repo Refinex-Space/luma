@@ -103,6 +103,9 @@ impl From<PathEvent> for PathBuf {
 #[async_trait::async_trait]
 pub trait Fs: Send + Sync {
     async fn create_dir(&self, path: &Path) -> Result<()>;
+    /// Creates one directory under an existing parent. A competing creator, file or
+    /// dangling symlink at the final component must fail with `AlreadyExists`.
+    async fn create_dir_exclusive(&self, path: &Path) -> Result<()>;
     async fn create_symlink(&self, path: &Path, target: PathBuf) -> Result<()>;
     async fn create_file(&self, path: &Path, options: CreateOptions) -> Result<()>;
     async fn create_file_with(
@@ -837,6 +840,10 @@ fn read_dir_entries(path: PathBuf) -> Result<impl Send + Iterator<Item = Result<
 impl Fs for RealFs {
     async fn create_dir(&self, path: &Path) -> Result<()> {
         Ok(smol::fs::create_dir_all(path).await?)
+    }
+
+    async fn create_dir_exclusive(&self, path: &Path) -> Result<()> {
+        Ok(smol::fs::create_dir(path).await?)
     }
 
     async fn create_symlink(&self, path: &Path, target: PathBuf) -> Result<()> {
@@ -3278,6 +3285,37 @@ impl Fs for FakeFs {
         Ok(())
     }
 
+    async fn create_dir_exclusive(&self, path: &Path) -> Result<()> {
+        self.simulate_random_delay().await;
+        let mut state = self.state.lock();
+        // Resolve the parent only. Even a dangling final symlink owns its name.
+        if state.canonicalize(path, false).is_some() {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+        }
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .context("invalid directory name")?;
+        let parent = path.parent().context("missing parent directory")?;
+        let inode = state.get_and_increment_inode();
+        let mtime = state.get_and_increment_mtime();
+        let FakeFsEntry::Dir { entries, .. } = state.entry(parent)? else {
+            return Err(io::Error::from(io::ErrorKind::NotADirectory).into());
+        };
+        entries.insert(
+            name.into(),
+            FakeFsEntry::Dir {
+                inode,
+                mtime,
+                len: 0,
+                entries: Default::default(),
+                git_repo_state: None,
+            },
+        );
+        state.emit_event([(path, Some(PathEventKind::Created))]);
+        Ok(())
+    }
+
     async fn create_file(&self, path: &Path, options: CreateOptions) -> Result<()> {
         self.simulate_random_delay().await;
         let mut state = self.state.lock();
@@ -4037,6 +4075,67 @@ fn atomic_replace<P: AsRef<Path>>(
             None,
             None,
         )
+    }
+}
+
+#[cfg(test)]
+mod create_dir_exclusive_tests {
+    use super::*;
+
+    async fn check_exclusive_creation(fs: &dyn Fs, parent: &Path) {
+        let missing = parent.join("missing");
+        assert!(
+            fs.create_dir_exclusive(&missing.join("child"))
+                .await
+                .is_err()
+        );
+        assert!(!fs.path_exists(&missing));
+
+        let path = parent.join("project");
+        let (left, right) = futures::join!(
+            fs.create_dir_exclusive(&path),
+            fs.create_dir_exclusive(&path)
+        );
+        assert_ne!(left.is_ok(), right.is_ok());
+        let failure = left.and(right).expect_err("only one creator may win");
+        assert_eq!(
+            failure.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert!(fs.is_dir(&path).await);
+        let file = path.join("notes");
+        fs.write(&file, b"preserve").await.expect("fixture file");
+        assert!(fs.create_dir_exclusive(&file).await.is_err());
+        assert!(fs.create_dir_exclusive(&path).await.is_err());
+        assert_eq!(fs.load(&file).await.expect("original file"), "preserve");
+    }
+
+    #[gpui::test]
+    async fn real_create_dir_exclusive(executor: BackgroundExecutor) {
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor);
+        let temporary = TempDir::new().expect("temporary directory");
+        check_exclusive_creation(fs.as_ref(), temporary.path()).await;
+    }
+
+    #[gpui::test]
+    async fn fake_create_dir_exclusive(executor: BackgroundExecutor) {
+        let fs = FakeFs::new(executor);
+        let root = Path::new(util::path!("/"));
+        check_exclusive_creation(fs.as_ref(), root).await;
+        fs.set_case_sensitive(false);
+        assert!(
+            fs.create_dir_exclusive(&root.join("PROJECT"))
+                .await
+                .is_err()
+        );
+
+        let link = root.join("link");
+        fs.create_symlink(&link, root.join("missing"))
+            .await
+            .expect("fixture link");
+        assert!(fs.create_dir_exclusive(&link).await.is_err());
+        assert!(fs.is_symlink(&link).await.expect("original link"));
     }
 }
 

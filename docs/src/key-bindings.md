@@ -1,50 +1,43 @@
 ---
-title: Key Bindings and Shortcuts - Zed
-description: Customize Zed's keyboard shortcuts. Rebind actions, create key sequences, and set context-specific bindings.
+title: Key Bindings and Shortcuts - Luma
+description: Customize shortcuts in Luma, create key sequences, and set context-specific bindings.
 ---
 
 # Key bindings
 
-Zed's key binding system is fully customizable. You can rebind any action, create key sequences, and define context-specific bindings.
-
-## Predefined Keymaps
-
-If you're used to a specific editor's defaults, you can change your `base_keymap` through the settings window ({#kb zed::OpenSettings}) or directly through your `settings.json` file ({#kb zed::OpenSettingsFile}).
-We currently support:
-
-- Zed (default)
-- VS Code
-- Atom
-- Emacs (Beta)
-- JetBrains
-- Sublime Text
-- TextMate
-- Cursor
-- None (disables _all_ key bindings)
-
-This setting can also be changed via the command palette through the {#action zed::ToggleBaseKeymapSelector} action.
-
-You can also enable `vim_mode` or `helix_mode`, which add modal bindings.
-For more information, see the documentation for [Vim mode](./vim.md) and [Helix mode](./helix.md).
+Luma includes keyboard shortcuts for your platform. To see the built-in bindings, run {#action zed::OpenDefaultKeymap} from the [command palette](./command-palette.md).
 
 ## Keymap Editor
 
-You can access the keymap editor through the {#kb zed::OpenKeymap} action or by running {#action zed::OpenKeymap} action from the [command palette](./command-palette.md). You can easily add or change a keybind for an action with the `Change Keybinding` or `Add Keybinding` button on the command palette's left bottom corner.
+Open the Keymap Editor with {#kb zed::OpenKeymap} or run {#action zed::OpenKeymap}. Search for an action, then double-click its row or press `Enter` to edit the shortcut. Luma saves your changes in `keymap.json`.
 
-In there, you can see all of the existing actions in Zed as well as the associated keybindings set to them by default.
+For modal editing, enable [Vim mode](./vim.md) or [Helix mode](./helix.md) in Settings.
 
-You can also customize them right from there, either by clicking on the pencil icon that appears when you hover over a particular action, by double-clicking on the action row, or by pressing the `enter` key.
+## Editing shortcuts {#editing-shortcuts}
 
-Anything that you end up doing on the keymap editor also gets reflected on the `keymap.json` file.
+These are the defaults for common editing actions. See the [navigation shortcuts](./finding-navigating.md#quick-reference) for file, symbol, and text search.
+
+| Action                         | Shortcut                                                                          |
+| ------------------------------ | --------------------------------------------------------------------------------- |
+| Rename a symbol                | {#kb editor::Rename}                                                              |
+| Format the file                | {#kb editor::Format}                                                              |
+| Duplicate the current line     | {#kb editor::DuplicateLineDown}                                                   |
+| Delete a line                  | {#kb editor::DeleteLine}                                                          |
+| Move a line up or down         | {#kb editor::MoveLineUp} / {#kb editor::MoveLineDown}                             |
+| Expand or shrink the selection | {#kb editor::SelectLargerSyntaxNode} / {#kb editor::SelectSmallerSyntaxNode}      |
+| Move by subword                | {#kb editor::MoveToPreviousSubwordStart} / {#kb editor::MoveToNextSubwordEnd}     |
+| Select by subword              | {#kb editor::SelectToPreviousSubwordStart} / {#kb editor::SelectToNextSubwordEnd} |
+| Toggle comments                | {#kb editor::ToggleComments}                                                      |
+| Go back or forward             | {#kb pane::GoBack} / {#kb pane::GoForward}                                        |
 
 ## User Keymaps
 
-The keymap file is stored in the following locations for each platform:
+Run {#action zed::OpenKeymapFile} from the command palette to open your personal `keymap.json`. Its location depends on your configuration.
 
-- macOS/Linux: `~/.config/zed/keymap.json`
-- Windows: `~\AppData\Roaming\Zed/keymap.json`
-
-You can open the keymap with the {#action zed::OpenKeymapFile} action from the command palette.
+- macOS uses `~/.config/luma/keymap.json`.
+- Linux and FreeBSD use `$XDG_CONFIG_HOME/luma/keymap.json`, usually `~/.config/luma/keymap.json`. Flatpak checks `FLATPAK_XDG_CONFIG_HOME` first.
+- Windows uses `%APPDATA%\Luma\keymap.json`.
+- With `--user-data-dir <dir>`, Luma uses `<dir>/config/keymap.json`.
 
 This file contains a JSON array of objects with `"bindings"`.
 If no `"context"` is set, the bindings are always active.
@@ -73,12 +66,6 @@ For example:
   }
 ]
 ```
-
-You can see all of Zed's default bindings for each platform in the default keymaps files:
-
-- [macOS](https://github.com/zed-industries/zed/blob/main/assets/keymaps/default-macos.json)
-- [Windows](https://github.com/zed-industries/zed/blob/main/assets/keymaps/default-windows.json)
-- [Linux](https://github.com/zed-industries/zed/blob/main/assets/keymaps/default-linux.json).
 
 If you want to debug problems with custom keymaps, you can use {#action dev::OpenKeyContextView} from the command palette.
 Please file [an issue](https://github.com/zed-industries/zed) if you run into something you think should work but isn't.
@@ -115,7 +102,7 @@ The `shift-` modifier can only be used in combination with a letter to indicate 
 
 The `alt-` modifier can be used on many layouts to generate a different key. For example, on a macOS US keyboard, the combination `alt-c` types `ç`. You can match against either in your keymap file, though by convention, Zed spells this combination as `alt-c`.
 
-It is possible to match against typing a modifier key on its own. For example, `shift shift` can be used to implement JetBrains' 'Search Everywhere' shortcut. In this case, the binding happens on key release instead of on keypress.
+You can bind a modifier key on its own. For example, `shift shift` triggers on the second release of `Shift`. Luma uses this sequence for [Search Everywhere](./finding-navigating.md#search-everywhere) by default.
 
 ### Contexts
 
@@ -159,8 +146,7 @@ If you're using Vim mode, we have information on how [vim modes influence the co
 
 ### Actions
 
-Almost all of Zed's functionality is exposed as actions.
-Although there is no explicitly documented list, you can find most of them by searching in the command palette, by looking in the default keymaps for [macOS](https://github.com/zed-industries/zed/blob/main/assets/keymaps/default-macos.json), [Windows](https://github.com/zed-industries/zed/blob/main/assets/keymaps/default-windows.json) or [Linux](https://github.com/zed-industries/zed/blob/main/assets/keymaps/default-linux.json), or by using Zed's autocomplete in your keymap file.
+Find actions in the Keymap Editor or use autocomplete in `keymap.json`. To look up a built-in shortcut, run {#action zed::OpenDefaultKeymap}.
 
 Most actions do not require any arguments, and so you can bind them as strings: `"ctrl-a": "language_selector::Toggle"`. Some require a single argument and must be bound as an array: `"cmd-1": ["workspace::ActivatePane", 0]`. Some actions require multiple arguments and are bound as an array of a string and an object: `"ctrl-a": ["pane::DeploySearch", { "replace_enabled": true }]`.
 
@@ -357,9 +343,9 @@ See the [tasks documentation](tasks.md#custom-keybindings-for-tasks) for more.
 
 ### Subword Navigation
 
-Zed exposes word and subword motions as separate actions. Word motions stop at whitespace and punctuation boundaries, while subword motions also stop inside identifiers such as `camelCase`, `PascalCase`, and `snake_case`.
+Word motions stop at whitespace and punctuation. Subword motions also stop inside identifiers such as `camelCase`, `PascalCase`, and `snake_case`.
 
-The JetBrains base keymap uses editor-local `alt-left` / `alt-right` and `shift-alt-left` / `shift-alt-right` for subword navigation to match JetBrains-style CamelHump navigation. If you use another base keymap and want that behavior, add this to your `keymap.json`:
+To move by subword with `Alt+Left` and `Alt+Right` and extend the selection with `Shift`, add these bindings to `keymap.json`.
 
 ```json [keymap]
 [
@@ -375,7 +361,7 @@ The JetBrains base keymap uses editor-local `alt-left` / `alt-right` and `shift-
 ]
 ```
 
-If you use the JetBrains base keymap and want `alt-left` / `alt-right` to keep moving between tabs in editors, add this override:
+To use `Alt+Left` and `Alt+Right` for switching tabs in editors, use the following bindings.
 
 ```json [keymap]
 [
