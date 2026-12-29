@@ -1028,6 +1028,7 @@ async fn indexed_jump_rechecks_identity_before_open_and_before_selection(cx: &mu
         LineEnding,
         UnsavedRename,
         Language,
+        Manifest,
         Worktree,
     }
 
@@ -1047,6 +1048,7 @@ async fn indexed_jump_rechecks_identity_before_open_and_before_selection(cx: &mu
             Change::LineEnding,
             Change::UnsavedRename,
             Change::Language,
+            Change::Manifest,
             Change::Worktree,
         ] {
             fs.insert_tree(directory, json!({"other.rs": "pub struct Shipment;\n"}))
@@ -1068,7 +1070,7 @@ async fn indexed_jump_rechecks_identity_before_open_and_before_selection(cx: &mu
             settle(cx);
             modal(&workspace,cx).update(cx,|picker,_|{
                 assert!(picker.hits.iter().filter(|hit|hit.title=="Shipment").count() >= 2, "same name in both roots");
-                picker.selected = picker.hits.iter().position(|hit|matches!(&hit.target,Target::Indexed(symbol) if symbol.path==path && symbol.name=="Shipment")).expect("indexed target");
+                picker.selected = picker.hits.iter().position(|hit|matches!(&hit.target,Target::Indexed(symbol, _) if symbol.path==path && symbol.name=="Shipment")).expect("indexed target");
             });
             let (release, gate) = futures::channel::oneshot::channel();
             PAUSED_JUMP.with_borrow_mut(|slot| assert!(slot.replace((phase, gate)).is_none()));
@@ -1111,6 +1113,14 @@ async fn indexed_jump_rechecks_identity_before_open_and_before_selection(cx: &mu
                     assert!(buffer.is_dirty());
                 }),
                 Change::Language => buffer.update(cx, |buffer, cx| buffer.set_language(None, cx)),
+                Change::Manifest => {
+                    fs.insert_file(
+                        &directory.join("Cargo.toml"),
+                        b"[features]\nserver = []\n".to_vec(),
+                    )
+                    .await;
+                    settle(cx);
+                }
                 Change::Worktree => {
                     project.update(cx, |project, cx| project.remove_worktree(root, cx));
                     let replacement = project
@@ -1202,8 +1212,8 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
             cx,
             |_, _| None,
             move |project, cx| match cache.as_ref() {
-                Some(dir) => SymbolIndex::test_with_cache(project, dir.clone(), cx),
-                None => SymbolIndex::new(project, cx),
+                Some(dir) => cx.new(|cx| SymbolIndex::test_with_cache(project, dir.clone(), cx)),
+                None => SymbolIndex::shared(project, cx),
             },
         )
     });
@@ -1275,7 +1285,7 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
     let _matches = cx.cx.update(|cx| {
         cx.observe(&picker, move |picker, cx| {
             let modal = picker.read(cx);
-            if !matched && modal.hits.iter().any(|hit| matches!(&hit.target,Target::Indexed(symbol) if symbol.name=="BufferSearchBar" && symbol.path.path.as_unix_str()=="crates/search/src/buffer_search.rs")) {
+            if !matched && modal.hits.iter().any(|hit| matches!(&hit.target,Target::Indexed(symbol, _) if symbol.name=="BufferSearchBar" && symbol.path.path.as_unix_str()=="crates/search/src/buffer_search.rs")) {
                 eprintln!(
                     "SYMBOL first_target_ms={:.2} building={}",
                     started.elapsed().as_secs_f64() * 1000.,
@@ -1382,7 +1392,7 @@ async fn benchmark_workspace_symbols(cx: &mut TestAppContext) {
             settle(cx);
             picker.read_with(cx, |picker, cx| {
                 let rank = picker.hits.iter().position(|hit| {
-                    matches!(&hit.target, Target::Indexed(symbol)
+                    matches!(&hit.target, Target::Indexed(symbol, _)
                         if symbol.name == expected && symbol.path.path.as_unix_str() == path)
                 }).map(|rank| rank + 1);
                 let open = project.read(cx).opened_buffers(cx).len();
@@ -1741,7 +1751,7 @@ async fn same_line_overloads_stay_separate_and_cannot_jump_to_another_overload(
             .hits
             .iter()
             .map(|hit| match &hit.target {
-                Target::Indexed(symbol) => symbol.clone(),
+                Target::Indexed(symbol, _) => symbol.clone(),
                 _ => panic!("expected indexed overload"),
             })
             .collect::<Vec<_>>()
@@ -1764,6 +1774,165 @@ async fn same_line_overloads_stay_separate_and_cannot_jump_to_another_overload(
                 .resolve(&snapshot)
                 .expect("resolve"),
             Some(17..21)
+        );
+    });
+}
+
+#[gpui::test]
+async fn shared_service_keeps_the_correct_root_after_cancel_retry_and_remove(
+    cx: &mut TestAppContext,
+) {
+    use project::lsp_store::SymbolLocation;
+    let (workspace, cx) = setup(cx).await;
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let (fs, origin) = project.read_with(cx, |project, cx| {
+        (
+            project.fs().as_fake(),
+            project
+                .visible_worktrees(cx)
+                .next()
+                .expect("first")
+                .read(cx)
+                .id(),
+        )
+    });
+    let directory = std::path::Path::new(path!("/second"));
+    fs.insert_tree(directory, json!({"other.rs":"struct ServiceResult;"}))
+        .await;
+    let root = project
+        .update(cx, |project, cx| {
+            project.create_worktree(directory, true, cx)
+        })
+        .await
+        .expect("root");
+    let other = root.read_with(cx, |tree, _| tree.id());
+    settle(cx);
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("ServiceResult");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    let index = picker.read_with(cx, |picker, _| picker.index.clone());
+    fs.insert_file(
+        path!("/workspace/src/reader.rs"),
+        b"pub fn edited() {}".to_vec(),
+    )
+    .await;
+    cx.run_until_parked();
+    let versions = index.read_with(cx, |index, _| index.analysis_versions());
+    let make_target = |path: SymbolLocation, versions: &AnalysisVersions| {
+        Target::Symbol(
+            Arc::new(Symbol {
+                language_server_name: language::LanguageServerName::new_static("shared"),
+                source_worktree_id: origin,
+                source_language_server_id: language::LanguageServerId(1),
+                path,
+                label: language::CodeLabel::plain("ServiceResult".to_string(), None),
+                name: "ServiceResult".to_string(),
+                kind: language::SymbolKind::Struct,
+                range: Default::default(),
+                container_name: None,
+            }),
+            None,
+            versions.clone(),
+        )
+    };
+    let result = make_target(
+        SymbolLocation::InProject(ProjectPath {
+            worktree_id: other,
+            path: rel_path("other.rs").into(),
+        }),
+        &versions,
+    );
+    let is_current = |target: &Target, cx: &VisualTestContext| {
+        project.read_with(cx, |project, cx| target.is_current(project, cx))
+    };
+    assert!(is_current(&result, cx));
+    index.update(cx, |index, cx| {
+        let run = index.root_progress(origin).expect("first");
+        assert!(index.cancel_root(origin, run.generation, cx));
+    });
+    settle(cx);
+    assert!(
+        is_current(&result, cx),
+        "unrelated root cancelled a shared server's result"
+    );
+    index.update(cx, |index, cx| {
+        let cancelled = index.root_progress(origin).expect("cancelled");
+        assert!(index.retry_root(origin, cancelled.generation, cx));
+    });
+    settle(cx);
+    settle(cx);
+    let resumed = picker.read_with(cx, |picker, cx| {
+        let index = picker.index.read(cx);
+        assert!(!versions.matches(index));
+        let resumed = picker
+            .search
+            .server_versions
+            .clone()
+            .expect("renewed service query");
+        assert!(resumed.matches(index));
+        assert!(resumed.is_current(origin, project.read(cx), cx));
+        assert!(!picker.search.pending());
+        resumed
+    });
+
+    project.update(cx, |project, cx| project.remove_worktree(other, cx));
+    settle(cx);
+    assert!(!is_current(&result, cx));
+    let external = |path: std::path::PathBuf, versions: &AnalysisVersions| {
+        make_target(
+            SymbolLocation::OutsideProject {
+                abs_path: path.into(),
+                signature: [0; 32],
+            },
+            versions,
+        )
+    };
+    project.read_with(cx, |project, cx| {
+        assert!(
+            external(
+                std::path::Path::new(path!("/third")).join("lib.rs"),
+                &resumed
+            )
+            .is_current(project, cx)
+        );
+        assert!(!external(directory.join("other.rs"), &resumed).is_current(project, cx));
+    });
+
+    settle(cx);
+    picker.update_in(cx, |picker, window, cx| {
+        picker.filters.include_external = true;
+        let versions = picker
+            .search
+            .server_versions
+            .as_ref()
+            .expect("fresh request");
+        assert!(versions.matches(index.read(cx)));
+        assert!(!resumed.matches(index.read(cx)));
+        let cancelled = picker.search.cancelled.clone();
+        let hits = [
+            ("private", directory.join("other.rs")),
+            (
+                "library",
+                std::path::Path::new(path!("/third")).join("lib.rs"),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, path)| Hit {
+            tab: Tab::Classes,
+            title: name.into(),
+            detail: SharedString::default(),
+            location: name.into(),
+            positions: Vec::new(),
+            target: external(path, versions),
+            rank: (0, 0),
+        })
+        .collect();
+        picker.receive(&cancelled, hits, false, window, cx);
+        assert!(picker.hits.iter().any(|hit| hit.title == "library"));
+        assert!(
+            !picker.hits.iter().any(|hit| hit.title == "private"),
+            "a refreshed query exposed a former project file as a library"
         );
     });
 }

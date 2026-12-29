@@ -3145,6 +3145,300 @@ mod tests {
         );
     }
 
+    fn wait_for_symbol_status(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(800));
+        cx.run_until_parked();
+    }
+
+    fn open_symbol_status(cx: &mut VisualTestContext) {
+        let trigger = cx
+            .debug_bounds("status-symbol-index")
+            .expect("visible symbol indexing tasks");
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        focus_symbol_menu(cx);
+    }
+
+    fn focus_symbol_menu(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test(iterations = 3)]
+    async fn root_index_status_cancels_and_retries_only_the_selected_root(cx: &mut TestAppContext) {
+        use project::symbol_index::{RootIndexState, SymbolIndex};
+
+        let app = init_test(cx);
+        let fs = app.fs.as_fake();
+        fs.insert_tree(
+            path!("/parent"),
+            json!({"slow":{"a.rs":"struct Slow;"},"fast":{"b.rs":"struct Fast;"}}),
+        )
+        .await;
+        let project = Project::test(
+            app.fs.clone(),
+            [
+                path!("/parent/slow").as_ref(),
+                path!("/parent/fast").as_ref(),
+            ],
+            cx,
+        )
+        .await;
+        let [slow, fast] = project.read_with(cx, |project, cx| {
+            project.languages().add(language::rust_lang());
+            [path!("/parent/slow/a.rs"), path!("/parent/fast/b.rs")].map(|path| {
+                project
+                    .find_project_path(path, cx)
+                    .expect("root")
+                    .worktree_id
+            })
+        });
+        fs.before_load_bytes(
+            path!("/parent/slow/a.rs"),
+            Box::pin(futures::future::pending()),
+        );
+        let index = cx.update(|cx| SymbolIndex::shared(project.clone(), cx));
+        let (_, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(480.), px(480.)));
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("status-symbol-index").is_none());
+        wait_for_symbol_status(cx);
+        let root = |id, cx: &VisualTestContext| {
+            index.read_with(cx, |index, _| index.root_progress(id).expect("root status"))
+        };
+        let finished = root(fast, cx);
+        assert_eq!(finished.state, RootIndexState::Ready);
+        assert_eq!(root(slow, cx).state, RootIndexState::Scanning);
+        let status = cx.debug_bounds("status-symbol-index").expect("slow task");
+        let diagnostics = cx
+            .debug_bounds("status-project-diagnostics")
+            .expect("diagnostics");
+        assert!(diagnostics.right() <= status.left() && status.right() <= px(480.));
+        let focus = cx.update(|window, cx| {
+            let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+            let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+            let nodes = tree["nodes"].as_object().expect("status bar nodes");
+            assert!(nodes.values().any(|node| {
+                node["aria"]["role"] == "Button"
+                    && node["aria"]["label"] == ui::t("Local symbol index")
+                    && node["aria"]["value"]
+                        .as_str()
+                        .is_some_and(|value| value.contains("1/2"))
+            }));
+            window.focused(cx).expect("workspace focus")
+        });
+        open_symbol_status(cx);
+        assert!(cx.debug_bounds("MENU_ITEM-fast · Ready · 1/1").is_some());
+        cx.update(|window, _| {
+            assert!(!focus.is_focused(window));
+            let tree = window.debug_a11y_tree_json().expect("task menu");
+            let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+            let nodes = tree["nodes"].as_object().expect("task rows");
+            assert!(
+                nodes.values().any(|node| {
+                    node["aria"]["role"] == "Label" && node["aria"]["label"] == "fast · Ready · 1/1"
+                }),
+                "expected a status label for the completed root"
+            );
+            let labels = nodes
+                .values()
+                .filter(|node| node["aria"]["role"] == "MenuItem")
+                .filter_map(|node| node["aria"]["label"].as_str())
+                .collect::<Vec<_>>();
+            assert!(
+                labels.iter().any(|label| label.contains("slow")
+                    && label.contains("Scanning")
+                    && label.contains("Cancel")),
+                "{labels:?}"
+            );
+            assert!(labels.iter().all(|label| !label.contains("parent")
+                && !label.contains("a.rs")
+                && !label.contains("fast")));
+        });
+        cx.dispatch_action(menu::SelectFirst);
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(focus.is_focused(window)));
+        assert_eq!(root(slow, cx).state, RootIndexState::Cancelled);
+        assert_eq!(root(fast, cx), finished);
+        open_symbol_status(cx);
+        let retry = cx
+            .debug_bounds("MENU_ITEM-Retry · slow · Cancelled")
+            .expect("retry slow root");
+        cx.simulate_mouse_down(retry.center(), gpui::MouseButton::Left, Modifiers::none());
+        // Another window has already retried and cancelled a replacement scan.
+        let cancelled = root(slow, cx);
+        index.update(cx, |index, cx| {
+            assert!(index.retry_root(slow, cancelled.generation, cx));
+            let current = index.root_progress(slow).expect("retry");
+            assert_ne!(current.generation, cancelled.generation);
+            assert!(index.cancel_root(slow, current.generation, cx));
+        });
+        cx.run_until_parked();
+        let replacement = root(slow, cx);
+        cx.simulate_mouse_up(retry.center(), gpui::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(root(slow, cx), replacement);
+        open_symbol_status(cx);
+        let retry = cx
+            .debug_bounds("MENU_ITEM-Retry · slow · Cancelled")
+            .expect("retry current task");
+        cx.simulate_click(retry.center(), Modifiers::none());
+        wait_for_symbol_status(cx);
+        assert_eq!(root(slow, cx).state, RootIndexState::Ready);
+        let unchanged = root(fast, cx);
+        assert_eq!(unchanged.state, RootIndexState::Ready);
+        assert_eq!(unchanged.generation, finished.generation);
+        assert_eq!(
+            unchanged.progress.declarations,
+            finished.progress.declarations
+        );
+        assert!(cx.debug_bounds("status-symbol-index").is_none());
+    }
+
+    #[gpui::test]
+    async fn root_index_status_distinguishes_failed_and_partial_analysis(cx: &mut TestAppContext) {
+        let app = init_test(cx);
+        let fs = app.fs.as_fake();
+        fs.insert_tree(
+            path!("/partial"),
+            json!({"ok.rs":"struct Kept;","gone.rs":"struct Lost;"}),
+        )
+        .await;
+        fs.insert_tree(path!("/failed"), json!({"gone.rs":"struct Lost;"}))
+            .await;
+        let project = Project::test(
+            app.fs.clone(),
+            [path!("/partial").as_ref(), path!("/failed").as_ref()],
+            cx,
+        )
+        .await;
+        project.read_with(cx, |project, _| {
+            project.languages().add(language::rust_lang())
+        });
+        // Make the files disappear between discovery and reading their contents.
+        fs.pause_events();
+        let unavailable = [path!("/partial/gone.rs"), path!("/failed/gone.rs")];
+        for path in unavailable {
+            fs.remove_file(path.as_ref(), Default::default())
+                .await
+                .expect("unavailable source");
+        }
+        let (_, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        wait_for_symbol_status(cx);
+        open_symbol_status(cx);
+        let failed = cx
+            .debug_bounds("MENU_ITEM-Retry · failed · Failed")
+            .expect("failed root");
+        assert!(
+            cx.debug_bounds("MENU_ITEM-Retry · partial · Partial results · 1 skipped")
+                .is_some()
+        );
+        for path in unavailable {
+            fs.insert_file(path, b"struct Restored;".to_vec()).await;
+        }
+        cx.simulate_click(failed.center(), Modifiers::none());
+        wait_for_symbol_status(cx);
+        open_symbol_status(cx);
+        assert!(cx.debug_bounds("MENU_ITEM-failed · Ready · 1/1").is_some());
+        let partial = cx
+            .debug_bounds("MENU_ITEM-Retry · partial · Partial results · 1 skipped")
+            .expect("partial still needs retry");
+        cx.simulate_click(partial.center(), Modifiers::none());
+        wait_for_symbol_status(cx);
+        assert!(cx.debug_bounds("status-symbol-index").is_none());
+        fs.unpause_events_and_flush();
+        wait_for_symbol_status(cx);
+        assert!(cx.debug_bounds("status-symbol-index").is_none());
+    }
+
+    #[gpui::test]
+    async fn root_index_status_keyboard_preserves_deferred_scan_notice_and_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let app = init_test(cx);
+        set_file_scan_depth(cx, 1);
+        let fs = app.fs.as_fake();
+        fs.insert_tree(
+            path!("/work"),
+            json!({"slow.rs":"struct Slow;", "other":{"nested":{"deep":{"file.txt":""}}}}),
+        )
+        .await;
+        let project = Project::test(app.fs.clone(), [path!("/work").as_ref()], cx).await;
+        project.read_with(cx, |project, _| {
+            project.languages().add(language::rust_lang())
+        });
+        let (release, blocked) = futures::channel::oneshot::channel();
+        fs.before_load_bytes(
+            path!("/work/slow.rs"),
+            Box::pin(async move {
+                blocked.await.expect("release slow task");
+            }),
+        );
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_accessibility_activation();
+        wait_for_symbol_status(cx);
+        let trigger = cx
+            .update(|window, cx| {
+                let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+                assert!(tree.contains("Partial file index"));
+                let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+                let count = tree["frame"]["tab_stop_count"].as_u64().expect("tab stops");
+                let workspace = multi.read(cx).workspace().read(cx);
+                window.focus(&workspace.status_bar().focus_handle(cx), cx);
+                for _ in 0..=count {
+                    window.focus_next(cx);
+                    window.draw(cx).clear(cx);
+                    let json = window.debug_a11y_tree_json().expect("focused status bar");
+                    let tree: serde_json::Value = serde_json::from_str(&json).expect("valid tree");
+                    if let Some(id) = tree["gpui_focus"].as_str()
+                        && tree["nodes"][id]["aria"]["label"] == ui::t("Local symbol index")
+                    {
+                        return window.focused(cx);
+                    }
+                }
+                None
+            })
+            .expect("keyboard access to symbol tasks");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").expect("Enter"),
+        });
+        focus_symbol_menu(cx);
+        cx.update(|window, _| {
+            assert!(!trigger.is_focused(window));
+            assert!(
+                window
+                    .debug_a11y_tree_json()
+                    .expect("task menu")
+                    .contains("work · Scanning")
+            );
+        });
+        release.send(()).expect("resume file read");
+        wait_for_symbol_status(cx);
+        cx.update(|window, cx| {
+            assert!(trigger.is_focused(window));
+            window.focus_next(cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("status-symbol-index").is_none());
+        cx.update(|window, _| {
+            assert!(
+                window
+                    .debug_a11y_tree_json()
+                    .expect("status bar")
+                    .contains("Partial file index")
+            );
+        });
+    }
+
     #[gpui::test]
     async fn test_partial_file_index_status_bar_message(cx: &mut TestAppContext) {
         let app_state = init_test(cx);

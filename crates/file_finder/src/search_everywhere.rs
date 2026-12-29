@@ -23,7 +23,7 @@ use language::{Anchor, Bias, Buffer, Point, ToOffset, ToPoint};
 use picker::{MatchLocation, PreviewBackend, PreviewUpdate};
 use project::{
     Project, ProjectPath, Symbol,
-    symbol_index::{IndexedSymbol, ResolvedDeclaration, SymbolIndex},
+    symbol_index::{AnalysisVersions, IndexedSymbol, ResolvedDeclaration, SymbolIndex},
 };
 use settings::Settings;
 use util::ResultExt;
@@ -39,17 +39,17 @@ type CommandName = fn(&dyn Action, &App) -> Option<SharedString>;
 type History = VecDeque<(Tab, String)>;
 
 pub fn init_search_everywhere(cx: &mut App, command_name: CommandName) {
-    register_search(cx, command_name, SymbolIndex::new)
+    register_search(cx, command_name, SymbolIndex::shared)
 }
 
 fn register_search(
     cx: &mut App,
     command_name: CommandName,
-    make_index: impl Fn(Entity<Project>, &mut Context<SymbolIndex>) -> SymbolIndex + 'static,
+    make_index: impl Fn(Entity<Project>, &mut App) -> Entity<SymbolIndex> + 'static,
 ) {
     cx.observe_new(move |workspace: &mut Workspace, _, cx| {
         let history = cx.new(|_| History::new());
-        let index = cx.new(|cx| make_index(workspace.project().clone(), cx));
+        let index = make_index(workspace.project().clone(), cx);
         register::<search::SearchEverywhere>(workspace, Tab::All, command_name, &history, &index);
         register::<search::FindClass>(workspace, Tab::Classes, command_name, &history, &index);
         register::<search::FindFile>(workspace, Tab::Files, command_name, &history, &index);
@@ -148,6 +148,13 @@ fn register<A: Action>(
                 &index,
                 window,
                 |this: &mut SearchEverywhere, _, window, cx| {
+                    if this
+                        .hits
+                        .iter()
+                        .any(|hit| !hit.target.is_current(this.project.read(cx), cx))
+                    {
+                        this.prune_symbols(window, cx);
+                    }
                     this.search_index(window, cx);
                 },
             )];
@@ -200,6 +207,7 @@ fn register<A: Action>(
                 ));
             }
             let mut modal = SearchEverywhere {
+                known_roots: Default::default(),
                 index,
                 _subscriptions: subscriptions,
                 preview_task: None,
@@ -280,6 +288,8 @@ struct Session {
     tasks: Vec<Task<()>>,
     completed: usize,
     index_task: Option<Task<()>>,
+    server_versions: Option<AnalysisVersions>,
+    server_task: Option<Task<()>>,
     index_pending: bool,
     index_generation: usize,
     invalidated_paths: HashSet<ProjectPath>,
@@ -289,7 +299,7 @@ struct Session {
 
 impl Session {
     fn pending(&self) -> bool {
-        self.index_pending || self.completed < self.tasks.len()
+        self.index_pending || self.server_task.is_some() || self.completed < self.tasks.len()
     }
 }
 
@@ -308,13 +318,25 @@ struct Command {
 #[derive(Clone)]
 enum Target {
     File(ProjectPath),
-    Symbol(Arc<Symbol>, Option<Arc<project::Entry>>),
-    Indexed(IndexedSymbol),
+    Symbol(Arc<Symbol>, Option<Arc<project::Entry>>, AnalysisVersions),
+    Indexed(IndexedSymbol, AnalysisVersions),
     Buffer {
         buffer: Entity<Buffer>,
         range: Range<Anchor>,
     },
     Action(usize),
+}
+
+impl Target {
+    fn is_current(&self, project: &Project, cx: &App) -> bool {
+        match self {
+            Target::Indexed(symbol, versions) => {
+                versions.is_current(symbol.path.worktree_id, project, cx)
+            }
+            Target::Symbol(symbol, _, versions) => versions.is_current_symbol(symbol, project, cx),
+            _ => true,
+        }
+    }
 }
 
 struct Hit {
@@ -330,8 +352,8 @@ struct Hit {
 impl Hit {
     fn key(&self) -> (Tab, SharedString, SharedString, usize) {
         let discriminator = match &self.target {
-            Target::Indexed(symbol) => symbol.point.column as usize,
-            Target::Symbol(symbol, _) => symbol.range.start.0.column as usize,
+            Target::Indexed(symbol, _) => symbol.point.column as usize,
+            Target::Symbol(symbol, ..) => symbol.range.start.0.column as usize,
             // The command table is fixed for this modal. Two actions can share a label and name.
             Target::Action(index) => *index,
             _ => 0,
@@ -347,7 +369,7 @@ impl Hit {
     fn preview(&self, project: &Project, cx: &App) -> Option<PreviewUpdate> {
         match &self.target {
             Target::File(path) => Some(PreviewUpdate::from_path(project.absolute_path(path, cx)?)),
-            Target::Symbol(symbol, _) => Some(PreviewUpdate::from_symbol((**symbol).clone())),
+            Target::Symbol(symbol, ..) => Some(PreviewUpdate::from_symbol((**symbol).clone())),
             Target::Buffer { buffer, range } => {
                 let snapshot = buffer.read(cx).as_text_snapshot();
                 Some(PreviewUpdate::from_buffer(
@@ -358,12 +380,13 @@ impl Hit {
                     },
                 ))
             }
-            Target::Indexed(_) | Target::Action(_) => None,
+            Target::Indexed(..) | Target::Action(_) => None,
         }
     }
 }
 
 struct SearchEverywhere {
+    known_roots: Arc<HashSet<Arc<std::path::Path>>>,
     index: Entity<SymbolIndex>,
     _subscriptions: Vec<gpui::Subscription>,
     preview_task: Option<Task<()>>,
@@ -484,12 +507,13 @@ impl SearchEverywhere {
     fn update_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preview_task.take();
         if let Some(preview) = &self.preview {
-            if let Some(Target::Indexed(symbol)) =
+            if let Some(Target::Indexed(symbol, versions)) =
                 self.hits.get(self.selected).map(|hit| &hit.target)
             {
                 let project = self.project.clone();
                 let include_ignored = self.filters.include_external;
                 let symbol = symbol.clone();
+                let versions = versions.clone();
                 let index = self.index.clone();
                 let preview = preview.clone();
                 preview.clear(cx);
@@ -498,7 +522,8 @@ impl SearchEverywhere {
                         .timer(std::time::Duration::from_millis(45))
                         .await;
                     let Ok(target) =
-                        resolve_indexed(&project, &index, symbol, include_ignored, cx).await
+                        resolve_indexed(&project, &index, symbol, &versions, include_ignored, cx)
+                            .await
                     else {
                         return;
                     };
@@ -562,7 +587,8 @@ impl SearchEverywhere {
                 self.search_files(&query, window, cx);
             }
             if (classes || symbols) && (!query.is_empty() || self.tab != Tab::All) {
-                self.search_symbols(&query, classes, symbols, window, cx);
+                self.index.read(cx).prioritize(&query);
+                self.search_index(window, cx);
             }
             if actions && (!query.is_empty() || self.tab == Tab::Actions) {
                 self.search_actions(&query, window, cx);
@@ -581,6 +607,7 @@ impl SearchEverywhere {
             symbol_is_current(
                 hit,
                 &self.search.invalidated_paths,
+                &self.known_roots,
                 project,
                 self.filters.include_external,
                 cx,
@@ -615,6 +642,7 @@ impl SearchEverywhere {
             symbol_is_current(
                 hit,
                 &self.search.invalidated_paths,
+                &self.known_roots,
                 project,
                 self.filters.include_external,
                 cx,
@@ -633,12 +661,12 @@ impl SearchEverywhere {
         let old_selection = self.hits.get(self.selected).map(Hit::key);
         if indexed {
             self.hits
-                .retain(|hit| !matches!(hit.target, Target::Indexed(_)));
+                .retain(|hit| !matches!(hit.target, Target::Indexed(..)));
         }
         if indexed || !hits.is_empty() {
             self.hits.extend(hits);
             self.hits
-                .sort_by_key(|hit| (hit.rank, !matches!(hit.target, Target::Indexed(_))));
+                .sort_by_key(|hit| (hit.rank, !matches!(hit.target, Target::Indexed(..))));
             let mut seen = HashSet::default();
             self.hits.retain(|hit| seen.insert(hit.key()));
             if self.moved
@@ -822,7 +850,7 @@ impl SearchEverywhere {
                             })?;
                         }
                     }
-                    Target::Indexed(symbol) => {
+                    Target::Indexed(symbol, versions) => {
                         #[cfg(test)]
                         {
                             tests::jump_step("dispatch");
@@ -830,8 +858,15 @@ impl SearchEverywhere {
                         }
                         let project =
                             workspace.read_with(cx, |workspace, _| workspace.project().clone());
-                        let target =
-                            resolve_indexed(&project, &index, symbol, include_ignored, cx).await?;
+                        let target = resolve_indexed(
+                            &project,
+                            &index,
+                            symbol,
+                            &versions,
+                            include_ignored,
+                            cx,
+                        )
+                        .await?;
                         #[cfg(test)]
                         tests::before_jump_phase(tests::JumpPhase::Selecting).await;
                         workspace.update_in(cx, |workspace, window, cx| {
@@ -846,15 +881,26 @@ impl SearchEverywhere {
                             anyhow::Ok(())
                         })??;
                     }
-                    Target::Symbol(symbol, revision) => {
+                    Target::Symbol(ref symbol, ref revision, _) => {
+                        anyhow::ensure!(
+                            workspace.read_with(cx, |workspace, cx| target
+                                .is_current(workspace.project().read(cx), cx)),
+                            "{}",
+                            ui::t("Declaration changed. Search again.")
+                        );
                         let buffer = workspace
                             .update(cx, |workspace, cx| {
                                 workspace.project().update(cx, |project, cx| {
-                                    project.open_buffer_for_symbol(&symbol, cx)
+                                    project.open_buffer_for_symbol(symbol, cx)
                                 })
                             })
                             .await?;
                         workspace.update_in(cx, |workspace, window, cx| {
+                            anyhow::ensure!(
+                                target.is_current(workspace.project().read(cx), cx),
+                                "{}",
+                                ui::t("Declaration changed. Search again.")
+                            );
                             if let project::lsp_store::SymbolLocation::InProject(path) =
                                 &symbol.path
                             {
@@ -938,6 +984,7 @@ async fn resolve_indexed(
     project: &Entity<Project>,
     index: &Entity<SymbolIndex>,
     symbol: IndexedSymbol,
+    versions: &AnalysisVersions,
     include_ignored: bool,
     cx: &mut gpui::AsyncWindowContext,
 ) -> anyhow::Result<ResolvedDeclaration> {
@@ -945,7 +992,13 @@ async fn resolve_indexed(
     let buffer = project
         .update(cx, |project, cx| {
             anyhow::ensure!(
-                project::symbol_index::can_navigate(project, &symbol.path, include_ignored, cx),
+                versions.is_current(symbol.path.worktree_id, project, cx)
+                    && project::symbol_index::can_navigate(
+                        project,
+                        &symbol.path,
+                        include_ignored,
+                        cx
+                    ),
                 "{stale}"
             );
             if let Some(buffer) = project.get_open_buffer(&symbol.path, cx) {
@@ -956,6 +1009,14 @@ async fn resolve_indexed(
         .await?;
     #[cfg(test)]
     tests::jump_step("open");
+    anyhow::ensure!(
+        project.read_with(cx, |project, cx| versions.is_current(
+            symbol.path.worktree_id,
+            project,
+            cx
+        )),
+        "{stale}"
+    );
     let target = index
         .update(cx, |index, cx| {
             index.resolve_in_buffer(symbol, buffer, include_ignored, cx)
@@ -971,14 +1032,33 @@ async fn resolve_indexed(
     Ok(target)
 }
 
+fn was_project_file(
+    symbol: &Symbol,
+    roots: &HashSet<Arc<std::path::Path>>,
+    project: &Project,
+    cx: &App,
+) -> bool {
+    matches!(&symbol.path, project::lsp_store::SymbolLocation::OutsideProject { abs_path, .. }
+        if roots.iter().any(|root| project.path_style(cx).starts_with(abs_path, root)))
+}
+
 fn symbol_is_current(
     hit: &Hit,
     invalidated: &HashSet<ProjectPath>,
+    roots: &HashSet<Arc<std::path::Path>>,
     project: &Project,
     include_ignored: bool,
     cx: &App,
 ) -> bool {
-    if let Target::Symbol(symbol, revision) = &hit.target
+    if !hit.target.is_current(project, cx) {
+        return false;
+    }
+    if let Target::Symbol(symbol, ..) = &hit.target
+        && was_project_file(symbol, roots, project, cx)
+    {
+        return false;
+    }
+    if let Target::Symbol(symbol, revision, _) = &hit.target
         && let project::lsp_store::SymbolLocation::InProject(path) = &symbol.path
     {
         return !invalidated.contains(path)

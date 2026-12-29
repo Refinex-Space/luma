@@ -35,7 +35,7 @@
 //!   UPDATE_BASELINE - Set to update baseline images instead of comparing
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
 //!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, compact, rust,
-//!   transfer, split-dark or split-light directory.
+//!   transfer, split-dark, split-light, symbols-dark or symbols-light directory.
 //!     Use activity/{light,dark,compact} with the packaged Code Quality runtime to exercise analysis.
 //!     Use dense or scaled for narrow toolbars, long result titles and keyboard overflow.
 //!   LUMA_SEARCH_VISUAL - Capture native search interactions in a light, dark or compact directory.
@@ -99,6 +99,10 @@ mod search_workbench;
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/split_dock.rs"]
 mod split_dock;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/symbol_status.rs"]
+mod symbol_status;
 
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/window_transfer.rs"]
@@ -332,6 +336,13 @@ fn main() {
         }
         ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
         assert!(paths::settings_file().starts_with(&home) && paths::data_dir().starts_with(&home));
+        if symbol_status::requested(Path::new(&output)) {
+            if let Err(error) = run_visual_tests(project_path, false) {
+                eprintln!("Symbol indexing preview failed: {error:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
         if rust {
             let fixture = project_path.join("crates/cli/tests/fixtures");
             std::fs::create_dir_all(&fixture).expect("fixture directory");
@@ -624,6 +635,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         }
         if split_dock::requested(Path::new(&output)) {
             return split_dock::preview(&project_path, Path::new(&output), app_state, &mut cx);
+        }
+        if symbol_status::requested(Path::new(&output)) {
+            return symbol_status::preview(Path::new(&output), app_state, &mut cx);
         }
         return run_tool_window_preview(&project_path, Path::new(&output), app_state, &mut cx);
     }
@@ -1388,8 +1402,13 @@ fn init_app_state(cx: &mut App) -> Arc<AppState> {
         cx.set_global(settings_store);
     }
 
-    // Use the real filesystem instead of FakeFs so we can access actual files on disk
-    let fs: Arc<dyn Fs> = fs::RealFs::new(None, cx.background_executor().clone());
+    let symbol_tasks = std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL")
+        .is_some_and(|output| symbol_status::requested(Path::new(&output)));
+    let fs: Arc<dyn Fs> = if symbol_tasks {
+        fs::FakeFs::new(cx.background_executor().clone())
+    } else {
+        fs::RealFs::new(None, cx.background_executor().clone())
+    };
     <dyn Fs>::set_global(fs.clone(), cx);
 
     let languages = Arc::new(language::LanguageRegistry::test(
@@ -1414,7 +1433,10 @@ fn init_app_state(cx: &mut App) -> Arc<AppState> {
         workspace_store,
         build_window_options: |_, _| {
             if std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL").is_some_and(|out| {
-                Path::new(&out).ends_with("transfer") || split_dock::requested(Path::new(&out))
+                let output = Path::new(&out);
+                output.ends_with("transfer")
+                    || split_dock::requested(output)
+                    || symbol_status::requested(output)
             }) {
                 window_transfer::options()
             } else {

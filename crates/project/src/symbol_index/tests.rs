@@ -700,3 +700,638 @@ async fn symbol_index_branch_switch_retires_removed_renamed_and_ignored_declarat
     assert_eq!(find(&index, "UserStore", cx).len(), 2);
     assert!(find(&index, "ShouldStayHidden", cx).is_empty());
 }
+
+async fn resolve_both_roots(
+    index: &Entity<SymbolIndex>,
+    project: &Entity<Project>,
+    cx: &mut TestAppContext,
+) -> (ResolvedDeclaration, ResolvedDeclaration) {
+    let alpha = find(index, "Data", cx).pop().expect("alpha");
+    let beta = find(index, "UserStore", cx)
+        .into_iter()
+        .find(|symbol| symbol.path.worktree_id != alpha.path.worktree_id)
+        .expect("beta");
+    let mut results = Vec::new();
+    for symbol in [alpha, beta] {
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_buffer(symbol.path.clone(), cx)
+            })
+            .await
+            .expect("open declaration");
+        wait(cx);
+        let resolved = index
+            .update(cx, |index, cx| {
+                index.resolve_in_buffer(symbol, buffer, false, cx)
+            })
+            .await
+            .expect("resolve")
+            .expect("current");
+        results.push(resolved);
+    }
+    let beta = results.pop().expect("beta");
+    let alpha = results.pop().expect("alpha");
+    assert!(cx.read(|cx| alpha.current_range(cx).is_some() && beta.current_range(cx).is_some()));
+    (alpha, beta)
+}
+
+#[gpui::test]
+async fn build_only_changes_retire_only_the_affected_root_destination(cx: &mut TestAppContext) {
+    let (fs, project) = setup(cx).await;
+    let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));
+    wait(cx);
+    for (file, text) in [
+        (
+            path!("/alpha/Cargo.toml"),
+            "[features]\ndefault = [\"fast\"]\nfast = []\n",
+        ),
+        (
+            path!("/alpha/package.json"),
+            r#"{"exports":{".":{"import":"./client.js","require":"./server.js"}}}"#,
+        ),
+        (
+            path!("/alpha/tsconfig.json"),
+            r#"{"compilerOptions":{"customConditions":["browser"]}}"#,
+        ),
+        (path!("/alpha/pom.xml"), "<project/>"),
+        (
+            path!("/alpha/gradle-wrapper.properties"),
+            "distributionBase=GRADLE_USER_HOME",
+        ),
+        (path!("/alpha/common.gradle.kts"), "plugins {}"),
+        (path!("/alpha/module-info.java"), "module app {}"),
+        (path!("/alpha/toolchains.xml"), "<toolchains/>"),
+    ] {
+        let (alpha, beta) = resolve_both_roots(&index, &project, cx).await;
+        fs.insert_file(file, text.as_bytes().to_vec()).await;
+        cx.run_until_parked();
+        assert!(
+            cx.read(|cx| alpha.current_range(cx).is_none()),
+            "stale after {file:?}"
+        );
+        assert!(
+            cx.read(|cx| beta.current_range(cx).is_some()),
+            "unrelated root invalidated"
+        );
+        wait(cx);
+        assert!(
+            cx.read(|cx| alpha.current_range(cx).is_none()),
+            "old destination revived"
+        );
+        assert!(cx.read(|cx| beta.current_range(cx).is_some()));
+    }
+}
+
+#[gpui::test]
+async fn slow_root_read_cannot_consume_the_only_parser_slot(cx: &mut TestAppContext) {
+    let (fs, project) = setup(cx).await;
+    let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));
+    wait(cx);
+    index.update(cx, |index, _| index.permits = Arc::new(Semaphore::new(1)));
+    let (release, blocked) = futures::channel::oneshot::channel();
+    let reading = Arc::new(AtomicBool::new(false));
+    fs.before_load_bytes(
+        path!("/alpha/types.rs"),
+        Box::pin({
+            let reading = reading.clone();
+            async move {
+                reading.store(true, Ordering::Release);
+                blocked.await.expect("slow file released");
+            }
+        }),
+    );
+    fs.insert_file(path!("/alpha/types.rs"), b"struct AlphaAfterWait;".to_vec())
+        .await;
+    wait(cx);
+    assert!(reading.load(Ordering::Acquire));
+    fs.insert_file(path!("/beta/types.rs"), b"struct BetaReady;".to_vec())
+        .await;
+    wait(cx);
+    let hits = index.read_with(cx, |index, _| {
+        assert!(index.progress().building);
+        index.snapshot().search(
+            SymbolQuery {
+                text: "BetaReady",
+                types: true,
+                members: true,
+                include_ignored: false,
+                limit: 5,
+                excluded: &HashSet::default(),
+            },
+            &AtomicBool::new(false),
+        )
+    });
+    assert_eq!(hits.len(), 1, "one slow read blocked an independent root");
+    release.send(()).expect("resume alpha");
+    wait(cx);
+    assert_eq!(find(&index, "AlphaAfterWait", cx).len(), 1);
+}
+
+#[gpui::test]
+async fn cancellation_invalidates_held_destinations_without_restarting_visible_siblings(
+    cx: &mut TestAppContext,
+) {
+    let (fs, project) = setup(cx).await;
+    let index = cx.update(|cx| SymbolIndex::shared(project.clone(), cx));
+    let other = cx.update(|cx| SymbolIndex::shared(project.clone(), cx));
+    assert_eq!(index, other);
+    let initial = index.read_with(cx, |index, _| index.roots());
+    assert_eq!(initial.len(), 2);
+    assert!(
+        initial
+            .iter()
+            .all(|root| root.state == RootIndexState::Scanning)
+    );
+    wait(cx);
+    let (alpha, beta) = resolve_both_roots(&index, &project, cx).await;
+    let id = alpha.path.worktree_id;
+    let sibling = beta.path.worktree_id;
+    let progress = |id, cx: &TestAppContext| {
+        index.read_with(cx, |index, _| index.root_progress(id).expect("root"))
+    };
+    let beta_generation = progress(sibling, cx).generation;
+    assert_eq!(progress(sibling, cx).state, RootIndexState::Ready);
+    let snapshot = index.read_with(cx, |index, _| index.snapshot());
+    fs.insert_file(path!("/alpha/types.rs"), b"struct AlphaOne;".to_vec())
+        .await;
+    cx.run_until_parked();
+    let updating = progress(id, cx);
+    assert_eq!(updating.state, RootIndexState::Partial);
+    assert!(updating.progress.building);
+    assert!(other.update(cx, |index, cx| index.cancel_root(
+        id,
+        updating.generation,
+        cx
+    )));
+    assert_eq!(progress(id, cx).state, RootIndexState::Cancelled);
+    assert!(cx.read(|cx| alpha.current_range(cx).is_none()));
+    assert!(cx.read(|cx| beta.current_range(cx).is_some()));
+    let stale = snapshot.search(
+        SymbolQuery {
+            text: "Data",
+            types: true,
+            members: true,
+            include_ignored: false,
+            limit: 8,
+            excluded: &HashSet::default(),
+        },
+        &AtomicBool::new(false),
+    );
+    assert!(
+        stale.is_empty(),
+        "retired segment remained visible to an async reader"
+    );
+    fs.insert_file(path!("/alpha/types.rs"), b"struct AlphaTwo;".to_vec())
+        .await;
+    wait(cx);
+    assert_eq!(progress(id, cx).state, RootIndexState::Cancelled);
+    assert!(index.update(cx, |index, cx| index.retry_root(
+        id,
+        updating.generation,
+        cx
+    )));
+    assert!(!index.update(cx, |index, cx| index.cancel_root(
+        id,
+        updating.generation,
+        cx
+    )));
+    wait(cx);
+    assert_eq!(progress(id, cx).state, RootIndexState::Ready);
+    assert_eq!(progress(sibling, cx).generation, beta_generation);
+    assert_eq!(find(&index, "AlphaTwo", cx).len(), 1);
+    assert!(find(&index, "AlphaOne", cx).is_empty());
+    assert!(cx.read(|cx| alpha.current_range(cx).is_none()));
+}
+
+async fn cargo_conditions_at(directory: &RelPath, cx: &mut TestAppContext) {
+    let (_, project) = setup(cx).await;
+    let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));
+    wait(cx);
+    let (alpha, beta) = resolve_both_roots(&index, &project, cx).await;
+    let settings_json = json!({
+        "lsp": {"rust-analyzer": {"initialization_options": {"cargo": {"features": ["server"]}}}}
+    })
+    .to_string();
+    cx.update_global::<SettingsStore, _>(|settings, cx| {
+        settings
+            .set_local_settings(
+                alpha.path.worktree_id,
+                settings::LocalSettingsPath::InWorktree(directory.into()),
+                settings::LocalSettingsKind::Settings,
+                Some(&settings_json),
+                cx,
+            )
+            .expect("features");
+    });
+    cx.read(|cx| {
+        let location = settings::SettingsLocation {
+            worktree_id: alpha.path.worktree_id,
+            path: directory,
+        };
+        let options = crate::lsp_store::language_server_settings_for(
+            location,
+            &lsp::LanguageServerName::new_static("rust-analyzer"),
+            cx,
+        )
+        .and_then(|server| server.initialization_options.as_ref())
+        .expect("effective options");
+        assert_eq!(options.pointer("/cargo/features"), Some(&json!(["server"])));
+    });
+    wait(cx);
+    assert!(cx.read(|cx| alpha.current_range(cx).is_none()));
+    assert!(cx.read(|cx| beta.current_range(cx).is_some()));
+}
+
+#[gpui::test]
+async fn local_cargo_condition_changes_invalidate_only_the_selected_project(
+    cx: &mut TestAppContext,
+) {
+    cargo_conditions_at(RelPath::empty(), cx).await;
+}
+
+#[gpui::test]
+async fn nested_cargo_conditions_retire_the_owning_project(cx: &mut TestAppContext) {
+    cargo_conditions_at(util::rel_path::rel_path("inner"), cx).await;
+}
+
+#[gpui::test]
+async fn dirty_build_file_removes_published_segments_until_rechecked(cx: &mut TestAppContext) {
+    let (fs, project) = setup(cx).await;
+    fs.insert_file(path!("/alpha/Cargo.toml"), b"[features]\n".to_vec())
+        .await;
+    let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));
+    wait(cx);
+    let (alpha, beta) = resolve_both_roots(&index, &project, cx).await;
+    let root = alpha.path.worktree_id;
+    let manifest = project
+        .update(cx, |project, cx| {
+            project.open_buffer(
+                ProjectPath {
+                    worktree_id: root,
+                    path: util::rel_path::rel_path("Cargo.toml").into(),
+                },
+                cx,
+            )
+        })
+        .await
+        .expect("manifest");
+    wait(cx);
+    let before = index.read_with(cx, |index, _| index.snapshot());
+    manifest.update(cx, |buffer, cx| {
+        let end = buffer.len();
+        buffer.edit([(end..end, "server = []\n")], None, cx);
+        assert!(buffer.is_dirty());
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|cx| alpha.current_range(cx).is_none() && beta.current_range(cx).is_some()));
+    let during = index.read_with(cx, |index, _| {
+        assert_eq!(
+            index.root_progress(root).expect("alpha").state,
+            RootIndexState::Scanning
+        );
+        index.snapshot()
+    });
+    for snapshot in [before, during] {
+        let results = snapshot.search(
+            SymbolQuery {
+                text: "UserStore",
+                types: true,
+                members: false,
+                include_ignored: false,
+                limit: 10,
+                excluded: &HashSet::default(),
+            },
+            &AtomicBool::new(false),
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results.first().expect("beta").symbol.path.worktree_id,
+            beta.path.worktree_id
+        );
+    }
+    wait(cx);
+    assert_eq!(find(&index, "UserStore", cx).len(), 2);
+    index.read_with(cx, |index, _| {
+        let progress = index.root_progress(root).expect("alpha").progress;
+        assert_eq!(
+            progress.parsed, 0,
+            "metadata changes can reuse unchanged declarations"
+        );
+        assert!(progress.reused >= 2);
+    });
+}
+
+#[gpui::test]
+async fn revoked_then_regranted_root_never_revalidates_an_old_destination(cx: &mut TestAppContext) {
+    use crate::trusted_worktrees::{self, PathTrust};
+    let (fs, original) = setup(cx).await;
+    drop(original);
+    cx.update(|cx| trusted_worktrees::init(Default::default(), cx));
+    let project = Project::test_with_worktree_trust(
+        fs,
+        [path!("/alpha").as_ref(), path!("/beta").as_ref()],
+        cx,
+    )
+    .await;
+    let (store, trust) = cx.update(|cx| {
+        let owner = project.read(cx);
+        owner.languages().add(language::rust_lang());
+        let store = owner.worktree_store();
+        let trust = TrustedWorktrees::try_get_global(cx).expect("trust");
+        let roots = owner
+            .visible_worktrees(cx)
+            .map(|root| PathTrust::Worktree(root.read(cx).id()))
+            .collect();
+        trust.update(cx, |trust, cx| trust.trust(&store, roots, cx));
+        (store, trust)
+    });
+    let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));
+    wait(cx);
+    let (alpha, beta) = resolve_both_roots(&index, &project, cx).await;
+    let affected = alpha.path.worktree_id;
+    let before = index.read_with(cx, |index, _| {
+        index
+            .root_progress(beta.path.worktree_id)
+            .expect("beta")
+            .generation
+    });
+    trust.update(cx, |trust, cx| {
+        trust.restrict(
+            store.downgrade(),
+            [PathTrust::Worktree(affected)].into_iter().collect(),
+            cx,
+        );
+        trust.trust(
+            &store,
+            [PathTrust::Worktree(affected)].into_iter().collect(),
+            cx,
+        );
+    });
+    wait(cx);
+    assert!(cx.read(|cx| alpha.current_range(cx).is_none()));
+    assert!(cx.read(|cx| beta.current_range(cx).is_some()));
+    assert_eq!(
+        index.read_with(cx, |index, _| index
+            .root_progress(beta.path.worktree_id)
+            .expect("beta")
+            .generation),
+        before
+    );
+}
+
+#[gpui::test]
+async fn nested_visibility_applies_before_read_publish_and_cache(cx: &mut TestAppContext) {
+    let (fs, project) = setup(cx).await;
+    let directory = tempfile::tempdir().expect("cache");
+    let file = cache::path(directory.path(), path!("/alpha").as_ref());
+    let index =
+        cx.new(|cx| SymbolIndex::test_with_cache(project.clone(), directory.path().to_owned(), cx));
+    wait(cx);
+    let data = find(&index, "Data", cx).pop().expect("data");
+    assert!(cache::load(&file).contains_key("inner/data.rs"));
+    for setting in ["private_files", "file_scan_exclusions"] {
+        let update = |value: Option<&str>, cx: &mut TestAppContext| {
+            cx.update_global::<SettingsStore, _>(|settings, cx| {
+                settings
+                    .set_local_settings(
+                        data.path.worktree_id,
+                        settings::LocalSettingsPath::InWorktree(
+                            util::rel_path::rel_path("inner").into(),
+                        ),
+                        settings::LocalSettingsKind::Settings,
+                        value,
+                        cx,
+                    )
+                    .expect("nested visibility");
+            });
+        };
+        let options = json!({(setting): ["**/data.rs"]}).to_string();
+        update(Some(&options), cx);
+        wait(cx);
+        assert!(!project.read_with(cx, |project, cx| can_navigate(
+            project, &data.path, false, cx
+        )));
+        assert!(find(&index, "Data", cx).is_empty(), "{setting}");
+        assert!(!cache::load(&file).contains_key("inner/data.rs"));
+        let read = Arc::new(AtomicBool::new(false));
+        fs.before_load_bytes(
+            path!("/alpha/inner/data.rs"),
+            Box::pin({
+                let read = read.clone();
+                async move {
+                    read.store(true, Ordering::Release);
+                }
+            }),
+        );
+        fs.insert_file(
+            path!("/alpha/inner/data.rs"),
+            format!("struct Data; // {setting}").into_bytes(),
+        )
+        .await;
+        wait(cx);
+        assert!(!read.load(Ordering::Acquire), "read after {setting}");
+        assert!(find(&index, "Data", cx).is_empty());
+        assert!(!cache::load(&file).contains_key("inner/data.rs"));
+        update(None, cx);
+        wait(cx);
+        assert_eq!(find(&index, "Data", cx).len(), 1);
+    }
+}
+
+#[gpui::test]
+async fn cargo_feature_changes_with_custom_flags_invalidate_pending_queries(
+    cx: &mut TestAppContext,
+) {
+    let (_, project) = setup(cx).await;
+    let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));
+    wait(cx);
+    let id = find(&index, "Data", cx)
+        .pop()
+        .expect("alpha")
+        .path
+        .worktree_id;
+    let change = |feature: &str, cx: &mut TestAppContext| {
+        let options = json!({
+            "lsp": {"rust-analyzer":{"initialization_options":{
+                "cargo":{"features":[feature], "cfgs":["custom"]}}}}
+        });
+        cx.update_global::<SettingsStore, _>(|settings, cx| {
+            settings
+                .set_local_settings(
+                    id,
+                    settings::LocalSettingsPath::InWorktree(RelPath::empty_arc()),
+                    settings::LocalSettingsKind::Settings,
+                    Some(&options.to_string()),
+                    cx,
+                )
+                .expect("custom flags")
+        });
+        wait(cx);
+    };
+    change("client", cx);
+    let before = index.read_with(cx, |index, _| index.analysis_versions());
+    assert!(project.read_with(cx, |project, cx| before.is_current(id, project, cx)));
+    change("server", cx);
+    assert!(!project.read_with(cx, |project, cx| before.is_current(id, project, cx)));
+}
+
+#[gpui::test]
+async fn trust_updates_reflect_indirectly_changed_roots(cx: &mut TestAppContext) {
+    use crate::trusted_worktrees::{self, PathTrust};
+    let (fs, original) = setup(cx).await;
+    drop(original);
+    cx.update(|cx| trusted_worktrees::init(Default::default(), cx));
+    let project = Project::test_with_worktree_trust(
+        fs,
+        [path!("/alpha").as_ref(), path!("/beta").as_ref()],
+        cx,
+    )
+    .await;
+    let (store, trust, first, other) = project.read_with(cx, |owner, cx| {
+        owner.languages().add(language::rust_lang());
+        let mut roots = owner.visible_worktrees(cx).map(|root| root.read(cx).id());
+        (
+            owner.worktree_store(),
+            TrustedWorktrees::try_get_global(cx).expect("trust"),
+            roots.next().expect("first"),
+            roots.next().expect("other"),
+        )
+    });
+    let approve = |id, cx: &mut TestAppContext| {
+        trust.update(cx, |trust, cx| {
+            trust.trust(&store, [PathTrust::Worktree(id)].into_iter().collect(), cx)
+        })
+    };
+    approve(first, cx);
+    let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));
+    wait(cx);
+    trust.update(cx, |trust, cx| {
+        trust.restrict(
+            store.downgrade(),
+            [PathTrust::Worktree(first)].into_iter().collect(),
+            cx,
+        )
+    });
+    wait(cx);
+    let (restricted, old_snapshot) =
+        index.read_with(cx, |index, _| (index.analysis_versions(), index.snapshot()));
+    assert!(trust.read_with(cx, |trust, cx| {
+        trust.worktree_trust_version(&store, first, cx).is_none()
+    }));
+    approve(other, cx);
+    wait(cx);
+    let current = index.read_with(cx, |index, _| index.analysis_versions());
+    assert!(
+        project.read_with(cx, |project, cx| current.is_current(first, project, cx)
+            && current.is_current(other, project, cx))
+    );
+    if trust.read_with(cx, |trust, cx| {
+        trust.worktree_trust_version(&store, first, cx).is_some()
+    }) {
+        assert!(!project.read_with(cx, |project, cx| restricted.is_current(first, project, cx)));
+        assert!(!old_snapshot.versions.get(&first).expect("first").is_live());
+    }
+}
+
+#[gpui::test]
+async fn clearing_trust_disables_future_cache_writers_until_approval(cx: &mut TestAppContext) {
+    use crate::trusted_worktrees::{self, PathTrust};
+    let (fs, first) = setup(cx).await;
+    drop(first);
+    cx.update(|cx| trusted_worktrees::init(Default::default(), cx));
+    let project =
+        Project::test_with_worktree_trust(fs.clone(), [path!("/alpha").as_ref()], cx).await;
+    let (store, trust, root) = project.read_with(cx, |project, cx| {
+        project.languages().add(language::rust_lang());
+        let id = project
+            .visible_worktrees(cx)
+            .next()
+            .expect("alpha")
+            .read(cx)
+            .id();
+        (
+            project.worktree_store(),
+            TrustedWorktrees::try_get_global(cx).expect("trust"),
+            id,
+        )
+    });
+    trust.update(cx, |trust, cx| {
+        trust.trust(
+            &store,
+            [PathTrust::Worktree(root)].into_iter().collect(),
+            cx,
+        )
+    });
+    let directory = tempfile::tempdir().expect("cache");
+    let file = cache::path(directory.path(), path!("/alpha").as_ref());
+    let index =
+        cx.new(|cx| SymbolIndex::test_with_cache(project.clone(), directory.path().to_owned(), cx));
+    wait(cx);
+    let old = std::fs::read(&file).expect("approved cache");
+    trust.update(cx, |trust, cx| trust.clear_trusted_paths(cx));
+    wait(cx);
+    assert!(trust.read_with(cx, |trust, cx| {
+        trust.worktree_trust_version(&store, root, cx).is_none()
+    }));
+    fs.insert_file(
+        path!("/alpha/types.rs"),
+        b"struct RestrictedReadOnly;".to_vec(),
+    )
+    .await;
+    wait(cx);
+    assert_eq!(find(&index, "RestrictedReadOnly", cx).len(), 1);
+    assert!(
+        std::fs::read(&file).expect("original cache") == old,
+        "untrusted edit persisted"
+    );
+}
+
+#[gpui::test]
+async fn changing_the_last_usable_file_cannot_advertise_partial_results(cx: &mut TestAppContext) {
+    let (fs, project) = setup(cx).await;
+    let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));
+    wait(cx);
+    // Opening the buffer would consume the read hook during editor reload.
+    let alpha = find(&index, "Data", cx).pop().expect("alpha");
+    let beta = find(&index, "UserStore", cx)
+        .into_iter()
+        .find(|symbol| symbol.path.worktree_id != alpha.path.worktree_id)
+        .expect("beta");
+    let (release, gate) = futures::channel::oneshot::channel();
+    fs.before_load_bytes(
+        path!("/beta/types.rs"),
+        Box::pin(async move {
+            gate.await.expect("resume beta");
+        }),
+    );
+    fs.insert_file(
+        path!("/beta/types.rs"),
+        b"pub struct UpdatedOnlyFile;".to_vec(),
+    )
+    .await;
+    wait(cx);
+    index.read_with(cx, |index, _| {
+        let progress = index.root_progress(beta.path.worktree_id).expect("beta");
+        assert!(progress.progress.building);
+        let hits = index.snapshot().search(
+            SymbolQuery {
+                text: "UserStore",
+                types: true,
+                members: false,
+                include_ignored: false,
+                limit: 8,
+                excluded: &HashSet::default(),
+            },
+            &AtomicBool::new(false),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits.first().expect("alpha").symbol.path.worktree_id,
+            alpha.path.worktree_id
+        );
+        assert_eq!(progress.state, RootIndexState::Scanning);
+    });
+    release.send(()).expect("beta still reading");
+    wait(cx);
+    assert_eq!(find(&index, "UpdatedOnlyFile", cx).len(), 1);
+}

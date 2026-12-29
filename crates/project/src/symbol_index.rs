@@ -1,6 +1,9 @@
 mod cache;
+mod inputs;
 mod names;
 
+pub use inputs::AnalysisVersions;
+use inputs::{AnalysisVersion, RootInputs};
 use names::Segment;
 pub use names::{IndexedSymbol, PostingStats, SymbolMatch, SymbolQuery, signature};
 
@@ -39,6 +42,23 @@ pub struct IndexProgress {
     pub reused: usize,
     pub skipped: usize,
     pub declarations: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootIndexState {
+    Scanning,
+    Partial,
+    Ready,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootProgress {
+    pub worktree_id: WorktreeId,
+    pub generation: u64,
+    pub state: RootIndexState,
+    pub progress: IndexProgress,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -88,6 +108,7 @@ struct IndexedFile {
 
 #[derive(Clone, Default)]
 pub struct SymbolSnapshot {
+    versions: Arc<HashMap<WorktreeId, AnalysisVersion>>,
     segments: Vec<Arc<Segment>>,
     invalid: Arc<HashSet<ProjectPath>>,
 }
@@ -101,6 +122,7 @@ impl SymbolSnapshot {
 /// The destination is checked again in the window update that applies the
 /// selection. The worktree or the language can change without a text edit.
 pub struct ResolvedDeclaration {
+    inputs: Option<AnalysisVersion>,
     project: Entity<Project>,
     buffer: Entity<language::Buffer>,
     path: ProjectPath,
@@ -126,7 +148,11 @@ impl ResolvedDeclaration {
         let project = self.project.read(cx);
         let buffer = self.buffer.read(cx);
         let file = buffer.file()?;
-        if file.disk_state().is_deleted()
+        if self
+            .inputs
+            .as_ref()
+            .is_some_and(|version| !version.is_current(project, cx))
+            || file.disk_state().is_deleted()
             || file.disk_state() != self.disk_state
             || file.is_private()
             || ProjectPath::from_file(file.as_ref(), cx) != self.path
@@ -218,6 +244,7 @@ pub struct SymbolIndex {
     snapshot: SymbolSnapshot,
     progress: IndexProgress,
     scans: HashMap<WorktreeId, RootScan>,
+    generation: u64,
     permits: Arc<Semaphore>,
     load_cache: bool,
     language_watch: Option<Task<()>>,
@@ -227,6 +254,24 @@ pub struct SymbolIndex {
 }
 
 impl SymbolIndex {
+    /// A project can outlive a window move. The index owns the project, so
+    /// the reverse link must not keep either entity alive after the last view.
+    pub fn shared(project: Entity<Project>, cx: &mut App) -> Entity<Self> {
+        if let Some(index) = project
+            .read(cx)
+            .symbol_index
+            .as_ref()
+            .and_then(|index| index.upgrade())
+        {
+            return index;
+        }
+        let index = cx.new(|cx| Self::new(project.clone(), cx));
+        project.update(cx, |project, _| {
+            project.symbol_index = Some(index.downgrade())
+        });
+        index
+    }
+
     pub fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
         let cache_directory = (!project.read(cx).fs().is_fake()
             && TrustedWorktrees::try_get_global(cx).is_some())
@@ -253,6 +298,7 @@ impl SymbolIndex {
             snapshot: SymbolSnapshot::default(),
             progress: IndexProgress::default(),
             scans: HashMap::default(),
+            generation: 0,
             permits: Arc::new(Semaphore::new(
                 cx.background_executor()
                     .num_cpus()
@@ -269,22 +315,21 @@ impl SymbolIndex {
             return index;
         }
 
-        if let Some(trust) = TrustedWorktrees::try_get_global(cx) {
-            let store = project.read(cx).worktree_store().downgrade();
-            cx.subscribe(&trust, move |index, _, event, cx| {
-                let (TrustedWorktreesEvent::Restricted(changed, _)
-                | TrustedWorktreesEvent::Trusted(changed, _)) = event;
-                if *changed == store {
-                    index.schedule(cx);
-                }
-            })
-            .detach();
-        }
+        Self::observe_inputs(&project, cx);
         cx.subscribe(&project, |index, _, event, cx| match event {
             Event::WorktreeUpdatedEntries(root, changes) if !changes.is_empty() => {
+                if index.scans.get(root).is_some_and(|scan| scan.cancelled) {
+                    return;
+                }
                 let Some(handle) = index.project.read(cx).worktree_for_id(*root, cx) else {
                     return;
                 };
+                if changes.iter().any(|(path, _, change)| {
+                    *change != crate::PathChange::Loaded && RootInputs::is_build_file(path)
+                }) && let Some(scan) = index.scans.get(root)
+                {
+                    scan.inputs.version.retire();
+                }
                 let tree = handle.read(cx);
                 let invalid = Arc::make_mut(&mut index.snapshot.invalid);
                 let mut files_only = true;
@@ -325,6 +370,20 @@ impl SymbolIndex {
                 }
                 index.schedule_root(*root, files_only, cx);
             }
+            Event::BufferEdited { buffer_id, .. } => {
+                let path = index
+                    .project
+                    .read(cx)
+                    .buffer_for_id(*buffer_id, cx)
+                    .and_then(|buffer| {
+                        Some(ProjectPath::from_file(buffer.read(cx).file()?.as_ref(), cx))
+                    });
+                if let Some(path) = path
+                    && RootInputs::is_build_file(&path.path)
+                {
+                    index.invalidate_root(path.worktree_id, cx);
+                }
+            }
             Event::WorktreeRemoved(root) => index.remove_root(*root, cx),
             Event::WorktreeAdded(root) => index.schedule_root(*root, false, cx),
             Event::WorktreePathsChanged { .. } => index.schedule(cx),
@@ -344,6 +403,9 @@ impl SymbolIndex {
                 reload = current;
                 if index
                     .update(cx, |index, cx| {
+                        for scan in index.scans.values() {
+                            scan.inputs.version.retire();
+                        }
                         index.snapshot = SymbolSnapshot::default();
                         index.load_cache = false;
                         index.schedule(cx);
@@ -373,6 +435,61 @@ impl SymbolIndex {
         }
     }
 
+    pub fn roots(&self) -> Vec<RootProgress> {
+        let mut roots = self
+            .scans
+            .iter()
+            .map(|(&id, scan)| scan.status(id))
+            .collect::<Vec<_>>();
+        roots.sort_unstable_by_key(|root| root.worktree_id);
+        roots
+    }
+
+    pub fn root_progress(&self, id: WorktreeId) -> Option<RootProgress> {
+        self.scans.get(&id).map(|scan| scan.status(id))
+    }
+
+    pub fn cancel_root(&mut self, id: WorktreeId, generation: u64, cx: &mut Context<Self>) -> bool {
+        let Some(scan) = self.scans.get_mut(&id) else {
+            return false;
+        };
+        if scan.generation != generation || !scan.progress.building {
+            return false;
+        }
+        scan.lease.store(false, Ordering::Release);
+        scan.cache_write.store(false, Ordering::Release);
+        scan.inputs.version.retire();
+        scan.task.take();
+        scan.wake.lock().take();
+        scan.cancelled = true;
+        scan.ready = false;
+        scan.progress = IndexProgress::default();
+        self.snapshot.segments.retain(|segment| segment.root != id);
+        Arc::make_mut(&mut self.snapshot.invalid).retain(|path| path.worktree_id != id);
+        self.update_progress(cx);
+        true
+    }
+
+    pub fn retry_root(&mut self, id: WorktreeId, generation: u64, cx: &mut Context<Self>) -> bool {
+        let Some(status) = self.root_progress(id) else {
+            return false;
+        };
+        if status.generation != generation
+            || status.progress.building
+            || !matches!(
+                status.state,
+                RootIndexState::Cancelled | RootIndexState::Failed | RootIndexState::Partial
+            )
+        {
+            return false;
+        }
+        if let Some(scan) = self.scans.get_mut(&id) {
+            scan.cancelled = false;
+        }
+        self.schedule_root(id, false, cx);
+        self.scans.contains_key(&id)
+    }
+
     pub fn progress(&self) -> IndexProgress {
         self.progress
     }
@@ -396,12 +513,24 @@ impl SymbolIndex {
         let entry = project
             .entry_for_path(&symbol.path, cx)
             .map(|entry| (entry.id, entry.inode));
+        let inputs = self
+            .snapshot
+            .versions
+            .get(&symbol.path.worktree_id)
+            .cloned();
+        if inputs
+            .as_ref()
+            .is_some_and(|version| !version.is_current(project, cx))
+        {
+            return Task::ready(Ok(None));
+        }
         language::Buffer::ensure_syntax(&buffer, cx);
         let target = buffer.read(cx);
         let Some(file) = target.file() else {
             return Task::ready(Ok(None));
         };
         let mut destination = ResolvedDeclaration {
+            inputs,
             project: self.project.clone(),
             path: symbol.path.clone(),
             include_ignored,
@@ -474,6 +603,7 @@ impl SymbolIndex {
             .map(|tree| tree.read(cx).id())
             .collect::<HashSet<_>>();
         self.scans.retain(|root, _| roots.contains(root));
+        Arc::make_mut(&mut self.snapshot.versions).retain(|root, _| roots.contains(root));
         self.snapshot
             .segments
             .retain(|segment| roots.contains(&segment.root));
@@ -486,6 +616,7 @@ impl SymbolIndex {
 
     fn remove_root(&mut self, root: WorktreeId, cx: &mut Context<Self>) {
         self.scans.remove(&root);
+        Arc::make_mut(&mut self.snapshot.versions).remove(&root);
         self.snapshot
             .segments
             .retain(|segment| segment.root != root);
@@ -518,6 +649,10 @@ impl SymbolIndex {
             self.remove_root(id, cx);
             return;
         };
+        if self.scans.get(&id).is_some_and(|scan| scan.cancelled) {
+            return;
+        }
+        self.generation += 1;
         if !self.progress.building {
             for scan in self.scans.values_mut() {
                 scan.progress.reused += scan.progress.parsed;
@@ -525,11 +660,47 @@ impl SymbolIndex {
             }
         }
         let previous = self.scans.get(&id);
+        let inputs = if let Some(scan) = previous.filter(|scan| scan.inputs.matches_tree(&root, cx))
+        {
+            scan.inputs.clone()
+        } else {
+            if let Some(scan) = previous {
+                scan.inputs.version.retire();
+            }
+            let inputs = std::rc::Rc::new(RootInputs::capture(self.project.read(cx), &root, cx));
+            // Keep the retired version on the old segments until the worker
+            // proves which entries are still eligible. Reuse is private to
+            // the worker, even if another edit interrupts this pass.
+            Arc::make_mut(&mut self.snapshot.versions)
+                .entry(id)
+                .or_insert_with(|| inputs.version.clone());
+            inputs
+        };
+        // A retained segment can consist entirely of files that are being
+        // replaced. Do not advertise results a query cannot see.
+        let published = self
+            .snapshot
+            .versions
+            .get(&id)
+            .is_some_and(AnalysisVersion::is_live)
+            && (self.snapshot.invalid.is_empty()
+                || self.snapshot.segments.iter().any(|segment| {
+                    segment.root == id
+                        && segment
+                            .files
+                            .iter()
+                            .any(|file| !self.snapshot.invalid.contains(&file.path))
+                }));
         let incremental = files_only && previous.is_some_and(|scan| scan.ready);
-        let mut progress = previous.map(|scan| scan.progress).unwrap_or_default();
+        let mut progress = previous
+            .filter(|_| published)
+            .map(|scan| scan.progress)
+            .unwrap_or_default();
         progress.building = true;
         let lease = Arc::new(AtomicBool::new(true));
         let active = lease.clone();
+        let cache_write = Arc::new(AtomicBool::new(true));
+        let cache_lease = cache_write.clone();
         let initial = !self
             .snapshot
             .segments
@@ -560,9 +731,17 @@ impl SymbolIndex {
                 {
                     return None;
                 }
+                let scan = this.scans.get(&id)?;
                 let restricted =
-                    TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx);
+                    TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx)
+                        || TrustedWorktrees::try_get_global(cx).is_some_and(|trust| {
+                            trust
+                                .read(cx)
+                                .worktree_trust_version(&project.worktree_store(), id, cx)
+                                .is_none()
+                        });
                 let previous = SymbolSnapshot {
+                    versions: Arc::default(),
                     segments: this
                         .snapshot
                         .segments
@@ -580,8 +759,9 @@ impl SymbolIndex {
                     ),
                 };
                 Some(Source {
+                    policies: scan.inputs.supplemental_policies(root.read(cx)),
                     priority: this.priority.clone(),
-                    cache_lease: active.clone(),
+                    cache_lease,
                     load_cache: this.load_cache,
                     files_only: incremental && previous.invalid.len() <= FILES_PER_SEGMENT,
                     permits: this.permits.clone(),
@@ -612,13 +792,20 @@ impl SymbolIndex {
                     continue;
                 }
                 let Ok(true) = index.update(cx, |this, cx| {
-                    let Some(scan) = this
-                        .scans
-                        .get_mut(&id)
-                        .filter(|scan| Arc::ptr_eq(&active, &scan.lease))
-                    else {
+                    let Some(scan) = this.scans.get_mut(&id).filter(|scan| {
+                        Arc::ptr_eq(&active, &scan.lease) && active.load(Ordering::Acquire)
+                    }) else {
                         return false;
                     };
+                    if this
+                        .snapshot
+                        .versions
+                        .get(&id)
+                        .is_none_or(|version| !version.is_live())
+                    {
+                        Arc::make_mut(&mut this.snapshot.versions)
+                            .insert(id, scan.inputs.version.clone());
+                    }
                     this.snapshot.segments.retain(|segment| segment.root != id);
                     this.snapshot.segments.extend(next.iter().cloned());
                     scan.progress = progress;
@@ -641,11 +828,15 @@ impl SymbolIndex {
         self.scans.insert(
             id,
             RootScan {
+                inputs,
+                cache_write,
+                generation: self.generation,
+                cancelled: false,
                 wake: Mutex::new(initial.then_some(wake)),
                 lease,
                 progress,
                 ready: incremental,
-                _task: task,
+                task: Some(task),
             },
         );
         self.update_progress(cx);
@@ -653,20 +844,50 @@ impl SymbolIndex {
 }
 
 struct RootScan {
+    inputs: std::rc::Rc<RootInputs>,
+    cache_write: Arc<AtomicBool>,
+    generation: u64,
+    cancelled: bool,
     wake: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
     lease: Arc<AtomicBool>,
     progress: IndexProgress,
     ready: bool,
-    _task: Task<()>,
+    task: Option<Task<()>>,
+}
+
+impl RootScan {
+    fn status(&self, worktree_id: WorktreeId) -> RootProgress {
+        let progress = self.progress;
+        let usable = progress.parsed + progress.reused > 0;
+        let state = if self.cancelled {
+            RootIndexState::Cancelled
+        } else if progress.building && !usable {
+            RootIndexState::Scanning
+        } else if progress.building || (progress.skipped > 0 && usable) {
+            RootIndexState::Partial
+        } else if progress.skipped > 0 {
+            RootIndexState::Failed
+        } else {
+            RootIndexState::Ready
+        };
+        RootProgress {
+            worktree_id,
+            generation: self.generation,
+            state,
+            progress,
+        }
+    }
 }
 
 impl Drop for RootScan {
     fn drop(&mut self) {
         self.lease.store(false, Ordering::Release);
+        self.cache_write.store(false, Ordering::Release);
     }
 }
 
 struct Source {
+    policies: Vec<(Arc<RelPath>, crate::WorktreeSettings)>,
     priority: Arc<Mutex<String>>,
     cache_lease: Arc<AtomicBool>,
     load_cache: bool,
@@ -1001,7 +1222,14 @@ impl Source {
             if sender.is_closed() {
                 return;
             }
-            if !eligible(entry, self.include_ignored) || !permitted_ancestors(&root, &entry.path) {
+            if !eligible(entry, self.include_ignored)
+                || !permitted_ancestors(&root, &entry.path)
+                || self.policies.iter().any(|(scope, policy)| {
+                    entry.path.starts_with(scope)
+                        && (policy.is_path_private(&entry.path)
+                            || policy.is_path_excluded(&entry.path))
+                })
+            {
                 continue;
             }
             let path = entry.path.as_std_path();
@@ -1180,8 +1408,7 @@ impl Source {
                 let path = canonical_root.join(input.path.path.as_std_path());
                 let permits = self.permits.clone();
                 executor.spawn_with_priority(Priority::Low, async move {
-                    let _permit = permits.acquire_arc().await;
-                    index_file(fs, path, input, cached).await
+                    index_file(fs, path, input, cached, permits).await
                 })
             })
             .chain(stream::iter(
@@ -1267,6 +1494,7 @@ async fn index_file(
     absolute: PathBuf,
     input: Input,
     cached: Option<cache::StoredFile>,
+    permits: Arc<Semaphore>,
 ) -> anyhow::Result<(Arc<IndexedFile>, Origin)> {
     let language_name = input
         .language
@@ -1282,7 +1510,6 @@ async fn index_file(
         bytes.len() as u64 <= MAX_SOURCE_BYTES,
         "source file changed size"
     );
-    let digest = cache::digest(&bytes);
     let mut source = match std::str::from_utf8(&bytes) {
         Ok(text) if !text.contains('\0') => {
             text.strip_prefix('\u{feff}').unwrap_or(text).to_owned()
@@ -1292,6 +1519,10 @@ async fn index_file(
             .0
             .to_string(),
     };
+    // I/O is bounded per root by buffer_unordered. A slow filesystem must
+    // not own the project's shared parser slots while another root is ready.
+    let _permit = permits.acquire_arc().await;
+    let digest = cache::digest(&bytes);
     language::LineEnding::normalize(&mut source);
     let mut cached_coordinates = source_coordinates(&source);
     let (data, origin) = if let Some(cached) = cached.and_then(cache::StoredFile::decode)

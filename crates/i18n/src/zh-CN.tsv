@@ -8432,3 +8432,8 @@ Move to Right Group	移到右侧分组
 Move to Left Group	移到左侧分组
 Swap Tool Window Groups	交换分组位置
 Merge Tool Window Groups	合并分组
+Local symbol index	本地符号索引
+{ready}/{total} roots indexed	已完成 {ready}/{total} 个根目录的符号索引
+Scanning	扫描中
+Root {id}	根目录 {id}
+{count} skipped	已跳过 {count} 个文件

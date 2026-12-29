@@ -1611,6 +1611,7 @@ struct FakeFsState {
     metadata_call_count: usize,
     read_dir_call_count: usize,
     read_dir_hooks: BTreeMap<PathBuf, BoxFuture<'static, ()>>,
+    load_bytes_hooks: BTreeMap<PathBuf, BoxFuture<'static, ()>>,
     path_write_counts: std::collections::HashMap<PathBuf, usize>,
     job_event_subscribers: Arc<Mutex<Vec<JobEventSender>>>,
     trash: Mutex<SlotMap<TrashId, (TrashedEntry, FakeFsEntry)>>,
@@ -2115,6 +2116,7 @@ impl FakeFs {
             read_dir_call_count: 0,
             metadata_call_count: 0,
             read_dir_hooks: Default::default(),
+            load_bytes_hooks: Default::default(),
             path_write_counts: Default::default(),
             job_event_subscribers: Arc::new(Mutex::new(Vec::new())),
             trash: Mutex::new(SlotMap::with_key()),
@@ -2327,6 +2329,14 @@ impl FakeFs {
     /// The paths currently registered with the watcher backend.
     pub fn registered_watch_paths(&self) -> Vec<PathBuf> {
         self.state.lock().watches.registered_paths.clone()
+    }
+
+    /// A stalled read must suspend just that file, without holding the filesystem lock.
+    pub fn before_load_bytes(&self, path: impl AsRef<Path>, hook: BoxFuture<'static, ()>) {
+        self.state
+            .lock()
+            .load_bytes_hooks
+            .insert(normalize_path(path.as_ref()), hook);
     }
 
     /// Runs once, immediately before the next `read_dir` resolves `path`.
@@ -3573,6 +3583,14 @@ impl Fs for FakeFs {
     }
 
     async fn load_bytes(&self, path: &Path) -> Result<Vec<u8>> {
+        let hook = self
+            .state
+            .lock()
+            .load_bytes_hooks
+            .remove(&normalize_path(path));
+        if let Some(hook) = hook {
+            hook.await;
+        }
         self.load_internal(path).await
     }
 

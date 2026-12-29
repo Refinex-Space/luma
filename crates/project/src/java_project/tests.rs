@@ -419,6 +419,50 @@ async fn java_project_bound_navigation_and_unique_imports_are_distinct(cx: &mut 
 }
 
 #[gpui::test]
+async fn symbol_index_expires_a_replaced_java_session_with_the_same_server_id(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    let root = Path::new(util::path!("/workspace"));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(root, json!({"pom.xml":""})).await;
+    let project = Project::test(fs, [root], cx).await;
+    let primary = server(fixture(root), 1, cx);
+    let tree = project.update(cx, |project, cx| {
+        let id = project.worktrees(cx).next().expect("root").read(cx).id();
+        project.attach_java_project(id, primary.client.clone(), cx);
+        id
+    });
+    settle(cx);
+    let index = cx.update(|cx| crate::symbol_index::SymbolIndex::shared(project.clone(), cx));
+    settle(cx);
+    let version = index.read_with(cx, |index, _| index.analysis_versions());
+    assert!(project.read_with(cx, |project, cx| version.is_current(tree, project, cx)));
+    let replacement = server(fixture(root), 1, cx);
+    project.update(cx, |project, cx| {
+        project
+            .java_projects
+            .remove_server(primary.client.server_id());
+        project.attach_java_project(tree, replacement.client.clone(), cx);
+    });
+    settle(cx);
+    settle(cx);
+    project.read_with(cx, |project, cx| {
+        assert!(matches!(
+            project.java_semantic_state(tree, None),
+            JavaSemanticState::Ready(_)
+        ));
+        assert!(!version.is_current(tree, project, cx));
+        assert!(
+            index
+                .read(cx)
+                .analysis_versions()
+                .is_current(tree, project, cx)
+        );
+    });
+}
+
+#[gpui::test]
 async fn java_project_recovers_a_partial_generated_delivery(cx: &mut TestAppContext) {
     init(cx);
     let root = Path::new(util::path!("/workspace"));

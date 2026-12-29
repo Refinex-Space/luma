@@ -433,6 +433,13 @@ pub(super) fn search(
     );
     let mut found = Vec::new();
     for segment in &snapshot.segments {
+        if snapshot
+            .versions
+            .get(&segment.root)
+            .is_some_and(|version| !version.is_live())
+        {
+            continue;
+        }
         for (enabled, table) in [
             (query.types, &segment.types),
             (query.members, &segment.members),
@@ -514,6 +521,12 @@ pub(super) fn search(
     });
     found
         .into_iter()
+        .filter(|hit| {
+            snapshot
+                .versions
+                .get(&hit.file.path.worktree_id)
+                .is_none_or(AnalysisVersion::is_live)
+        })
         .take(query.limit)
         .map(|hit| SymbolMatch {
             symbol: IndexedSymbol {
