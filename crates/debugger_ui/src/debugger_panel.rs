@@ -41,7 +41,7 @@ use ui::{
     Tab, TintColor, Tooltip, prelude::*,
 };
 use util::redact::redact_command;
-use util::rel_path::RelPath;
+use util::rel_path::{RelPath, RelPathBuf};
 use util::{ResultExt, debug_panic, maybe};
 use workspace::SplitDirection;
 use workspace::item::SaveOptions;
@@ -410,6 +410,13 @@ impl DebugPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if selection
+            .as_ref()
+            .is_some_and(|(_, source)| !source.is_supported())
+        {
+            Self::target_changed(window, cx);
+            return;
+        }
         let DebugScenarioContext {
             task_context,
             active_buffer,
@@ -1615,6 +1622,17 @@ impl DebugPanel {
         cx.notify();
     }
 
+    pub(super) fn worktree_debug_path(directory: &RelPath) -> Option<RelPathBuf> {
+        if !paths::is_local_settings_directory(directory) {
+            return None;
+        }
+        Some(
+            directory
+                .parent()?
+                .join(paths::local_debug_file_relative_path()),
+        )
+    }
+
     pub(crate) fn go_to_scenario_definition(
         &self,
         kind: TaskSourceKind,
@@ -1644,10 +1662,12 @@ impl DebugPanel {
                 directory_in_worktree: dir,
                 ..
             } => {
-                let relative_path = if dir.ends_with(RelPath::from_unix_str(".vscode").unwrap()) {
-                    dir.join(RelPath::from_unix_str("launch.json").unwrap())
-                } else {
-                    dir.join(RelPath::from_unix_str("debug.json").unwrap())
+                let Some(relative_path) =
+                    Self::worktree_debug_path(&dir).filter(|_| id == worktree_id)
+                else {
+                    return Task::ready(Err(anyhow!(ui::t(
+                        "Task configuration or workspace access changed"
+                    ))));
                 };
                 ProjectPath {
                     worktree_id: id,

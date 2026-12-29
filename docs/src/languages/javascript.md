@@ -231,7 +231,7 @@ To get all the features (autocomplete, linting, etc.) from the [Tailwind CSS lan
 
 ## Debugging
 
-Zed supports debugging JavaScript code out of the box with `vscode-js-debug`.
+Luma uses the `vscode-js-debug` adapter to debug JavaScript.
 The following can be debugged without writing additional configuration:
 
 - Tasks from `package.json`
@@ -242,8 +242,6 @@ Press {#kb debugger::ChooseDebugConfiguration} to see a contextual list of these
 > **Note:** Bun test is automatically detected when `@types/bun` is present in `package.json`. Detected Bun tests can be run as tasks but not debugged, because `vscode-js-debug` does not support the WebKit Inspector Protocol that Bun uses.
 
 > **Note:** Node test is automatically detected when `@types/node` is present in `package.json` (requires Node.js 20+).
-
-As for all languages, configurations from `.vscode/launch.json` are also available for debugging in Zed.
 
 If your use-case isn't covered by any of these, you can take full control by adding debug configurations to `.zed/debug.json`. See below for example configurations.
 

@@ -416,9 +416,10 @@ pub fn local_settings_folder_name() -> &'static str {
     ".zed"
 }
 
-/// Returns the relative path to a `.vscode` folder within a project.
-pub fn local_vscode_folder_name() -> &'static str {
-    ".vscode"
+/// Worktree tasks and debug scenarios are keyed by their containing directory,
+/// which may be at the root of the worktree or inside a nested project.
+pub fn is_local_settings_directory(path: &RelPath) -> bool {
+    path.file_name() == Some(local_settings_folder_name())
 }
 
 /// Returns the relative path to a `settings.json` file within a project.
@@ -435,13 +436,6 @@ pub fn local_tasks_file_relative_path() -> &'static RelPath {
     *CACHED
 }
 
-/// Returns the relative path to a `.vscode/tasks.json` file within a project.
-pub fn local_vscode_tasks_file_relative_path() -> &'static RelPath {
-    static CACHED: LazyLock<&'static RelPath> =
-        LazyLock::new(|| RelPath::from_unix_str(".vscode/tasks.json").unwrap());
-    *CACHED
-}
-
 pub fn debug_task_file_name() -> &'static str {
     "debug.json"
 }
@@ -455,13 +449,6 @@ pub fn task_file_name() -> &'static str {
 pub fn local_debug_file_relative_path() -> &'static RelPath {
     static CACHED: LazyLock<&'static RelPath> =
         LazyLock::new(|| RelPath::from_unix_str(".zed/debug.json").unwrap());
-    *CACHED
-}
-
-/// Returns the relative path to a `.vscode/launch.json` file within a project.
-pub fn local_vscode_launch_file_relative_path() -> &'static RelPath {
-    static CACHED: LazyLock<&'static RelPath> =
-        LazyLock::new(|| RelPath::from_unix_str(".vscode/launch.json").unwrap());
     *CACHED
 }
 
@@ -493,6 +480,27 @@ pub fn global_gitignore_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_configuration_directory_matches_only_the_last_component() {
+        for path in [".zed", "modules/client/.zed"] {
+            assert!(is_local_settings_directory(
+                RelPath::from_unix_str(path).expect("directory")
+            ));
+        }
+        for path in [
+            "",
+            "client.zed",
+            "a/.zed/subdir",
+            ".vscode",
+            "a/.vscode",
+            ".zed/tasks.json",
+        ] {
+            assert!(!is_local_settings_directory(
+                RelPath::from_unix_str(path).expect("path")
+            ));
+        }
+    }
 
     #[test]
     fn luma_user_directories_are_separate_from_zed() {

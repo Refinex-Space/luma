@@ -79,7 +79,7 @@ Luma uses the Language Server Protocol (LSP) for code intelligence. For JavaScri
 - **ESLint** — Linting integration
 - **Prettier** — Code formatting (built-in)
 
-The TypeScript LSP experience is well-supported. You get accurate completions, type checking, go-to-definition, and find-references. The experience is comparable to VS Code, which uses the same underlying TypeScript services.
+The TypeScript LSP experience is well-supported. You get accurate completions, type checking, go-to-definition, and find-references.
 
 Where you might notice differences:
 
@@ -162,7 +162,7 @@ Note that there's no dedicated npm tool window in Luma. Use the terminal or defi
 
 Both WebStorm and Luma offer integrated debugging for JavaScript and TypeScript:
 
-- Luma uses `vscode-js-debug` (the same debug adapter that VS Code uses)
+- Luma uses the `vscode-js-debug` adapter
 - Set breakpoints with {#kb editor::ToggleBreakpoint}
 - Press {#kb debugger::ChooseDebugConfiguration} and select a debug target
 - Step through code with {#kb debugger::StepInto} (step into), {#kb debugger::StepOver} (step over), {#kb debugger::StepOut} (step out)
@@ -200,7 +200,7 @@ For more control, create a `.zed/debug.json` file:
 ]
 ```
 
-Zed also recognizes `.vscode/launch.json` configurations, so existing VS Code debug setups often work out of the box.
+Press {#kb debugger::ChooseDebugConfiguration} to verify the entry, its module, and the working directory before you start debugging.
 
 ### Running Tests
 

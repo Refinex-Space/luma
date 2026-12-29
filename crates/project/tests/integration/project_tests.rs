@@ -1431,6 +1431,174 @@ async fn test_fifo_settings_file_does_not_block_other_settings_files(
 }
 
 #[gpui::test]
+async fn native_configuration_only_reads_project_owned_tasks_and_debug_files(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    TaskStore::init(None);
+    let root = Path::new(path!("/dir"));
+    let fs = FakeFs::new(cx.executor());
+    let tasks = r#"{"tasks":[{"type":"shell","label":"run","command":"external"}]}"#;
+    let launch = r#"{"configurations":[{"type":"debugpy","name":"debug","request":"launch"}]}"#;
+    fs.insert_tree(
+        root,
+        json!({
+            ".vscode": {"tasks.json": tasks, "launch.json": launch},
+            "nested": {".vscode": {"tasks.json": "invalid", "launch.json": "invalid"}}
+        }),
+    )
+    .await;
+    let external = [
+        root.join(".vscode/tasks.json"),
+        root.join(".vscode/launch.json"),
+        root.join("nested/.vscode/tasks.json"),
+        root.join("nested/.vscode/launch.json"),
+    ];
+    let writes = external
+        .each_ref()
+        .map(|path| fs.write_count_for_path(path));
+    let project = Project::test(fs.clone(), [root], cx).await;
+    cx.run_until_parked();
+    let (worktree_id, inventory) = project.read_with(cx, |project, cx| {
+        let tree = project.worktrees(cx).next().expect("worktree");
+        assert!(
+            tree.read(cx)
+                .entry_for_path(rel_path(".vscode/tasks.json"))
+                .is_some()
+        );
+        (
+            tree.read(cx).id(),
+            project
+                .task_store()
+                .read(cx)
+                .task_inventory()
+                .expect("inventory")
+                .clone(),
+        )
+    });
+    let contexts = TaskContexts {
+        active_worktree_context: Some((worktree_id, TaskContext::default())),
+        ..Default::default()
+    };
+    let assert_candidates = async |cx: &mut TestAppContext, has_native: bool| {
+        let tasks = inventory
+            .read_with(cx, |inventory, cx| {
+                inventory.list_tasks(None, None, Some(worktree_id), cx)
+            })
+            .await;
+        let (_, scenarios) = inventory
+            .update(cx, |inventory, cx| {
+                inventory.list_debug_scenarios(&contexts, Vec::new(), Vec::new(), false, cx)
+            })
+            .await;
+        assert_eq!(tasks.len(), usize::from(has_native));
+        assert_eq!(scenarios.len(), usize::from(has_native));
+        for (source, template) in tasks {
+            assert_eq!(template.command, "native");
+            assert!(
+                matches!(source, TaskSourceKind::Worktree {directory_in_worktree, ..}
+                if directory_in_worktree.as_ref() == rel_path("nested/.zed"))
+            );
+        }
+        for (source, scenario) in scenarios {
+            assert_eq!(scenario.label, "debug");
+            assert!(
+                matches!(source, TaskSourceKind::Worktree {directory_in_worktree, ..}
+                if directory_in_worktree.as_ref() == rel_path("nested/.zed"))
+            );
+        }
+    };
+    assert_eq!(
+        external.each_ref().map(|path| fs.load_count_for_path(path)),
+        [0; 4]
+    );
+    assert_candidates(cx, false).await;
+    let native = root.join("nested/.zed");
+    fs.insert_tree(
+        &native,
+        json!({
+            "tasks.json": r#"[{"label":"run","command":"native"},]"#,
+            "debug.json": r#"[{"label":"debug","adapter":"Debugpy","request":"launch"},]"#,
+        }),
+    )
+    .await;
+    cx.run_until_parked();
+    assert_candidates(cx, true).await;
+    for name in ["tasks.json", "debug.json"] {
+        assert!(fs.load_count_for_path(native.join(name)) > 0);
+    }
+
+    let revision = inventory.read_with(cx, |inventory, _| inventory.configuration_revision());
+    fs.insert_file(
+        root.join("nested/.vscode/tasks.json"),
+        tasks.as_bytes().to_vec(),
+    )
+    .await;
+    fs.insert_file(
+        root.join("nested/.vscode/launch.json"),
+        launch.as_bytes().to_vec(),
+    )
+    .await;
+    cx.run_until_parked();
+    assert_eq!(
+        inventory.read_with(cx, |inventory, _| inventory.configuration_revision()),
+        revision
+    );
+    assert_candidates(cx, true).await;
+    for name in ["tasks.json", "debug.json"] {
+        fs.remove_file(&native.join(name), Default::default())
+            .await
+            .expect("remove fixture");
+    }
+    cx.run_until_parked();
+    assert_candidates(cx, false).await;
+    drop(inventory);
+    drop(project);
+    cx.run_until_parked();
+    let reopened = Project::test(fs.clone(), [root], cx).await;
+    cx.run_until_parked();
+    assert_eq!(
+        external.each_ref().map(|path| fs.load_count_for_path(path)),
+        [0; 4]
+    );
+    for ((path, before), expected) in external
+        .iter()
+        .zip(writes)
+        .zip([tasks, launch, tasks, launch])
+    {
+        let fixture_edits = usize::from(path.starts_with(root.join("nested")));
+        assert_eq!(fs.write_count_for_path(path), before + fixture_edits);
+        assert_eq!(
+            fs.read_file_sync(path).expect("original content"),
+            expected.as_bytes()
+        );
+    }
+    let editor_file = reopened
+        .update(cx, |project, cx| {
+            let worktree_id = project
+                .worktrees(cx)
+                .next()
+                .expect("worktree")
+                .read(cx)
+                .id();
+            project.open_buffer((worktree_id, rel_path(".vscode/tasks.json")), cx)
+        })
+        .await
+        .expect("explicit open");
+    editor_file.update(cx, |buffer, cx| {
+        assert_eq!(buffer.text(), tasks);
+        buffer.edit([(0..0, "// unsaved\n")], None, cx);
+        assert_eq!(buffer.text(), format!("// unsaved\n{tasks}"));
+    });
+    let opened = root.join(".vscode/tasks.json");
+    assert!(fs.load_count_for_path(&opened) > 0);
+    assert_eq!(
+        fs.read_file_sync(opened).expect("on disk"),
+        tasks.as_bytes()
+    );
+}
+
+#[gpui::test]
 async fn test_project_tasks_and_debug_scenarios_require_trust(cx: &mut gpui::TestAppContext) {
     use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
 

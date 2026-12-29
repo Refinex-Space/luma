@@ -408,8 +408,58 @@ impl DebugTaskFile {
 
 #[cfg(test)]
 mod tests {
-    use crate::DebugScenario;
+    use crate::{DebugScenario, DebugTaskFile};
     use serde_json::json;
+
+    #[test]
+    fn java_attach_keeps_jdwp_port_separate_from_dap_transport() -> anyhow::Result<()> {
+        let file: DebugTaskFile = serde_json::from_value(json!([{
+            "adapter": "Java (JDT)",
+            "label": "Orders",
+            "projectName": "orders-app",
+            "request": "attach",
+            "hostName": "127.0.0.1",
+            "port": 5005
+        }]))?;
+        let [scenario] = file.0.as_slice() else {
+            anyhow::bail!("Expected one Java scenario");
+        };
+        assert_eq!(scenario.adapter.as_ref(), "Java (JDT)");
+        assert!(scenario.tcp_connection.is_none());
+        pretty_assertions::assert_eq!(
+            scenario.config,
+            json!({
+                "projectName": "orders-app", "request": "attach",
+                "hostName": "127.0.0.1", "port": 5005
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_debug_file_preserves_adapter_parameters_and_explicit_transport() -> anyhow::Result<()>
+    {
+        let input = json!([{
+            "adapter": "JavaScript",
+            "label": "Attach to Node",
+            "request": "attach",
+            "type": "node",
+            "port": 9229,
+            "processId": "$ZED_PICK_PID",
+            "tcp_connection": { "host": "127.0.0.1", "port": 4711, "timeout": 1500 }
+        }]);
+        let file: DebugTaskFile = serde_json::from_value(input.clone())?;
+        let [scenario] = file.0.as_slice() else {
+            anyhow::bail!("Expected one adapter");
+        };
+        assert_eq!(scenario.config["port"], 9229);
+        assert_eq!(
+            scenario.tcp_connection.as_ref().and_then(|tcp| tcp.port),
+            Some(4711)
+        );
+        pretty_assertions::assert_eq!(serde_json::to_value(file)?, input);
+        Ok(())
+    }
 
     #[test]
     fn test_just_build_args() {

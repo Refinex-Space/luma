@@ -200,7 +200,7 @@ async fn test_task_list_sorting(cx: &mut TestAppContext) {
     let worktree_id = WorktreeId::from_usize(0);
     let local_worktree_location = SettingsLocation {
         worktree_id,
-        path: rel_path("foo"),
+        path: rel_path("foo/.zed"),
     };
     inventory.update(cx, |inventory, _| {
         inventory
@@ -803,51 +803,275 @@ async fn test_inventory_static_task_filters(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn test_zed_tasks_take_precedence_over_vscode(cx: &mut TestAppContext) {
+async fn native_inventory_only_accepts_native_worktree_directories(cx: &mut TestAppContext) {
     init_test(cx);
     let inventory = cx.update(|cx| Inventory::new(cx));
     let worktree_id = WorktreeId::from_usize(0);
-
-    inventory.update(cx, |inventory, _| {
-        inventory
-            .update_file_based_tasks(
-                TaskSettingsLocation::Worktree(SettingsLocation {
-                    worktree_id,
-                    path: rel_path(".vscode"),
-                }),
-                Some(&mock_tasks_from_names(["vscode_task"])),
-            )
-            .unwrap();
-    });
+    let update = |directory: &str, tasks: Option<&str>, cx: &mut TestAppContext| {
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_tasks(
+                    TaskSettingsLocation::Worktree(SettingsLocation {
+                        worktree_id,
+                        path: rel_path(directory),
+                    }),
+                    tasks,
+                )
+                .expect("update tasks");
+        });
+    };
+    let foreign = mock_tasks_from_names(["foreign"]);
+    for directory in [
+        ".vscode",
+        "nested/.vscode",
+        "other",
+        "not.zed",
+        ".zed/tasks.json",
+    ] {
+        update(directory, Some(&foreign), cx);
+        assert!(
+            task_template_names(&inventory, Some(worktree_id), cx)
+                .await
+                .is_empty(),
+            "{directory}"
+        );
+    }
+    update(".zed", Some(&mock_tasks_from_names(["root"])), cx);
+    update("nested/.zed", Some(&mock_tasks_from_names(["module"])), cx);
+    update(".vscode", Some(&foreign), cx);
     assert_eq!(
         task_template_names(&inventory, Some(worktree_id), cx).await,
-        vec!["vscode_task"],
-        "With only .vscode tasks, they should appear"
+        vec!["module", "root"],
     );
-
-    inventory.update(cx, |inventory, _| {
-        inventory
-            .update_file_based_tasks(
-                TaskSettingsLocation::Worktree(SettingsLocation {
-                    worktree_id,
-                    path: rel_path(".zed"),
-                }),
-                Some(&mock_tasks_from_names(["zed_task"])),
-            )
-            .unwrap();
-    });
+    register_worktree_task_used(&inventory, worktree_id, "root", cx).await;
     assert_eq!(
-        task_template_names(&inventory, Some(worktree_id), cx).await,
-        vec!["zed_task"],
-        "With both .zed and .vscode tasks, only .zed tasks should appear"
+        resolved_task_names(&inventory, Some(worktree_id), cx).await,
+        vec!["root", "module"]
     );
-
-    register_worktree_task_used(&inventory, worktree_id, "zed_task", cx).await;
-    let resolved = resolved_task_names(&inventory, Some(worktree_id), cx).await;
+    update(".zed", None, cx);
+    update("nested/.zed", None, cx);
     assert!(
-        !resolved.iter().any(|name| name == "vscode_task"),
-        "Previously used .vscode tasks should not appear when .zed tasks exist, got: {resolved:?}"
+        resolved_task_names(&inventory, Some(worktree_id), cx)
+            .await
+            .is_empty()
     );
+    assert!(newest_task(&inventory, cx).is_none());
+}
+
+#[gpui::test]
+async fn native_inventory_rejects_foreign_updates_before_parse_or_revision(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let inventory = cx.update(Inventory::new);
+    let tree = WorktreeId::from_usize(1);
+    let contexts = TaskContexts {
+        active_worktree_context: Some((tree, Default::default())),
+        ..Default::default()
+    };
+    update_debug_entry(&inventory, tree, "module/.vscode", Some("foreign"), cx);
+    let (recent, current) = inventory
+        .update(cx, |inventory, cx| {
+            inventory.list_debug_scenarios(&contexts, vec![], vec![], true, cx)
+        })
+        .await;
+    assert!(recent.is_empty() && current.is_empty());
+    update_debug_entry(&inventory, tree, "module/.zed", Some("native"), cx);
+    inventory.update(cx, |inventory, _| {
+        let revision = inventory.configuration_revision();
+        for directory in [".vscode", "module/.vscode", ".zed/child", "other"] {
+            let location = || {
+                TaskSettingsLocation::Worktree(SettingsLocation {
+                    worktree_id: tree,
+                    path: rel_path(directory),
+                })
+            };
+            for contents in [Some("{"), Some("[]"), None] {
+                inventory
+                    .update_file_based_tasks(location(), contents)
+                    .expect("ignored task update");
+                inventory
+                    .update_file_based_scenarios(location(), contents)
+                    .expect("ignored debug update");
+                assert_eq!(inventory.configuration_revision(), revision, "{directory}");
+            }
+        }
+        let native = TaskSettingsLocation::Worktree(SettingsLocation {
+            worktree_id: tree,
+            path: rel_path("module/.zed"),
+        });
+        assert!(
+            inventory
+                .update_file_based_scenarios(native, Some("{"))
+                .is_err()
+        );
+        assert_ne!(inventory.configuration_revision(), revision);
+    });
+    assert!(
+        inventory
+            .update(cx, |inventory, cx| {
+                inventory.list_debug_scenarios(&contexts, vec![], vec![], true, cx)
+            })
+            .await
+            .1
+            .is_empty()
+    );
+}
+
+#[gpui::test]
+async fn native_inventory_rejects_obsolete_sources_before_history_and_rerun(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let inventory = cx.update(Inventory::new);
+    let tree = WorktreeId::from_usize(1);
+    let contexts = TaskContexts {
+        active_worktree_context: Some((tree, Default::default())),
+        ..Default::default()
+    };
+    update_debug_entry(&inventory, tree, "module/.zed", Some("native"), cx);
+    let (debug_source, scenario) = inventory
+        .update(cx, |inventory, cx| {
+            inventory.list_debug_scenarios(&contexts, vec![], vec![], true, cx)
+        })
+        .await
+        .1
+        .into_iter()
+        .next()
+        .expect("native scenario");
+    inventory.update(cx, |inventory, _| {
+        inventory
+            .update_file_based_tasks(
+                TaskSettingsLocation::Worktree(SettingsLocation {
+                    worktree_id: tree,
+                    path: rel_path("module/.zed"),
+                }),
+                Some(&mock_tasks_from_names(["Shop"])),
+            )
+            .expect("native definitions");
+    });
+    register_worktree_task_used(&inventory, tree, "Shop", cx).await;
+    let (task_source, native) = inventory.read_with(cx, |inventory, _| {
+        inventory.last_scheduled_task(None).expect("native task")
+    });
+    let template = native.original_task();
+    let stale = TaskSourceKind::Worktree {
+        id: tree,
+        directory_in_worktree: rel_path("module/.vscode").into(),
+        id_base: "obsolete".into(),
+    };
+    let stale_task = template
+        .resolve_task(&stale.to_id_base(), &Default::default())
+        .expect("stale task");
+    let stale_id = stale_task.id.clone();
+    let context = DebugScenarioContext {
+        worktree_id: Some(tree),
+        ..Default::default()
+    };
+    inventory.update(cx, |inventory, _| {
+        inventory.scenario_scheduled(debug_source.clone(), scenario.clone(), context.clone());
+        inventory.task_scheduled(stale.clone(), stale_task);
+        inventory.scenario_scheduled(stale.clone(), scenario, context);
+        assert_eq!(
+            inventory.last_scheduled_task(None).expect("native rerun").0,
+            task_source
+        );
+        assert!(inventory.last_scheduled_task(Some(&stale_id)).is_none());
+        assert_eq!(
+            inventory
+                .last_scheduled_scenario()
+                .expect("native debug rerun")
+                .source,
+            debug_source
+        );
+    });
+    assert!(contexts.context_for_task(&stale, template).is_none());
+    assert!(contexts.resolve_task(&stale, template).is_none());
+    let (recent, _) = inventory
+        .update(cx, |inventory, cx| {
+            inventory.list_debug_scenarios(&contexts, vec![], vec![], true, cx)
+        })
+        .await;
+    assert_eq!(recent.len(), 1);
+    assert_eq!(
+        list_tasks_sorted_by_last_used(&inventory, Some(tree), cx).await,
+        vec![(task_source, "Shop".to_string())]
+    );
+}
+
+#[gpui::test]
+async fn native_inventory_preserves_explicit_paths_and_programmatic_sources(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let inventory = cx.update(Inventory::new);
+    let tasks = Path::new(util::path!("/custom/profile.json"));
+    let debug = Path::new(util::path!("/custom/adapter.json"));
+    inventory.update(cx, |inventory, _| {
+        inventory
+            .update_file_based_tasks(
+                TaskSettingsLocation::Global(tasks),
+                Some(&mock_tasks_from_names(["Custom"])),
+            )
+            .expect("custom tasks");
+        inventory
+            .update_file_based_scenarios(
+                TaskSettingsLocation::Global(debug),
+                Some(r#"[{"adapter":"CodeLLDB","label":"Custom","request":"launch"}]"#),
+            )
+            .expect("custom debug");
+    });
+    let contexts = TaskContexts::default();
+    let (task_source, template) = inventory
+        .update(cx, |inventory, cx| {
+            inventory.list_tasks(None, None, None, cx)
+        })
+        .await
+        .into_iter()
+        .next()
+        .expect("custom task");
+    let (debug_source, scenario) = inventory
+        .update(cx, |inventory, cx| {
+            inventory.list_debug_scenarios(&contexts, vec![], vec![], true, cx)
+        })
+        .await
+        .1
+        .into_iter()
+        .next()
+        .expect("custom scenario");
+    assert!(matches!(&task_source, TaskSourceKind::AbsPath { abs_path, .. } if abs_path == tasks));
+    assert!(matches!(&debug_source, TaskSourceKind::AbsPath { abs_path, .. } if abs_path == debug));
+    for source in [
+        task_source,
+        debug_source,
+        TaskSourceKind::UserInput,
+        TaskSourceKind::Language {
+            name: "Java".into(),
+        },
+        TaskSourceKind::Lsp {
+            language_name: "Java".into(),
+            server: lsp::LanguageServerId(3),
+        },
+    ] {
+        let task = contexts
+            .resolve_task(&source, &template)
+            .expect("explicit source");
+        inventory.update(cx, |inventory, _| {
+            inventory.task_scheduled(source.clone(), task);
+            inventory.scenario_scheduled(source.clone(), scenario.clone(), Default::default());
+            assert_eq!(
+                inventory.last_scheduled_task(None).expect("task history").0,
+                source
+            );
+            assert_eq!(
+                inventory
+                    .last_scheduled_scenario()
+                    .expect("debug history")
+                    .source,
+                source
+            );
+        })
+    }
 }
 
 #[gpui::test]

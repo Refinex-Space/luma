@@ -27,7 +27,7 @@ use ui::{
     prelude::*,
 };
 use ui_input::InputField;
-use util::{ResultExt, debug_panic, rel_path::RelPath, shell::ShellKind};
+use util::{ResultExt, debug_panic, shell::ShellKind};
 use workspace::{ModalView, Workspace, notifications::DetachAndPromptErr, pane};
 
 use crate::{
@@ -1230,34 +1230,22 @@ impl DebugDelegate {
                 id: worktree_id,
                 directory_in_worktree,
                 ..
-            } => self
-                .debug_panel
-                .update(cx, |debug_panel, cx| {
-                    let project = debug_panel.project().read(cx);
-                    let mut path = if project.visible_worktrees(cx).count() > 1
-                        && let Some(worktree) = project.worktree_for_id(*worktree_id, cx)
-                    {
-                        worktree
-                            .read(cx)
-                            .root_name()
-                            .join(directory_in_worktree)
-                            .to_rel_path_buf()
-                    } else {
-                        directory_in_worktree.to_rel_path_buf()
-                    };
-
-                    match path.components().next_back() {
-                        Some(".zed") => {
-                            path.push(RelPath::from_unix_str("debug.json").unwrap());
-                        }
-                        Some(".vscode") => {
-                            path.push(RelPath::from_unix_str("launch.json").unwrap());
-                        }
-                        _ => {}
-                    }
-                    path.display(project.path_style(cx)).to_string()
-                })
-                .ok(),
+            } => {
+                let relative_path = DebugPanel::worktree_debug_path(directory_in_worktree)?;
+                self.debug_panel
+                    .read_with(cx, |debug_panel, cx| {
+                        let project = debug_panel.project().read(cx);
+                        let path = if project.visible_worktrees(cx).count() > 1
+                            && let Some(worktree) = project.worktree_for_id(*worktree_id, cx)
+                        {
+                            worktree.read(cx).root_name().join(&relative_path)
+                        } else {
+                            relative_path
+                        };
+                        path.display(project.path_style(cx)).to_string()
+                    })
+                    .ok()
+            }
             TaskSourceKind::AbsPath { abs_path, .. } => {
                 Some(abs_path.to_string_lossy().into_owned())
             }
@@ -1375,15 +1363,6 @@ impl DebugDelegate {
                 this.delegate.divider_index = None;
 
                 let dap_registry = cx.global::<DapRegistry>();
-                let hide_vscode = scenarios.iter().any(|(kind, _)| match kind {
-                    TaskSourceKind::Worktree {
-                        id: _,
-                        directory_in_worktree: dir,
-                        id_base: _,
-                    } => dir.ends_with(RelPath::from_unix_str(".zed").unwrap()),
-                    _ => false,
-                });
-
                 this.delegate.candidates = recent
                     .into_iter()
                     .map(|entry| {
@@ -1399,18 +1378,6 @@ impl DebugDelegate {
                     .chain(
                         scenarios
                             .into_iter()
-                            .filter(|(kind, _)| match kind {
-                                TaskSourceKind::Worktree {
-                                    id: _,
-                                    directory_in_worktree: dir,
-                                    id_base: _,
-                                } => {
-                                    !(hide_vscode
-                                        && dir
-                                            .ends_with(RelPath::from_unix_str(".vscode").unwrap()))
-                                }
-                                _ => true,
-                            })
                             .filter(|(_, scenario)| valid_adapters.contains(&scenario.adapter))
                             .map(|(kind, scenario)| {
                                 let (language_name, scenario) =
@@ -1939,6 +1906,10 @@ impl NewProcessModal {
                 _ => ToggleState::Unselected,
             }
         })
+    }
+
+    pub(crate) fn debug_picker_is_empty(&self, cx: &App) -> bool {
+        self.debug_picker.read(cx).delegate.candidates.is_empty()
     }
 
     pub(crate) fn debug_picker_candidate_subtitles(&self, cx: &mut App) -> Vec<String> {

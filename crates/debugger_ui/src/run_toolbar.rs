@@ -1510,6 +1510,7 @@ mod tests {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Change {
         None,
+        ForeignUpdate,
         Replaced,
         Deleted,
         RemovedRoot,
@@ -1625,6 +1626,20 @@ mod tests {
         }
         match change {
             Change::None => {}
+            Change::ForeignUpdate => {
+                let location = || {
+                    project::task_store::TaskSettingsLocation::Worktree(
+                        settings::SettingsLocation {
+                            worktree_id: tree,
+                            path: rel_path("module/.vscode"),
+                        },
+                    )
+                };
+                inventory.update(cx, |inventory, _| {
+                    inventory.update_file_based_tasks(location(), Some(r#"[{"label":"Shop","command":"foreign"}]"#)).expect("ignore foreign task");
+                    inventory.update_file_based_scenarios(location(), Some(r#"[{"adapter":"fake-adapter","label":"Shop","request":"launch","program":"foreign"}]"#)).expect("ignore foreign scenario");
+                });
+            }
             Change::Replaced | Change::Deleted => {
                 let location = project::task_store::TaskSettingsLocation::Worktree(
                     settings::SettingsLocation {
@@ -1673,7 +1688,10 @@ mod tests {
         }
         cx.dispatch_action(menu::Confirm);
         cx.run_until_parked();
-        let valid = matches!(change, Change::None | Change::Cursor);
+        let valid = matches!(
+            change,
+            Change::None | Change::Cursor | Change::ForeignUpdate
+        );
         let session = workspace.read_with(cx, |workspace, cx| {
             let session = workspace
                 .panel::<DebugPanel>(cx)
@@ -1703,7 +1721,7 @@ mod tests {
                 Some(tree)
             );
             session.update(cx, |session, cx| session.shutdown(cx)).await;
-            if change == Change::None {
+            if matches!(change, Change::None | Change::ForeignUpdate) {
                 cx.run_until_parked();
                 inventory.read_with(cx, |inventory, _| {
                     let recent = inventory.last_scheduled_scenario().expect("recent launch");
@@ -1736,6 +1754,210 @@ mod tests {
     #[gpui::test]
     async fn chooser_snapshot_debug_preserves_current_target(cx: &mut TestAppContext) {
         check_chooser(Change::None, true, cx).await;
+    }
+
+    #[gpui::test]
+    async fn native_configuration_task_confirmation_ignores_foreign_updates(
+        cx: &mut TestAppContext,
+    ) {
+        check_chooser(Change::ForeignUpdate, false, cx).await;
+    }
+
+    #[gpui::test]
+    async fn native_configuration_debug_confirmation_ignores_foreign_updates(
+        cx: &mut TestAppContext,
+    ) {
+        check_chooser(Change::ForeignUpdate, true, cx).await;
+    }
+
+    fn configuration_source(tree: WorktreeId, directory: &str) -> TaskSourceKind {
+        TaskSourceKind::Worktree {
+            id: tree,
+            directory_in_worktree: rel_path(directory).into(),
+            id_base: "local worktree debug scenarios".into(),
+        }
+    }
+
+    #[gpui::test]
+    async fn native_configuration_removed_debug_file_does_not_reveal_foreign_entries(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, _, mut visual) = editor_fixture(cx).await;
+        let cx = &mut visual;
+        let (tree, inventory) = workspace.read_with(cx, |workspace, cx| {
+            (
+                workspace
+                    .active_project_path(cx)
+                    .expect("source")
+                    .worktree_id,
+                inventory(workspace, cx).expect("inventory"),
+            )
+        });
+        inventory.update(cx, |inventory, _| {
+            let location = |directory: &'static str| {
+                project::task_store::TaskSettingsLocation::Worktree(settings::SettingsLocation {
+                    worktree_id: tree,
+                    path: rel_path(directory),
+                })
+            };
+            inventory
+                .update_file_based_scenarios(
+                    location(".vscode"),
+                    Some(r#"[{"adapter":"fake-adapter","label":"Shop","request":"launch"}]"#),
+                )
+                .expect("foreign update");
+            inventory
+                .update_file_based_scenarios(location(".zed"), None)
+                .expect("removed native file");
+        });
+        cx.dispatch_action(ChooseDebugConfiguration);
+        cx.run_until_parked();
+        let modal = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<NewProcessModal>(cx)
+                .expect("debug chooser")
+        });
+        let subtitles = modal.update(cx, |modal, cx| modal.debug_picker_candidate_subtitles(cx));
+        assert!(subtitles.is_empty(), "{subtitles:?}");
+        assert!(modal.read_with(cx, |modal, cx| modal.debug_picker_is_empty(cx)));
+    }
+
+    #[gpui::test]
+    async fn native_configuration_selection_checks_the_directory_even_with_identical_roots(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, _, mut visual) = editor_fixture(cx).await;
+        let cx = &mut visual;
+        let (tree, selection) = workspace.read_with(cx, |workspace, cx| {
+            (
+                workspace
+                    .active_project_path(cx)
+                    .expect("source")
+                    .worktree_id,
+                tasks_ui::TaskSelection::capture(workspace, cx),
+            )
+        });
+        cx.update(|_, cx| {
+            for folder in [".vscode", "module/.vscode", "other"] {
+                assert!(!selection.confirm(
+                    Some(tree),
+                    &configuration_source(tree, folder),
+                    false,
+                    cx
+                ));
+            }
+            assert!(selection.confirm(
+                Some(tree),
+                &configuration_source(tree, "module/.zed"),
+                false,
+                cx
+            ));
+        });
+    }
+
+    #[gpui::test]
+    async fn native_configuration_cannot_edit_an_obsolete_source(cx: &mut TestAppContext) {
+        let (workspace, _, mut visual) = editor_fixture(cx).await;
+        let cx = &mut visual;
+        let (tree, panel, fs) = workspace.read_with(cx, |workspace, cx| {
+            (
+                workspace
+                    .active_project_path(cx)
+                    .expect("source")
+                    .worktree_id,
+                workspace.panel::<DebugPanel>(cx).expect("debugger"),
+                workspace.project().read(cx).fs().as_fake(),
+            )
+        });
+        let file = r#"[{"adapter":"fake-adapter","label":"Shop","request":"launch"}]"#;
+        fs.insert_tree(
+            path!("/project/module"),
+            json!({
+                ".vscode": { "launch.json": "{}", "debug.json": file },
+                ".zed": { "debug.json": file }
+            }),
+        )
+        .await;
+        cx.run_until_parked();
+        let open = |directory: &str, cx: &mut VisualTestContext| {
+            panel.update_in(cx, |panel, window, cx| {
+                panel.go_to_scenario_definition(
+                    configuration_source(tree, directory),
+                    serde_json::from_value(
+                        json!({"adapter":"fake-adapter","label":"Shop","request":"launch"}),
+                    )
+                    .expect("scenario"),
+                    tree,
+                    window,
+                    cx,
+                )
+            })
+        };
+        open("module/.zed", cx).await.expect("native definition");
+        cx.run_until_parked();
+        let active = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.active_project_path(cx).expect("editor").path
+            })
+        };
+        assert_eq!(active(cx).as_ref(), rel_path("module/.zed/debug.json"));
+        let denied = open("module/.vscode", cx).await;
+        cx.run_until_parked();
+        assert_eq!(active(cx).as_ref(), rel_path("module/.zed/debug.json"));
+        assert!(denied.is_err());
+    }
+
+    #[gpui::test]
+    async fn native_configuration_cannot_launch_an_obsolete_source(cx: &mut TestAppContext) {
+        let (workspace, _, mut visual) = editor_fixture(cx).await;
+        let cx = &mut visual;
+        let (started, _adapter) = watch_adapter(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let tree = workspace
+                .active_project_path(cx)
+                .expect("source")
+                .worktree_id;
+            let selection = tasks_ui::TaskSelection::capture(workspace, cx);
+            workspace
+                .panel::<DebugPanel>(cx)
+                .expect("debugger")
+                .update(cx, |panel, cx| {
+                    panel.start_selected_session(
+                        serde_json::from_value(
+                            json!({"adapter":"fake-adapter","label":"Shop","request":"launch"}),
+                        )
+                        .expect("scenario"),
+                        project::DebugScenarioContext {
+                            worktree_id: Some(tree),
+                            ..Default::default()
+                        },
+                        Some((selection, configuration_source(tree, ".vscode"))),
+                        window,
+                        cx,
+                    );
+                });
+            assert_eq!(
+                workspace
+                    .project()
+                    .read(cx)
+                    .dap_store()
+                    .read(cx)
+                    .sessions()
+                    .count(),
+                0
+            );
+        });
+        cx.run_until_parked();
+        assert!(!started.get());
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(
+                inventory(workspace, cx)
+                    .expect("inventory")
+                    .read(cx)
+                    .last_scheduled_scenario()
+                    .is_none()
+            );
+        });
     }
 
     #[gpui::test]
@@ -2665,7 +2887,7 @@ mod tests {
         let tree = WorktreeId::from_usize(root);
         let source = TaskSourceKind::Worktree {
             id: tree,
-            directory_in_worktree: util::rel_path::RelPath::empty().into(),
+            directory_in_worktree: rel_path(".zed").into(),
             id_base: "tasks".into(),
         };
         let template = TaskTemplate {

@@ -83,7 +83,8 @@ impl TaskSelection {
         uses_editor: bool,
         cx: &App,
     ) -> bool {
-        if workspace.persistence_suspended()
+        if !kind.is_supported()
+            || workspace.persistence_suspended()
             || workspace.weak_handle() != self.workspace
             || workspace.multi_workspace().is_some_and(|multi| {
                 multi
@@ -151,6 +152,10 @@ impl TaskSelection {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        if !kind.is_supported() {
+            Self::unavailable(workspace, cx);
+            return;
+        }
         if matches!(
             kind,
             TaskSourceKind::Language { .. } | TaskSourceKind::Lsp { .. }

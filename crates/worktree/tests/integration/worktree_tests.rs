@@ -3722,6 +3722,66 @@ async fn test_create_dir_all_on_create_entry(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn native_configuration_does_not_force_scan_an_ignored_editor_directory(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let root = Path::new(path!("/root"));
+    fs.insert_tree(
+        root,
+        json!({
+            ".gitignore": ".vscode/\n.zed/\n",
+            ".vscode": {"tasks.json": "ordinary file", "launch.json": "{}"},
+            ".zed": {"tasks.json": "[]", "debug.json": "[]"},
+        }),
+    )
+    .await;
+    let tree = Worktree::local(
+        root,
+        true,
+        fs,
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .expect("local tree");
+    tree.read_with(cx, |tree, _| {
+        tree.as_local().expect("local").scan_complete()
+    })
+    .await;
+    tree.read_with(cx, |tree, _| {
+        let dir = tree
+            .entry_for_path(rel_path(".vscode"))
+            .expect("ignored directory");
+        assert!(dir.is_ignored);
+        assert_eq!(dir.kind, EntryKind::UnloadedDir);
+        assert!(
+            tree.entry_for_path(rel_path(".vscode/launch.json"))
+                .is_none()
+        );
+        assert!(tree.entry_for_path(rel_path(".zed/tasks.json")).is_some());
+        assert!(tree.entry_for_path(rel_path(".zed/debug.json")).is_some());
+    });
+
+    let opened = tree
+        .update(cx, |tree, cx| {
+            tree.load_file(rel_path(".vscode/tasks.json"), cx)
+        })
+        .await
+        .expect("explicitly opening a file in the ignored directory");
+    assert_eq!(opened.text.to_string(), "ordinary file");
+    tree.read_with(cx, |tree, _| {
+        assert!(
+            tree.entry_for_path(rel_path(".vscode/launch.json"))
+                .is_some()
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_create_file_in_expanded_gitignored_dir(cx: &mut TestAppContext) {
     // Tests the behavior of our worktree refresh when a file in a gitignored directory
     // is created.
