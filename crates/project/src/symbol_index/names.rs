@@ -103,9 +103,12 @@ impl IndexedSymbol {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SymbolMatch {
+    pub(super) version: documents::SymbolVersion,
+    pub(super) score: f64,
     pub symbol: IndexedSymbol,
+    pub line_range: std::ops::RangeInclusive<u32>,
     pub positions: Vec<usize>,
 }
 
@@ -140,6 +143,21 @@ impl SymbolQuery<'_> {
                 .bytes()
                 .filter(u8::is_ascii_uppercase)
                 .eq(query.bytes())
+    }
+
+    pub fn name_quality(title: &str, query: &str) -> u8 {
+        if title.eq_ignore_ascii_case(query) {
+            0
+        } else if Self::matches_initials(title, query) {
+            1
+        } else if title
+            .get(..query.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(query))
+        {
+            3
+        } else {
+            6
+        }
     }
 
     pub fn matches_container(qualifier: &str, container: &str, path: &RelPath) -> bool {
@@ -421,7 +439,11 @@ pub(super) fn search(
     snapshot: &SymbolSnapshot,
     query: SymbolQuery<'_>,
     cancelled: &AtomicBool,
+    allowed: impl Fn(&ProjectPath) -> bool,
 ) -> Vec<SymbolMatch> {
+    if query.limit == 0 || cancelled.load(Ordering::Acquire) {
+        return Vec::new();
+    }
     let (qualifier, leaf) = SymbolQuery::parts(query.text);
     let mut matcher = StringMatcher::new(
         leaf,
@@ -477,6 +499,7 @@ pub(super) fn search(
                     if (file.ignored && !query.include_ignored)
                         || snapshot.invalid.contains(&file.path)
                         || query.excluded.contains(&file.path)
+                        || !allowed(&file.path)
                     {
                         continue;
                     }
@@ -529,6 +552,12 @@ pub(super) fn search(
         })
         .take(query.limit)
         .map(|hit| SymbolMatch {
+            version: documents::SymbolVersion::Indexed(hit.file.revision.clone()),
+            score: hit.score,
+            line_range: hit.record.item_rows.map_or_else(
+                || hit.record.row..=hit.record.row,
+                |[first, last]| first..=last,
+            ),
             symbol: IndexedSymbol {
                 path: hit.file.path.clone(),
                 name: hit.record.name.clone(),

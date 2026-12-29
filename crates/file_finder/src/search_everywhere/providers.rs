@@ -244,33 +244,16 @@ impl SearchEverywhere {
             self.search_servers(&query, classes, members, window, cx);
         }
         let index = self.index.read(cx);
-        let snapshot = index.snapshot();
+        let snapshot = index.snapshot_with_documents(
+            self.documents
+                .values()
+                .filter_map(|(buffer, _)| buffer.upgrade()),
+            cx,
+        );
         let versions = index.analysis_versions();
         let building = index.progress().building;
         let include_ignored = self.filters.include_external;
-        let project = self.project.read(cx);
-        // A dirty document masks its entire on-disk version, including when the
-        // last declaration was removed. A clean open file is useful during warmup.
-        let mut excluded = collections::HashSet::default();
-        let overlays = self
-            .buffers
-            .iter()
-            .filter_map(|buffer| {
-                let path = buffer_path(buffer, cx)?;
-                excluded.insert(path.clone());
-                if !can_navigate(project, &path, include_ignored, cx)
-                    || buffer
-                        .read(cx)
-                        .file()
-                        .is_some_and(|file| file.disk_state().is_deleted() || file.is_private())
-                {
-                    return None;
-                }
-                Some((path, buffer.read(cx).snapshot()))
-            })
-            .collect::<Vec<_>>();
         let cancelled = self.search.cancelled.clone();
-        let max_results = self.limit();
         let limit = if self.tab == Tab::All {
             ALL_LIMIT
         } else {
@@ -280,29 +263,23 @@ impl SearchEverywhere {
         let generation = self.search.index_generation;
         self.search.index_pending = true;
         self.search.index_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let (matches, live) = cx
+            let matches = cx
                 .background_spawn({
                     let cancelled = cancelled.clone();
                     let query = query.clone();
-                    let versions = versions.clone();
                     async move {
-                        let query = SymbolQuery {
-                            text: &query,
-                            types,
-                            members,
-                            include_ignored,
-                            limit,
-                            excluded: &excluded,
-                        };
-                        let live = match_open_symbols(
-                            overlays,
-                            &versions,
-                            &query,
-                            all_symbols,
-                            max_results,
+                        snapshot.search(
+                            SymbolQuery {
+                                text: &query,
+                                types,
+                                members,
+                                include_ignored,
+                                limit,
+                                excluded: &Default::default(),
+                            },
                             &cancelled,
-                        );
-                        (snapshot.search(query, &cancelled), live)
+                            |_| true,
+                        )
                     }
                 })
                 .await;
@@ -315,49 +292,34 @@ impl SearchEverywhere {
                     }
                     let project = this.project.read(cx);
                     let (_, leaf) = SymbolQuery::parts(&query);
-                    let live = live.into_iter().filter_map(|hit| {
-                        let Target::Indexed(symbol, _) = hit.target else {
-                            return None;
-                        };
-                        indexed_hit(
-                            project,
-                            &versions,
-                            symbol,
-                            hit.positions,
-                            hit.rank,
-                            hit.tab,
-                            cx,
-                        )
-                    });
-                    let indexed =
-                        matches
-                            .into_iter()
-                            .enumerate()
-                            .filter_map(|(ordinal, matched)| {
-                                let symbol = matched.symbol;
-                                let tab =
-                                    if !all_symbols && language::is_type_declaration(symbol.kind) {
-                                        Tab::Classes
-                                    } else {
-                                        Tab::Symbols
-                                    };
-                                if !can_navigate(project, &symbol.path, include_ignored, cx) {
-                                    return None;
-                                }
-                                let rank = (2 + symbol_quality(&symbol.name, leaf), ordinal);
-                                indexed_hit(
-                                    project,
-                                    &versions,
-                                    symbol,
-                                    matched.positions,
-                                    rank,
-                                    tab,
-                                    cx,
-                                )
-                            });
-                    let mut hits = live.chain(indexed).collect::<Vec<_>>();
-                    hits.sort_by_key(|hit| hit.rank);
-                    hits.truncate(limit);
+                    let hits = matches
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(ordinal, matched)| {
+                            if !matched.is_current(project, cx)
+                                || !can_navigate(project, &matched.symbol.path, include_ignored, cx)
+                            {
+                                return None;
+                            }
+                            let symbol = matched.symbol;
+                            let tab = if !all_symbols && language::is_type_declaration(symbol.kind)
+                            {
+                                Tab::Classes
+                            } else {
+                                Tab::Symbols
+                            };
+                            let rank = (2 + SymbolQuery::name_quality(&symbol.name, leaf), ordinal);
+                            indexed_hit(
+                                project,
+                                &versions,
+                                symbol,
+                                matched.positions,
+                                rank,
+                                tab,
+                                cx,
+                            )
+                        })
+                        .collect();
                     this.search.index_pending = building;
                     this.merge(hits, true, window, cx);
                 })
@@ -613,13 +575,6 @@ fn file_hit(
     })
 }
 
-fn symbol_quality(title: &str, query: &str) -> u8 {
-    if !title.eq_ignore_ascii_case(query) && SymbolQuery::matches_initials(title, query) {
-        return 1;
-    }
-    match_quality(title, query)
-}
-
 fn match_quality(title: &str, query: &str) -> u8 {
     if title.eq_ignore_ascii_case(query) {
         0
@@ -730,91 +685,6 @@ fn language_hit(
     })
 }
 
-fn match_open_symbols(
-    overlays: Vec<(ProjectPath, BufferSnapshot)>,
-    versions: &AnalysisVersions,
-    query: &SymbolQuery<'_>,
-    all_symbols: bool,
-    max_results: MaxResults,
-    cancelled: &std::sync::atomic::AtomicBool,
-) -> Vec<Hit> {
-    let (qualifier, leaf) = SymbolQuery::parts(query.text);
-    let mut documents = Vec::with_capacity(overlays.len());
-    for (path, snapshot) in overlays {
-        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
-            return Vec::new();
-        }
-        if let Some(items) = snapshot
-            .shared_declarations(path.path.as_std_path())
-            .log_err()
-        {
-            documents.push((path, snapshot, items, std::cell::OnceCell::<String>::new()));
-        }
-    }
-    // Compute signatures and UTF-16 positions only for surviving results.
-    // In particular, opening the picker must not expand every open rope.
-    let mut candidates = Vec::new();
-    let mut locations = Vec::new();
-    for (path, snapshot, items, source) in &documents {
-        for item in items.iter() {
-            let is_type = language::is_type_declaration(item.kind);
-            if (is_type && !query.types)
-                || (!is_type && !query.members)
-                || !SymbolQuery::matches_container(qualifier, &item.container, &path.path)
-            {
-                continue;
-            }
-            candidates.push(StringMatchCandidate::new(
-                locations.len(),
-                item.name.clone(),
-            ));
-            locations.push((path, snapshot, source, item, is_type));
-        }
-    }
-    match_strings(
-        &candidates,
-        leaf,
-        StringMatchOptions {
-            max_results,
-            cancel_flag: Some(cancelled),
-            ..Default::default()
-        },
-    )
-    .into_iter()
-    .enumerate()
-    .filter_map(|(ordinal, matched)| {
-        let &(path, snapshot, source, item, is_type) = locations.get(matched.candidate_id)?;
-        let signature = project::symbol_index::signature(
-            source.get_or_init(|| snapshot.text()),
-            &item.range,
-            item.kind,
-        );
-        let symbol = IndexedSymbol {
-            path: path.clone(),
-            point: snapshot.offset_to_point_utf16(item.range.start),
-            name: matched.string,
-            container: item.container.clone().into(),
-            kind: item.kind,
-            signature,
-            range: item.range.clone(),
-        };
-        Some(Hit {
-            tab: if is_type && !all_symbols {
-                Tab::Classes
-            } else {
-                Tab::Symbols
-            },
-            rank: (2 + symbol_quality(&symbol.name, leaf), ordinal),
-            title: symbol.name.clone(),
-            location: SharedString::default(),
-            detail: SharedString::default(),
-            positions: matched.positions,
-            target: Target::Indexed(symbol, versions.clone()),
-        })
-    })
-    .collect()
-}
-
 fn match_symbol_hits(
     hits: Vec<Hit>,
     filter: &str,
@@ -841,7 +711,7 @@ fn match_symbol_hits(
     .filter_map(|(index, matched)| {
         let mut hit = hits.get_mut(matched.candidate_id)?.take()?;
         hit.positions = matched.positions;
-        hit.rank = (2 + symbol_quality(&hit.title, filter), index);
+        hit.rank = (2 + SymbolQuery::name_quality(&hit.title, filter), index);
         Some(hit)
     })
     .collect()

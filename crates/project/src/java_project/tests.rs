@@ -1169,8 +1169,15 @@ async fn verify_annotation_processing_replaces_gradle_roots_and_preserves_handwr
     let root = Path::new(util::path!("/project"));
     let app = root.join("app");
     let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(root, json!({"app":{"src":{"main":{"java":{}}}}}))
-        .await;
+    fs.insert_tree(
+        root,
+        json!({"app":{
+            "src":{"main":{"java":{}}},
+            "aptA":{"sample":{"Mapper.java":"class Mapper {}"}},
+            "aptB":{"sample":{"Mapper.java":"class Mapper {}"}}
+        }}),
+    )
+    .await;
     let project = Project::test(fs, [root], cx).await;
     let tree = project.read_with(cx, |p, cx| {
         p.worktrees(cx).next().expect("worktree").read(cx).id()
@@ -1193,6 +1200,25 @@ async fn verify_annotation_processing_replaces_gradle_roots_and_preserves_handwr
     update("aptA", "full", cx).await?;
     let java = |path: &str| app.join(path).join("sample/Mapper.java");
     assert!(project.read_with(cx, |p, _| p.is_generated_java(&java("aptA"))));
+    let check_scope = |candidate: &str, allowed: bool, cx: &TestAppContext| {
+        project.read_with(cx, |project, cx| {
+            let path = project
+                .project_path_for_absolute_path(&java(candidate), cx)
+                .expect("mapped source");
+            let visible = crate::symbol_index::source_scope(project, tree, cx).expect("local root");
+            assert_eq!(
+                visible(&path),
+                allowed,
+                "background visibility of {candidate}"
+            );
+            assert_eq!(
+                crate::symbol_index::can_inspect_source(project, &path, false, cx),
+                allowed
+            );
+        });
+    };
+    check_scope("aptA", false, cx);
+    check_scope("aptB", true, cx);
     let imported = snapshot(&project, tree, cx);
     assert_eq!(
         imported
@@ -1210,6 +1236,8 @@ async fn verify_annotation_processing_replaces_gradle_roots_and_preserves_handwr
     update("aptB", "only", cx).await?;
     assert!(!project.read_with(cx, |p, _| p.is_generated_java(&java("aptA"))));
     assert!(project.read_with(cx, |p, _| p.is_generated_java(&java("aptB"))));
+    check_scope("aptA", true, cx);
+    check_scope("aptB", false, cx);
     update("aptB", "none", cx).await?;
     assert!(!project.read_with(cx, |p, _| p.is_generated_java(&java("aptB"))));
     update("src/main/java/com/generated", "full", cx).await?;

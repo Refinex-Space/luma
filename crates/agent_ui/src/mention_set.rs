@@ -1,7 +1,7 @@
 use crate::diagnostics::{DiagnosticsOptions, codeblock_fence_for_path, collect_diagnostics};
 use acp_thread::{MentionUri, selection_name};
 use agent_client_protocol::v2::schema as acp;
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use collections::{HashMap, HashSet};
 use editor::{
     Anchor, Editor, EditorSnapshot, FoldPlaceholder, ToOffset,
@@ -37,11 +37,13 @@ use util::{ResultExt, debug_panic, rel_path::RelPath};
 use workspace::{Workspace, notifications::NotifyResultExt as _};
 
 use crate::{
+    completion_provider::SymbolMatch,
     message_editor::{
         MessageEditor,
         context::{
-            check_git_diff, check_mention, check_text, checked_path, permitted_entry,
-            trusted_folder, unavailable,
+            check_excerpt, check_git_diff, check_mention, check_symbol_origin, check_text,
+            checked_path, permitted_entry, reselect_symbol, symbol_origin, trusted_folder,
+            unavailable,
         },
     },
     ui::MentionCrease,
@@ -54,9 +56,29 @@ pub enum Mention {
     Text {
         content: String,
         tracked_buffers: Vec<Entity<Buffer>>,
+        symbol_origin: Option<String>,
     },
     Image(MentionImage),
     Link,
+}
+
+impl Mention {
+    pub(super) fn check_symbol_source(
+        &self,
+        project: &Entity<Project>,
+        uri: &MentionUri,
+        cx: &App,
+    ) -> Result<()> {
+        match self {
+            Self::Text {
+                content,
+                symbol_origin,
+                ..
+            } => check_symbol_origin(project, uri, content, symbol_origin.as_deref(), cx),
+            _ if matches!(uri, MentionUri::Symbol { .. }) => Err(anyhow!(reselect_symbol())),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -71,6 +93,10 @@ pub(super) fn unsupported_image_message() -> String {
 
 pub(super) fn unreadable_image_message() -> String {
     ui::t("Could not attach this image. Choose a readable image in a supported format.").to_string()
+}
+
+fn pasted_rows(lines: &RangeInclusive<u32>, end: Point) -> Range<Point> {
+    Point::new(*lines.start(), 0).min(end)..Point::new(lines.end().saturating_add(1), 0).min(end)
 }
 
 pub struct MentionSet {
@@ -113,7 +139,10 @@ impl MentionSet {
                 } else {
                     task.await.map_err(|e| anyhow!("{e}"))?
                 };
-                cx.update(|cx| check_mention(&project, &mention_uri, cx))?;
+                cx.update(|cx| {
+                    check_mention(&project, &mention_uri, cx)?;
+                    content.check_symbol_source(&project, &mention_uri, cx)
+                })?;
                 if let MentionUri::GitDiff { .. } = &mention_uri {
                     let Mention::Text { content, .. } = &content else {
                         return Err(anyhow!(unavailable()));
@@ -188,6 +217,7 @@ impl MentionSet {
         let Mention::Text {
             content,
             tracked_buffers,
+            ..
         } = mention
         else {
             return;
@@ -251,11 +281,7 @@ impl MentionSet {
             MentionUri::File { abs_path } => {
                 self.confirm_mention_for_file(abs_path, supports_images, cx)
             }
-            MentionUri::Symbol {
-                abs_path,
-                line_range,
-                ..
-            } => self.confirm_mention_for_symbol(abs_path, line_range, cx),
+            MentionUri::Symbol { .. } => self.confirm_symbol(project, None, mention_uri, cx),
             MentionUri::Skill {
                 source,
                 skill_file_path,
@@ -272,7 +298,7 @@ impl MentionSet {
                 abs_path: Some(abs_path),
                 line_range,
                 ..
-            } => self.confirm_mention_for_symbol(abs_path, line_range, cx),
+            } => self.confirm_pasted_selection(abs_path, line_range, cx),
             MentionUri::Selection { abs_path: None, .. } => Task::ready(Err(anyhow!(
                 "Untitled buffer selection mentions are not supported for paste"
             ))),
@@ -352,6 +378,7 @@ impl MentionSet {
         start: text::Anchor,
         content_len: usize,
         mention_uri: MentionUri,
+        selected_symbol: Option<(SymbolMatch, String)>,
         supports_images: bool,
         editor: Entity<Editor>,
         workspace: &Entity<Workspace>,
@@ -366,11 +393,36 @@ impl MentionSet {
         let Some(start_anchor) = snapshot.buffer_snapshot().anchor_in_excerpt(start) else {
             return Task::ready(());
         };
-        let end_anchor = snapshot.buffer_snapshot().anchor_before(
-            start_anchor.to_offset(&snapshot.buffer_snapshot()) + content_len + 1usize,
-        );
+        let draft = snapshot.buffer_snapshot();
+        let offset = start_anchor.to_offset(draft);
+        let end = offset + content_len + 1usize;
+        if end > draft.len()
+            || !start_anchor.is_valid(draft)
+            || draft.clip_offset(end, text::Bias::Left) != end
+        {
+            return Task::ready(());
+        }
+        let draft_version = draft.edit_count();
+        let end_anchor = draft.anchor_before(end);
+        let generated = draft.text_for_range(offset..end).collect::<String>();
+        let (selection, original) = match selected_symbol {
+            Some((selection, original)) => {
+                if generated != format!("{} ", mention_uri.as_link()) {
+                    return Task::ready(());
+                }
+                (Some(selection), original)
+            }
+            None => (None, String::new()),
+        };
 
-        let validation = check_mention(&project, &mention_uri, cx);
+        let validation = if selection.as_ref().is_some_and(|selection| {
+            !selection.is_current(project.read(cx), cx)
+                || !selection.matches_uri(&mention_uri, project.read(cx), cx)
+        }) {
+            Err(anyhow!(reselect_symbol()))
+        } else {
+            check_mention(&project, &mention_uri, cx)
+        };
         let crease = if validation.is_ok()
             && supports_images
             && let MentionUri::File { abs_path } = &mention_uri
@@ -433,11 +485,12 @@ impl MentionSet {
             MentionUri::File { abs_path } => {
                 self.confirm_mention_for_file(abs_path, supports_images, cx)
             }
-            MentionUri::Symbol {
-                abs_path,
-                line_range,
-                ..
-            } => self.confirm_mention_for_symbol(abs_path, line_range, cx),
+            MentionUri::Symbol { .. } => match selection {
+                Some(selection) => {
+                    self.confirm_symbol(project, Some(selection), mention_uri.clone(), cx)
+                }
+                None => Task::ready(Err(anyhow!(reselect_symbol()))),
+            },
             MentionUri::Skill {
                 source,
                 skill_file_path,
@@ -488,13 +541,25 @@ impl MentionSet {
                     if !this.mentions.contains_key(&crease_id) {
                         return;
                     }
+                    // Anchors alone can outlive undo or replacement of the whole
+                    // draft. Never roll a failed completion back over later input.
+                    let draft = editor.read(cx).buffer().read(cx).snapshot(cx);
+                    if draft.edit_count() != draft_version
+                        || !start_anchor.is_valid(&draft)
+                        || !end_anchor.is_valid(&draft)
+                        || start_anchor.to_offset(&draft) != offset
+                        || end_anchor.to_offset(&draft) != end
+                        || draft.text_for_range(offset..end).collect::<String>() != generated
+                        || editor.read(cx).read_only(cx)
+                    {
+                        return;
+                    }
+                    this.remove_mention(&crease_id, cx);
                     editor.update(cx, |editor, cx| {
-                        // Remove mention
-                        editor.edit([(start_anchor..end_anchor, "")], cx);
+                        editor.remove_creases([crease_id], cx);
+                        editor.edit([(start_anchor..end_anchor, original.as_str())], cx);
                     });
-                    this.mentions.remove(&crease_id);
-                    this.versions.remove(&crease_id);
-                    this.crease_entities.remove(&crease_id);
+                    cx.notify();
                 })
                 .ok();
             }
@@ -552,6 +617,7 @@ impl MentionSet {
             Ok(Mention::Text {
                 content: buffer_content.text,
                 tracked_buffers: vec![buffer],
+                symbol_origin: None,
             })
         })
     }
@@ -567,11 +633,96 @@ impl MentionSet {
             Ok(Mention::Text {
                 content,
                 tracked_buffers: Vec::new(),
+                symbol_origin: None,
             })
         })
     }
 
-    fn confirm_mention_for_symbol(
+    fn confirm_symbol(
+        &self,
+        project: Entity<Project>,
+        selection: Option<SymbolMatch>,
+        uri: MentionUri,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Mention>> {
+        let MentionUri::Symbol {
+            abs_path,
+            line_range,
+            ..
+        } = &uri
+        else {
+            return Task::ready(Err(anyhow!(reselect_symbol())));
+        };
+        let Some(path) = project
+            .read(cx)
+            .project_path_for_absolute_path(abs_path, cx)
+        else {
+            return Task::ready(Err(anyhow!(reselect_symbol())));
+        };
+        let line_range = line_range.clone();
+        let identity = match symbol_origin(&project, &uri, "", cx) {
+            Ok(identity) => identity,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let buffer = project.update(cx, |project, cx| project.open_buffer(path.clone(), cx));
+        cx.spawn(async move |_, cx| {
+            let buffer = buffer.await.map_err(|_| anyhow!(reselect_symbol()))?;
+            let check_source = |cx: &App| -> Result<()> {
+                let owner = project.read(cx);
+                ensure!(
+                    selection.as_ref().is_none_or(|selection| {
+                        selection.path() == &path
+                            && selection.is_current(owner, cx)
+                            && selection.matches_uri(&uri, owner, cx)
+                    }) && owner.get_open_buffer(&path, cx).as_ref() == Some(&buffer)
+                        && buffer.read(cx).file().is_some_and(|file| {
+                            !file.is_private()
+                                && !file.disk_state().is_deleted()
+                                && ProjectPath::from_file(file.as_ref(), cx) == path
+                        }),
+                    reselect_symbol()
+                );
+                check_symbol_origin(&project, &uri, "", Some(&identity), cx)
+            };
+            let snapshot = cx.update(|cx| {
+                check_source(cx)?;
+                anyhow::Ok(buffer.read(cx).snapshot())
+            })?;
+            let version = snapshot.version().clone();
+            let content = cx
+                .background_spawn({
+                    let selection = selection.clone();
+                    async move {
+                        let content = if let Some(selection) = selection {
+                            let range = selection
+                                .excerpt_range(&snapshot)
+                                .map_err(|_| anyhow!(reselect_symbol()))?;
+                            check_excerpt(&snapshot, range)?
+                        } else {
+                            // A pasted URI specifies whole lines even when its
+                            // label is not an indexed declaration.
+                            let rows = pasted_rows(&line_range, snapshot.max_point());
+                            snapshot.text_for_range(rows).collect::<String>()
+                        };
+                        check_text(&content)?;
+                        anyhow::Ok(content)
+                    }
+                })
+                .await?;
+            let origin = cx.update(|cx| {
+                check_source(cx)?;
+                ensure!(buffer.read(cx).version() == version, reselect_symbol());
+                symbol_origin(&project, &uri, &content, cx)
+            })?;
+            Ok(Mention::Text {
+                content,
+                tracked_buffers: vec![buffer],
+                symbol_origin: Some(origin),
+            })
+        })
+    }
+
+    fn confirm_pasted_selection(
         &self,
         abs_path: PathBuf,
         line_range: RangeInclusive<u32>,
@@ -588,12 +739,13 @@ impl MentionSet {
         cx.spawn(async move |_, cx| {
             let buffer = buffer.await?;
             let mention = buffer.update(cx, |buffer, cx| {
-                let start = Point::new(*line_range.start(), 0).min(buffer.max_point());
-                let end = Point::new(line_range.end().saturating_add(1), 0).min(buffer.max_point());
-                let content = buffer.text_for_range(start..end).collect();
+                let content = buffer
+                    .text_for_range(pasted_rows(&line_range, buffer.max_point()))
+                    .collect();
                 Mention::Text {
                     content,
                     tracked_buffers: vec![cx.entity()],
+                    symbol_origin: None,
                 }
             });
             Ok(mention)
@@ -612,6 +764,7 @@ impl MentionSet {
             return Task::ready(Ok(Mention::Text {
                 content: content.to_string(),
                 tracked_buffers: Vec::new(),
+                symbol_origin: None,
             }));
         }
         // Project skills may be on a remote machine, so read them through the project.
@@ -634,6 +787,7 @@ impl MentionSet {
                 Ok(Mention::Text {
                     content,
                     tracked_buffers: Vec::new(),
+                    symbol_origin: None,
                 })
             });
         }
@@ -649,6 +803,7 @@ impl MentionSet {
             Ok(Mention::Text {
                 content,
                 tracked_buffers: Vec::new(),
+                symbol_origin: None,
             })
         })
     }
@@ -706,6 +861,7 @@ impl MentionSet {
                 Ok(Mention::Text {
                     content,
                     tracked_buffers: vec![buffer],
+                    symbol_origin: None,
                 })
             });
             let crease = crease_for_mention(
@@ -787,6 +943,7 @@ impl MentionSet {
             Ok(Mention::Text {
                 content,
                 tracked_buffers: Vec::new(),
+                symbol_origin: None,
             })
         })
     }
@@ -830,6 +987,7 @@ impl MentionSet {
             Ok(Mention::Text {
                 content,
                 tracked_buffers: Vec::new(),
+                symbol_origin: None,
             })
         })
     }
@@ -874,6 +1032,7 @@ impl MentionSet {
             Ok(Mention::Text {
                 content: diff_text,
                 tracked_buffers: Vec::new(),
+                symbol_origin: None,
             })
         })
     }
@@ -1019,9 +1178,11 @@ mod tests {
             Mention::Text {
                 content,
                 tracked_buffers,
+                symbol_origin,
             } => {
                 assert_eq!(content, "line 2\nline 3\n");
                 assert_eq!(tracked_buffers.len(), 1);
+                assert!(symbol_origin.is_none());
             }
             other => panic!("Expected selection mention to resolve as text, got {other:?}"),
         }
@@ -1582,6 +1743,7 @@ fn full_mention_for_directory(
                 Mention::Text {
                     content: render_directory_contents(contents),
                     tracked_buffers,
+                    symbol_origin: None,
                 }
             })
             .await;

@@ -101,8 +101,7 @@ fn register<A: Action>(
             .collect::<Vec<_>>();
         // The file just left is usually a more useful first choice than the current one.
         recent.sort_by_key(|path| Some(path) == active_path.as_ref());
-        let mut seen = HashSet::default();
-        let buffers: Vec<_> = workspace
+        let buffers = workspace
             .items_of_type::<Editor>(cx)
             .filter_map(|editor| editor.read(cx).buffer().read(cx).as_singleton())
             .chain(
@@ -112,8 +111,7 @@ fn register<A: Action>(
                     .into_iter()
                     .filter(|buffer| buffer.read(cx).is_dirty()),
             )
-            .filter(|buffer| seen.insert(buffer.entity_id()))
-            .collect();
+            .collect::<Vec<_>>();
 
         let action_context = workspace.capture_action_context(&focus, window, cx);
         workspace.toggle_modal::<SearchEverywhere, _>(window, cx, move |window, cx| {
@@ -162,7 +160,16 @@ fn register<A: Action>(
                 &project,
                 window,
                 |this: &mut SearchEverywhere, _, event, window, cx| {
-                    if let project::Event::WorktreeUpdatedEntries(root, changes) = event {
+                    if let project::Event::BufferEdited { buffer_id, .. } = event {
+                        if !this.documents.contains_key(buffer_id)
+                            && let Some(buffer) =
+                                this.project.read(cx).buffer_for_id(*buffer_id, cx)
+                            && buffer.read(cx).file().is_some()
+                        {
+                            this.watch_document(&buffer, window, cx);
+                            this.document_changed(&buffer, window, cx);
+                        }
+                    } else if let project::Event::WorktreeUpdatedEntries(root, changes) = event {
                         for (path, _, kind) in changes.iter() {
                             if !matches!(kind, project::PathChange::Loaded) {
                                 this.search.invalidated_paths.insert(ProjectPath {
@@ -177,35 +184,18 @@ fn register<A: Action>(
                     }
                 },
             ));
-            for buffer in &buffers {
-                subscriptions.push(cx.subscribe_in(
-                    buffer,
-                    window,
-                    |this: &mut SearchEverywhere, buffer, event, window, cx| {
-                        if !matches!(event, language::BufferEvent::Reparsed)
-                            && matches!(
-                                event,
-                                language::BufferEvent::Edited { .. }
-                                    | language::BufferEvent::FileHandleChanged
-                            )
-                            && let Some(file) = buffer.read(cx).file()
-                        {
-                            this.search
-                                .invalidated_paths
-                                .insert(ProjectPath::from_file(file.as_ref(), cx));
-                            this.prune_symbols(window, cx);
-                        }
-                        if matches!(
-                            event,
-                            language::BufferEvent::Edited { .. }
-                                | language::BufferEvent::FileHandleChanged
-                                | language::BufferEvent::Reparsed
-                        ) {
-                            this.search_index(window, cx);
-                        }
-                    },
-                ));
-            }
+            let buffer_store = project.read(cx).buffer_store().clone();
+            subscriptions.push(cx.subscribe_in(
+                &buffer_store,
+                window,
+                |this: &mut SearchEverywhere, _, event, window, cx| {
+                    if let project::buffer_store::BufferStoreEvent::BufferDropped(id) = event
+                        && this.documents.remove(id).is_some()
+                    {
+                        this.search_index(window, cx);
+                    }
+                },
+            ));
             let mut modal = SearchEverywhere {
                 known_roots: Default::default(),
                 index,
@@ -218,7 +208,7 @@ fn register<A: Action>(
                 input,
                 active_path,
                 recent,
-                buffers,
+                documents: Default::default(),
                 command_name,
                 commands,
                 command_candidates,
@@ -235,6 +225,9 @@ fn register<A: Action>(
                 error: None,
                 truncated: false,
             };
+            for buffer in buffers {
+                modal.watch_document(&buffer, window, cx);
+            }
             modal.refresh(window, cx);
             modal
         });
@@ -397,7 +390,8 @@ struct SearchEverywhere {
     input: Entity<Editor>,
     active_path: Option<ProjectPath>,
     recent: Vec<ProjectPath>,
-    buffers: Vec<Entity<Buffer>>,
+    documents:
+        std::collections::BTreeMap<language::BufferId, (WeakEntity<Buffer>, gpui::Subscription)>,
     command_name: CommandName,
     commands: Vec<Command>,
     command_candidates: Arc<[StringMatchCandidate]>,
@@ -421,6 +415,7 @@ impl ModalView for SearchEverywhere {
         self.preview_task.take();
         self.preview = None;
         self._subscriptions.clear();
+        self.documents.clear();
         if self.filters.include_external {
             self.index
                 .update(cx, |index, cx| index.include_ignored(false, cx));
@@ -598,6 +593,47 @@ impl SearchEverywhere {
             }
         }
         cx.notify();
+    }
+
+    fn watch_document(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = buffer.read(cx).remote_id();
+        self.documents.entry(id).or_insert_with(|| {
+            let subscription = cx.subscribe_in(
+                buffer,
+                window,
+                |this, buffer, event, window, cx| match event {
+                    language::BufferEvent::Reparsed => this.search_index(window, cx),
+                    language::BufferEvent::Edited { .. }
+                    | language::BufferEvent::FileHandleChanged
+                    | language::BufferEvent::Reloaded
+                    | language::BufferEvent::LanguageChanged(_) => {
+                        this.document_changed(&buffer, window, cx);
+                    }
+                    _ => {}
+                },
+            );
+            (buffer.downgrade(), subscription)
+        });
+    }
+
+    fn document_changed(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(file) = buffer.read(cx).file() {
+            self.search
+                .invalidated_paths
+                .insert(ProjectPath::from_file(file.as_ref(), cx));
+            self.prune_symbols(window, cx);
+        }
+        self.search_index(window, cx);
     }
 
     fn prune_symbols(&mut self, window: &mut Window, cx: &mut Context<Self>) {

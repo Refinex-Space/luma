@@ -4,11 +4,16 @@ use gpui::EntityId;
 use ide_ai::prompt_enhancer::is_sensitive;
 use project::{DisableAiSettings, ProjectItem as _, trusted_worktrees::TrustedWorktrees};
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path};
+use std::{
+    hash::{BuildHasher as _, RandomState},
+    path::{Component, Path},
+    sync::LazyLock,
+};
 use text::{ToOffset as _, ToPoint as _};
 use util::{path_list::PathList, rel_path::RelPath};
 
 const SNAPSHOT_KEY: &str = "luma.dev/editor-context";
+pub(super) const SYMBOL_ORIGIN_KEY: &str = "luma.dev/symbol-origin";
 const SNAPSHOT_BYTES: usize = 8 * 1024;
 const CONTEXT_BYTES: usize = 64 * 1024;
 const CURSOR_LINES: u32 = 4;
@@ -19,23 +24,29 @@ pub(crate) fn unavailable() -> &'static str {
     )
 }
 
+pub(crate) fn reselect_symbol() -> &'static str {
+    ui::t("This symbol is no longer available. Remove it and select it again.")
+}
+
+fn single_local_folder(project: &Project, cx: &App) -> Result<Entity<Worktree>> {
+    let mut folders = project.visible_worktrees(cx);
+    let folder = folders
+        .next()
+        .context(ui::t("Open a workspace folder to share context."))?;
+    ensure!(
+        project.is_local()
+            && !project.is_shared()
+            && folders.next().is_none()
+            && folder.read(cx).is_local()
+            && !folder.read(cx).is_single_file(),
+        ui::t("Context requires one local, unshared workspace folder.")
+    );
+    Ok(folder)
+}
+
 pub(crate) fn trusted_folder(project: &Entity<Project>, cx: &mut App) -> Result<Entity<Worktree>> {
-    let (folder, store) = {
-        let project = project.read(cx);
-        let mut folders = project.visible_worktrees(cx);
-        let folder = folders
-            .next()
-            .context(ui::t("Open a workspace folder to share context."))?;
-        ensure!(
-            project.is_local()
-                && !project.is_shared()
-                && folders.next().is_none()
-                && folder.read(cx).is_local()
-                && !folder.read(cx).is_single_file(),
-            ui::t("Context requires one local, unshared workspace folder.")
-        );
-        (folder, project.worktree_store())
-    };
+    let folder = single_local_folder(project.read(cx), cx)?;
+    let store = project.read(cx).worktree_store();
     let id = folder.read(cx).id();
     ensure!(
         ai_allowed(folder.read(cx), RelPath::empty(), cx),
@@ -71,15 +82,49 @@ pub(crate) fn permitted_entry(tree: &Worktree, path: &RelPath) -> bool {
 fn permitted_entry_for_source(tree: &Worktree, path: &RelPath, skill: bool) -> bool {
     (path.is_empty() || shareable_path(path))
         && path.ancestors().all(|part| {
-            tree.entry_for_path(part).is_some_and(|entry| {
-                !entry.is_private
-                    && !entry.is_ignored
-                    && !entry.is_external
-                    && !entry.is_fifo
-                    && (!entry.is_hidden || skill)
-                    && entry.canonical_path.is_none()
-            })
+            tree.entry_for_path(part)
+                .is_some_and(|entry| shareable_entry(entry, skill))
         })
+}
+
+fn shareable_entry(entry: &project::Entry, skill: bool) -> bool {
+    !entry.is_private
+        && !entry.is_ignored
+        && !entry.is_external
+        && !entry.is_fifo
+        && (!entry.is_hidden || skill)
+        && entry.canonical_path.is_none()
+}
+
+/// Opening the completion menu must never prompt for or change trust.
+pub(crate) fn symbol_scope(
+    project: &Project,
+    cx: &App,
+) -> Option<impl Fn(&ProjectPath) -> bool + Send + Sync + 'static + use<>> {
+    let folder = single_local_folder(project, cx).ok()?;
+    let tree = folder.read(cx);
+    let id = tree.id();
+    if !ai_allowed(tree, RelPath::empty(), cx) {
+        return None;
+    }
+    TrustedWorktrees::try_get_global(cx)?
+        .read(cx)
+        .worktree_trust_version(&project.worktree_store(), id, cx)?;
+    let visible = project::symbol_index::source_scope(project, id, cx)?;
+    let disabled = cx
+        .global::<settings::SettingsStore>()
+        .local_settings(id)
+        .filter_map(|(path, _)| (!ai_allowed(tree, &path, cx)).then_some(path))
+        .collect::<Vec<_>>();
+    Some(move |path: &ProjectPath| {
+        path.worktree_id == id
+            && !path.path.is_empty()
+            && !disabled
+                .iter()
+                .any(|directory| path.path.starts_with(directory))
+            && shareable_path(&path.path)
+            && visible(path)
+    })
 }
 
 pub(crate) fn checked_path(
@@ -89,6 +134,94 @@ pub(crate) fn checked_path(
 ) -> Result<ProjectPath> {
     let folder = trusted_folder(project, cx)?;
     check_project_path(project.read(cx), folder.read(cx), absolute, false, cx)
+}
+
+pub(super) fn restored_origin(resource: &acp_v2::TextResourceContents) -> Option<&str> {
+    resource
+        .meta
+        .as_ref()?
+        .get(SYMBOL_ORIGIN_KEY)
+        .map(|value| value.as_str().unwrap_or_default())
+}
+
+pub(crate) fn symbol_origin(
+    project: &Entity<Project>,
+    uri: &MentionUri,
+    content: &str,
+    cx: &App,
+) -> Result<String> {
+    let MentionUri::Symbol { abs_path, .. } = uri else {
+        anyhow::bail!(reselect_symbol());
+    };
+    let owner = project.read(cx);
+    let folder = single_local_folder(owner, cx)?;
+    let tree = folder.read(cx);
+    let trust = TrustedWorktrees::try_get_global(cx).context(reselect_symbol())?;
+    let version = trust
+        .read(cx)
+        .worktree_trust_version(&owner.worktree_store(), tree.id(), cx)
+        .context(reselect_symbol())?;
+    let path = check_project_path(owner, tree, abs_path, false, cx)?;
+    ensure!(
+        project::symbol_index::can_inspect_source(owner, &path, false, cx)
+            && path.path.ancestors().all(|part| ai_allowed(tree, part, cx)),
+        reselect_symbol()
+    );
+    let root = tree
+        .entry_for_path(RelPath::empty())
+        .context(reselect_symbol())?;
+    let entry = tree.entry_for_path(&path.path).context(reselect_symbol())?;
+    // The worktree can retain an entry ID across a same-path replacement, and
+    // filesystem notifications can arrive after the user confirms a send.
+    let created = if owner.fs().is_fake() {
+        None
+    } else {
+        let metadata = abs_path
+            .symlink_metadata()
+            .map_err(|_| anyhow!(reselect_symbol()))?;
+        ensure!(metadata.is_file(), reselect_symbol());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            ensure!(entry.inode == metadata.ino(), reselect_symbol());
+        }
+        metadata.created().ok()
+    };
+    // This process-local fingerprint grants no access. After restarting, the
+    // original period of trust cannot be established, so require reselection.
+    static SESSION: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    let fingerprint = SESSION.hash_one((
+        project.entity_id(),
+        folder.entity_id(),
+        trust.entity_id(),
+        version,
+        root.id,
+        root.inode,
+        entry.id,
+        entry.inode,
+        created,
+        uri,
+        content,
+    ));
+    Ok(format!("{fingerprint:016x}"))
+}
+
+pub(crate) fn check_symbol_origin(
+    project: &Entity<Project>,
+    uri: &MentionUri,
+    content: &str,
+    origin: Option<&str>,
+    cx: &App,
+) -> Result<()> {
+    if !matches!(uri, MentionUri::Symbol { .. }) && origin.is_none() {
+        return Ok(());
+    }
+    let origin = origin.context(reselect_symbol())?;
+    ensure!(
+        symbol_origin(project, uri, content, cx)? == origin,
+        reselect_symbol()
+    );
+    Ok(())
 }
 
 fn check_project_path(
@@ -572,6 +705,9 @@ impl MessageEditor {
         let Some(project) = self.project.upgrade() else {
             return false;
         };
+        if mention.check_symbol_source(&project, uri, cx).is_err() {
+            return false;
+        }
         let project = project.read(cx);
         if self.context.revoked
             || !project.is_local()
@@ -1036,6 +1172,21 @@ impl MessageEditor {
                 self.context_project(cx)?
             };
             check_mention(&project, &uri, cx)?;
+            if let acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource {
+                resource: acp_v2::EmbeddedResourceResource::TextResourceContents(resource),
+                ..
+            }) = block
+            {
+                check_symbol_origin(
+                    &project,
+                    &uri,
+                    &resource.text,
+                    restored_origin(resource),
+                    cx,
+                )?;
+            } else {
+                ensure!(!matches!(uri, MentionUri::Symbol { .. }), reselect_symbol());
+            }
             if matches!(uri, MentionUri::GitDiff { .. }) {
                 check_git_diff(&project, text.context(unavailable())?, cx)?;
                 ensure!(
@@ -1264,6 +1415,46 @@ mod tests {
             draft.await.is_err(),
             "asynchronous persistence must revalidate too"
         );
+    }
+
+    #[gpui::test]
+    async fn symbol_attachment_scope_is_passive_and_rechecks_nested_policy(
+        cx: &mut TestAppContext,
+    ) {
+        let (editor, cx) = git_editor(cx).await;
+        editor.update(cx, |editor, cx| {
+            let project = editor.project.upgrade().expect("project");
+            let owner = project.read(cx);
+            let path = |name: &str| {
+                owner
+                    .project_path_for_absolute_path(&Path::new(path!("/project")).join(name), cx)
+                    .expect("project file")
+            };
+            let nested = path("sub/file.rs");
+            let public = path("file.rs");
+            let initial = symbol_scope(owner, cx).expect("trusted root");
+            assert!(initial(&nested) && initial(&public));
+            assert!(!initial(&path("sub/cache.db")));
+            let uri = MentionUri::Symbol {
+                abs_path: owner.absolute_path(&nested, cx).expect("source"),
+                name: "Queue".into(),
+                line_range: 0..=0,
+            };
+            let origin = symbol_origin(&project, &uri, "struct Queue;", cx).expect("source");
+            set_disabled(editor, "sub", cx);
+            let current = symbol_scope(project.read(cx), cx).expect("root policy");
+            assert!(current(&public) && !current(&nested));
+            assert!(
+                check_symbol_origin(&project, &uri, "struct Queue;", Some(&origin), cx).is_err()
+            );
+            let store = project.read(cx).worktree_store();
+            TrustedWorktrees::try_get_global(cx)
+                .expect("trust")
+                .update(cx, |trust, cx| trust.clear_trusted_paths(cx));
+            assert!(!TrustedWorktrees::has_restricted_worktrees(&store, cx));
+            assert!(symbol_scope(project.read(cx), cx).is_none());
+            assert!(!TrustedWorktrees::has_restricted_worktrees(&store, cx));
+        });
     }
 
     #[gpui::test]

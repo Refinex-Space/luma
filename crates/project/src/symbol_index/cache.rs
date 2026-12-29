@@ -11,7 +11,7 @@ use std::{
 };
 
 const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const FOOTER_SIZE: usize = 21;
 type Directory = ((u32, Option<std::time::SystemTime>), Vec<(String, u64)>);
 

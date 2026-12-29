@@ -355,6 +355,14 @@ impl Project {
         cx.notify();
     }
 
+    pub(crate) fn generated_java_directories(&self) -> impl Iterator<Item = &Path> {
+        self.java_projects
+            .protected
+            .values()
+            .flatten()
+            .map(PathBuf::as_path)
+    }
+
     pub fn is_generated_java(&self, path: &Path) -> bool {
         path.extension()
             .is_some_and(|extension| extension == "java")

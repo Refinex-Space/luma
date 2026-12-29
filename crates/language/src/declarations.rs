@@ -18,6 +18,9 @@ pub struct Declaration {
     pub kind: SymbolKind,
     /// UTF-8 byte offsets of the name in the LF-normalized buffer.
     pub range: Range<usize>,
+    /// Complete, independently selectable syntax. An incomplete item may
+    /// still be navigable by name without providing safe surrounding text.
+    pub item_range: Option<Range<usize>>,
 }
 
 pub fn is_type_declaration(kind: SymbolKind) -> bool {
@@ -207,6 +210,10 @@ fn from_tree(
                 name: name.to_owned(),
                 container: container.clone(),
                 kind,
+                item_range: (!item.has_error()
+                    && item.start_byte() <= range.start
+                    && item.end_byte() >= range.end)
+                    .then(|| item.byte_range()),
                 range,
             });
         }
@@ -358,6 +365,47 @@ mod tests {
                 ))
                 .collect::<Vec<_>>(),
             expected
+        );
+    }
+
+    #[test]
+    fn declaration_extents_exclude_the_parent_and_adjacent_overloads() {
+        let rust = "impl Queue { pub fn first() { let _n=1; } pub fn second() {\n    run();\n} }";
+        let methods = declarations(rust, Some(&rust_lang()), Path::new("queue.rs")).expect("rust");
+        let first = methods
+            .iter()
+            .find(|item| item.name == "first")
+            .expect("first");
+        assert_eq!(
+            first.item_range.clone().and_then(|range| rust.get(range)),
+            Some("pub fn first() { let _n=1; }")
+        );
+        let second = methods
+            .iter()
+            .find(|item| item.name == "second")
+            .expect("second");
+        assert_eq!(
+            second.item_range.clone().and_then(|range| rust.get(range)),
+            Some("pub fn second() {\n    run();\n}")
+        );
+        let java = "class 服务 { void add(int a) { print(\"}\"); } void add(String b) { /* } */ print(b); } }";
+        let declarations = declarations(java, None, Path::new("Queue.java")).expect("java");
+        let methods = declarations
+            .iter()
+            .filter(|item| item.name == "add")
+            .filter_map(|item| java.get(item.item_range.clone()?))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            methods,
+            [
+                "void add(int a) { print(\"}\"); }",
+                "void add(String b) { /* } */ print(b); }"
+            ]
+        );
+        let owner = declarations.first().expect("owner");
+        assert_eq!(
+            owner.item_range.clone().and_then(|range| java.get(range)),
+            Some(java)
         );
     }
 

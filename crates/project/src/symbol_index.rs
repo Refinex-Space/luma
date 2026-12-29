@@ -1,7 +1,9 @@
 mod cache;
+mod documents;
 mod inputs;
 mod names;
 
+pub use documents::DocumentSnapshot;
 pub use inputs::AnalysisVersions;
 use inputs::{AnalysisVersion, RootInputs};
 use names::Segment;
@@ -78,6 +80,8 @@ struct Record {
     kind: i32,
     range: Range<u32>,
     row: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    item_rows: Option<[u32; 2]>,
     column: u32,
     signature: u64,
 }
@@ -115,7 +119,7 @@ pub struct SymbolSnapshot {
 
 impl SymbolSnapshot {
     pub fn search(&self, query: SymbolQuery<'_>, cancelled: &AtomicBool) -> Vec<SymbolMatch> {
-        names::search(self, query, cancelled)
+        names::search(self, query, cancelled, |_| true)
     }
 }
 
@@ -1034,6 +1038,106 @@ pub(crate) fn can_check_manifest(project: &Project, path: &ProjectPath, cx: &App
         })
 }
 
+fn visible_source_settings(
+    settings: &crate::WorktreeSettings,
+    path: &RelPath,
+    writable: bool,
+) -> bool {
+    !settings.is_path_private(path)
+        && !settings.is_path_excluded(path)
+        && !settings.is_path_hidden(path)
+        && (!writable || !settings.is_path_read_only(path))
+}
+
+fn visible_source_entry(entry: &Entry) -> bool {
+    !entry.is_external
+        && !entry.is_private
+        && !entry.is_hidden
+        && !entry.is_ignored
+        && !entry.is_fifo
+        && entry.canonical_path.is_none()
+}
+
+/// Capture source visibility before ranking on a worker. The caller still
+/// checks can_inspect_source against the live project before using any result.
+pub fn source_scope(
+    project: &Project,
+    id: WorktreeId,
+    cx: &App,
+) -> Option<impl Fn(&ProjectPath) -> bool + Send + Sync + 'static + use<>> {
+    use settings::{Settings as _, SettingsLocation, SettingsStore};
+    let store = project.worktree_store();
+    let tree = project.worktree_for_id(id, cx)?;
+    let tree = tree.read(cx);
+    if project.is_shared()
+        || project.is_disconnected(cx)
+        || !tree.is_local()
+        || !tree.is_visible()
+        || TrustedWorktrees::has_restricted_worktrees(&store, cx)
+    {
+        return None;
+    }
+    let root = tree.abs_path();
+    let nested = store
+        .read(cx)
+        .worktrees()
+        .filter_map(|other| {
+            let other = other.read(cx);
+            (other.id() != id && other.abs_path().starts_with(root.as_ref()))
+                .then(|| other.abs_path())
+        })
+        .collect::<Vec<_>>();
+    let generated = project
+        .generated_java_directories()
+        .filter(|directory| directory.starts_with(root.as_ref()) || root.starts_with(directory))
+        .map(|directory| directory.to_path_buf())
+        .collect::<Vec<_>>();
+    let policies = std::iter::once(RelPath::empty_arc())
+        .chain(
+            cx.global::<SettingsStore>()
+                .local_settings(id)
+                .filter_map(|(scope, _)| (!scope.is_empty()).then_some(scope)),
+        )
+        .map(|scope| {
+            let settings = crate::WorktreeSettings::get(
+                Some(SettingsLocation {
+                    worktree_id: id,
+                    path: &scope,
+                }),
+                cx,
+            )
+            .clone();
+            (scope, settings)
+        })
+        .collect::<Vec<_>>();
+    let global = crate::WorktreeSettings::get_global(cx).clone();
+    let tree = tree.snapshot();
+    Some(move |path: &ProjectPath| {
+        if path.worktree_id != id || path.path.as_unix_str().chars().any(char::is_control) {
+            return false;
+        }
+        let check_generated = path.path.extension() == Some("java") && !generated.is_empty();
+        if !nested.is_empty() || check_generated {
+            let absolute = root.join(path.path.as_std_path());
+            if nested.iter().any(|root| absolute.starts_with(root))
+                || (check_generated && generated.iter().any(|root| absolute.starts_with(root)))
+            {
+                return false;
+            }
+        }
+        tree.entry_for_path(&path.path)
+            .is_some_and(|entry| eligible(entry, false))
+            && visible_source_settings(&global, &path.path, false)
+            && policies.iter().all(|(scope, policy)| {
+                !path.path.starts_with(scope) || visible_source_settings(policy, &path.path, false)
+            })
+            && path
+                .path
+                .ancestors()
+                .all(|part| tree.entry_for_path(part).is_some_and(visible_source_entry))
+    })
+}
+
 fn visible_source_prefix(
     store: &Entity<crate::worktree_store::WorktreeStore>,
     path: &ProjectPath,
@@ -1061,10 +1165,7 @@ fn visible_source_prefix(
         return false;
     }
     let visible = |settings: &crate::WorktreeSettings| {
-        !settings.is_path_private(&path.path)
-            && !settings.is_path_excluded(&path.path)
-            && !settings.is_path_hidden(&path.path)
-            && (!writable || !settings.is_path_read_only(&path.path))
+        visible_source_settings(settings, &path.path, writable)
     };
     visible(crate::WorktreeSettings::get_global(cx))
         && known.ancestors().all(|ancestor| {
@@ -1074,14 +1175,9 @@ fn visible_source_prefix(
                     path: ancestor,
                 }),
                 cx,
-            )) && tree.entry_for_path(ancestor).is_some_and(|entry| {
-                !entry.is_external
-                    && !entry.is_private
-                    && !entry.is_hidden
-                    && !entry.is_ignored
-                    && !entry.is_fifo
-                    && entry.canonical_path.is_none()
-            })
+            )) && tree
+                .entry_for_path(ancestor)
+                .is_some_and(visible_source_entry)
         })
 }
 
@@ -1535,6 +1631,9 @@ async fn index_file(
                 && cached.containers.get(record.container as usize).is_some()
                 && cached_coordinates(record.range.start as usize)
                     == Some((record.row, record.column))
+                && record.item_rows.is_none_or(|[first, last]| {
+                    first <= record.row && record.row <= last && (last as usize) <= source.len()
+                })
                 && source.get(record.offsets()) == Some(record.name.as_str())
                 && record.signature
                     == names::signature(
@@ -1556,10 +1655,27 @@ async fn index_file(
         let mut containers = collections::IndexSet::<SharedString>::default();
         let mut records = Vec::with_capacity(declarations.len());
         let mut coordinates = source_coordinates(&source);
+        // Items can overlap (methods inside a class) and finish out of
+        // source order. Only retain the two row numbers in the posting.
+        let line_ends = std::cell::OnceCell::new();
         for declaration in declarations {
             let Some((row, column)) = coordinates(declaration.range.start) else {
                 continue;
             };
+            let item_rows = declaration.item_range.as_ref().and_then(|item| {
+                let line_ends = line_ends.get_or_init(|| {
+                    source
+                        .match_indices('\n')
+                        .map(|(offset, _)| offset)
+                        .collect::<Vec<_>>()
+                });
+                let at = |position| {
+                    u32::try_from(line_ends.partition_point(|offset| *offset < position)).ok()
+                };
+                let first = at(item.start)?;
+                let last = at(item.end.checked_sub(1)?)?;
+                (first != row || last != row).then_some([first, last])
+            });
             let (slot, _) = containers.insert_full(declaration.container.into());
             let container = u32::try_from(slot)?;
             records.push(Record {
@@ -1570,6 +1686,7 @@ async fn index_file(
                 range: u32::try_from(declaration.range.start)?
                     ..u32::try_from(declaration.range.end)?,
                 row,
+                item_rows,
                 column,
             });
         }

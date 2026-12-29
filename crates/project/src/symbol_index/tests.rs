@@ -1335,3 +1335,103 @@ async fn changing_the_last_usable_file_cannot_advertise_partial_results(cx: &mut
     wait(cx);
     assert_eq!(find(&index, "UpdatedOnlyFile", cx).len(), 1);
 }
+
+#[gpui::test]
+async fn document_query_rejects_in_place_change_behind_dirty_text(cx: &mut TestAppContext) {
+    check_dirty_document_revision(cx, false).await;
+}
+
+#[gpui::test]
+async fn document_query_rejects_an_inode_replacement_behind_dirty_text(cx: &mut TestAppContext) {
+    check_dirty_document_revision(cx, true).await;
+}
+
+async fn check_dirty_document_revision(cx: &mut TestAppContext, replace: bool) {
+    let (fs, project) = setup(cx).await;
+    let index = cx.update(|cx| SymbolIndex::shared(project.clone(), cx));
+    wait(cx);
+    let path = find(&index, "Data", cx).pop().expect("data").path;
+    let stamp = |cx: &TestAppContext| {
+        project.read_with(cx, |project, cx| {
+            let entry = project.entry_for_path(&path, cx).expect("entry");
+            (entry.id, entry.inode)
+        })
+    };
+    let before = stamp(cx);
+    let buffer = project
+        .update(cx, |project, cx| project.open_buffer(path.clone(), cx))
+        .await
+        .expect("buffer");
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text("pub struct DataDraft;", cx)
+    });
+    wait(cx);
+    let snapshot = index.read_with(cx, |index, cx| index.snapshot_with_documents([], cx));
+    let found = snapshot
+        .search(
+            SymbolQuery {
+                text: "DataDraft",
+                types: true,
+                members: false,
+                limit: 5,
+                include_ignored: false,
+                excluded: &HashSet::default(),
+            },
+            &AtomicBool::new(false),
+            |_| true,
+        )
+        .pop()
+        .expect("dirty declaration");
+    assert!(project.read_with(cx, |project, cx| found.is_current(project, cx)));
+    let file = std::path::Path::new(path!("/alpha/inner/data.rs"));
+    if replace {
+        fs.insert_file(file, b"struct Different;".to_vec()).await;
+    } else {
+        fs.write(file, b"struct Different;")
+            .await
+            .expect("in-place change");
+    }
+    wait(cx);
+    let after = stamp(cx);
+    if replace {
+        assert_ne!(before.1, after.1);
+    } else {
+        assert_eq!(before, after, "the path and inode are intentionally reused");
+    }
+    assert!(buffer.read_with(cx, |buffer, _| buffer.is_dirty()
+        && buffer.text() == "pub struct DataDraft;"));
+    assert!(!project.read_with(cx, |project, cx| found.is_current(project, cx)));
+}
+
+#[gpui::test]
+async fn symbol_source_scope_considers_other_roots_before_the_result_limit(
+    cx: &mut TestAppContext,
+) {
+    let (_, project) = setup(cx).await;
+    let index = cx.update(|cx| SymbolIndex::shared(project.clone(), cx));
+    wait(cx);
+    let path = find(&index, "Data", cx).pop().expect("data").path;
+    let scope = |cx: &TestAppContext| {
+        project.read_with(cx, |project, cx| {
+            let allowed = source_scope(project, path.worktree_id, cx).expect("local scope");
+            assert_eq!(
+                allowed(&path),
+                can_inspect_source(project, &path, false, cx)
+            );
+            allowed(&path)
+        })
+    };
+    assert!(scope(cx));
+    let nested = project
+        .update(cx, |project, cx| {
+            project.create_worktree(path!("/alpha/inner"), false, cx)
+        })
+        .await
+        .expect("nested");
+    wait(cx);
+    assert!(!scope(cx));
+    let nested_id = nested.read_with(cx, |tree, _| tree.id());
+    project.update(cx, |project, cx| project.remove_worktree(nested_id, cx));
+    wait(cx);
+    assert!(scope(cx));
+}

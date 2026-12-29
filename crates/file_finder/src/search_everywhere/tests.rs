@@ -1650,6 +1650,70 @@ async fn dirty_removal_masks_disk_and_restores_live_results(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+async fn dirty_document_opened_after_the_picker_shadows_disk_until_drop(cx: &mut TestAppContext) {
+    let (workspace, cx) = setup(cx).await;
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("Shipment");
+    settle(cx);
+    let picker = modal(&workspace, cx);
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let path = picker.read_with(cx, |picker, _| {
+        let Target::Indexed(symbol, _) = &picker.hits.first().expect("unopened declaration").target
+        else {
+            panic!("expected local index")
+        };
+        symbol.path.clone()
+    });
+    assert!(project.read_with(cx, |project, cx| {
+        project.get_open_buffer(&path, cx).is_none()
+    }));
+    let buffer = project
+        .update(cx, |project, cx| project.open_buffer(path.clone(), cx))
+        .await
+        .expect("open after query");
+    let titles = |cx: &VisualTestContext| {
+        picker.read_with(cx, |picker, _| {
+            picker
+                .hits
+                .iter()
+                .map(|hit| hit.title.to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text("pub struct ShipmentDraft;", cx)
+    });
+    settle(cx);
+    assert_eq!(titles(cx), ["ShipmentDraft"]);
+    buffer.update(cx, |buffer, cx| buffer.set_text("// no declarations", cx));
+    settle(cx);
+    assert!(titles(cx).is_empty());
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_text("pub struct ShipmentAgain;", cx)
+    });
+    settle(cx);
+    assert_eq!(titles(cx), ["ShipmentAgain"]);
+    let id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
+    picker.read_with(cx, |picker, _| assert!(picker.documents.contains_key(&id)));
+    // GPUI drains entity release callbacks at the end of an app update.
+    cx.update(|_, _| drop(buffer));
+    settle(cx);
+    assert!(project.read_with(cx, |project, cx| {
+        project.get_open_buffer(&path, cx).is_none()
+    }));
+    picker.read_with(cx, |picker, _| assert!(!picker.documents.contains_key(&id)));
+    assert_eq!(titles(cx), ["Shipment"]);
+    cx.simulate_keystrokes("escape");
+    cx.dispatch_action(search::FindClass);
+    cx.simulate_input("Shipment");
+    settle(cx);
+    modal(&workspace, cx).read_with(cx, |picker, _| {
+        assert_eq!(picker.hits.len(), 1);
+        assert_eq!(picker.hits.first().expect("original").title, "Shipment");
+    });
+}
+
+#[gpui::test]
 async fn index_tracks_rename_delete_and_ignored_entries(cx: &mut TestAppContext) {
     let (workspace, cx) = setup(cx).await;
     use project::Fs as _;

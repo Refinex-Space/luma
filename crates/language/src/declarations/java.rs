@@ -23,6 +23,7 @@ impl Token<'_> {
         Declaration {
             name: self.text.to_owned(),
             range: self.start..self.start + self.text.len(),
+            item_range: None,
             container: container.to_owned(),
             kind,
         }
@@ -32,10 +33,16 @@ impl Token<'_> {
 // A Java extension is optional. Keep only declaration headers while scanning and skip entire
 // method bodies: local calls and anonymous-class implementations have no stable owner here.
 pub(super) fn fallback(text: &str) -> Vec<Declaration> {
-    let mut declarations = Vec::new();
+    let mut declarations: Vec<Declaration> = Vec::new();
     let mut container = package(text);
     let mut tokens = tokens(text).peekable();
-    let mut types = Vec::new();
+    struct TypeScope<'a> {
+        name: &'a str,
+        parent_length: usize,
+        index: usize,
+        start: usize,
+    }
+    let mut types: Vec<TypeScope<'_>> = Vec::new();
     let mut header = Vec::new();
     let mut enum_constants = false;
     while let Some(token) = tokens.next() {
@@ -59,39 +66,56 @@ pub(super) fn fallback(text: &str) -> Vec<Declaration> {
                 }
             }
             "}" => {
-                if let Some((_, length)) = types.pop() {
-                    container.truncate(length);
+                if let Some(scope) = types.pop() {
+                    container.truncate(scope.parent_length);
+                    if let Some(entry) = declarations.get_mut(scope.index) {
+                        entry.item_range = Some(scope.start..token.start + token.text.len());
+                    }
                 }
                 header.clear();
                 enum_constants = false;
             }
             ";" if enum_constants => enum_constants = false,
-            "{" if enum_constants => skip_group(&mut tokens, "{", "}"),
+            "{" if enum_constants => {
+                skip_group(&mut tokens, "{", "}");
+            }
             _ if enum_constants => {
                 if token.is_name() {
-                    declarations.push(token.declaration(SymbolKind::EnumMember, &container));
+                    let mut item = token.declaration(SymbolKind::EnumMember, &container);
+                    item.item_range = Some(item.range.clone());
+                    declarations.push(item);
                 }
             }
             "{" | ";" => {
+                let start = header.first().map(|part| part.start);
+                let mut end = Some(token.start + token.text.len());
                 if token.text == "{" {
                     if let Some((name, kind)) = type_header(&header) {
+                        types.push(TypeScope {
+                            name: name.text,
+                            parent_length: container.len(),
+                            index: declarations.len(),
+                            start: start.unwrap_or(name.start),
+                        });
                         declarations.push(name.declaration(kind, &container));
-                        types.push((name.text, container.len()));
                         append_segment(&mut container, name.text);
                         enum_constants = kind == SymbolKind::Enum;
                         header.clear();
                         continue;
                     }
-                    skip_group(&mut tokens, "{", "}");
+                    end = skip_group(&mut tokens, "{", "}");
                     if header.iter().any(|token| token.text == "=") {
                         // A field initializer can contain a lambda, an array, or an anonymous class.
                         continue;
                     }
                 }
-                if let Some(&(owner, _)) = types.last()
-                    && let Some((name, kind)) = member_header(&header, owner, token.text == "{")
+                if let Some(owner) = types.last()
+                    && let Some((name, kind)) =
+                        member_header(&header, owner.name, token.text == "{")
                 {
-                    declarations.push(name.declaration(kind, &container));
+                    let mut item = name.declaration(kind, &container);
+                    item.item_range = start.zip(end).map(|(start, end)| start..end);
+                    declarations.push(item);
                 }
                 header.clear();
             }
@@ -164,7 +188,11 @@ fn member_header<'a>(
     Some((*name, kind))
 }
 
-fn skip_group<'a>(tokens: &mut impl Iterator<Item = Token<'a>>, open: &str, close: &str) {
+fn skip_group<'a>(
+    tokens: &mut impl Iterator<Item = Token<'a>>,
+    open: &str,
+    close: &str,
+) -> Option<usize> {
     let mut depth = 1usize;
     for token in tokens {
         if token.text == open {
@@ -172,10 +200,11 @@ fn skip_group<'a>(tokens: &mut impl Iterator<Item = Token<'a>>, open: &str, clos
         } else if token.text == close {
             depth -= 1;
             if depth == 0 {
-                break;
+                return Some(token.start + token.text.len());
             }
         }
     }
+    None
 }
 
 fn tokens(source: &str) -> impl Iterator<Item = Token<'_>> {

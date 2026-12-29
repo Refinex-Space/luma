@@ -8437,3 +8437,4 @@ Local symbol index	本地符号索引
 Scanning	扫描中
 Root {id}	根目录 {id}
 {count} skipped	已跳过 {count} 个文件
+This symbol is no longer available. Remove it and select it again.	该符号已失效，请移除后重新选择。
