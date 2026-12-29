@@ -944,7 +944,7 @@ impl GroupMove {
         .await;
         if outcome.is_err() {
             // A closed destination or a replacement root no longer belongs to us.
-            if let Ok(root) = destination.root(cx)
+            if let Ok(root) = destination.entity(cx)
                 && Some(root.entity_id()) == owner.get()
             {
                 destination
@@ -1085,7 +1085,7 @@ impl GroupMove {
         unloaded: Option<&UnloadedProject>,
         cx: &mut AsyncApp,
     ) -> Result<()> {
-        ensure!(Some(destination.root(cx)?.entity_id()) == owner, STALE);
+        ensure!(Some(destination.entity(cx)?.entity_id()) == owner, STALE);
         let targets = destination.read_with(cx, |multi, _| {
             multi.workspaces().cloned().collect::<Vec<_>>()
         })?;
