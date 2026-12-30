@@ -6,9 +6,9 @@ use crate::session::running::breakpoint_list::BreakpointList;
 use crate::{
     ClearAllBreakpoints, Continue, ContinueThread, CopyDebugAdapterArguments, Detach,
     FocusBreakpointList, FocusConsole, FocusFrames, FocusLoadedSources, FocusModules,
-    FocusTerminal, FocusVariables, NewProcessModal, NewProcessMode, Pause, RerunSession, StepInto,
-    StepOut, StepOver, Stop, ToggleExpandItem, ToggleSessionPicker, ToggleThreadPicker,
-    persistence, spawn_task_or_modal,
+    FocusTerminal, FocusVariables, NewProcessModal, NewProcessMode, Pause, RerunSession,
+    ShowExecutionPoint, SmartStepInto, StepInto, StepOut, StepOver, Stop, ToggleExpandItem,
+    ToggleSessionPicker, ToggleThreadPicker, persistence, spawn_task_or_modal,
 };
 use anyhow::{Context as _, Result, anyhow};
 use collections::IndexMap;
@@ -26,7 +26,7 @@ use gpui::{
 use itertools::Itertools as _;
 use language::Buffer;
 use project::debugger::session::{
-    Session, SessionQuirks, SessionState, SessionStateEvent, ThreadId,
+    Session, SessionEndReason, SessionQuirks, SessionState, SessionStateEvent, ThreadId,
 };
 use project::java_context::TestRelation;
 use project::{DebugScenarioContext, Fs, ProjectPath, TaskSourceKind, WorktreeId};
@@ -1212,12 +1212,41 @@ impl DebugPanel {
         }
     }
 
+    pub(super) fn java_configuration_workspace(&self, cx: &App) -> Option<WeakEntity<Workspace>> {
+        let project = self.project.read(cx);
+        (project.is_local()
+            && !project.is_shared()
+            && project
+                .visible_worktrees(cx)
+                .any(|tree| project.java_project(tree.read(cx).id()).is_some()))
+        .then(|| self.workspace.clone())
+    }
+
+    fn configuration_action(&self, cx: &App) -> (&'static str, Box<dyn gpui::Action>) {
+        if self.java_configuration_workspace(cx).is_some() {
+            (
+                ui::t("Edit Configurations…"),
+                crate::java::EditApplication.boxed_clone(),
+            )
+        } else {
+            (
+                ui::t("Choose Debug Configuration"),
+                crate::ChooseDebugConfiguration.boxed_clone(),
+            )
+        }
+    }
+
+    fn open_debugger_help(cx: &mut App) {
+        cx.open_url("https://github.com/Refinex-Space/luma/blob/develop/docs/src/debugger.md");
+    }
+
     fn top_controls_strip(
         &mut self,
         size: gpui::Size<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let (config_label, config_action) = self.configuration_action(cx);
         let mut header = ui::tool_window_header(ui::t("Debugger"), cx)
             .debug_selector(|| "debug-toolbar".into())
             .track_focus(&self.toolbar_focus)
@@ -1295,6 +1324,8 @@ impl DebugPanel {
             let show_steps = reserve(3);
             let show_session = reserve(2);
             let show_thread = has_thread && reserve(2);
+            let show_smart_step = show_steps && reserve(1);
+            let show_execution_point = show_steps && reserve(1);
             let show_continue_thread = single_thread && reserve(1);
             let show_detach = attached && reserve(1);
             show_new = reserve(1);
@@ -1359,6 +1390,22 @@ impl DebugPanel {
                 }
             }
             add(
+                show_execution_point,
+                DebugControl {
+                    id: "show-execution-point",
+                    icon: IconName::Crosshair,
+                    label: ui::t("Show Execution Point"),
+                    action: &ShowExecutionPoint,
+                    disabled: stopped_only.or_else(|| {
+                        session
+                            .read(cx)
+                            .active_snapshot_index()
+                            .map(|_| ui::t("No current execution point"))
+                    }),
+                    invoke: RunningState::show_execution_point,
+                },
+            );
+            add(
                 show_steps,
                 DebugControl {
                     id: "step-over",
@@ -1374,10 +1421,24 @@ impl DebugPanel {
                 DebugControl {
                     id: "step-into",
                     icon: IconName::DebugStepInto,
-                    label: ui::t("Step In"),
+                    label: ui::t("Step Into"),
                     action: &StepInto,
                     disabled: stopped_only,
                     invoke: RunningState::step_into,
+                },
+            );
+            add(
+                show_smart_step,
+                DebugControl {
+                    id: "smart-step-into",
+                    icon: IconName::DebugSmartStepInto,
+                    label: ui::t("Smart Step Into"),
+                    action: &SmartStepInto,
+                    disabled: stopped_only.or_else(|| {
+                        (capabilities.supports_step_in_targets_request != Some(true))
+                            .then(|| ui::t("This debugger does not support Smart Step Into"))
+                    }),
+                    invoke: RunningState::smart_step_into,
                 },
             );
             add(
@@ -1580,9 +1641,9 @@ impl DebugPanel {
                         |menu| menu.separator(),
                     )
                     .action_with_icon(
-                        ui::t("Edit debug.json"),
-                        IconName::Code,
-                        zed_actions::OpenProjectDebugTasks.boxed_clone(),
+                        config_label,
+                        IconName::Settings,
+                        config_action.boxed_clone(),
                     )
                     .action_with_icon(
                         ui::t("Open Debug Adapter Logs"),
@@ -1592,7 +1653,7 @@ impl DebugPanel {
                     .item(
                         ui::ContextMenuEntry::new(ui::t("Open Documentation"))
                             .icon(IconName::CircleHelp)
-                            .handler(|_, cx| cx.open_url("https://zed.dev/docs/debugger")),
+                            .handler(|_, cx| Self::open_debugger_help(cx)),
                     )
                 }))
             });
@@ -2152,7 +2213,26 @@ async fn register_session_inner(
             &session,
             window,
             move |this, session, event: &SessionStateEvent, window, cx| match event {
-                SessionStateEvent::Shutdown(_) => this.restore_debug_layout(window, cx),
+                SessionStateEvent::Shutdown(reason) => {
+                    let failed = *reason == SessionEndReason::AdapterTerminated
+                        && session
+                            .read(cx)
+                            .process_exit_code()
+                            .is_some_and(|code| code != 0);
+                    if failed
+                        && !this.has_live_session(cx)
+                        && this
+                            .active_session
+                            .as_ref()
+                            .is_some_and(|active| active.read(cx).session(cx) == *session)
+                    {
+                        // Leave the failure visible without reopening a hidden dock or
+                        // moving focus away from the editor.
+                        this.layout.take();
+                    } else {
+                        this.restore_debug_layout(window, cx);
+                    }
+                }
                 SessionStateEvent::Restart => {
                     this.handle_restart_request(session.clone(), window, cx);
                 }
@@ -2516,6 +2596,7 @@ impl Render for DebugPanel {
                 } else {
                     let docked_to_bottom = self.position(window, cx) == DockPosition::Bottom;
 
+                    let (config_label, config_action) = self.configuration_action(cx);
                     let welcome_experience = v_flex()
                         .when_else(
                             docked_to_bottom,
@@ -2537,17 +2618,14 @@ impl Render for DebugPanel {
                                 }),
                         )
                         .child(
-                            Button::new("edit-debug-settings", ui::t("Edit debug.json"))
+                            Button::new("edit-debug-settings", config_label)
                                 .start_icon(
-                                    Icon::new(IconName::Code)
+                                    Icon::new(IconName::Settings)
                                         .size(IconSize::Small)
                                         .color(Color::Muted),
                                 )
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(
-                                        zed_actions::OpenProjectDebugTasks.boxed_clone(),
-                                        cx,
-                                    );
+                                .on_click(move |_, window, cx| {
+                                    window.dispatch_action(config_action.boxed_clone(), cx);
                                 }),
                         )
                         .child(
@@ -2557,7 +2635,7 @@ impl Render for DebugPanel {
                                         .size(IconSize::Small)
                                         .color(Color::Muted),
                                 )
-                                .on_click(|_, _, cx| cx.open_url("https://zed.dev/docs/debugger")),
+                                .on_click(|_, _, cx| Self::open_debugger_help(cx)),
                         )
                         .child(
                             Button::new(
@@ -2714,7 +2792,7 @@ impl workspace::DebuggerProvider for DebuggerProvider {
     fn has_live_session(&self, cx: &App) -> bool {
         self.0.read(cx).active_session().is_some_and(|active| {
             let session = active.read(cx).session(cx).read(cx);
-            !session.is_building() && !session.is_terminated()
+            !session.is_building() && !session.is_terminated() && !session.process_exited()
         })
     }
 
@@ -2722,7 +2800,7 @@ impl workspace::DebuggerProvider for DebuggerProvider {
         let session = self.0.read(cx).active_session()?;
         let thread = session.read(cx).running_state().read(cx).thread_id()?;
         let session = session.read(cx).session(cx).read(cx);
-        if session.is_terminated() {
+        if session.is_terminated() || session.process_exited() {
             return None;
         }
         // Some adapters enumerate threads before sending any stopped/continued

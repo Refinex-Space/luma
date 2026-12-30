@@ -4,8 +4,8 @@ use dap::{Capabilities, ExceptionBreakpointsFilter, adapters::DebugAdapterName};
 use db::kvp::KeyValueStore;
 use editor::Editor;
 use gpui::{
-    Action, AppContext, ClickEvent, Entity, FocusHandle, Focusable, MouseButton, ScrollStrategy,
-    Task, UniformListScrollHandle, WeakEntity, actions, uniform_list,
+    Action, AppContext, ClickEvent, Entity, FocusHandle, Focusable, MouseButton, Role,
+    ScrollStrategy, Task, UniformListScrollHandle, WeakEntity, actions, uniform_list,
 };
 use itertools::Itertools;
 use language::Point;
@@ -14,7 +14,7 @@ use project::{
     debugger::{
         breakpoint_store::{BreakpointEditAction, BreakpointStore, SourceBreakpoint},
         dap_store::{DapStore, PersistedAdapterOptions},
-        session::Session,
+        session::{Session, SessionEvent},
     },
     worktree_store::WorktreeStore,
 };
@@ -87,6 +87,14 @@ impl BreakpointList {
 
         let adapter_name = session.as_ref().map(|session| session.read(cx).adapter());
         cx.new(|cx| {
+            if let Some(session) = &session {
+                cx.subscribe(session, |_, _, event: &SessionEvent, cx| {
+                    if matches!(event, SessionEvent::DataBreakpointInfo) {
+                        cx.notify();
+                    }
+                })
+                .detach();
+            }
             let this = Self {
                 breakpoint_store,
                 dap_store,
@@ -412,18 +420,36 @@ impl BreakpointList {
     fn unset_breakpoint(
         &mut self,
         _: &UnsetBreakpoint,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(entry) = self.selected_ix.and_then(|ix| self.breakpoints.get_mut(ix)) else {
+        if self.strip_mode.is_some() && self.input.focus_handle(cx).contains_focused(window, cx) {
+            cx.propagate();
+            return;
+        }
+        let Some(entry) = self.selected_ix.and_then(|ix| self.breakpoints.get(ix)) else {
             return;
         };
-
-        if let BreakpointEntryKind::LineBreakpoint(line_breakpoint) = &mut entry.kind {
-            let path = line_breakpoint.breakpoint.path.clone();
-            let row = line_breakpoint.breakpoint.row;
-            self.edit_line_breakpoint(path, row, BreakpointEditAction::Toggle, cx);
+        match &entry.kind {
+            BreakpointEntryKind::LineBreakpoint(line) => {
+                self.edit_line_breakpoint(
+                    line.breakpoint.path.clone(),
+                    line.breakpoint.row,
+                    BreakpointEditAction::Toggle,
+                    cx,
+                );
+            }
+            BreakpointEntryKind::DataBreakpoint(point) => {
+                if let Some(session) = &self.session {
+                    session.update(cx, |session, cx| {
+                        session.remove_data_breakpoint(&point.0.dap.data_id, cx)
+                    });
+                }
+            }
+            BreakpointEntryKind::ExceptionBreakpoint(_) => return,
         }
+        self.selected_ix = None;
+        self.strip_mode = None;
         cx.notify();
     }
 
@@ -605,6 +631,7 @@ impl BreakpointList {
                     IconName::DebugDisabledBreakpoint,
                 )
                 .icon_size(IconSize::Small)
+                .aria_label(toggle_label.map_or(ui::t("Disable Breakpoint"), |(label, _)| label))
                 .when_some(toggle_label, |this, (label, meta)| {
                     this.tooltip({
                         let focus_handle = focus_handle.clone();
@@ -630,6 +657,7 @@ impl BreakpointList {
             )
             .child(
                 IconButton::new("remove-breakpoint-breakpoint-list", IconName::Trash)
+                    .aria_label(ui::t("Remove Breakpoint"))
                     .icon_size(IconSize::Small)
                     .when_some(remove_breakpoint_tooltip, |this, tooltip| {
                         this.tooltip({
@@ -646,7 +674,8 @@ impl BreakpointList {
                         })
                     })
                     .disabled(
-                        selection_kind.map(|kind| kind.0) != Some(SelectedBreakpointKind::Source),
+                        selection_kind
+                            .is_none_or(|(kind, _)| kind == SelectedBreakpointKind::Exception),
                     )
                     .on_click({
                         move |_, window, cx| {
@@ -770,6 +799,34 @@ impl Render for BreakpointList {
             .on_action(cx.listener(Self::unset_breakpoint))
             .on_action(cx.listener(Self::next_breakpoint_property))
             .on_action(cx.listener(Self::previous_breakpoint_property))
+            .when(
+                self.session
+                    .as_ref()
+                    .is_some_and(|session| session.read(cx).data_breakpoint_update_failed()),
+                |this| {
+                    let message =
+                        ui::t("Could not update data breakpoints. Previous settings restored.");
+                    this.child(
+                        h_flex()
+                            .id("data-breakpoint-error")
+                            .role(Role::Alert)
+                            .aria_label(message)
+                            .px_2()
+                            .py_1()
+                            .gap_1()
+                            .child(
+                                Icon::new(IconName::Warning)
+                                    .color(Color::Warning)
+                                    .size(IconSize::Small),
+                            )
+                            .child(
+                                Label::new(message)
+                                    .color(Color::Warning)
+                                    .size(LabelSize::Small),
+                            ),
+                    )
+                },
+            )
             .size_full()
             .pt_1()
             .child(self.render_list(cx))
@@ -974,7 +1031,10 @@ impl DataBreakpoint {
         focus_handle: FocusHandle,
         list: WeakEntity<BreakpointList>,
     ) -> ListItem {
-        let color = if self.0.is_enabled {
+        let unverified = self.0.is_enabled && self.0.verified == Some(false);
+        let color = if unverified {
+            Color::Warning
+        } else if self.0.is_enabled {
             Color::Debugger
         } else {
             Color::Muted
@@ -1036,6 +1096,13 @@ impl DataBreakpoint {
                         .gap_1()
                         .justify_center()
                         .id(("data-breakpoint-label", ix))
+                        .when(unverified, |column| {
+                            column.child(
+                                Label::new(ui::t("Data breakpoint not verified"))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Warning),
+                            )
+                        })
                         .child(
                             Label::new(self.0.context.human_readable_label())
                                 .size(LabelSize::Small)

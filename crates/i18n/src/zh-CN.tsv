@@ -8889,3 +8889,34 @@ Clear binding	清除绑定
 Checking Spring Tools JAR…	正在检查 Spring Tools JAR…
 The Spring Tools JAR changed in another window. Discard changes and try again.	另一窗口已更改 Spring Tools JAR。请放弃更改后重试。
 Spring Tools settings changed. Review the current JAR and select again.	Spring Tools 设置已更改。请核对当前 JAR 后重新选择。
+Smart Step Into	智能单步进入
+This debugger does not support Smart Step Into	当前调试器不支持智能单步进入
+Smart Step Into needs a paused stack frame	请先选中暂停线程的顶层栈帧
+No calls to step into here	当前位置没有可进入的调用
+Could not step into the selected call	无法进入所选调用
+Stop selected run	停止所选实例
+Restart selected run	重新运行所选实例
+Stopped by user	已手动停止
+Access revoked	已撤销访问权限
+Termination signal	终止信号
+Task group	任务组
+Select a run	选择运行实例
+No output	没有输出
+Clear console	清空控制台
+Starting debugger…	正在启动调试器…
+Program is running	程序正在运行
+Waiting for frames…	正在获取栈帧…
+No stack frames	没有可用的栈帧
+Show Execution Point	显示执行点
+This session uses the debug console	此会话使用调试控制台
+Paused at breakpoint	已在断点处暂停
+Paused on exception	已因异常暂停
+Paused on entry	已在入口处暂停
+No current execution point	当前没有可定位的执行点
+Console history limit reached	控制台已达到历史记录上限
+Show {count} more frames	显示另外 {count} 个栈帧
+No project frames	没有项目内的栈帧
+Session History	会话历史
+New Configuration…	新建配置…
+Data breakpoint not verified	调试器尚未确认数据断点
+Could not update data breakpoints. Previous settings restored.	数据断点更新失败，已恢复之前的设置。

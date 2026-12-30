@@ -63,6 +63,44 @@ impl Scene<'_> {
         anyhow::bail!("Expected an editable Spring Boot option")
     }
 
+    fn check_debug_console(&self, app: &BootApp, cx: &VisualTestAppContext) -> Result<()> {
+        spring::wait_for(
+            cx,
+            12,
+            "one startup message in the selected Spring debug console",
+            |cx| {
+                let owner = self.workspace.read(cx);
+                let panel = owner.panel::<DebugPanel>(cx).context("Spring debugger")?;
+                let Some(active) = panel.read(cx).active_session() else {
+                    return Ok(None);
+                };
+                let state = active.read(cx).running_state().read(cx);
+                let session = state.session().read(cx);
+                if !owner.is_panel_visible(panel.entity_id(), cx)
+                    || session.process_id() != app.pid
+                    || session.is_terminated()
+                {
+                    return Ok(None);
+                }
+                let panes = state.visible_panes_for_test(cx);
+                ensure!(
+                    panes
+                        .iter()
+                        .map(|label| label.as_ref())
+                        .eq([ui::t("Frames"), ui::t("Console")]),
+                    "Spring Boot should show Frames and Console while running: {panes:?}"
+                );
+                let output = state.console().read(cx).editor().read(cx).text(cx);
+                let starts = output
+                    .lines()
+                    .filter(|line| line.contains("Started DemoApplication"))
+                    .count();
+                ensure!(starts <= 1, "A launch appeared twice in the console");
+                Ok((starts == 1).then_some(()))
+            },
+        )
+    }
+
     fn restart_from_structure(&self, cx: &mut VisualTestAppContext) -> Result<()> {
         use settings_ui::ProjectStructurePreview;
         let target = cx
@@ -273,6 +311,7 @@ impl Scene<'_> {
         self.keys("ctrl-d", cx);
         let debugging = self.app_state(&saved.key, cx, |app| live(app) && app.debug)?;
         ensure!(debugging.config == saved.config && debugging.generation > replacement.generation);
+        self.check_debug_console(&debugging, cx)?;
         self.capture("11-service-debug", cx)?;
         self.handle.update(cx, |_, window, cx| {
             let context = self.workspace.read(cx).key_context(cx);
@@ -297,6 +336,7 @@ impl Scene<'_> {
             live(app) && app.debug && app.generation > debugging.generation
         })?;
         ensure!(restarted.config == debugging.config && restarted.pid != debugging.pid);
+        self.check_debug_console(&restarted, cx)?;
         self.capture("12-debug-restarted", cx)?;
         self.keys("cmd-8", cx);
         self.drive_service(&default.key, Drive::Select, cx)?;

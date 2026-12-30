@@ -887,6 +887,8 @@
     "bindings": {
       "f9": "debugger::Continue",
       "f7": "debugger::StepInto",
+      "shift-f7": "debugger::SmartStepInto",
+      "alt-f10": "debugger::ShowExecutionPoint",
       "f8": "debugger::StepOver",
       "shift-f8": "debugger::StepOut",
       "alt-shift-9": "debugger::RunToCursor",
@@ -1278,6 +1280,14 @@
     "bindings": {
       "ctrl-f5": "spring::RerunService",
       "f4": "spring::OpenServiceSource",
+    },
+  },
+  {
+    "context": "RunPanel",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-f5": "terminal_panel::RestartSelectedRun",
+      "ctrl-f2": "terminal_panel::StopSelectedRun",
     },
   },
   {

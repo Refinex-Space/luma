@@ -1,3 +1,5 @@
+#[path = "java_application/journey.rs"]
+mod journey;
 #[path = "java_application/services.rs"]
 mod services;
 
@@ -15,7 +17,7 @@ use serde_json::{Value, json};
 use std::{env, fs, time::Instant};
 use terminal_view::{
     TerminalView,
-    terminal_panel::{TerminalPanel, add_run_panel},
+    terminal_panel::{RunPanel, RunSnapshot, TerminalPanel, add_run_panel},
 };
 use theme::ActiveTheme as _;
 
@@ -71,6 +73,19 @@ struct Scene<'a> {
 }
 
 impl Scene<'_> {
+    fn selected_run(&self, cx: &App) -> Result<RunSnapshot> {
+        let owner = self.workspace.read(cx);
+        let run = owner.panel::<RunPanel>(cx).context("Run tool window")?;
+        ensure!(
+            owner.is_panel_visible(run.entity_id(), cx)
+                && !owner.is_panel_visible(self.terminals.entity_id(), cx),
+            "The Java application should reveal Run and keep Terminal separate"
+        );
+        run.read(cx)
+            .selected_run_for_test(cx)
+            .context("Selected Java run")
+    }
+
     fn view(&self, cx: &mut VisualTestAppContext) -> Result<Option<ApplicationPreview>> {
         self.handle.update(cx, |_, window, cx| {
             ApplicationPreview::read(self.workspace.read(cx), window, cx)
@@ -247,23 +262,110 @@ impl Scene<'_> {
             }
             Ok(None)
         })?;
+        let first = cx.read(|cx| self.selected_run(cx))?;
+        ensure!(
+            first.label == NAME
+                && first.run_id.is_some()
+                && first.module.as_deref() == Some("multi-module-application-complete")
+                && first.worktree.as_deref() == Some("workspace")
+                && first.group_id == first.run_id
+                && first.pid.is_some()
+                && first.pid == cx.read(|cx| terminal.read(cx).task_pid())
+                && first.can_stop
+                && first.can_restart
+                && first.exit_code.is_none(),
+            "The selected process is not the managed Java application: {first:?}"
+        );
         self.capture("06-run", cx)?;
-        terminal.update(cx, |terminal, _| terminal.input(b"Q\r"));
+        self.keys("cmd-4 enter", cx);
+        self.handle.update(cx, |_, window, cx| {
+            let owner = self.workspace.read(cx);
+            let run = owner.panel::<RunPanel>(cx).context("Run panel")?;
+            ensure!(
+                owner.is_panel_visible(run.entity_id(), cx)
+                    && run.focus_handle(cx).contains_focused(window, cx)
+                    && self
+                        .terminals
+                        .read(cx)
+                        .panes()
+                        .into_iter()
+                        .flat_map(|pane| pane.read(cx).items_of_type::<TerminalView>())
+                        .any(|view| {
+                            view.read(cx).terminal() == &terminal
+                                && view.focus_handle(cx).contains_focused(window, cx)
+                        }),
+                "Enter did not focus the selected live process inside Run"
+            );
+            anyhow::Ok(())
+        })??;
+        cx.simulate_input(self.handle.into(), "Q");
+        self.keys("enter", cx);
         spring::wait_for(cx, 10, "Java completion", |cx| {
             Ok((self.workspace.read(cx).running_task(cx).is_none()
                 && terminal.read(cx).get_content().contains("input=81"))
             .then_some(()))
         })?;
+        let completed = cx.read(|cx| self.selected_run(cx))?;
+        ensure!(
+            completed.run_id == first.run_id
+                && completed.exit_code == Some(0)
+                && completed.pid == first.pid
+                && completed.can_restart
+                && !completed.can_stop
+                && !completed.stopped
+                && !completed.stopping
+                && cx.read(|cx| terminal
+                    .read(cx)
+                    .task_exit_status()
+                    .is_some_and(|status| status.success())),
+            "Incorrect completion state: {completed:?}"
+        );
         self.capture("07-completed", cx)?;
         self.open("library", root, cx)?;
-        self.keys("ctrl-r", cx);
-        spring::wait_for(cx, 45, "second Java launch", |cx| {
-            Ok(self
+        self.keys("cmd-4 cmd-r", cx);
+        let second = spring::wait_for(cx, 45, "rerun the selected Java application", |cx| {
+            let Some(task) = self
                 .workspace
                 .read(cx)
                 .running_task(cx)
-                .filter(|task| task.can_stop))
+                .filter(|task| task.can_stop)
+            else {
+                return Ok(None);
+            };
+            let run = self.selected_run(cx)?;
+            let output = self
+                .terminals
+                .read(cx)
+                .panes()
+                .into_iter()
+                .flat_map(|pane| pane.read(cx).items_of_type::<TerminalView>())
+                .find_map(|view| {
+                    let terminal = view.read(cx).terminal().read(cx);
+                    (terminal.task_pid() == run.pid
+                        && run.can_stop
+                        && terminal.task_exit_status().is_none())
+                    .then(|| terminal.get_content().replace(['\r', '\n'], ""))
+                });
+            let Some(output) = output.filter(|output| output.contains("arguments=4")) else {
+                return Ok(None);
+            };
+            ensure!(
+                run.pid.is_some()
+                    && run.pid != first.pid
+                    && run.run_id == Some(task.run_id)
+                    && run.run_id != first.run_id
+                    && run.group_id == first.group_id
+                    && run.module == first.module
+                    && run.can_stop
+                    && run.can_restart
+                    && output.contains("/application/target/classes/")
+                    && output.contains("jdk=17")
+                    && output.contains("[--wait, one two, , *]"),
+                "Rerun lost its module or group: {run:?}"
+            );
+            Ok(Some(run))
         })?;
+        self.capture("07-rerun", cx)?;
         self.keys("cmd-f2", cx);
         spring::wait_for(cx, 10, "stop active Java run", |cx| {
             Ok(self
@@ -273,6 +375,16 @@ impl Scene<'_> {
                 .is_none()
                 .then_some(()))
         })?;
+        let stopped = cx.read(|cx| self.selected_run(cx))?;
+        ensure!(
+            stopped.run_id == second.run_id
+                && stopped.stopped
+                && !stopped.stopping
+                && !stopped.can_stop
+                && stopped.can_restart
+                && stopped.pid == second.pid,
+            "Only the restarted instance should be stopped: {stopped:?}"
+        );
         self.capture("08-stopped", cx)?;
         self.open("library", root, cx)?;
         self.keys("ctrl-shift-r", cx);
@@ -559,7 +671,9 @@ pub(super) fn preview(
             .read(cx)
             .language_server_for_id(version.server))
     })?;
-    let result = if let Some(mode) = services {
+    let result = if spec["journey"] == true {
+        scene.debug_journey(root, cx)
+    } else if let Some(mode) = services {
         scene.services(root, mode == "ready", cx)
     } else {
         scene.run(root, cx)
@@ -571,6 +685,11 @@ pub(super) fn preview(
                 if let Some(task) = workspace.running_task(cx) {
                     workspace.stop_running_task(task.run_id, cx);
                 }
+                workspace
+                    .project()
+                    .read(cx)
+                    .dap_store()
+                    .update(cx, |store, cx| store.shutdown_sessions(cx).detach());
             })
         });
     }

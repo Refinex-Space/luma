@@ -476,7 +476,12 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action(ui::t("Continue"), debugger_ui::Continue),
                 MenuItem::action(ui::t("Step Over"), debugger_ui::StepOver),
                 MenuItem::action(ui::t("Step Into"), debugger_ui::StepInto),
+                MenuItem::action(ui::t("Smart Step Into"), debugger_ui::SmartStepInto),
                 MenuItem::action(ui::t("Step Out"), debugger_ui::StepOut),
+                MenuItem::action(
+                    ui::t("Show Execution Point"),
+                    debugger_ui::ShowExecutionPoint,
+                ),
                 MenuItem::action(ui::t("Run to Cursor"), editor::actions::RunToCursor),
                 MenuItem::action(
                     ui::t("Evaluate Expression"),

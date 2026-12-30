@@ -61,6 +61,10 @@ actions!(
         RerunSession,
         /// Steps into the next function call.
         StepInto,
+        /// Steps into a specific call at the paused instruction.
+        SmartStepInto,
+        /// Shows the top frame of the paused thread in the editor.
+        ShowExecutionPoint,
         /// Steps over the current line.
         StepOver,
         /// Steps out of the current function.
@@ -246,6 +250,22 @@ pub fn init(cx: &mut App) {
                             active_item
                                 .update(cx, |item, cx| item.step_into(window, cx))
                                 .ok();
+                        }
+                    })
+                    .on_action({
+                        let active_item = active_item.clone();
+                        move |_: &SmartStepInto, window, cx| {
+                            if let Some(item) = active_item.upgrade() {
+                                item.update(cx, |item, cx| item.smart_step_into(window, cx));
+                            }
+                        }
+                    })
+                    .on_action({
+                        let active_item = active_item.clone();
+                        move |_: &ShowExecutionPoint, window, cx| {
+                            if let Some(item) = active_item.upgrade() {
+                                item.update(cx, |item, cx| item.show_execution_point(window, cx));
+                            }
                         }
                     })
                     .on_action({

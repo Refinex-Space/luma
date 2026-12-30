@@ -203,6 +203,25 @@ impl StopTarget {
     }
 }
 
+pub(super) fn edit_application_after_dismiss(
+    owner: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.defer(cx, move |window, cx| {
+        if let Some(workspace) = owner.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                if !workspace.has_active_modal(window, cx)
+                    && !workspace.persistence_suspended()
+                    && current_workspace(workspace, &owner, cx)
+                {
+                    crate::java::edit_application(workspace, None, window, cx)
+                }
+            });
+        }
+    });
+}
+
 pub(crate) fn current_workspace(
     workspace: &Workspace,
     owner: &WeakEntity<Workspace>,
@@ -573,18 +592,7 @@ impl PickerDelegate for Selector {
                         .tab_index(0_isize)
                         .on_click(cx.listener(move |_, _, window, cx| {
                             cx.emit(DismissEvent);
-                            let workspace = workspace.downgrade();
-                            window.defer(cx, move |window, cx| {
-                                workspace
-                                    .update(cx, |workspace, cx| {
-                                        if !workspace.has_active_modal(window, cx) {
-                                            crate::java::edit_application(
-                                                workspace, None, window, cx,
-                                            )
-                                        }
-                                    })
-                                    .log_err();
-                            });
+                            edit_application_after_dismiss(workspace.downgrade(), window, cx);
                         })),
                 )
                 .into_any_element(),

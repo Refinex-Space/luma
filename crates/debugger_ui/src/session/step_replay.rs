@@ -140,14 +140,20 @@ pub fn run(
     let targets = [(7, "assertThat"), (19, "message"), (30, "isNotNull")]
         .into_iter()
         .map(|(id, name)| {
-            let column = calls.find(name).context("Unknown call")? as u64 + 1;
+            let offset = calls.find(name).context("Unknown call")?;
+            let column = calls
+                .get(..offset)
+                .context("Call boundary")?
+                .encode_utf16()
+                .count() as u64
+                + 1;
             anyhow::Ok(dap::StepInTarget {
                 id,
                 label: format!("{name}()"),
                 line: Some(line),
                 column: Some(column),
-                end_line: None,
-                end_column: None,
+                end_line: Some(line),
+                end_column: Some(column + name.encode_utf16().count() as u64),
             })
         })
         .collect::<Result<Vec<_>>>()?;

@@ -18,7 +18,10 @@ use language::{Anchor, Buffer, CharScopeContext, CodeLabel, TextBufferSnapshot, 
 use menu::{Confirm, SelectNext, SelectPrevious};
 use project::{
     CompletionDisplayOptions, CompletionResponse,
-    debugger::session::{CompletionsQuery, OutputToken, Session},
+    debugger::session::{
+        CompletionsQuery, MAX_TRACKED_OUTPUT_BYTES, MAX_TRACKED_OUTPUT_EVENTS, OutputToken,
+        Session, SessionEvent,
+    },
     lsp_store::CompletionDocumentation,
     search_history::{SearchHistory, SearchHistoryCursor},
 };
@@ -45,6 +48,7 @@ pub struct Console {
     variable_list: Entity<VariableList>,
     stack_frame_list: Entity<StackFrameList>,
     last_token: OutputToken,
+    rendered_from: OutputToken,
     update_output_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     history: SearchHistory,
@@ -59,34 +63,7 @@ impl Console {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let console = cx.new(|cx| {
-            let mut editor = Editor::multi_line(window, cx);
-            editor.set_mode(EditorMode::Full {
-                scale_ui_elements_with_buffer_font_size: true,
-                show_active_line_background: true,
-                sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
-            });
-            editor.move_to_end(&editor::actions::MoveToEnd, window, cx);
-            editor.set_read_only(true);
-            editor.disable_scrollbars_and_minimap(window, cx);
-            editor.set_show_gutter(false, cx);
-            editor.set_show_runnables(false, cx);
-            editor.set_show_bookmarks(false, cx);
-            editor.set_show_breakpoints(false, cx);
-            editor.set_show_code_actions(false, cx);
-            editor.set_show_line_numbers(false, cx);
-            editor.set_show_git_diff_gutter(false, cx);
-            editor.set_autoindent(false);
-            editor.set_input_enabled(false);
-            editor.set_use_autoclose(false);
-            editor.set_show_wrap_guides(false, cx);
-            editor.set_show_indent_guides(false, cx);
-            editor.set_show_edit_predictions(Some(false), window, cx);
-            editor.set_use_modal_editing(false);
-            editor.disable_mouse_wheel_zoom();
-            editor.set_soft_wrap_mode(language::language_settings::SoftWrap::EditorWidth, cx);
-            editor
-        });
+        let console = Self::output_editor(window, cx);
         let focus_handle = cx.focus_handle();
 
         let this = cx.weak_entity();
@@ -104,6 +81,20 @@ impl Console {
 
         let _subscriptions = vec![
             cx.subscribe(&stack_frame_list, Self::handle_stack_frame_list_events),
+            cx.subscribe_in(
+                &session,
+                window,
+                |this, session, event: &SessionEvent, window, cx| {
+                    if matches!(event, SessionEvent::ConsoleOutput) {
+                        let session = session.read(cx);
+                        let start = session.output_start();
+                        if !session.has_new_output(start) {
+                            this.reset_output(start, window, cx);
+                        }
+                        cx.notify();
+                    }
+                },
+            ),
             cx.on_focus(&focus_handle, window, |console, window, cx| {
                 if console.is_running(cx) {
                     console.query_bar.focus_handle(cx).focus(window, cx);
@@ -120,6 +111,7 @@ impl Console {
             stack_frame_list,
             update_output_task: None,
             last_token: OutputToken(0),
+            rendered_from: OutputToken(0),
             focus_handle,
             history: SearchHistory::new(
                 None,
@@ -129,13 +121,77 @@ impl Console {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn editor(&self) -> &Entity<Editor> {
+    fn output_editor(window: &mut Window, cx: &mut App) -> Entity<Editor> {
+        cx.new(|cx| {
+            let mut editor = Editor::multi_line(window, cx);
+            editor.set_mode(EditorMode::Full {
+                scale_ui_elements_with_buffer_font_size: true,
+                show_active_line_background: false,
+                sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
+            });
+            editor.move_to_end(&editor::actions::MoveToEnd, window, cx);
+            editor.set_read_only(true);
+            editor.set_placeholder_text(ui::t("No output yet"), window, cx);
+            editor.set_show_cursor_when_unfocused(false, cx);
+            editor.set_show_gutter(false, cx);
+            editor.set_show_runnables(false, cx);
+            editor.set_show_bookmarks(false, cx);
+            editor.set_show_breakpoints(false, cx);
+            editor.set_show_code_actions(false, cx);
+            editor.set_show_line_numbers(false, cx);
+            editor.set_show_git_diff_gutter(false, cx);
+            editor.set_autoindent(false);
+            editor.set_input_enabled(false);
+            editor.set_use_autoclose(false);
+            editor.set_show_wrap_guides(false, cx);
+            editor.set_show_indent_guides(false, cx);
+            editor.set_show_edit_predictions(Some(false), window, cx);
+            editor.set_use_modal_editing(false);
+            editor.disable_mouse_wheel_zoom();
+            editor.set_soft_wrap_mode(language::language_settings::SoftWrap::EditorWidth, cx);
+            editor
+        })
+    }
+
+    fn reset_output(&mut self, token: OutputToken, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_output_task = None;
+        let focused = self.console.focus_handle(cx).contains_focused(window, cx);
+        self.console = Self::output_editor(window, cx);
+        self.rendered_from = token;
+        self.last_token = token;
+        if focused {
+            self.console.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn editor(&self) -> &Entity<Editor> {
         &self.console
     }
 
     fn is_running(&self, cx: &Context<Self>) -> bool {
-        self.session.read(cx).is_started()
+        let session = self.session.read(cx);
+        session.is_started()
+            && !session.is_terminated()
+            && (session.adapter().as_ref() != dap::JAVA_JDT || session.any_stopped_thread())
+    }
+
+    pub(super) fn controls(&self, cx: &App) -> AnyElement {
+        let session = self.session.downgrade();
+        let current = self.session.read(cx);
+        IconButton::toolbar(
+            ("debug-clear-console", self.session.entity_id()),
+            IconName::Eraser,
+            ui::t("Clear console"),
+        )
+        .disabled(!current.has_new_output(current.output_start()))
+        .tooltip(Tooltip::text(ui::t("Clear console")))
+        .on_click(move |_, _, cx| {
+            if let Some(session) = session.upgrade() {
+                session.update(cx, |state, cx| state.clear_console(cx));
+            }
+        })
+        .into_any_element()
     }
 
     fn handle_stack_frame_list_events(
@@ -160,6 +216,7 @@ impl Console {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<()>> {
+        let native_java = self.session.read(cx).adapter().as_ref() == dap::JAVA_JDT;
         self.console.update(cx, |_, cx| {
             cx.spawn_in(window, async move |console, cx| {
                 let mut len = console
@@ -174,9 +231,14 @@ impl Console {
 
                         for event in &events {
                             scratch.clear();
-                            let trimmed_output = event.output.trim_end();
-                            scratch.push_str(trimmed_output);
-                            scratch.push('\n');
+                            scratch.push_str(&event.output);
+                            // The native JVM sends pipe chunks, not delimited DAP
+                            // messages. Preserve blank lines and partial writes.
+                            if !scratch.ends_with('\n')
+                                && !(native_java && event.category.is_none())
+                            {
+                                scratch.push('\n');
+                            }
                             let parsed_output = terminal::parse_ansi_text(scratch.as_bytes());
                             let output = parsed_output.text;
                             to_insert.extend(output.chars());
@@ -202,9 +264,17 @@ impl Console {
                     })
                     .await;
                 console.update_in(cx, |console, window, cx| {
+                    let display = console.display_snapshot(cx);
+                    let selection = console.selections.newest::<MultiBufferOffset>(&display);
+                    let end = display.buffer_snapshot().len();
+                    let follow = selection.is_empty()
+                        && selection.end == end
+                        && console.selections.count() == 1;
                     console.set_read_only(false);
-                    console.move_to_end(&editor::actions::MoveToEnd, window, cx);
-                    console.insert(&output, window, cx);
+                    console.edit([(end..end, output)], cx);
+                    if follow {
+                        console.move_to_end(&editor::actions::MoveToEnd, window, cx);
+                    }
                     console.set_read_only(true);
 
                     let buffer = console.buffer().read(cx).snapshot(cx);
@@ -405,41 +475,36 @@ impl Console {
     }
 
     pub(crate) fn update_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_output_task.is_some() {
+        if self.update_output_task.is_some() || !self.show_indicator(cx) {
             return;
         }
-        let session = self.session.clone();
-        let token = self.last_token;
-        self.update_output_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let Some((last_processed_token, task)) = session
-                .update_in(cx, |session, window, cx| {
-                    let (output, last_processed_token) = session.output(token);
-
-                    this.update(cx, |this, cx| {
-                        if last_processed_token == this.last_token {
-                            return None;
-                        }
-                        Some((
-                            last_processed_token,
-                            this.add_messages(output.cloned().collect(), window, cx),
-                        ))
-                    })
-                    .ok()
-                    .flatten()
-                })
-                .ok()
-                .flatten()
-            else {
-                _ = this.update(cx, |this, _| {
-                    this.update_output_task.take();
-                });
-                return;
-            };
-            _ = task.await.log_err();
-            _ = this.update(cx, |this, _| {
-                this.last_token = last_processed_token;
-                this.update_output_task.take();
-            });
+        let oldest = self.session.read(cx).output_start();
+        // Recreate the backing editor only after a full history window has
+        // rolled over. Per-line deletion would retain undo and color anchors.
+        if self.last_token < oldest
+            || self.last_token.0.saturating_sub(self.rendered_from.0)
+                >= 2 * MAX_TRACKED_OUTPUT_EVENTS
+            || self.console.read(cx).buffer().read(cx).len(cx).0 >= 2 * MAX_TRACKED_OUTPUT_BYTES
+        {
+            self.reset_output(oldest, window, cx);
+        }
+        let (output, through) = self.session.read(cx).output(self.last_token);
+        let output = output.cloned().collect::<Vec<_>>();
+        if output.is_empty() {
+            return;
+        }
+        let task = self.add_messages(output, window, cx);
+        self.update_output_task = Some(cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
+                log::error!("Failed to update the debug console: {error}");
+            }
+            this.update(cx, |this, cx| {
+                this.last_token = through;
+                this.update_output_task = None;
+                // More output can arrive while the ANSI spans are being parsed.
+                cx.notify();
+            })
+            .log_err();
         }));
     }
 }
@@ -455,8 +520,26 @@ impl Render for Console {
             .on_action(cx.listener(Self::evaluate))
             .on_action(cx.listener(Self::watch_expression))
             .size_full()
-            .border_2()
+            .min_h_0()
             .bg(cx.theme().colors().editor_background)
+            .when(self.session.read(cx).console_history_limited(), |this| {
+                let message = ui::t("Console history limit reached");
+                this.child(
+                    h_flex()
+                        .id("debug-console-limit")
+                        .role(gpui::Role::Status)
+                        .aria_label(message)
+                        .px_2()
+                        .py_0p5()
+                        .border_b_1()
+                        .border_color(cx.theme().colors().border_variant)
+                        .child(
+                            Label::new(message)
+                                .color(Color::Muted)
+                                .size(LabelSize::XSmall),
+                        ),
+                )
+            })
             .child(self.render_console(cx))
             .when(self.is_running(cx), |this| {
                 this.child(Divider::horizontal()).child(

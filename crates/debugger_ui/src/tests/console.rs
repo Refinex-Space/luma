@@ -12,6 +12,126 @@ use tests::{init_test, init_test_workspace};
 use util::path;
 
 #[gpui::test]
+async fn console_keeps_background_output_and_blank_lines_without_a_pause(cx: &mut TestAppContext) {
+    use project::debugger::session::SessionEvent;
+    use std::{cell::Cell, rc::Rc};
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs":""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("launched");
+    let active = active_debug_session_panel(workspace, cx);
+    let console = active.read_with(cx, |active, cx| {
+        active.running_state().read(cx).console().clone()
+    });
+    let events = Rc::new(Cell::new(0));
+    let _subscription = cx.update(|_, cx| {
+        let events = events.clone();
+        cx.subscribe(&session, move |_, event: &SessionEvent, _| {
+            if matches!(event, SessionEvent::ConsoleOutput) {
+                events.set(events.get() + 1);
+            }
+        })
+    });
+    let sender = session.update(cx, |session, cx| session.console_output(cx));
+    sender
+        .unbounded_send("starting\n\n".into())
+        .expect("first batch");
+    cx.run_until_parked();
+    assert!(events.get() > 0, "Session did not publish console activity");
+    sender
+        .unbounded_send("another line  \n".into())
+        .expect("second batch");
+    drop(sender);
+    cx.run_until_parked();
+    console.read_with(cx, |console, cx| {
+        assert_eq!(
+            console.editor().read(cx).text(cx),
+            "starting\n\nanother line  \n"
+        );
+        assert!(!console.show_indicator(cx));
+    });
+    let sender = session.update(cx, |session, cx| session.console_output(cx));
+    sender
+        .unbounded_send("new records\n".into())
+        .expect("write");
+    cx.run_until_parked();
+    session.update(cx, |session, cx| session.clear_console(cx));
+    cx.run_until_parked();
+    console.read_with(cx, |console, cx| {
+        assert_eq!(console.editor().read(cx).text(cx), "");
+        assert!(!console.show_indicator(cx));
+    });
+    sender
+        .unbounded_send("after clear\n".into())
+        .expect("write after clear");
+    cx.run_until_parked();
+    console.read_with(cx, |console, cx| {
+        assert_eq!(console.editor().read(cx).text(cx), "after clear\n");
+    });
+    session.update(cx, |session, cx| session.clear_console(cx));
+    for index in 0..project::debugger::session::MAX_TRACKED_OUTPUT_EVENTS + 2 {
+        sender
+            .unbounded_send(format!("{index}\n"))
+            .expect("console row");
+    }
+    cx.run_until_parked();
+    session.read_with(cx, |session, _| {
+        assert!(session.console_history_limited());
+        let (mut retained, _) = session.output(Default::default());
+        assert_eq!(retained.next().expect("first retained").output, "2\n");
+        assert_eq!(
+            retained.count() + 1,
+            project::debugger::session::MAX_TRACKED_OUTPUT_EVENTS
+        );
+    });
+    console.read_with(cx, |console, cx| {
+        assert!(console.editor().read(cx).text(cx).ends_with(&format!(
+            "{}\n",
+            project::debugger::session::MAX_TRACKED_OUTPUT_EVENTS + 1
+        )));
+    });
+    session.update(cx, |session, cx| {
+        session.clear_console(cx);
+        assert!(!session.console_history_limited());
+    });
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+}
+
+#[gpui::test]
+async fn console_does_not_reserve_an_empty_terminal_for_every_debug_session(
+    cx: &mut TestAppContext,
+) {
+    use crate::persistence::DebuggerPaneItem;
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs":""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("launch");
+    let active = active_debug_session_panel(workspace, cx);
+    active.read_with(cx, |active, cx| {
+        let status = active.running_state().read(cx).pane_items_status(cx);
+        for item in [
+            DebuggerPaneItem::Console,
+            DebuggerPaneItem::Frames,
+            DebuggerPaneItem::Variables,
+            DebuggerPaneItem::BreakpointList,
+        ] {
+            assert_eq!(status.get(&item), Some(&true), "{item:?}");
+        }
+        assert_ne!(status.get(&DebuggerPaneItem::Terminal), Some(&true));
+    });
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+}
+
+#[gpui::test]
 async fn test_handle_output_event(executor: BackgroundExecutor, cx: &mut TestAppContext) {
     init_test(cx);
 

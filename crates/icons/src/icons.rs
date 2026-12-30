@@ -120,6 +120,7 @@ pub enum IconName {
     DebugIgnoreBreakpoints,
     DebugLogBreakpoint,
     DebugPause,
+    DebugSmartStepInto,
     DebugStepInto,
     DebugStepOut,
     DebugStepOver,

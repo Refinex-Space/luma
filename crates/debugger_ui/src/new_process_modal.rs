@@ -979,6 +979,18 @@ async fn run_configuration_modal_fits_a_narrow_window_with_keyboard_focus(
             );
         }
     }
+    cx.dispatch_action(ActivateDebugTab);
+    cx.run_until_parked();
+    let launch = cx
+        .debug_bounds("debug-new-configuration")
+        .expect("native empty action");
+    cx.simulate_click(launch.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let modal = modal.read(cx);
+        assert_eq!(modal.mode, NewProcessMode::Launch);
+        assert!(modal.mode_focus_handle(cx).contains_focused(window, cx));
+    });
 }
 
 impl RenderOnce for AttachMode {
@@ -1001,14 +1013,14 @@ pub(super) struct ConfigureMode {
 impl ConfigureMode {
     pub(super) fn new(window: &mut Window, cx: &mut App) -> Entity<Self> {
         let program = cx.new(|cx| {
-            InputField::new(window, cx, "ENV=Zed ~/bin/program --option")
+            InputField::new(window, cx, ui::t("Executable"))
                 .label(ui::t("Program"))
                 .tab_stop(true)
                 .tab_index(1)
         });
 
         let cwd = cx.new(|cx| {
-            InputField::new(window, cx, "Ex: $ZED_WORKTREE_ROOT")
+            InputField::new(window, cx, ui::t("Project root"))
                 .label(ui::t("Working Directory"))
                 .tab_stop(true)
                 .tab_index(2)
@@ -1724,25 +1736,48 @@ impl PickerDelegate for DebugDelegate {
             .child({
                 let action = menu::SecondaryConfirm.boxed_clone();
                 if self.matches.is_empty() {
-                    Button::new("edit-debug-json", ui::t("Edit debug.json")).on_click(cx.listener(
-                        |_picker, _, window, cx| {
-                            window.dispatch_action(
-                                zed_actions::OpenProjectDebugTasks.boxed_clone(),
-                                cx,
-                            );
-                            cx.emit(DismissEvent);
-                        },
-                    ))
+                    let workspace = self
+                        .debug_panel
+                        .upgrade()
+                        .and_then(|panel| panel.read(cx).java_configuration_workspace(cx));
+                    let label = if workspace.is_some() {
+                        ui::t("Edit Configurations…")
+                    } else {
+                        ui::t("New Configuration…")
+                    };
+                    div()
+                        .debug_selector(|| "debug-new-configuration".into())
+                        .child(
+                            Button::new("debug-new-configuration", label)
+                                .start_icon(Icon::new(IconName::Settings).size(IconSize::Small))
+                                .tab_index(0_isize)
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    if let Some(workspace) = workspace.clone() {
+                                        cx.emit(DismissEvent);
+                                        crate::run_toolbar::edit_application_after_dismiss(
+                                            workspace, window, cx,
+                                        );
+                                    } else {
+                                        window.dispatch_action(ActivateLaunchTab.boxed_clone(), cx);
+                                    }
+                                })),
+                        )
                 } else {
-                    Button::new("edit-debug-task", ui::t("Edit Configuration…"))
-                        .key_binding(KeyBinding::for_action(&*action, cx))
-                        .on_click(move |_, window, cx| {
-                            window.dispatch_action(action.boxed_clone(), cx)
-                        })
+                    div().child(
+                        Button::new("edit-debug-task", ui::t("Edit Configuration…"))
+                            .key_binding(KeyBinding::for_action(&*action, cx))
+                            .on_click(move |_, window, cx| {
+                                window.dispatch_action(action.boxed_clone(), cx)
+                            }),
+                    )
                 }
             })
             .map(|this| {
-                if (current_modifiers.alt || self.matches.is_empty()) && !self.prompt.is_empty() {
+                if self.matches.is_empty() && self.prompt.is_empty() {
+                    this
+                } else if (current_modifiers.alt || self.matches.is_empty())
+                    && !self.prompt.is_empty()
+                {
                     let action = picker::ConfirmInput { secondary: false }.boxed_clone();
                     this.child({
                         Button::new("launch-custom", ui::t("Launch Custom"))
@@ -1761,7 +1796,7 @@ impl PickerDelegate for DebugDelegate {
                         let run_entry_label = if is_recent_selected {
                             ui::t("Rerun")
                         } else {
-                            ui::t("Spawn")
+                            ui::t("Debug")
                         };
 
                         Button::new("spawn", run_entry_label)

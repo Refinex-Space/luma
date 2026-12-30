@@ -915,6 +915,8 @@ StashStaged	储藏已暂存的更改
 StashTracked	储藏已跟踪文件的更改
 StepBack	单步后退
 StepInto	单步进入
+SmartStepInto	智能单步进入
+ShowExecutionPoint	显示执行点
 StepOut	单步跳出
 StepOver	单步跳过
 Stop	停止
@@ -1288,6 +1290,8 @@ IntroduceVariable	引入变量
 Move	移动
 NewElement	新建
 ShowRun	显示运行工具窗口
+RestartSelectedRun	重新运行所选实例
+StopSelectedRun	停止所选实例
 ToggleProblems	切换问题工具窗口
 RefactorThis	重构此处
 ApplySettings	应用设置

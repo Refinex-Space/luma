@@ -31,6 +31,8 @@ mod new_process_modal;
 #[cfg(test)]
 mod persistence;
 #[cfg(test)]
+mod smart_step;
+#[cfg(test)]
 mod stack_frame_list;
 #[cfg(test)]
 mod variable_list;

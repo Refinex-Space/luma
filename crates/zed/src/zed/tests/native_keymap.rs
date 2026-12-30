@@ -268,6 +268,8 @@ fn native_keymap_docks_and_completion_keep_keyboard_control(cx: &mut TestAppCont
             for (key, action) in [
                 ("f9", "debugger::Continue"),
                 ("f7", "debugger::StepInto"),
+                ("shift-f7", "debugger::SmartStepInto"),
+                ("alt-f10", "debugger::ShowExecutionPoint"),
                 ("f8", "debugger::StepOver"),
                 ("shift-f8", "debugger::StepOut"),
             ] {
@@ -283,6 +285,27 @@ fn native_keymap_docks_and_completion_keep_keyboard_control(cx: &mut TestAppCont
                     "{platform} {key}: {actual:?}"
                 );
             }
+            let (rerun, stop) = if platform == "macos" {
+                ("cmd-r", "cmd-f2")
+            } else {
+                ("ctrl-f5", "ctrl-f2")
+            };
+            let run = "Workspace debugger_session > Dock > RunPanel";
+            for (key, action) in [
+                (rerun, "terminal_panel::RestartSelectedRun"),
+                (stop, "terminal_panel::StopSelectedRun"),
+            ] {
+                assert_eq!(
+                    commands(&keymap, key, run, cx).first().map(String::as_str),
+                    Some(action),
+                    "{platform} {key}"
+                );
+            }
+            assert!(
+                !commands(&keymap, "shift-f7", FULL_EDITOR, cx)
+                    .iter()
+                    .any(|name| name == "debugger::SmartStepInto")
+            );
             let protected = if platform == "macos" {
                 ["ctrl-d", "ctrl-r", "cmd-f2", "ctrl-alt-d"]
             } else {
