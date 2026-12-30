@@ -8,10 +8,11 @@ description: "Configure Java language support in Luma, including language server
 [Java 开发操作手册（中文）](./java-guide.zh-CN.md)按使用场景列出 20 项功能的入口、操作步骤和排查方法。
 
 Press {#kb search::FindAction} to find an action by name in the current editor.
+After [importing the project](#java-project-import), you can [run a main class](#run-a-java-application) directly from its source file.
 
 Luma uses these components for Java.
 
-- Zed Java: [zed-extensions/java](https://github.com/zed-extensions/java)
+- [Java language extension](https://github.com/zed-extensions/java)
 - Tree-sitter: [tree-sitter/tree-sitter-java](https://github.com/tree-sitter/tree-sitter-java)
 - Language Server: [eclipse-jdtls/eclipse.jdt.ls](https://github.com/eclipse-jdtls/eclipse.jdt.ls)
 
@@ -1195,6 +1196,36 @@ make sure it honors `JAVA_HOME`. See [Configure Lombok](#java-annotation-process
 for agent and compiler settings. Set `lombok_support` to `false` in user
 settings to disable the extension's automatic agent support.
 
+## Run a Java application {#run-a-java-application}
+
+Open a trusted local project, wait for the Java import, and save your source.
+Running an application can execute project code, build plugins and processors.
+
+1. Open the Java file containing the main method. Use {#action java::RunMain}
+   to run that file, even when a different configuration is selected. If the
+   file has several entry points, choose a module and main class.
+2. To keep a reusable configuration, choose **Run → Java Application…**.
+   Enter a name and select the module, **Run JDK** and main class. Leave the
+   JDK on **Use project settings** to follow your local run, module or project
+   binding. Selecting a release saves the major version. If several JDKs
+   match, set the configuration's local JDK in **Project Structure**.
+3. Enter VM options and program arguments separately. For instance,
+   `-Xmx512m` is a VM option. The program arguments `--name "Order service" ""`
+   pass three arguments, including a final empty string. The JVM receives
+   the values directly. A wildcard such as `*` stays literal.
+4. Leave the working directory empty to use the module directory. Relative
+   paths start at the project root. Use **Add variable** for non-sensitive
+   values only. Saved configurations are project files.
+5. Click **Save**. Press {#kb debugger::RunSelectedConfiguration} to run the
+   selection. Use {#kb debugger::StopActiveExecution} to stop a running task.
+   Choose **Current File** in the run toolbar to follow the active editor again.
+
+Luma verifies the main class and builds its module before launching the JVM.
+If the build fails, check the project diagnostics. When the same class occurs
+in multiple modules, check the selected module and its production output.
+If discovery is incomplete, open the main class and refresh.
+A regular application run works without installing Java debug tools.
+
 ## Debugging
 
 Use **Java (JDT)** in a trusted, local, unshared workspace. Launching an
@@ -1207,6 +1238,9 @@ application or test can execute project code, build plugins, and processors.
    build files, or classpath, wait for import to finish and refresh **Java Tests**.
 3. Save your changes. Set a breakpoint in the gutter and run `java::DebugMain`.
    Select the module and main class if Luma finds several entry points.
+   Press {#kb debugger::DebugSelectedConfiguration} to debug the configuration
+   selected in the run toolbar. Enable **Stop on entry when debugging** in
+   the configuration if you want to pause before the first breakpoint.
 
 Use the debugger panel to inspect threads, stack frames, variables, and
 watches. Edit a breakpoint to add a condition. Choose exception filters in
@@ -1256,81 +1290,20 @@ saved Java test you can also use `java::RunJavaTests` or `java::DebugJavaTests`.
 
 ### Reuse Java configurations
 
-Save a selection from **Java Tests** or add entries to `.zed/debug.json`.
-Use the project name shown by JDT. A module directory can have a different
-name. Choose the saved configuration from the debugger to start it again.
+Open **Run → Java Application…** or choose **Edit Configurations…** from
+the run selector. Select a configuration to edit it. To try other options
+without changing the original, choose **Duplicate Configuration** and give
+the copy a unique name.
 
-```jsonc
-[
-  {
-    "adapter": "Java (JDT)",
-    "label": "Orders application",
-    "request": "launch",
-    "projectName": "orders-app",
-    "mainClass": "com.example.OrdersApplication",
-    "stopOnEntry": true,
-    "vmArgs": ["-Xmx512m"],
-    "args": ["--server.port=8081"],
-  },
-  {
-    "adapter": "Java (JDT)",
-    "label": "Orders test",
-    "request": "launch",
-    "projectName": "orders-app",
-    "test": {
-      "scope": "method",
-      "names": ["com.example.OrdersTest#createsOrder"],
-      "integration": false,
-    },
-  },
-  {
-    "adapter": "Java (JDT)",
-    "label": "Attach to orders",
-    "request": "attach",
-    "projectName": "orders-app",
-    "hostName": "127.0.0.1",
-    "port": 5005,
-  },
-]
-```
+A selected project configuration survives switching editor tabs and reopening
+the saved workspace. Luma checks the original folder and definition before
+launching. Reselect the configuration if another tool renamed or replaced it.
+Variables that depend on the editor resolve against the current file and
+selection at launch.
 
-For an application, `cwd` defaults to the module directory. A relative `cwd`
-starts at the worktree root. Use `env` for non-sensitive application settings.
-Keep credentials out of saved configurations. Set the run JDK by configuration
-label in JDK Manager, or use the module or project SDK. The Maven runner and
-JDT LS each use their own JDK settings. Luma resolves classpaths at launch.
-
-### Java extension configurations
-
-Existing configurations with `"adapter": "Java"` use the extension's
-[Java Debug fork](https://github.com/zed-industries/java-debug).
-
-To get started with Java, click the `edit debug.json` button in the Debug menu, and replace the contents of the file with the following:
-
-```jsonc
-[
-  {
-    "adapter": "Java",
-    "request": "launch",
-    "label": "Launch Debugger",
-    // if your project has multiple entry points, specify the one to use:
-    // "mainClass": "com.myorganization.myproject.MyMainClass",
-    //
-    // this effectively sets a breakpoint at your program entry:
-    "stopOnEntry": true,
-    // the working directory for the debug process
-    "cwd": "$ZED_WORKTREE_ROOT",
-  },
-]
-```
-
-You should then be able to start a new Debug Session with the "Launch Debugger" scenario from the debug menu.
-
-## Launch Scripts (aka Tasks) in Windows
-
-This extension provides tasks for running your application and tests from within Zed via little play buttons next to tests/entry points. However, due to current limitations of Zed's extension interface, we can not provide scripts that will work across Maven and Gradle on both Windows and Unix-compatible systems, so out of the box the launch scripts only work on Mac and Linux.
-
-There is a fairly straightforward fix that you can apply to make it work on Windows by supplying your own task scripts. Please see [this Issue](https://github.com/zed-extensions/java/issues/94) for information on how to do that and read the [Tasks section in Zed's documentation](https://zed.dev/docs/tasks) for more information.
+For a test or a local attachment, use **Save Configuration…** in **Java Tests**.
+Select that configuration in the debugger to use it again. Keep credentials
+out of saved configurations.
 
 ## Advanced Configuration/JDTLS initialization Options
 
@@ -1341,7 +1314,7 @@ JDTLS provides many configuration options that can be passed via the `initialize
   "lsp": {
     "jdtls": {
       "initialization_options": {
-        // use this if your zed project root folder is not the same as the java project root:
+        // use this if your workspace folder is not the same as the java project root:
         "workspaceFolders": ["file:///home/snjeza/Project"],
         "settings": {
           "java": {
@@ -1411,5 +1384,5 @@ JDTLS provides many configuration options that can be passed via the `initialize
 
 ## See also
 
-[Zed Java Repo](https://github.com/zed-extensions/java)
+[Java extension repository](https://github.com/zed-extensions/java)
 [Eclipse JDTLS Repo](https://github.com/eclipse-jdtls/eclipse.jdt.ls)

@@ -43,7 +43,7 @@ description: "按操作目标查找 Luma 的 20 项 Java 功能，涵盖项目�
 | [06 连接 Spring、找 Bean](#spring)         | 搜「选择 Spring 语言服务器」，随后在 Java 里右键 → Spring Bean | {#action spring::ShowSpringBeans}                         |
 | [07 追踪依赖版本和引入路径](#dependencies) | Maven 面板 → 依赖分析器                                        | {#action Maven::OpenDependencyAnalyzer}                   |
 | [08 预览和撤销重构](#refactoring)          | Java 右键 → Java 重构                                          | {#action java::Refactor}                                  |
-| [09 调试和运行测试](#debug-tests)          | 搜「调试 Java 主类」或「打开 Java 测试」                       | {#action java::DebugMain} / {#action java::ShowJavaTests} |
+| [09 运行应用、调试和测试](#debug-tests)    | 运行 → Java 应用程序，或搜「打开 Java 测试」                   | {#action java::EditApplication} / {#action java::ShowJavaTests} |
 | [10 管理 Spring Boot 服务](#dashboard)     | 搜「打开 Spring Boot 工作台」                                  | {#action spring::ShowBootDashboard}                       |
 | [11 看 Bean 依赖图](#bean-graph)           | Java 右键 → Spring Bean 依赖图                                 | {#action spring::ShowSpringBeanGraph}                     |
 | [12 按 URL 找 Controller](#endpoints)      | Java 右键 → REST 端点浏览器                                    | {#action spring::ShowSpringEndpoints}                     |
@@ -203,13 +203,26 @@ description: "按操作目标查找 Luma 的 20 项 Java 功能，涵盖项目�
 3. 确认后点 **应用并保存**，再运行受影响模块的测试。发现范围不对时按 Escape 取消。预览后发生编辑、切换分支或关闭目标文件时，旧预览会失效。可用时点 **重新预览**，核对后再次确认。
 4. 如果刚刚保存的重构需要撤回，执行 {#action java::UndoRefactoring}，检查反向差异后点 **撤销并保存**。此操作针对本次项目会话里最近一次成功的重构，后续编辑可能让它失效。
 
-### 09 在断点处调试，运行单个测试 {#debug-tests}
+### 09 运行应用、调试和测试 {#debug-tests}
 
-**入口** 打开 Java 源文件，执行 {#action java::InstallJavaDebugTools}。首次安装时确认下载。安装后执行 {#action editor::RestartLanguageServer}，等 JDT LS 重新导入。
+**从源码运行**
+
+打开可信的本地项目，等 Java 导入完成。保存主类文件，执行 {#action java::RunMain}。文件有多个入口时，选择要启动的模块和主类。普通运行无需安装调试组件。
+
+**保存运行配置**
+
+1. 选择 **运行 → Java 应用程序…**，或用 {#action java::EditApplication}。填入容易区分的名称，核对模块和主类。不同模块下的同名类可能使用不同的 JDK 和依赖。
+2. **运行 JDK** 默认跟随项目设置。可以明确选择已安装的 JDK 版本。项目中只保存主版本号。同一版本有多个安装位置时，在项目结构中指定这条配置使用的本地 JDK。
+3. 把 `-Xmx512m` 填入 **虚拟机选项**。把 `--name "Order service" ""` 填入 **程序参数**，程序会收到三个参数，最后一个是空字符串。工作目录留空时使用模块目录，相对路径从项目根目录算起。配置保存在项目中，环境变量只填非敏感值。
+4. 点 **保存**，按 {#kb debugger::RunSelectedConfiguration} 启动，按 {#kb debugger::StopActiveExecution} 停止。启动前会构建所选模块，构建失败时先处理项目诊断。切换文件或重开工作区后可以继续使用这条配置。要跟随编辑器，在工具栏中选 **当前文件**。
+
+**安装调试和测试组件**
+
+打开 Java 源文件，执行 {#action java::InstallJavaDebugTools}。首次安装时确认下载。安装后执行 {#action editor::RestartLanguageServer}，等 JDT LS 重新导入。
 
 **调试主类**
 
-1. 保存代码，点击 `OrderService.submit` 方法体左侧的行号边栏设置断点。执行 **调试 Java 主类**，按提示选模块和主类。
+1. 保存代码，点击 `OrderService.submit` 方法体左侧的行号边栏设置断点。执行 **调试 Java 主类**，或按 {#kb debugger::DebugSelectedConfiguration} 调试已选配置。如果要在第一个断点之前暂停，勾选配置中的 **调试时在入口处暂停**。
 2. 触发一次会执行该方法的操作。命中断点后，在调试面板选择线程和栈帧，查看局部变量、监视表达式和调用栈。调试控制台中的表达式可能调用方法并改变程序状态。
 3. 修改并保存后，可对 Luma 启动的应用尝试 {#action java::HotCodeReplace}。JVM 拒绝热替换时重新启动应用。
 
@@ -221,7 +234,7 @@ description: "按操作目标查找 Luma 的 20 项 Java 功能，涵盖项目�
 2. 选 `OrderServiceTest` 下的一个方法，选 Surefire 运行单元测试，或选 Failsafe 运行集成测试。点 **运行** 或 **调试**。在已保存的测试文件中也可执行 {#action java::RunJavaTests} 或 {#action java::DebugJavaTests}。
 3. 到 **结果** 打开失败位置，修复后点 **重跑失败测试**。没有测试结果时，先检查 **Maven 控制台** 是否在编译阶段失败。
 
-经常运行同一组测试时，点 **保存到 debug.json**，下次从调试器选择已保存的配置。测试调试需要一个可验证的挂起测试进程，目前适用于 macOS 和 Linux。Gradle 测试请从[任务列表](#gradle)运行。
+经常运行同一组测试时，点 **保存配置…**，下次从调试器选择已保存的配置。测试调试需要一个可验证的挂起测试进程，目前适用于 macOS 和 Linux。Gradle 测试请从[任务列表](#gradle)运行。
 
 ## 运行和排查 Spring 服务 {#spring-workflows}
 
