@@ -388,6 +388,56 @@ fn identifier(name: &str) -> bool {
         && characters.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$'))
 }
 
+impl TestCase {
+    pub(crate) fn method(&self) -> Option<&str> {
+        reported_method(&self.name)
+    }
+}
+
+// Surefire 2.x escapes parentheses as braces when a report suffix is used.
+// Keep the complete reporting name for display and invocation matching. Only
+// a well-formed suffix can contribute a method-level selection.
+fn reported_method(name: &str) -> Option<&str> {
+    let (method, mut suffix) = name.split_at(name.find(['(', '{', '[']).unwrap_or(name.len()));
+    if !identifier(method) {
+        return None;
+    }
+    if let Some(close) = match suffix.as_bytes().first() {
+        Some(b'(') => Some(')'),
+        Some(b'{') => Some('}'),
+        _ => None,
+    } {
+        let (types, rest) = suffix.get(1..)?.split_once(close)?;
+        if !types.is_empty()
+            && !types.split(',').all(|kind| {
+                let base = kind.trim().trim_end_matches("[]");
+                base.split('.').all(identifier)
+            })
+        {
+            return None;
+        }
+        suffix = rest;
+    }
+    if !suffix.is_empty() {
+        let display = suffix.strip_prefix('[')?.strip_suffix(']')?;
+        if display.is_empty() || display.chars().any(char::is_control) {
+            return None;
+        }
+        let mut depth = 0usize;
+        for character in display.chars() {
+            match character {
+                '[' => depth += 1,
+                ']' => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+    }
+    Some(method)
+}
+
 fn selector_parts(value: &str) -> (&str, Option<&str>) {
     value
         .split_once('#')
@@ -989,12 +1039,12 @@ impl<'a> Selection<'a> {
     }
 
     fn record(&mut self, class: &str, name: &str) -> Result<()> {
-        // A provider may report separate invocations as method[0] or method(Type)[1].
-        let method = name.split(['(', '[']).next().context("Missing test name")?;
-        let selector = format!("{class}#{method}");
-        if self.requested.contains(selector.as_str()) {
-            self.missing.remove(selector.as_str());
-            return Ok(());
+        if let Some(method) = reported_method(name) {
+            let selector = format!("{class}#{method}");
+            if self.requested.contains(selector.as_str()) {
+                self.missing.remove(selector.as_str());
+                return Ok(());
+            }
         }
         let mut enclosing = class;
         loop {
@@ -1452,6 +1502,42 @@ mod tests {
     const XML: &str = r#"<testsuite name="sample.AppTest(run)">
         <testcase classname="sample.AppTest(run)" name="check" time="0.1"/>
     </testsuite>"#;
+
+    #[test]
+    fn parameterized_method_preserves_the_surefire_suffix_and_rejects_lookalikes() -> Result<()> {
+        let selectors = vec!["sample.AppTest#check".into()];
+        for name in [
+            "check{int}[2]",
+            "check{java.lang.String, int[]}[1]",
+            "check(int)[3]",
+            "check[1]",
+            "check",
+        ] {
+            let mut selection = Selection::new(&selectors);
+            let cases = parse_cases(&XML.replace("check", name), "run", &mut selection)?;
+            assert!(selection.missing.is_empty());
+            assert_eq!(cases.first().context("reported invocation")?.name, name);
+        }
+        for invalid in [
+            "checkMore{int}[1]",
+            "check{int}[1]suffix",
+            "check{int",
+            "check{int}#other",
+            "check[1],all",
+            "check()extra",
+        ] {
+            assert!(
+                parse_cases(
+                    &XML.replace("check", invalid),
+                    "run",
+                    &mut Selection::new(&selectors)
+                )
+                .is_err(),
+                "{invalid}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn unexpected_entities_classes_methods_and_malformed_reports_are_rejected() {

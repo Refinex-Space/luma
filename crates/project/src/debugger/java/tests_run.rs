@@ -222,9 +222,9 @@ impl Project {
 
 fn passed_method(case: &TestCase, selector: &str) -> bool {
     case.status == TestStatus::Passed
-        && selector.split_once('#').is_some_and(|(class, method)| {
-            case.class == class && case.name.split(['(', '[']).next() == Some(method)
-        })
+        && selector
+            .split_once('#')
+            .is_some_and(|(class, method)| case.class == class && case.method() == Some(method))
 }
 
 pub(super) struct TestFork {
@@ -506,7 +506,7 @@ fn map_results(
     for case in cases {
         let source = methods.get(&case.class);
         let method = source.and_then(|(_, methods)| {
-            let name = case.name.split(['(', '[']).next()?;
+            let name = case.method()?;
             methods.iter().find(|method| method.name == name)
         });
         if matches!(case.status, TestStatus::Failed | TestStatus::Error) {
@@ -598,6 +598,10 @@ mod tests {
         assert!(passed_method(&case, "shop.OrderTest#total"));
         assert!(!passed_method(&case, "other.OrderTest#total"));
         assert!(!passed_method(&case, "shop.OrderTest#totalPrice"));
+        case.name = "total{int}[2]".into();
+        assert!(passed_method(&case, "shop.OrderTest#total"));
+        case.name = "total[1]extra".into();
+        assert!(!passed_method(&case, "shop.OrderTest#total"));
         case.status = TestStatus::Skipped;
         assert!(!passed_method(&case, "shop.OrderTest#total"));
     }
@@ -632,6 +636,19 @@ mod tests {
         let (locations, failed) = map_results(&cases, &methods, false);
         assert_eq!(locations, vec![Some((class.path, 12))]);
         assert_eq!(failed.expect("selector").names, ["p.ServiceTest#test"]);
+        cases.first_mut().expect("test").name = "test{int}[2]".into();
+        let (locations, failed) = map_results(&cases, &methods, false);
+        assert_eq!(
+            locations
+                .first()
+                .and_then(|location| location.as_ref())
+                .map(|(_, line)| *line),
+            Some(12)
+        );
+        assert_eq!(
+            failed.expect("method fallback").names,
+            ["p.ServiceTest#test"]
+        );
         cases.first_mut().expect("test").name = "test*".into();
         assert!(map_results(&cases, &methods, false).1.is_none());
     }
