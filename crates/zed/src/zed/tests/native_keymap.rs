@@ -1,5 +1,5 @@
 use super::*;
-use pretty_assertions::assert_eq;
+use pretty_assertions::{assert_eq, assert_ne};
 
 actions!(test_only, [ActionA, ActionB]);
 
@@ -53,6 +53,54 @@ fn commands(keymap: &gpui::Keymap, key: &str, context: &str, cx: &App) -> Vec<St
 }
 
 const FULL_EDITOR: &str = "Workspace > Pane > Editor mode=full";
+
+#[gpui::test]
+fn native_keymap_git_timeline_keeps_text_input_separate_from_commit_actions(
+    cx: &mut TestAppContext,
+) {
+    let _app = init_keymap_test(cx);
+    cx.update(|cx| {
+        let list = "Workspace > GitLogPanel GitTimeline";
+        let search =
+            "Workspace > GitLogPanel GitTimeline > GitTimelineSearch > Editor mode=single_line";
+        for platform in ["macos", "windows", "linux"] {
+            let keymap = platform_keymap(platform, cx);
+            let modifier = if platform == "macos" { "cmd" } else { "ctrl" };
+            for (key, action) in [
+                ("d", "git_graph::OpenCommitView"),
+                ("c", "git_graph::CopyCommitSha"),
+                ("f", "git_graph::FocusSearch"),
+            ] {
+                let key = format!("{modifier}-{key}");
+                let first = |context| commands(&keymap, &key, context, cx).into_iter().next();
+                assert_eq!(first(list).as_deref(), Some(action), "{platform} {key}");
+                for context in [search, FULL_EDITOR] {
+                    assert_ne!(
+                        first(context).as_deref(),
+                        Some(action),
+                        "{platform} {context} {key}"
+                    );
+                }
+            }
+            for (key, action) in [
+                ("enter", "menu::Confirm"),
+                ("escape", "menu::Cancel"),
+                ("up", "menu::SelectPrevious"),
+                ("down", "menu::SelectNext"),
+                ("tab", "git_graph::FocusNextTabStop"),
+                ("shift-tab", "git_graph::FocusPreviousTabStop"),
+            ] {
+                assert_eq!(
+                    commands(&keymap, key, search, cx)
+                        .first()
+                        .map(String::as_str),
+                    Some(action),
+                    "{platform} {key}"
+                );
+            }
+        }
+    });
+}
 
 #[gpui::test]
 fn native_keymap_java_results_repeat_the_test_selection_only(cx: &mut TestAppContext) {

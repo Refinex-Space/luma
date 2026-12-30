@@ -80,7 +80,14 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
         "Expected isolated Git settings and storage"
     );
     ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
-    fixture(&root)?;
+    if env::var("LUMA_GIT_SCENE").as_deref() == Ok("timeline") {
+        let ledger = base.join("ledger");
+        fs::create_dir(&ledger)?;
+        timeline_fixture(&root)?;
+        timeline_fixture(&ledger)?;
+    } else {
+        fixture(&root)?;
+    }
     run_visual_tests(root, false)
 }
 
@@ -132,6 +139,42 @@ impl Warehouse {{
 }}
 "#
     )
+}
+
+fn timeline_fixture(root: &Path) -> Result<()> {
+    git(root, &["init", "--quiet", "--initial-branch=main"], &[])?;
+    let mut stream = Vec::new();
+    for index in 1..=367 {
+        let author = if index == 15 {
+            "Ada Lin"
+        } else if index % 2 == 0 {
+            "River"
+        } else {
+            "Mina"
+        };
+        let message = if index == 15 {
+            "修复批量预留的快照范围 [v2.0]".to_string()
+        } else {
+            format!("盘点第 {index} 批商品的可用数量")
+        };
+        let timestamp = 1783000000 + index * 900;
+        writeln!(
+            stream,
+            "commit refs/heads/main\nmark :{index}\ncommitter {author} <fixture@localhost.invalid> {timestamp} +0800\ndata {}\n{message}",
+            message.len()
+        )?;
+        if index > 1 {
+            writeln!(stream, "from :{}", index - 1)?;
+        }
+        let contents = inventory(10 + index, 5);
+        writeln!(
+            stream,
+            "M 100644 inline src/inventory.rs\ndata {}\n{contents}\n",
+            contents.len()
+        )?;
+    }
+    git(root, &["fast-import", "--quiet"], &stream)?;
+    git(root, &["read-tree", "-m", "-u", "HEAD"], &[])
 }
 
 fn fixture(root: &Path) -> Result<()> {
@@ -381,6 +424,24 @@ pub(super) fn preview(
     );
     let base = root.parent().context("Missing fixture directory")?;
     let only = env::var("LUMA_GIT_SCENE").unwrap_or_default();
+    if only == "timeline" {
+        cx.update(|cx| -> Result<()> {
+            cx.clear_key_bindings();
+            for asset in [
+                settings::DEFAULT_KEYMAP_PATH,
+                settings::SPECIFIC_OVERRIDES_KEYMAP_PATH,
+            ] {
+                let mut bindings =
+                    settings::KeymapFile::load_asset_allow_partial_failure(asset, cx)?;
+                for binding in &mut bindings {
+                    binding.set_meta(settings::KeybindSource::Default.meta());
+                }
+                cx.bind_keys(bindings);
+            }
+            Ok(())
+        })?;
+        return run_workspace(root, output, Scenario::Timeline, app_state, cx);
+    }
     ensure!(
         matches!(only.as_str(), "" | "review" | "merge" | "checks")
             || (only == "history" && !compact),
@@ -418,6 +479,7 @@ enum Scenario {
     Clean,
     Merge,
     History,
+    Timeline,
 }
 
 fn branch_fixture(root: &Path, conflict: bool) -> Result<()> {
@@ -545,7 +607,7 @@ fn run_workspace(
                     Scenario::Merge => repo
                         .cached_status()
                         .any(|entry| entry.status.is_conflicted()),
-                    Scenario::History => {
+                    Scenario::History | Scenario::Timeline => {
                         repo.head_commit.is_some() && repo.status_summary().count == 0
                     }
                 }
@@ -622,6 +684,7 @@ fn run_workspace(
                         == match scenario {
                             Scenario::Review | Scenario::Clean => 13,
                             Scenario::History => 4,
+                            Scenario::Timeline => 367,
                             Scenario::Merge => 5,
                         }
                 })
@@ -633,6 +696,23 @@ fn run_workspace(
                 if env::var("LUMA_GIT_SCENE").as_deref() != Ok("checks") {
                     probe.exercise(cx)?;
                 }
+                if env::var("LUMA_GIT_SCENE").as_deref() == Ok("checks") {
+                    let before = cx.read(|cx| panel.read(cx).total_staged_count());
+                    git(root, &["mv", "src/lib.rs", "src/warehouse.rs"], &[])?;
+                    wait_for(cx, 10, "the staged rename", |cx| {
+                        Ok((panel.read(cx).total_staged_count() > before).then_some(()))
+                    })?;
+                }
+                let versions = || -> Result<_> {
+                    let index = Command::new("/usr/bin/git")
+                        .current_dir(root)
+                        .args(["ls-files", "--stage", "-z"])
+                        .stdin(Stdio::null())
+                        .output()?;
+                    ensure!(index.status.success());
+                    Ok((index.stdout, fs::read(root.join("src/inventory.rs"))?))
+                };
+                let before = versions()?;
                 let staged = cx.read(|cx| panel.read(cx).total_staged_count());
                 ensure!(staged > 0, "Expected a partially staged checkout");
                 cx.update(|cx| panel.update(cx, |panel, cx| panel.run_commit_checks(cx)));
@@ -653,6 +733,10 @@ fn run_workspace(
                         None => Ok(None),
                     }
                 })?;
+                ensure!(
+                    versions()? == before,
+                    "Commit checks changed the index or working file"
+                );
                 probe.capture("10-commit-checks", cx)?;
                 if env::var("LUMA_GIT_SCENE").as_deref() == Ok("checks") {
                     let owner = cx.read(|cx| probe.workspace.read(cx).project().clone());
@@ -720,6 +804,7 @@ fn run_workspace(
             }
             Scenario::Merge => probe.merge(cx),
             Scenario::History => probe.history(root, cx),
+            Scenario::Timeline => probe.timeline(root, cx),
         }
     })();
     if result.is_err() {
@@ -798,6 +883,186 @@ impl Probe<'_> {
             self.click(1486., 87., cx);
             self.capture("12c-merge-base", cx)?;
         }
+        Ok(())
+    }
+
+    fn timeline(&self, root: &Path, cx: &mut VisualTestAppContext) -> Result<()> {
+        use git_ui::timeline_preview;
+        let base = root.parent().context("Sample directory")?;
+        ensure!(
+            base.file_name()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.starts_with("luma-git-"))
+                && base.canonicalize()? == base
+                && paths::home_dir() == &base.join("home")
+        );
+        let ledger = base.join("ledger");
+        let project = cx.read(|cx| self.workspace.read(cx).project().clone());
+        let project = add_visual_worktree(project, &ledger, cx)?;
+        let (store, tree) = wait_for(cx, 10, "ledger metadata", |cx| {
+            let project = project.read(cx);
+            Ok(project
+                .find_project_path(ledger.join("src/inventory.rs"), cx)
+                .map(|file| (project.worktree_store(), file.worktree_id)))
+        })?;
+        cx.update(|cx| -> Result<()> {
+            TrustedWorktrees::try_get_global(cx)
+                .context("Trust store")?
+                .update(cx, |trust, cx| {
+                    trust.trust(
+                        &store,
+                        [PathTrust::Worktree(tree)].into_iter().collect(),
+                        cx,
+                    );
+                });
+            Ok(())
+        })?;
+        wait_for(cx, 12, "both local Git roots", |cx| {
+            let roots = project.read(cx).repositories(cx);
+            Ok((roots.len() == 2
+                && roots
+                    .values()
+                    .all(|repo| repo.read(cx).head_commit.is_some()))
+            .then_some(()))
+        })?;
+        self.handle
+            .update(cx, |_, window, cx| {
+                timeline_preview::open(&self.workspace, window, cx)
+            })?
+            .context("Git timeline")?;
+        let check =
+            |rows: usize, failed: usize, more: bool, cx: &mut VisualTestAppContext| -> Result<_> {
+                wait_for(cx, 10, &format!("{rows} rows, {failed} failures"), |cx| {
+                    Ok(
+                        timeline_preview::results(self.workspace.read(cx), cx).filter(|state| {
+                            state.count == rows
+                                && state.failed.len() == failed
+                                && state.more == more
+                        }),
+                    )
+                })
+            };
+        check(300, 0, true, cx)?;
+        self.capture("01-first", cx)?;
+        cx.update(|cx| timeline_preview::older(&self.workspace, cx))
+            .context("Next page")?;
+        check(600, 0, true, cx)?;
+        self.capture("02-older", cx)?;
+        cx.simulate_input(self.handle.into(), "Ada [V2.0] 快照");
+        let results = check(2, 0, false, cx)?;
+        ensure!(results.selected.as_deref() == Some("inventory"));
+        self.capture("03-deep", cx)?;
+        cx.simulate_keystrokes(self.handle.into(), "down");
+        ensure!(check(2, 0, false, cx)?.selected.as_deref() == Some("ledger"));
+        self.capture("04-selection", cx)?;
+        cx.simulate_keystrokes(self.handle.into(), "up escape");
+        check(300, 0, true, cx)?;
+        cx.simulate_input(self.handle.into(), "NoSuchCommit-4789");
+        check(0, 0, false, cx)?;
+        self.capture("05-empty", cx)?;
+        cx.simulate_keystrokes(self.handle.into(), "escape");
+        check(300, 0, true, cx)?;
+        cx.simulate_input(self.handle.into(), "快照");
+        check(2, 0, false, cx)?;
+        // Exercise a real Git read failure only in the throwaway second repository.
+        let objects = ledger.join(".git/objects");
+        let parked = base.join("objects-unavailable");
+        ensure!(objects.canonicalize()? == objects && objects.is_dir() && !parked.exists());
+        fs::rename(&objects, &parked)?;
+        let result = (|| -> Result<()> {
+            cx.update(|cx| timeline_preview::refresh(&self.workspace, cx))
+                .context("Refresh")?;
+            let results = check(1, 1, false, cx)?;
+            ensure!(
+                results.selected.as_deref() == Some("inventory")
+                    && results.failed.first().is_some_and(|name| name == "ledger")
+            );
+            self.capture("06-partial", cx)
+        })();
+        fs::rename(&parked, &objects)?;
+        result?;
+        cx.update(|cx| timeline_preview::refresh(&self.workspace, cx))
+            .context("Retry")?;
+        check(2, 0, false, cx)?;
+        self.capture("07-restored", cx)?;
+        // An externally created commit must invalidate the finished index even
+        // if the filter and focus have not changed.
+        git(
+            &ledger,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@localhost.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "同步月末库存快照",
+            ],
+            &[],
+        )?;
+        check(3, 0, false, cx)?;
+        self.capture("07a-refreshed", cx)?;
+        // A tag can be the only ref reaching a commit. Neither of these
+        // external operations changes the current branch, HEAD or index.
+        let message = "仅由标签保留的库存快照";
+        let stream = format!(
+            "commit refs/tags/stock-only\ncommitter Fixture <fixture@localhost.invalid> 1783500000 +0800\ndata {}\n{message}\n\n",
+            message.len()
+        );
+        git(&ledger, &["fast-import", "--quiet"], stream.as_bytes())?;
+        check(4, 0, false, cx)?;
+        self.capture("07b-tag-only", cx)?;
+        git(&ledger, &["tag", "-d", "stock-only"], &[])?;
+        check(3, 0, false, cx)?;
+        self.capture("07c-tag-removed", cx)?;
+        cx.simulate_keystrokes(self.handle.into(), "escape");
+        check(300, 0, true, cx)?;
+        cx.simulate_input(self.handle.into(), "ledger ada 快照");
+        ensure!(check(1, 0, false, cx)?.selected.as_deref() == Some("ledger"));
+        self.capture("08-root", cx)?;
+        let focused = |cx: &mut VisualTestAppContext| {
+            self.handle.update(cx, |_, window, cx| {
+                timeline_preview::search_focused(self.workspace.read(cx), window, cx)
+            })
+        };
+        ensure!(focused(cx)?, "The search field lost focus");
+        cx.simulate_keystrokes(self.handle.into(), "tab");
+        ensure!(!focused(cx)?, "Tab did not enter the commit list");
+        cx.simulate_keystrokes(self.handle.into(), "cmd-f");
+        ensure!(focused(cx)?, "Find did not return to the filter");
+        if self.compact {
+            cx.simulate_keystrokes(self.handle.into(), "enter");
+        } else {
+            cx.simulate_keystrokes(self.handle.into(), "shift-tab");
+            ensure!(!focused(cx)?, "Shift-Tab did not enter the list");
+            cx.simulate_keystrokes(self.handle.into(), "cmd-d");
+        }
+        let correct = wait_for(cx, 10, "the selected change in the correct root", |cx| {
+            Ok(timeline_preview::selected_diff(self.workspace.read(cx), cx))
+        })?;
+        ensure!(correct, "Opened another owner for a shared object");
+        self.capture("09-diff", cx)?;
+        self.handle
+            .update(cx, |_, window, cx| {
+                timeline_preview::focus_search(&self.workspace, window, cx)
+            })?
+            .context("Filter")?;
+        cx.simulate_keystrokes(self.handle.into(), "cmd-enter");
+        let correct = wait_for(
+            cx,
+            12,
+            "the corresponding selection in the repository log",
+            |cx| {
+                Ok(timeline_preview::log_matches_diff(
+                    self.workspace.read(cx),
+                    cx,
+                ))
+            },
+        )?;
+        ensure!(correct, "The repository log selected a different commit");
+        self.capture("10-revealed", cx)?;
         Ok(())
     }
 
