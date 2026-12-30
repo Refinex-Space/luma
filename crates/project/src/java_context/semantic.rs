@@ -1776,25 +1776,37 @@ mod tests {
             Path::new(path!("/app/generated/OrderTest.java")),
             3
         ));
-        fixture.server.set_request_handler::<request::ExecuteCommand, _, _>(|params, _| async move {
-            let test = lsp::Uri::from_file_path(path!("/app/spec/OrderTest.java")).expect("test URI");
-            let result = match params.command.as_str() {
-                "vscode.java.resolveMainClass" => json!([]),
-                "vscode.java.test.findJavaProjects" => json!([{
-                    "projectName":"app", "fullName":"app", "testLevel":3, "testKind":0,
-                    "uri":lsp::Uri::from_file_path(path!("/app")).expect("app URI"), "jdtHandler":"=app"
-                }]),
-                "vscode.java.test.findTestPackagesAndTypes" | "vscode.java.test.findTestTypesAndMethods" => json!([{
-                    "projectName":"app", "fullName":"shop.OrderTest", "testLevel":5, "testKind":0,
-                    "uri":test, "range":span(1,6,15), "children":[{
-                        "projectName":"app", "fullName":"shop.OrderTest#direct", "testLevel":6, "testKind":0,
-                        "uri":test, "range":span(3,13,19)
-                    }]
-                }]),
-                "java.project.getClasspaths" => anyhow::bail!("ordinary debug reached classpath lookup"),
-                other => panic!("unexpected launch command {other}"),
-            };
-            Ok(Some(result))
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let requests = lookups.clone();
+        fixture.server.set_request_handler::<request::ExecuteCommand, _, _>(move |params, _| {
+            let requests = requests.clone();
+            async move {
+                let test = lsp::Uri::from_file_path(path!("/app/spec/OrderTest.java")).expect("test URI");
+                let result = match params.command.as_str() {
+                    "vscode.java.resolveMainClass" => json!([]),
+                    "vscode.java.test.findJavaProjects" => json!([{
+                        "projectName":"app", "fullName":"app", "testLevel":3, "testKind":0,
+                        "uri":lsp::Uri::from_file_path(path!("/app")).expect("app URI"), "jdtHandler":"=app"
+                    }]),
+                    "vscode.java.test.findTestPackagesAndTypes" | "vscode.java.test.findTestTypesAndMethods" => json!([{
+                        "projectName":"app", "fullName":"shop.OrderTest", "testLevel":5, "testKind":0,
+                        "uri":test, "range":span(1,6,15), "children":[{
+                            "projectName":"app", "fullName":"shop.OrderTest#direct", "testLevel":6, "testKind":0,
+                            "uri":test, "range":span(3,13,19)
+                        }]
+                    }]),
+                    "java.project.getClasspaths" => {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        anyhow::bail!("ordinary debug reached classpath lookup")
+                    }
+                    other => panic!("unexpected launch command {other}"),
+                };
+                Ok(Some(result))
+            }
         });
         let catalog = fixture
             .project
@@ -1881,10 +1893,15 @@ mod tests {
             "{mismatch}"
         );
         drop(debug("direct", true, cx));
+        assert_eq!(lookups.load(Ordering::SeqCst), 0);
         let plain = debug("direct", false, cx)
             .await
             .expect_err("unreviewed control");
-        assert!(plain.to_string().contains("getClasspaths"), "{plain}");
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            plain.to_string(),
+            i18n::t("Could not resolve the Java classpath. Refresh the project import.")
+        );
         let (store, worktree) = fixture.project.read_with(cx, |project, cx| {
             (
                 project.dap_store(),
