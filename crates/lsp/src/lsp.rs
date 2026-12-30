@@ -88,12 +88,21 @@ fn dispatch_io(handlers: &Mutex<HashMap<i32, IoHandler>>, kind: IoKind, message:
     // weak reference to observers that have not yet received this message.
     let snapshot = handlers
         .lock()
-        .values()
-        .map(Arc::downgrade)
+        .iter()
+        .map(|(&id, handler)| (id, Arc::downgrade(handler)))
         .collect::<Vec<_>>();
-    for target in snapshot {
+    for (id, target) in snapshot {
         if let Some(handler) = target.upgrade() {
-            handler.lock()(kind, message);
+            let mut callback = handler.lock();
+            // Another stream can unsubscribe while this one is queued.
+            // Release the registry again before invoking the observer.
+            let active = handlers
+                .lock()
+                .get(&id)
+                .is_some_and(|current| Arc::ptr_eq(current, &handler));
+            if active {
+                callback(kind, message);
+            }
         }
     }
 }
@@ -2359,6 +2368,46 @@ mod tests {
             })
             .expect("message");
         assert_eq!(observed.recv().await.expect("delivery"), "new handler");
+    }
+
+    #[test]
+    fn io_callback_unsubscribed_while_another_stream_waits_is_not_called_again() {
+        let table = Arc::new(Mutex::new(HashMap::default()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler: IoHandler = Arc::new(Mutex::new({
+            let calls = calls.clone();
+            move |_: IoKind, _: &str| {
+                calls.fetch_add(1, SeqCst);
+            }
+        }));
+        table.lock().insert(42, handler.clone());
+        let subscription = Subscription::Io {
+            id: 42,
+            io_handlers: Some(Arc::downgrade(&table)),
+        };
+        let mut running = handler.lock();
+        running(IoKind::StdOut, "first");
+        let owners = Arc::strong_count(&handler);
+        let waiting = std::thread::spawn({
+            let table = table.clone();
+            move || dispatch_io(&table, IoKind::StdErr, "second")
+        });
+        let start = std::time::Instant::now();
+        while Arc::strong_count(&handler) == owners
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::yield_now();
+        }
+        let queued = Arc::strong_count(&handler) > owners;
+        drop(subscription);
+        drop(running);
+        waiting.join().expect("second stream");
+        assert!(queued, "the second stream must reach the busy callback");
+        assert_eq!(
+            calls.load(SeqCst),
+            1,
+            "a waiting callback must recheck its subscription"
+        );
     }
 
     #[gpui::test]
