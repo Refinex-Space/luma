@@ -1271,6 +1271,7 @@ FindUsagesInFile	在文件中查找用法
 QuickDefinition	快速查看定义
 ShowUsages	显示用法
 SmartComplete	智能类型补全
+RecentChanges	最近更改
 RecentFiles	最近文件
 RecentLocations	最近位置
 ChangeSignature	更改签名

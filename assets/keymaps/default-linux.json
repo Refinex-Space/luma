@@ -767,6 +767,13 @@
     }
   },
   {
+    "context": "Workspace && !Terminal && !AgentPanel && !LocalHistory && !Picker && !renaming && !inline_input && !(Editor && mode != full)",
+    "use_key_equivalents": true,
+    "bindings": {
+      "alt-shift-c": "workspace::RecentChanges",
+    },
+  },
+  {
     "context": "Workspace",
     "bindings": {
       "alt-/": "which_key::ShowPendingBindings",

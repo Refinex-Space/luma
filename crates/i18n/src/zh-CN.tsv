@@ -8301,15 +8301,51 @@ Show impact tree	显示影响树
 Hide impact tree	收起影响树
 Local history requires a trusted, local, unshared worktree	本地历史记录仅适用于受信任且未共享的本地工作树
 Local history changed. Open the preview again	本地历史记录已变化，请重新打开预览
+The change was saved, but local history could not be updated.	更改已保存，但本地历史记录未能更新。
+Files restored. A local backup could not be removed.	文件已还原，但有一份本地备份未能移除。
+Recovery was incomplete. Check the affected files and local backups.	恢复未完成。请检查受影响的文件和本地备份。
+Rename or move	重命名或移动
+Saved to disk. The reverse change could not be previewed. Refresh local history.	更改已保存到磁盘，但无法预览撤销操作。请刷新本地历史记录。
+The original path is occupied or has changed.	原路径已被占用或发生变化。
+Recreate file	重新创建文件
+Move file back	将文件移回原路径
+Current → Before restore	当前内容 → 还原前
+Clear worktree history	清空工作树历史记录
+Undo this restore?	撤销这次还原？
+All listed changes will be saved to disk.	下列更改将全部保存到磁盘。
+Restore all listed files?	还原下列所有文件？
+Changes will be saved to disk.	更改将保存到磁盘。
+Path or text	路径或正文
+Filter history by file path or text	按文件路径或正文筛选历史记录
+Could not search local history. Refresh or clear the filter.	无法搜索本地历史记录。请刷新或清除筛选条件。
+No matching history. Try another path or text.	没有匹配的历史记录，请尝试其他路径或正文。
+The file already matches this version.	文件内容已与此版本一致。
+Files marked for deletion will be removed from disk.	标有“删除”的文件将从磁盘移除。
+Clearing worktree history…	正在清空工作树历史记录…
+Loading local history…	正在加载本地历史记录…
+Restoring files to editors…	正在将文件还原到编辑器…
+Saving restored files…	正在保存还原的文件…
+No local history is available for this location.	此位置没有可用的本地历史记录。
+Restore undone and saved to disk.	已撤销还原并保存到磁盘。
+Restored and saved to disk.	已还原并保存到磁盘。
+Back to history	返回历史记录
+A file has changed. Resolve the conflict and refresh local history.	文件已有变化。请解决冲突后刷新本地历史记录。
+Preview of changes that will undo this restore.	正在预览撤销这次还原后的更改。
+All listed files will be restored together and saved to disk.	下列文件将整组还原并保存到磁盘。
+Restoring this version will change the file on disk.	还原此版本将更改磁盘上的文件。
+Undo restore	撤销还原
 Could not preview this local history record	无法预览此条本地历史记录
 Could not open the restored files	无法打开已还原的文件
 Could not clear local history	无法清空本地历史记录
 Could not restore these files. Refresh local history to check for conflicts.	无法还原这些文件。请刷新本地历史记录，检查是否存在冲突。
 The file changed after this operation	此文件在该操作后又有修改
 Current → Restored	当前内容 → 还原后
-Clear all local history for this worktree? This cannot be undone. Project files will not change.	清空此工作树的全部本地历史记录？清空后无法恢复，项目文件将保持不变。
-Restore and save this entire Java refactoring? All listed file operations will be applied.	还原整次 Java 重构并保存？将执行下方列出的全部文件操作。
-Restore the selected files to their editors? Review the changes before saving.	将所选文件还原到编辑器？请在保存前检查更改。
+Clear all local history for this worktree?	清空此工作树的全部本地历史记录？
+This cannot be undone. Project files will not change.	清空后无法恢复，项目文件将保持不变。
+Restore and save this entire Java refactoring?	还原整次 Java 重构并保存？
+All listed file operations will be applied.	将执行下方列出的全部文件操作。
+Restore the selected files to their editors?	将所选文件还原到编辑器？
+Review the changes before saving.	请在保存前检查更改。
 A file has changed. The Java operation cannot be restored.	部分文件已有新修改，无法还原整次 Java 重构。
 Changed files are excluded from restore.	已排除有后续修改的文件。
 Java refactorings are restored and saved as a group.	Java 重构将整组还原并保存。

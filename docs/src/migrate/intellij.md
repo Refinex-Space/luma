@@ -98,7 +98,9 @@ Define project tasks in `.zed/tasks.json` and debug configurations in `.zed/debu
 ### Reviewing and recovering changes
 
 - **Analyze Impact and Related Tests** follows direct and indirect callers. **Review in Java Tests** checks the selected method against test discovery before you confirm a run.
-- **Local History** lists recorded multi-file replacements, approved Agent edits and Java refactorings in a trusted local worktree. Select an operation, then inspect the highlighted changes. A text restore updates the chosen editors and supports undo. Restoring a Java refactoring also saves the entire file operation, including moves.
+- **Local History** tracks saves, renames, moves, and deletions in trusted, unshared local projects. Right-click a file in the editor or a folder in the Project panel. Press {#kb workspace::RecentChanges} to open **Recent Changes** for the worktree. Search by path or earlier content with `Cmd+F` (macOS) or `Ctrl+F` (Linux and Windows).
+- To recover a deleted file, open **Local History** on its parent folder. Select a revision and press `R` to review the affected paths. **Restore and save** applies the whole operation. For ordinary file operations, use **Undo restore** to inspect the inverse. Java refactorings also restore as a group. Multi-file replacements and approved Agent edits restore the selected buffers and need a separate save.
+- **Clear worktree history** removes all revisions for the worktree, including those outside your filter. Keep long-term versions in Git. Luma skips private, ignored, generated, and oversized files. It also skips versions that may contain credentials, including some source files that resemble credential assignments.
 - **Commit Options** in the Git panel includes **Run Commit Checks**. Strict verification requires staging explicitly. An unsaved buffer, a partially staged file, a missing diagnostic report or an unverified line keeps the check incomplete. A static relationship to a passing test gives no guarantee that the test executed every branch.
 
 ## Tool windows and docks

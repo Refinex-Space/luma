@@ -1,5 +1,4 @@
 mod actions;
-mod disk;
 mod impact;
 mod plan;
 mod review;
@@ -12,6 +11,7 @@ use crate::{
     },
     lsp_command::{GetCodeActions, LspCommand as _},
     project_settings::ProjectSettings,
+    refactoring::disk,
 };
 pub use actions::{Candidate, Form, SignatureDraft, SignatureField, SignatureParameter, handles};
 use anyhow::{Context as _, Result, ensure};

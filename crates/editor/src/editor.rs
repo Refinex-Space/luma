@@ -381,6 +381,7 @@ pub fn init(cx: &mut App) {
             workspace.register_action(Editor::cancel_language_server_work);
             workspace.register_action(Editor::toggle_focus);
             workspace.register_action(Editor::view_bookmarks);
+            workspace.register_action(local_history::recent_changes);
             if let Some(window) = window {
                 cx.subscribe_in(
                     workspace.project(),
@@ -3800,6 +3801,16 @@ impl Editor {
         title: String,
         cx: &mut AsyncWindowContext,
     ) -> Result<()> {
+        Self::open_transaction_in_workspace(Some(editor), workspace, transaction, title, cx).await
+    }
+
+    async fn open_transaction_in_workspace(
+        editor: Option<&WeakEntity<Editor>>,
+        workspace: WeakEntity<Workspace>,
+        transaction: ProjectTransaction,
+        title: String,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<()> {
         let mut entries = transaction.0.into_iter().collect::<Vec<_>>();
         cx.update(|_, cx| {
             entries.sort_unstable_by_key(|(buffer, _)| {
@@ -3813,7 +3824,9 @@ impl Editor {
         // If the project transaction's edits are all contained within this editor, then
         // avoid opening a new editor to display them.
 
-        if let [(buffer, transaction)] = &*entries {
+        if let Some(editor) = editor
+            && let [(buffer, transaction)] = &*entries
+        {
             let cursor_excerpt = editor.update(cx, |editor, cx| {
                 let snapshot = editor.buffer().read(cx).snapshot(cx);
                 let head = editor.selections.newest_anchor().head();
@@ -3872,12 +3885,12 @@ impl Editor {
             let project = workspace.project().clone();
             // The provider may have finished long after a tab or workspace switch.
             // Keep the edits accessible without redirecting subsequent keystrokes.
-            let destination = workspace
-                .pane_for_item_id(editor.entity_id())
+            let destination = editor
+                .and_then(|editor| workspace.pane_for_item_id(editor.entity_id()))
                 .unwrap_or_else(|| workspace.active_pane().clone());
             let focus = &destination == workspace.active_pane()
                 && editor
-                    .upgrade()
+                    .and_then(WeakEntity::upgrade)
                     .is_some_and(|source| source.focus_handle(cx).contains_focused(window, cx))
                 && !workspace.has_active_modal(window, cx)
                 && Workspace::for_window(window, cx)

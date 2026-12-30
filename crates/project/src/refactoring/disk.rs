@@ -1,4 +1,3 @@
-use super::Change;
 use crate::refactoring::move_exclusive;
 use anyhow::{Context as _, Result, bail, ensure};
 use fs::{Fs, MTime};
@@ -9,16 +8,33 @@ use std::{
     sync::Arc,
 };
 
-pub(super) const LIMIT: u64 = 8 * 1024 * 1024;
+pub(crate) const LIMIT: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Identity {
+pub(crate) struct Identity {
     pub inode: u64,
     pub mtime: MTime,
     pub permissions: Option<Permissions>,
 }
 
-pub(super) async fn read(
+#[cfg(windows)]
+fn file_index(handle: &std::fs::File) -> Result<u64> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: handle is live and the output buffer remains valid for this call.
+    ensure!(
+        unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } != 0
+            && info.nNumberOfLinks == 1
+            && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "Unsupported linked source"
+    );
+    Ok((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
+}
+
+pub(crate) async fn read(
     fs: &dyn Fs,
     root: &Path,
     path: &Path,
@@ -38,7 +54,7 @@ pub(super) async fn read(
             .context("Missing destination directory")?;
         ensure!(
             meta.is_dir && !meta.is_symlink,
-            "Linked or invalid Java source directory"
+            "Linked or invalid source directory"
         );
     }
     ensure!(
@@ -74,7 +90,7 @@ pub(super) async fn read(
                 let info = path.symlink_metadata()?;
                 ensure!(
                     info.is_file() && !info.permissions().readonly(),
-                    "Invalid Java source permissions"
+                    "Invalid source permissions"
                 );
                 #[cfg(unix)]
                 {
@@ -88,22 +104,15 @@ pub(super) async fn read(
                 }
                 #[cfg(windows)]
                 {
-                    use std::os::windows::{fs::OpenOptionsExt as _, io::AsRawHandle as _};
-                    use windows_sys::Win32::Storage::FileSystem::{
-                        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-                    };
+                    use std::os::windows::fs::OpenOptionsExt as _;
+                    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
                     let handle = std::fs::File::options()
                         .read(true)
-                        .custom_flags(0x0020_0000)
+                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                         .open(path)?;
-                    let mut file = BY_HANDLE_FILE_INFORMATION::default();
-                    // SAFETY: the live file owns the handle and the output points to initialized storage.
                     ensure!(
-                        unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut file) }
-                            != 0
-                            && file.nNumberOfLinks == 1
-                            && file.dwFileAttributes & 0x400 == 0,
-                        "Unsupported linked Java source"
+                        file_index(&handle)? == metadata.inode,
+                        "The source file was replaced"
                     );
                 }
                 Ok(info.permissions())
@@ -130,7 +139,7 @@ pub(super) async fn read(
     )))
 }
 
-pub(super) async fn check(
+pub(crate) async fn check(
     fs: &dyn Fs,
     root: &Path,
     path: &Path,
@@ -150,13 +159,24 @@ pub(super) async fn check(
     }
 }
 
+pub(crate) struct FileEdit<'a> {
+    pub old_path: Option<&'a Path>,
+    pub new_path: Option<&'a Path>,
+    pub before: &'a str,
+    pub after: &'a str,
+}
+
+pub(crate) trait DiskChange {
+    fn file_edit(&self) -> FileEdit<'_>;
+}
+
 struct Step {
     index: usize,
     backup: Option<PathBuf>,
     published: Option<Identity>,
 }
 
-pub(super) struct Journal {
+pub(crate) struct Journal {
     fs: Arc<dyn Fs>,
     root: Arc<Path>,
     steps: Vec<Step>,
@@ -174,15 +194,16 @@ impl Journal {
     pub async fn write(
         &mut self,
         index: usize,
-        change: &Change,
+        change: &impl DiskChange,
         original: Option<&Identity>,
         permissions: Option<Permissions>,
     ) -> Result<Option<Identity>> {
+        let change = change.file_edit();
         let fs = self.fs.as_ref();
         let mut backup = None;
-        if let Some(source) = change.old_path.as_deref() {
+        if let Some(source) = change.old_path {
             let identity = original.context("Missing source identity")?;
-            check(fs, &self.root, source, Some((&change.before, identity))).await?;
+            check(fs, &self.root, source, Some((change.before, identity))).await?;
             let path =
                 source.with_file_name(format!(".luma-refactor-{:032x}", rand::random::<u128>()));
             move_exclusive(fs, source, &path).await?;
@@ -204,11 +225,11 @@ impl Journal {
                 fs,
                 &self.root,
                 backup,
-                Some((&change.before, original.context("Missing source identity")?)),
+                Some((change.before, original.context("Missing source identity")?)),
             )
             .await?;
         }
-        let Some(target) = &change.new_path else {
+        let Some(target) = change.new_path else {
             return Ok(None);
         };
         check(fs, &self.root, target, None).await?;
@@ -220,8 +241,8 @@ impl Journal {
             step.published = Some(identity);
             fs.write(target, change.after.as_bytes()).await?;
         } else {
-            let target = target.clone();
-            let after = change.after.clone();
+            let target = target.to_owned();
+            let after = change.after.to_owned();
             let identity = smol::unblock(move || -> Result<Identity> {
                 let mut staged = tempfile::Builder::new()
                     .prefix(".luma-edit-")
@@ -234,8 +255,11 @@ impl Journal {
                 let metadata = staged.as_file().metadata()?;
                 #[cfg(unix)]
                 let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
-                #[cfg(not(unix))]
-                let inode = 0;
+                #[cfg(windows)]
+                let inode = file_index(staged.as_file())?;
+                #[cfg(not(any(unix, windows)))]
+                let inode =
+                    anyhow::bail!("File replacement requires persistent filesystem identities");
                 let modified = metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?;
                 let identity = Identity {
                     inode,
@@ -264,7 +288,7 @@ impl Journal {
             && let Some(published) = &step.published
         {
             ensure!(
-                published.inode == 0 || published.inode == identity.inode,
+                published.inode == identity.inode,
                 "Refactoring target was replaced"
             );
         }
@@ -272,16 +296,23 @@ impl Journal {
         Ok(Some(identity))
     }
 
-    pub async fn finish(&self, changes: &[Change], before: &[Option<Identity>]) -> Result<()> {
+    pub async fn finish(
+        &self,
+        changes: &[impl DiskChange],
+        before: &[Option<Identity>],
+    ) -> Result<()> {
         for step in &self.steps {
             if let Some(path) = &step.backup {
-                let change = changes.get(step.index).context("Missing change")?;
+                let change = changes
+                    .get(step.index)
+                    .context("Missing change")?
+                    .file_edit();
                 check(
                     self.fs.as_ref(),
                     &self.root,
                     path,
                     Some((
-                        &change.before,
+                        change.before,
                         before
                             .get(step.index)
                             .and_then(Option::as_ref)
@@ -314,16 +345,16 @@ impl Journal {
     async fn restore_original(
         &self,
         step: &Step,
-        change: &Change,
+        change: &FileEdit<'_>,
         original: Option<&Identity>,
     ) -> Result<()> {
-        if let (Some(path), Some(source)) = (&step.backup, &change.old_path) {
+        if let (Some(path), Some(source)) = (&step.backup, change.old_path) {
             let original = original.context("Missing backup")?;
             check(
                 self.fs.as_ref(),
                 &self.root,
                 path,
-                Some((&change.before, original)),
+                Some((change.before, original)),
             )
             .await?;
             check(self.fs.as_ref(), &self.root, source, None).await?;
@@ -335,7 +366,7 @@ impl Journal {
     async fn recover(
         &self,
         step: &Step,
-        change: &Change,
+        change: &FileEdit<'_>,
         original: Option<&Identity>,
     ) -> Result<()> {
         if let Some(path) = &step.backup {
@@ -343,14 +374,14 @@ impl Journal {
                 self.fs.as_ref(),
                 &self.root,
                 path,
-                Some((&change.before, original.context("Missing backup")?)),
+                Some((change.before, original.context("Missing backup")?)),
             )
             .await?;
         }
-        let (Some(target), Some(published)) = (&change.new_path, &step.published) else {
+        let (Some(target), Some(published)) = (change.new_path, &step.published) else {
             return self.restore_original(step, change, original).await;
         };
-        let held = match self.retire(target, &change.after, published).await {
+        let held = match self.retire(target, change.after, published).await {
             Ok(held) => held,
             Err(error) => {
                 if change.old_path != change.new_path {
@@ -367,7 +398,7 @@ impl Journal {
                 self.fs.as_ref(),
                 &self.root,
                 &held,
-                Some((&change.after, published)),
+                Some((change.after, published)),
             )
             .await?;
             self.fs.remove_file(&held, Default::default()).await
@@ -376,12 +407,19 @@ impl Journal {
         restore.with_context(|| format!("Retained recovery file at {}", held.display()))
     }
 
-    pub async fn rollback(&self, changes: &[Change], before: &[Option<Identity>]) -> Result<()> {
+    pub async fn rollback(
+        &self,
+        changes: &[impl DiskChange],
+        before: &[Option<Identity>],
+    ) -> Result<()> {
         let mut errors = Vec::new();
         for step in self.steps.iter().rev() {
-            let change = changes.get(step.index).context("Missing inverse edit")?;
+            let change = changes
+                .get(step.index)
+                .context("Missing inverse edit")?
+                .file_edit();
             let original = before.get(step.index).and_then(Option::as_ref);
-            if let Err(error) = self.recover(step, change, original).await {
+            if let Err(error) = self.recover(step, &change, original).await {
                 errors.push(format!("{error:#} (backup {:?})", step.backup));
             }
         }

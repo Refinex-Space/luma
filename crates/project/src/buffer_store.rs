@@ -1,7 +1,8 @@
 mod pending_writes;
 
 use crate::{
-    ProjectPath,
+    Project, ProjectPath,
+    local_history::capture,
     lsp_store::{
         OpenLspBufferHandle,
         generated_java::{GeneratedJava, JavaWriteGuard},
@@ -103,6 +104,7 @@ struct RemoteBufferStore {
 
 struct LocalBufferStore {
     pending_writes: pending_writes::PendingWrites,
+    history_owner: Option<WeakEntity<Project>>,
     local_buffer_ids_by_entry_id: HashMap<ProjectEntryId, BufferId>,
     worktree_store: Entity<WorktreeStore>,
     _subscription: Subscription,
@@ -453,6 +455,22 @@ impl LocalBufferStore {
             paths.push(origin.clone());
         }
         let lease = self.pending_writes.acquire(Some(buffer_id), paths);
+        let history = self
+            .history_owner
+            .as_ref()
+            .filter(|_| {
+                // Programmatic settings writes have their own checked snapshot and can
+                // contain private values. Only capture ordinary text saves here.
+                expected.is_none()
+                    && encoding == encoding_rs::UTF_8
+                    && !has_bom
+                    && !buffer.has_conflict()
+                    && file.as_ref().is_none_or(|file| !file.is_private())
+            })
+            .and_then(|owner| {
+                capture::Access::capture(owner, &self.worktree_store, destination.worktree_id, cx)
+            })
+            .map(|access| (access, text.clone()));
         let absolute = worktree.read(cx).absolutize(&path);
         let was_deleted = file
             .as_ref()
@@ -479,7 +497,14 @@ impl LocalBufferStore {
             }
         };
         cx.spawn(async move |this, cx| {
-            lease.wait().await;
+            lease.wait().await?;
+            let history = if let Some((access, text)) = history {
+                access
+                    .before_save(&destination, previous.as_ref(), text, line_ending, cx)
+                    .await
+            } else {
+                None
+            };
             if guard.active {
                 let fs = worktree
                     .read_with(cx, |tree, _| {
@@ -499,7 +524,7 @@ impl LocalBufferStore {
                     "{}",
                     i18n::t("Worktree moved while saving. Save again")
                 );
-                if lease.queued() {
+                if lease.queued() || history.is_some() {
                     let current = buffer_handle.read(cx).file();
                     let bound = current.map(|file| ProjectPath::from_file(file.as_ref(), cx));
                     anyhow::ensure!(
@@ -540,6 +565,9 @@ impl LocalBufferStore {
                     })?;
                 }
                 buffer_handle.update(cx, |buffer, cx| buffer.did_save(version, mtime, cx));
+                if let Some(history) = history {
+                    history.finish(cx).await;
+                }
                 anyhow::Ok(())
             });
             lease.complete(publication, cx).await
@@ -966,6 +994,7 @@ impl BufferStore {
         Self {
             state: BufferStoreState::Local(LocalBufferStore {
                 pending_writes: Default::default(),
+                history_owner: None,
                 local_buffer_ids_by_entry_id: Default::default(),
                 worktree_store: worktree_store.clone(),
                 _subscription: cx.subscribe(&worktree_store, |this, _, event, cx| {
@@ -1022,6 +1051,38 @@ impl BufferStore {
 
     pub(crate) fn is_saving(&self, path: &ProjectPath) -> bool {
         matches!(&self.state, BufferStoreState::Local(local) if local.pending_writes.busy(path))
+    }
+
+    pub(crate) fn bind_local_history(&mut self, project: WeakEntity<Project>) {
+        if let Some(store) = self.as_local_mut() {
+            store.history_owner = Some(project);
+        }
+    }
+
+    pub(crate) fn begin_file_change(
+        &self,
+        paths: Vec<ProjectPath>,
+    ) -> Result<pending_writes::WriteLease> {
+        let BufferStoreState::Local(store) = &self.state else {
+            anyhow::bail!("Expected a local worktree");
+        };
+        self.check_file_change(&paths)?;
+        Ok(store.pending_writes.acquire(None, paths))
+    }
+
+    fn check_file_change(&self, paths: &[ProjectPath]) -> Result<()> {
+        anyhow::ensure!(
+            !self
+                .refactoring_paths
+                .iter()
+                .any(|reserved| paths.iter().any(|path| {
+                    path.worktree_id == reserved.worktree_id
+                        && (path.path.starts_with(&reserved.path)
+                            || reserved.path.starts_with(&path.path))
+                })),
+            "A refactoring is in progress"
+        );
+        Ok(())
     }
 
     fn as_local_mut(&mut self) -> Option<&mut LocalBufferStore> {
@@ -1193,7 +1254,9 @@ impl BufferStore {
         );
         let local = self.as_local_mut().context("Cannot reserve remote files")?;
         anyhow::ensure!(
-            !paths.iter().any(|path| local.pending_writes.busy(path)),
+            !paths
+                .iter()
+                .any(|path| local.pending_writes.blocks_edit(path)),
             "Wait for outstanding saves before refactoring"
         );
         self.refactoring_paths = paths;

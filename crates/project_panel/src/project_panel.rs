@@ -1305,6 +1305,7 @@ impl ProjectPanel {
             };
 
             let has_pasteable_content = self.has_pasteable_content(cx);
+            let show_local_history = self.can_show_local_history(entry, cx);
             let context_menu = ContextMenu::build(window, cx, |menu, window, cx| {
                 let menu = menu.context(self.focus_handle.clone());
                 let previews = |menu: ContextMenu| {
@@ -1508,6 +1509,13 @@ impl ProjectPanel {
                         IconName::Folder,
                         Box::new(zed_actions::workspace::CopyRelativePath),
                     )
+                    .when(show_local_history, |menu| {
+                        menu.action_with_icon(
+                            ui::t("Local History"),
+                            IconName::HistoryRerun,
+                            Box::new(editor::actions::ShowLocalHistory),
+                        )
+                    })
                     .when(has_git_repo, |menu| {
                         menu.separator()
                             .when(!is_dir && self.has_git_changes(entry_id), |menu| {
@@ -4920,6 +4928,66 @@ impl ProjectPanel {
             worktree_id: worktree.read(cx).id(),
             path: entry.path.clone(),
         })
+    }
+
+    fn can_show_local_history(&self, entry: &Entry, cx: &App) -> bool {
+        let project = self.project.read(cx);
+        project.is_local()
+            && !project.is_shared()
+            && !project.is_read_only(cx)
+            && !entry.is_external
+            && !entry.is_private
+            && !entry.is_ignored
+            && !entry.is_hidden
+            && entry.canonical_path.is_none()
+            && !entry.is_fifo
+    }
+
+    fn show_local_history(
+        &mut self,
+        _: &editor::actions::ShowLocalHistory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((tree, entry)) = self.selected_sub_entry(cx) else {
+            return;
+        };
+        if self.can_show_local_history(entry, cx) {
+            let path = ProjectPath {
+                worktree_id: tree.read(cx).id(),
+                path: entry.path.clone(),
+            };
+            self.open_history_path(path, window, cx);
+        }
+    }
+
+    fn show_recent_changes(
+        &mut self,
+        _: &editor::local_history::RecentChanges,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut path) = self.selected_entry_project_path(cx) else {
+            cx.propagate();
+            return;
+        };
+        path.path = RelPath::empty_arc();
+        self.open_history_path(path, window, cx);
+    }
+
+    fn open_history_path(&self, path: ProjectPath, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        let project = self.project.downgrade();
+        // Let the context menu restore tree focus before the modal captures it.
+        window.defer(cx, move |window, cx| {
+            if let Some(workspace) = workspace.upgrade() {
+                workspace.update(cx, |workspace, cx| {
+                    if workspace.project().downgrade() == project {
+                        editor::local_history::show_for_path(workspace, path, window, cx);
+                    }
+                });
+            }
+        });
     }
 
     /// Compared to selected_entry, this function resolves to the currently
@@ -8630,6 +8698,8 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::remove_from_project))
                 .on_action(cx.listener(Self::compare_marked_files))
                 .on_action(cx.listener(Self::open_context_menu))
+                .on_action(cx.listener(Self::show_local_history))
+                .on_action(cx.listener(Self::show_recent_changes))
                 .when(!project.is_read_only(cx), |el| {
                     el.on_action(cx.listener(|this, _: &NewReplaceInDirectory, window, cx| {
                         this.search_in_directory(true, window, cx);

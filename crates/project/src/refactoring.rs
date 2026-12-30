@@ -1,3 +1,5 @@
+pub(crate) mod disk;
+
 use crate::{
     Project, WorktreeId,
     git_store::CheckoutStamp,

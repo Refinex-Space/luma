@@ -18,12 +18,18 @@ impl Project {
             || indices.iter().any(|index| {
                 *index >= operation.changes.len() || operation.conflicts.contains(index)
             })
-            || (operation.entry.source == HistorySource::Java
-                && indices.len() != operation.changes.len())
+            || (operation.entry.saved && indices.len() != operation.changes.len())
         {
             return Task::ready(Err(anyhow::anyhow!(
                 "Invalid or conflicting local history selection"
             )));
+        }
+        if operation.entry.source.is_file_operation() {
+            let saved = self.restore_file_history(operation, cx);
+            return cx.spawn(async move |_, _| {
+                saved.await?;
+                Ok(ProjectTransaction::default())
+            });
         }
         let check = self.check_local_history(&operation, selected.clone(), cx);
         cx.spawn(async move |project, cx| {

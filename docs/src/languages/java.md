@@ -321,19 +321,27 @@ diagnostics. The available choices depend on the server and project.
 | Generate constructors, accessors, or overrides         | Select the class or field. Select the required constructor and members when prompted.                         |
 | Implement methods, change a type, or organize imports  | Use a matching diagnostic or source action supplied by JDT LS.                                                |
 
-For a signature change, keep the original number on each existing parameter.
-For example, `#2 String name, #1 int id, boolean verbose = false` swaps two
-parameters and supplies a default for the added argument. Removing a numbered
-entry requests removal of that parameter. Review every affected caller.
+In **Change Signature**, edit the parameter table. Select a row and press
+`Alt+Up` or `Alt+Down` to move it. Luma keeps the original argument
+associated with that row. To add a parameter, click **+** or press
+`Alt+Insert`. For a new `boolean verbose` parameter, enter `false` under
+**Call site default** to pass `false` at existing calls. Use `Tab` to move
+between fields. Check the signature preview and the edits at each caller.
 
 ### Review and undo a change {#java-refactoring-preview}
 
 Use the file picker or the Left and Right arrows to review each change.
-The preview includes file operations, module names when available, and
-text differences. Press Escape to cancel. **Apply and save** writes the
-entire set of changes. The dialog checks file versions, permissions, and
-destinations again before saving. If an input has changed, request a new
-preview. Close a file before an operation that would delete it.
+Press `Tab` to inspect the affected modules, files, and related tests.
+Select a test to see the static call path. Test discovery checks the
+module, class, method, and declaration. You still need to run the test
+to get a result.
+
+Press `Escape` to cancel. **Apply and save** writes the entire set of
+changes. Luma rechecks file versions, permissions, the Git checkout, and
+destinations before saving. Closing the last editor for a file that was
+open in the preview also invalidates the changes. Use **Refresh preview**
+when available, then review the new result before confirming. Close a
+file before requesting an operation that deletes it.
 
 To reverse the last successful refactoring in this project session, run
 `java::UndoRefactoring` and review **Undo and save**. The reversal includes

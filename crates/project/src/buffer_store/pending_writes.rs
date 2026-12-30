@@ -4,7 +4,7 @@ use async_channel::{Receiver, Sender};
 use futures::channel::oneshot;
 use gpui::{AsyncApp, Task};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
 };
 use text::BufferId;
@@ -12,8 +12,16 @@ use text::BufferId;
 #[derive(Default)]
 pub(super) struct PendingWrites(RefCell<Vec<Weak<Pending>>>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Save(BufferId),
+    Preparing,
+    Moving,
+    Changed,
+}
+
 struct Pending {
-    buffer: Option<BufferId>,
+    state: Cell<State>,
     paths: Vec<ProjectPath>,
     released: Sender<()>,
 }
@@ -28,9 +36,9 @@ impl Pending {
 }
 
 pub(crate) struct WriteLease {
-    _pending: Rc<Pending>,
+    pending: Rc<Pending>,
     _release: Receiver<()>,
-    earlier: Vec<Sender<()>>,
+    earlier: Vec<Rc<Pending>>,
 }
 
 impl PendingWrites {
@@ -39,7 +47,19 @@ impl PendingWrites {
             .borrow()
             .iter()
             .filter_map(Weak::upgrade)
-            .any(|pending| pending.overlaps(path))
+            .any(|pending| !pending.released.is_closed() && pending.overlaps(path))
+    }
+
+    pub(super) fn blocks_edit(&self, path: &ProjectPath) -> bool {
+        self.0
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|pending| {
+                !pending.released.is_closed()
+                    && pending.state.get() != State::Preparing
+                    && pending.overlaps(path)
+            })
     }
 
     pub(super) fn acquire(&self, buffer: Option<BufferId>, paths: Vec<ProjectPath>) -> WriteLease {
@@ -51,22 +71,25 @@ impl PendingWrites {
             let Some(entry) = entry.upgrade() else {
                 return false;
             };
-            if (buffer.is_some() && buffer == entry.buffer)
+            if entry.released.is_closed() {
+                return false;
+            }
+            if buffer.is_some_and(|id| entry.state.get() == State::Save(id))
                 || paths.iter().any(|path| entry.overlaps(path))
             {
-                earlier.push(entry.released.clone());
+                earlier.push(entry);
             }
             true
         });
         let (released, release) = async_channel::bounded(1);
         let record = Rc::new(Pending {
-            buffer,
+            state: Cell::new(buffer.map_or(State::Preparing, State::Save)),
             paths,
             released,
         });
         pending.push(Rc::downgrade(&record));
         WriteLease {
-            _pending: record,
+            pending: record,
             _release: release,
             earlier,
         }
@@ -74,14 +97,44 @@ impl PendingWrites {
 }
 
 impl WriteLease {
-    pub(crate) async fn wait(&self) {
+    pub(crate) async fn wait(&self) -> Result<()> {
         for previous in &self.earlier {
-            previous.closed().await;
+            previous.released.closed().await;
+            anyhow::ensure!(
+                previous.state.get() != State::Changed,
+                "{}",
+                i18n::t("The file moved or was removed while waiting to save. Save again.")
+            );
         }
+        Ok(())
+    }
+
+    pub(crate) fn activate(&self, store: &super::BufferStore) -> Result<()> {
+        store.check_file_change(&self.pending.paths)?;
+        self.pending.state.set(State::Moving);
+        Ok(())
     }
 
     pub(crate) fn queued(&self) -> bool {
         !self.earlier.is_empty()
+    }
+
+    pub(crate) async fn complete_file_change<T: 'static>(
+        self,
+        change: Task<Result<T>>,
+        history: Option<crate::local_history::capture::Capture>,
+        cx: &mut AsyncApp,
+    ) -> Result<T> {
+        let pending = self.pending.clone();
+        let work = cx.spawn(async move |cx| {
+            let entry = change.await?;
+            pending.state.set(State::Changed);
+            if let Some(history) = history {
+                history.finish(cx).await;
+            }
+            Ok(entry)
+        });
+        self.complete(work, cx).await
     }
 
     /// A background write can outlive its original tab. Hold the paths through
@@ -178,7 +231,7 @@ mod tests {
         cx.run_until_parked();
         assert!(later.queued() && later.wait().now_or_never().is_none());
         allow.send(()).expect("complete first write");
-        later.wait().await;
+        later.wait().await.expect("released");
         observed
             .await
             .expect("the original write reached publication");

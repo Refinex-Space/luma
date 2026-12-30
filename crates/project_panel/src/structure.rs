@@ -871,9 +871,14 @@ impl ProjectPanel {
                 StructureAction::Open,
             ));
         }
-        if node.path.is_some() && self.structure_entry(cx).is_some() {
+        if node.path.is_some()
+            && let Some((_, entry)) = self.structure_entry(cx)
+        {
             actions.push((ui::t("Show in Project"), StructureAction::Reveal));
             actions.push((ui::t("Copy Relative Path"), StructureAction::Copy));
+            if self.can_show_local_history(entry, cx) {
+                actions.push((ui::t("Local History"), StructureAction::LocalHistory));
+            }
         }
         if let Some((_, kind)) = self.structure_owner(cx) {
             let title = if matches!(kind, ModuleKind::Cargo | ModuleKind::Npm) {
@@ -911,6 +916,11 @@ impl ProjectPanel {
                                 StructureAction::Open => panel.structure_open(false, window, cx),
                                 StructureAction::Reveal => panel.choose_view(None, window, cx),
                                 StructureAction::Copy => panel.structure_copy(true, cx),
+                                StructureAction::LocalHistory => panel.show_local_history(
+                                    &editor::actions::ShowLocalHistory,
+                                    window,
+                                    cx,
+                                ),
                                 StructureAction::Owner => panel.show_structure_owner(window, cx),
                             }
                         })
@@ -961,6 +971,7 @@ enum StructureAction {
     Open,
     Reveal,
     Copy,
+    LocalHistory,
     Owner,
 }
 
@@ -1365,6 +1376,8 @@ impl ProjectPanel {
             .on_action(cx.listener(|this, _: &OpenContextMenu, window, cx| {
                 this.structure_menu(None, window, cx)
             }))
+            .on_action(cx.listener(Self::show_local_history))
+            .on_action(cx.listener(Self::show_recent_changes))
             .on_action(cx.listener(
                 |this, _: &zed_actions::workspace::CopyRelativePath, _, cx| {
                     this.structure_copy(true, cx)

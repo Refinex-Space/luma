@@ -1338,6 +1338,10 @@ impl WorktreeStore {
             .collect()
     }
 
+    pub(crate) fn is_shared(&self) -> bool {
+        self.downstream_client.is_some()
+    }
+
     pub fn shared(
         &mut self,
         remote_id: u64,

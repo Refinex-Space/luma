@@ -1367,6 +1367,7 @@ impl Project {
             });
 
             let buffer_store = cx.new(|cx| BufferStore::local(worktree_store.clone(), cx));
+            buffer_store.update(cx, |store, _| store.bind_local_history(weak_self.clone()));
             cx.subscribe(&buffer_store, Self::on_buffer_store_event)
                 .detach();
 
@@ -2852,8 +2853,33 @@ impl Project {
         };
         let is_root_entry = self.entry_is_worktree_root(entry_id, cx);
 
+        let lease = if local_paths.is_some() {
+            match self
+                .buffer_store()
+                .read(cx)
+                .begin_file_change(vec![source.clone(), new_path.clone()])
+            {
+                Ok(lease) => Some(lease),
+                Err(error) => return Task::ready(Err(error)),
+            }
+        } else {
+            None
+        };
+        let history = if local_paths.is_some() && !is_root_entry && !self.is_shared() {
+            local_history::capture::Access::capture(
+                &cx.weak_entity(),
+                &worktree_store,
+                worktree_id,
+                cx,
+            )
+        } else {
+            None
+        };
         let lsp_store = self.lsp_store().downgrade();
         cx.spawn(async move |project, cx| {
+            if let Some(lease) = &lease {
+                lease.wait().await?;
+            }
             let local = local_paths.is_some();
             let (old_abs_path, new_abs_path) = if let Some(paths) = local_paths {
                 paths
@@ -2922,14 +2948,31 @@ impl Project {
 
             let transaction = edits.apply(lsp_store.clone(), cx).await;
             let result = async {
-                if local && !transaction.0.is_empty() {
-                    project.read_with(cx, validate)??;
-                }
-                worktree_store
-                    .update(cx, |worktree_store, cx| {
-                        worktree_store.rename_entry(entry_id, new_path.clone(), cx)
-                    })
-                    .await
+                let Some(lease) = lease else {
+                    return worktree_store
+                        .update(cx, |store, cx| {
+                            store.rename_entry(entry_id, new_path.clone(), cx)
+                        })
+                        .await;
+                };
+                // Register the original names before asking the language servers.
+                // Only protect against their own workspace edits once those edits finish.
+                project.read_with(cx, |project, cx| {
+                    validate(project, cx)?;
+                    lease.activate(project.buffer_store().read(cx))
+                })??;
+                let history = if let Some(access) = history {
+                    access
+                        .before_move(&source, Some(&new_path), is_dir, cx)
+                        .await
+                } else {
+                    None
+                };
+                project.read_with(cx, validate)??;
+                let rename = worktree_store.update(cx, |worktree_store, cx| {
+                    worktree_store.rename_entry(entry_id, new_path.clone(), cx)
+                });
+                lease.complete_file_change(rename, history, cx).await
             }
             .await;
             let entry = match result {
@@ -3024,6 +3067,65 @@ impl Project {
             return Some(Task::ready(Err(error)));
         }
         let worktree = self.worktree_for_id(path.worktree_id, cx)?;
+        if self.is_local() {
+            let entry = self.entry_for_path(&path, cx)?;
+            let inode = entry.inode;
+            let directory = entry.is_dir();
+            let root = worktree.read(cx).abs_path();
+            let lease = match self
+                .buffer_store()
+                .read(cx)
+                .begin_file_change(vec![path.clone()])
+            {
+                Ok(lease) => lease,
+                Err(error) => return Some(Task::ready(Err(error))),
+            };
+            let history = local_history::capture::Access::capture(
+                &cx.weak_entity(),
+                &self.worktree_store,
+                path.worktree_id,
+                cx,
+            );
+            let check = self.check_directory_change(&path, None, true, cx);
+            return Some(cx.spawn(async move |project, cx| {
+                lease.wait().await?;
+                project.read_with(cx, |project, cx| {
+                    lease.activate(project.buffer_store().read(cx))
+                })??;
+                let inspected = if let Some(check) = check {
+                    Some(check.await?)
+                } else {
+                    None
+                };
+                let history = if let Some(access) = history {
+                    access.before_move(&path, None, directory, cx).await
+                } else {
+                    None
+                };
+                let request = project.update(cx, |project, cx| {
+                    if let Some(inspected) = &inspected {
+                        inspected.validate(project, cx)?;
+                    }
+                    let unavailable = i18n::t("The file is no longer available.");
+                    anyhow::ensure!(
+                        project.worktree_for_id(path.worktree_id, cx).as_ref() == Some(&worktree)
+                            && worktree.read(cx).abs_path() == root
+                            && project.entry_for_path(&path, cx).is_some_and(|entry| {
+                                entry.id == entry_id
+                                    && entry.inode == inode
+                                    && entry.is_dir() == directory
+                            }),
+                        "{unavailable}"
+                    );
+                    project.check_entry_write(&path, Some(&path), cx)?;
+                    cx.emit(Event::DeletedEntry(path.worktree_id, entry_id));
+                    worktree
+                        .update(cx, |tree, cx| remove(tree, entry_id, cx))
+                        .context(unavailable)
+                })??;
+                lease.complete_file_change(request, history, cx).await
+            }));
+        }
         let apply = move |cx: &mut Context<Self>| {
             cx.emit(Event::DeletedEntry(path.worktree_id, entry_id));
             worktree.update(cx, |tree, cx| remove(tree, entry_id, cx))

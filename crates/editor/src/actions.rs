@@ -1072,7 +1072,7 @@ actions!(
         ToggleSoftWrap,
         /// Toggles the tab bar display.
         ToggleTabBar,
-        /// Reviews and restores local changes in the current worktree.
+        /// Reviews and restores local changes for the current file or selected project path.
         ShowLocalHistory,
         /// Traces the declarations, aliases and implementations of the selected symbol.
         TraceSymbolOrigins,

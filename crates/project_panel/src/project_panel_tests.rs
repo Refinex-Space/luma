@@ -242,6 +242,74 @@ async fn test_opening_file_with_project_panel_previews_disabled(cx: &mut gpui::T
 }
 
 #[gpui::test]
+async fn local_history_uses_the_selected_tree_path_with_no_open_editor(cx: &mut TestAppContext) {
+    let (panel, mut cx) = project_view_panel(cx).await;
+    cx.simulate_accessibility_activation();
+    cx.simulate_resize(size(px(1200.), px(1050.)));
+    select_path(&panel, "root/src", &mut cx);
+    cx.dispatch_action(OpenContextMenu);
+    cx.run_until_parked();
+    assert!(panel_has_accessible_item(
+        "MenuItem",
+        ui::t("Local History"),
+        &mut cx
+    ));
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    let workspace = panel.read_with(&cx, |panel, _| {
+        panel.workspace.upgrade().expect("workspace")
+    });
+    for (path, expected) in [
+        ("root/src", "src"),
+        ("root/src/lib.rs", "src/lib.rs"),
+        ("root", ""),
+    ] {
+        select_path(&panel, path, &mut cx);
+        cx.dispatch_action(editor::actions::ShowLocalHistory);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            assert!(workspace.active_item(cx).is_none());
+            let view = editor::local_history::snapshot(workspace, cx).expect("history from tree");
+            assert_eq!(view.scope.path.as_unix_str(), expected);
+            assert!(view.focus.is_focused(window));
+            assert!(view.error.is_some() && !view.ready);
+        });
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(panel.focus_handle(cx).is_focused(window)));
+    }
+    select_path(&panel, "root/src/lib.rs", &mut cx);
+    cx.simulate_keystrokes("alt-shift-c");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let view = editor::local_history::snapshot(workspace.read(cx), cx).expect("recent changes");
+        assert!(view.scope.path.is_empty());
+        assert!(view.focus.is_focused(window));
+    });
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("alt-right");
+    cx.run_until_parked();
+    cx.dispatch_action(OpenContextMenu);
+    cx.run_until_parked();
+    assert!(panel_has_accessible_item(
+        "MenuItem",
+        ui::t("Local History"),
+        &mut cx
+    ));
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    cx.dispatch_action(editor::actions::ShowLocalHistory);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let snapshot =
+            editor::local_history::snapshot(workspace.read(cx), cx).expect("module history");
+        assert_eq!(snapshot.scope.path.as_unix_str(), "src/lib.rs");
+    });
+}
+
+#[gpui::test]
 async fn test_file_history_action_uses_focused_project_panel_selection(
     cx: &mut gpui::TestAppContext,
 ) {

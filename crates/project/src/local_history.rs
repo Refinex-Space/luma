@@ -1,3 +1,5 @@
+pub(crate) mod capture;
+mod file_restore;
 mod restore;
 mod storage;
 #[cfg(windows)]
@@ -36,6 +38,24 @@ pub enum HistorySource {
     Replace,
     Agent,
     Java,
+    Save,
+    Create,
+    Rename,
+    Delete,
+    Restore,
+}
+
+impl HistorySource {
+    pub fn is_file_operation(self) -> bool {
+        matches!(
+            self,
+            Self::Save | Self::Create | Self::Rename | Self::Delete | Self::Restore
+        )
+    }
+
+    pub fn is_saved(self) -> bool {
+        self == Self::Java || self.is_file_operation()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -46,12 +66,25 @@ pub struct HistoryChange {
     pub after: String,
 }
 
+impl crate::refactoring::disk::DiskChange for HistoryChange {
+    fn file_edit(&self) -> crate::refactoring::disk::FileEdit<'_> {
+        crate::refactoring::disk::FileEdit {
+            old_path: self.old_path.as_deref(),
+            new_path: self.new_path.as_deref(),
+            before: &self.before,
+            after: &self.after,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub id: String,
     pub source: HistorySource,
     /// Unix milliseconds, independent of the machine's current time zone.
     pub timestamp: u64,
+    /// A worktree-relative label for this revision. Keep the record ID for all operations.
+    pub primary_path: String,
     pub file_count: usize,
     pub saved: bool,
 }
@@ -71,6 +104,7 @@ pub struct HistoryOperation {
     pub conflicts: Vec<usize>,
     session: Session,
     record: Record,
+    checkout: crate::RefactoringRevision,
     versions: Rc<RefCell<Vec<Option<Version>>>>,
     selection: Rc<RefCell<Option<BTreeSet<usize>>>>,
 }
@@ -100,6 +134,7 @@ impl Global for Watches {}
 struct Session {
     tree: WorktreeId,
     owner: EntityId,
+    trust: crate::trusted_worktrees::WorktreeTrustVersion,
     handle: WeakEntity<Worktree>,
     scope: Scope,
 }
@@ -185,6 +220,13 @@ impl Session {
         let handle = project.worktree_for_id(tree, cx).context(RESTRICTED)?;
         let root = handle.read(cx).abs_path();
         let inode = handle.read(cx).root_entry().context(RESTRICTED)?.inode;
+        let trust = TrustedWorktrees::try_get_global(cx)
+            .and_then(|trust| {
+                trust
+                    .read(cx)
+                    .worktree_trust_version(&project.worktree_store(), tree, cx)
+            })
+            .context(RESTRICTED)?;
         let excluded = project
             .worktrees(cx)
             .map(|tree| tree.read(cx).abs_path())
@@ -201,6 +243,7 @@ impl Session {
         let session = Self {
             tree,
             owner: project.worktree_store().entity_id(),
+            trust,
             handle: handle.downgrade(),
             scope: Scope {
                 root,
@@ -241,7 +284,7 @@ impl Session {
         ensure!(owner.entity_id() == self.owner, RESTRICTED);
         let trust = TrustedWorktrees::try_get_global(cx).context(RESTRICTED)?;
         ensure!(
-            trust.update(cx, |trust, cx| trust.can_trust(&owner, self.tree, cx)),
+            trust.read(cx).worktree_trust_version(&owner, self.tree, cx) == Some(self.trust),
             RESTRICTED
         );
         Ok(())
@@ -258,7 +301,9 @@ impl Session {
         let tree = handle.read(cx);
         ensure!(
             !project.is_generated_java(path)
-                && !tree.snapshot().is_path_ignored(relative)
+                && tree
+                    .as_local()
+                    .is_some_and(|local| !local.is_file_ignored(relative))
                 && !project.worktrees(cx).any(|other| {
                     let root = other.read(cx).abs_path();
                     other != handle && root.starts_with(&self.scope.root) && path.starts_with(root)
@@ -298,9 +343,7 @@ impl Session {
 
     fn record_allowed(&self, project: &Project, record: &Record, cx: &App) -> bool {
         record
-            .files
-            .iter()
-            .flat_map(storage::Item::paths)
+            .paths()
             .all(|name| self.path(project, &self.scope.root.join(name), cx).is_ok())
     }
 
@@ -327,7 +370,7 @@ impl Session {
                 version: buffer.version(),
             },
             snapshot: buffer.text_snapshot(),
-            dirty: buffer.is_dirty(),
+            dirty: buffer.is_dirty() || buffer.has_unsaved_edits(),
         }))
     }
 
@@ -338,6 +381,7 @@ impl Session {
         cx: &mut App,
     ) -> Result<Vec<Option<Document>>> {
         self.check(project, cx)?;
+        ensure!(self.record_allowed(project, record, cx), BLOCKED);
         let mut size = 0;
         record
             .files
@@ -352,9 +396,12 @@ impl Session {
                         CONFLICT
                     );
                 }
+                // A deleted file can still have a live, editable tab. Remember
+                // its revision even though there is no current disk occupant.
                 let document = file
                     .new
                     .as_ref()
+                    .or(file.old.as_ref())
                     .map(|path| self.document(project, &self.scope.root.join(path), cx))
                     .transpose()?
                     .flatten();
@@ -391,9 +438,7 @@ impl Project {
     ) -> Task<Result<String>> {
         let capture = (|| {
             ensure!(
-                source != HistorySource::Java
-                    && !changes.is_empty()
-                    && changes.len() <= storage::FILE_COUNT,
+                !source.is_saved() && !changes.is_empty() && changes.len() <= storage::FILE_COUNT,
                 BLOCKED
             );
             let first = changes.first().context(BLOCKED)?.0.read(cx);
@@ -470,6 +515,7 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Task<Result<String>> {
         let capture = (|| {
+            ensure!(!source.is_file_operation(), BLOCKED);
             let session = Session::new(self, tree, cx)?;
             ensure!(
                 !changes.is_empty() && changes.len() <= storage::FILE_COUNT,
@@ -554,18 +600,52 @@ impl Project {
         tree: WorktreeId,
         cx: &mut Context<Self>,
     ) -> Task<Result<HistoryListing>> {
+        self.local_history_for(
+            ProjectPath {
+                worktree_id: tree,
+                path: RelPath::empty_arc(),
+            },
+            cx,
+        )
+    }
+
+    pub fn local_history_for(
+        &self,
+        scope: ProjectPath,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<HistoryListing>> {
+        self.search_local_history(scope, String::new(), cx)
+    }
+
+    pub fn search_local_history(
+        &self,
+        scope: ProjectPath,
+        query: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<HistoryListing>> {
+        let ProjectPath {
+            worktree_id: tree,
+            path: filter,
+        } = scope;
         let session = Session::new(self, tree, cx);
         cx.spawn(async move |project, cx| {
             let session = session?;
             let scope = session.scope.clone();
             let (records, unreadable) = cx.background_spawn(async move { scope.listing() }).await?;
-            let (entries, removed) = project.update(cx, |project, cx| {
+            let (candidates, removed) = project.update(cx, |project, cx| {
                 session.check(project, cx)?;
                 let mut entries = Vec::new();
                 let mut removed = Vec::new();
                 for record in records {
                     if session.record_allowed(project, &record, cx) {
-                        entries.push(record.entry);
+                        if filter.is_empty()
+                            || record.paths().any(|name| {
+                                RelPath::from_unix_str(name)
+                                    .is_ok_and(|path| path.starts_with(&filter))
+                            })
+                        {
+                            entries.push(record);
+                        }
                     } else {
                         removed.push(record.entry.id);
                     }
@@ -582,10 +662,32 @@ impl Project {
                     anyhow::Ok(())
                 })??;
             }
-            Ok(HistoryListing {
-                entries,
-                unreadable,
-            })
+            let (records, skipped) = if query.is_empty() || candidates.is_empty() {
+                (candidates, 0)
+            } else {
+                let scope = session.scope.clone();
+                let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let _cancel = util::defer({
+                    let cancelled = cancelled.clone();
+                    move || cancelled.store(true, Ordering::Release)
+                });
+                cx.background_spawn(
+                    async move { scope.search(candidates, &filter, &query, &cancelled) },
+                )
+                .await?
+            };
+            project.update(cx, |project, cx| {
+                session.check(project, cx)?;
+                let entries = records
+                    .into_iter()
+                    .filter(|record| session.record_allowed(project, record, cx))
+                    .map(|record| record.entry)
+                    .collect();
+                Ok(HistoryListing {
+                    entries,
+                    unreadable: unreadable + skipped,
+                })
+            })?
         })
     }
 
@@ -595,9 +697,12 @@ impl Project {
         id: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<HistoryOperation>> {
-        let session = Session::new(self, tree, cx);
+        let session = Session::new(self, tree, cx).and_then(|session| {
+            let checkout = self.refactoring_revision(tree, cx).context(RESTRICTED)?;
+            Ok((session, checkout))
+        });
         cx.spawn(async move |project, cx| {
-            let session = session?;
+            let (session, checkout) = session?;
             let scope = session.scope.clone();
             let record = cx
                 .background_spawn(async move { scope.record(&id) })
@@ -606,13 +711,16 @@ impl Project {
                 project.update(cx, |project, cx| session.documents(project, &record, cx))??;
             let observed = versions(&documents);
             let scope = session.scope.clone();
-            let id = record.entry.id.clone();
+            let observed_record = record.clone();
             let (changes, conflicts) = cx
-                .background_spawn(async move { scope.preview(&id, texts(documents)) })
+                .background_spawn(async move {
+                    scope.preview_record(&observed_record, texts(documents))
+                })
                 .await?;
             project.update(cx, |project, cx| {
                 ensure!(
-                    versions(&session.documents(project, &record, cx)?) == observed,
+                    checkout.is_current(project, cx)
+                        && versions(&session.documents(project, &record, cx)?) == observed,
                     STALE
                 );
                 Ok(HistoryOperation {
@@ -622,6 +730,7 @@ impl Project {
                     conflicts,
                     session,
                     record,
+                    checkout,
                     versions: Rc::new(RefCell::new(observed)),
                     selection: Rc::default(),
                 })
@@ -636,6 +745,7 @@ impl Project {
         if operation.tree != session.tree
             || operation.entry != operation.record.entry
             || operation.changes.len() != operation.record.files.len()
+            || !operation.checkout.is_current(self, cx)
         {
             return false;
         }
@@ -688,10 +798,14 @@ impl Project {
         cx.spawn(async move |project, cx| {
             let documents = capture?;
             let observed = versions(&documents);
-            let id = operation.entry.id.clone();
+            let record = operation.record.clone();
             let scope = operation.session.scope.clone();
+            operation
+                .checkout
+                .verify_checkout(scope.filesystem.as_ref())
+                .await?;
             let (changes, conflicts) = cx
-                .background_spawn(async move { scope.preview(&id, texts(documents)) })
+                .background_spawn(async move { scope.preview_record(&record, texts(documents)) })
                 .await?;
             ensure!(
                 selected.iter().all(|index| !conflicts.contains(index)
@@ -699,6 +813,7 @@ impl Project {
                 CONFLICT
             );
             project.update(cx, |project, cx| {
+                ensure!(project.local_history_current(&operation, cx), STALE);
                 let live = operation
                     .session
                     .documents(project, &operation.record, cx)?;
