@@ -1,5 +1,7 @@
 #[path = "java_application/journey.rs"]
 mod journey;
+#[path = "java_application/junit.rs"]
+mod junit;
 #[path = "java_application/services.rs"]
 mod services;
 
@@ -671,7 +673,9 @@ pub(super) fn preview(
             .read(cx)
             .language_server_for_id(version.server))
     })?;
-    let result = if spec["journey"] == true {
+    let result = if spec["junit"] == true {
+        scene.junit(root, cx)
+    } else if spec["journey"] == true {
         scene.debug_journey(root, cx)
     } else if let Some(mode) = services {
         scene.services(root, mode == "ready", cx)

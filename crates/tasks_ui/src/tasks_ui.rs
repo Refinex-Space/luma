@@ -17,6 +17,7 @@ use workspace::Workspace;
 mod maven_panel;
 mod modal;
 
+pub use maven_panel::ToggleBuildPanel;
 pub use modal::{Rerun, ShowAttachModal, Spawn, TaskOverrides, TaskSelection, TasksModal};
 
 /// Inserts `new_task` (pretty-printed JSON object text) at the end of the top-level JSON

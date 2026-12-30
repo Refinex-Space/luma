@@ -1202,6 +1202,9 @@ RunMain	运行 Java 主类
 EditApplication	编辑 Java 应用运行配置
 DebugMain	调试 Java 主类
 RunJavaTests	运行 Java 测试
+RerunJavaTests	重新运行当前 Java 测试
+RerunFailedJavaTests	重跑失败的 Java 测试
+ToggleFailedJavaTests	切换仅显示失败的 Java 测试
 DebugJavaTests	调试 Java 测试
 InstallJavaDebugTools	安装 Java 调试和测试工具
 AttachJavaDebugger	附加 Java 调试器

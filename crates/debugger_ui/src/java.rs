@@ -1,5 +1,6 @@
 mod application;
 pub(crate) mod parameters;
+mod results;
 #[cfg(feature = "test-support")]
 pub use application::ApplicationPreview;
 pub(crate) use application::{
@@ -17,8 +18,8 @@ use language::{Buffer, LocalFile as _};
 use project::{
     Event, File, Project, ProjectPath, WorktreeId,
     debugger::java::{
-        JavaCatalog, JavaTestResult, TestClass, TestMethod, TestScope, TestSpec, TestState,
-        scenario,
+        JavaCatalog, JavaTestResult, TestClass, TestMethod, TestRerun, TestScope, TestSpec,
+        TestState, scenario,
     },
     java_context::TestRelation,
     maven::test_run::{TestCase, TestOutcome, TestStatus},
@@ -50,6 +51,12 @@ actions!(
         DebugMain,
         /// Runs the selected Java tests.
         RunJavaTests,
+        /// Repeats the complete Maven selection in the current Java test results.
+        RerunJavaTests,
+        /// Repeats failed invocations or methods at the scope shown in Java test results.
+        RerunFailedJavaTests,
+        /// Toggles the filter for failed Java test cases in the current results.
+        ToggleFailedJavaTests,
         /// Debugs the selected Java tests.
         DebugJavaTests,
         /// Chooses a local JDWP port and project for the Java debugger.
@@ -475,8 +482,9 @@ struct Group {
 #[derive(Default)]
 struct Results {
     groups: BTreeMap<String, Group>,
-    failed: usize,
     skipped: usize,
+    failures: BTreeSet<usize>,
+    first_error: Option<usize>,
 }
 
 impl Results {
@@ -489,7 +497,10 @@ impl Results {
             match case.status {
                 TestStatus::Failed | TestStatus::Error => {
                     group.failed += 1;
-                    summary.failed += 1;
+                    summary.failures.insert(index);
+                    if case.status == TestStatus::Error && summary.first_error.is_none() {
+                        summary.first_error = Some(index);
+                    }
                 }
                 TestStatus::Skipped => {
                     group.skipped += 1;
@@ -528,6 +539,7 @@ struct Tree {
     selections: BTreeMap<View, Node>,
     result: Option<Arc<JavaTestResult>>,
     summary: Results,
+    show_all: bool,
     rows: Vec<Node>,
 }
 
@@ -570,13 +582,25 @@ impl Tree {
                 .rows
                 .extend(self.attach.iter().cloned().map(Node::Attach)),
             View::Results => {
+                let failed_only = !self.show_all && !self.summary.failures.is_empty();
                 for (class, group) in &self.summary.groups {
+                    if failed_only && group.failed == 0 {
+                        continue;
+                    }
                     let node = Node::Result(class.clone());
                     let expanded = self.expanded.contains(&node);
                     self.rows.push(node);
                     if expanded {
-                        self.rows
-                            .extend(group.cases.iter().copied().map(Node::Case));
+                        self.rows.extend(
+                            group
+                                .cases
+                                .iter()
+                                .copied()
+                                .filter(|index| {
+                                    !failed_only || self.summary.failures.contains(index)
+                                })
+                                .map(Node::Case),
+                        );
                     }
                 }
             }
@@ -828,6 +852,7 @@ impl JavaWorkspace {
         if self.view == View::Results {
             self.reset_cursor();
             self.rebuild();
+            self.select_first_failure();
         }
     }
 
@@ -1362,6 +1387,15 @@ impl JavaWorkspace {
         }
         let Some(catalog) = &self.catalog else { return };
         let run = catalog.run_with_relation(module, spec, label, relation, cx);
+        self.follow_run(run, window, cx);
+    }
+
+    fn follow_run(
+        &mut self,
+        run: Task<anyhow::Result<()>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.message = None;
         self.switch(View::Results, window, cx);
         let task = cx.spawn(async move |this, cx| {
@@ -1381,23 +1415,24 @@ impl JavaWorkspace {
         cx.notify();
     }
 
-    fn rerun_failed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(result) = &self.data.result
-            && let Some((spec, relation)) = result.failed_selection()
+    fn rerun(&mut self, scope: TestRerun, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view != View::Results
+            || self.pending.is_some()
+            || self.running(cx)
+            || !self.current(cx)
         {
-            if relation.is_some() && !result.is_current(self.project.read(cx), cx) {
-                return self.invalidate(cx);
-            }
-            // The original configuration label also selects the run-specific JDK.
-            self.run_tests(
-                result.module.clone(),
-                spec.clone(),
-                result.label.clone(),
-                relation.cloned(),
-                window,
-                cx,
-            );
+            return;
         }
+        let (Some(catalog), Some(result)) = (&self.catalog, &self.data.result) else {
+            return;
+        };
+        if !result.is_current(self.project.read(cx), cx)
+            || (scope == TestRerun::Failed && result.failed_selection().is_none())
+        {
+            return;
+        }
+        let run = catalog.rerun(result.clone(), scope, cx);
+        self.follow_run(run, window, cx);
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -1464,6 +1499,16 @@ impl JavaWorkspace {
 
     fn open_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.current(cx) {
+            return;
+        }
+        if self.view == View::Results
+            && self
+                .data
+                .result
+                .as_ref()
+                .is_none_or(|result| !result.is_current(self.project.read(cx), cx))
+        {
+            self.error(ui::t("Test results are out of date"), cx);
             return;
         }
         let failure = ui::t("Java source is unavailable or outside this worktree");
@@ -1659,14 +1704,8 @@ impl JavaWorkspace {
             Node::Result(class) => {
                 let group = self.data.summary.groups.get(class)?;
                 let detail = format!(
-                    "{}  {} {} · {} {} · {} {} · {} ms",
+                    "{} · {} ms",
                     group.engine.as_deref().unwrap_or_default(),
-                    group.cases.len() - group.failed - group.skipped,
-                    ui::t("Passed"),
-                    group.failed,
-                    ui::t("Failed"),
-                    group.skipped,
-                    ui::t("Skipped"),
                     group.duration
                 );
                 (
@@ -1703,12 +1742,8 @@ impl JavaWorkspace {
                     TestStatus::Error => (ui::t("Error"), IconName::Warning, Color::Error),
                     TestStatus::Skipped => (ui::t("Skipped"), IconName::Dash, Color::Muted),
                 };
-                let detail = format!(
-                    "{status} · {} ms  {}",
-                    case.duration_ms,
-                    case.message.as_deref().unwrap_or_default()
-                );
-                (case.name.clone(), detail, icon, color)
+                let detail = format!("{status} · {} ms", case.duration_ms);
+                (results::case_title(case), detail, icon, color)
             }
         };
         let description = format!("{title}  {detail}");
@@ -1968,21 +2003,9 @@ impl JavaWorkspace {
                 )
             })
             .when(self.view == View::Results, |bar| {
-                bar.child(
-                    Button::new("java-rerun-failed", ui::t("Rerun failed tests"))
-                        .start_icon(Icon::new(IconName::RotateCcw).size(IconSize::Small))
-                        .tab_index(0_isize)
-                        .disabled(
-                            busy || self
-                                .data
-                                .result
-                                .as_ref()
-                                .is_none_or(|result| result.failed_selection().is_none()),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| this.rerun_failed(window, cx))),
-                )
+                self.result_actions(bar, busy, cx)
             })
-            .when(open, |bar| {
+            .when(open && self.view != View::Results, |bar| {
                 bar.child(
                     Button::new("java-source", ui::t("Open source"))
                         .tab_index(0_isize)
@@ -2032,29 +2055,27 @@ impl JavaWorkspace {
         if self.view == View::Results
             && let Some(result) = &self.data.result
         {
-            let summary = &self.data.summary;
-            let (status, color) =
-                test_status(result.report.outcome(), result.is_current(project, cx));
+            let current = result.is_current(project, cx);
+            if current
+                && matches!(
+                    result.report.completed_outcome(),
+                    Some(TestOutcome::Passed | TestOutcome::Failed | TestOutcome::AllSkipped)
+                )
+            {
+                return None;
+            }
+            let (status, color) = test_status(result.report.outcome(), current);
             let error = result
                 .report
                 .error
                 .as_deref()
                 .map(ui::t)
-                .filter(|error| *error != status)
-                .unwrap_or_default();
-            return Some((
-                format!(
-                    "{status}  ·  {}  ·  {} {}  ·  {} {}  ·  {} {}  {error}",
-                    result.label,
-                    result.report.cases.len() - summary.failed - summary.skipped,
-                    ui::t("Passed"),
-                    summary.failed,
-                    ui::t("Failed"),
-                    summary.skipped,
-                    ui::t("Skipped")
-                ),
-                color,
-            ));
+                .filter(|error| *error != status);
+            let text = match error {
+                Some(error) if current => format!("{status} · {error}"),
+                _ => status.to_owned(),
+            };
+            return Some((text, color));
         }
         if !catalog.warnings.is_empty() {
             let warnings = catalog
@@ -2087,7 +2108,26 @@ impl Render for JavaWorkspace {
             .overflow_hidden()
             .bg(cx.theme().colors().editor_background)
             .track_focus(&self.focus)
-            .key_context("JavaDebugTests")
+            .key_context(if self.view == View::Results {
+                "JavaDebugTests JavaTestResults"
+            } else {
+                "JavaDebugTests"
+            })
+            .when(self.view == View::Results, |body| {
+                body.when(self.can_filter_results(), |body| {
+                    body.on_action(cx.listener(|this, _: &ToggleFailedJavaTests, window, cx| {
+                        this.toggle_failed(window, cx)
+                    }))
+                })
+                .on_action(cx.listener(|this, _: &RerunJavaTests, window, cx| {
+                    this.rerun(TestRerun::Selection, window, cx)
+                }))
+                .on_action(cx.listener(
+                    |this, _: &RerunFailedJavaTests, window, cx| {
+                        this.rerun(TestRerun::Failed, window, cx)
+                    },
+                ))
+            })
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
                 if this.view == View::Attach
@@ -2105,6 +2145,11 @@ impl Render for JavaWorkspace {
             }))
             .child(self.header(cx))
             .when(current, |body| body.child(self.actions(cx)))
+            .when(status.is_none() && self.view == View::Results, |body| {
+                body.when_some(self.data.result.as_deref(), |body, result| {
+                    body.child(self.test_summary(result))
+                })
+            })
             .when_some(status, |body, (message, color)| {
                 body.child(
                     h_flex()
@@ -2157,21 +2202,20 @@ impl Render for JavaWorkspace {
                 },
             )
             .when(current && !self.data.rows.is_empty(), |body| {
-                body.child(
-                    uniform_list(
-                        "java-tree",
-                        self.data.rows.len(),
-                        cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
-                            range
-                                .filter_map(|index| this.row(index, window, cx))
-                                .collect::<Vec<_>>()
-                        }),
-                    )
-                    .track_scroll(&self.scroll)
-                    .w_full()
-                    .min_h_0()
-                    .flex_1(),
+                let list = uniform_list(
+                    "java-tree",
+                    self.data.rows.len(),
+                    cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                        range
+                            .filter_map(|index| this.row(index, window, cx))
+                            .collect::<Vec<_>>()
+                    }),
                 )
+                .track_scroll(&self.scroll)
+                .w_full()
+                .min_h_0()
+                .flex_1();
+                body.child(self.with_test_details(list, cx))
             })
     }
 }
@@ -2533,7 +2577,7 @@ mod tests {
     }
 
     #[test]
-    fn result_groups_preserve_original_case_locations() {
+    fn java_test_result_groups_preserve_original_case_locations() {
         let case = |class: &str, status| TestCase {
             class: class.into(),
             name: "test".into(),
@@ -2548,7 +2592,9 @@ mod tests {
             case("p.A", TestStatus::Skipped),
             case("p.B", TestStatus::Error),
         ]);
-        assert_eq!(summary.failed, 2);
+        assert_eq!(summary.failures.len(), 2);
+        assert_eq!(summary.failures, BTreeSet::from([0, 3]));
+        assert_eq!(summary.first_error, Some(3));
         assert_eq!(summary.skipped, 1);
         assert_eq!(
             summary

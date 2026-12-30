@@ -55,6 +55,46 @@ fn commands(keymap: &gpui::Keymap, key: &str, context: &str, cx: &App) -> Vec<St
 const FULL_EDITOR: &str = "Workspace > Pane > Editor mode=full";
 
 #[gpui::test]
+fn native_keymap_java_results_repeat_the_test_selection_only(cx: &mut TestAppContext) {
+    let _app = init_keymap_test(cx);
+    cx.update(|cx| {
+        for platform in ["macos", "windows", "linux"] {
+            let keymap = platform_keymap(platform, cx);
+            let tree = "Workspace debugger_session > Pane > JavaDebugTests";
+            let results = "Workspace debugger_session > Pane > JavaDebugTests JavaTestResults";
+            let strokes = if platform == "macos" {
+                &["cmd-r", "cmd-ctrl-r", "alt-shift-r"][..]
+            } else {
+                &["ctrl-f5", "alt-shift-r"][..]
+            };
+            for stroke in strokes {
+                assert_eq!(
+                    commands(&keymap, stroke, results, cx),
+                    ["java::RerunJavaTests"],
+                    "{platform} {stroke}"
+                );
+                assert!(!commands(&keymap, stroke, tree, cx).iter().any(|name| {
+                    matches!(
+                        name.as_str(),
+                        "java::RerunJavaTests" | "debugger::RerunSession"
+                    )
+                }));
+                assert!(
+                    !commands(&keymap, stroke, FULL_EDITOR, cx)
+                        .iter()
+                        .any(|name| {
+                            matches!(
+                                name.as_str(),
+                                "java::RerunJavaTests" | "java::RerunFailedJavaTests"
+                            )
+                        })
+                );
+            }
+        }
+    });
+}
+
+#[gpui::test]
 fn native_keymap_services_and_debugger_respect_the_focused_control(cx: &mut TestAppContext) {
     let _app = init_keymap_test(cx);
     cx.update(|cx| {

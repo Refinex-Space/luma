@@ -6749,6 +6749,19 @@ No test methods found	未发现测试方法
 Default package	默认包
 Save to debug.json	保存到 debug.json
 Rerun failed tests	重跑失败测试
+Show only failed tests	只显示失败测试
+Show all tests	显示全部测试
+Rerun method	重跑整个方法
+Rerun methods	重跑全部方法
+Rerun class	重跑测试类
+Rerun package	重跑测试包
+Rerun module	重跑模块测试
+Rerun failed invocations	重跑失败调用
+Rerun failed methods	重跑失败方法
+Repeat the full Maven selection, including previously passing tests.	用 Maven 重跑上次选择的全部测试，包含已通过的用例。
+Compile with Maven and run only the failed JUnit invocations. Surefire JVM options do not apply.	使用 Maven 编译，仅重跑失败的 JUnit 调用。该进程不使用 Surefire 的 JVM 选项。
+Individual invocations are unavailable. Maven will repeat every invocation of the failed methods.	无法单独选择调用。Maven 会重跑失败方法的所有参数。
+Test invocations	测试调用
 No current failed tests	当前没有可重跑的失败测试
 The test JDK changed. Start a new run from Tests.	测试 JDK 已变更，请从测试列表发起新一轮运行。
 The test result changed. Run the method again.	测试结果已变更，请重新运行测试方法。

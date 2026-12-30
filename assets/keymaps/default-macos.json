@@ -1330,6 +1330,22 @@
     },
   },
   {
+    "context": "JavaDebugTests",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-r": null,
+    },
+  },
+  {
+    "context": "JavaDebugTests && JavaTestResults",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-r": "java::RerunJavaTests",
+      "cmd-ctrl-r": "java::RerunJavaTests",
+      "alt-shift-r": "java::RerunJavaTests",
+    },
+  },
+  {
     "context": "SpringBootDashboard",
     "use_key_equivalents": true,
     "bindings": {
