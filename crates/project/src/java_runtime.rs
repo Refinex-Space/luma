@@ -1,4 +1,4 @@
-pub(crate) use catalog::JavaTaskBinding;
+pub(crate) use catalog::{JavaTaskBinding, same_jdk_inventory};
 mod catalog;
 pub mod installer;
 pub use catalog::{

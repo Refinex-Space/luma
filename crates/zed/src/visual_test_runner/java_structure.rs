@@ -4,7 +4,7 @@ use gpui::{AnyWindowHandle, FocusHandle, KeyUpEvent, Keystroke};
 use project::{
     ProjectPath,
     java_runtime::{JdkRole, jdk_settings},
-    trusted_worktrees::{self, PathTrust, TrustedWorktrees},
+    trusted_worktrees::{PathTrust, TrustedWorktrees},
 };
 use serde_json::{Value, json};
 use settings_ui::ProjectStructurePreview;
@@ -143,6 +143,20 @@ impl Scene<'_> {
             !discarded.dirty && cx.read(jdk_settings) == initial,
             "Discard did not restore the saved choice"
         );
+        let size = cx.update_window(self.handle, |_, window, _| window.viewport_size())?;
+        if size.height < px(500.) {
+            cx.simulate_event(
+                self.handle,
+                gpui::ScrollEvent {
+                    position: point(size.width * 0.7, size.height * 0.6),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-165.))),
+                    modifiers: Default::default(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                    source: gpui::ScrollSource::Pointer,
+                },
+            );
+        }
+        self.capture("05e-spring-tools", "Build tools", cx)?;
         self.activate(6, cx)?;
         self.activate(10, cx)?;
         self.capture("06-builds", "Build tools", cx)?;
@@ -230,7 +244,7 @@ impl Scene<'_> {
     }
 }
 
-fn capture(
+pub(super) fn capture(
     handle: AnyWindowHandle,
     name: &str,
     output: &Path,
@@ -288,6 +302,12 @@ pub(super) fn preview(
     fs::write(root.join("warehouse/gradlew"), "")?;
     config["gradle_installations"] =
         json!({(root.join("workers").display().to_string()):root.with_file_name("missing-gradle")});
+    let spring = root
+        .with_file_name("Spring Tools")
+        .join("spring-boot-language-server-exec.jar");
+    fs::create_dir(spring.parent().context("isolated Spring Tools")?)?;
+    fs::write(&spring, [])?;
+    config["lsp"]["spring-boot"] = json!({"settings":{"server_jar":spring,"keep":true}});
     let text = serde_json::to_string_pretty(&config)?;
     fs::write(paths::settings_file(), &text)?;
     cx.update_global::<settings::SettingsStore, _>(|store, cx| {
@@ -301,7 +321,6 @@ pub(super) fn preview(
         )?;
         theme::GlobalTheme::update_theme(cx, registry.get(theme)?);
         app.languages.set_theme(cx.theme().clone());
-        trusted_worktrees::init(Default::default(), cx);
         settings_ui::set_project_structure_preview_size(dimensions, cx);
         cx.clear_key_bindings();
         for path in [
@@ -316,7 +335,8 @@ pub(super) fn preview(
         }
         Ok(())
     })?;
-    let project = create_project_with_worktree(root, &app, cx)?;
+    let project = spring::local_java_project(&app, cx);
+    let project = add_visual_worktree(project, root, cx)?;
     let file = spring::wait_for(cx, 10, "module source", |cx| {
         let project = project.read(cx);
         Ok(project
@@ -325,7 +345,6 @@ pub(super) fn preview(
     })?;
     cx.update(|cx| {
         let store = project.read(cx).worktree_store();
-        trusted_worktrees::track_worktree_trust(store.clone(), None, None, None, cx);
         let trust = TrustedWorktrees::try_get_global(cx).context("Missing trust store")?;
         trust.update(cx, |trust, cx| {
             trust.trust(

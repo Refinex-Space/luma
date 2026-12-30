@@ -289,7 +289,7 @@ impl JdkManager {
         cx.notify();
         // Apply the change to the queued writer's copy so another window's edits survive.
         let (sender, receiver) = oneshot::channel();
-        let installations = self.gradle_edits();
+        let installations = self.installation_edits();
         let project = self.project.downgrade();
         let completion = cx
             .global::<SettingsStore>()
@@ -330,7 +330,12 @@ impl JdkManager {
                     }
                     Err(error) => {
                         this.cancel_deferred_reload();
-                        this.error(ui::t("Could not save JDK settings."), error, cx);
+                        let message = if this.structure.is_some() {
+                            ui::t("Could not save settings")
+                        } else {
+                            ui::t("Could not save JDK settings.")
+                        };
+                        this.error(message, error, cx);
                     }
                 }
             })

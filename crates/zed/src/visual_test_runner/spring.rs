@@ -223,7 +223,33 @@ pub(super) fn wait_for<T>(
     }
 }
 
-fn server(project: &Project, tree: WorktreeId, cx: &App) -> Option<Arc<lsp::LanguageServer>> {
+pub(super) fn local_java_project(
+    app_state: &AppState,
+    cx: &mut VisualTestAppContext,
+) -> Entity<Project> {
+    cx.update(|cx| {
+        trusted_worktrees::init(Default::default(), cx);
+        Project::local(
+            app_state.client.clone(),
+            app_state.managed_resources.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            app_state.fs.clone(),
+            Some(Default::default()),
+            LocalProjectFlags {
+                init_worktree_trust: true,
+                watch_global_configs: false,
+            },
+            cx,
+        )
+    })
+}
+
+pub(super) fn server(
+    project: &Project,
+    tree: WorktreeId,
+    cx: &App,
+) -> Option<Arc<lsp::LanguageServer>> {
     let id = project.spring_project(tree)?.server_id()?;
     project.lsp_store().read(cx).language_server_for_id(id)
 }
@@ -386,22 +412,7 @@ pub(super) fn preview(
         },
         None,
     )));
-    let project = cx.update(|cx| {
-        trusted_worktrees::init(Default::default(), cx);
-        Project::local(
-            app_state.client.clone(),
-            app_state.managed_resources.clone(),
-            app_state.user_store.clone(),
-            app_state.languages.clone(),
-            app_state.fs.clone(),
-            Some(Default::default()),
-            LocalProjectFlags {
-                init_worktree_trust: true,
-                watch_global_configs: false,
-            },
-            cx,
-        )
-    });
+    let project = local_java_project(&app_state, cx);
     let dashboard = std::env::var_os("LUMA_BOOT_DASHBOARD").is_some();
     if dashboard || jvm || processing || microservices {
         cx.update(debugger_ui::init);

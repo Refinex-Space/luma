@@ -513,10 +513,7 @@ pub(super) fn hidden_homes(
         .collect()
 }
 
-pub fn scan_jdks(config: &JdkSettingsContent, excluded_roots: &[PathBuf]) -> JdkInventory {
-    let mut inventory = JdkInventory::default();
-    let hidden = hidden_homes(config, excluded_roots);
-    let mut by_path = BTreeMap::new();
+fn configured_homes(config: &JdkSettingsContent) -> BTreeSet<String> {
     let mut configured = BTreeSet::new();
     configured.extend(config.default.iter().cloned());
     for project in config.projects.iter().flat_map(|items| items.values()) {
@@ -546,6 +543,21 @@ pub fn scan_jdks(config: &JdkSettingsContent, excluded_roots: &[PathBuf]) -> Jdk
                 .cloned(),
         );
     }
+    configured
+}
+
+pub(crate) fn same_jdk_inventory(left: &JdkSettingsContent, right: &JdkSettingsContent) -> bool {
+    left == right
+        || (left.homes == right.homes
+            && left.hidden == right.hidden
+            && configured_homes(left) == configured_homes(right))
+}
+
+pub fn scan_jdks(config: &JdkSettingsContent, excluded_roots: &[PathBuf]) -> JdkInventory {
+    let mut inventory = JdkInventory::default();
+    let hidden = hidden_homes(config, excluded_roots);
+    let mut by_path = BTreeMap::new();
+    let configured = configured_homes(config);
     let candidates = config
         .homes
         .iter()

@@ -2,7 +2,7 @@ use super::build_tools::Access;
 use super::*;
 use project::{
     LspStoreEvent, java_project::JavaImportStatus, java_runtime::JdkOrigin,
-    lsp_store::JavaServerStatus,
+    lsp_store::JavaServerStatus, spring::SpringStatus,
 };
 use settings::{SettingsContent, SettingsFile};
 use std::collections::BTreeMap;
@@ -10,15 +10,27 @@ use workspace::{Toast, notifications::NotificationId};
 
 #[derive(Default)]
 pub(super) struct State {
-    pub(super) edits: BTreeMap<PathBuf, InstallationEdit>,
+    pub(super) edits: InstallationEdits,
     pub(super) repair: Option<JdkRole>,
     pub(super) busy: Option<Operation>,
     restart: Option<(Access, JdkRole)>,
     maven: Option<(gpui::EntityId, Subscription)>,
 }
 
+#[derive(Clone, Default)]
+pub(in crate::jdk_manager) struct InstallationEdits {
+    gradle: BTreeMap<PathBuf, InstallationEdit>,
+    spring: Option<InstallationEdit>,
+}
+
+impl InstallationEdits {
+    pub(super) fn is_empty(&self) -> bool {
+        self.gradle.is_empty() && self.spring.is_none()
+    }
+}
+
 #[derive(Clone)]
-pub(in crate::jdk_manager) struct InstallationEdit {
+struct InstallationEdit {
     access: Access,
     previous: Option<PathBuf>,
     selected: Option<PathBuf>,
@@ -27,6 +39,8 @@ pub(in crate::jdk_manager) struct InstallationEdit {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Operation {
     Validate,
+    SelectSpringJar,
+    ValidateSpringJar,
     Restart,
     Import,
 }
@@ -49,6 +63,10 @@ impl Operation {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Validate => ui::t("Checking Gradle installation…"),
+            Self::SelectSpringJar => {
+                ui::t("Choose a trusted Spring Tools JAR outside the workspace.")
+            }
+            Self::ValidateSpringJar => ui::t("Checking Spring Tools JAR…"),
             Self::Restart => ui::t("Restarting language service…"),
             Self::Import => ui::t("Reloading project model…"),
         }
@@ -94,9 +112,13 @@ fn configured(content: &SettingsContent, root: &Path) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-pub(crate) fn apply_installations(
+fn invalid_jar() -> &'static str {
+    ui::t("Could not select Spring Tools. Choose a trusted JAR outside the workspace.")
+}
+
+pub(in crate::jdk_manager) fn apply_installations(
     content: &mut SettingsContent,
-    edits: &BTreeMap<PathBuf, InstallationEdit>,
+    edits: &InstallationEdits,
     owner: &WeakEntity<Project>,
     cx: &App,
 ) -> Result<bool> {
@@ -106,7 +128,7 @@ pub(crate) fn apply_installations(
     let project = owner.upgrade().context(changed())?;
     let project = project.read(cx);
     let mut values = content.gradle_installations.clone().unwrap_or_default();
-    for (root, edit) in edits {
+    for (root, edit) in &edits.gradle {
         ensure!(
             Access::read(project, edit.access.tree, &edit.access.root, cx).as_ref()
                 == Some(&edit.access)
@@ -128,10 +150,32 @@ pub(crate) fn apply_installations(
             values.remove(key);
         }
     }
-    let next = (!values.is_empty()).then_some(values);
-    let changed = content.gradle_installations != next;
-    content.gradle_installations = next;
-    Ok(changed)
+    // Check every conflict before touching the writer's copy. A failed callback
+    // still lets the settings queue serialize that copy.
+    if let Some(edit) = &edits.spring {
+        ensure!(
+            Access::read(project, edit.access.tree, &edit.access.root, cx).as_ref()
+                == Some(&edit.access)
+                && edit
+                    .selected
+                    .as_ref()
+                    .is_none_or(|path| project.find_worktree(path, cx).is_none()),
+            "{}",
+            changed()
+        );
+        project::spring::update_server_jar(
+            content,
+            edit.previous.as_deref(),
+            edit.selected.as_deref(),
+        )
+        .context(ui::t(
+            "The Spring Tools JAR changed in another window. Discard changes and try again.",
+        ))?;
+    }
+    if !edits.gradle.is_empty() {
+        content.gradle_installations = (!values.is_empty()).then_some(values);
+    }
+    Ok(true)
 }
 
 pub(crate) fn observe_service_failures(
@@ -227,7 +271,7 @@ impl JdkManager {
         })
     }
 
-    pub(in crate::jdk_manager) fn gradle_edits(&self) -> BTreeMap<PathBuf, InstallationEdit> {
+    pub(in crate::jdk_manager) fn installation_edits(&self) -> InstallationEdits {
         self.structure
             .as_ref()
             .map(|state| state.environment.edits.clone())
@@ -239,6 +283,7 @@ impl JdkManager {
             .as_ref()?
             .environment
             .edits
+            .gradle
             .get(root)
             .map(|edit| edit.selected.as_deref())
     }
@@ -258,7 +303,7 @@ impl JdkManager {
         if self.saving || state.environment.busy.is_some() || !root.starts_with(&access.root) {
             return;
         }
-        let previous = if let Some(edit) = state.environment.edits.get(&root) {
+        let previous = if let Some(edit) = state.environment.edits.gradle.get(&root) {
             edit.previous.clone()
         } else {
             cx.global::<SettingsStore>()
@@ -289,11 +334,11 @@ impl JdkManager {
                 match selected {
                     _ if !valid => this.status = Some((changed().into(), Color::Warning)),
                     Ok(value) if value == previous => {
-                        state.environment.edits.remove(&root);
+                        state.environment.edits.gradle.remove(&root);
                     }
                     Ok(selected) => {
                         let edit = InstallationEdit { access, previous, selected };
-                        state.environment.edits.insert(root, edit);
+                        state.environment.edits.gradle.insert(root, edit);
                     }
                     Err(_) => {
                         let message = ui::t(
@@ -303,6 +348,113 @@ impl JdkManager {
                     }
                 }
                 cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn spring_draft(&self) -> Option<&InstallationEdit> {
+        self.structure.as_ref()?.environment.edits.spring.as_ref()
+    }
+
+    fn spring_jar(&self, cx: &App) -> Option<PathBuf> {
+        match self.spring_draft() {
+            Some(edit) => edit.selected.clone(),
+            None => project::spring::user_server_jar(cx),
+        }
+    }
+
+    fn spring_edit(&self, cx: &App) -> Option<InstallationEdit> {
+        if self.busy() || self.structure.as_ref()?.section != Section::Tools {
+            return None;
+        }
+        let previous = match self.spring_draft() {
+            Some(edit) => edit.previous.clone(),
+            None => project::spring::user_server_jar(cx),
+        };
+        Some(InstallationEdit {
+            access: self.build_access(cx)?,
+            previous,
+            selected: None,
+        })
+    }
+
+    fn stage_spring_jar(&mut self, edit: InstallationEdit, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.structure {
+            state.environment.edits.spring = (edit.selected != edit.previous).then_some(edit);
+            self.status = None;
+            cx.notify();
+        }
+    }
+
+    fn clear_spring_jar(&mut self, cx: &mut Context<Self>) {
+        if let Some(edit) = self.spring_edit(cx) {
+            self.stage_spring_jar(edit, cx);
+        }
+    }
+
+    fn choose_spring_jar(&mut self, cx: &mut Context<Self>) {
+        let Some(mut edit) = self.spring_edit(cx) else {
+            return;
+        };
+        let Some(state) = &mut self.structure else {
+            return;
+        };
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            directories: false,
+            files: true,
+            multiple: false,
+            prompt: Some(ui::t("Use trusted Spring Tools JAR").into()),
+        });
+        let fs = self.project.read(cx).fs().clone();
+        let excluded = roots(self.project.read(cx), cx);
+        self.saving = true;
+        state.environment.busy = Some(Operation::SelectSpringJar);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                let Some(path) = selection.await??.and_then(|paths| paths.into_iter().next())
+                else {
+                    return anyhow::Ok(None);
+                };
+                this.update(cx, |this, cx| {
+                    ensure!(
+                        this.build_access(cx).as_ref() == Some(&edit.access)
+                            && roots(this.project.read(cx), cx) == excluded,
+                        changed()
+                    );
+                    if let Some(state) = &mut this.structure {
+                        state.environment.busy = Some(Operation::ValidateSpringJar);
+                    }
+                    cx.notify();
+                    anyhow::Ok(())
+                })??;
+                project::spring::validate_server_jar(fs.as_ref(), &path, &excluded)
+                    .await
+                    .map(Some)
+            }
+            .await;
+            this.update(cx, |this, cx| {
+                this.saving = false;
+                let Some(state) = &mut this.structure else {
+                    return;
+                };
+                state.environment.busy = None;
+                cx.notify();
+                if state.section != Section::Tools || matches!(result, Ok(None)) {
+                    return;
+                }
+                if this.build_access(cx).as_ref() != Some(&edit.access)
+                    || roots(this.project.read(cx), cx) != excluded
+                {
+                    this.status = Some((changed().into(), Color::Warning));
+                } else if let Ok(Some(path)) = result {
+                    edit.selected = Some(path);
+                    this.stage_spring_jar(edit, cx);
+                } else {
+                    this.status = Some((invalid_jar().into(), Color::Error));
+                }
             })
             .log_err();
         })
@@ -389,13 +541,24 @@ impl JdkManager {
             cx.notify();
             return;
         }
-        let edits = self.gradle_edits();
+        let edits = &state.environment.edits;
         let approval = access.filter(|_| scoped);
         let project = self.project.downgrade();
-        let reload = approval.clone().zip(restart);
+        // The settings observer replaces a changed launcher. Unrelated edits
+        // (such as a compiler JDK) still need the explicit restart.
+        let reload = approval.clone().zip(restart).filter(|(access, role)| {
+            *role != JdkRole::Spring
+                || self
+                    .project
+                    .read(cx)
+                    .spring_project(access.tree)
+                    .is_none_or(|service| {
+                        service.uses_launcher(self.spring_jar(cx).as_deref(), &next)
+                    })
+        });
         let mut checks = Vec::new();
-        for (directory, edit) in &edits {
-            if self.build_access(cx).as_ref() != Some(&edit.access) {
+        for (directory, edit) in &edits.gradle {
+            if approval.as_ref() != Some(&edit.access) {
                 self.status = Some((changed().into(), Color::Error));
                 cx.notify();
                 return;
@@ -404,17 +567,37 @@ impl JdkManager {
                 let validate = self.project.update(cx, |project, cx| {
                     project.validate_gradle_home(directory.clone(), home.clone(), cx)
                 });
-                checks.push((home.clone(), validate));
+                checks.push((home.clone(), validate, changed()));
+            }
+        }
+        let mut spring_roots = None;
+        if let Some(edit) = &edits.spring {
+            if approval.as_ref() != Some(&edit.access) {
+                self.status = Some((changed().into(), Color::Error));
+                cx.notify();
+                return;
+            }
+            if let Some(path) = &edit.selected {
+                let fs = self.project.read(cx).fs().clone();
+                let excluded = roots(self.project.read(cx), cx);
+                spring_roots = Some(excluded.clone());
+                let validate = cx.background_spawn({
+                    let path = path.clone();
+                    async move {
+                        project::spring::validate_server_jar(fs.as_ref(), &path, &excluded).await
+                    }
+                });
+                checks.push((path.clone(), validate, invalid_jar()));
             }
         }
         self.saving = true;
         self.status = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let mut valid = true;
-            for (expected, task) in checks {
+            let mut failure = None;
+            for (expected, task, message) in checks {
                 if task.await.as_ref().ok() != Some(&expected) {
-                    valid = false;
+                    failure = Some(message);
                     break;
                 }
             }
@@ -422,9 +605,9 @@ impl JdkManager {
                 let stale = approval.as_ref().is_some_and(|access| {
                     this.build_access(cx).as_ref() != Some(access)
                 });
-                if !valid || stale {
+                if failure.is_some() || stale {
                     this.saving = false;
-                    this.status = Some((changed().into(), Color::Error));
+                    this.status = Some((failure.unwrap_or_else(changed).into(), Color::Error));
                     cx.notify();
                     return;
                 }
@@ -435,7 +618,8 @@ impl JdkManager {
                     if let Some(access) = approval {
                         let owner = project.upgrade().context(changed())?;
                         ensure!(
-                            Access::read(owner.read(cx), access.tree, &access.root, cx) == Some(access),
+                            Access::read(owner.read(cx), access.tree, &access.root, cx) == Some(access)
+                                && spring_roots.as_ref().is_none_or(|excluded| roots(owner.read(cx), cx) == *excluded),
                             "{}",
                             changed()
                         );
@@ -470,7 +654,7 @@ impl JdkManager {
         self.settings = applied;
         let restart = self.structure.as_mut().and_then(|state| {
             state.saved = self.settings.clone();
-            state.environment.edits.clear();
+            state.environment.edits = Default::default();
             state.environment.restart.take()
         });
         self.refresh(cx);
@@ -481,6 +665,47 @@ impl JdkManager {
                 self.restart_service(role, cx);
             }
         }
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl ProjectStructurePreview {
+    pub fn stage_compiler(
+        handle: AnyWindowHandle,
+        target: ProjectPath,
+        cx: &mut App,
+    ) -> Result<()> {
+        let handle = handle
+            .downcast::<JdkManager>()
+            .context("Missing Project Structure")?;
+        handle.update(cx, |manager, _, cx| {
+            let root = manager.root.clone().context("Missing project root")?;
+            let sdk = resolve_jdk(&manager.settings, &root, None, JdkRole::Project, None)
+                .home
+                .context("Missing project SDK")?;
+            manager.locate_service(Some(JdkRole::Spring), Some(&target), cx);
+            manager.assign(
+                Some((scope_for(&root, &root), JdkRole::Compiler)),
+                Some(sdk),
+                cx,
+            );
+            ensure!(manager.settings_modified(), "Compiler JDK not staged");
+            Ok(())
+        })?
+    }
+
+    pub fn apply_and_restart_spring(handle: AnyWindowHandle, cx: &mut App) -> Result<()> {
+        let handle = handle
+            .downcast::<JdkManager>()
+            .context("Missing Project Structure")?;
+        handle.update(cx, |manager, _, cx| {
+            ensure!(
+                !manager.busy() && manager.settings_modified(),
+                "No pending JDK change"
+            );
+            manager.restart_service(JdkRole::Spring, cx);
+            Ok(())
+        })?
     }
 }
 
@@ -523,6 +748,27 @@ impl JdkManager {
         let Some(access) = self.build_access(cx) else {
             return;
         };
+        if role == JdkRole::Spring
+            && let Some(service) = self.project.read(cx).spring_project(access.tree)
+        {
+            if !matches!(
+                service.status,
+                SpringStatus::Ready
+                    | SpringStatus::Incomplete
+                    | SpringStatus::Failed(_)
+                    | SpringStatus::Indexing
+                    | SpringStatus::NotConfigured
+            ) || self.spring_jar(cx).is_none()
+            {
+                return;
+            }
+            self.status = None;
+            self.project.update(cx, |project, cx| {
+                project.restart_spring_tools(access.tree, cx)
+            });
+            cx.notify();
+            return;
+        }
         if let Some(state) = &mut self.structure {
             state.environment.busy = Some(Operation::Restart);
         }
@@ -728,6 +974,12 @@ impl JdkManager {
                     },
                 );
             }
+        }
+        if project
+            .spring_project(tree)
+            .is_some_and(|spring| matches!(spring.status, SpringStatus::Failed(_)))
+        {
+            issue(JdkRole::Spring, ui::t("Spring Tools could not start."));
         }
         if self
             .preview
@@ -959,6 +1211,66 @@ impl JdkManager {
             )
     }
 
+    fn spring_jar_control(
+        &self,
+        access: &Access,
+        jar: Option<&Path>,
+        restart: Option<Button>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let title = ui::t("Spring Tools JAR (user)");
+        let path = jar
+            .map(build_tools::installation_path)
+            .unwrap_or_else(|| ui::t("Not configured").into());
+        let (path, color) = if self.spring_draft().is_some() {
+            (format!("{} · {path}", ui::t("Unsaved")), Color::Modified)
+        } else {
+            (path, Color::Default)
+        };
+        let choose = Button::new("choose-spring-jar", ui::t("Choose trusted JAR…"))
+            .start_icon(Icon::new(IconName::FolderOpen).size(IconSize::Small))
+            .tab_index(0isize)
+            .aria_label(ui::t("Select Spring Tools JAR"))
+            .aria_description(format!("{title} · {path}"))
+            .disabled(self.busy())
+            .on_click(cx.listener({
+                let access = access.clone();
+                move |this, _, _, cx| {
+                    if this.build_access(cx).as_ref() == Some(&access) {
+                        this.choose_spring_jar(cx);
+                    }
+                }
+            }));
+        let clear = Button::new("clear-spring-jar", ui::t("Clear binding"))
+            .tab_index(0isize)
+            .aria_label(format!("{} · {title}", ui::t("Clear binding")))
+            .disabled(self.busy() || jar.is_none())
+            .on_click(cx.listener({
+                let access = access.clone();
+                move |this, _, _, cx| {
+                    if this.build_access(cx).as_ref() == Some(&access) {
+                        this.clear_spring_jar(cx);
+                    }
+                }
+            }));
+        let row = v_flex()
+            .debug_selector(|| "spring-tools-jar".into())
+            .w_full()
+            .gap_1()
+            .child(build_tools::field(title, path, color))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(choose)
+                    .child(clear)
+                    .children(restart),
+            );
+        self.focus_row("spring-tools-jar", row, window, cx)
+    }
+
     fn service_control(
         &self,
         scope: &Scope,
@@ -974,84 +1286,137 @@ impl JdkManager {
         let Some(access) = self.build_access(cx) else {
             return content;
         };
-        let services = self.project.read(cx).java_servers(access.tree, cx);
+        let jar = if role == JdkRole::Spring {
+            self.spring_jar(cx)
+        } else {
+            None
+        };
+        let project = self.project.read(cx);
         let mut active = false;
         let mut pending = false;
-        for service in services.iter().filter(|service| service.role == role) {
-            active = true;
-            let (label, color) = match &service.status {
-                JavaServerStatus::Starting => {
-                    pending = true;
-                    (ui::t("Starting…").to_owned(), Color::Muted)
-                }
-                JavaServerStatus::Failed => (
-                    ui::t("Language service failed to start.").to_owned(),
+        let show_restart;
+        if role == JdkRole::Spring
+            && let Some(service) = project.spring_project(access.tree)
+        {
+            let status = &service.status;
+            let (label, color) = match status {
+                SpringStatus::Importing => (ui::t("Importing Java project…"), Color::Muted),
+                SpringStatus::NoSpring => (ui::t("No Spring modules detected"), Color::Muted),
+                SpringStatus::NotConfigured => (ui::t("Not configured"), Color::Muted),
+                SpringStatus::Starting => (ui::t("Starting Spring Tools…"), Color::Muted),
+                SpringStatus::Indexing => (ui::t("Indexing Spring beans…"), Color::Muted),
+                SpringStatus::Ready => (ui::t("Running"), Color::Success),
+                SpringStatus::Incomplete => (ui::t("Partial Spring index"), Color::Warning),
+                SpringStatus::Failed(_) => (
+                    ui::t(
+                        "Spring Tools failed. Check the JAR or review the JDK in Project Structure.",
+                    ),
                     Color::Error,
                 ),
-                JavaServerStatus::Running { java_home } => {
-                    let label = java_home
-                        .as_ref()
-                        .map(|home| format!("{} · {}", ui::t("Running with"), home.display()))
-                        .unwrap_or_else(|| ui::t("Running").to_owned());
-                    (label, Color::Muted)
-                }
             };
-            content = content.child(detail(label, color));
-        }
-        if role == JdkRole::Spring && !active {
-            return content;
-        }
-        let label = if self.settings_modified() {
-            ui::t("Apply and restart")
-        } else if active {
-            ui::t("Restart service")
+            if !matches!(status, SpringStatus::NotConfigured) {
+                content = content.child(
+                    div()
+                        .id("spring-tools-status")
+                        .role(if color == Color::Error {
+                            Role::Alert
+                        } else {
+                            Role::Status
+                        })
+                        .aria_label(label)
+                        .child(detail(label, color)),
+                );
+            }
+            show_restart = jar.is_some()
+                && !matches!(status, SpringStatus::NoSpring | SpringStatus::Importing);
+            active = !matches!(status, SpringStatus::NotConfigured);
+            pending = matches!(status, SpringStatus::Starting);
         } else {
-            ui::t("Start service")
-        };
-        let missing = if role == JdkRole::Jdtls {
-            self.preview
-                .as_ref()
-                .is_none_or(|preview| preview.jdt_launcher.is_none())
-        } else {
-            resolve_jdk(&self.settings, &scope.root, None, role, None)
-                .home
-                .as_ref()
-                .is_some_and(|home| {
-                    self.scan.is_some()
-                        || self
-                            .installation(home)
-                            .is_none_or(|jdk| compatibility_issue(jdk, role, None).is_some())
-                })
-        };
-        content.child(
-            h_flex().child(
-                Button::new(
-                    if role == JdkRole::Jdtls {
-                        "restart-jdtls"
-                    } else {
-                        "restart-spring"
-                    },
-                    label,
-                )
-                .style(ButtonStyle::Outlined)
-                .start_icon(
-                    Icon::new(if active {
-                        IconName::RotateCw
-                    } else {
-                        IconName::PlayOutlined
-                    })
-                    .size(IconSize::Small),
-                )
-                .tab_index(0isize)
-                .disabled(self.busy() || pending || missing)
-                .aria_label(format!("{label} · {}", role_name(role, false)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.build_access(cx).as_ref() == Some(&access) {
-                        this.restart_service(role, cx);
+            for service in project
+                .java_servers(access.tree, cx)
+                .iter()
+                .filter(|service| service.role == role)
+            {
+                active = true;
+                let (label, color) = match &service.status {
+                    JavaServerStatus::Starting => {
+                        pending = true;
+                        (ui::t("Starting…").to_owned(), Color::Muted)
                     }
-                })),
-            ),
-        )
+                    JavaServerStatus::Failed => (
+                        ui::t("Language service failed to start.").to_owned(),
+                        Color::Error,
+                    ),
+                    JavaServerStatus::Running { java_home } => {
+                        let label = java_home
+                            .as_ref()
+                            .map(|home| format!("{} · {}", ui::t("Running with"), home.display()))
+                            .unwrap_or_else(|| ui::t("Running").to_owned());
+                        (label, Color::Muted)
+                    }
+                };
+                content = content.child(detail(label, color));
+            }
+            show_restart = role == JdkRole::Jdtls || active;
+            if jar.is_some() && !active {
+                content = content.child(detail(ui::t("Java model not loaded"), Color::Muted));
+            }
+        }
+        let restart = show_restart.then(|| {
+            let label = if self.settings_modified() {
+                ui::t("Apply and restart")
+            } else if active {
+                ui::t("Restart service")
+            } else {
+                ui::t("Start service")
+            };
+            let missing = if role == JdkRole::Jdtls {
+                self.preview
+                    .as_ref()
+                    .is_none_or(|preview| preview.jdt_launcher.is_none())
+            } else {
+                resolve_jdk(&self.settings, &scope.root, None, role, None)
+                    .home
+                    .as_ref()
+                    .is_some_and(|home| {
+                        self.scan.is_some()
+                            || self
+                                .installation(home)
+                                .is_none_or(|jdk| compatibility_issue(jdk, role, None).is_some())
+                    })
+            };
+            let access = access.clone();
+            Button::new(
+                if role == JdkRole::Jdtls {
+                    "restart-jdtls"
+                } else {
+                    "restart-spring"
+                },
+                label,
+            )
+            .style(ButtonStyle::Outlined)
+            .start_icon(
+                Icon::new(if active {
+                    IconName::RotateCw
+                } else {
+                    IconName::PlayOutlined
+                })
+                .size(IconSize::Small),
+            )
+            .tab_index(0isize)
+            .disabled(self.busy() || pending || missing)
+            .aria_label(format!("{label} · {}", role_name(role, false)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.build_access(cx).as_ref() == Some(&access) {
+                    this.restart_service(role, cx);
+                }
+            }))
+        });
+        if role == JdkRole::Spring {
+            content.child(self.spring_jar_control(&access, jar.as_deref(), restart, window, cx))
+        } else {
+            content.child(self.focus_row("jdtls-actions", h_flex().children(restart), window, cx))
+        }
     }
 
     pub(super) fn render_environment(
@@ -1122,6 +1487,299 @@ mod tests {
     use gpui::TestAppContext;
     use language::{FakeLspAdapter, Language, LanguageConfig, LanguageMatcher};
     use serde_json::json;
+
+    #[gpui::test]
+    async fn spring_tools_jar_is_staged_and_merged_only_in_user_settings(cx: &mut TestAppContext) {
+        let (project, fs) = crate::jdk_manager::tests::project(cx).await;
+        let original = Path::new(util::path!("/installed/first.jar"));
+        let replacement = Path::new(util::path!("/installed/second.jar"));
+        let inside = Path::new(util::path!("/tools/other.jar"));
+        let alias = Path::new(util::path!("/installed/alias.jar"));
+        fs.insert_tree(
+            util::path!("/installed"),
+            json!({"first.jar":"", "second.jar":"", "bad.txt":"", "directory.jar":{}}),
+        )
+        .await;
+        fs.insert_file(inside, Vec::new()).await;
+        fs.insert_symlink(alias, inside.to_owned()).await;
+        let mut user = json!({
+            "gradle_installations": {(util::path!("/project")): util::path!("/installed/gradle")},
+            "lsp": {
+                "spring-boot": {"settings":{"server_jar":original, "keep":true}},
+                "jdtls": {"settings":{"keep":1}}
+            },
+            "tab_size": 6
+        });
+        fs.insert_tree(
+            paths::config_dir(),
+            json!({"settings.json":user.to_string()}),
+        )
+        .await;
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(&user.to_string(), cx)
+                .result()
+                .expect("user settings");
+        });
+        let target = project.read_with(cx, |project, cx| {
+            project
+                .find_project_path(Path::new(util::path!("/project")), cx)
+                .expect("project")
+        });
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            open_target(
+                workspace,
+                &OpenProjectStructure {
+                    target: Some(target),
+                    ..Default::default()
+                },
+                Some(JdkRole::Spring),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let handle = cx
+            .update(|_, cx| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|window| window.downcast::<JdkManager>())
+            })
+            .expect("project structure");
+        let choose = |path: Option<&Path>, cx: &mut gpui::VisualTestContext| {
+            handle
+                .update(cx, |manager, _, cx| manager.choose_spring_jar(cx))
+                .expect("choose");
+            cx.simulate_path_prompt_response(|options| {
+                assert!(options.files && !options.directories && !options.multiple);
+                path.map(|path| vec![path.to_owned()])
+            });
+            cx.run_until_parked();
+        };
+        let mut controls = gpui::VisualTestContext::from_window(handle.into(), &cx.cx);
+        handle
+            .update(cx, |manager, window, cx| {
+                assert_eq!(manager.spring_jar(cx).as_deref(), Some(original));
+                window.activate_window();
+                window.focus(&manager.focus_handle(cx), cx);
+            })
+            .expect("existing binding");
+        controls.simulate_accessibility_activation();
+        controls.simulate_resize(gpui::size(px(560.), px(375.)));
+        for expected in [
+            ui::t("Select Spring Tools JAR").to_string(),
+            format!(
+                "{} · {}",
+                ui::t("Clear binding"),
+                ui::t("Spring Tools JAR (user)")
+            ),
+        ] {
+            let mut labels = Vec::new();
+            for _ in 0..28 {
+                controls.simulate_keystrokes("tab");
+                controls.run_until_parked();
+                let label = controls.update(|window, _| {
+                    let tree: serde_json::Value = serde_json::from_str(
+                        &window.debug_a11y_tree_json().expect("accessibility tree"),
+                    )
+                    .expect("accessibility JSON");
+                    let focus = tree["gpui_focus"].as_str().unwrap_or_default();
+                    tree["nodes"][focus]["aria"]["label"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                });
+                labels.push(label.clone());
+                if label == expected {
+                    break;
+                }
+            }
+            assert_eq!(labels.last(), Some(&expected), "Tab order: {labels:?}");
+            #[cfg(debug_assertions)]
+            {
+                let viewport = handle
+                    .update(cx, |manager, _, _| manager.scroll.bounds())
+                    .expect("viewport");
+                let row = controls
+                    .debug_bounds("spring-tools-jar")
+                    .expect("Spring Tools JAR row");
+                assert!(
+                    row.top() >= viewport.top() && row.bottom() <= viewport.bottom(),
+                    "Focused JAR control must be visible: {row:?} in {viewport:?}"
+                );
+            }
+        }
+        let keystroke = gpui::Keystroke::parse("enter").expect("enter");
+        controls
+            .cx
+            .dispatch_keystroke(handle.into(), keystroke.clone());
+        controls.simulate_event(gpui::KeyUpEvent { keystroke });
+        controls.run_until_parked();
+        handle
+            .update(cx, |manager, _, cx| {
+                assert!(manager.settings_modified() && manager.spring_jar(cx).is_none());
+            })
+            .expect("cleared by keyboard");
+        choose(None, cx);
+        handle
+            .update(cx, |manager, _, cx| {
+                assert!(manager.settings_modified() && manager.spring_jar(cx).is_none());
+                manager.discard_changes(cx);
+                assert!(!manager.settings_modified());
+                assert_eq!(manager.spring_jar(cx).as_deref(), Some(original));
+            })
+            .expect("discard");
+        choose(Some(replacement), cx);
+        choose(Some(original), cx);
+        handle
+            .update(cx, |manager, _, _| assert!(!manager.settings_modified()))
+            .expect("switching back to the original binding cancels the edit");
+        choose(Some(replacement), cx);
+        for invalid in [
+            inside,
+            alias,
+            Path::new(util::path!("/installed/bad.txt")),
+            Path::new(util::path!("/installed/directory.jar")),
+            Path::new(util::path!("/installed/missing.jar")),
+        ] {
+            choose(Some(invalid), cx);
+            handle
+                .update(cx, |manager, _, cx| {
+                    assert!(matches!(manager.status, Some((_, Color::Error))));
+                    assert!(!manager.busy() && manager.settings_modified());
+                    assert_eq!(manager.spring_jar(cx).as_deref(), Some(replacement));
+                })
+                .expect("invalid choice leaves the previous draft intact");
+        }
+        assert_eq!(
+            fs.load(paths::settings_file()).await.expect("unmodified"),
+            user.to_string()
+        );
+        fs.remove_file(replacement, Default::default())
+            .await
+            .expect("move installation");
+        handle
+            .update(cx, |manager, _, cx| manager.apply(cx))
+            .expect("validate again on apply");
+        cx.run_until_parked();
+        handle
+            .update(cx, |manager, _, cx| {
+                assert!(manager.settings_modified() && !manager.busy());
+                assert_eq!(manager.spring_jar(cx).as_deref(), Some(replacement));
+                assert!(matches!(manager.status, Some((_, Color::Error))));
+            })
+            .expect("missing JAR retains draft");
+        assert_eq!(
+            fs.load(paths::settings_file()).await.expect("unmodified"),
+            user.to_string()
+        );
+        fs.insert_file(replacement, Vec::new()).await;
+        let mut concurrent = user.clone();
+        concurrent["lsp"]["spring-boot"]["settings"]["server_jar"] =
+            json!(util::path!("/installed/third.jar"));
+        fs.insert_file(paths::settings_file(), concurrent.to_string().into_bytes())
+            .await;
+        handle
+            .update(cx, |manager, _, cx| {
+                manager.stage_gradle_home(PathBuf::from(util::path!("/project")), None, cx);
+            })
+            .expect("stage adjacent edit");
+        cx.run_until_parked();
+        handle
+            .update(cx, |manager, _, cx| {
+                assert_eq!(
+                    manager.gradle_draft(Path::new(util::path!("/project"))),
+                    Some(None)
+                );
+                manager.apply(cx);
+            })
+            .expect("save conflict");
+        cx.run_until_parked();
+        handle
+            .update(cx, |manager, _, cx| {
+                assert!(manager.settings_modified() && !manager.busy());
+                assert!(matches!(manager.status, Some((_, Color::Error))));
+                assert_eq!(manager.spring_jar(cx).as_deref(), Some(replacement));
+            })
+            .expect("conflict retains the replacement");
+        assert_eq!(
+            fs.load(paths::settings_file())
+                .await
+                .expect("conflicting settings"),
+            concurrent.to_string()
+        );
+        user["lsp"]["spring-boot"]["settings"]["keep"] = json!("changed elsewhere");
+        user["lsp"]["jdtls"]["settings"]["keep"] = json!(2);
+        fs.insert_file(paths::settings_file(), user.to_string().into_bytes())
+            .await;
+        handle
+            .update(cx, |manager, _, cx| manager.apply(cx))
+            .expect("retry");
+        cx.run_until_parked();
+        user["lsp"]["spring-boot"]["settings"]["server_jar"] = json!(replacement);
+        user.as_object_mut()
+            .expect("settings")
+            .remove("gradle_installations");
+        let saved = fs.load(paths::settings_file()).await.expect("replacement");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&saved).expect("settings"),
+            user
+        );
+        handle
+            .update(cx, |manager, _, cx| {
+                assert!(!manager.settings_modified() && !manager.busy());
+                assert_eq!(manager.spring_jar(cx).as_deref(), Some(replacement));
+                manager.clear_spring_jar(cx);
+                manager.apply(cx);
+            })
+            .expect("remove only the binding");
+        cx.run_until_parked();
+        user["lsp"]["spring-boot"]["settings"]
+            .as_object_mut()
+            .expect("settings")
+            .remove("server_jar");
+        let saved = fs.load(paths::settings_file()).await.expect("cleared");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&saved).expect("settings"),
+            user
+        );
+        handle
+            .update(cx, |manager, _, cx| {
+                assert!(!manager.settings_modified() && manager.spring_jar(cx).is_none());
+            })
+            .expect("no binding");
+        choose(Some(original), cx);
+        handle
+            .update(cx, |manager, _, cx| {
+                use project::trusted_worktrees::PathTrust;
+                let access = manager.build_access(cx).expect("trusted project");
+                let store = manager.project.read(cx).worktree_store();
+                let paths = || collections::HashSet::from_iter([PathTrust::Worktree(access.tree)]);
+                let trust = TrustedWorktrees::try_get_global(cx).expect("trust store");
+                manager.apply(cx);
+                trust.update(cx, |trust, cx| {
+                    trust.restrict(store.downgrade(), paths(), cx);
+                    trust.trust(&store, paths(), cx);
+                });
+            })
+            .expect("replace trust grant during validation");
+        cx.run_until_parked();
+        handle
+            .update(cx, |manager, _, cx| {
+                assert!(manager.settings_modified() && !manager.busy());
+                assert!(matches!(manager.status, Some((_, Color::Error))));
+                assert_eq!(manager.spring_jar(cx).as_deref(), Some(original));
+                manager.discard_changes(cx);
+                assert!(manager.spring_jar(cx).is_none());
+            })
+            .expect("the previous grant cannot save a binding");
+        assert_eq!(
+            fs.load(paths::settings_file()).await.expect("unchanged"),
+            saved
+        );
+    }
 
     #[gpui::test]
     async fn project_structure_trust_review_only_includes_the_selected_folder(

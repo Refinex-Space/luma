@@ -340,6 +340,10 @@ impl SpringProject {
             .map(|connection| connection.server.server_id())
     }
 
+    pub fn uses_launcher(&self, jar: Option<&Path>, jdks: &settings::JdkSettingsContent) -> bool {
+        self.launch.matches_settings(&self.snapshot.root, jar, jdks)
+    }
+
     pub fn has_unsaved_changes(&self, cx: &App) -> bool {
         self.documents.dirty(cx)
     }
@@ -410,7 +414,7 @@ impl Project {
                 .spring
                 .slots
                 .values()
-                .any(|slot| slot.launch != launch)
+                .any(|slot| !slot.launch.matches(&launch, &slot.snapshot.root))
             {
                 project.sync_spring_projects(cx);
             }
@@ -529,7 +533,7 @@ impl Project {
                 .cloned()
                 .collect();
             if self.spring.slots.get(&id).is_some_and(|slot| {
-                slot.launch != launch
+                !slot.launch.matches(&launch, &root)
                     || slot.other_roots != others
                     || (status != JavaImportStatus::Ready && slot.update.is_some())
             }) {
@@ -557,9 +561,7 @@ impl Project {
             }
             let Some(snapshot) = snapshot else { continue };
             if self.spring.slots.get(&id).is_some_and(|slot| {
-                slot.revision == snapshot.revision
-                    && slot.launch == launch
-                    && slot.status != SpringStatus::Importing
+                slot.revision == snapshot.revision && slot.status != SpringStatus::Importing
             }) {
                 continue;
             }
@@ -570,7 +572,7 @@ impl Project {
                 .spring
                 .slots
                 .get(&id)
-                .is_some_and(|slot| slot.launch != launch || slot.update.is_some())
+                .is_some_and(|slot| slot.update.is_some())
             {
                 self.stop_spring(id, cx);
             }
@@ -1154,24 +1156,149 @@ impl Project {
     }
 }
 
-/// Store the validated path only in user settings. Workspace settings cannot supply executable code.
-pub fn set_server_jar(settings: &mut settings::SettingsContent, path: String) {
-    let entry = settings
+fn configured_server_jar(settings: &settings::SettingsContent) -> Option<&Path> {
+    let config = settings
         .project
         .lsp
         .0
-        .entry("spring-boot".into())
-        .or_default();
-    let config = entry.settings.get_or_insert_with(|| serde_json::json!({}));
-    if !config.is_object() {
-        *config = serde_json::json!({});
+        .get("spring-boot")?
+        .settings
+        .as_ref()?;
+    config
+        .get("server_jar")?
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .map(Path::new)
+}
+
+/// Executables come exclusively from user settings, never project overrides.
+pub fn user_server_jar(cx: &App) -> Option<PathBuf> {
+    cx.try_global::<settings::SettingsStore>()?
+        .get_content_for_file(settings::SettingsFile::User)
+        .and_then(configured_server_jar)
+        .map(Path::to_owned)
+}
+
+pub async fn validate_server_jar(
+    fs: &dyn fs::Fs,
+    path: &Path,
+    roots: &[PathBuf],
+) -> Result<PathBuf> {
+    let outside = |path: &Path| {
+        path.is_absolute()
+            && path.extension().is_some_and(|extension| extension == "jar")
+            && path
+                .to_str()
+                .is_some_and(|text| !text.contains(char::is_control))
+            && !roots.iter().any(|root| path.starts_with(root))
+    };
+    ensure!(outside(path), "Invalid Spring Tools installation");
+    let resolved = fs.canonicalize(path).await?;
+    ensure!(
+        outside(&resolved) && fs.is_file(&resolved).await,
+        "Invalid Spring Tools JAR"
+    );
+    for root in roots {
+        ensure!(
+            !resolved.starts_with(fs.canonicalize(root).await?),
+            "Spring Tools must be installed outside the workspace"
+        );
     }
-    config["server_jar"] = Value::String(path);
+    Ok(resolved)
+}
+
+/// Run inside the user settings writer. The chooser may have been open while
+/// another window changed the binding or added unrelated language options.
+pub fn update_server_jar(
+    settings: &mut settings::SettingsContent,
+    previous: Option<&Path>,
+    selected: Option<&Path>,
+) -> Result<()> {
+    let config = settings
+        .project
+        .lsp
+        .0
+        .get("spring-boot")
+        .and_then(|server| server.settings.as_ref());
+    ensure!(
+        config.is_none_or(|value| value.is_object()
+            && value
+                .get("server_jar")
+                .is_none_or(|jar| jar.is_string() || jar.is_null()))
+            && configured_server_jar(settings) == previous,
+        "Spring Tools binding changed"
+    );
+    if let Some(path) = selected {
+        let path = path.to_str().context("Invalid Spring Tools JAR path")?;
+        let entry = settings
+            .project
+            .lsp
+            .0
+            .entry("spring-boot".into())
+            .or_default();
+        let config = entry.settings.get_or_insert_with(|| serde_json::json!({}));
+        config["server_jar"] = Value::String(path.to_owned());
+    } else if let Some(config) = settings
+        .project
+        .lsp
+        .0
+        .get_mut("spring-boot")
+        .and_then(|server| server.settings.as_mut())
+        .and_then(Value::as_object_mut)
+    {
+        config.remove("server_jar");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spring_setup_preserves_unrecognized_settings_and_conflicting_bindings() -> Result<()> {
+        let mut user = settings::SettingsContent::default();
+        let path = Path::new(util::path!("/tools/spring.jar"));
+        for existing in [
+            serde_json::json!(["other"]),
+            serde_json::json!({"server_jar":123}),
+            serde_json::json!({"server_jar":"next.jar","other":true}),
+        ] {
+            user.project
+                .lsp
+                .0
+                .entry("spring-boot".into())
+                .or_default()
+                .settings = Some(existing.clone());
+            assert!(update_server_jar(&mut user, None, Some(path)).is_err());
+            assert_eq!(
+                user.project
+                    .lsp
+                    .0
+                    .get("spring-boot")
+                    .and_then(|entry| entry.settings.as_ref()),
+                Some(&existing)
+            );
+        }
+        user.project
+            .lsp
+            .0
+            .entry("spring-boot".into())
+            .or_default()
+            .settings = Some(serde_json::json!({"other":true}));
+        update_server_jar(&mut user, None, Some(path))?;
+        assert_eq!(configured_server_jar(&user), Some(path));
+        update_server_jar(&mut user, Some(path), None)?;
+        assert_eq!(
+            user.project
+                .lsp
+                .0
+                .get("spring-boot")
+                .and_then(|entry| entry.settings.as_ref()),
+            Some(&serde_json::json!({"other":true}))
+        );
+        Ok(())
+    }
+
     #[test]
     fn spring_documents_cannot_cross_nested_worktrees() {
         let root = Path::new(util::path!("/workspace"));

@@ -493,7 +493,7 @@ fn safe_path(path: &Path, relative_to: Option<&Path>) -> String {
     }
 }
 
-fn installation_path(path: &Path) -> String {
+pub(super) fn installation_path(path: &Path) -> String {
     safe_path(path, None)
 }
 
@@ -506,7 +506,7 @@ fn version(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
-fn field(label: &'static str, value: impl Into<String>, color: Color) -> Div {
+pub(super) fn field(label: &'static str, value: impl Into<String>, color: Color) -> Div {
     let value = value.into();
     h_flex()
         .w_full()

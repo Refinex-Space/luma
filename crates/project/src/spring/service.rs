@@ -8,7 +8,7 @@ use gpui::{App, AppContext as _, AsyncApp, BackgroundExecutor, WeakEntity};
 use lsp::{LanguageServer, LanguageServerBinary, LanguageServerId, LanguageServerName};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use settings::{JdkSettingsContent, SettingsFile, SettingsStore};
+use settings::JdkSettingsContent;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -58,20 +58,35 @@ pub(super) struct Launch {
 
 impl Launch {
     pub fn read(cx: &App) -> Self {
-        // Executables come exclusively from the user's settings. In particular,
-        // neither project settings nor the language server may supply a JAR.
-        let jar = cx
-            .try_global::<SettingsStore>()
-            .and_then(|store| store.get_content_for_file(SettingsFile::User))
-            .and_then(|content| content.project.lsp.0.get("spring-boot"))
-            .and_then(|settings| settings.settings.as_ref())
-            .and_then(|settings| settings.get("server_jar"))
-            .and_then(Value::as_str)
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from);
         Self {
-            jar,
+            jar: super::user_server_jar(cx),
             jdks: java_runtime::jdk_settings(cx),
+        }
+    }
+
+    pub(super) fn matches(&self, other: &Self, root: &Path) -> bool {
+        self.matches_settings(root, other.jar.as_deref(), &other.jdks)
+    }
+
+    pub(super) fn matches_settings(
+        &self,
+        root: &Path,
+        jar: Option<&Path>,
+        settings: &JdkSettingsContent,
+    ) -> bool {
+        if self.jar.as_deref() != jar {
+            return false;
+        }
+        if self.jar.is_none() || &self.jdks == settings {
+            return true;
+        }
+        // A pinned launcher never consults the inventory. Changes to other
+        // projects, run configurations or module SDKs must not restart it.
+        let home =
+            |settings| java_runtime::resolve_jdk(settings, root, None, JdkRole::Spring, None).home;
+        match (home(&self.jdks), home(settings)) {
+            (None, None) => java_runtime::same_jdk_inventory(&self.jdks, settings),
+            (old, new) => old == new,
         }
     }
 
@@ -576,6 +591,50 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spring_launcher_changes_are_scoped_to_the_selected_project() -> Result<()> {
+        let first = Path::new(util::path!("/first"));
+        let second = Path::new(util::path!("/second"));
+        let original = Path::new(util::path!("/jdk-21"));
+        let updated = Path::new(util::path!("/jdk-25"));
+        let mut before = Launch {
+            jar: Some(PathBuf::from(util::path!("/tools/spring.jar"))),
+            ..Default::default()
+        };
+        for root in [first, second] {
+            before
+                .jdks
+                .assign(root, None, "spring", None, Some(original))?;
+        }
+        let mut after = before.clone();
+        after
+            .jdks
+            .assign(first, None, "compiler", None, Some(updated))?;
+        assert!(before.matches(&after, first));
+        assert!(before.matches(&after, second));
+        after
+            .jdks
+            .assign(first, None, "spring", None, Some(updated))?;
+        assert!(!before.matches(&after, first));
+        assert!(before.matches(&after, second));
+        after.jar = Some(PathBuf::from(util::path!("/tools/new.jar")));
+        assert!(!before.matches(&after, first));
+        assert!(!before.matches(&after, second));
+        after.jar = None;
+        assert!(!before.matches(&after, second));
+        let mut auto = before.clone();
+        auto.jdks.assign(second, None, "spring", None, None)?;
+        assert!(!before.matches(&auto, second));
+        let mut other = auto.clone();
+        other
+            .jdks
+            .assign(first, None, "compiler", None, Some(original))?;
+        assert!(auto.matches(&other, second));
+        other.jdks.hidden = Some(vec![original.to_string_lossy().into_owned()]);
+        assert!(!auto.matches(&other, second));
+        Ok(())
+    }
 
     #[test]
     fn rejects_a_server_inside_the_current_tree_even_without_other_worktrees() -> Result<()> {

@@ -70,52 +70,132 @@ fn next_scope(scope: NavigationScope) -> NavigationScope {
 pub fn init(cx: &mut App) {
     spring::init(cx);
     value_flow::init(cx);
-    cx.observe_new(|workspace:&mut Workspace,_,cx|{
-        if !workspace.project().read(cx).is_local() {return;}
-        workspace.register_action(|workspace,_:&editor::actions::RestartSpringLanguageServer,_,cx|{
-            let project=workspace.project().clone();
-            let tree=workspace.active_item(cx).and_then(|item|item.project_path(cx)).map(|path|path.worktree_id)
-                .or_else(||{
-                    let mut trees=project.read(cx).visible_worktrees(cx);
-                    let tree=trees.next()?.read(cx).id();
-                    trees.next().is_none().then_some(tree)
-                });
-            if let Some(tree)=tree{
-                project.update(cx,|project,cx|project.restart_spring_tools(tree,cx));
-            }
-        });
-        workspace.register_action(|workspace,_:&editor::actions::SelectSpringLanguageServer,_,cx|{
-            let project=workspace.project().clone();
-            let fs=project.read(cx).fs().clone();
-            let selection=cx.prompt_for_paths(gpui::PathPromptOptions{
-                files:true,directories:false,multiple:false,
-                prompt:Some(ui::t("Use trusted Spring Tools JAR").into()),
-            });
-            cx.spawn(async move |workspace,cx|{
-                let result=async {
-                    let Some(jar)=selection.await??.and_then(|paths|paths.into_iter().next()) else{return anyhow::Ok(())};
-                    let canonical=fs.canonicalize(&jar).await?;
-                    anyhow::ensure!(canonical.extension().is_some_and(|ext|ext=="jar")
-                        && fs.is_file(&canonical).await
-                        && project.read_with(cx,|project,cx| project.find_worktree(&canonical,cx).is_none()),
-                        "Invalid Spring Tools installation");
-                    let path=canonical.to_str().ok_or_else(||anyhow::anyhow!("Invalid JAR path"))?.to_string();
-                    let saved=cx.update(|cx|settings::update_settings_file_with_completion(fs,cx,move|settings,_|project::spring::set_server_jar(settings,path)));
-                    saved.await??;
-                    Ok(())
-                }.await;
-                let message=match result {
-                    Ok(())=>return,
-                    Err(error)=>{log::warn!("Spring Tools selection failed: {error}");ui::t("Could not select Spring Tools. Choose a trusted JAR outside the workspace.")}
-                };
-                workspace.update(cx,|workspace,cx|{
-                    workspace.show_toast(Toast::new(NotificationId::unique::<editor::actions::SelectSpringLanguageServer>(),message),cx);
-                }).log_err();
-            }).detach();
-        });
-    }).detach();
+    cx.observe_new(|workspace: &mut Workspace, _, cx| {
+        if !workspace.project().read(cx).is_local() {
+            return;
+        }
+        workspace.register_action(
+            |workspace, _: &editor::actions::RestartSpringLanguageServer, _, cx| {
+                let project = workspace.project().clone();
+                let tree = workspace
+                    .active_item(cx)
+                    .and_then(|item| item.project_path(cx))
+                    .map(|path| path.worktree_id)
+                    .or_else(|| {
+                        let mut trees = project.read(cx).visible_worktrees(cx);
+                        let tree = trees.next()?.read(cx).id();
+                        trees.next().is_none().then_some(tree)
+                    });
+                if let Some(tree) = tree {
+                    project.update(cx, |project, cx| project.restart_spring_tools(tree, cx));
+                }
+            },
+        );
+        workspace.register_action(
+            |workspace, _: &editor::actions::SelectSpringLanguageServer, _, cx| {
+                select_spring_tools(workspace, cx);
+            },
+        );
+    })
+    .detach();
     cx.observe_new(register).detach();
     cx.observe_new(java_usages::register).detach();
+}
+
+fn select_spring_tools(workspace: &Workspace, cx: &mut Context<Workspace>) {
+    use project::spring::{update_server_jar, user_server_jar, validate_server_jar};
+    use project::trusted_worktrees::TrustedWorktrees;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let project = workspace.project().clone();
+    let fs = project.read(cx).fs().clone();
+    let previous = user_server_jar(cx);
+    let roots = |project: &Project, cx: &App| {
+        let trust = TrustedWorktrees::try_get_global(cx);
+        let store = project.worktree_store();
+        project
+            .worktrees(cx)
+            .filter_map(|handle| {
+                let tree = handle.read(cx);
+                if !tree.is_local() {
+                    return None;
+                }
+                let grant = trust
+                    .as_ref()
+                    .and_then(|trust| trust.read(cx).worktree_trust_version(&store, tree.id(), cx));
+                Some((tree.abs_path().to_path_buf(), tree.id(), grant))
+            })
+            .collect::<Vec<_>>()
+    };
+    let excluded = roots(project.read(cx), cx);
+    let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some(ui::t("Use trusted Spring Tools JAR").into()),
+    });
+    cx.spawn(async move |workspace, cx| {
+        let result = async {
+            let Some(jar) = selection.await??.and_then(|paths| paths.into_iter().next()) else {
+                return anyhow::Ok(true);
+            };
+            let paths = excluded
+                .iter()
+                .map(|(path, ..)| path.clone())
+                .collect::<Vec<_>>();
+            let selected = validate_server_jar(fs.as_ref(), &jar, &paths).await?;
+            let applied = Arc::new(AtomicBool::new(false));
+            let saved = cx.update({
+                let applied = applied.clone();
+                let workspace = workspace.clone();
+                move |cx| {
+                    settings::update_settings_file_with_completion(fs, cx, move |settings, cx| {
+                        let Some(workspace) = workspace.upgrade() else {
+                            return;
+                        };
+                        if workspace.read(cx).project() != &project
+                            || roots(project.read(cx), cx) != excluded
+                        {
+                            return;
+                        }
+                        if update_server_jar(settings, previous.as_deref(), Some(&selected)).is_ok()
+                        {
+                            applied.store(true, Ordering::Release);
+                        }
+                    })
+                }
+            });
+            saved.await??;
+            Ok(applied.load(Ordering::Acquire))
+        }
+        .await;
+        let message = match result {
+            Ok(true) => return,
+            Ok(false) => {
+                ui::t("Spring Tools settings changed. Review the current JAR and select again.")
+            }
+            Err(error) => {
+                log::warn!("Spring Tools selection failed: {error}");
+                ui::t("Could not select Spring Tools. Choose a trusted JAR outside the workspace.")
+            }
+        };
+        workspace
+            .update(cx, |workspace, cx| {
+                let owner = cx.weak_entity();
+                let toast = Toast::new(
+                    NotificationId::unique::<editor::actions::SelectSpringLanguageServer>(),
+                    message,
+                )
+                .on_click(ui::t("Select Spring Tools JAR"), move |_, cx| {
+                    owner
+                        .update(cx, |workspace, cx| select_spring_tools(workspace, cx))
+                        .log_err();
+                });
+                workspace.show_toast(toast, cx);
+            })
+            .log_err();
+    })
+    .detach();
 }
 
 /// Registers handlers for the navigation actions on each full editor. When the
@@ -1919,6 +1999,72 @@ mod tests {
             window.dispatch_action(action, cx);
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn spring_setup_late_jar_choice_keeps_the_other_windows_binding(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let mut cx = rust_cx(Default::default(), cx).await;
+        let workspace = cx.workspace.clone();
+        let fs = cx.update(|_, cx| workspace.read(cx).project().read(cx).fs().clone());
+        let late = std::path::Path::new(util::path!("/tools/late.jar"));
+        let current = util::path!("/tools/current.jar");
+        fs.create_dir(late.parent().expect("installation directory"))
+            .await
+            .expect("create directory");
+        fs.as_fake().insert_file(late, Vec::new()).await;
+        dispatch(&mut cx, "spring::SelectSpringLanguageServer");
+        cx.update(|_, cx| {
+            settings::update_settings_file_with_completion(fs.clone(), cx, move |settings, _| {
+                let entry = settings
+                    .project
+                    .lsp
+                    .0
+                    .entry("spring-boot".into())
+                    .or_default();
+                let config = entry.settings.get_or_insert_with(Default::default);
+                config["server_jar"] = current.into();
+                config["keep"] = true.into();
+            })
+        })
+        .await
+        .expect("settings acknowledgement")
+        .expect("second window saved");
+        cx.simulate_path_prompt_response(|_| Some(vec![late.to_owned()]));
+        cx.run_until_parked();
+        let check = |text: &str, expected: &str| {
+            use settings::RootUserSettings as _;
+            let saved =
+                settings::SettingsContent::parse_json_with_comments(text).expect("settings");
+            let binding = saved
+                .project
+                .lsp
+                .0
+                .get("spring-boot")
+                .and_then(|server| server.settings.as_ref())
+                .expect("server settings");
+            assert_eq!(binding["server_jar"], expected);
+            assert_eq!(binding["keep"], true);
+        };
+        let saved = settings::SettingsStore::load_settings(&fs)
+            .await
+            .expect("saved settings");
+        check(&saved, current);
+        cx.update(|_, cx| {
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(&saved, cx)
+                    .result()
+                    .expect("reload");
+            });
+        });
+        dispatch(&mut cx, "spring::SelectSpringLanguageServer");
+        cx.simulate_path_prompt_response(|_| Some(vec![late.to_owned()]));
+        cx.run_until_parked();
+        let retried = settings::SettingsStore::load_settings(&fs)
+            .await
+            .expect("saved retry");
+        check(&retried, late.to_str().expect("jar path"));
     }
 
     async fn popup_fixture(cx: &mut TestAppContext) -> EditorLspTestContext {

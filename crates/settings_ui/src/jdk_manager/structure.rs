@@ -1,7 +1,8 @@
 mod build_tools;
 mod environment;
 mod model;
-pub(crate) use environment::{apply_installations, observe_service_failures};
+pub(super) use environment::apply_installations;
+pub(crate) use environment::observe_service_failures;
 
 use super::*;
 use anyhow::Context as _;
@@ -1532,15 +1533,7 @@ impl JdkManager {
                     Button::new("discard-structure", ui::t("Discard Changes"))
                         .tab_index(0isize)
                         .disabled(self.saving)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings = jdk_settings(cx);
-                            if let Some(state) = &mut this.structure {
-                                state.saved = this.settings.clone();
-                                state.environment.edits.clear();
-                            }
-                            this.status = None;
-                            this.refresh(cx);
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.discard_changes(cx))),
                 )
             })
             .child(
@@ -1899,9 +1892,7 @@ impl JdkManager {
             cx.notify();
             return false;
         }
-        if self.structure.as_ref().is_some_and(|state| {
-            state.saved != self.settings || !state.environment.edits.is_empty()
-        }) {
+        if self.settings_modified() {
             let answer = window.prompt(
                 gpui::PromptLevel::Warning,
                 ui::t("Discard project structure changes?"),
@@ -1926,6 +1917,16 @@ impl JdkManager {
 
     pub(super) fn apply(&mut self, cx: &mut Context<Self>) {
         self.apply_settings(None, cx)
+    }
+
+    fn discard_changes(&mut self, cx: &mut Context<Self>) {
+        self.settings = jdk_settings(cx);
+        if let Some(state) = &mut self.structure {
+            state.saved = self.settings.clone();
+            state.environment.edits = Default::default();
+        }
+        self.status = None;
+        self.refresh(cx);
     }
 
     fn open_manifest(&mut self, path: ProjectPath, cx: &mut Context<Self>) {

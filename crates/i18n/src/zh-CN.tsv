@@ -8882,3 +8882,11 @@ Could not start the Java debugger. Check the debug tools and restart JDT LS.	无
 Could not discover Java main classes. Refresh the project import.	无法查找 Java 主类，请重新导入项目。
 Could not resolve the Java classpath. Refresh the project import.	无法解析 Java 类路径，请重新导入项目。
 Could not discover Java tests. Check the test tools and restart JDT LS.	无法发现 Java 测试，请检查测试组件并重启 JDT LS。
+Choose a trusted Spring Tools JAR outside the workspace.	请选择工作区外可信的 Spring Tools JAR。
+Spring Tools failed. Check the JAR or review the JDK in Project Structure.	Spring Tools 运行失败。请检查 JAR，或在项目结构中检查 JDK。
+Spring Tools JAR (user)	Spring Tools JAR（用户）
+Choose trusted JAR…	选择可信 JAR…
+Clear binding	清除绑定
+Checking Spring Tools JAR…	正在检查 Spring Tools JAR…
+The Spring Tools JAR changed in another window. Discard changes and try again.	另一窗口已更改 Spring Tools JAR。请放弃更改后重试。
+Spring Tools settings changed. Review the current JAR and select again.	Spring Tools 设置已更改。请核对当前 JAR 后重新选择。

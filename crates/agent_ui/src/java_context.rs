@@ -135,7 +135,9 @@ fn explain(reason: &'static str) -> &'static str {
         | "dependency_coordinate_required" => ui::t("Check the Java identifier or coordinate."),
         "jdt_document_changed" | "jdt_changed" => ui::t("Results changed. Run the query again."),
         "not_spring_project" => ui::t("No Spring modules detected"),
-        "spring_not_configured" => ui::t("Set lsp.spring-boot.settings.server_jar or select a JAR"),
+        "spring_not_configured" => {
+            ui::t("Choose a trusted Spring Tools JAR outside the workspace.")
+        }
         "spring_index_stale" => ui::t("Spring results are out of date"),
         "spring_index_pending" => ui::t("Indexing Spring beans…"),
         "spring_unavailable" => ui::t("No Spring modules detected"),
