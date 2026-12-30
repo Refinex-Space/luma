@@ -1,5 +1,7 @@
 mod run_panel;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use run_panel::RunSnapshot;
 pub use run_panel::{RunPanel, add_run_panel};
 
 use std::{cmp, path::PathBuf, process::ExitStatus, rc::Rc, sync::Arc, time::Duration};
@@ -40,7 +42,7 @@ use workspace::{
     dock::{DockPosition, Panel, PanelActivity, PanelCount, PanelEvent, PanelHandle, PanelStatus},
     item::SerializableItem,
     move_active_item, pane,
-    tasks::{RunningTaskControl, TaskLaunch},
+    tasks::{RunningTaskControl, TaskLaunch, TaskRun},
 };
 
 use anyhow::{Result, anyhow};
@@ -56,6 +58,10 @@ actions!(
         ToggleFocus,
         /// Shows the task consoles in this workspace.
         ShowRun,
+        /// Stops the selected task instance in the Run tool window.
+        StopSelectedRun,
+        /// Resolves and restarts the selected run configuration.
+        RestartSelectedRun,
     ]
 );
 
@@ -167,7 +173,9 @@ struct TerminalControl {
 impl TerminalControl {
     fn matches(&self, terminal: &Terminal) -> bool {
         terminal.task().is_some_and(|state| {
-            state.spawned_task.id == self.id && state.status == TaskStatus::Running
+            state.spawned_task.id == self.id
+                && state.status == TaskStatus::Running
+                && state.stop_reason.is_none()
         })
     }
 }
@@ -181,11 +189,11 @@ impl RunningTaskControl for TerminalControl {
 
     fn stop(&self, cx: &mut App) -> bool {
         self.terminal.upgrade().is_some_and(|terminal| {
-            terminal.update(cx, |terminal, _| {
-                if !self.matches(terminal) {
+            terminal.update(cx, |terminal, cx| {
+                if !self.matches(terminal) || !terminal.request_task_stop() {
                     return false;
                 }
-                terminal.kill_active_task();
+                cx.emit(terminal::Event::Wakeup);
                 true
             })
         })
@@ -864,13 +872,13 @@ impl TerminalPanel {
         }
 
         let terminals = self.terminals_for_task(&task.id, cx);
-        let Some((index, pane, view)) = terminals.last().cloned() else {
+        let Some((_, view)) = terminals.last().cloned() else {
             return self.spawn_in_new_terminal(request, window, cx);
         };
         let previous = view.read(cx).terminal().downgrade();
         let pending = terminals
             .iter()
-            .filter_map(|(_, _, view)| {
+            .filter_map(|(_, view)| {
                 let terminal = view.read(cx).terminal();
                 terminal
                     .read(cx)
@@ -883,7 +891,7 @@ impl TerminalPanel {
             if pending.contains(&previous) {
                 return self.spawn_in_new_terminal(request, window, cx);
             }
-            return self.replace_terminal(request, pane, index, view, window, cx);
+            return self.replace_terminal(request, view, window, cx);
         }
 
         let (tx, rx) = oneshot::channel();
@@ -897,7 +905,7 @@ impl TerminalPanel {
                     {
                         terminal_panel.spawn_in_new_terminal(request, window, cx)
                     } else {
-                        terminal_panel.replace_terminal(request, pane, index, view, window, cx)
+                        terminal_panel.replace_terminal(request, view, window, cx)
                     }
                 });
                 if let Ok(task) = task {
@@ -920,7 +928,8 @@ impl TerminalPanel {
             RevealTarget::Center => self
                 .workspace
                 .update(cx, |workspace, cx| {
-                    Self::add_center_terminal(workspace, window, cx, |project, cx| {
+                    let run = request.launch.as_ref().map(TaskLaunch::console_run);
+                    Self::add_center_terminal_internal(workspace, run, window, cx, |project, cx| {
                         request.create(project, cx)
                     })
                 })
@@ -977,8 +986,8 @@ impl TerminalPanel {
     fn terminals_for_task(
         &self,
         id: &TaskId,
-        cx: &mut App,
-    ) -> Vec<(usize, Entity<Pane>, Entity<TerminalView>)> {
+        cx: &App,
+    ) -> Vec<(Entity<Pane>, Entity<TerminalView>)> {
         let Some(workspace) = self.workspace.upgrade() else {
             return Vec::new();
         };
@@ -986,17 +995,20 @@ impl TerminalPanel {
         let pane_terminal_views = |pane: Entity<Pane>| {
             pane.read(cx)
                 .items()
-                .enumerate()
-                .filter_map(|(index, item)| Some((index, item.act_as::<TerminalView>(cx)?)))
-                .filter_map(|(index, terminal_view)| {
-                    let task_state = terminal_view.read(cx).terminal().read(cx).task()?;
-                    if &task_state.spawned_task.id == id {
-                        Some((index, terminal_view))
-                    } else {
-                        None
-                    }
+                .filter_map(|item| item.act_as::<TerminalView>(cx))
+                .filter(|view| {
+                    let view = view.read(cx);
+                    !view.read_only
+                        && !view.preparing_transfer
+                        && view.workspace == self.workspace
+                        && view.project == self.project
+                        && view
+                            .terminal()
+                            .read(cx)
+                            .task()
+                            .is_some_and(|task| &task.spawned_task.id == id)
                 })
-                .map(move |(index, terminal_view)| (index, pane.clone(), terminal_view))
+                .map(move |view| (pane.clone(), view))
         };
 
         self.center
@@ -1012,25 +1024,31 @@ impl TerminalPanel {
                     .cloned()
                     .flat_map(pane_terminal_views),
             )
-            .sorted_by_key(|(_, _, terminal_view)| terminal_view.entity_id())
+            .sorted_by_key(|(_, view)| {
+                (
+                    view.read(cx).task_run.as_ref().map(TaskRun::id),
+                    view.entity_id(),
+                )
+            })
             .collect()
-    }
-
-    fn activate_terminal_view(
-        &self,
-        pane: &Entity<Pane>,
-        item_index: usize,
-        focus: bool,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        pane.update(cx, |pane, cx| {
-            pane.activate_item(item_index, true, focus, window, cx)
-        })
     }
 
     pub fn add_center_terminal(
         workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+        create_terminal: impl FnOnce(
+            &mut Project,
+            &mut Context<Project>,
+        ) -> Task<Result<Entity<Terminal>>>
+        + 'static,
+    ) -> Task<Result<WeakEntity<Terminal>>> {
+        Self::add_center_terminal_internal(workspace, None, window, cx, create_terminal)
+    }
+
+    fn add_center_terminal_internal(
+        workspace: &mut Workspace,
+        run: Option<TaskRun>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
         create_terminal: impl FnOnce(
@@ -1064,14 +1082,16 @@ impl TerminalPanel {
 
             workspace.update_in(cx, |workspace, window, cx| {
                 let terminal_view = cx.new(|cx| {
-                    TerminalView::new(
+                    let mut view = TerminalView::new(
                         terminal.clone(),
                         workspace.weak_handle(),
                         workspace.database_id(),
                         workspace.project().downgrade(),
                         window,
                         cx,
-                    )
+                    );
+                    view.task_run = run;
+                    view
                 });
                 // Don't steal focus from an open modal (e.g. the command palette):
                 // a background terminal can finish starting up after the user has
@@ -1112,6 +1132,8 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
         let workspace = self.workspace.clone();
+        let run = request.launch.as_ref().map(TaskLaunch::console_run);
+        let initial_focus = window.focused(cx);
         self.spawn_pending_terminal(window, cx, async move |terminal_panel, cx| {
             if workspace.update(cx, |workspace, cx| !is_enabled_in_workspace(workspace, cx))? {
                 anyhow::bail!("terminal not yet supported for remote projects");
@@ -1123,16 +1145,41 @@ impl TerminalPanel {
             let pane = terminal_panel
                 .read_with(cx, |terminal_panel, _| terminal_panel.active_pane.clone())?;
             workspace.update_in(cx, |workspace, window, cx| {
-                let terminal_view = Box::new(cx.new(|cx| {
-                    TerminalView::new(
+                let panel = workspace.panel::<RunPanel>(cx);
+                let use_run = run.as_ref().is_some_and(|run| {
+                    panel.as_ref().is_some_and(|panel| {
+                        run.module().is_some()
+                            || panel.focus_handle(cx).contains_focused(window, cx)
+                    })
+                });
+                let terminal_view = cx.new(|cx| {
+                    let mut view = TerminalView::new(
                         terminal.clone(),
                         workspace.weak_handle(),
                         workspace.database_id(),
                         workspace.project().downgrade(),
                         window,
                         cx,
-                    )
-                }));
+                    );
+                    view.task_run = run;
+                    view
+                });
+
+                if use_run && let Some(panel) = panel {
+                    let id = terminal_view.entity_id();
+                    pane.update(cx, |pane, cx| {
+                        pane.add_item(Box::new(terminal_view), true, false, None, window, cx);
+                    });
+                    if reveal_strategy != RevealStrategy::Never
+                        && !workspace.persistence_suspended()
+                        && !workspace.has_active_modal(window, cx)
+                        && window.focused(cx) == initial_focus
+                    {
+                        panel.update(cx, |panel, cx| panel.select_console(workspace, id, cx));
+                        workspace.open_panel::<RunPanel>(window, cx);
+                    }
+                    return terminal.downgrade();
+                }
 
                 let take_focus = reveal_strategy == RevealStrategy::Always
                     && !workspace.has_active_modal(window, cx);
@@ -1147,7 +1194,7 @@ impl TerminalPanel {
                 }
 
                 pane.update(cx, |pane, cx| {
-                    pane.add_item(terminal_view, true, take_focus, None, window, cx);
+                    pane.add_item(Box::new(terminal_view), true, take_focus, None, window, cx);
                 });
 
                 terminal.downgrade()
@@ -1344,13 +1391,15 @@ impl TerminalPanel {
     fn replace_terminal(
         &self,
         request: TaskRequest,
-        task_pane: Entity<Pane>,
-        terminal_item_index: usize,
         terminal_to_replace: Entity<TerminalView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
         let reveal = request.task.reveal;
+        let task_id = request.task.id.clone();
+        let run = request.launch.as_ref().map(TaskLaunch::console_run);
+        let tracked = run.is_some();
+        let initial_focus = window.focused(cx);
         let previous = terminal_to_replace.read(cx).terminal().downgrade();
         let task_workspace = self.workspace.clone();
         let pending = self.pending_window_operations.clone();
@@ -1363,93 +1412,70 @@ impl TerminalPanel {
             let new_terminal = project
                 .update(cx, |project, cx| request.create(project, cx))
                 .await?;
+            // The tab may have moved, closed or been reused while creating the process.
+            let (task_pane, in_dock) = terminal_panel.update(cx, |panel, cx| {
+                anyhow::ensure!(
+                    panel.window_binding == WindowBinding::Attached,
+                    ui::t("Task configuration or workspace access changed")
+                );
+                let (pane, _) = panel
+                    .terminals_for_task(&task_id, cx)
+                    .into_iter()
+                    .find(|(_, view)| *view == terminal_to_replace)
+                    .ok_or_else(|| anyhow!(ui::t("Failed to retrieve terminal pane")))?;
+                let in_dock = panel
+                    .center
+                    .panes()
+                    .iter()
+                    .any(|candidate| **candidate == pane);
+                anyhow::Ok((pane, in_dock))
+            })??;
             terminal_to_replace.update_in(cx, |terminal_to_replace, window, cx| {
                 anyhow::ensure!(
                     terminal_to_replace.terminal().downgrade() == previous,
                     ui::t("Task configuration or workspace access changed")
                 );
                 terminal_to_replace.set_terminal(new_terminal.clone(), window, cx);
+                terminal_to_replace.task_run = run;
                 anyhow::Ok(())
             })??;
 
-            let reveal_target = terminal_panel.update(cx, |panel, _| {
-                if panel.center.panes().iter().any(|p| **p == task_pane) {
-                    RevealTarget::Dock
-                } else {
-                    RevealTarget::Center
+            task_workspace.update_in(cx, |workspace, window, cx| {
+                if reveal == RevealStrategy::Never
+                    || workspace.persistence_suspended()
+                    || workspace.has_active_modal(window, cx)
+                    || initial_focus != window.focused(cx)
+                {
+                    return anyhow::Ok(());
                 }
-            })?;
-
-            match reveal {
-                RevealStrategy::Always => match reveal_target {
-                    RevealTarget::Center => {
-                        task_workspace.update_in(cx, |workspace, window, cx| {
-                            let did_activate = workspace.activate_item(
-                                &terminal_to_replace,
-                                true,
-                                true,
-                                window,
-                                cx,
-                            );
-
-                            anyhow::ensure!(
-                                did_activate,
-                                ui::t("Failed to retrieve terminal pane")
-                            );
-
-                            anyhow::Ok(())
-                        })??;
-                    }
-                    RevealTarget::Dock => {
-                        terminal_panel.update_in(cx, |terminal_panel, window, cx| {
-                            terminal_panel.activate_terminal_view(
-                                &task_pane,
-                                terminal_item_index,
-                                true,
-                                window,
-                                cx,
-                            )
-                        })?;
-
-                        cx.spawn(async move |cx| {
-                            task_workspace
-                                .update_in(cx, |workspace, window, cx| {
-                                    workspace.focus_panel::<Self>(window, cx)
-                                })
-                                .ok()
-                        })
-                        .detach();
-                    }
-                },
-                RevealStrategy::NoFocus => match reveal_target {
-                    RevealTarget::Center => {
-                        task_workspace.update_in(cx, |workspace, window, cx| {
-                            workspace.active_pane().focus_handle(cx).focus(window, cx);
-                        })?;
-                    }
-                    RevealTarget::Dock => {
-                        terminal_panel.update_in(cx, |terminal_panel, window, cx| {
-                            terminal_panel.activate_terminal_view(
-                                &task_pane,
-                                terminal_item_index,
-                                false,
-                                window,
-                                cx,
-                            )
-                        })?;
-
-                        cx.spawn(async move |cx| {
-                            task_workspace
-                                .update_in(cx, |workspace, window, cx| {
-                                    workspace.open_panel::<Self>(window, cx)
-                                })
-                                .ok()
-                        })
-                        .detach();
-                    }
-                },
-                RevealStrategy::Never => {}
-            }
+                if tracked
+                    && let Some(panel) = workspace.panel::<RunPanel>(cx)
+                    && panel.focus_handle(cx).contains_focused(window, cx)
+                {
+                    panel.update(cx, |panel, cx| {
+                        panel.select_console(workspace, terminal_to_replace.entity_id(), cx)
+                    });
+                    return Ok(());
+                }
+                let take_focus = reveal == RevealStrategy::Always;
+                if in_dock {
+                    let index = task_pane
+                        .read(cx)
+                        .index_for_item(&terminal_to_replace)
+                        .ok_or_else(|| anyhow!(ui::t("Failed to retrieve terminal pane")))?;
+                    terminal_panel.update(cx, |panel, _| panel.active_pane = task_pane.clone())?;
+                    workspace.reveal_panel::<Self>(window, cx);
+                    task_pane.update(cx, |pane, cx| {
+                        pane.activate_item(index, true, take_focus, window, cx)
+                    });
+                } else if take_focus {
+                    anyhow::ensure!(
+                        workspace.activate_item(&terminal_to_replace, true, true, window, cx),
+                        ui::t("Failed to retrieve terminal pane")
+                    );
+                }
+                Ok(())
+            })??;
 
             Ok(new_terminal.downgrade())
         })
@@ -1943,7 +1969,23 @@ fn include_task_status(activity: PanelActivity, task: TaskStatus) -> PanelActivi
             PanelActivity::Failed
         }
         (PanelActivity::Unknown, _) | (_, TaskStatus::Unknown) => PanelActivity::Unknown,
+        (PanelActivity::Stopped, _) => PanelActivity::Stopped,
         (_, TaskStatus::Completed { success: true }) => PanelActivity::Completed,
+    }
+}
+
+fn include_run_status(
+    activity: PanelActivity,
+    status: TaskStatus,
+    stop_requested: bool,
+) -> PanelActivity {
+    if stop_requested && status != TaskStatus::Running {
+        match activity {
+            PanelActivity::Running | PanelActivity::Failed | PanelActivity::Unknown => activity,
+            _ => PanelActivity::Stopped,
+        }
+    } else {
+        include_task_status(activity, status)
     }
 }
 
@@ -2177,7 +2219,11 @@ impl Panel for TerminalPanel {
                     let view = view.read(cx);
                     status.unread |= view.has_bell();
                     if let Some(task) = view.terminal().read(cx).task() {
-                        status.activity = include_task_status(status.activity, task.status);
+                        status.activity = include_run_status(
+                            status.activity,
+                            task.status,
+                            task.stop_reason.is_some(),
+                        );
                     }
                 } else if status.activity != PanelActivity::Running
                     && item.downcast::<FailedToSpawnTerminal>().is_some()
@@ -4092,6 +4138,146 @@ mod tests {
 
     #[cfg(unix)]
     #[gpui::test]
+    async fn run_panel_reusing_a_terminal_follows_the_moved_view(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        let (window, terminals) = init_workspace_with_panel(cx).await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.update(|_, cx| cx.set_global(terminal::HeadlessTerminal(true)));
+        let task = SpawnInTerminal {
+            id: TaskId("test-run-reuse".into()),
+            label: "Build".into(),
+            full_label: "Build".into(),
+            allow_concurrent_runs: true,
+            use_new_terminal: false,
+            reveal: RevealStrategy::Always,
+            ..echo_task()
+        };
+        let original = terminals
+            .update_in(cx, |panel, window, cx| {
+                panel.add_terminal_task(task.clone(), RevealStrategy::Never, window, cx)
+            })
+            .await
+            .expect("original console");
+        original
+            .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+            .expect("live terminal")
+            .await
+            .expect("original exit");
+        let (pane, first, second) = terminals.update_in(cx, |panel, window, cx| {
+            let pane = panel.active_pane.clone();
+            let first = pane
+                .read(cx)
+                .items_of_type::<TerminalView>()
+                .next()
+                .expect("task tab");
+            let second = add_display_tab(panel, &pane, window, cx);
+            (pane, first, second)
+        });
+        let replacing =
+            terminals.update_in(cx, |panel, window, cx| panel.spawn_task(&task, window, cx));
+        pane.update_in(cx, |pane, window, cx| {
+            pane.add_item(Box::new(second.clone()), false, false, Some(0), window, cx);
+            assert_eq!(pane.index_for_item(&first), Some(1));
+        });
+        let replacement = replacing.await.expect("replacement");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert_eq!(first.read(cx).terminal().downgrade(), replacement);
+            assert!(first.focus_handle(cx).contains_focused(window, cx));
+            assert!(!second.focus_handle(cx).contains_focused(window, cx));
+            assert_eq!(pane.read(cx).items_len(), 2);
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn run_panel_exposes_silent_exit_and_keeps_the_original_tab_in_place(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        let (window, terminals) = init_workspace_with_panel(cx).await;
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .expect("workspace");
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_accessibility_activation();
+        cx.update(|_, cx| {
+            cx.set_global(terminal::HeadlessTerminal(true));
+            cx.bind_keys([
+                gpui::KeyBinding::new("alt-4", ShowRun, None),
+                gpui::KeyBinding::new("home", menu::SelectFirst, None),
+                gpui::KeyBinding::new("end", menu::SelectLast, None),
+                gpui::KeyBinding::new("ctrl-f2", StopSelectedRun, Some("RunPanel")),
+                gpui::KeyBinding::new("ctrl-f5", RestartSelectedRun, Some("RunPanel")),
+            ]);
+        });
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            add_run_panel(workspace, zed_actions::Spawn::modal(), window, cx);
+            workspace.panel::<RunPanel>(cx).expect("run panel")
+        });
+        let (first, second) = terminals.update_in(cx, |panel, window, cx| {
+            (
+                add_display_tab(panel, &panel.active_pane, window, cx),
+                add_display_tab(panel, &panel.active_pane, window, cx),
+            )
+        });
+        let (failed, completion) = replace_with_test_task(&first, "same", "false", cx).await;
+        let failure = completion
+            .await
+            .expect("exit")
+            .code()
+            .expect("verified exit code");
+        let (success, completion) = replace_with_test_task(&second, "same", "true", cx).await;
+        assert!(completion.await.expect("exit").success());
+        cx.simulate_resize(gpui::size(px(480.), px(500.)));
+        cx.simulate_keystrokes("alt-4 home");
+        cx.run_until_parked();
+        let selected = |cx: &mut VisualTestContext| {
+            panel
+                .read_with(cx, |panel, cx| panel.selected_run_for_test(cx))
+                .expect("selected console")
+        };
+        assert_eq!(selected(cx).exit_code, Some(0));
+        assert_eq!(
+            selected(cx).pid,
+            success.read_with(cx, |terminal, _| terminal.task_pid())
+        );
+        let info = cx
+            .debug_bounds("run-console-info")
+            .expect("selected run summary");
+        let output = cx
+            .debug_bounds("run-console-output")
+            .expect("console output");
+        let row = cx.debug_bounds("run-output-1").expect("second row");
+        assert!(row.bottom() <= info.top() && info.bottom() <= output.top());
+        assert!(output.size.height > px(16.));
+        cx.simulate_click(row.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let selected = selected(cx);
+        assert_eq!(selected.exit_code, Some(failure));
+        assert_eq!(
+            selected.pid,
+            failed.read_with(cx, |terminal, _| terminal.task_pid())
+        );
+        assert!(
+            !selected.can_restart && !selected.can_stop,
+            "untracked console"
+        );
+        cx.simulate_keystrokes("ctrl-f2 ctrl-f5");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(panel.focus_handle(cx).contains_focused(window, cx));
+            assert!(workspace.read(cx).is_panel_visible(panel.entity_id(), cx));
+            assert_eq!(terminals.read(cx).active_pane.read(cx).items_len(), 2);
+            assert_eq!(first.read(cx).terminal(), &failed);
+            assert_eq!(second.read(cx).terminal(), &success);
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
     async fn run_panel_selects_real_output_and_rejects_stale_tabs(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         init_test(cx);
@@ -4225,10 +4411,14 @@ mod tests {
         });
         cx.simulate_keystrokes("shift-tab");
         cx.update(|window, cx| assert!(panel.focus_handle(cx).is_focused(window)));
-        let first = cx
-            .debug_bounds("run-output-0")
-            .expect("center row")
-            .center();
+        let row = cx.debug_bounds("run-output-0").expect("center row");
+        let info = cx.debug_bounds("run-console-info").expect("run summary");
+        let output = cx
+            .debug_bounds("run-console-output")
+            .expect("console output");
+        assert!(row.right() <= info.left() && row.right() <= output.left());
+        assert!(info.bottom() <= output.top() && output.size.height > px(16.));
+        let first = row.center();
         cx.simulate_mouse_down(first, gpui::MouseButton::Left, gpui::Modifiers::none());
         let (replacement, finished) = replace_with_test_task(&centered, "check", "true", cx).await;
         assert_ne!(original, replacement);
@@ -4262,6 +4452,17 @@ mod tests {
         });
         let current = cx.debug_bounds("run-output-0").expect("remaining row");
         cx.simulate_click(current.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(panel.focus_handle(cx).is_focused(window));
+            assert_eq!(
+                panel.read(cx).selected_view_id(),
+                Some(centered.entity_id())
+            );
+            assert!(workspace.read(cx).is_panel_visible(panel.entity_id(), cx));
+            assert_eq!(centered.read(cx).terminal(), &replacement);
+        });
+        cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         cx.update(|window, cx| {
             assert!(centered.focus_handle(cx).contains_focused(window, cx));

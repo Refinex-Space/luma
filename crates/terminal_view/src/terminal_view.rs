@@ -113,6 +113,7 @@ pub fn init(cx: &mut App) {
 ///A terminal view, maintains the PTY's file handles and communicates with the terminal
 pub struct TerminalView {
     terminal: Entity<Terminal>,
+    task_run: Option<workspace::tasks::TaskRun>,
     workspace: WeakEntity<Workspace>,
     project: WeakEntity<Project>,
     focus_handle: FocusHandle,
@@ -261,6 +262,7 @@ impl TerminalView {
 
         Self {
             terminal,
+            task_run: None,
             workspace: workspace_handle,
             project,
             has_bell: false,
@@ -720,13 +722,55 @@ impl TerminalView {
         if self.read_only {
             return;
         }
-        let task = self
-            .terminal
-            .read(cx)
-            .task()
-            .map(|task| terminal_rerun_override(&task.spawned_task.id))
-            .unwrap_or_default();
-        window.dispatch_action(Box::new(task), cx);
+        if let Some(run) = self.task_run.clone() {
+            let owner = self.workspace.clone();
+            let view = self.self_handle.clone();
+            window.defer(cx, move |window, cx| {
+                let (Some(workspace), Some(view)) = (owner.upgrade(), view.upgrade()) else {
+                    return;
+                };
+                if view.read(cx).task_run.as_ref() != Some(&run) {
+                    return;
+                }
+                workspace.update(cx, |workspace, cx| {
+                    Self::restart_run(workspace, &run, window, cx);
+                });
+            });
+            return;
+        }
+        let action = match self.terminal.read(cx).task() {
+            Some(task) if task.spawned_task.show_rerun => {
+                terminal_rerun_override(&task.spawned_task.id)
+            }
+            Some(_) => return,
+            None => zed_actions::Rerun {
+                reevaluate_context: true,
+                ..Default::default()
+            },
+        };
+        window.dispatch_action(Box::new(action), cx);
+    }
+
+    fn restart_run(
+        workspace: &mut Workspace,
+        run: &workspace::tasks::TaskRun,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        if !workspace.restart_task_run(run, window, cx, |workspace, window, cx| {
+            workspace
+                .active_item_as::<Editor>(cx)
+                .map(|editor| editor.update(cx, |editor, cx| editor.task_context(window, cx)))
+                .unwrap_or_else(|| Task::ready(None))
+        }) {
+            workspace.show_toast(
+                workspace::Toast::new(
+                    workspace::notifications::NotificationId::unique::<RerunTask>(),
+                    ui::t("Task configuration or workspace access changed"),
+                ),
+                cx,
+            );
+        }
     }
 
     fn clear(&mut self, _: &Clear, _: &mut Window, cx: &mut Context<Self>) {
@@ -1132,6 +1176,7 @@ impl TerminalView {
         self._terminal_subscriptions =
             subscribe_for_terminal_events(&terminal, self.workspace.clone(), window, cx);
         self.terminal = terminal;
+        self.task_run = None;
         self.has_bell = false;
         cx.emit(ItemEvent::UpdateTab);
         cx.notify();
@@ -1150,14 +1195,22 @@ impl TerminalView {
     }
 
     fn rerun_button(&self, task: &TaskState) -> Option<IconButton> {
-        if self.read_only || !task.spawned_task.show_rerun {
+        let restartable = self
+            .task_run
+            .as_ref()
+            .map_or(task.spawned_task.show_rerun, |run| {
+                run.has_definition() && !run.revoked()
+            });
+        if self.read_only || !restartable {
             return None;
         }
 
-        let task_id = task.spawned_task.id.clone();
+        let view = self.self_handle.clone();
+        let terminal = self.terminal.entity_id();
         Some(
-            IconButton::new("rerun-icon", IconName::Rerun)
+            IconButton::new(("rerun-icon", terminal), IconName::Rerun)
                 .icon_size(IconSize::Small)
+                .aria_label(ui::t("Rerun task"))
                 .size(ButtonSize::Compact)
                 .icon_color(Color::Default)
                 .shape(ui::IconButtonShape::Square)
@@ -1165,7 +1218,13 @@ impl TerminalView {
                     Tooltip::for_action(ui::t("Rerun task"), &RerunTask, cx)
                 })
                 .on_click(move |_, window, cx| {
-                    window.dispatch_action(Box::new(terminal_rerun_override(&task_id)), cx);
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |view, cx| {
+                            if view.terminal.entity_id() == terminal {
+                                view.rerun_task(&RerunTask, window, cx);
+                            }
+                        });
+                    }
                 }),
         )
     }
@@ -1176,7 +1235,7 @@ fn terminal_rerun_override(task: &TaskId) -> zed_actions::Rerun {
         task_id: Some(task.0.clone()),
         allow_concurrent_runs: Some(true),
         use_new_terminal: Some(false),
-        reevaluate_context: false,
+        reevaluate_context: true,
     }
 }
 
@@ -1649,7 +1708,11 @@ impl Item for TerminalView {
         Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
             let terminal = self.terminal().read(cx);
             let title = terminal.title(false);
-            let pid = terminal.pid_getter()?.fallback_pid();
+            let pid = if terminal.task().is_some() {
+                terminal.task_pid()?
+            } else {
+                terminal.pid_getter()?.fallback_pid().as_u32()
+            };
 
             move |_, _| {
                 v_flex()
@@ -1657,7 +1720,7 @@ impl Item for TerminalView {
                     .child(Label::new(title.clone()))
                     .child(h_flex().flex_grow_1().child(Divider::horizontal()))
                     .child(
-                        Label::new(format!("Process ID (PID): {}", pid))
+                        Label::new(format!("PID {pid}"))
                             .color(Color::Muted)
                             .size(LabelSize::Small),
                     )
@@ -1676,6 +1739,13 @@ impl Item for TerminalView {
             .unwrap_or_else(|| terminal.title(true));
 
         let (icon, icon_color, rerun_button) = match terminal.task() {
+            Some(task) if task.stop_reason.is_some() => (
+                IconName::Stop,
+                Color::Muted,
+                (task.status != TaskStatus::Running)
+                    .then(|| self.rerun_button(task))
+                    .flatten(),
+            ),
             Some(terminal_task) => match &terminal_task.status {
                 TaskStatus::Running => (
                     IconName::PlayFilled,

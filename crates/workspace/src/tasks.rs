@@ -1,4 +1,5 @@
 use std::{
+    path::{Component, Path, PathBuf},
     process::ExitStatus,
     rc::Rc,
     sync::{
@@ -15,7 +16,7 @@ use gpui::{
 };
 use language::Buffer;
 use project::{
-    Project, ProjectPath, TaskSourceKind, WorktreeId,
+    Project, ProjectEntryId, ProjectPath, TaskSourceKind, WorktreeId,
     debugger::java::PreparedJavaApplication,
     project_settings::ProjectSettings,
     trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent, WorktreeTrustVersion},
@@ -43,6 +44,156 @@ type TaskCompletionHandler = Box<dyn FnOnce(ScheduledTaskResult, &mut AsyncWindo
 
 type AfterStop = Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
 
+/// Re-enter the configuration owner to resolve a fresh application, never the old JVM command.
+pub struct TaskRestart {
+    configured: Option<(TaskSourceKind, String)>,
+    callback: Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>,
+}
+
+impl TaskRestart {
+    pub fn new(
+        configured: Option<(TaskSourceKind, String)>,
+        callback: Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>,
+    ) -> Self {
+        Self {
+            configured,
+            callback,
+        }
+    }
+}
+
+enum RunDefinition {
+    Application {
+        module: String,
+        restart: TaskRestart,
+    },
+    Task {
+        source: TaskSourceKind,
+        fingerprint: String,
+        needs_editor: bool,
+        directory: Option<RunDirectory>,
+    },
+}
+
+impl RunDefinition {
+    fn same_configuration(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Application { module, restart },
+                Self::Application {
+                    module: other_module,
+                    restart: other_restart,
+                },
+            ) => module == other_module && restart.configured == other_restart.configured,
+            (
+                Self::Task {
+                    source,
+                    fingerprint,
+                    directory,
+                    ..
+                },
+                Self::Task {
+                    source: other_source,
+                    fingerprint: other_fingerprint,
+                    directory: other_directory,
+                    ..
+                },
+            ) => {
+                source == other_source
+                    && fingerprint == other_fingerprint
+                    && directory == other_directory
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct RunDirectory {
+    path: ProjectPath,
+    entry: ProjectEntryId,
+    inode: u64,
+}
+
+impl RunDirectory {
+    fn capture(project: &Project, root: WorktreeId, cwd: Option<&Path>, cx: &App) -> Option<Self> {
+        let directory = cwd
+            .map(Arc::<Path>::from)
+            .or_else(|| project.active_project_directory(cx))?;
+        if !project.path_style(cx).has_root(&directory)
+            || directory
+                .components()
+                .any(|component| component == Component::ParentDir)
+        {
+            return None;
+        }
+        let path = project.find_project_path(&directory, cx)?;
+        let entry = project.entry_for_path(&path, cx)?;
+        (path.worktree_id == root && entry.is_dir() && !entry.is_private && !entry.is_external)
+            .then_some(Self {
+                path,
+                entry: entry.id,
+                inode: entry.inode,
+            })
+    }
+
+    fn current_path(&self, project: &Project, cx: &App) -> Option<PathBuf> {
+        let directory = project.absolute_path(&self.path, cx)?;
+        let entry = project.entry_for_path(&self.path, cx)?;
+        // A newly attached nested root must not inherit the original root's grant.
+        let mut owners = project
+            .visible_worktrees(cx)
+            .filter(|tree| directory.starts_with(tree.read(cx).abs_path()));
+        (entry.id == self.entry
+            && entry.inode == self.inode
+            && entry.is_dir()
+            && !entry.is_external
+            && !entry.is_private
+            && owners.next()?.read(cx).id() == self.path.worktree_id
+            && owners.next().is_none())
+        .then_some(directory)
+    }
+
+    fn verify(&self, project: &Project, cx: &App) -> Task<Option<PathBuf>> {
+        let Some(directory) = self.current_path(project, cx) else {
+            return Task::ready(None);
+        };
+        let Some(root) = project.worktree_for_id(self.path.worktree_id, cx) else {
+            return Task::ready(None);
+        };
+        let root = root.read(cx).abs_path();
+        let relative = self.path.path.clone();
+        let inode = self.inode;
+        let fs = project.fs().clone();
+        cx.background_spawn(async move {
+            // A watcher can still be reporting the old entry after a link swap.
+            let expected = fs
+                .canonicalize(&root)
+                .await
+                .ok()?
+                .join(relative.as_std_path());
+            let actual = fs.canonicalize(&directory).await.ok()?;
+            if actual != expected {
+                return None;
+            }
+            let metadata = fs.metadata(&directory).await.ok()??;
+            (metadata.is_dir && metadata.inode == inode).then_some(directory)
+        })
+    }
+}
+
+/// A console holds the launch identity after exit, without retaining the prepared program.
+#[derive(Clone)]
+pub struct TaskRun(Rc<Launch>);
+
+impl PartialEq for TaskRun {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TaskRun {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunningTask {
     pub id: task::TaskId,
@@ -63,6 +214,21 @@ pub struct TaskLaunch(Rc<Launch>, Option<Rc<JavaLaunch>>);
 struct JavaLaunch {
     application: PreparedJavaApplication,
     active_item: Option<EntityId>,
+    file_origin: Option<TaskDocument>,
+}
+
+impl JavaLaunch {
+    fn take_file_origin(
+        origin: &mut Option<(TaskDocument, TaskSourceKind)>,
+    ) -> Option<TaskDocument> {
+        // A direct main class is rebound by its original path and module on
+        // restart. Only its initial launch depends on the editor selection.
+        if matches!(origin, Some((_, TaskSourceKind::UserInput))) {
+            origin.take().map(|(document, _)| document)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -84,6 +250,19 @@ struct Launch {
     id: task::TaskId,
     label: String,
     run_id: u64,
+    definition: Option<RunDefinition>,
+}
+
+impl Launch {
+    fn directory_is_current(&self, project: &Project, cx: &App) -> bool {
+        match &self.definition {
+            Some(RunDefinition::Task {
+                directory: Some(directory),
+                ..
+            }) => directory.current_path(project, cx).is_some(),
+            _ => true,
+        }
+    }
 }
 
 /// The task picker queries a specific runnable provider. A code lens can instead
@@ -220,7 +399,12 @@ struct ActiveRun {
     control: Rc<dyn RunningTaskControl>,
     stop_on_release: bool,
     stopping: bool,
-    after_stop: Option<AfterStop>,
+    after_stop: Option<RestartRequest>,
+}
+
+struct RestartRequest {
+    callback: AfterStop,
+    selected: bool,
 }
 
 #[derive(Default)]
@@ -298,6 +482,10 @@ impl TaskSourceSnapshot {
 }
 
 impl TaskLaunch {
+    pub fn console_run(&self) -> TaskRun {
+        TaskRun(self.0.clone())
+    }
+
     fn revoke(flag: &Arc<AtomicBool>, cx: &mut Context<Workspace>) {
         flag.store(true, Ordering::Release);
         let key = cx.entity_id();
@@ -342,6 +530,7 @@ impl TaskLaunch {
         source: &TaskSourceKind,
         task: &ResolvedTask,
         origin: Option<TaskDocument>,
+        omit_history: bool,
         cx: &mut Context<Workspace>,
     ) -> Self {
         let project = workspace.project().clone();
@@ -391,12 +580,42 @@ impl TaskLaunch {
         } else {
             None
         };
+        let needs_editor = task.substituted_variables().iter().any(|variable| {
+            !matches!(
+                variable,
+                VariableName::WorktreeRoot | VariableName::MainGitWorktree
+            )
+        });
+        let directory = if !omit_history
+            && task.resolved.show_rerun
+            && ids.len() == 1
+            && (!needs_editor || document.is_some())
+            && source.is_supported()
+            && !matches!(
+                source,
+                TaskSourceKind::Lsp { .. } | TaskSourceKind::Language { .. }
+            ) {
+            ids.iter().next().and_then(|root| {
+                RunDirectory::capture(current, *root, task.resolved.cwd.as_deref(), cx)
+            })
+        } else {
+            None
+        };
+        let definition = task::configuration_fingerprint(task.original_task())
+            .log_err()
+            .map(|fingerprint| RunDefinition::Task {
+                source: source.clone(),
+                fingerprint,
+                needs_editor,
+                directory,
+            });
         Self::capture(
             workspace,
             ids,
             document,
             task.id.clone(),
             task.display_label().to_owned(),
+            definition,
             cx,
         )
     }
@@ -407,6 +626,7 @@ impl TaskLaunch {
         document: Option<(TaskDocument, TaskSourceKind)>,
         id: task::TaskId,
         label: String,
+        definition: Option<RunDefinition>,
         cx: &mut Context<Workspace>,
     ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -479,6 +699,7 @@ impl TaskLaunch {
                 id,
                 label,
                 run_id: NEXT.fetch_add(1, Ordering::Relaxed),
+                definition,
             }),
             None,
         )
@@ -522,12 +743,16 @@ impl TaskLaunch {
     /// Recheck after a deferred terminal allocation as well as after saving.
     pub fn permits(&self, project: &Project, cx: &mut App) -> bool {
         self.authorized(project, cx)
+            && self.0.directory_is_current(project, cx)
             && self.1.as_ref().is_none_or(|launch| {
                 self.0.owner.upgrade().is_some_and(|owner| {
                     let workspace = owner.read(cx);
                     workspace.owns_window_chrome()
                         && workspace.project.downgrade() == self.0.project
-                        && (self.0.document.is_none()
+                        && launch.file_origin.as_ref().is_none_or(|document| {
+                            document.current(project, &TaskSourceKind::UserInput, cx)
+                        })
+                        && (self.0.document.is_none() && launch.file_origin.is_none()
                             || launch.active_item
                                 == workspace.active_item(cx).map(|item| item.item_id()))
                 })
@@ -569,15 +794,7 @@ impl TaskLaunch {
         // The replacement may exit first, making a stopping run current again.
         // Roots come from a set, so compare membership independently of order.
         for run in active.iter_mut().filter(|run| run.after_stop.is_some()) {
-            let previous = &run.launch.0;
-            if previous.id == self.0.id
-                && previous.project == self.0.project
-                && previous.roots.len() == self.0.roots.len()
-                && previous
-                    .roots
-                    .iter()
-                    .all(|root| self.0.roots.contains(root))
-            {
+            if run.launch.console_run().same_group(&self.console_run()) {
                 run.after_stop = None;
             }
         }
@@ -590,6 +807,153 @@ impl TaskLaunch {
             after_stop: None,
         });
         cx.notify(key);
+    }
+}
+
+impl TaskRun {
+    pub fn has_definition(&self) -> bool {
+        matches!(
+            &self.0.definition,
+            Some(
+                RunDefinition::Application { .. }
+                    | RunDefinition::Task {
+                        directory: Some(_),
+                        ..
+                    }
+            )
+        )
+    }
+
+    pub fn revoked(&self) -> bool {
+        self.0.revoked.load(Ordering::Acquire)
+    }
+
+    pub fn id(&self) -> u64 {
+        self.0.run_id
+    }
+
+    pub fn module(&self) -> Option<&str> {
+        match &self.0.definition {
+            Some(RunDefinition::Application { module, .. }) => Some(module),
+            _ => None,
+        }
+    }
+
+    pub fn worktree(&self, cx: &App) -> Option<String> {
+        let project = self.0.project.upgrade()?;
+        let mut roots = self
+            .0
+            .roots
+            .iter()
+            .filter_map(|root| {
+                let tree = project.read(cx).worktree_for_id(root.id, cx)?;
+                (Some(tree.entity_id()) == root.tree)
+                    .then(|| tree.read(cx).root_name_str().to_owned())
+            })
+            .collect::<Vec<_>>();
+        roots.sort();
+        (!roots.is_empty()).then(|| roots.join(", "))
+    }
+
+    pub fn same_group(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        self.0.owner == other.0.owner
+            && self.0.project == other.0.project
+            && self.0.id == other.0.id
+            && self.0.roots.len() == other.0.roots.len()
+            && self.0.roots.iter().all(|root| other.0.roots.contains(root))
+            && self
+                .0
+                .definition
+                .as_ref()
+                .zip(other.0.definition.as_ref())
+                .is_some_and(|(left, right)| left.same_configuration(right))
+    }
+
+    fn belongs_to(&self, workspace: &Workspace) -> bool {
+        self.0.owner == workspace.weak_self
+            && self.0.project == workspace.project.downgrade()
+            && workspace.owns_window_chrome()
+    }
+
+    fn current(&self, workspace: &Workspace, cx: &App) -> bool {
+        let project = workspace.project.read(cx);
+        self.belongs_to(workspace)
+            && self.has_definition()
+            && project.is_local()
+            && !project.is_read_only(cx)
+            && TaskLaunch(self.0.clone(), None).valid_owner(project, cx)
+            && self.0.directory_is_current(project, cx)
+            && self.0.revision == configuration_revision(project, cx)
+            && self.0.roots.iter().all(|root| {
+                root.access.is_some()
+                    && TaskRoot::capture(project, root.id, cx) == *root
+                    && project
+                        .worktree_for_id(root.id, cx)
+                        .is_some_and(|tree| tree.read(cx).is_visible())
+            })
+            && self.0.document.as_ref().is_none_or(|(document, source)| {
+                document.current(project, source, cx)
+                    && workspace.active_project_path(cx) == document.path
+            })
+    }
+
+    fn template(&self, workspace: &Workspace, cx: &App) -> Option<TaskTemplate> {
+        let RunDefinition::Task {
+            source,
+            fingerprint,
+            ..
+        } = self.0.definition.as_ref()?
+        else {
+            return None;
+        };
+        let (kind, task) = workspace
+            .project
+            .read(cx)
+            .task_store()
+            .read(cx)
+            .task_inventory()?
+            .read(cx)
+            .last_scheduled_task(Some(&self.0.id))?;
+        let template = task.original_task();
+        (kind == *source
+            && task::configuration_fingerprint(template).log_err().as_ref() == Some(fingerprint))
+        .then(|| template.clone())
+    }
+
+    fn worktree_context(
+        &self,
+        directory: &RunDirectory,
+        project: &Project,
+        cx: &App,
+    ) -> Option<TaskContext> {
+        let [root] = self.0.roots.as_slice() else {
+            return None;
+        };
+        let tree = project.worktree_for_id(root.id, cx)?;
+        let path = tree.read(cx).abs_path();
+        let mut variables = TaskVariables::default();
+        variables.insert(
+            VariableName::WorktreeRoot,
+            path.to_string_lossy().into_owned(),
+        );
+        if let Some(main) = project
+            .git_store()
+            .read(cx)
+            .original_repo_path_for_worktree(root.id, cx)
+        {
+            variables.insert(
+                VariableName::MainGitWorktree,
+                main.to_string_lossy().into_owned(),
+            );
+        }
+        Some(TaskContext {
+            cwd: Some(directory.current_path(project, cx)?),
+            task_variables: variables,
+            project_env: Default::default(),
+        })
     }
 }
 
@@ -623,6 +987,146 @@ fn current_template(
 }
 
 impl Workspace {
+    fn selected_run<'a>(&self, selected: &TaskRun, cx: &'a App) -> Option<&'a ActiveRun> {
+        if !selected.belongs_to(self) {
+            return None;
+        }
+        cx.try_global::<TaskRuns>()?
+            .0
+            .get(&self.weak_self.entity_id())?
+            .iter()
+            .find(|run| Rc::ptr_eq(&run.launch.0, &selected.0))
+    }
+
+    pub fn can_stop_task_run(&self, selected: &TaskRun, cx: &App) -> bool {
+        self.selected_run(selected, cx)
+            .is_some_and(|run| !run.stopping && run.control.can_stop(cx))
+    }
+
+    pub fn can_restart_task_run(&self, selected: &TaskRun, cx: &App) -> bool {
+        selected.current(self, cx)
+            && self
+                .selected_run(selected, cx)
+                .is_none_or(|run| !run.stopping && run.control.can_stop(cx))
+    }
+
+    pub fn stop_task_run(&mut self, selected: &TaskRun, cx: &mut Context<Self>) -> bool {
+        self.can_stop_task_run(selected, cx) && self.stop_task_instance(selected.id(), None, cx)
+    }
+
+    pub fn restart_task_run(
+        &mut self,
+        selected: &TaskRun,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        editor_context: impl FnOnce(&Workspace, &mut Window, &mut App) -> Task<Option<TaskContext>>
+        + 'static,
+    ) -> bool {
+        if !self.can_restart_task_run(selected, cx)
+            || self.has_active_modal(window, cx)
+            || !self.project.update(cx, |project, cx| {
+                TaskLaunch(selected.0.clone(), None).permits(project, cx)
+            })
+        {
+            return false;
+        }
+        let callback: AfterStop = match &selected.0.definition {
+            Some(RunDefinition::Application { restart, .. }) => {
+                let restart = restart.callback.clone();
+                Box::new(move |workspace, window, cx| restart(workspace, window, cx))
+            }
+            Some(RunDefinition::Task { .. }) => {
+                if selected.template(self, cx).is_none() {
+                    return false;
+                }
+                let selected = selected.clone();
+                Box::new(move |workspace, window, cx| {
+                    workspace.rerun_definition(selected, window, cx, editor_context)
+                })
+            }
+            None => return false,
+        };
+        if self.selected_run(selected, cx).is_some() {
+            self.stop_task_instance(
+                selected.id(),
+                Some(RestartRequest {
+                    callback,
+                    selected: true,
+                }),
+                cx,
+            )
+        } else {
+            callback(self, window, cx);
+            true
+        }
+    }
+
+    fn rerun_definition(
+        &mut self,
+        selected: TaskRun,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        editor_context: impl FnOnce(&Workspace, &mut Window, &mut App) -> Task<Option<TaskContext>>,
+    ) {
+        let Some(RunDefinition::Task {
+            needs_editor,
+            source,
+            directory: Some(directory),
+            ..
+        }) = &selected.0.definition
+        else {
+            return;
+        };
+        let source = source.clone();
+        let verified = directory.verify(self.project.read(cx), cx);
+        let context = if *needs_editor {
+            editor_context(self, window, cx)
+        } else {
+            Task::ready(selected.worktree_context(directory, self.project.read(cx), cx))
+        };
+        cx.spawn_in(window, async move |workspace, cx| {
+            let context = context.await;
+            let directory = verified.await;
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    let resolved = context
+                        .filter(|_| {
+                            directory.is_some()
+                                && selected.current(workspace, cx)
+                                && !workspace.has_active_modal(window, cx)
+                        })
+                        .and_then(|context| {
+                            selected
+                                .template(workspace, cx)?
+                                .resolve_task(&source.to_id_base(), &context)
+                        })
+                        .filter(|task| task.resolved.cwd == directory);
+                    let Some(mut task) = resolved else {
+                        workspace.show_toast(
+                            Toast::new(
+                                NotificationId::unique::<TaskRun>(),
+                                ui::t("Task configuration or workspace access changed"),
+                            ),
+                            cx,
+                        );
+                        return;
+                    };
+                    // Reusing by task ID could overwrite a different, parallel instance.
+                    task.resolved.use_new_terminal = true;
+                    let origin = selected
+                        .0
+                        .document
+                        .as_ref()
+                        .map(|(document, _)| document.clone());
+                    workspace.schedule_resolved_task_internal(
+                        source, task, false, origin, None, window, cx,
+                    );
+                })
+                .log_err();
+        })
+        .detach();
+    }
+
     fn active_run<'a>(&self, cx: &'a App) -> Option<&'a ActiveRun> {
         cx.try_global::<TaskRuns>()?
             .0
@@ -645,7 +1149,9 @@ impl Workspace {
     }
 
     pub fn stop_running_task(&mut self, run_id: u64, cx: &mut Context<Self>) -> bool {
-        self.stop_task_instance(run_id, None, cx)
+        self.active_run(cx)
+            .is_some_and(|run| run.launch.0.run_id == run_id)
+            && self.stop_task_instance(run_id, None, cx)
     }
 
     pub fn stop_running_task_then(
@@ -654,20 +1160,33 @@ impl Workspace {
         cx: &mut Context<Self>,
         on_stopped: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
     ) -> bool {
-        self.stop_task_instance(run_id, Some(Box::new(on_stopped)), cx)
+        self.active_run(cx)
+            .is_some_and(|run| run.launch.0.run_id == run_id)
+            && self.stop_task_instance(
+                run_id,
+                Some(RestartRequest {
+                    callback: Box::new(on_stopped),
+                    selected: false,
+                }),
+                cx,
+            )
     }
 
     fn stop_task_instance(
         &mut self,
         run_id: u64,
-        restart: Option<AfterStop>,
+        restart: Option<RestartRequest>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(run) = self.active_run(cx) else {
+        let key = cx.entity_id();
+        let Some(run) = cx
+            .try_global::<TaskRuns>()
+            .and_then(|runs| runs.0.get(&key))
+            .and_then(|runs| runs.iter().find(|run| run.launch.0.run_id == run_id))
+        else {
             return false;
         };
-        if run.launch.0.run_id != run_id
-            || run.stopping
+        if run.stopping
             || !self.owns_window_chrome()
             || self.project.downgrade() != run.launch.0.project
         {
@@ -683,13 +1202,11 @@ impl Workspace {
         if !allowed || !control.can_stop(cx) || !control.stop(cx) {
             return false;
         }
-        let key = cx.entity_id();
         let Some(run) = cx
             .default_global::<TaskRuns>()
             .0
             .get_mut(&key)
-            .and_then(|tasks| tasks.last_mut())
-            .filter(|run| run.launch.0.run_id == run_id)
+            .and_then(|tasks| tasks.iter_mut().find(|run| run.launch.0.run_id == run_id))
         else {
             return false;
         };
@@ -723,15 +1240,21 @@ impl Workspace {
             runs.remove(&key);
         }
         cx.notify();
-        if latest
+        if let Some(restart) = run.after_stop
+            && (latest || restart.selected)
             && self.owns_window_chrome()
-            && let Some(restart) = run.after_stop
+            && (!restart.selected
+                || (matches!(
+                    result,
+                    ScheduledTaskResult::Success | ScheduledTaskResult::Failure
+                ) && launch.console_run().current(self, cx)
+                    && !self.has_active_modal(window, cx)))
             && self
                 .project
                 .update(cx, |project, cx| launch.permits(project, cx))
             && !run.control.can_stop(cx)
         {
-            restart(self, window, cx);
+            (restart.callback)(self, window, cx);
         }
         if run.stopping {
             ScheduledTaskResult::Cancelled
@@ -758,7 +1281,8 @@ impl Workspace {
     pub fn run_java_application(
         &mut self,
         application: PreparedJavaApplication,
-        origin: Option<(TaskDocument, TaskSourceKind)>,
+        mut origin: Option<(TaskDocument, TaskSourceKind)>,
+        restart: TaskRestart,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<ExitStatus>>> {
@@ -783,6 +1307,7 @@ impl Workspace {
             ))));
         }
         let task = application.task();
+        let file_origin = JavaLaunch::take_file_origin(&mut origin);
         // The selected module owns this run, even when the active editor and
         // the working directory point elsewhere in a multi-root workspace.
         let launch = TaskLaunch::capture(
@@ -791,12 +1316,19 @@ impl Workspace {
             origin,
             task.id.clone(),
             task.label.clone(),
+            Some(RunDefinition::Application {
+                module: application.module().to_owned(),
+                restart,
+            }),
             cx,
         );
         if let Err(error) = self.project.update(cx, |project, cx| {
             anyhow::ensure!(
                 project.is_local()
                     && !project.is_read_only(cx)
+                    && file_origin.as_ref().is_none_or(|document| {
+                        document.current(project, &TaskSourceKind::UserInput, cx)
+                    })
                     && project
                         .worktree_for_id(tree, cx)
                         .is_some_and(|tree| tree.read(cx).is_visible())
@@ -812,6 +1344,7 @@ impl Workspace {
             Some(Rc::new(JavaLaunch {
                 application,
                 active_item,
+                file_origin,
             })),
         );
         let spawned = provider.spawn_tracked(task, request, window, cx);
@@ -999,7 +1532,14 @@ impl Workspace {
             || origin
                 .as_ref()
                 .is_some_and(|document| document.selection.is_some());
-        let launch = TaskLaunch::new(self, &task_source_kind, &resolved_task, origin, cx);
+        let launch = TaskLaunch::new(
+            self,
+            &task_source_kind,
+            &resolved_task,
+            origin,
+            omit_history,
+            cx,
+        );
         let template = current_template(
             self.project.read(cx),
             &task_source_kind,
@@ -1314,6 +1854,7 @@ mod tests {
     }
 
     struct SimulatedTask {
+        metadata: SpawnInTerminal,
         running: Rc<Cell<bool>>,
         complete: futures::channel::oneshot::Sender<()>,
     }
@@ -1345,7 +1886,7 @@ mod tests {
 
         fn spawn_tracked(
             &self,
-            _: SpawnInTerminal,
+            metadata: SpawnInTerminal,
             launch: TaskLaunch,
             _: &mut Window,
             cx: &mut App,
@@ -1354,6 +1895,7 @@ mod tests {
             let running = Rc::new(Cell::new(true));
             launch.started(Control(running.clone()), cx);
             self.0.borrow_mut().push(SimulatedTask {
+                metadata,
                 running: running.clone(),
                 complete,
             });
@@ -1380,6 +1922,16 @@ mod tests {
             .workspace
             .read_with(cx, |workspace, cx| workspace.running_task(cx))
             .expect("live task")
+    }
+
+    fn active_console(fixture: &Fixture, cx: &gpui::VisualTestContext) -> TaskRun {
+        fixture.workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_run(cx)
+                .expect("live console")
+                .launch
+                .console_run()
+        })
     }
 
     #[gpui::test]
@@ -1540,6 +2092,234 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn task_run_java_restart_distinguishes_source_and_fingerprint(cx: &mut TestAppContext) {
+        let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        fixture.workspace.update_in(cx, |workspace, window, cx| {
+            let root = workspace
+                .visible_worktrees(cx)
+                .next()
+                .expect("root")
+                .read(cx)
+                .id();
+            let source = |directory| TaskSourceKind::Worktree {
+                id: root,
+                directory_in_worktree: util::rel_path::RelPath::from_unix_str(directory)
+                    .expect("configuration directory")
+                    .into(),
+                id_base: "worktree".into(),
+            };
+            let original = Some((source(".zed"), "definition-a".to_owned()));
+            for (configured, should_restart) in [
+                (
+                    Some((source("module/.zed"), "definition-a".to_owned())),
+                    true,
+                ),
+                (
+                    Some((
+                        TaskSourceKind::AbsPath {
+                            id_base: "global".into(),
+                            abs_path: "/settings/debug.json".into(),
+                        },
+                        "definition-a".to_owned(),
+                    )),
+                    true,
+                ),
+                (Some((source(".zed"), "definition-b".to_owned())), true),
+                (None, true),
+                (original.clone(), false),
+            ] {
+                let restarted = Rc::new(Cell::new(false));
+                let start = |configured, cx: &mut Context<Workspace>, workspace: &Workspace| {
+                    let restarted = restarted.clone();
+                    let launch = TaskLaunch::capture(
+                        workspace,
+                        HashSet::from_iter([root]),
+                        None,
+                        task::TaskId("same-main".to_owned()),
+                        "Main".to_owned(),
+                        Some(RunDefinition::Application {
+                            module: "app".to_owned(),
+                            restart: TaskRestart::new(
+                                configured,
+                                Rc::new(move |_, _, _| restarted.set(true)),
+                            ),
+                        }),
+                        cx,
+                    );
+                    launch.started(Control(Rc::new(Cell::new(true))), cx);
+                    launch
+                };
+                let first = start(original.clone(), cx, workspace);
+                assert!(workspace.restart_task_run(
+                    &first.console_run(),
+                    window,
+                    cx,
+                    |_, _, _| panic!("Java must resolve its own definition")
+                ));
+                let replacement = start(configured, cx, workspace);
+                workspace.finish_task_instance(
+                    &replacement,
+                    ScheduledTaskResult::Success,
+                    window,
+                    cx,
+                );
+                workspace.finish_task_instance(&first, ScheduledTaskResult::Failure, window, cx);
+                assert_eq!(restarted.get(), should_restart);
+                assert_eq!(
+                    first.console_run().same_group(&replacement.console_run()),
+                    !should_restart
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    async fn task_run_regular_groups_distinguish_sources_and_unexpanded_templates(
+        cx: &mut TestAppContext,
+    ) {
+        let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        fixture.workspace.update(cx, |workspace, cx| {
+            let launch = |source, task: &ResolvedTask, cx: &mut Context<Workspace>| {
+                TaskLaunch::new(workspace, &source, task, None, false, cx).console_run()
+            };
+            let first = launch(TaskSourceKind::UserInput, &fixture.task, cx);
+            let other = launch(
+                TaskSourceKind::AbsPath {
+                    id_base: "global".into(),
+                    abs_path: "/settings/tasks.json".into(),
+                },
+                &fixture.task,
+                cx,
+            );
+            assert!(!first.same_group(&other));
+            let mut changed = TaskTemplate {
+                args: vec!["other".to_owned()],
+                ..fixture.task.original_task().clone()
+            }
+            .resolve_task("test", &TaskContext::default())
+            .expect("changed template");
+            changed.id = fixture.task.id.clone();
+            changed.resolved.id = fixture.task.id.clone();
+            let replaced = launch(TaskSourceKind::UserInput, &changed, cx);
+            assert!(!first.same_group(&replaced));
+            assert!(first.same_group(&launch(TaskSourceKind::UserInput, &fixture.task, cx)));
+        });
+    }
+
+    #[gpui::test]
+    async fn task_run_static_restart_preserves_the_module_working_directory(
+        cx: &mut TestAppContext,
+    ) {
+        use project::Fs as _;
+        let (mut fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        let provider = ControlledProvider::default();
+        let fs = fixture.workspace.update(cx, |workspace, cx| {
+            workspace.set_terminal_provider(provider.clone());
+            workspace.project().read(cx).fs().as_fake()
+        });
+        fs.insert_tree("/root/module", json!({})).await;
+        cx.run_until_parked();
+        let directory = std::path::Path::new("/root/module");
+        fixture.task.resolved.cwd = Some(directory.to_path_buf());
+        assert!(fixture.task.original_task().cwd.is_none());
+        launch_controlled(&fixture, cx);
+        let selected = active_console(&fixture, cx);
+        provider
+            .0
+            .borrow_mut()
+            .remove(0)
+            .complete
+            .send(())
+            .expect("first exit");
+        cx.run_until_parked();
+        let restart = |cx: &mut gpui::VisualTestContext| {
+            fixture.workspace.update_in(cx, |workspace, window, cx| {
+                workspace.restart_task_run(&selected, window, cx, |_, _, _| panic!("static task"))
+            })
+        };
+        assert!(restart(cx));
+        cx.run_until_parked();
+        let second = provider.0.borrow_mut().remove(0);
+        assert_eq!(second.metadata.cwd.as_deref(), Some(directory));
+        second.complete.send(()).expect("second exit");
+        cx.run_until_parked();
+        fs.remove_dir(directory, Default::default())
+            .await
+            .expect("remove the fixture directory");
+        cx.run_until_parked();
+        restart(cx);
+        cx.run_until_parked();
+        assert!(
+            provider.0.borrow().is_empty(),
+            "a removed directory must not fall back to the project root"
+        );
+    }
+
+    #[gpui::test]
+    async fn task_run_java_file_revalidates_source_only_during_initial_start(
+        cx: &mut TestAppContext,
+    ) {
+        let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        let project = fixture
+            .workspace
+            .read_with(cx, |workspace, _| workspace.project().clone());
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer("/root/file.txt", cx)
+            })
+            .await
+            .expect("source");
+        let (initial, direct, configured) = fixture.workspace.update(cx, |workspace, cx| {
+            let document = TaskDocument::capture(&buffer, cx);
+            let tree = document.path.as_ref().expect("project file").worktree_id;
+            let capture = |source: TaskSourceKind, cx: &mut Context<Workspace>| {
+                let mut origin = Some((document.clone(), source));
+                let initial = JavaLaunch::take_file_origin(&mut origin);
+                let launch = TaskLaunch::capture(
+                    workspace,
+                    HashSet::from_iter([tree]),
+                    origin,
+                    fixture.task.id.clone(),
+                    "Main".to_owned(),
+                    Some(RunDefinition::Application {
+                        module: "app".to_owned(),
+                        restart: TaskRestart::new(None, Rc::new(|_, _, _| {})),
+                    }),
+                    cx,
+                );
+                (initial, launch.console_run())
+            };
+            let (initial, direct) = capture(TaskSourceKind::UserInput, cx);
+            let (temporary, configured) = capture(
+                TaskSourceKind::AbsPath {
+                    id_base: "global".into(),
+                    abs_path: "/fixture/tasks.json".into(),
+                },
+                cx,
+            );
+            assert!(
+                temporary.is_none(),
+                "configured editor variables remain bound"
+            );
+            let initial = initial.expect("original editor guard");
+            assert!(initial.current(project.read(cx), &TaskSourceKind::UserInput, cx));
+            (initial, direct, configured)
+        });
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "changed")], None, cx));
+        add_test_item(&fixture.workspace, "another.txt", true, cx);
+        fixture.workspace.read_with(cx, |workspace, cx| {
+            assert!(!initial.current(project.read(cx), &TaskSourceKind::UserInput, cx));
+            assert!(
+                workspace.can_restart_task_run(&direct, cx),
+                "resolve original class afresh"
+            );
+            assert!(!workspace.can_restart_task_run(&configured, cx));
+            assert_eq!(direct.module(), Some("app"));
+            assert_eq!(direct.worktree(cx).as_deref(), Some("root"));
+        });
+    }
+
+    #[gpui::test]
     async fn application_stop_and_cancel_only_affect_their_own_run(cx: &mut TestAppContext) {
         let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
         let provider = ControlledProvider::default();
@@ -1562,6 +2342,7 @@ mod tests {
                     None,
                     metadata.id.clone(),
                     metadata.label.clone(),
+                    None,
                     cx,
                 );
                 assert!(
@@ -1654,6 +2435,110 @@ mod tests {
             .complete
             .send(())
             .expect("complete first");
+        cx.run_until_parked();
+        assert!(
+            fixture
+                .workspace
+                .read_with(cx, |workspace, cx| workspace.running_task(cx))
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    async fn task_run_restart_resolves_the_definition_without_replaying_environment(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        let provider = ControlledProvider::default();
+        fixture.workspace.update(cx, |workspace, _| {
+            workspace.set_terminal_provider(provider.clone());
+        });
+        let task = &mut fixture.task.resolved;
+        task.command = Some("expanded-once".into());
+        task.args = vec!["expanded-arg".into()];
+        task.env.insert("FIXTURE_ONCE".into(), "previous".into());
+        launch_controlled(&fixture, cx);
+        let selected = active_console(&fixture, cx);
+        let first = provider.0.borrow_mut().remove(0);
+        assert_eq!(first.metadata.command.as_deref(), Some("expanded-once"));
+        first.complete.send(()).expect("first result");
+        cx.run_until_parked();
+        fixture.workspace.update_in(cx, |workspace, window, cx| {
+            assert!(
+                workspace
+                    .restart_task_run(&selected, window, cx, |_, _, _| panic!("static definition"))
+            );
+        });
+        cx.run_until_parked();
+        let next = provider.0.borrow_mut().remove(0);
+        assert_eq!(next.metadata.command.as_deref(), Some("echo"));
+        assert!(next.metadata.args.is_empty());
+        assert!(!next.metadata.env.contains_key("FIXTURE_ONCE"));
+        next.complete.send(()).expect("second result");
+        cx.run_until_parked();
+        fixture.workspace.update_in(cx, |workspace, window, cx| {
+            let inventory = workspace
+                .project()
+                .read(cx)
+                .task_store()
+                .read(cx)
+                .task_inventory()
+                .expect("inventory")
+                .clone();
+            inventory.update(cx, |inventory, _| {
+                inventory.delete_previously_used(&fixture.task.id)
+            });
+            assert!(
+                !workspace.restart_task_run(&selected, window, cx, |_, _, _| panic!(
+                    "expired definition"
+                ))
+            );
+        });
+        cx.run_until_parked();
+        assert!(provider.0.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    async fn task_run_selection_stops_only_its_older_instance_and_restarts_once(
+        cx: &mut TestAppContext,
+    ) {
+        let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        let provider = ControlledProvider::default();
+        fixture.workspace.update(cx, |workspace, _| {
+            workspace.set_terminal_provider(provider.clone());
+        });
+        let first = launch_controlled(&fixture, cx);
+        let selected = active_console(&fixture, cx);
+        let latest = launch_controlled(&fixture, cx);
+        assert_ne!(first.run_id, latest.run_id);
+        assert_eq!(first.id, latest.id);
+        fixture.workspace.update_in(cx, |workspace, window, cx| {
+            assert!(!workspace.stop_running_task(first.run_id, cx));
+            assert!(
+                workspace.restart_task_run(&selected, window, cx, |_, _, _| {
+                    panic!("a static task never needs editor input")
+                })
+            );
+            assert!(!workspace.stop_task_run(&selected, cx));
+            assert_eq!(workspace.running_task(cx), Some(latest.clone()));
+        });
+        let stopped = provider.0.borrow_mut().remove(0);
+        assert!(!stopped.running.get());
+        assert!(provider.0.borrow().first().expect("latest").running.get());
+        assert_eq!(provider.0.borrow().len(), 1, "wait for the real exit");
+        stopped.complete.send(()).expect("finish first");
+        cx.run_until_parked();
+        assert_eq!(provider.0.borrow().len(), 2, "exactly one replacement");
+        fixture.workspace.update(cx, |workspace, cx| {
+            assert!(!workspace.stop_task_run(&selected, cx));
+            let replacement = workspace.running_task(cx).expect("replacement");
+            assert_ne!(replacement.run_id, latest.run_id);
+            assert_ne!(replacement.run_id, first.run_id);
+        });
+        for run in provider.0.borrow_mut().drain(..) {
+            assert!(run.running.get());
+            run.complete.send(()).expect("finish remaining task");
+        }
         cx.run_until_parked();
         assert!(
             fixture
@@ -1817,6 +2702,7 @@ mod tests {
                     &TaskSourceKind::UserInput,
                     &fixture.task,
                     None,
+                    false,
                     cx,
                 )
             };
@@ -1838,6 +2724,7 @@ mod tests {
                 &TaskSourceKind::UserInput,
                 &fixture.task,
                 None,
+                false,
                 cx,
             );
             launch.started(Control(other_live.clone()), cx);
@@ -1867,6 +2754,7 @@ mod tests {
             workspace.set_terminal_provider(provider.clone())
         });
         let current = launch_controlled(&fixture, cx);
+        let selected = active_console(&fixture, cx);
         let project = fixture
             .workspace
             .read_with(cx, |workspace, _| workspace.project().clone());
@@ -1876,9 +2764,14 @@ mod tests {
         let other = cx.update(|window, cx| {
             cx.new(|cx| Workspace::new(Default::default(), project.clone(), state, window, cx))
         });
-        other.update(cx, |other, cx| {
+        other.update_in(cx, |other, window, cx| {
             assert!(other.running_task(cx).is_none());
             assert!(!other.stop_running_task(current.run_id, cx));
+            assert!(!other.stop_task_run(&selected, cx));
+            assert!(
+                !other
+                    .restart_task_run(&selected, window, cx, |_, _, _| panic!("foreign workspace"))
+            );
         });
         let resumed = Rc::new(Cell::new(false));
         fixture.workspace.update(cx, |workspace, cx| {
@@ -1959,14 +2852,21 @@ mod tests {
         neighbor.resolved.cwd = Some("/other".into());
         let live = Rc::new(Cell::new(true));
         let launch = fixture.workspace.update(cx, |workspace, cx| {
-            let neighbor =
-                TaskLaunch::new(workspace, &TaskSourceKind::UserInput, &neighbor, None, cx);
+            let neighbor = TaskLaunch::new(
+                workspace,
+                &TaskSourceKind::UserInput,
+                &neighbor,
+                None,
+                false,
+                cx,
+            );
             neighbor.started(Control(live.clone()), cx);
             TaskLaunch::new(
                 workspace,
                 &TaskSourceKind::UserInput,
                 &fixture.task,
                 None,
+                false,
                 cx,
             )
         });
@@ -1991,6 +2891,79 @@ mod tests {
         cx.update(|_, cx| launch.started(Control(late.clone()), cx));
         assert!(!late.get());
         assert!(live.get(), "another worktree's task was stopped");
+    }
+
+    #[gpui::test]
+    async fn task_run_revoked_console_cannot_restart_in_a_neighboring_root_after_retrust(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        let provider = ControlledProvider::default();
+        let project = fixture.workspace.update(cx, |workspace, _| {
+            workspace.set_terminal_provider(provider.clone());
+            workspace.project().clone()
+        });
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        fs.insert_tree("/other", json!({})).await;
+        let other = project
+            .update(cx, |project, cx| {
+                project.create_worktree("/other", true, cx)
+            })
+            .await
+            .expect("second worktree");
+        let (tree, store, trust) = project.read_with(cx, |project, cx| {
+            (
+                other.read(cx).id(),
+                project.worktree_store(),
+                TrustedWorktrees::try_get_global(cx).expect("trust"),
+            )
+        });
+        let grant = |cx: &mut gpui::VisualTestContext| {
+            trust.update(cx, |trust, cx| {
+                trust.trust(
+                    &store,
+                    [PathTrust::Worktree(tree)].into_iter().collect(),
+                    cx,
+                )
+            });
+        };
+        grant(cx);
+        fixture.task.resolved.cwd = Some("/other".into());
+        let first = launch_controlled(&fixture, cx);
+        let original = active_console(&fixture, cx);
+        fixture.task.resolved.cwd = Some("/root".into());
+        let second = launch_controlled(&fixture, cx);
+        let neighbor = active_console(&fixture, cx);
+        assert_eq!(first.id, second.id);
+        assert!(!original.same_group(&neighbor));
+        trust.update(cx, |trust, cx| {
+            trust.restrict(
+                store.downgrade(),
+                [PathTrust::Worktree(tree)].into_iter().collect(),
+                cx,
+            )
+        });
+        grant(cx);
+        cx.run_until_parked();
+        let stopped = provider.0.borrow_mut().remove(0);
+        assert!(!stopped.running.get());
+        stopped.complete.send(()).expect("revoked child exited");
+        cx.run_until_parked();
+        fixture.workspace.update_in(cx, |workspace, window, cx| {
+            assert!(original.revoked());
+            assert!(!workspace.can_restart_task_run(&original, cx));
+            assert!(
+                !workspace.restart_task_run(&original, window, cx, |_, _, _| panic!("revoked run"))
+            );
+            assert!(!workspace.stop_task_run(&original, cx));
+            assert!(workspace.can_stop_task_run(&neighbor, cx));
+            assert_eq!(workspace.running_task(cx), Some(second));
+        });
+        cx.run_until_parked();
+        let remaining = provider.0.borrow_mut().pop().expect("neighbor");
+        assert!(remaining.running.get() && provider.0.borrow().is_empty());
+        remaining.complete.send(()).expect("neighbor exited");
+        cx.run_until_parked();
     }
 
     #[gpui::test]

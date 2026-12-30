@@ -1,7 +1,9 @@
 use super::*;
 use crate::session::running::RunningState;
-use project::debugger::java::is_application;
+use project::debugger::java::{MainClass, PreparedJavaApplication, is_application};
+use std::rc::Rc;
 use tasks_ui::TaskSelection;
+use workspace::tasks::TaskRestart;
 
 impl Pin {
     pub(super) fn application(&self) -> Option<&DebugScenario> {
@@ -21,9 +23,136 @@ struct LaunchRequest {
     selection: TaskSelection,
     from_editor: bool,
     pin: Option<Pin>,
+    expected: Option<MainClass>,
+}
+
+struct JavaRestart {
+    tree: WorktreeId,
+    grant: WorktreeTrustVersion,
+    entry: MainClass,
+    configured: Option<(TaskSourceKind, String)>,
+}
+
+impl JavaRestart {
+    fn resolve(&self, workspace: &Workspace, cx: &mut App) -> Option<JavaTarget> {
+        if access(workspace, self.tree, cx)? != self.grant {
+            return None;
+        }
+        let project = workspace.project().read(cx);
+        let Some((source, fingerprint)) = &self.configured else {
+            let snapshot = project.java_project(self.tree)?.snapshot()?;
+            return Some(JavaTarget::Main(
+                self.entry.application(snapshot).log_err()?,
+            ));
+        };
+        let inventory = inventory(workspace, cx)?;
+        let inventory = inventory.read(cx);
+        let mut matching = inventory
+            .worktree_scenarios_from_settings(self.tree)
+            .chain(inventory.global_debug_scenarios_from_settings())
+            .filter(|(kind, scenario)| {
+                kind == source
+                    && is_application(scenario)
+                    && task::configuration_fingerprint(scenario)
+                        .is_ok_and(|hash| &hash == fingerprint)
+            });
+        let (source, scenario) = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        let pin = Pin {
+            tree: self.tree,
+            source,
+            root: project.worktree_for_id(self.tree, cx)?.read(cx).abs_path(),
+            title: scenario.label.clone(),
+            identity: Identity::Debug(Arc::new(scenario), None),
+        };
+        pin.available(workspace, cx)
+            .then_some(JavaTarget::Saved(pin))
+    }
 }
 
 impl LaunchRequest {
+    fn restart(
+        &self,
+        application: &PreparedJavaApplication,
+        workspace: &Workspace,
+        cx: &mut App,
+    ) -> Result<TaskRestart> {
+        let changed = ui::t("Task configuration or workspace access changed");
+        // A terminal may outlive the originating editor. Keep only the source
+        // identity and a digest of the unexpanded configuration in its history.
+        let configured = if let Some(pin) = &self.pin {
+            Some((
+                pin.source.clone(),
+                task::configuration_fingerprint(pin.application().context(changed)?)?,
+            ))
+        } else {
+            None
+        };
+        let restart = Rc::new(JavaRestart {
+            tree: self.tree,
+            grant: access(workspace, self.tree, cx).context(changed)?,
+            entry: application.main_class(),
+            configured,
+        });
+        let owner = self.owner.clone();
+        let uses_editor = self.pin.is_some() && self.from_editor;
+        Ok(TaskRestart::new(
+            restart.configured.clone(),
+            Rc::new(move |workspace, window, cx| {
+                let owner = owner.clone();
+                let restart = restart.clone();
+                let selection = uses_editor.then(|| TaskSelection::capture(workspace, cx));
+                window.defer(cx, move |window, cx| {
+                    let Some(handle) = owner.upgrade() else {
+                        return;
+                    };
+                    let target = handle.update(cx, |workspace, cx| {
+                        if !current_workspace(workspace, &owner, cx)
+                            || workspace.persistence_suspended()
+                            || workspace.has_active_modal(window, cx)
+                        {
+                            return None;
+                        }
+                        if let Some(selection) = selection {
+                            let (source, _) = restart.configured.as_ref()?;
+                            if !selection.current(
+                                workspace,
+                                workspace.project().read(cx),
+                                Some(restart.tree),
+                                source,
+                                true,
+                                cx,
+                            ) {
+                                return None;
+                            }
+                        }
+                        let bar = toolbar(workspace)?;
+                        if bar.read(cx).pending.is_some() {
+                            return None;
+                        }
+                        Some((bar, restart.resolve(workspace, cx)?))
+                    });
+                    if let Some((bar, target)) = target {
+                        bar.update(cx, |bar, cx| {
+                            bar.launch_java(
+                                restart.tree,
+                                target,
+                                NewProcessMode::Task,
+                                Some(restart.entry.clone()),
+                                window,
+                                cx,
+                            )
+                        });
+                    } else {
+                        handle.update(cx, RunToolbar::unavailable);
+                    }
+                });
+            }),
+        ))
+    }
+
     fn check(&self, workspace: &Workspace, window: &mut Window, cx: &mut App) -> Result<()> {
         ensure!(
             current_workspace(workspace, &self.owner, cx)
@@ -98,7 +227,9 @@ impl LaunchRequest {
                     }),
                 _ => None,
             };
-            if let Some(target) = service {
+            if self.expected.is_none()
+                && let Some(target) = service
+            {
                 ensure!(
                     BootWorkspace::launch_target(workspace, &target, mode, window, cx),
                     "{}",
@@ -143,6 +274,10 @@ impl LaunchRequest {
         let application = preparation.await?;
         let launched = self.owner.update_in(cx, |workspace, window, cx| {
             self.check(workspace, window, cx)?;
+            ensure!(
+                self.expected.as_ref().is_none_or(|expected| expected == &application.main_class()),
+                "{}", ui::t("The Java application changed. Check its module, save your changes and run again.")
+            );
             let origin = if self.from_editor {
                 Some((
                     self.selection
@@ -153,7 +288,8 @@ impl LaunchRequest {
             } else {
                 None
             };
-            anyhow::Ok(workspace.run_java_application(application, origin, window, cx))
+            let restart = self.restart(&application, workspace, cx)?;
+            anyhow::Ok(workspace.run_java_application(application, origin, restart, window, cx))
         })??;
         // Once transferred to the Run tool window the session must outlive
         // this selection and even a different editor becoming active.
@@ -303,6 +439,18 @@ impl RunToolbar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.launch_java(tree, target, mode, None, window, cx);
+    }
+
+    fn launch_java(
+        &mut self,
+        tree: WorktreeId,
+        target: JavaTarget,
+        mode: NewProcessMode,
+        expected: Option<MainClass>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.pending.is_some() {
             return;
         }
@@ -322,6 +470,7 @@ impl RunToolbar {
                 selection: TaskSelection::capture(workspace, cx),
                 from_editor: false,
                 pin: None,
+                expected,
             };
             let mut contexts = None;
             let scenario = match target {

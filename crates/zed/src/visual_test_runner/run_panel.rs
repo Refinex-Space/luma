@@ -232,13 +232,34 @@ impl Replay {
                             gpui::Background::from(cx.theme().colors().ghost_element_selected);
                         let viewport = window.viewport_size();
                         let scale = window.scale_factor();
+                        let detail = self
+                            .run
+                            .read(cx)
+                            .selected_run_for_test(cx)
+                            .context("Missing selected run")?;
+                        let success = name == "03-consoles";
+                        ensure!(
+                            detail.label == if success { CHECK } else { TEST }
+                                && detail.exit_code == Some(i32::from(!success))
+                                && detail.pid.is_none()
+                                && !detail.can_stop
+                                && !detail.can_restart,
+                            "Incorrect result details at {name}: {detail:?}"
+                        );
+                        let list_width = if viewport.width < window.rem_size() * 36. {
+                            viewport.width
+                        } else {
+                            (viewport.width * 0.29)
+                                .clamp(window.rem_size() * 14., window.rem_size() * 23.)
+                        };
                         let selected = window
                             .painted_quads()
                             .into_iter()
                             .filter(|quad| quad.background == fill)
                             .map(|quad| quad.bounds.map(|value| px(value.0 / scale)))
                             .find(|bounds| {
-                                bounds.size.width > viewport.width * 0.45
+                                bounds.size.width > list_width * 0.8
+                                    && bounds.size.width <= list_width
                                     && bounds.size.height > px(16.)
                             })
                             .context("Selected run row did not render")?;

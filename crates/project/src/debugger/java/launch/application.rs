@@ -104,6 +104,22 @@ impl PreparedJavaApplication {
         self.binding.tree
     }
 
+    pub fn module(&self) -> &str {
+        &self.program.module
+    }
+
+    pub fn main_class(&self) -> MainClass {
+        MainClass {
+            module: self.program.module.clone(),
+            main_class: self.program.main.clone(),
+            path: self
+                .binding
+                .snapshot
+                .root
+                .join(self.inputs.path.path.as_std_path()),
+        }
+    }
+
     pub fn task(&self) -> SpawnInTerminal {
         SpawnInTerminal {
             id: self.id.clone(),
@@ -111,7 +127,8 @@ impl PreparedJavaApplication {
             full_label: self.label.clone(),
             cwd: Some(self.program.cwd.clone()),
             show_command: false,
-            show_summary: true,
+            // Run reports the actual exit code independently of the application output.
+            show_summary: false,
             show_rerun: false,
             use_new_terminal: true,
             allow_concurrent_runs: true,
