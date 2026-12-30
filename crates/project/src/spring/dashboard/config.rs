@@ -1,4 +1,4 @@
-use super::{BootConfig, BootKey, BootMode};
+use super::{BootConfig, BootKey, BootMode, BootOptionOrder, BootOrigin};
 use crate::{WorktreeId, debugger::java};
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,6 @@ pub(super) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && name == name.trim()
-        && !name.starts_with("IDE · ")
         && name
             .chars()
             .all(|ch| ch.is_alphanumeric() || " _-$.".contains(ch))
@@ -85,6 +84,14 @@ fn valid_variable(name: &str) -> bool {
         )
 }
 
+fn valid_profile(profile: &str) -> bool {
+    !profile.is_empty()
+        && profile.len() <= 128
+        && profile
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "-_.+@".contains(ch))
+}
+
 pub(super) fn validate(config: &BootConfig, main: &str) -> Result<()> {
     ensure!(
         config.env.len() <= 128
@@ -94,14 +101,7 @@ pub(super) fn validate(config: &BootConfig, main: &str) -> Result<()> {
         "Invalid or reserved Spring Boot environment variable"
     );
     ensure!(
-        config.profiles.len() <= 64
-            && config.profiles.iter().all(|profile| {
-                !profile.is_empty()
-                    && profile.len() <= 128
-                    && profile
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || "-_.+@".contains(ch))
-            }),
+        config.profiles.len() <= 64 && config.profiles.iter().all(|profile| valid_profile(profile)),
         "Invalid Spring profile"
     );
     ensure!(
@@ -260,44 +260,160 @@ fn portable(arg: &str, config: &BootConfig) -> bool {
     }
 }
 
+impl BootConfig {
+    /// Return only the editable command-line fields. Environment values
+    /// belong to the project editor and must never be imported into Services.
+    pub fn application_fields(scenario: &task::DebugScenario) -> Option<Self> {
+        if !java::is_application(scenario) || java::validate_scenario(scenario).is_err() {
+            return None;
+        }
+        let value = &scenario.config;
+        let mut config = BootConfig {
+            mode: BootMode::Java,
+            stop_on_entry: value["stopOnEntry"] == true,
+            cwd: value["cwd"].as_str().map(PathBuf::from),
+            args: serde_json::from_value(
+                value
+                    .get("args")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([])),
+            )
+            .ok()?,
+            vm_args: serde_json::from_value(
+                value
+                    .get("vmArgs")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([])),
+            )
+            .ok()?,
+            ..Default::default()
+        };
+        // Only lift flags from the layer where the Boot launcher would put
+        // them back. Moving a system property into program arguments changes
+        // precedence in the Spring environment.
+        // A blank editor means "inherit". Explicitly clearing profiles, or
+        // passing a noncanonical value, must survive a save as a raw argument.
+        let unique = |args: &[String], prefix: &str| {
+            let mut indices = args
+                .iter()
+                .enumerate()
+                .filter_map(|(index, value)| value.starts_with(prefix).then_some(index));
+            let index = indices.next()?;
+            indices.next().is_none().then_some(index)
+        };
+        if let Some(index) = unique(&config.vm_args, "-Dspring.profiles.active=")
+            && let Some((_, profiles)) = config.vm_args.get(index)?.split_once('=')
+            && profiles.split(',').all(valid_profile)
+            && profiles.split(',').count() <= 64
+        {
+            config.order.profiles = (index + 1 < config.vm_args.len()).then_some(index);
+            config.profiles = profiles.split(',').map(str::to_owned).collect();
+            config.vm_args.remove(index);
+        }
+        if let Some(index) = unique(&config.args, "--server.port=")
+            && let Some((_, raw)) = config.args.get(index)?.split_once('=')
+            && let Ok(port) = raw.parse::<u16>()
+            && raw == port.to_string()
+            && !config.args.iter().take(index).any(|arg| arg == "--")
+        {
+            config.order.port = (index + 1 < config.args.len()).then_some(index);
+            config.port = Some(port);
+            config.args.remove(index);
+        }
+        Some(config)
+    }
+
+    pub(super) fn restore_arguments(&mut self) {
+        if !self.profiles.is_empty() {
+            let position = self
+                .order
+                .profiles
+                .unwrap_or(self.vm_args.len())
+                .min(self.vm_args.len());
+            self.vm_args.insert(
+                position,
+                format!("-Dspring.profiles.active={}", self.profiles.join(",")),
+            );
+        }
+        if let Some(port) = self.port {
+            let position = self
+                .order
+                .port
+                .unwrap_or(self.args.len())
+                .min(self.args.len());
+            self.args.insert(position, format!("--server.port={port}"));
+        }
+    }
+
+    pub fn from_application(application: &task::DebugScenario) -> Option<Self> {
+        from_scenario(
+            application,
+            application.config["projectName"].as_str()?,
+            application.config["mainClass"].as_str()?,
+        )
+    }
+
+    pub fn set_application_options(
+        application: &mut task::DebugScenario,
+        profiles: Vec<String>,
+        port: Option<u16>,
+        order: BootOptionOrder,
+    ) -> Result<()> {
+        let values = &application.config;
+        let mut config = BootConfig {
+            profiles,
+            order,
+            port,
+            args: serde_json::from_value(
+                values
+                    .get("args")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([])),
+            )?,
+            vm_args: serde_json::from_value(
+                values
+                    .get("vmArgs")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([])),
+            )?,
+            env: serde_json::from_value(
+                values
+                    .get("env")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({})),
+            )?,
+            ..Default::default()
+        };
+        validate(
+            &config,
+            values["mainClass"]
+                .as_str()
+                .context("Choose a Java main class")?,
+        )?;
+        config.restore_arguments();
+        if !config.profiles.is_empty() {
+            application.config["vmArgs"] = serde_json::json!(config.vm_args);
+        }
+        if config.port.is_some() {
+            application.config["args"] = serde_json::json!(config.args);
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn from_scenario(
     scenario: &task::DebugScenario,
     module: &str,
     main: &str,
 ) -> Option<BootConfig> {
-    if !matches!(scenario.adapter.as_ref(), "Java (JDT)" | "Java")
-        || java::validate_scenario(scenario).is_err()
-    {
-        return None;
-    }
     let value = &scenario.config;
-    if value["request"] != "launch"
-        || value["mainClass"] != main
+    if value["mainClass"] != main
         || value["projectName"] != module
-        || value["stopOnEntry"] == true
         || value["env"].as_object().is_some_and(|env| !env.is_empty())
     {
         return None;
     }
-    let config = BootConfig {
-        mode: BootMode::Java,
-        cwd: value["cwd"].as_str().map(PathBuf::from),
-        args: serde_json::from_value(
-            value
-                .get("args")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([])),
-        )
-        .ok()?,
-        vm_args: serde_json::from_value(
-            value
-                .get("vmArgs")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([])),
-        )
-        .ok()?,
-        ..Default::default()
-    };
+    let config = BootConfig::application_fields(scenario)?;
     if !config
         .args
         .iter()
@@ -406,6 +522,7 @@ pub(super) fn load(
     };
     for item in saved {
         let key = BootKey {
+            origin: BootOrigin::Local,
             tree,
             name: item.name,
             module: item.module,
@@ -433,6 +550,25 @@ pub(super) fn load(
     Ok(settings)
 }
 
+pub(super) fn for_storage(
+    config: &BootConfig,
+    missing: Option<&Vec<String>>,
+) -> (BootConfig, Vec<String>) {
+    let mut config = config.clone();
+    let mut required = missing
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for (name, value) in &mut config.env {
+        if !value.is_empty() {
+            required.insert(name.clone());
+            value.clear();
+        }
+    }
+    (config, required.into_iter().collect())
+}
+
 impl Settings {
     pub(super) fn replace(&mut self, original: &BootKey, target: &BootKey, config: BootConfig) {
         let missing = self
@@ -455,6 +591,10 @@ impl Settings {
         let mut saved = Vec::new();
         for (key, config) in &self.entries {
             ensure!(
+                key.origin == BootOrigin::Local,
+                "Project launch in local service settings"
+            );
+            ensure!(
                 config
                     .args
                     .iter()
@@ -462,23 +602,13 @@ impl Settings {
                     .all(|arg| portable(arg, config)),
                 "For custom values, use an environment reference such as --option=${{NAME}} and list NAME in Environment"
             );
-            let mut config = config.clone();
-            let mut required = BTreeSet::new();
-            if let Some(missing) = self.required.get(key) {
-                required.extend(missing.iter().cloned());
-            }
-            for (key, value) in &mut config.env {
-                if !value.is_empty() {
-                    required.insert(key.clone());
-                    value.clear();
-                }
-            }
+            let (config, required) = for_storage(config, self.required.get(key));
             saved.push(Saved {
                 name: key.name.clone(),
                 module: key.module.clone(),
                 main: key.main.clone(),
                 config,
-                required: required.into_iter().collect(),
+                required,
             });
         }
         let data = serde_json::to_vec_pretty(&saved)?;
@@ -496,11 +626,13 @@ pub(super) fn publish(
     roots: &[PathBuf],
     old: Option<[u8; 32]>,
     data: &[u8],
+    current: impl Fn() -> bool,
 ) -> Result<[u8; 32]> {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = SERIAL
         .lock()
         .map_err(|_| anyhow::anyhow!("Spring Boot settings unavailable"))?;
+    ensure!(current(), "Spring Boot worktree is no longer trusted");
     let path =
         directory_path(directory, root, roots, true)?.context("Cannot create dashboard storage")?;
     let mut temp = tempfile::NamedTempFile::new_in(directory)?;
@@ -510,6 +642,7 @@ pub(super) fn publish(
         read(&path)?.map(|data| <[u8; 32]>::from(Sha256::digest(data))) == old,
         "Configurations changed. Refresh before saving"
     );
+    ensure!(current(), "Spring Boot worktree is no longer trusted");
     if old.is_some() {
         temp.persist(&path)?;
     } else {
@@ -523,11 +656,63 @@ mod tests {
     use super::*;
     fn key(name: &str) -> BootKey {
         BootKey {
+            origin: BootOrigin::Local,
             tree: WorktreeId::from_usize(1),
             module: "orders".into(),
             main: "sample.App".into(),
             name: name.into(),
         }
+    }
+
+    #[test]
+    fn spring_boundary_project_entries_require_a_separate_local_copy() -> Result<()> {
+        let local = key("App");
+        let project = BootKey {
+            origin: BootOrigin::Project,
+            ..local.clone()
+        };
+        assert_ne!(local, project);
+        assert!(local.is_default());
+        assert!(!project.is_default());
+        assert_eq!(project.local_copy("Another".into()), key("Another"));
+        let mut settings = Settings::default();
+        settings.entries.insert(project, BootConfig::default());
+        assert!(settings.serialize().is_err());
+        settings.entries.clear();
+        settings.entries.insert(local, BootConfig::default());
+        settings.serialize()?;
+        Ok(())
+    }
+
+    #[test]
+    fn spring_application_uses_only_native_configuration_sources() {
+        let mut app = java::scenario(
+            "Orders".into(),
+            serde_json::json!({
+                "request":"launch","projectName":"orders","mainClass":"sample.App"
+            }),
+        );
+        app.adapter = "Java".into();
+        assert!(from_scenario(&app, "orders", "sample.App").is_none());
+    }
+
+    #[test]
+    fn spring_application_projects_profile_and_server_options_as_editable_fields() -> Result<()> {
+        let scenario = java::scenario(
+            "Orders".into(),
+            serde_json::json!({
+                "request":"launch","projectName":"orders","mainClass":"sample.App",
+                "args":["--server.port=8082","--debug"],
+                "vmArgs":["-Dspring.profiles.active=dev,qa","-Xmx512m"]
+            }),
+        );
+        let config =
+            from_scenario(&scenario, "orders", "sample.App").context("native configuration")?;
+        assert_eq!(config.profiles, ["dev", "qa"]);
+        assert_eq!(config.port, Some(8082));
+        assert_eq!(config.args, ["--debug"]);
+        assert_eq!(config.vm_args, ["-Xmx512m"]);
+        Ok(())
     }
 
     #[test]
@@ -547,6 +732,45 @@ mod tests {
         assert!(from_scenario(&scenario, "orders", "sample.Other").is_none());
         scenario.config["env"] = serde_json::json!({"VARIABLE":"literal"});
         assert!(from_scenario(&scenario, "orders", "sample.App").is_none());
+    }
+
+    #[test]
+    fn spring_boundary_revoked_publication_cannot_replace_or_delete_saved_configuration()
+    -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let temp = home.path().canonicalize()?;
+        let root = temp.join("app");
+        fs::create_dir(&root)?;
+        let directory = temp.join("settings");
+        let roots = std::slice::from_ref(&root);
+        let original = key("orders");
+        let mut settings = Settings::default();
+        settings
+            .entries
+            .insert(original.clone(), BootConfig::default());
+        let saved = publish(
+            &directory,
+            &root,
+            roots,
+            None,
+            &settings.serialize()?,
+            || true,
+        )?;
+        let mut edited = settings.clone();
+        edited
+            .entries
+            .get_mut(&original)
+            .context("definition")?
+            .port = Some(0);
+        for bytes in [Settings::default().serialize()?, edited.serialize()?] {
+            let valid = std::cell::Cell::new(true);
+            let attempt = publish(&directory, &root, roots, Some(saved), &bytes, || {
+                valid.replace(false)
+            });
+            assert!(attempt.is_err());
+            assert!(load(&directory, original.tree, &root, roots)?.entries == settings.entries);
+        }
+        Ok(())
     }
 
     #[test]
@@ -572,7 +796,7 @@ mod tests {
         settings.entries.insert(original.clone(), config);
         let data = settings.serialize()?;
         assert!(!std::str::from_utf8(&data)?.contains("synthetic-marker"));
-        publish(&directory, &root, roots, None, &data)?;
+        publish(&directory, &root, roots, None, &data, || true)?;
         let mut loaded = load(&directory, original.tree, &root, roots)?;
         let mut edited = loaded
             .entries
@@ -592,8 +816,8 @@ mod tests {
         edited.args.clear();
         loaded.replace(&copy, &copy, edited);
         assert!(!loaded.required.contains_key(&copy));
-        assert!(publish(&directory, &root, roots, None, &data).is_err());
-        assert!(publish(&root.join("config"), &root, roots, None, &data).is_err());
+        assert!(publish(&directory, &root, roots, None, &data, || true).is_err());
+        assert!(publish(&root.join("config"), &root, roots, None, &data, || true).is_err());
         Ok(())
     }
 

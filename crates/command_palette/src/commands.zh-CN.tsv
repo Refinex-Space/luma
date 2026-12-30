@@ -1204,7 +1204,9 @@ DebugJavaTests	调试 Java 测试
 InstallJavaDebugTools	安装 Java 调试和测试工具
 AttachJavaDebugger	附加 Java 调试器
 HotCodeReplace	热替换 Java 类
-ShowBootDashboard	打开 Spring Boot 工作台
+ShowBootDashboard	打开服务工具窗口（Spring Boot）
+OpenServiceSource	转到服务源码
+RerunService	重新运行服务
 ShowSpringBeanGraph	打开 Spring Bean 依赖图
 ShowSpringEndpoints	打开 Spring REST 端点浏览器
 ShowMicroservices	打开微服务浏览器

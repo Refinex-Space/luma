@@ -2,7 +2,9 @@ mod application;
 pub(crate) mod parameters;
 #[cfg(feature = "test-support")]
 pub use application::ApplicationPreview;
-pub(crate) use application::{Initial as ApplicationSource, open as edit_application};
+pub(crate) use application::{
+    Initial as ApplicationSource, open as edit_application, visible_field,
+};
 
 use crate::{NewProcessMode, debugger_panel::DebugPanel, run_toolbar::toolbar};
 use dap::DapRegistry;

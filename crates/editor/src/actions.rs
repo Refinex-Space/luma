@@ -107,6 +107,13 @@ pub struct ReviewJavaTest {
     pub relation: project::java_context::TestRelation,
 }
 
+/// Reveals the verified module in Services without launching its application.
+#[derive(PartialEq, Clone, Action)]
+#[action(no_json, no_register)]
+pub struct RevealBootService {
+    pub target: project::spring::dashboard::BootTarget,
+}
+
 /// Selects the next occurrence of the current selection.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = editor)]

@@ -79,6 +79,33 @@ impl LaunchRequest {
         };
         let preparation = self.owner.update_in(cx, |workspace, window, cx| {
             self.check(workspace, window, cx)?;
+            let service = match self.pin.as_ref().map(|pin| &pin.source) {
+                Some(TaskSourceKind::Worktree {
+                    directory_in_worktree,
+                    ..
+                }) if !self.from_editor
+                    && directory_in_worktree.as_unix_str()
+                        == paths::local_settings_folder_name() =>
+                {
+                    BootWorkspace::application(workspace, self.tree, &scenario, cx)
+                }
+                None if self.from_editor => crate::java::editor_target(workspace, cx)
+                    .filter(|(tree, _, test)| *tree == self.tree && !test)
+                    .and_then(|(tree, path, _)| BootWorkspace::source(workspace, tree, &path, cx))
+                    .filter(|target| {
+                        scenario.config["mainClass"] == target.key.main
+                            && scenario.config["projectName"] == target.key.module
+                    }),
+                _ => None,
+            };
+            if let Some(target) = service {
+                ensure!(
+                    BootWorkspace::launch_target(workspace, &target, mode, window, cx),
+                    "{}",
+                    ui::t("The Spring Boot launch changed. Check the service and try again.")
+                );
+                return anyhow::Ok(None);
+            }
             if mode == NewProcessMode::Debug {
                 let panel = workspace
                     .panel::<DebugPanel>(cx)

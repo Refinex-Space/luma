@@ -932,6 +932,16 @@ impl DebugPanel {
         let adapter = curr_session.read(cx).adapter();
         if adapter.as_ref() == dap::JAVA_JDT {
             let Some(scenario) = curr_session.read(cx).java_scenario().cloned() else {
+                // A service can have several concurrent instances. Only the
+                // dashboard that owns this exact DAP session may replace it.
+                if !crate::spring_dashboard::BootWorkspace::restart_session(
+                    &self.workspace,
+                    &curr_session,
+                    window,
+                    cx,
+                ) {
+                    Self::target_changed(window, cx);
+                }
                 return;
             };
             let test_relation = curr_session.read(cx).java_test_relation().cloned();
@@ -2701,9 +2711,24 @@ impl workspace::DebuggerProvider for DebuggerProvider {
         self.0.read(cx).debug_scenario_scheduled_last
     }
 
+    fn has_live_session(&self, cx: &App) -> bool {
+        self.0.read(cx).active_session().is_some_and(|active| {
+            let session = active.read(cx).session(cx).read(cx);
+            !session.is_building() && !session.is_terminated()
+        })
+    }
+
     fn active_thread_state(&self, cx: &App) -> Option<ThreadStatus> {
         let session = self.0.read(cx).active_session()?;
         let thread = session.read(cx).running_state().read(cx).thread_id()?;
-        session.read(cx).session(cx).read(cx).thread_state(thread)
+        let session = session.read(cx).session(cx).read(cx);
+        if session.is_terminated() {
+            return None;
+        }
+        // Some adapters enumerate threads before sending any stopped/continued
+        // event. Only a completed launch can imply Running in that interval.
+        session
+            .thread_state(thread)
+            .or_else(|| session.is_started().then_some(ThreadStatus::Running))
     }
 }

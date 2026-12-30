@@ -46,6 +46,67 @@ use workspace::{
 };
 
 #[gpui::test]
+async fn spring_boundary_running_session_can_restart_before_its_first_pause(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs":""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let session = start_debug_session(&workspace, cx, |client| {
+        client.on_request::<Threads, _>(|_, _| {
+            Ok(dap::ThreadsResponse {
+                threads: vec![dap::Thread {
+                    id: 7,
+                    name: "main".into(),
+                }],
+            })
+        });
+        client.on_request::<StackTrace, _>(|_, _| {
+            Ok(dap::StackTraceResponse {
+                stack_frames: Vec::new(),
+                total_frames: None,
+            })
+        });
+    })
+    .expect("running service");
+    let active = active_debug_session_panel(workspace, cx);
+    let state = active.read_with(cx, |session, _| session.running_state().clone());
+    let thread = project::debugger::session::ThreadId(7);
+    state.update_in(cx, |state, window, cx| {
+        state.select_thread(thread, window, cx)
+    });
+    workspace
+        .update(cx, |multi, _, cx| {
+            assert!(session.read(cx).is_started());
+            assert!(session.read(cx).thread_state(thread).is_none());
+            assert!(
+                multi
+                    .workspace()
+                    .read(cx)
+                    .key_context(cx)
+                    .contains("debugger_session")
+            );
+        })
+        .expect("workspace");
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+    workspace
+        .update(cx, |multi, _, cx| {
+            assert!(
+                !multi
+                    .workspace()
+                    .read(cx)
+                    .key_context(cx)
+                    .contains("debugger_session")
+            );
+        })
+        .expect("workspace");
+}
+
+#[gpui::test]
 async fn debug_toolbar_workspace_actions_stop_a_launch_before_threads_arrive(
     cx: &mut TestAppContext,
 ) {
@@ -62,9 +123,54 @@ async fn debug_toolbar_workspace_actions_stop_a_launch_before_threads_arrive(
         assert!(active.running_state().read(cx).thread_id().is_none());
         assert!(!session.read(cx).is_terminated());
     });
+    workspace
+        .update(cx, |multi, _, cx| {
+            let context = multi.workspace().read(cx).key_context(cx);
+            assert!(context.contains("debugger_session"));
+            assert!(!context.contains("debugger_running"));
+            assert!(!context.contains("debugger_stopped"));
+        })
+        .expect("session controls before thread selection");
     cx.dispatch_action(StopActiveExecution);
     cx.run_until_parked();
     assert!(session.read_with(cx, |session, _| session.is_terminated()));
+}
+
+#[gpui::test]
+async fn spring_boundary_inactive_services_cannot_stop_the_workspace_debugger(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs": ""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("launch in debug panel");
+    cx.dispatch_action(crate::spring_dashboard::ShowBootDashboard);
+    cx.run_until_parked();
+    cx.update(|window, _| {
+        assert!(
+            window
+                .context_stack()
+                .iter()
+                .any(|item| item.contains("SpringBootDashboard"))
+        );
+    });
+    cx.dispatch_action(StopActiveExecution);
+    cx.run_until_parked();
+    assert!(
+        !session.read_with(cx, |session, _| session.is_terminated()),
+        "The idle Services panel stopped the debug session in a different tool window"
+    );
+    cx.dispatch_action(crate::RerunSession);
+    cx.run_until_parked();
+    assert!(
+        !session.read_with(cx, |session, _| session.is_terminated()),
+        "The idle Services panel restarted the unrelated debug session"
+    );
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
 }
 
 #[gpui::test]

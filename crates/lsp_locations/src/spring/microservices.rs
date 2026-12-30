@@ -1,5 +1,5 @@
 use super::{State, editor_source};
-use editor::actions::{SelectSpringLanguageServer, ShowMicroservices};
+use editor::actions::ShowMicroservices;
 use gpui::{
     ClickEvent, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, Modifiers,
     PromptButton, PromptLevel, ScrollHandle, ScrollStrategy, Task, UniformListScrollHandle,
@@ -595,6 +595,21 @@ impl Explorer {
         self.index.as_ref()?.rows.get(self.selected()?)
     }
 
+    fn service_target(&self, cx: &mut App) -> Option<project::spring::dashboard::BootTarget> {
+        let row = self.row()?;
+        let tree = self.tree?;
+        let dashboard = self
+            .project
+            .update(cx, |project, cx| project.spring_dashboard(cx));
+        let dashboard = dashboard.read(cx);
+        let source = row
+            .location
+            .as_ref()
+            .map(|location| location.path.as_path());
+        let app = dashboard.for_module(tree, &row.module, source, cx)?;
+        dashboard.target(&app, cx)
+    }
+
     fn select(&mut self, row: usize, cx: &mut Context<Self>) {
         if row >= self.matches.len() {
             return;
@@ -880,7 +895,7 @@ fn evidence_label(evidence: Evidence) -> &'static str {
         Evidence::Source => ui::t("Source code"),
         Evidence::Configuration => ui::t("Configuration files"),
         Evidence::Classpath => ui::t("Build classpath"),
-        Evidence::Dashboard => ui::t("Spring Boot Dashboard"),
+        Evidence::Dashboard => ui::t("Services"),
     }
 }
 
@@ -1064,7 +1079,7 @@ impl Explorer {
                     ))
                     .when_some(dashboard, |row, action| {
                         row.child(
-                            Button::new("microservice-dashboard", ui::t("Spring Boot Dashboard"))
+                            Button::new("microservice-dashboard", ui::t("Services"))
                                 .start_icon(
                                     Icon::new(IconName::Blocks)
                                         .size(IconSize::Small)
@@ -1072,9 +1087,16 @@ impl Explorer {
                                 )
                                 .label_size(LabelSize::Small)
                                 .tab_index(0_isize)
-                                .on_click(move |_, window, cx| {
-                                    window.dispatch_action(action.boxed_clone(), cx)
-                                }),
+                                .on_click(self.current_click(cx, move |this, _, window, cx| {
+                                    if let Some(target) = this.service_target(cx) {
+                                        window.dispatch_action(
+                                            Box::new(editor::actions::RevealBootService { target }),
+                                            cx,
+                                        )
+                                    } else {
+                                        window.dispatch_action(action.boxed_clone(), cx)
+                                    }
+                                })),
                         )
                     })
                     .child(div().flex_1())
@@ -1790,10 +1812,7 @@ impl Explorer {
         match &self.state {
             State::Message(message) => message,
             State::Stale => ui::t("Spring results are out of date"),
-            State::Configure => {
-                ui::t("Select a trusted Spring Tools JAR to explore microservices.")
-            }
-            State::Failed => ui::t("Spring Tools failed"),
+            State::Setup(issue) => issue.message(),
             State::Indexed(..) if profiles(&self.profile_field.read(cx).text(cx)).is_none() => {
                 ui::t("Use comma-separated Spring profile names.")
             }
@@ -1806,7 +1825,6 @@ impl Explorer {
     }
 
     fn empty(&self, cx: &Context<Self>) -> Div {
-        let failed = matches!(self.state, State::Failed);
         let retry = self.index.is_none()
             && self.loading.is_none()
             && matches!(self.state, State::Indexed(..))
@@ -1830,28 +1848,12 @@ impl Explorer {
                     .text_center()
                     .line_clamp(3),
             )
-            .when(failed || matches!(self.state, State::Configure), |column| {
-                column.child(
-                    Button::new("microservice-configure", ui::t("Select Spring Tools JAR"))
-                        .style(ButtonStyle::Outlined)
-                        .tab_index(0_isize)
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(SelectSpringLanguageServer), cx)
-                        }),
-                )
-            })
-            .when(failed || retry, |column| {
+            .children(self.state.setup_controls(&self.project, self.tree))
+            .when(retry, |column| {
                 column.child(
                     Button::new("microservice-retry", ui::t("Retry"))
                         .tab_index(0_isize)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(tree) = this.tree
-                                && matches!(this.state, State::Failed)
-                            {
-                                this.project.update(cx, |project, cx| {
-                                    project.restart_spring_tools(tree, cx)
-                                });
-                            }
                             this.reload(cx);
                         })),
                 )
@@ -2018,10 +2020,7 @@ pub fn ready(workspace: &Workspace, cx: &App) -> anyhow::Result<Option<Snapshot>
     }
     let Some(index) = this.index.clone() else {
         anyhow::ensure!(
-            !matches!(
-                this.state,
-                State::Failed | State::Configure | State::Indexed(..)
-            ),
+            !matches!(this.state, State::Setup(_) | State::Indexed(..)),
             "{}",
             this.message(cx)
         );

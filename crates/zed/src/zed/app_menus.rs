@@ -28,7 +28,7 @@ fn tool_windows() -> MenuItem {
         MenuItem::action(ui::t("Problems"), diagnostics::ToggleProblems),
         MenuItem::action(ui::t("Structure"), outline_panel::ToggleFocus),
         MenuItem::action(
-            ui::t("Spring Boot"),
+            ui::t("Services"),
             debugger_ui::spring_dashboard::ShowBootDashboard,
         ),
         MenuItem::action(ui::t("Version Control"), git_ui::ToggleGitLogFocus),

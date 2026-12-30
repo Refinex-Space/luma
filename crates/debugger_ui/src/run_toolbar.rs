@@ -1,8 +1,10 @@
 mod application;
 mod selection;
 
+use crate::spring_dashboard::BootWorkspace;
 use application::JavaTarget;
 pub(crate) use application::toolbar;
+use project::spring::dashboard::BootTarget;
 
 use crate::{
     DebugPanel, NewProcessModal, NewProcessMode,
@@ -58,6 +60,7 @@ actions!(
 
 #[derive(PartialEq, Eq, Clone)]
 enum Identity {
+    Service(Arc<BootTarget>),
     Task {
         template: Arc<TaskTemplate>,
         execution: Option<(TaskId, Option<PathBuf>)>,
@@ -75,11 +78,32 @@ struct Pin {
 }
 
 impl Pin {
+    fn service(target: BootTarget) -> Self {
+        Self {
+            tree: target.key.tree,
+            root: target.root().into(),
+            title: target.key.name.clone().into(),
+            source: TaskSourceKind::UserInput,
+            identity: Identity::Service(Arc::new(target)),
+        }
+    }
+
     fn debug(&self) -> bool {
-        matches!(self.identity, Identity::Debug(..))
+        matches!(self.identity, Identity::Debug(..) | Identity::Service(_))
+    }
+
+    fn project_service(&self, tree: WorktreeId, label: &str) -> bool {
+        matches!(&self.source,TaskSourceKind::Worktree {id,directory_in_worktree,..} if *id==tree && directory_in_worktree.as_unix_str()==paths::local_settings_folder_name())
+            && self.tree == tree
+            && self
+                .application()
+                .is_some_and(|app| app.label.as_ref() == label)
     }
 
     fn detail(&self) -> SharedString {
+        if let Identity::Service(target) = &self.identity {
+            return format!("Spring Boot · {}", target.key.module).into();
+        }
         let mode = if self.debug() {
             ui::t("Debug")
         } else {
@@ -379,6 +403,13 @@ impl Catalog {
                 },
                 task: None,
             }));
+            let services = owner.read_with(cx, |workspace, cx| {
+                BootWorkspace::choices(workspace, tree, cx)
+            })?;
+            targets.extend(services.into_iter().map(|target| Candidate {
+                pin: Pin::service(target),
+                task: None,
+            }));
             Ok(Self {
                 inventory,
                 selection,
@@ -574,7 +605,9 @@ impl PickerDelegate for Selector {
         let (title, icon) = match pin {
             Some(pin) => (
                 pin.title.clone(),
-                if pin.application().is_some() {
+                if matches!(pin.identity, Identity::Service(_)) {
+                    IconName::Server
+                } else if pin.application().is_some() {
                     IconName::PlayFilled
                 } else if pin.debug() {
                     IconName::Debug
@@ -651,6 +684,7 @@ impl RunToolbar {
             use NewProcessMode::{Debug, Task};
             let stop = handle.clone();
             let has_execution = workspace.running_task(cx).is_some()
+                || BootWorkspace::execution(workspace, cx).is_some()
                 || handle.upgrade().is_some_and(|bar| {
                     bar.read(cx).preparing_java || bar.read(cx).active_session(cx).is_some()
                 });
@@ -733,7 +767,15 @@ impl RunToolbar {
             Launch::Select => self.resolve(None, window, cx),
             Launch::Choose(mode) => self.open(mode, window, cx),
             Launch::Selected(mode) => {
-                if let Some(pin) = self
+                if let Some(Identity::Service(target)) =
+                    self.selected.as_ref().map(|pin| &pin.identity)
+                {
+                    workspace.update(cx, |workspace, cx| {
+                        if !BootWorkspace::launch_target(workspace, target, mode, window, cx) {
+                            Self::unavailable(workspace, cx);
+                        }
+                    });
+                } else if let Some(pin) = self
                     .selected
                     .as_ref()
                     .filter(|pin| pin.application().is_some())
@@ -754,6 +796,38 @@ impl RunToolbar {
                     self.context(&workspace, mode, window, cx);
                 }
             }
+        }
+    }
+
+    pub(crate) fn select_service(
+        &mut self,
+        workspace: &Workspace,
+        target: BootTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending.is_some()
+            || !current_workspace(workspace, &self.workspace, cx)
+            || workspace.persistence_suspended()
+        {
+            return;
+        }
+        if let Some(label) = target.application_name() {
+            let current = inventory(workspace, cx).and_then(|inventory| {
+                inventory
+                    .read(cx)
+                    .worktree_scenarios_from_settings(target.key.tree)
+                    .find(|(source, scenario)| {
+                        matches!(source,TaskSourceKind::Worktree {directory_in_worktree,..}
+                    if directory_in_worktree.as_unix_str()==paths::local_settings_folder_name())
+                            && scenario.label.as_ref() == label
+                    })
+                    .map(|(_, scenario)| scenario)
+            });
+            if let Some(definition) = current {
+                self.select_application(workspace, target.key.tree, &definition, cx);
+            }
+        } else {
+            self.select(workspace, Some(Pin::service(target)), cx);
         }
     }
 
@@ -1074,6 +1148,7 @@ impl RunToolbar {
                             return Self::unavailable(workspace, cx);
                         }
                         let uses_editor = match &pin.identity {
+                            Identity::Service(_) => return Self::unavailable(workspace, cx),
                             Identity::Debug(scenario, path) => {
                                 path.is_some() || DebugLaunch::uses_editor(scenario)
                             }
@@ -1242,7 +1317,11 @@ impl RunToolbar {
                 StopTarget::Task(run.run_id).stop(&self.workspace, &self.debugger, cx)
             }
             (None, Some(debug)) => debug.stop(&self.workspace, &self.debugger, cx),
-            (None, None) => {}
+            (None, None) => {
+                if let Some(execution) = BootWorkspace::execution(workspace.read(cx), cx) {
+                    execution.perform(false, window, cx);
+                }
+            }
         }
     }
 
@@ -1283,12 +1362,34 @@ impl Render for RunToolbar {
         }
         let running = owner.running_task(cx);
         let session = self.active_session(cx);
+        let service = BootWorkspace::execution(owner, cx);
+        let running_service = service.as_ref().is_some_and(|execution| {
+            let Some(pin) = self.selected.as_ref() else {
+                return false;
+            };
+            let target = &execution.target;
+            if let Identity::Service(selected) = &pin.identity {
+                return selected.as_ref() == target && pin.available(owner, cx);
+            }
+            let Some(label) = target.application_name() else {
+                return false;
+            };
+            pin.project_service(target.key.tree, label)
+                && pin.available(owner, cx)
+                && BootWorkspace::available(owner, target, cx)
+                && pin
+                    .application()
+                    .and_then(|application| {
+                        BootWorkspace::application(owner, pin.tree, application, cx)
+                    })
+                    .as_ref()
+                    == Some(target)
+        });
         let ambiguous_stop = running.is_some() && session.is_some();
         let pinned_debug = self.selected.as_ref().is_some_and(Pin::debug);
-        let java_application = self
-            .selected
-            .as_ref()
-            .is_some_and(|pin| pin.application().is_some());
+        let java_application = self.selected.as_ref().is_some_and(|pin| {
+            pin.application().is_some() || matches!(pin.identity, Identity::Service(_))
+        });
         let java_editor =
             self.selected.is_none() && crate::java::editor_target(owner, cx).is_some();
         let selected_task = self.selected.as_ref().and_then(|pin| match &pin.identity {
@@ -1354,6 +1455,23 @@ impl Render for RunToolbar {
                     Some(&StopActiveExecution),
                 )
                 .on_click(cx.listener(move |bar, _, _, cx| bar.cancel_java(generation, cx))),
+            );
+        } else if running_service && let Some(execution) = service.clone() {
+            let disabled = if execution.state == project::spring::dashboard::BootState::Running {
+                busy
+            } else {
+                Some(ui::t("The application state changed. Try again."))
+            };
+            actions.push(
+                button(
+                    ("restart-service", execution.generation).into(),
+                    format!("{} · {}", ui::t("Restart"), execution.target.key.name).into(),
+                    IconName::RotateCcw,
+                    Color::Success,
+                    disabled,
+                    None,
+                )
+                .on_click(move |_, window, cx| execution.perform(true, window, cx)),
             );
         } else if !running_selected {
             let (title, command, action): (_, _, &'static dyn Action) =
@@ -1456,6 +1574,23 @@ impl Render for RunToolbar {
                 .on_click(cx.listener(move |bar, _, _, cx| {
                     StopTarget::Debug(target).stop(&bar.workspace, &bar.debugger, cx);
                 })),
+            );
+        }
+        if let Some(execution) = service {
+            let disabled = (execution.state == project::spring::dashboard::BootState::Stopping)
+                .then(|| ui::t("Stopping"));
+            let shortcut = (running.is_none() && self.active_session(cx).is_none())
+                .then_some(&StopActiveExecution as &dyn Action);
+            actions.push(
+                button(
+                    ("stop-service", execution.generation).into(),
+                    format!("{} · {}", ui::t("Stop"), execution.target.key.name).into(),
+                    IconName::Stop,
+                    Color::Error,
+                    disabled,
+                    shortcut,
+                )
+                .on_click(move |_, window, cx| execution.perform(false, window, cx)),
             );
         }
         if let Some(run) = running {
@@ -1689,6 +1824,33 @@ mod tests {
         workspace.read_with(cx, |workspace, cx| {
             assert!(workspace.active_modal::<Picker<Selector>>(cx).is_none());
         });
+    }
+
+    #[test]
+    fn spring_boundary_only_root_application_can_control_a_project_service() {
+        let tree = WorktreeId::from_usize(7);
+        let mut pin = Pin {
+            tree,
+            root: PathBuf::from(path!("/root")).into(),
+            title: "Demo".into(),
+            source: TaskSourceKind::AbsPath {
+                abs_path: path!("/global/debug.json").into(),
+                id_base: "global debug.json".into(),
+            },
+            identity: Identity::Debug(
+                Arc::new(project::debugger::java::scenario(
+                    "Demo".into(),
+                    json!({"request":"launch","projectName":"orders","mainClass":"p.Main","moduleDirectory":"app"}),
+                )),
+                None,
+            ),
+        };
+        assert!(!pin.project_service(tree, "Demo"));
+        pin.source = configuration_source(tree, "nested/.zed");
+        assert!(!pin.project_service(tree, "Demo"));
+        pin.source = configuration_source(tree, ".zed");
+        assert!(pin.project_service(tree, "Demo"));
+        assert!(!pin.project_service(WorktreeId::from_usize(8), "Demo"));
     }
 
     #[gpui::test]

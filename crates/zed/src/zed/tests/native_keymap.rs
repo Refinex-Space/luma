@@ -55,6 +55,71 @@ fn commands(keymap: &gpui::Keymap, key: &str, context: &str, cx: &App) -> Vec<St
 const FULL_EDITOR: &str = "Workspace > Pane > Editor mode=full";
 
 #[gpui::test]
+fn native_keymap_services_and_debugger_respect_the_focused_control(cx: &mut TestAppContext) {
+    let _app = init_keymap_test(cx);
+    cx.update(|cx| {
+        for platform in ["macos", "windows", "linux"] {
+            let keymap = platform_keymap(platform, cx);
+            let mac = platform == "macos";
+            let rerun = if mac { "cmd-r" } else { "ctrl-f5" };
+            let list = "Workspace debugger_session > Dock > SpringBootDashboard ServiceList";
+            let debugger = "Workspace debugger_session > Dock > DebugPanel > DebugSessionItem";
+            let field =
+                "Workspace debugger_session > Dock > SpringBootDashboard > Editor mode=single_line";
+            for (context, stroke, action) in [
+                (list, "f4", "spring::OpenServiceSource"),
+                (list, rerun, "spring::RerunService"),
+                (debugger, rerun, "debugger::RerunSession"),
+                (
+                    "Workspace debugger_session > Pane > Editor mode=full",
+                    if mac { "cmd-r" } else { "ctrl-r" },
+                    "buffer_search::DeployReplace",
+                ),
+            ] {
+                assert_eq!(
+                    commands(&keymap, stroke, context, cx)
+                        .first()
+                        .map(String::as_str),
+                    Some(action),
+                    "{platform} {context} {stroke}"
+                );
+            }
+            assert_eq!(
+                commands(&keymap, rerun, list, cx),
+                ["spring::RerunService"],
+                "Rerun must not fall back to a different session"
+            );
+            if mac {
+                assert_eq!(
+                    commands(&keymap, "cmd-down", list, cx),
+                    ["spring::OpenServiceSource", "menu::SelectLast"]
+                );
+                assert_eq!(
+                    commands(&keymap, "cmd-down", "Menu", cx),
+                    ["menu::SelectLast"]
+                );
+            }
+            for key in [rerun, "cmd-down", "f4"] {
+                assert!(!commands(&keymap, key, field, cx).iter().any(|action| {
+                    matches!(
+                        action.as_str(),
+                        "spring::OpenServiceSource"
+                            | "spring::RerunService"
+                            | "debugger::RerunSession"
+                    )
+                }));
+            }
+            let old = if mac { "cmd-shift-f5" } else { "ctrl-shift-f5" };
+            assert!(
+                !commands(&keymap, old, debugger, cx)
+                    .iter()
+                    .any(|name| name == "debugger::RerunSession")
+            );
+        }
+    });
+}
+
+#[gpui::test]
 fn native_keymap_platform_commands_outrank_old_editor_bindings(cx: &mut TestAppContext) {
     let _app = init_keymap_test(cx);
     cx.update(|cx| {

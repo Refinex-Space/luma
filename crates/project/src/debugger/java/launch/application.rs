@@ -94,7 +94,6 @@ pub struct PreparedJavaApplication {
     binding: Binding,
     program: Arc<Program>,
     inputs: Arc<Inputs>,
-    sources: Arc<[PathBuf]>,
     jdk_version: Option<u32>,
     label: String,
     id: TaskId,
@@ -151,11 +150,11 @@ impl PreparedJavaApplication {
                 &module,
                 &source,
                 &program.main,
-                &program.paths,
+                &program.runtime.classpath,
             )
             .await?;
-            let module_name = launch_module(&program.paths, &output)?;
-            ensure!(module_name == program.module_name, "{}", stale());
+            let module_name = launch_module(&program.runtime.classpath, &output)?;
+            ensure!(module_name == program.runtime.module_name, "{}", stale());
             let home = program
                 .executable
                 .parent()
@@ -179,18 +178,6 @@ impl PreparedJavaApplication {
         self.binding
             .project
             .update(cx, |project, cx| self.check(project, cx))?
-    }
-
-    pub(super) fn debug_arguments(&self, stop_on_entry: bool) -> Value {
-        let program = &self.program;
-        json!({
-            "type": "java", "request": "launch",
-            "projectName": program.module, "mainClass": program.entry_point(),
-            "javaExec": program.executable, "cwd": program.cwd,
-            "classPaths": program.paths.classpaths, "modulePaths": program.paths.modulepaths,
-            "sourcePaths": &*self.sources, "console": "integratedTerminal",
-            "stopOnEntry": stop_on_entry, "shortenCommandLine": "none"
-        })
     }
 
     pub(super) fn program(&self) -> &Arc<Program> {
@@ -224,6 +211,70 @@ fn launch_module(paths: &Classpath, output: &Path) -> Result<Option<String>> {
         .take(binary::MAX_CLASS as u64 + 1)
         .read_to_end(&mut descriptor)?;
     Ok(Some(binary::module_name(&descriptor)?))
+}
+
+impl ApplicationPaths {
+    fn compiled(mut classpath: Classpath, output: &Path, sources: Vec<PathBuf>) -> Result<Self> {
+        let module_name = launch_module(&classpath, output)?;
+        if let Some(index) = classpath.modulepaths.iter().position(|path| path == output) {
+            // JPMS resolves a repeated module name from the first matching
+            // entry. Keep the verified project output ahead of other modules.
+            classpath.modulepaths[..=index].rotate_right(1);
+        }
+        Ok(Self {
+            classpath,
+            module_name,
+            sources,
+        })
+    }
+}
+
+impl Binding {
+    pub(super) async fn build_application(
+        &self,
+        module: &str,
+        source: &Path,
+        main: &str,
+        cx: &mut AsyncApp,
+    ) -> Result<ApplicationPaths> {
+        self.source(module, source, false, cx)?;
+        let file = lsp::Uri::from_file_path(source).ok().context(stale())?;
+        let status = self
+            .server(cx)?
+            .request::<BuildProjects>(
+                json!({"identifiers":[{"uri":file}],"isFullBuild":false}),
+                Duration::from_secs(90),
+            )
+            .await
+            .into_response()
+            .map_err(|_| {
+                anyhow::anyhow!(i18n::t("JDT LS could not build the selected Java module."))
+            })?;
+        ensure!(
+            status == 1,
+            "{}",
+            i18n::t("Java build failed or was cancelled. Check project diagnostics.")
+        );
+        let classpath = self.classpath(module, source, false, cx).await?;
+        let roots = self
+            .project
+            .read_with(cx, |project, cx| project.local_java_roots(cx))?;
+        let directory = self.module(module)?.directory.clone();
+        let model = self.snapshot.clone();
+        let source = source.to_owned();
+        let main = main.to_owned();
+        let runtime = cx
+            .background_spawn(async move {
+                let (sources, output) = application_paths::verify(
+                    &model, &roots, &directory, &source, &main, &classpath,
+                )
+                .await?;
+                ApplicationPaths::compiled(classpath, &output, sources)
+            })
+            .await?;
+        self.server(cx)?;
+        Ok(runtime)
+    }
 }
 
 fn select_main<'a>(
@@ -288,78 +339,41 @@ pub(super) async fn prepare_application(
         .project
         .read_with(cx, |project, cx| project.local_java_roots(cx))?;
     let worktree = binding.snapshot.root.clone();
-    let (cwd, roots) = cx
+    let cwd = cx
         .background_spawn(async move {
             check_directory(&worktree, &roots, &cwd)?;
-            anyhow::Ok((cwd, roots))
+            anyhow::Ok(cwd)
         })
         .await?;
-    let file = lsp::Uri::from_file_path(&selected.path)
-        .ok()
-        .context(stale())?;
     binding
         .project
         .read_with(cx, |project, cx| inputs.check(project, cx))??;
-    let status = binding
-        .server(cx)?
-        .request::<BuildProjects>(
-            json!({"identifiers":[{"uri":file}],"isFullBuild":false}),
-            Duration::from_secs(90),
-        )
-        .await
-        .into_response()
-        .map_err(|_| {
-            anyhow::anyhow!(i18n::t("JDT LS could not build the selected Java module."))
-        })?;
-    ensure!(
-        status == 1,
-        "{}",
-        i18n::t("Java build failed or was cancelled. Check project diagnostics.")
-    );
-    let mut paths = binding
-        .classpath(&selected.module, &selected.path, false, cx)
+    let runtime = binding
+        .build_application(&selected.module, &selected.path, &main, cx)
         .await?;
-    let source = selected.path.clone();
-    let model = binding.snapshot.clone();
-    let project_name = selected.module.clone();
     let id = TaskId(task::configuration_fingerprint((
         "java-application",
-        &model.root,
+        &binding.snapshot.root,
         &module,
         &main,
         &label,
     ))?);
-    let (program, sources) = cx
-        .background_spawn(async move {
-            let (sources, output) =
-                application_paths::verify(&model, &roots, &module, &source, &main, &paths).await?;
-            let module_name = launch_module(&paths, &output)?;
-            if let Some(index) = paths.modulepaths.iter().position(|path| path == &output) {
-                // JPMS resolves a repeated module name from the first matching
-                // entry. Keep the verified project output ahead of other modules.
-                paths.modulepaths[..=index].rotate_right(1);
-            }
-            let program = Program {
-                executable,
-                cwd,
-                main,
-                module: project_name,
-                module_name,
-                paths,
-                args: config.args,
-                vm_args: config.vm_args,
-                env: config.env,
-            };
-            anyhow::Ok((program, sources))
-        })
-        .await?;
+    let program = Program {
+        executable,
+        cwd,
+        main,
+        module: selected.module.clone(),
+        runtime,
+        args: config.args,
+        vm_args: config.vm_args,
+        env: config.env,
+    };
     let prepared = PreparedJavaApplication {
         binding: binding.clone(),
         program: Arc::new(program),
         inputs: Arc::new(inputs),
         label,
         id,
-        sources: sources.into(),
         jdk_version: config.jdk_version,
     };
     binding
@@ -453,17 +467,35 @@ mod tests {
         std::fs::write(&descriptor, binary::test_class("p/App"))?;
         assert!(launch_module(&paths, &output).is_err());
         std::fs::write(&descriptor, binary::test_module("org.example.application"))?;
+        let earlier = output.join("earlier");
+        paths.modulepaths.insert(0, earlier.clone());
+        let sources = vec![output.join("src/main/java")];
+        let runtime = ApplicationPaths::compiled(paths, &output, sources.clone())?;
+        let module_path = std::env::join_paths([&output, &earlier])?;
+        assert_eq!(
+            runtime.arguments("p.App")?,
+            [
+                std::ffi::OsString::from("--module-path"),
+                module_path.clone(),
+                "--module".into(),
+                "org.example.application/p.App".into(),
+            ]
+        );
         let program = Program {
             executable: output.join("jdk/bin/java"),
             cwd: output.clone(),
             main: "p.App".into(),
             module: "workspace-name".into(),
-            module_name: launch_module(&paths, &output)?,
-            paths,
+            runtime,
             args: vec!["two words".into(), String::new()],
             vm_args: vec!["-ea".into()],
             env: Default::default(),
         };
+        let configuration = program.debug_arguments(false);
+        assert_eq!(configuration["mainClass"], "org.example.application/p.App");
+        assert_eq!(configuration["projectName"], "workspace-name");
+        assert_eq!(configuration["sourcePaths"], json!(sources));
+        assert_eq!(configuration["modulePaths"], json!([output, earlier]));
         let listener =
             "-agentlib:jdwp=transport=dt_socket,server=n,suspend=y,address=127.0.0.1:5050";
         let debug = program.command(&json!({
@@ -476,7 +508,7 @@ mod tests {
         assert!(run.get_args().eq([
             std::ffi::OsStr::new("-ea"),
             "--module-path".as_ref(),
-            output.as_os_str(),
+            module_path.as_os_str(),
             "--module".as_ref(),
             "org.example.application/p.App".as_ref(),
             "two words".as_ref(),

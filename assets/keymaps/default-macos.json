@@ -1324,7 +1324,23 @@
     "context": "Workspace && debugger_session",
     "use_key_equivalents": true,
     "bindings": {
-      "cmd-shift-f5": "debugger::RerunSession",
+      "cmd-r": "debugger::RerunSession",
+    },
+  },
+  {
+    "context": "SpringBootDashboard",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-r": null,
+    },
+  },
+  {
+    "context": "SpringBootDashboard && ServiceList",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-r": "spring::RerunService",
+      "cmd-down": "spring::OpenServiceSource",
+      "f4": "spring::OpenServiceSource",
     },
   },
   {

@@ -1,3 +1,6 @@
+#[path = "java_application/services.rs"]
+mod services;
+
 use super::*;
 use anyhow::ensure;
 use debugger_ui::{debugger_panel::DebugPanel, java::ApplicationPreview};
@@ -6,7 +9,7 @@ use language::{FakeLspAdapter, Language, LanguageConfig, LanguageMatcher};
 use project::{
     WorktreeId,
     java_project::JavaSemanticState,
-    trusted_worktrees::{self, PathTrust, TrustedWorktrees},
+    trusted_worktrees::{PathTrust, TrustedWorktrees},
 };
 use serde_json::{Value, json};
 use std::{env, fs, time::Instant};
@@ -98,7 +101,10 @@ impl Scene<'_> {
     }
 
     fn open(&self, module: &str, root: &Path, cx: &mut VisualTestAppContext) -> Result<()> {
-        let source = root.join(module).join(SOURCE);
+        self.open_path(root.join(module).join(SOURCE), cx)
+    }
+
+    fn open_path(&self, source: PathBuf, cx: &mut VisualTestAppContext) -> Result<()> {
         let open = self.handle.update(cx, |_, window, cx| {
             self.workspace.update(cx, |workspace, cx| {
                 let file = workspace
@@ -384,7 +390,7 @@ pub(super) fn preview(
         "Luma Light"
     };
     let locale = if ui::is_chinese() { "zh-CN" } else { "en" };
-    let config = json!({
+    let mut config = json!({
         "theme":theme,"ui_language":locale,"load_direnv":"disabled","autosave":"off",
         "git":{"auto_fetch":{"enabled":false}},"code_quality":{"automatic":false},
         "terminal":{"dock":"bottom","starts_open":false},"title_bar":{"show_sign_in":false},
@@ -396,6 +402,26 @@ pub(super) fn preview(
         "lsp":{"jdtls":{"binary":{"path":"/usr/bin/sandbox-exec","arguments":spec["arguments"],"env":spec["env"]},
             "settings":spec["options"]["settings"]}}
     });
+    let services = spec["services"].as_str();
+    if let Some(mode) = services {
+        ensure!(matches!(mode, "ready" | "missing"));
+        config["jdk"]["projects"][root.to_str().context("root")?]["spring"] = spec["other"].clone();
+        if mode == "ready" {
+            let jar = root
+                .parent()
+                .context("isolated application")?
+                .join("tools/spring-boot-language-server-2.5.0-SNAPSHOT-exec.jar");
+            ensure!(jar.canonicalize()? == jar);
+            config["lsp"]["spring-boot"] = json!({"settings":{"server_jar":jar}});
+            let settings = paths::settings_file();
+            ensure!(settings.starts_with(paths::home_dir()));
+            fs::create_dir_all(settings.parent().context("fixture settings")?)?;
+            serde_json::to_writer(fs::File::create_new(settings)?, &config)?;
+            cx.update(|cx| {
+                settings_ui::set_project_structure_preview_size(size(px(910.), px(665.)), cx)
+            });
+        }
+    }
     cx.update_global::<settings::SettingsStore, _>(|store, cx| {
         store.set_user_settings(&config.to_string(), cx).result()
     })?;
@@ -407,7 +433,6 @@ pub(super) fn preview(
         )?;
         theme::GlobalTheme::update_theme(cx, registry.get(theme)?);
         app.languages.set_theme(cx.theme().clone());
-        trusted_worktrees::init(Default::default(), cx);
         tasks_ui::init(cx);
         debugger_ui::init(cx);
         dap_adapters::init(cx);
@@ -435,6 +460,13 @@ pub(super) fn preview(
         },
         None,
     )));
+    app.languages.add(Arc::new(Language::new(
+        LanguageConfig {
+            name: "regex".into(),
+            ..Default::default()
+        },
+        None,
+    )));
     let _servers = app.languages.register_fake_lsp_adapter(
         "Java",
         FakeLspAdapter {
@@ -443,7 +475,8 @@ pub(super) fn preview(
             ..Default::default()
         },
     );
-    let project = create_project_with_worktree(root, &app, cx)?;
+    let project = spring::local_java_project(&app, cx);
+    let project = add_visual_worktree(project, root, cx)?;
     let tree = cx.update(|cx| {
         let project = project.read(cx);
         let store = project.worktree_store();
@@ -453,7 +486,6 @@ pub(super) fn preview(
             .context("worktree")?
             .read(cx)
             .id();
-        trusted_worktrees::track_worktree_trust(store.clone(), None, None, None, cx);
         TrustedWorktrees::try_get_global(cx)
             .context("trust store")?
             .update(cx, |trusted, cx| {
@@ -527,7 +559,11 @@ pub(super) fn preview(
             .read(cx)
             .language_server_for_id(version.server))
     })?;
-    let result = scene.run(root, cx);
+    let result = if let Some(mode) = services {
+        scene.services(root, mode == "ready", cx)
+    } else {
+        scene.run(root, cx)
+    };
     if result.is_err() {
         scene.capture("unexpected", cx)?;
         cx.update(|cx| {
@@ -538,6 +574,9 @@ pub(super) fn preview(
             })
         });
     }
+    if services.is_some() {
+        scene.stop_services(cx)?;
+    }
     if let Some(task) = server.shutdown() {
         cx.background_executor.allow_parking();
         cx.foreground_executor
@@ -545,6 +584,10 @@ pub(super) fn preview(
             .context("Stopping Java LS")?;
         cx.background_executor.forbid_parking();
     }
+    // Revoking trust may have already started the asynchronous shutdown.
+    spring::wait_for(cx, 12, "JDT LS process exit", |_| {
+        Ok((server.process_id().is_none() && !server.is_connected()).then_some(()))
+    })?;
     cx.update_window(handle.into(), |_, window, _| window.remove_window())?;
     cx.run_until_parked();
     result

@@ -103,6 +103,9 @@ impl Pin {
         {
             return false;
         }
+        if let Identity::Service(target) = &self.identity {
+            return BootWorkspace::available(workspace, target, cx);
+        }
         if matches!(&self.source, TaskSourceKind::AbsPath { .. })
             && let Identity::Debug(expected, None) = &self.identity
         {
@@ -130,6 +133,9 @@ impl Pin {
     }
 
     fn fingerprint(&self) -> Option<String> {
+        if let Identity::Service(target) = &self.identity {
+            return target.storage_key();
+        }
         let TaskSourceKind::Worktree {
             id,
             directory_in_worktree,
@@ -144,6 +150,7 @@ impl Pin {
         // Only this digest leaves memory. Never persist titles, resolved variables,
         // session-local worktree IDs or the configuration itself.
         let mut definition = match &self.identity {
+            Identity::Service(_) => return None,
             Identity::Debug(scenario, _) => serde_json::to_value(scenario.as_ref()),
             Identity::Task { template, .. } => serde_json::to_value(template.as_ref()),
         }
@@ -211,7 +218,13 @@ impl SelectionMemory {
                     .worktree_trust_version(&store, tree.id(), cx)?;
                 Some((tree.id(), tree.abs_path()))
             })
-            .flat_map(|(tree, root)| Pin::local_definitions(inventory, tree, root))
+            .flat_map(|(tree, root)| {
+                Pin::local_definitions(inventory, tree, root).chain(
+                    BootWorkspace::choices(workspace, tree, cx)
+                        .into_iter()
+                        .map(Pin::service),
+                )
+            })
             .filter(|entry| entry.fingerprint().as_ref() == Some(expected))
             .exactly_one()
             .ok()?;
@@ -333,6 +346,14 @@ impl RunToolbar {
             })
             .detach();
         }
+    }
+
+    pub(crate) fn services_changed(&mut self, cx: &mut Context<Self>) {
+        if self.memory.waiting.is_some() {
+            self.memory.checked = None;
+            self.restore_selection(cx);
+        }
+        cx.notify();
     }
 
     pub(super) fn restore_selection(&mut self, cx: &mut Context<Self>) {

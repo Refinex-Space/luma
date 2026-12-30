@@ -1,4 +1,6 @@
-use crate::debugger_panel::DebugPanel;
+mod services;
+
+use crate::{debugger_panel::DebugPanel, java::parameters};
 use anyhow::{Context as _, Result, ensure};
 use gpui::{
     Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent,
@@ -8,45 +10,34 @@ use gpui::{
 use project::{
     Project,
     spring::dashboard::{
-        BootApp, BootConfig, BootKey, BootMode, BootState, Health, SpringDashboard,
+        BootApp, BootConfig, BootKey, BootLogUpdate, BootMode, BootOrigin, BootState, BootTarget,
+        Health, SpringDashboard,
     },
 };
+pub(super) use services::register;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::{Component, Path, PathBuf},
+    rc::Rc,
 };
 use ui::{
     ContextMenu, ListItem, PopoverMenu, ScrollAxes, Scrollbars, Tooltip, WithScrollbar, prelude::*,
 };
 use ui_input::InputField;
 use util::ResultExt as _;
-use workspace::{Item, Workspace};
+use workspace::Workspace;
 
 actions!(
     spring,
     [
         /// Shows the Spring Boot applications, launch configurations and logs for this workspace.
         ShowBootDashboard,
+        /// Opens the selected service's main method in the editor.
+        OpenServiceSource,
+        /// Runs the selected service again using its previous run or debug mode.
+        RerunService,
     ]
 );
-
-pub(super) fn register(workspace: &mut Workspace, _: &mut Context<Workspace>) {
-    workspace.register_action(|workspace, _: &ShowBootDashboard, window, cx| {
-        if let Some(item) = workspace.item_of_type::<BootWorkspace>(cx) {
-            workspace.activate_item(&item, true, true, window, cx);
-            return;
-        }
-        let owner = cx.weak_entity();
-        let project = workspace.project().clone();
-        let dashboard = project.update(cx, |project, cx| project.spring_dashboard(cx));
-        let item = cx.new(|cx| BootWorkspace::new(owner, project, dashboard, cx));
-        workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
-    });
-}
-
-fn default_name(key: &BootKey) -> &str {
-    key.main.rsplit('.').next().unwrap_or(&key.main)
-}
 
 fn mode_label(mode: BootMode) -> &'static str {
     match mode {
@@ -185,15 +176,10 @@ fn environment(text: &str) -> Result<BTreeMap<String, String>> {
 }
 
 fn arguments(text: &str, label: &str) -> Result<Vec<String>> {
-    if text.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    // JSON parser diagnostics can include the supplied value. Do not echo launch arguments.
-    serde_json::from_str(text)
-        .map_err(|_| anyhow::anyhow!("{label} · {}", ui::t("Enter a JSON array of strings.")))
+    parameters::parse(text).map_err(|error| anyhow::anyhow!("{label} · {error}"))
 }
 
-fn port(text: &str, management: bool) -> Result<Option<u16>> {
+pub(crate) fn port(text: &str, management: bool) -> Result<Option<u16>> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
@@ -208,22 +194,10 @@ fn port(text: &str, management: bool) -> Result<Option<u16>> {
     })?))
 }
 
-fn json_arguments(values: &[String]) -> String {
-    if values.is_empty() {
-        return String::new();
-    }
-    serde_json::Value::Array(
-        values
-            .iter()
-            .cloned()
-            .map(serde_json::Value::String)
-            .collect(),
-    )
-    .to_string()
-}
-
 struct Form {
     mode: BootMode,
+    stop_on_entry: bool,
+    order: project::spring::dashboard::BootOptionOrder,
     jdk: Option<PathBuf>,
     name: Entity<InputField>,
     profiles: Entity<InputField>,
@@ -280,6 +254,8 @@ impl Form {
         );
         let inputs = Self {
             mode: config.mode,
+            stop_on_entry: config.stop_on_entry,
+            order: config.order,
             jdk: config.jdk.clone(),
             name,
             profiles: field(
@@ -296,14 +272,14 @@ impl Form {
             ),
             vm_args: field(
                 ui::t("JVM arguments"),
-                r#"["-Xmx512m"]"#,
-                &json_arguments(&config.vm_args),
+                "-Xmx512m",
+                &parameters::display(&config.vm_args),
                 false,
             ),
             args: field(
                 ui::t("Program arguments"),
-                r#"["--debug"]"#,
-                &json_arguments(&config.args),
+                "--debug",
+                &parameters::display(&config.args),
                 false,
             ),
             cwd: field(
@@ -371,6 +347,8 @@ impl Form {
         let path = path.trim();
         Ok(BootConfig {
             mode: self.mode,
+            stop_on_entry: self.stop_on_entry,
+            order: self.order,
             jdk: self.jdk.clone(),
             profiles: text(&self.profiles)
                 .split(',')
@@ -399,17 +377,21 @@ enum Page {
     Logs,
 }
 
-struct BootWorkspace {
+pub(crate) struct BootWorkspace {
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
     dashboard: Entity<SpringDashboard>,
     focus: FocusHandle,
     selected: Option<BootKey>,
+    follow: Option<(project::WorktreeId, PathBuf)>,
+    targets: BTreeMap<BootKey, BootTarget>,
+    zoomed: bool,
+    navigation: Option<gpui::Task<()>>,
     page: Page,
     compact: bool,
     forms: BTreeMap<BootKey, Form>,
     messages: BTreeMap<BootKey, (String, Color)>,
-    pending: BTreeSet<BootKey>,
+    pending: BTreeMap<BootKey, Rc<()>>,
     prompting: bool,
     service_scroll: UniformListScrollHandle,
     log_scroll: UniformListScrollHandle,
@@ -418,6 +400,8 @@ struct BootWorkspace {
 
 #[derive(Clone, Copy)]
 enum Command {
+    Restart,
+    Reset,
     Run,
     Debug,
     Stop,
@@ -435,7 +419,15 @@ impl BootWorkspace {
     ) -> Self {
         cx.observe(&dashboard, |this, _, cx| {
             this.sync(cx);
+            this.sync_toolbar(cx);
             cx.notify();
+        })
+        .detach();
+        cx.subscribe(&dashboard, |this, _, event: &BootLogUpdate, cx| {
+            if this.page == Page::Logs && this.selected.as_ref() == Some(&event.0) {
+                this.follow_tail();
+                cx.notify();
+            }
         })
         .detach();
         let mut this = Self {
@@ -444,11 +436,15 @@ impl BootWorkspace {
             dashboard,
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             selected: None,
+            follow: None,
+            targets: BTreeMap::new(),
+            zoomed: false,
+            navigation: None,
             page: Page::Configuration,
             compact: false,
             forms: BTreeMap::new(),
             messages: BTreeMap::new(),
-            pending: BTreeSet::new(),
+            pending: BTreeMap::new(),
             prompting: false,
             service_scroll: UniformListScrollHandle::new(),
             log_scroll: UniformListScrollHandle::new(),
@@ -464,7 +460,10 @@ impl BootWorkspace {
         let apps = self.dashboard.read(cx).apps(cx);
         self.forms.retain(|key, form| {
             let Some(app) = apps.iter().find(|app| app.key == *key) else {
-                return false;
+                return self
+                    .targets
+                    .get(key)
+                    .is_some_and(|target| self.dashboard.read(cx).refreshing(target, cx));
             };
             app.state.active()
                 || form.name.read(cx).text(cx) != key.name
@@ -475,20 +474,64 @@ impl BootWorkspace {
     }
 
     fn busy(&self, app: &BootApp, cx: &App) -> bool {
-        self.pending.contains(&app.key) || self.dashboard.read(cx).loading()
+        self.pending.contains_key(&app.key) || self.dashboard.read(cx).loading()
+    }
+
+    // The same key can be reused while the view is waiting for an old write
+    // or shutdown. Only the matching completion may unblock the next command.
+    fn begin_request(&mut self, key: &BootKey) -> Rc<()> {
+        let pending = Rc::new(());
+        self.pending.insert(key.clone(), pending.clone());
+        pending
+    }
+
+    fn finish_request(&mut self, key: &BootKey, request: &Rc<()>) -> bool {
+        if !self
+            .pending
+            .get(key)
+            .is_some_and(|pending| Rc::ptr_eq(pending, request))
+        {
+            return false;
+        }
+        self.pending.remove(key);
+        true
     }
 
     fn sync(&mut self, cx: &App) {
         let apps = self.dashboard.read(cx).apps(cx);
-        let visible = apps.iter().map(|app| &app.key).collect::<BTreeSet<_>>();
-        // Field editors may still contain session-only values when a worktree loses trust.
-        self.forms.retain(|key, _| visible.contains(key));
-        self.messages.retain(|key, _| visible.contains(key));
-        self.pending.retain(|key| visible.contains(key));
+        let dashboard = self.dashboard.read(cx);
+        let mut targets = apps
+            .iter()
+            .filter_map(|app| Some((app.key.clone(), dashboard.target(app, cx)?)))
+            .collect::<BTreeMap<_, _>>();
+        // Indexing can temporarily remove every entry. Keep fields only for
+        // the same uninterrupted trust grant and unchanged launch definition.
+        for (key, target) in &self.targets {
+            if !targets.contains_key(key) && dashboard.refreshing(target, cx) {
+                targets.insert(key.clone(), target.clone());
+            }
+        }
+        self.forms.retain(|key, _| {
+            self.targets
+                .get(key)
+                .is_some_and(|old| targets.get(key) == Some(old))
+        });
+        self.messages.retain(|key, _| {
+            self.targets
+                .get(key)
+                .is_some_and(|old| targets.get(key) == Some(old))
+        });
+        self.pending.retain(|key, _| targets.contains_key(key));
+        self.targets = targets;
+        if let Some((tree, path)) = &self.follow
+            && let Some(app) = dashboard.for_source(*tree, path, cx)
+        {
+            self.select(&app.key, &apps);
+        }
         if self
             .selected
             .as_ref()
-            .is_none_or(|key| !visible.contains(key))
+            .is_none_or(|key| !self.targets.contains_key(key))
         {
             self.selected = None;
             if let Some(app) = apps
@@ -496,9 +539,15 @@ impl BootWorkspace {
                 .find(|app| app.state.active())
                 .or_else(|| apps.first())
             {
+                let follow = self.follow.take();
                 self.select(&app.key, &apps);
+                self.follow = follow;
             }
         }
+        self.follow_tail();
+    }
+
+    fn follow_tail(&self) {
         if self.page == Page::Logs && self.log_scroll.is_scrolled_to_end().unwrap_or(true) {
             self.log_scroll.scroll_to_bottom();
         }
@@ -508,11 +557,13 @@ impl BootWorkspace {
         let Some(index) = apps.iter().position(|app| app.key == *key) else {
             return;
         };
+        self.follow = None;
         self.service_scroll
             .scroll_to_item(index, ScrollStrategy::Nearest);
         if self.selected.as_ref() == Some(key) {
             return;
         }
+        self.navigation = None;
         self.selected = Some(key.clone());
         self.page = if apps.get(index).is_some_and(|app| {
             app.state.active() || matches!(app.state, BootState::Failed | BootState::Exited(_))
@@ -550,6 +601,21 @@ impl BootWorkspace {
         cx.notify();
     }
 
+    fn perform_for(
+        &mut self,
+        target: &(BootKey, u64),
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .active(cx)
+            .is_some_and(|app| app.key == target.0 && app.generation == target.1)
+        {
+            self.perform(command, window, cx);
+        }
+    }
+
     fn perform(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         let Some(app) = self.active(cx) else { return };
         if self.prompting
@@ -558,7 +624,28 @@ impl BootWorkspace {
             return;
         }
         self.messages.remove(&app.key);
+        if !matches!(command, Command::Stop | Command::Reset)
+            && self
+                .targets
+                .get(&app.key)
+                .is_none_or(|target| !self.dashboard.read(cx).is_current(target, cx))
+        {
+            return self.report(
+                app.key,
+                anyhow::anyhow!(ui::t(
+                    "The Spring Boot launch changed. Check the service and try again."
+                )),
+                cx,
+            );
+        }
         let result = match command {
+            Command::Reset if !app.state.active() => {
+                self.forms.remove(&app.key);
+                self.form_scroll = ScrollHandle::new();
+                self.focus.focus(window, cx);
+                Ok(())
+            }
+            Command::Restart if app.state == BootState::Running => self.restart(&app, window, cx),
             Command::Run | Command::Debug if !app.state.active() => {
                 self.launch(&app, matches!(command, Command::Debug), window, cx)
             }
@@ -601,10 +688,62 @@ impl BootWorkspace {
         let session = self.dashboard.update(cx, |dashboard, cx| {
             dashboard.start(&app.key, config, debug, cx)
         })?;
-        self.switch(Page::Logs, window, cx);
+        self.launched(&app.key, session, window, cx);
+        Ok(())
+    }
+
+    fn restart(
+        &mut self,
+        app: &BootApp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let key = app.key.clone();
+        let target = self
+            .targets
+            .get(&key)
+            .context(ui::t("The application state changed. Try again."))?;
+        let pending = self.dashboard.update(cx, |dashboard, cx| {
+            dashboard.restart(target, app.generation, cx)
+        });
+        let operation = self.begin_request(&key);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = pending.await;
+            this.update_in(cx, |this, window, cx| {
+                if !this.finish_request(&key, &operation) {
+                    return;
+                }
+                match result {
+                    Ok(session) => this.launched(&key, session, window, cx),
+                    Err(error) => this.report(key, error, cx),
+                }
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn launched(
+        &mut self,
+        key: &BootKey,
+        session: Option<Entity<project::debugger::session::Session>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected.as_ref() == Some(key) {
+            self.switch(Page::Logs, window, cx);
+        }
         if let Some(session) = session {
-            let key = app.key.clone();
-            let generation = self.active(cx).map(|app| app.generation);
+            let key = key.clone();
+            let generation = self
+                .dashboard
+                .read(cx)
+                .apps(cx)
+                .into_iter()
+                .find(|app| app.key == key)
+                .map(|app| app.generation);
             let workspace = self.workspace.clone();
             let dashboard = self.dashboard.clone();
             // The panel can activate another pane or close this item during registration.
@@ -639,7 +778,6 @@ impl BootWorkspace {
             })
             .detach();
         }
-        Ok(())
     }
 
     fn save(&mut self, app: &BootApp, cx: &mut Context<Self>) -> Result<()> {
@@ -650,8 +788,11 @@ impl BootWorkspace {
             .context(ui::t("Open the launch configuration first."))?;
         let name = form.name.read(cx).text(cx).trim().to_owned();
         ensure!(!name.is_empty(), ui::t("Enter a configuration name."));
-        let mut target = key.clone();
-        target.name.clone_from(&name);
+        ensure!(
+            key.origin == BootOrigin::Local || key.name != name,
+            ui::t("Change the name to save a copy")
+        );
+        let target = key.local_copy(name.clone());
         ensure!(
             target == key
                 || !self
@@ -666,11 +807,11 @@ impl BootWorkspace {
         let request = self
             .dashboard
             .update(cx, |dashboard, cx| dashboard.save(&key, name, config, cx));
-        self.pending.insert(key.clone());
+        let operation = self.begin_request(&key);
         cx.spawn(async move |this, cx| {
             let result = request.await;
             this.update(cx, |this, cx| {
-                if !this.pending.remove(&key) {
+                if !this.finish_request(&key, &operation) {
                     return;
                 }
                 match result {
@@ -678,7 +819,9 @@ impl BootWorkspace {
                         this.forms.remove(&key);
                         if this.selected.as_ref() == Some(&key) {
                             let apps = this.dashboard.read(cx).apps(cx);
+                            this.sync(cx);
                             this.select(&saved, &apps);
+                            this.pin(cx);
                         }
                         this.messages.insert(
                             saved,
@@ -696,9 +839,12 @@ impl BootWorkspace {
     }
 
     fn confirm_remove(&mut self, app: &BootApp, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.targets.get(&app.key).cloned() else {
+            return;
+        };
         let key = app.key.clone();
         let generation = app.generation;
-        let default = key.name == default_name(&key);
+        let default = key.is_default();
         let (title, button) = if default {
             (
                 ui::t("Discard this configuration and restore the application defaults?"),
@@ -724,24 +870,28 @@ impl BootWorkspace {
                 this.prompting = false;
                 cx.notify();
                 if !confirmed
+                    || this.targets.get(&key) != Some(&target)
+                    || !this.dashboard.read(cx).is_current(&target, cx)
                     || !this.active(cx).is_some_and(|app| {
                         app.key == key && app.generation == generation && !app.state.active()
                     })
                 {
                     return None;
                 }
-                this.pending.insert(key.clone());
-                Some(
-                    this.dashboard
-                        .update(cx, |dashboard, cx| dashboard.remove(&key, cx)),
-                )
+                let operation = this.begin_request(&key);
+                let task = this
+                    .dashboard
+                    .update(cx, |dashboard, cx| dashboard.remove(&key, cx));
+                Some((operation, task))
             });
-            let Some(request) = request.log_err().flatten() else {
+            let Some((operation, request)) = request.log_err().flatten() else {
                 return;
             };
             let result = request.await;
             this.update(cx, |this, cx| {
-                this.pending.remove(&key);
+                if !this.finish_request(&key, &operation) {
+                    return;
+                }
                 match result {
                     Ok(()) => {
                         this.forms.remove(&key);
@@ -820,7 +970,22 @@ impl BootWorkspace {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers.modified() {
+        let modifiers = event.keystroke.modifiers;
+        if event.keystroke.key == "tab"
+            && !modifiers.alt
+            && !modifiers.control
+            && !modifiers.platform
+        {
+            if modifiers.shift {
+                window.focus_prev(cx)
+            } else {
+                window.focus_next(cx)
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if modifiers.modified() {
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -871,6 +1036,7 @@ impl BootWorkspace {
         };
         if let Some(app) = next.and_then(|index| apps.get(index)) {
             self.select(&app.key, &apps);
+            self.pin(cx);
         }
         cx.stop_propagation();
         cx.notify();
@@ -898,6 +1064,9 @@ impl BootWorkspace {
                     } else {
                         format!("{root} · {}", app.key.module)
                     };
+                if app.key.origin == BootOrigin::Project {
+                    detail = format!("{} · {detail}", ui::t("Project"));
+                }
                 if let Some(port) = app.ports.first() {
                     detail = format!(":{port}  {detail}");
                 }
@@ -915,7 +1084,7 @@ impl BootWorkspace {
                         let (state, color, icon) = status(state);
                         let description =
                             format!("{} · {} · {} · {}", key.name, state, detail, key.main);
-                        let key = key.clone();
+                        let target = this.targets.get(key)?.clone();
                         Some(
                             ListItem::new(("boot-service", index))
                                 .height(rems(3.6))
@@ -958,10 +1127,7 @@ impl BootWorkspace {
                                         ),
                                 )
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    let apps = this.dashboard.read(cx).apps(cx);
-                                    this.select(&key, &apps);
-                                    this.focus.focus(window, cx);
-                                    cx.notify();
+                                    this.choose_target(&target, window, cx);
                                 })),
                         )
                     })
@@ -1026,7 +1192,12 @@ impl BootWorkspace {
 
     fn header(&self, app: &BootApp, cx: &Context<Self>) -> impl IntoElement {
         let (state, color, icon) = status(&app.state);
+        let run = (app.key.clone(), app.generation);
+        let restart = run.clone();
+        let debug = run.clone();
+        let stop = run.clone();
         let waiting = self.busy(app, cx) || self.prompting;
+        let source_key = app.key.clone();
         let source = format!("{}:{}", app.source.display(), app.line);
         v_flex()
             .w_full()
@@ -1075,6 +1246,26 @@ impl BootWorkspace {
                             )
                         })
                         .child(
+                            IconButton::toolbar(
+                                "boot-restart",
+                                IconName::RotateCcw,
+                                ui::t("Restart"),
+                            )
+                            .icon_color(Color::Success)
+                            .tooltip(Tooltip::for_action_title_in(
+                                ui::t("Restart"),
+                                &RerunService,
+                                &self.focus,
+                            ))
+                            .tab_index(0_isize)
+                            .disabled(waiting || app.state != BootState::Running)
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.perform_for(&restart, Command::Restart, window, cx)
+                                },
+                            )),
+                        )
+                        .child(
                             Button::new("boot-stop", ui::t("Stop"))
                                 .style(ButtonStyle::Outlined)
                                 .start_icon(
@@ -1085,8 +1276,8 @@ impl BootWorkspace {
                                 .size(ButtonSize::Medium)
                                 .tab_index(0_isize)
                                 .disabled(app.state == BootState::Stopping)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.perform(Command::Stop, window, cx)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.perform_for(&stop, Command::Stop, window, cx)
                                 })),
                         )
                     })
@@ -1102,8 +1293,8 @@ impl BootWorkspace {
                                 .size(ButtonSize::Medium)
                                 .tab_index(0_isize)
                                 .disabled(waiting)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.perform(Command::Run, window, cx)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.perform_for(&run, Command::Run, window, cx)
                                 })),
                         )
                         .child(
@@ -1117,8 +1308,8 @@ impl BootWorkspace {
                                 .size(ButtonSize::Medium)
                                 .tab_index(0_isize)
                                 .disabled(waiting)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.perform(Command::Debug, window, cx)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.perform_for(&debug, Command::Debug, window, cx)
                                 })),
                         )
                     }),
@@ -1129,17 +1320,27 @@ impl BootWorkspace {
                     .w_full()
                     .min_w_0()
                     .gap_2()
-                    .tooltip(Tooltip::text(source))
                     .child(
-                        Icon::new(IconName::FileCode)
-                            .color(Color::Muted)
-                            .size(IconSize::Small),
-                    )
-                    .child(
-                        Label::new(app.key.main.clone())
-                            .color(Color::Muted)
-                            .size(LabelSize::Small)
-                            .truncate_start(),
+                        Button::new("boot-go-to-source", app.key.main.clone())
+                            .aria_label(ui::t("Go to source"))
+                            .aria_value(app.key.main.clone())
+                            .tab_index(0_isize)
+                            .truncate(true)
+                            .color(Color::Accent)
+                            .label_size(LabelSize::Small)
+                            .start_icon(
+                                Icon::new(IconName::FileCode)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .tooltip(Tooltip::for_action_title_in(
+                                format!("{} · {source}", ui::t("Go to source")),
+                                &OpenServiceSource,
+                                &self.focus,
+                            ))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_source(&source_key, window, cx)
+                            })),
                     )
                     .when_some(app.pid, |row, pid| {
                         row.child(
@@ -1230,8 +1431,13 @@ impl BootWorkspace {
             .forms
             .get(&app.key)
             .is_some_and(|form| form.name.read(cx).text(cx).trim() != app.key.name);
-        let default = app.key.name == default_name(&app.key);
-        let imported = app.key.name.starts_with("IDE · ");
+        let default = app.key.is_default();
+        let dirty = copy
+            || self
+                .forms
+                .get(&app.key)
+                .is_some_and(|form| !form.config(cx).is_ok_and(|edited| edited == app.config));
+        let imported = app.key.origin == BootOrigin::Project;
         let remove = if default {
             ui::t("Reset configuration")
         } else {
@@ -1270,6 +1476,19 @@ impl BootWorkspace {
                 }),
             )
             .child(div().flex_1())
+            .when(
+                dirty && !app.state.active() && self.page == Page::Configuration,
+                |row| {
+                    row.child(
+                        Button::new("boot-revert", ui::t("Reset"))
+                            .tab_index(0_isize)
+                            .disabled(waiting)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.perform(Command::Reset, window, cx)
+                            })),
+                    )
+                },
+            )
             .when(
                 self.page == Page::Configuration && !app.state.active(),
                 |row| {
@@ -1326,7 +1545,20 @@ impl BootWorkspace {
     }
 
     fn jdk_selector(&self, app: &BootApp, form: &Form, cx: &Context<Self>) -> impl IntoElement {
-        let mut choices = vec![(None, ui::t("Inherit project JDK").to_owned())];
+        let inherited = self
+            .dashboard
+            .read(cx)
+            .inherited_jdk(app, cx)
+            .map(|jdk| {
+                format!(
+                    "{} · JDK {} · {}",
+                    ui::t("Use project settings"),
+                    jdk.version,
+                    jdk.vendor
+                )
+            })
+            .unwrap_or_else(|| ui::t("Inherit project JDK").to_owned());
+        let mut choices = vec![(None, inherited)];
         for jdk in self.dashboard.read(cx).jdks() {
             choices.push((
                 Some(jdk.home.clone()),
@@ -1388,7 +1620,13 @@ impl BootWorkspace {
             })
     }
 
-    fn configuration(&self, app: &BootApp, form: &Form, cx: &Context<Self>) -> Div {
+    fn configuration(
+        &self,
+        app: &BootApp,
+        form: &Form,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let modes = h_flex().min_h_8().gap_1().flex_wrap().children(
             app.modes.iter().copied().enumerate().map(|(index, mode)| {
                 let key = app.key.clone();
@@ -1421,26 +1659,49 @@ impl BootWorkspace {
                     .child(self.jdk_selector(app, form, cx)),
             );
 
+        let key = app.key.clone();
+        let stop_on_entry = ui::Switch::new(
+            "boot-stop-on-entry",
+            if form.stop_on_entry {
+                ui::ToggleState::Selected
+            } else {
+                ui::ToggleState::Unselected
+            },
+        )
+        .label(ui::t("Stop on entry when debugging"))
+        .label_position(ui::SwitchLabelPosition::End)
+        .tab_index(0_isize)
+        .on_click(cx.listener(move |this, selected: &ui::ToggleState, _, cx| {
+            if let Some(form) = this.forms.get_mut(&key) {
+                form.stop_on_entry = selected.selected();
+                cx.notify();
+            }
+        }));
+        let border = cx.theme().colors().border;
+        let mut field = |label: &'static str, element: AnyElement| {
+            crate::java::visible_field(label, element, &self.form_scroll, None, window, cx)
+        };
         v_flex().w_full().max_w(rems(70.)).gap_3()
-            .when(app.key.name.starts_with("IDE · "), |form| {
+            .when(app.key.origin == BootOrigin::Project, |form| {
                 form.child(Label::new(ui::t("Change the name to save a copy")).size(LabelSize::Small).color(Color::Muted))
             })
-            .child(field_pair(form.name.clone(), form.profiles.clone()))
-            .child(field_pair(runtime, jdk))
-            .child(field_pair(form.cwd.clone(), form.port.clone()))
-            .child(field_pair(form.vm_args.clone(), form.args.clone()))
+            .child(field_pair(field("boot-name",form.name.clone().into_any_element()), field("boot-profiles",form.profiles.clone().into_any_element())))
+            .child(field_pair(field("runtime",runtime.into_any_element()),field("jdk",jdk.into_any_element())))
+            .child(field_pair(field("boot-cwd",form.cwd.clone().into_any_element()), field("boot-port",form.port.clone().into_any_element())))
+            .child(field_pair(field("boot-vm_args",form.vm_args.clone().into_any_element()), field("boot-args",form.args.clone().into_any_element())))
+            .child(field("debug-entry",stop_on_entry.into_any_element()))
             .child(v_flex().w_full().gap_1()
-                .child(form.environment.clone())
+                .child(field("boot-environment",form.environment.clone().into_any_element()))
                 .child(Label::new(ui::t("One variable per line. KEY inherits its value. KEY=value lasts for this session only."))
                     .size(LabelSize::Small).color(Color::Muted))
                 .child(Label::new(ui::t("Use ${NAME} for sensitive arguments and list NAME above."))
                     .size(LabelSize::Small).color(Color::Muted)))
-            .child(div().h_px().w_full().bg(cx.theme().colors().border_variant))
+            .child(div().h_px().w_full().bg(border))
             .child(v_flex().gap_2()
                 .child(h_flex().gap_2().flex_wrap()
                     .child(Label::new("Actuator").weight(FontWeight::MEDIUM))
                     .child(Label::new(ui::t("Local health checks require confirmation.")).size(LabelSize::Small).color(Color::Muted)))
-                .child(field_pair(form.management_port.clone(), form.health_path.clone())))
+                .child(field_pair(field("boot-management_port",form.management_port.clone().into_any_element()), field("boot-health_path",form.health_path.clone().into_any_element()))))
     }
 
     fn running_configuration(&self, app: &BootApp) -> Div {
@@ -1585,7 +1846,7 @@ impl BootWorkspace {
             Page::Configuration if self.dashboard.read(cx).loading() && !app.state.active() => {
                 empty_state(IconName::Clock, ui::t("Loading…")).into_any_element()
             }
-            Page::Configuration if self.pending.contains(&app.key) => {
+            Page::Configuration if self.pending.contains_key(&app.key) => {
                 empty_state(IconName::Clock, ui::t("Saving…")).into_any_element()
             }
             Page::Configuration => {
@@ -1598,7 +1859,7 @@ impl BootWorkspace {
                     let Some(form) = self.forms.get(&app.key) else {
                         return div();
                     };
-                    self.configuration(app, form, cx)
+                    self.configuration(app, form, window, cx)
                 };
                 div()
                     .id("boot-form")
@@ -1710,8 +1971,74 @@ impl Render for BootWorkspace {
             .overflow_hidden()
             .bg(cx.theme().colors().editor_background)
             .track_focus(&self.focus)
-            .key_context("SpringBootDashboard")
+            .tab_group()
+            .id("spring-boot-services")
+            .debug_selector(|| "spring-boot-services".into())
+            .key_context(if self.focus.is_focused(window) {
+                "SpringBootDashboard ServiceList"
+            } else {
+                "SpringBootDashboard"
+            })
             .capture_key_down(cx.listener(Self::key_down))
+            .on_action(cx.listener(|this, _: &OpenServiceSource, window, cx| {
+                if let Some(key) = this.selected.clone() {
+                    this.open_source(&key, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RerunService, window, cx| {
+                let Some(app) = this.active(cx) else {
+                    return;
+                };
+                if app.generation == 0 {
+                    return;
+                }
+                let command = if app.state.active() {
+                    Command::Restart
+                } else if app.debug {
+                    Command::Debug
+                } else {
+                    Command::Run
+                };
+                this.perform(command, window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::RunSelectedConfiguration, window, cx| {
+                    this.perform(Command::Run, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::DebugSelectedConfiguration, window, cx| {
+                    this.perform(Command::Debug, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::StopActiveExecution, window, cx| {
+                    // An idle selection is still the user's target. Falling
+                    // through here can stop a different run in another dock.
+                    if this.active(cx).is_some_and(|app| app.state.active()) {
+                        this.perform(Command::Stop, window, cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, _: &crate::RerunSession, window, cx| {
+                if this
+                    .active(cx)
+                    .is_some_and(|app| app.debug && app.state == BootState::Running)
+                {
+                    this.perform(Command::Restart, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &workspace::SaveAll, window, cx| {
+                if this.page == Page::Configuration
+                    && this
+                        .active(cx)
+                        .is_some_and(|app| !app.state.active() && this.forms.contains_key(&app.key))
+                {
+                    this.perform(Command::Save, window, cx)
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &menu::Cancel, window, cx| this.leave_field(window, cx)),
             )
@@ -1736,7 +2063,7 @@ impl Render for BootWorkspace {
                 .absolute()
                 .size_full(),
             );
-        if !notes.is_empty() {
+        if !notes.is_empty() && selected.is_some() {
             let message = notes
                 .iter()
                 .map(|note| ui::t(note))
@@ -1745,7 +2072,12 @@ impl Render for BootWorkspace {
             root = root.child(notice("boot-notes", &message, Color::Muted));
         }
         if let Some(app) = selected {
-            let services = self.services(&apps, window, cx).into_any_element();
+            let services = if self.compact {
+                self.compact_services(&apps, app, window, cx)
+                    .into_any_element()
+            } else {
+                self.services(&apps, window, cx).into_any_element()
+            };
             let details = self.details(app, window, cx);
             root.child(
                 div()
@@ -1758,16 +2090,16 @@ impl Render for BootWorkspace {
                     .child(services)
                     .child(details),
             )
+        } else if let Some(key) = &self.selected
+            && let Some(form) = self.forms.get(key)
+            && self
+                .targets
+                .get(key)
+                .is_some_and(|target| self.dashboard.read(cx).refreshing(target, cx))
+        {
+            root.child(self.reindexing(key, form, window, cx))
         } else {
-            root.child(
-                empty_state(IconName::Server, ui::t("No Spring Boot applications found")).child(
-                    Button::new("boot-discover", ui::t("Refresh"))
-                        .start_icon(Icon::new(IconName::RotateCw).size(IconSize::Small))
-                        .style(ButtonStyle::Outlined)
-                        .tab_index(0_isize)
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                ),
-            )
+            root.child(self.unavailable(window, cx))
         }
     }
 }
@@ -1778,24 +2110,6 @@ impl Focusable for BootWorkspace {
     }
 }
 
-impl EventEmitter<()> for BootWorkspace {}
-
-impl Item for BootWorkspace {
-    type Event = ();
-
-    fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
-        ui::t("Spring Boot Dashboard").into()
-    }
-
-    fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::Server))
-    }
-
-    fn show_toolbar(&self) -> bool {
-        false
-    }
-}
-
 #[cfg(feature = "test-support")]
 pub enum Drive {
     Select,
@@ -1803,6 +2117,8 @@ pub enum Drive {
     SaveAs(String),
     Run,
     Debug,
+    Restart,
+    Reset,
     Stop,
     Logs,
     Health(u16),
@@ -1812,8 +2128,8 @@ pub enum Drive {
 #[cfg(feature = "test-support")]
 fn item(workspace: &Workspace, cx: &App) -> Result<Entity<BootWorkspace>> {
     workspace
-        .item_of_type::<BootWorkspace>(cx)
-        .context("Spring Boot Dashboard is not open")
+        .panel::<BootWorkspace>(cx)
+        .context("Services is not open")
 }
 
 #[cfg(feature = "test-support")]
@@ -1836,6 +2152,41 @@ pub fn selected(workspace: &Workspace, cx: &App) -> Result<Option<BootApp>> {
         anyhow::bail!("{message}");
     }
     Ok(item.active(cx))
+}
+
+#[cfg(feature = "test-support")]
+pub struct ServicePreview {
+    pub visible: bool,
+    pub fields: usize,
+    pub draft_name: Option<String>,
+    pub drafts_suspended: bool,
+    pub selected: Option<BootKey>,
+    pub logs: bool,
+}
+
+#[cfg(feature = "test-support")]
+impl ServicePreview {
+    pub fn read(workspace: &Workspace, cx: &App) -> Option<Self> {
+        let panel = workspace.panel::<BootWorkspace>(cx)?;
+        let state = panel.read(cx);
+        Some(Self {
+            visible: workspace.is_panel_visible(panel.entity_id(), cx),
+            fields: state.forms.len(),
+            draft_name: state
+                .selected
+                .as_ref()
+                .and_then(|key| state.forms.get(key))
+                .map(|form| form.name.read(cx).text(cx)),
+            drafts_suspended: state.selected.as_ref().is_some_and(|key| {
+                state
+                    .targets
+                    .get(key)
+                    .is_some_and(|target| state.dashboard.read(cx).refreshing(target, cx))
+            }),
+            selected: state.selected.clone(),
+            logs: state.page == Page::Logs,
+        })
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -1898,6 +2249,8 @@ pub fn drive(
             }
             Drive::Run => Command::Run,
             Drive::Debug => Command::Debug,
+            Drive::Restart => Command::Restart,
+            Drive::Reset => Command::Reset,
             Drive::Stop => Command::Stop,
             Drive::Health(port) => Command::Health(port),
         };
@@ -1917,6 +2270,7 @@ mod tests {
     fn application() -> BootApp {
         BootApp {
             key: BootKey {
+                origin: BootOrigin::Local,
                 tree: WorktreeId::from_usize(1),
                 module: "catalog".to_string(),
                 main: "sample.CatalogApplication".to_string(),
@@ -1948,17 +2302,63 @@ mod tests {
     }
 
     #[test]
+    fn spring_application_arguments_match_java_without_json_arrays() -> Result<()> {
+        assert_eq!(
+            arguments(r#"--name="two words" "" --debug"#, "args")?,
+            ["--name=two words", "", "--debug"]
+        );
+        Ok(())
+    }
+
+    #[gpui::test]
+    async fn spring_application_services_does_not_replace_the_active_editor(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::tests::init_test(cx);
+        let fs = project::FakeFs::new(cx.executor());
+        let root = Path::new(util::path!("/services"));
+        fs.insert_tree(root, serde_json::json!({"readme.txt":"demo"}))
+            .await;
+        let project = Project::test(fs, [root], cx).await;
+        let window = crate::tests::init_test_workspace(&project, cx).await;
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .expect("workspace");
+        let task = window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let file = workspace
+                        .project()
+                        .read(cx)
+                        .find_project_path(root.join("readme.txt"), cx)
+                        .expect("project file");
+                    workspace.open_path(file, None, true, window, cx)
+                })
+            })
+            .expect("window");
+        let file = task.await.expect("open").item_id();
+        cx.dispatch_action(window.into(), ShowBootDashboard);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace.active_item(cx).map(|item| item.item_id()),
+                Some(file)
+            )
+        });
+    }
+
+    #[test]
     fn launch_options_round_trip_without_shell_splitting_or_echoing_bad_input() {
         let args = vec![
             r#"-Dtitle=One "two" three"#.to_string(),
             "--filter=*.java".to_string(),
         ];
         assert_eq!(
-            arguments(&json_arguments(&args), "args").expect("JSON arguments"),
+            arguments(&parameters::display(&args), "args").expect("command line arguments"),
             args
         );
         assert!(arguments("", "args").expect("empty input").is_empty());
-        for invalid in ["--extra", r#"[{"private":"value"}]"#, r#"["--extra",34]"#] {
+        for invalid in ["--extra=\"unfinished", "private\nvalue", "extra\0"] {
             let message = arguments(invalid, "args")
                 .expect_err("invalid arguments")
                 .to_string();
@@ -2033,7 +2433,9 @@ mod tests {
             let item = workspace
                 .update(cx, |multi, window, cx| {
                     let item = multi
-                        .active_item_as::<BootWorkspace>(cx)
+                        .workspace()
+                        .read(cx)
+                        .panel::<BootWorkspace>(cx)
                         .expect("dashboard");
                     item.update(cx, |this, cx| {
                         this.confirm_health(&application(), 8080, window, cx);
@@ -2053,7 +2455,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn dashboard_reuses_one_item_and_preserves_independent_service_fields(
+    async fn dashboard_reuses_one_panel_and_preserves_independent_service_fields(
         cx: &mut gpui::TestAppContext,
     ) {
         crate::tests::init_test(cx);
@@ -2068,10 +2470,7 @@ mod tests {
         workspace
             .update(cx, |multi, window, cx| {
                 let workspace = multi.workspace().read(cx);
-                assert_eq!(workspace.items_of_type::<BootWorkspace>(cx).count(), 1);
-                let item = workspace
-                    .active_item_as::<BootWorkspace>(cx)
-                    .expect("dashboard");
+                let item = workspace.panel::<BootWorkspace>(cx).expect("dashboard");
                 item.update(cx, |this, cx| {
                     assert!(this.selected.is_none());
                     let mut first = application();
@@ -2104,6 +2503,13 @@ mod tests {
                     assert!(this.page == Page::Configuration);
                     let form = this.forms.get(&first.key).expect("draft");
                     assert!(form.config(cx).expect("configuration") == first.config);
+                    let old = this.begin_request(&first.key);
+                    this.sync(cx);
+                    let replacement = this.begin_request(&first.key);
+                    assert!(!this.finish_request(&first.key, &old));
+                    assert!(this.busy(&first, cx));
+                    assert!(this.finish_request(&first.key, &replacement));
+                    assert!(!this.finish_request(&first.key, &replacement));
                     this.sync(cx);
                     assert!(this.forms.is_empty());
                     assert!(this.selected.is_none());

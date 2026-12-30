@@ -135,12 +135,12 @@ actions!(
 pub fn init(cx: &mut App) {
     workspace::FollowableViewRegistry::register::<DebugSession>(cx);
 
-    cx.observe_new(|workspace: &mut Workspace, _, cx| {
+    cx.observe_new(|workspace: &mut Workspace, window, cx| {
         java::register(workspace, cx);
         annotation_processing::register(workspace, cx);
         gradle::register(workspace, cx);
         jvm::register(workspace, cx);
-        spring_dashboard::register(workspace, cx);
+        spring_dashboard::register(workspace, window, cx);
         workspace.register_action(|workspace, _: &HotCodeReplace, window, cx| {
             let active = workspace
                 .panel::<DebugPanel>(cx)

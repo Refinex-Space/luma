@@ -379,6 +379,7 @@ pub trait DebuggerProvider {
     fn debug_scenario_scheduled(&self, cx: &mut App);
     fn debug_scenario_scheduled_last(&self, cx: &App) -> bool;
 
+    fn has_live_session(&self, cx: &App) -> bool;
     fn active_thread_state(&self, cx: &App) -> Option<ThreadStatus>;
 }
 
@@ -9159,27 +9160,18 @@ impl Workspace {
         let mut context = KeyContext::new_with_defaults(cx.platform_info().os);
         context.add("Workspace");
         context.set("keyboard_layout", cx.keyboard_layout().name().to_string());
-        if let Some(status) = self
-            .debugger_provider
-            .as_ref()
-            .and_then(|provider| provider.active_thread_state(cx))
+        if let Some(provider) = &self.debugger_provider
+            && provider.has_live_session(cx)
         {
-            match status {
-                ThreadStatus::Running | ThreadStatus::Stepping => {
+            // Restart belongs to the process. The adapter may not have
+            // enumerated any threads yet, especially on an unpaused launch.
+            context.add("debugger_session");
+            match provider.active_thread_state(cx) {
+                Some(ThreadStatus::Running | ThreadStatus::Stepping) => {
                     context.add("debugger_running");
                 }
-                ThreadStatus::Stopped => context.add("debugger_stopped"),
-                ThreadStatus::Exited | ThreadStatus::Ended => {}
-            }
-            // A coarse "there is a live debug session" flag (running, stepping,
-            // or stopped at a breakpoint) used to gate debugger controls like
-            // step/pause/stop. Distinct from `debugger_running`, which is only
-            // true while the program is actually executing.
-            if matches!(
-                status,
-                ThreadStatus::Running | ThreadStatus::Stepping | ThreadStatus::Stopped
-            ) {
-                context.add("debugger_session");
+                Some(ThreadStatus::Stopped) => context.add("debugger_stopped"),
+                Some(ThreadStatus::Exited | ThreadStatus::Ended) | None => {}
             }
         }
 

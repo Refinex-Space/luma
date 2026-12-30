@@ -5,11 +5,16 @@ use super::tests_run::TestFork;
 use super::*;
 use crate::debugger::session::{Session, SessionEndReason};
 use crate::java_context::TestRelation;
+use crate::java_project::{JavaProjectKind, JavaSourceRoot};
 use dap::{adapters::DebugAdapterBinary, client::JavaConnection};
 use futures::channel::oneshot;
 use futures::{AsyncRead, AsyncReadExt as _, FutureExt as _, channel::mpsc::UnboundedSender};
 use gpui::TaskExt as _;
-use std::{collections::BTreeMap, process::Stdio};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ffi::OsString,
+    process::Stdio,
+};
 use util::process::Child;
 
 #[derive(Default, Deserialize)]
@@ -150,13 +155,47 @@ pub fn validate_scenario(scenario: &DebugScenario) -> Result<Option<u16>> {
     Ok(config.port)
 }
 
+struct ApplicationPaths {
+    classpath: Classpath,
+    module_name: Option<String>,
+    sources: Vec<PathBuf>,
+}
+
+impl ApplicationPaths {
+    fn entry_point(&self, main: &str) -> String {
+        self.module_name
+            .as_ref()
+            .map_or_else(|| main.to_owned(), |name| format!("{name}/{main}"))
+    }
+
+    fn arguments(&self, main: &str) -> Result<Vec<OsString>> {
+        let mut args = Vec::new();
+        if !self.classpath.modulepaths.is_empty() {
+            args.extend([
+                "--module-path".into(),
+                std::env::join_paths(&self.classpath.modulepaths)?,
+            ]);
+        }
+        if !self.classpath.classpaths.is_empty() {
+            args.extend([
+                "-cp".into(),
+                std::env::join_paths(&self.classpath.classpaths)?,
+            ]);
+        }
+        if self.module_name.is_some() {
+            args.push("--module".into());
+        }
+        args.push(self.entry_point(main).into());
+        Ok(args)
+    }
+}
+
 struct Program {
     executable: PathBuf,
     cwd: PathBuf,
     main: String,
     module: String,
-    module_name: Option<String>,
-    paths: Classpath,
+    runtime: ApplicationPaths,
     args: Vec<String>,
     vm_args: Vec<String>,
     env: BTreeMap<String, String>,
@@ -196,10 +235,16 @@ impl Program {
         Ok(agent)
     }
 
-    fn entry_point(&self) -> String {
-        self.module_name
-            .as_ref()
-            .map_or_else(|| self.main.clone(), |name| format!("{name}/{}", self.main))
+    fn debug_arguments(&self, stop_on_entry: bool) -> Value {
+        json!({
+            "type": "java", "request": "launch",
+            "projectName": self.module, "mainClass": self.runtime.entry_point(&self.main),
+            "javaExec": self.executable, "cwd": self.cwd,
+            "classPaths": self.runtime.classpath.classpaths,
+            "modulePaths": self.runtime.classpath.modulepaths,
+            "sourcePaths": self.runtime.sources, "console": "integratedTerminal",
+            "stopOnEntry": stop_on_entry, "shortenCommandLine": "none"
+        })
     }
 
     fn command(&self, request: &Value) -> Result<std::process::Command> {
@@ -224,26 +269,17 @@ impl Program {
                 .and_then(Path::parent)
                 .context("Missing JDK home")?,
         );
-        command.args(agent).args(&self.vm_args);
-        if !self.paths.modulepaths.is_empty() {
-            command
-                .arg("--module-path")
-                .arg(std::env::join_paths(&self.paths.modulepaths)?);
-        }
-        if !self.paths.classpaths.is_empty() {
-            command
-                .arg("-cp")
-                .arg(std::env::join_paths(&self.paths.classpaths)?);
-        }
-        if self.module_name.is_some() {
-            command.arg("--module");
-        }
-        command.arg(self.entry_point()).args(&self.args);
+        command
+            .args(agent)
+            .args(&self.vm_args)
+            .args(self.runtime.arguments(&self.main)?)
+            .args(&self.args);
         Ok(command)
     }
 }
 
 pub(crate) struct BootDebug {
+    pub stop_on_entry: bool,
     pub launch: Option<oneshot::Sender<(String, oneshot::Sender<Result<u32>>)>>,
     pub stop: async_channel::Sender<()>,
     pub reaped: async_channel::Receiver<()>,
@@ -254,13 +290,93 @@ pub(crate) struct BootRuntime {
     module: String,
     main: String,
     source: PathBuf,
+    source_root: PathBuf,
 }
 
-enum BuildWorkspace {}
-impl lsp::request::Request for BuildWorkspace {
-    type Params = Vec<bool>;
-    type Result = i32;
-    const METHOD: &'static str = "java/buildWorkspace";
+fn production_source<'a>(
+    model: &'a JavaProjectSnapshot,
+    path: &Path,
+) -> Option<(&'a JavaModule, &'a JavaSourceRoot)> {
+    let (owner, root) = model.source_ownership(path)?;
+    let root = root?;
+    (owner.kind != JavaProjectKind::Container
+        && owner.directory.starts_with(&model.root)
+        && root.path.starts_with(&owner.directory)
+        && !root.test
+        && root.generated.is_none()
+        && matches!(root.source_set.as_deref(), None | Some("main")))
+    .then_some((owner, root))
+}
+
+fn boot_main_root(
+    model: &JavaProjectSnapshot,
+    module: &str,
+    main: &str,
+    source: &Path,
+) -> Result<PathBuf> {
+    let package = main.rsplit_once('.').map_or("", |(package, _)| package);
+    let (_, root) = production_source(model, source)
+        .filter(|(owner, _)| {
+            owner.name.as_deref() == Some(module)
+                && source
+                    .extension()
+                    .is_some_and(|extension| extension == "java")
+                && source
+                    .parent()
+                    .and_then(|path| model.package_for_directory(path))
+                    .as_deref()
+                    == Some(package)
+        })
+        .context(i18n::t("Main class not found in the selected module."))?;
+    Ok(root.path.clone())
+}
+
+impl ApplicationPaths {
+    fn for_builder(
+        model: &JavaProjectSnapshot,
+        roots: &[PathBuf],
+        selected: PathBuf,
+        classpath: Classpath,
+    ) -> Result<Self> {
+        // The adapter needs source paths before it can ask Maven or Gradle to
+        // launch, so the selected output may not have been built yet.
+        let outputs = classpath
+            .classpaths
+            .iter()
+            .chain(&classpath.modulepaths)
+            .collect::<HashSet<_>>();
+        let mut sources = vec![selected];
+        let mut seen = HashSet::new();
+        for module in model.modules() {
+            for root in &module.roots {
+                if let Some((owner, root)) = production_source(model, &root.path)
+                    && root
+                        .output
+                        .as_ref()
+                        .or(owner.output.as_ref())
+                        .is_some_and(|output| outputs.contains(output))
+                    && sources.first() != Some(&root.path)
+                    && seen.insert(&root.path)
+                {
+                    sources.push(root.path.clone());
+                }
+            }
+        }
+        crate::spring::validate_boot_paths(
+            &model.root,
+            roots,
+            classpath
+                .classpaths
+                .iter()
+                .chain(&classpath.modulepaths)
+                .chain(&sources),
+        )?;
+        Ok(Self {
+            classpath,
+            module_name: None,
+            sources,
+        })
+    }
 }
 
 impl BootRuntime {
@@ -276,34 +392,18 @@ impl BootRuntime {
         let binding = Binding::for_launch(project, tree, debug, cx)?;
         ensure!(catalog::class_name(main), "Invalid Spring Boot main class");
         binding.module(module)?;
+        let source_root = boot_main_root(&binding.snapshot, module, main, source)?;
         Ok(Self {
             binding,
             module: module.to_owned(),
             main: main.to_owned(),
             source: source.to_owned(),
+            source_root,
         })
     }
 
-    async fn paths(&self, compile: bool, cx: &mut AsyncApp) -> Result<Classpath> {
-        self.binding.source(&self.module, &self.source, false, cx)?;
-        if compile {
-            if self.binding.require_tools {
-                self.binding.build(&self.main, &self.module, cx).await?;
-            } else {
-                let status = self
-                    .binding
-                    .server(cx)?
-                    .request::<BuildWorkspace>(vec![false], Duration::from_secs(90))
-                    .await
-                    .into_response()
-                    .map_err(|_| anyhow::anyhow!("JDT LS could not build the application"))?;
-                ensure!(
-                    status == 1,
-                    "Spring Boot build failed. Check Java diagnostics"
-                );
-            }
-        }
-        let paths = self
+    async fn builder_paths(&self, cx: &mut AsyncApp) -> Result<ApplicationPaths> {
+        let classpath = self
             .binding
             .classpath(&self.module, &self.source, false, cx)
             .await?;
@@ -311,34 +411,22 @@ impl BootRuntime {
             .binding
             .project
             .read_with(cx, |project, cx| project.local_java_roots(cx))?;
-        let root = self.binding.snapshot.root.clone();
+        let model = self.binding.snapshot.clone();
+        let selected = self.source_root.clone();
         cx.background_spawn(async move {
-            crate::spring::validate_boot_paths(
-                &root,
-                &roots,
-                paths.classpaths.iter().chain(&paths.modulepaths),
-            )?;
-            Ok(paths)
+            ApplicationPaths::for_builder(&model, &roots, selected, classpath)
         })
         .await
     }
 
-    pub(crate) async fn java_args(&self, cx: &mut AsyncApp) -> Result<Vec<std::ffi::OsString>> {
-        Self::arguments(&self.paths(true, cx).await?)
+    async fn java_paths(&self, cx: &mut AsyncApp) -> Result<ApplicationPaths> {
+        self.binding
+            .build_application(&self.module, &self.source, &self.main, cx)
+            .await
     }
 
-    fn arguments(paths: &Classpath) -> Result<Vec<std::ffi::OsString>> {
-        let mut args = Vec::new();
-        if !paths.modulepaths.is_empty() {
-            args.extend([
-                "--module-path".into(),
-                std::env::join_paths(&paths.modulepaths)?,
-            ]);
-        }
-        if !paths.classpaths.is_empty() {
-            args.extend(["-cp".into(), std::env::join_paths(&paths.classpaths)?]);
-        }
-        Ok(args)
+    pub(crate) async fn java_args(&self, cx: &mut AsyncApp) -> Result<Vec<OsString>> {
+        self.java_paths(cx).await?.arguments(&self.main)
     }
 
     pub(crate) async fn debug(
@@ -349,14 +437,27 @@ impl BootRuntime {
         compile: bool,
         dashboard: BootDebug,
         cx: &mut AsyncApp,
-    ) -> Result<(Task<Result<()>>, Vec<std::ffi::OsString>)> {
-        let paths = self.paths(compile, cx).await?;
-        // The adapter only supplies the ephemeral JDWP option. Keep exactly
-        // the same classpath for the actual JVM and the adapter's source map.
-        let arguments = Self::arguments(&paths)?;
+    ) -> Result<(Task<Result<()>>, Vec<OsString>)> {
+        let (runtime, arguments) = if compile {
+            // The adapter supplies only the ephemeral JDWP option. Use the
+            // same verified paths and entry point for DAP and the actual JVM.
+            let runtime = self.java_paths(cx).await?;
+            let arguments = runtime.arguments(&self.main)?;
+            (runtime, arguments)
+        } else {
+            (self.builder_paths(cx).await?, Vec::new())
+        };
         let binding = self.binding;
-        let main = self.main;
-        let module = self.module;
+        let program = Program {
+            executable,
+            cwd,
+            main: self.main,
+            module: self.module,
+            runtime,
+            args: Vec::new(),
+            vm_args: Vec::new(),
+            env: Default::default(),
+        };
         let descriptor: Value = binding
             .command(
                 "vscode.java.startDebugSession",
@@ -365,19 +466,7 @@ impl BootRuntime {
             )
             .await?;
         let connection = JavaConnection::parse(descriptor)?;
-        let sources = binding
-            .snapshot
-            .modules()
-            .flat_map(|module| &module.roots)
-            .filter(|root| root.path.starts_with(&binding.snapshot.root))
-            .map(|root| &root.path)
-            .collect::<Vec<_>>();
-        let configuration = json!({
-            "type":"java","request":"launch","projectName":module,"mainClass":main,
-            "javaExec":executable, "cwd":cwd, "classPaths":paths.classpaths,
-            "modulePaths":paths.modulepaths, "sourcePaths":sources, "console":"integratedTerminal",
-            "shortenCommandLine":"none",
-        });
+        let configuration = program.debug_arguments(dashboard.stop_on_entry);
         let binary = DebugAdapterBinary {
             command: None,
             arguments: Vec::new(),
@@ -398,25 +487,12 @@ impl BootRuntime {
         let worktree = worktree.context("Spring Boot worktree closed")?;
         let java = JavaSession {
             scenario: scenario(
-                main.clone(),
-                json!({"request":"launch","mainClass":main,"projectName":module}),
+                program.main.clone(),
+                json!({"request":"launch","mainClass":program.main,"projectName":program.module}),
             ),
             binding,
             application: None,
-            dashboard: Some((
-                dashboard,
-                Box::new(Program {
-                    module_name: None,
-                    executable,
-                    cwd,
-                    main,
-                    module,
-                    paths,
-                    args: Vec::new(),
-                    vm_args: Vec::new(),
-                    env: Default::default(),
-                }),
-            )),
+            dashboard: Some((dashboard, Box::new(program))),
             test: None,
             test_relation: None,
             child: None,
@@ -706,7 +782,7 @@ pub(crate) async fn prepare(
     let configuration = if config.main_class.is_some() {
         let stop_on_entry = config.stop_on_entry;
         let prepared = application::prepare_application(&binding, label, config, cx).await?;
-        let request = prepared.debug_arguments(stop_on_entry);
+        let request = prepared.program().debug_arguments(stop_on_entry);
         application = Some(prepared);
         request
     } else {
@@ -838,6 +914,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn spring_boot_builder_debug_prefers_the_selected_production_source_before_build() -> Result<()>
+    {
+        use crate::java_project::{JavaOrigin, JavaRootKind};
+
+        let temporary = tempfile::tempdir()?;
+        let directory =
+            util::paths::SanitizedPath::new(&temporary.path().canonicalize()?).join("project");
+        std::fs::create_dir(&directory)?;
+        let root = |name: &str| JavaSourceRoot {
+            path: directory.join(name),
+            kind: JavaRootKind::Source,
+            kind_origin: JavaOrigin::Build,
+            test: name == "test",
+            source_set: Some(if name == "custom" { "other" } else { "main" }.to_owned()),
+            generated: (name == "generated").then_some(JavaOrigin::Build),
+            output: None,
+        };
+        let module = JavaModule {
+            directory: directory.clone(),
+            name: Some("app".into()),
+            kind: JavaProjectKind::Gradle,
+            roots: ["another", "test", "custom", "generated", "main"]
+                .map(root)
+                .into(),
+            output: Some(directory.join("classes")),
+            libraries: Vec::new(),
+            dependencies: Vec::new(),
+            compiler: Default::default(),
+            unresolved_entries: 0,
+        };
+        let model = JavaProjectSnapshot::index(
+            1,
+            directory.as_path().into(),
+            None,
+            BTreeMap::from([(directory.clone(), Arc::new(module))]),
+        );
+        for name in ["test", "custom", "generated"] {
+            let source = directory.join(name).join("p/App.java");
+            assert!(boot_main_root(&model, "app", "p.App", &source).is_err());
+        }
+        let source = directory.join("main/p/App.java");
+        assert!(boot_main_root(&model, "other", "p.App", &source).is_err());
+        assert!(boot_main_root(&model, "app", "q.App", &source).is_err());
+        let selected = boot_main_root(&model, "app", "p.App", &source)?;
+        let classpath = Classpath {
+            project_root: lsp::Uri::from_file_path(&directory).ok().context("uri")?,
+            classpaths: vec![directory.join("classes")],
+            modulepaths: Vec::new(),
+        };
+        let runtime = ApplicationPaths::for_builder(&model, &[], selected, classpath)?;
+        assert_eq!(
+            runtime.sources,
+            [directory.join("main"), directory.join("another")]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn java_application_version_is_portable_and_only_for_launch() {
         for request in [
             json!({"request":"launch","mainClass":"p.App","jdkVersion":7}),
@@ -922,13 +1056,24 @@ mod tests {
             executable: executable.clone(),
             main: "p.App".into(),
             module: "p".into(),
-            module_name: None,
-            paths,
+            runtime: ApplicationPaths {
+                module_name: None,
+                classpath: paths,
+                sources: Vec::new(),
+            },
             args: vec!["two words".into()],
             vm_args: Vec::new(),
             env: Default::default(),
         };
         let normal = program.jvm_command(None)?;
+        assert_eq!(
+            program.runtime.arguments(&program.main)?,
+            [
+                OsString::from("-cp"),
+                root.join("classes").into_os_string(),
+                "p.App".into(),
+            ]
+        );
         let arguments = normal.get_args().collect::<Vec<_>>();
         assert_eq!(
             arguments.last().copied(),

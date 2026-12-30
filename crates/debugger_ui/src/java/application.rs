@@ -11,6 +11,7 @@ use project::{
     },
     java_project::JavaProjectSnapshot,
     java_runtime::{self, JdkInstallation, JdkInventory},
+    spring::dashboard::{BootConfig, BootOptionOrder},
     trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
 };
 use serde_json::json;
@@ -155,6 +156,7 @@ struct Loaded {
     model: Arc<JavaProjectSnapshot>,
     jdks: JdkInventory,
     targets: Vec<DebugScenario>,
+    spring: BTreeSet<usize>,
     original: Option<DebugScenario>,
     form: Form,
 }
@@ -167,6 +169,9 @@ struct Draft {
     jdk: Option<u32>,
     vm: String,
     args: String,
+    order: BootOptionOrder,
+    profiles: String,
+    port: String,
     cwd: String,
     env: Vec<(String, String)>,
     stop: bool,
@@ -218,6 +223,9 @@ impl Draft {
                 .and_then(|version| version.try_into().ok()),
             vm: display("vmArgs"),
             args: display("args"),
+            order: BootOptionOrder::default(),
+            profiles: String::new(),
+            port: String::new(),
             cwd: string(config, "cwd").unwrap_or_default(),
             env: config.config["env"]
                 .as_object()
@@ -226,6 +234,16 @@ impl Draft {
                 .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
                 .collect(),
             stop: config.config["stopOnEntry"] == true,
+        }
+    }
+
+    fn use_spring_fields(&mut self, original: &DebugScenario) {
+        if let Some(boot) = BootConfig::application_fields(original) {
+            self.order = boot.order;
+            self.profiles = boot.profiles.join(", ");
+            self.port = boot.port.map(|port| port.to_string()).unwrap_or_default();
+            self.args = parameters::display(&boot.args);
+            self.vm = parameters::display(&boot.vm_args);
         }
     }
 
@@ -285,7 +303,18 @@ impl Draft {
         if self.stop {
             config["stopOnEntry"] = json!(true);
         }
-        let application = scenario(name.to_owned(), config);
+        let mut application = scenario(name.to_owned(), config);
+        if !self.profiles.trim().is_empty() || !self.port.trim().is_empty() {
+            let profiles = self
+                .profiles
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let port = crate::spring_dashboard::port(&self.port, false)?;
+            BootConfig::set_application_options(&mut application, profiles, port, self.order)?;
+        }
         validate_scenario(&application)?;
         Ok(application)
     }
@@ -304,6 +333,8 @@ struct Form {
     jdk: Option<u32>,
     vm: Entity<InputField>,
     args: Entity<InputField>,
+    profiles: Entity<InputField>,
+    port: Entity<InputField>,
     cwd: Entity<InputField>,
     env: Vec<EnvironmentRow>,
     stop: bool,
@@ -369,6 +400,14 @@ impl Form {
             jdk: draft.jdk,
             vm: input("-Xmx1g -ea", &draft.vm, false, window, cx),
             args: input(ui::t("Program arguments"), &draft.args, false, window, cx),
+            profiles: input("local, dev", &draft.profiles, false, window, cx),
+            port: input(
+                ui::t("Default or 0 for a random port"),
+                &draft.port,
+                false,
+                window,
+                cx,
+            ),
             cwd: input(ui::t("Module directory"), &draft.cwd, false, window, cx),
             env: draft
                 .env
@@ -391,6 +430,9 @@ impl Form {
             jdk: self.jdk,
             vm: self.vm.read(cx).text(cx),
             args: self.args.read(cx).text(cx),
+            order: self.initial.order,
+            profiles: self.profiles.read(cx).text(cx),
+            port: self.port.read(cx).text(cx),
             cwd: self.cwd.read(cx).text(cx),
             env: self
                 .env
@@ -466,9 +508,16 @@ impl Form {
     }
 
     fn fields(&self) -> impl Iterator<Item = &Entity<InputField>> {
-        [&self.name, &self.vm, &self.args, &self.cwd]
-            .into_iter()
-            .chain(self.env.iter().flat_map(|row| [&row.name, &row.value]))
+        [
+            &self.name,
+            &self.vm,
+            &self.args,
+            &self.cwd,
+            &self.profiles,
+            &self.port,
+        ]
+        .into_iter()
+        .chain(self.env.iter().flat_map(|row| [&row.name, &row.value]))
     }
 
     fn read_only(&self, read_only: bool, cx: &mut App) {
@@ -547,6 +596,12 @@ impl Loaded {
         let draft = self.form.values(cx);
         let application = draft.build(&self.targets)?;
         ensure!(
+            draft.main.is_some_and(|index| self.spring.contains(&index))
+                || (draft.profiles.is_empty() && draft.port.is_empty()),
+            "{}",
+            ui::t("Choose a Spring Boot main class or clear the profiles and server port.")
+        );
+        ensure!(
             self.model
                 .root
                 .join(&draft.cwd)
@@ -572,6 +627,7 @@ impl Loaded {
         catalog: JavaCatalog,
         jdks: JdkInventory,
         model: Arc<JavaProjectSnapshot>,
+        spring: BTreeSet<usize>,
         seed: Option<&Initial>,
         source: Option<&Path>,
         window: &mut Window,
@@ -582,6 +638,34 @@ impl Loaded {
             .iter()
             .map(|entry| entry.application(&model))
             .collect::<Result<Vec<_>>>()?;
+        let mut targets = targets;
+        let mut names = BTreeMap::new();
+        for target in &targets {
+            if let Some(class) = target.config["mainClass"]
+                .as_str()
+                .and_then(|main| main.rsplit('.').next())
+            {
+                *names.entry(class.to_owned()).or_insert(0usize) += 1;
+            }
+        }
+        for target in &mut targets {
+            let Some(class) = target.config["mainClass"]
+                .as_str()
+                .and_then(|main| main.rsplit('.').next())
+            else {
+                continue;
+            };
+            let folder = target.config["moduleDirectory"]
+                .as_str()
+                .filter(|dir| *dir != ".")
+                .or_else(|| target.config["projectName"].as_str());
+            target.label = match folder {
+                Some(module) if names.get(class).is_some_and(|count| *count > 1) => {
+                    format!("{class} · {module}").into()
+                }
+                _ => class.to_owned().into(),
+            };
+        }
         let preferred = source.and_then(|path| {
             let mut matches = catalog
                 .applications
@@ -600,7 +684,15 @@ impl Loaded {
             Some(Initial::Main(target)) => (None, Some(target)),
             None => (None, preferred),
         };
-        let (original, draft) = initial_draft(file.applications(), &targets, saved, preferred)?;
+        let preferred = preferred
+            .and_then(|entry| target_index(&targets, entry))
+            .and_then(|index| targets.get(index));
+        let (original, mut draft) = initial_draft(file.applications(), &targets, saved, preferred)?;
+        if let Some(application) = &original
+            && draft.main.is_some_and(|index| spring.contains(&index))
+        {
+            draft.use_spring_fields(application);
+        }
         let form = Form::new(draft, window, cx);
         Ok(Self {
             file,
@@ -608,6 +700,7 @@ impl Loaded {
             jdks,
             model,
             targets,
+            spring,
             original,
             form,
         })
@@ -663,11 +756,38 @@ impl ApplicationEditor {
                             .java_project(tree)
                             .and_then(|state| state.snapshot().cloned())
                             .context(ui::t("Java project changed. Refresh to continue."))?;
+                        let spring = editor
+                            .project
+                            .read(cx)
+                            .spring_project(tree)
+                            .map(|project| {
+                                let mains = project
+                                    .main_classes
+                                    .iter()
+                                    .map(|entry| (&entry.module, &entry.ty, &entry.location.path))
+                                    .collect::<BTreeSet<_>>();
+                                catalog
+                                    .applications
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(index, entry)| {
+                                        mains
+                                            .contains(&(
+                                                &entry.module,
+                                                &entry.main_class,
+                                                &entry.path,
+                                            ))
+                                            .then_some(index)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         Loaded::from_data(
                             file,
                             catalog,
                             jdks,
                             model,
+                            spring,
                             editor.seed.as_ref(),
                             editor.source.as_deref(),
                             window,
@@ -749,6 +869,12 @@ impl ApplicationEditor {
                     .unwrap_or_default();
                 if index.is_none() {
                     draft.name.clear();
+                } else if let Some(config) = &original
+                    && draft
+                        .main
+                        .is_some_and(|index| state.spring.contains(&index))
+                {
+                    draft.use_spring_fields(config);
                 }
                 state.original = original;
                 state.form = Form::new(draft, window, cx);
@@ -932,6 +1058,59 @@ impl ModalView for ApplicationEditor {
 struct FieldFocus {
     handle: FocusHandle,
     viewport: Cell<Option<gpui::Bounds<Pixels>>>,
+}
+
+pub(crate) fn visible_field(
+    label: &'static str,
+    element: impl IntoElement,
+    scroll: &ScrollHandle,
+    active: Option<Rc<Cell<Option<gpui::Bounds<Pixels>>>>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let state = window.use_keyed_state(label, cx, |_, cx| FieldFocus {
+        handle: cx.focus_handle(),
+        viewport: Cell::new(None),
+    });
+    let scroll = scroll.clone();
+    div()
+        .w_full()
+        .flex_none()
+        .track_focus(&state.read(cx).handle)
+        .on_children_prepainted(move |bounds, window, cx| {
+            let state = state.read(cx);
+            if !state.handle.contains_focused(window, cx) {
+                state.viewport.set(None);
+                return;
+            }
+            let Some(bounds) = bounds.first().copied() else {
+                return;
+            };
+            if let Some(active) = &active {
+                active.set(Some(bounds));
+            }
+            let viewport = scroll.bounds();
+            // A validation message can shrink the viewport without a focus
+            // change. Leave manual scrolling alone until either changes.
+            if state.viewport.replace(Some(viewport)) == Some(viewport) {
+                return;
+            }
+            let inset = px(4.);
+            let delta = if bounds.top() < viewport.top() + inset
+                || bounds.size.height > viewport.size.height
+            {
+                viewport.top() + inset - bounds.top()
+            } else if bounds.bottom() > viewport.bottom() - inset {
+                viewport.bottom() - inset - bounds.bottom()
+            } else {
+                return;
+            };
+            let mut offset = scroll.offset();
+            offset.y += delta;
+            scroll.set_offset(offset);
+            window.defer(cx, |window, _| window.refresh());
+        })
+        .child(element)
 }
 
 fn row(label: &'static str, control: impl IntoElement, narrow: bool) -> Div {
@@ -1264,50 +1443,19 @@ impl ApplicationEditor {
                     )
             }))
             .child(h_flex().child(add_environment));
+        let show_spring = form.main.is_some_and(|index| state.spring.contains(&index))
+            || !form.profiles.read(cx).is_empty(cx)
+            || !form.port.read(cx).is_empty(cx);
         let stripe = cx.theme().colors().border;
         let mut field = |label: &'static str, control: AnyElement| {
-            let state = window.use_keyed_state(label, cx, |_, cx| FieldFocus {
-                handle: cx.focus_handle(),
-                viewport: Cell::new(None),
-            });
-            let scroll = self.scroll.clone();
-            let active = self.active_row.clone();
-            div()
-                .w_full()
-                .flex_none()
-                .track_focus(&state.read(cx).handle)
-                .on_children_prepainted(move |bounds, window, cx| {
-                    let state = state.read(cx);
-                    if !state.handle.contains_focused(window, cx) {
-                        state.viewport.set(None);
-                        return;
-                    }
-                    let Some(bounds) = bounds.first().copied() else {
-                        return;
-                    };
-                    active.set(Some(bounds));
-                    let viewport = scroll.bounds();
-                    // A validation message can shrink the viewport without a focus
-                    // change. Leave manual scrolling alone until either changes.
-                    if state.viewport.replace(Some(viewport)) == Some(viewport) {
-                        return;
-                    }
-                    let inset = px(4.);
-                    let delta = if bounds.top() < viewport.top() + inset
-                        || bounds.size.height > viewport.size.height
-                    {
-                        viewport.top() + inset - bounds.top()
-                    } else if bounds.bottom() > viewport.bottom() - inset {
-                        viewport.bottom() - inset - bounds.bottom()
-                    } else {
-                        return;
-                    };
-                    let mut offset = scroll.offset();
-                    offset.y += delta;
-                    scroll.set_offset(offset);
-                    window.defer(cx, |window, _| window.refresh());
-                })
-                .child(row(label, control, narrow))
+            visible_field(
+                label,
+                row(label, control, narrow),
+                &self.scroll,
+                Some(self.active_row.clone()),
+                window,
+                cx,
+            )
         };
         v_flex()
             .id("java-app-properties")
@@ -1345,6 +1493,17 @@ impl ApplicationEditor {
                 },
             )
             .child(field(ui::t("Main class"), main.into_any_element()))
+            .when(show_spring, |column| {
+                column
+                    .child(field(
+                        ui::t("Active profiles"),
+                        form.profiles.clone().into_any_element(),
+                    ))
+                    .child(field(
+                        ui::t("Server port"),
+                        form.port.clone().into_any_element(),
+                    ))
+            })
             .child(field(
                 ui::t("VM options"),
                 form.vm.clone().into_any_element(),
@@ -1626,6 +1785,9 @@ pub struct ApplicationPreview {
     pub arguments_focused: bool,
     pub field_visible: bool,
     pub vm_focused: bool,
+    pub profiles_focused: bool,
+    pub port_focused: bool,
+    pub spring: bool,
     pub confirmed: bool,
     pub count: usize,
     pub jdk: Option<u32>,
@@ -1655,6 +1817,26 @@ impl ApplicationPreview {
                 state
                     .form
                     .args
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            }),
+            spring: state.is_some_and(|state| {
+                state
+                    .form
+                    .main
+                    .is_some_and(|index| state.spring.contains(&index))
+            }),
+            profiles_focused: state.is_some_and(|state| {
+                state
+                    .form
+                    .profiles
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            }),
+            port_focused: state.is_some_and(|state| {
+                state
+                    .form
+                    .port
                     .focus_handle(cx)
                     .contains_focused(window, cx)
             }),
@@ -1750,6 +1932,83 @@ mod tests {
         assert_eq!(draft.main, Some(1));
         assert_eq!(draft.build(&targets)?, custom);
         draft.module = Some("app".into());
+        assert!(draft.build(&targets).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn spring_boundary_unrepresentable_switches_survive_editor_and_service_round_trips()
+    -> Result<()> {
+        let targets = targets();
+        let mut app = targets.first().context("target")?.clone();
+        for profiles in ["", "qa,,blue", "dev, qa", "qa,"] {
+            app.config["vmArgs"] = json!([format!("-Dspring.profiles.active={profiles}"), "-ea"]);
+            app.config["args"] = json!(["--server.port=0001", "--debug"]);
+            let mut fields = Draft::from_scenario(&targets, &app);
+            fields.use_spring_fields(&app);
+            assert_eq!(fields.build(&targets)?.config, app.config);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spring_boundary_editor_reads_profiles_with_custom_fields_and_keeps_option_order()
+    -> Result<()> {
+        let targets = targets();
+        let mut app = targets.first().context("target")?.clone();
+        app.config["args"] = json!(["--server.port=8082", "--debug"]);
+        app.config["vmArgs"] = json!(["-Dspring.profiles.active=blue", "-Xmx256m"]);
+        for custom in [true, false] {
+            if custom {
+                app.config["env"] = json!({"REGION":"east"});
+            } else {
+                app.config.as_object_mut().context("config")?.remove("env");
+            }
+            let mut fields = Draft::from_scenario(&targets, &app);
+            fields.use_spring_fields(&app);
+            assert_eq!(fields.profiles, "blue");
+            assert_eq!(fields.port, "8082");
+            assert_eq!(fields.build(&targets)?, app);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spring_boundary_preserves_argument_order_when_saved() -> Result<()> {
+        let targets = targets();
+        let mut app = targets.first().context("target")?.clone();
+        app.config["args"] = json!(["--server.port=8082", "--debug"]);
+        let mut fields = Draft::from_scenario(&targets, &app);
+        fields.use_spring_fields(&app);
+        assert_eq!(fields.build(&targets)?.config["args"], app.config["args"]);
+        Ok(())
+    }
+
+    #[test]
+    fn spring_application_options_round_trip_across_both_editors() -> Result<()> {
+        let targets = targets();
+        let mut draft = Draft::from_scenario(&targets, targets.first().context("app")?);
+        draft.vm = "-Xmx256m".into();
+        draft.profiles = "local, qa".into();
+        draft.args = "--debug".into();
+        draft.port = "0".into();
+        draft.stop = true;
+        let app = draft.build(&targets)?;
+        let boot = BootConfig::from_application(&app).context("service configuration")?;
+        assert!(boot.stop_on_entry);
+        assert_eq!(boot.port, Some(0));
+        assert_eq!(boot.profiles, ["local", "qa"]);
+        let mut reopened = Draft::from_scenario(&targets, &app);
+        reopened.use_spring_fields(&app);
+        assert!(reopened == draft);
+        assert_eq!(reopened.build(&targets)?, app);
+        draft.vm = "-Dspring.profiles.active=other".into();
+        assert!(draft.build(&targets).is_err());
+        draft.vm.clear();
+        draft.args = "--server.port=1234".into();
+        assert!(draft.build(&targets).is_err());
+        draft.args.clear();
+        draft.port = "65536".into();
         assert!(draft.build(&targets).is_err());
         Ok(())
     }

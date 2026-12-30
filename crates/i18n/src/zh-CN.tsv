@@ -6557,7 +6557,6 @@ Open a trusted local Java project with JDT LS	请在受信任的本地 Java 项�
 Waiting for Java build synchronization…	正在等待 Java 构建同步…
 Importing Java project…	正在导入 Java 项目…
 No Spring modules detected	未检测到 Spring 模块
-Set lsp.spring-boot.settings.server_jar or select a JAR	请设置 lsp.spring-boot.settings.server_jar 或选择 JAR
 Select Spring Tools JAR	选择 Spring Tools JAR
 Starting Spring Tools…	正在启动 Spring Tools…
 Indexing Spring beans…	正在索引 Spring Bean…
@@ -6793,7 +6792,6 @@ Default or 0 for a random port	留空使用默认端口，0 为随机端口
 Delete configuration	删除配置
 Delete this launch configuration?	删除这份启动配置？
 Discard this configuration and restore the application defaults?	放弃这份配置并恢复应用默认设置？
-Enter a JSON array of strings.	请输入 JSON 字符串数组。
 Enter a configuration name.	请输入配置名称。
 Enter one environment variable per line as KEY or KEY=value.	每行一个环境变量，格式为 KEY 或 KEY=value。
 Environment variable names must be unique.	环境变量名称不能重复。
@@ -6826,7 +6824,6 @@ Save as	另存为
 Scroll to bottom	滚动到底部
 Server port	服务端口
 Server port must be between 0 and 65535.	服务端口应为 0 到 65535。
-Spring Boot Dashboard	Spring Boot 工作台
 Stop the application to edit this configuration.	请先停止应用再编辑配置。
 Stopping…	正在停止…
 The application state changed. Try again.	应用状态已变化，请重试。
@@ -6965,7 +6962,6 @@ Required	必填
 Response body	响应体
 Response handling	响应处理
 Search controller, HTTP method or URL…	搜索控制器、HTTP 方法或 URL…
-Select a trusted Spring Tools JAR in user settings to discover endpoints.	请在用户设置中选择可信的 Spring Tools JAR，以发现端点。
 Select one of the handlers at the cursor	光标处有多个处理方法，请从列表中选择
 Source analysis only. Runtime registrations are not included.	仅分析源码，不含运行时动态注册的端点。
 Spring Tools index	Spring Tools 索引
@@ -7350,7 +7346,6 @@ Registry	注册中心
 Registry snapshot expired	注册快照已过期
 Related sources	关联源码
 Search service, caller or route…	搜索服务、调用者或路由…
-Select a trusted Spring Tools JAR to explore microservices.	选择受信任的 Spring Tools JAR 以浏览微服务。
 Service discovery	服务发现
 Service name	服务名
 Static analysis	静态分析
@@ -8882,8 +8877,12 @@ Could not start the Java debugger. Check the debug tools and restart JDT LS.	无
 Could not discover Java main classes. Refresh the project import.	无法查找 Java 主类，请重新导入项目。
 Could not resolve the Java classpath. Refresh the project import.	无法解析 Java 类路径，请重新导入项目。
 Could not discover Java tests. Check the test tools and restart JDT LS.	无法发现 Java 测试，请检查测试组件并重启 JDT LS。
+The Spring Boot launch changed. Check the service and try again.	Spring Boot 启动目标已更改，请核对服务后重试。
 Choose a trusted Spring Tools JAR outside the workspace.	请选择工作区外可信的 Spring Tools JAR。
 Spring Tools failed. Check the JAR or review the JDK in Project Structure.	Spring Tools 运行失败。请检查 JAR，或在项目结构中检查 JDK。
+Java applications can run while Spring Tools is unavailable.	Spring Tools 不可用，仍可运行 Java 应用。
+Choose a Spring Boot main class or clear the profiles and server port.	请选择 Spring Boot 主类，或清空激活的 Profile 和服务端口。
+Refreshing Spring services. Your draft is retained.	正在刷新 Spring 服务，草稿已保留。
 Spring Tools JAR (user)	Spring Tools JAR（用户）
 Choose trusted JAR…	选择可信 JAR…
 Clear binding	清除绑定
