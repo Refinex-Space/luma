@@ -28,6 +28,7 @@ pub mod prettier_store;
 pub mod project_search;
 pub mod project_settings;
 pub mod project_view;
+mod refactoring;
 pub mod search;
 pub mod spring;
 pub mod task_inventory;
@@ -69,6 +70,7 @@ pub use git_store::{
 };
 pub use manifest_tree::ManifestTree;
 pub use project_search::{Search, SearchResults};
+pub use refactoring::RefactoringRevision;
 pub use worktree_store::{DeltaClone, WorktreePaths};
 
 use anyhow::{Context as _, Result, anyhow};
@@ -3096,7 +3098,7 @@ impl Project {
 
     pub fn shared(&mut self, project_id: u64, cx: &mut Context<Self>) -> Result<()> {
         anyhow::ensure!(
-            !self.java_refactoring.busy,
+            !self.java_refactoring.is_busy(),
             "Wait for Java refactoring to finish before sharing"
         );
         self.java_refactoring.invalidate();
@@ -4435,7 +4437,9 @@ impl Project {
             if let Some(file) = File::from_dyn(buffer.read(cx).file())
                 && java_project::JavaProjects::is_source_input(&file.path)
             {
-                self.java_projects.source_changed(file.worktree_id(cx));
+                let tree = file.worktree_id(cx);
+                self.java_projects.source_changed(tree);
+                self.java_refactoring.source_changed(tree, &file.path);
             }
             if let Some(file) = File::from_dyn(buffer.read(cx).file())
                 && gradle::is_control(Path::new(file.path.as_unix_str()))

@@ -105,11 +105,6 @@ pub struct OpenJavaLens {
 #[action(no_json, no_register)]
 pub struct ReviewJavaTest {
     pub relation: project::java_context::TestRelation,
-    pub module: String,
-    pub class: String,
-    pub method: String,
-    pub version: project::java_project::JavaSemanticVersion,
-    pub source_revision: u64,
 }
 
 /// Selects the next occurrence of the current selection.

@@ -104,15 +104,20 @@ impl JavaPreview {
 
     pub(super) fn reserve(&self, project: &mut Project, cx: &mut Context<Project>) -> Result<()> {
         ensure!(
-            !project.java_refactoring.busy && self.root.project == cx.weak_entity(),
+            !project.java_refactoring.is_busy() && self.root.project == cx.weak_entity(),
             "Java refactoring unavailable"
         );
         self.validate(project, cx)?;
         let paths = self.paths(project, cx)?;
+        let publication = Publication {
+            tree: self.root.id,
+            paths: paths.iter().map(|item| item.path.clone()).collect(),
+            source_changed: false,
+        };
         project
             .buffer_store()
             .update(cx, |store, _| store.reserve_edit_paths(paths))?;
-        project.java_refactoring.busy = true;
+        project.java_refactoring.publication = Some(publication);
         for document in self.documents.values() {
             document.buffer.update(cx, |buffer, cx| {
                 buffer.set_capability(Capability::ReadOnly, cx)
@@ -123,6 +128,14 @@ impl JavaPreview {
 
     fn recheck(&self, project: &Project, cx: &mut App) -> Result<()> {
         self.root.check(project, cx)?;
+        ensure!(
+            project
+                .java_refactoring
+                .publication
+                .as_ref()
+                .is_some_and(|active| active.tree == self.root.id && !active.source_changed),
+            "Java project changed. Request another preview"
+        );
         self.paths(project, cx)?;
         for (path, document) in &self.documents {
             let buffer = document.buffer.read(cx);
@@ -139,7 +152,7 @@ impl JavaPreview {
                 "An open document was moved during refactoring"
             );
             ensure!(
-                buffer.version() == document.version
+                document.unchanged(buffer)
                     && buffer.capability() == Capability::ReadOnly
                     && !buffer.has_conflict()
                     && !buffer.is_dirty(),
@@ -243,6 +256,8 @@ impl JavaPreview {
         for (path, diff) in diffs {
             edits.insert(path, diff.await);
         }
+        project.update(cx, |project, cx| self.recheck(project, cx))?;
+        self.root.checkout.verify_checkout(fs).await?;
         project.update(cx, |project, cx| {
             self.recheck(project, cx)?;
             let mut updated = Vec::new();
@@ -331,13 +346,14 @@ impl JavaPreview {
     async fn commit(&self, project: &Entity<Project>, cx: &mut AsyncApp) -> Result<()> {
         project.update(cx, |project, cx| {
             ensure!(
-                self.root.project == cx.weak_entity() && !project.java_refactoring.busy,
+                self.root.project == cx.weak_entity() && !project.java_refactoring.is_busy(),
                 "This Java preview no longer belongs to the active project"
             );
             self.validate(project, cx)
         })?;
         let fs = project.read_with(cx, |project, _| project.fs().clone());
         self.check_disk(fs.as_ref()).await?;
+        self.root.checkout.verify_checkout(fs.as_ref()).await?;
         project.update(cx, |project, cx| self.reserve(project, cx))?;
         let mut journal = disk::Journal::new(fs.clone(), self.root.path.clone());
         let outcome = match self.publish(project, &mut journal, fs.as_ref(), cx).await {
@@ -368,7 +384,7 @@ impl JavaPreview {
                     }
                 });
             }
-            project.java_refactoring.busy = false;
+            project.java_refactoring.publication = None;
             cx.notify();
         });
         outcome
@@ -400,6 +416,9 @@ impl Project {
             let root = Root {
                 project: cx.weak_entity(),
                 id: tree,
+                checkout: self
+                    .refactoring_revision(tree, cx)
+                    .context("Java refactoring needs its original trusted local worktree")?,
                 path: handle.read(cx).abs_path(),
                 tree: handle,
                 server_id: version.server,

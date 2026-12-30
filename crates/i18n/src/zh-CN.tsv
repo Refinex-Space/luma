@@ -6679,7 +6679,52 @@ Constructor signature changed. Check Spring injection.	构造器签名已变更�
 Check new constructor dependencies	请检查构造器新增的依赖
 Select one editable Java source range	请选择一处可编辑的 Java 源码
 Return type	返回类型
-Parameters in order · #1 Type name, Type newName = value	参数顺序 · #1 类型 参数名, 类型 新参数名 = 默认值
+Refresh preview	重新预览
+Call site default	调用处默认值
+Move parameter down	下移参数
+Move parameter up	上移参数
+Remove parameter	移除参数
+Reset signature	重置签名
+Signature preview	签名预览
+Package-private	包内可见
+Back to changes	返回更改
+Direct call	直接调用
+Finding related tests…	正在查找关联测试…
+Indirect call	间接调用
+No related tests found	未找到关联测试
+Not verified	尚未核实
+Related tests	关联测试
+Related tests could not be verified.	无法核实关联测试。
+Review warnings	重构注意事项
+Save all files. Undo together.	保存全部文件，可整体撤销。
+Undo and save all files	整体撤销并保存全部文件
+Show related tests	显示关联测试
+Show test changes	查看测试文件更改
+The test search may be incomplete.	可能还有未发现的关联测试。
+Some related tests could not be verified.	部分关联测试尚未核实。
+Static call path. The test has not been run.	此处显示静态调用路径，尚未运行测试。
+This module depends on a changed module. Check its callers and tests.	此模块依赖本次修改的模块，请检查调用方和测试。
+This preview has expired	预览已过期
+This test file will not be modified.	本次不会修改这个测试文件。
+Enter a default value for existing calls.	请为现有调用填写默认值。
+Enter a valid Java method name.	请输入有效的 Java 方法名。
+Enter a valid Java parameter name.	请输入有效的 Java 参数名。
+Enter a valid Java parameter type.	请输入有效的 Java 参数类型。
+Enter a valid Java return type.	请输入有效的 Java 返回类型。
+Move the variable arguments parameter to the end.	请将可变参数移至末尾。
+Parameter names must be unique.	参数名不能重复。
+The parameter list is too long.	参数列表过长。
+A Java refactoring target changed or is not saved. Save and request another preview	重构目标已更改或尚未保存。请先保存，再重新预览。
+JDT LS has restarted	JDT LS 已重启，请重新预览。
+Java project changed. Request another preview	Java 项目已更改，请重新预览。
+Select the declaration again to start a new refactoring.	请重新选择声明并发起重构。
+This project is read-only or another refactoring is running.	项目为只读，或另一项重构正在进行。
+Project access changed. Request another preview.	项目权限已更改，请重新预览。
+The Git branch or commit changed. Request another preview.	Git 分支或提交已更改，请重新预览。
+Cannot verify the Git checkout. Request another preview.	无法核实当前 Git 分支和提交，请重新预览。
+A file in the preview was closed. Request another preview.	预览中的文件已关闭，请重新预览。
+The project is closed, shared or no longer trusted.	项目已关闭、正在共享或已不受信任。
+The project root changed. Request another preview.	项目根目录已更改，请重新预览。
 Interface name	接口名
 Target class (fully qualified)	目标类（全限定名）
 Unsupported Java refactoring command	暂不支持此 Java 重构命令

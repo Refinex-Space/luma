@@ -7,13 +7,13 @@ mod semantic;
 mod tests;
 
 use crate::{
-    DisableAiSettings, Project, WorktreeId,
+    DisableAiSettings, Project, ProjectPath, RefactoringRevision, WorktreeId,
     java_project::{JavaProjectSnapshot, JavaSemanticState},
     maven::{MavenModel, MavenStatus},
     trusted_worktrees::TrustedWorktrees,
 };
 use anyhow::{Context as _, Result, ensure};
-use gpui::{App, AppContext as _, Entity, Task, WeakEntity};
+use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity};
 use parking_lot::Mutex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,7 @@ use settings::{Settings as _, SettingsLocation, SettingsStore};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    hash::{DefaultHasher, Hash as _, Hasher as _},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -126,6 +127,13 @@ pub struct Query {
 }
 
 impl Query {
+    fn access(&self) -> Access {
+        match self.operation {
+            Operation::SymbolImpact | Operation::RefactoringImpact => Access::AgentImpact,
+            _ => Access::Agent,
+        }
+    }
+
     pub fn new(operation: Operation, path: String) -> Self {
         Self {
             operation,
@@ -240,8 +248,25 @@ impl PartialEq for Publication {
 }
 impl Eq for Publication {}
 
+// Native access is created from a ProjectPath by the IDE. It must never
+// be selectable through the serializable query, including refactoring_impact.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Agent,
+    AgentImpact,
+    Refactoring(WorktreeId),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ImpactRevision {
+    workspace: RefactoringRevision,
+    sources: u64,
+    connected: bool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Epoch {
+    impact: Option<ImpactRevision>,
     diagnostics: Vec<Publication>,
     sdk: Option<settings::JdkSettingsContent>,
     tree: WorktreeId,
@@ -252,8 +277,23 @@ struct Epoch {
     visibility: Arc<Visibility>,
 }
 
+impl Epoch {
+    // Discovering deferred roots and writing test reports advance the scan
+    // counter without changing the inputs to an impact analysis.
+    fn same_impact_inputs(&self, other: &Self) -> bool {
+        self.impact.is_some()
+            && self.impact == other.impact
+            && self.tree == other.tree
+            && self.servers == other.servers
+            && self.spring == other.spring
+            && self.reactors == other.reactors
+            && self.visibility == other.visibility
+    }
+}
+
 #[derive(Clone)]
 struct Scope {
+    access: Access,
     tree: WorktreeId,
     root: PathBuf,
     path: PathBuf,
@@ -272,11 +312,12 @@ fn hidden(settings: &WorktreeSettings, path: &RelPath) -> bool {
 }
 
 impl Scope {
-    fn capture(project: &Project, path: &str, cx: &mut App) -> Result<Self> {
+    fn capture(project: &Project, path: &str, access: Access, cx: &mut App) -> Result<Self> {
         ensure!(
             project.is_local()
                 && !project.is_shared()
-                && !DisableAiSettings::get_global(cx).disable_ai
+                && (matches!(access, Access::Refactoring(_))
+                    || !DisableAiSettings::get_global(cx).disable_ai)
                 && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx),
             "{DENIED}"
         );
@@ -286,9 +327,10 @@ impl Scope {
             "{DENIED}"
         );
         let handle = {
-            let mut matches = project
-                .visible_worktrees(cx)
-                .filter(|tree| tree.read(cx).root_name_str() == name);
+            let mut matches = project.visible_worktrees(cx).filter(|tree| {
+                tree.read(cx).root_name_str() == name
+                    && !matches!(access, Access::Refactoring(id) if tree.read(cx).id() != id)
+            });
             let handle = matches.next().context(DENIED)?;
             ensure!(matches.next().is_none(), "{DENIED}");
             handle
@@ -303,6 +345,17 @@ impl Scope {
             )),
             "{DENIED}"
         );
+        Self::for_tree(project, tree, relative, access, cx)
+    }
+
+    fn for_tree(
+        project: &Project,
+        tree: WorktreeId,
+        relative: &str,
+        access: Access,
+        cx: &App,
+    ) -> Result<Self> {
+        let handle = project.worktree_for_id(tree, cx).context(DENIED)?;
         let worktree = handle.read(cx);
         ensure!(
             worktree.is_local() && worktree.is_visible() && !worktree.is_single_file(),
@@ -321,10 +374,15 @@ impl Scope {
             worktree_id: tree,
             path: RelPath::empty(),
         };
-        ensure!(
-            !DisableAiSettings::get(Some(location), cx).disable_ai,
-            "{DENIED}"
-        );
+        let native = matches!(access, Access::Refactoring(_));
+        if !native {
+            ensure!(
+                !DisableAiSettings::get_global(cx).disable_ai
+                    && !DisableAiSettings::get(Some(location), cx).disable_ai
+                    && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx),
+                "{DENIED}"
+            );
+        }
         let store = cx.global::<SettingsStore>();
         let visibility = Arc::new(Visibility {
             global: WorktreeSettings::get_global(cx).clone(),
@@ -334,12 +392,16 @@ impl Scope {
                 .filter(|(id, _, _)| *id == tree)
                 .map(|(_, dir, value)| (dir, value.clone()))
                 .collect(),
-            disabled: store
-                .get_all_locals::<DisableAiSettings>()
-                .into_iter()
-                .filter(|(id, _, value)| *id == tree && value.disable_ai)
-                .map(|(_, dir, _)| dir)
-                .collect(),
+            disabled: if native {
+                Vec::new()
+            } else {
+                store
+                    .get_all_locals::<DisableAiSettings>()
+                    .into_iter()
+                    .filter(|(id, _, value)| *id == tree && value.disable_ai)
+                    .map(|(_, dir, _)| dir)
+                    .collect()
+            },
             nested: project
                 .worktrees(cx)
                 .map(|other| other.read(cx).abs_path())
@@ -358,7 +420,8 @@ impl Scope {
                 })
                 .collect(),
         });
-        let model = match project.java_semantic_state(tree, None) {
+        let state = project.java_semantic_state(tree, None);
+        let model = match state {
             JavaSemanticState::Ready(_) => project
                 .java_project(tree)
                 .and_then(|state| state.snapshot())
@@ -374,6 +437,7 @@ impl Scope {
             .spring_project(tree)
             .map(|s| (s.jdt.0, s.revision, s.context_generation()));
         let mut scope = Self {
+            access,
             tree,
             root,
             path,
@@ -381,6 +445,17 @@ impl Scope {
             maven: Vec::new(),
             excluded_modules: Default::default(),
             epoch: Epoch {
+                impact: if access == Access::Agent {
+                    None
+                } else {
+                    Some(ImpactRevision {
+                        workspace: project.refactoring_revision(tree, cx).context(DENIED)?,
+                        sources: project.java_source_revision(tree),
+                        connected: matches!(state, JavaSemanticState::Ready(version) if project
+                            .lsp_store().read(cx).language_server_for_id(version.server)
+                            .is_some_and(|server| server.is_connected())),
+                    })
+                },
                 diagnostics: Vec::new(),
                 sdk: None,
                 tree,
@@ -624,8 +699,34 @@ pub struct Record {
     pub related: Option<Site>,
 }
 
+impl Record {
+    fn test_declaration(&self) -> Option<std::ops::RangeInclusive<u32>> {
+        if self.kind != "related_test" {
+            return None;
+        }
+        let first = self.detail.get("declaration_start")?.parse::<u32>().ok()?;
+        let name = self.site.range?.start.line;
+        (first <= name).then_some(first.checked_add(1)?..=name.checked_add(1)?)
+    }
+
+    /// Java test discovery reports a one-based line. Depending on the JDT
+    /// adapter it can point at an annotation or at the method identifier.
+    pub fn matches_test_line(&self, line: u32) -> bool {
+        self.test_declaration()
+            .is_some_and(|lines| lines.contains(&line))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct IssuedPage {
+    snapshot: std::sync::Weak<Snapshot>,
+    digest: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Page {
+    #[serde(skip)]
+    issued: Option<IssuedPage>,
     pub operation: Operation,
     pub root: String,
     pub revision: String,
@@ -794,7 +895,7 @@ impl Snapshot {
             records.push(row);
         }
         let epoch = scope.epoch.clone();
-        let revision = digest(serde_json::to_vec(&(
+        let mut inputs = serde_json::to_vec(&(
             &key,
             epoch.tree.to_usize(),
             epoch.scan,
@@ -802,7 +903,16 @@ impl Snapshot {
             epoch.spring,
             &ids,
             &reasons,
-        ))?);
+        ))?;
+        if let Some(impact) = &epoch.impact {
+            let mut workspace = DefaultHasher::new();
+            impact.workspace.hash(&mut workspace);
+            epoch.reactors.hash(&mut workspace);
+            inputs.extend(workspace.finish().to_le_bytes());
+            inputs.extend(impact.sources.to_le_bytes());
+            inputs.push(u8::from(impact.connected));
+        }
+        let revision = digest(inputs);
         Ok(Self {
             key,
             epoch,
@@ -821,6 +931,13 @@ struct Selection {
 }
 
 impl Selection {
+    fn can_resume(&self, snapshots: &VecDeque<Arc<Snapshot>>) -> bool {
+        self.snapshot.epoch.impact.is_none()
+            || snapshots
+                .iter()
+                .any(|active| Arc::ptr_eq(active, &self.snapshot))
+    }
+
     fn new(snapshot: Arc<Snapshot>, previous: Option<&Snapshot>) -> Self {
         let before = previous
             .into_iter()
@@ -848,6 +965,10 @@ impl Selection {
     }
 
     fn page(&self, offset: usize, limit: usize) -> Result<Page> {
+        self.page_with_budget(offset, limit, MAX_PAGE_BYTES)
+    }
+
+    fn page_with_budget(&self, offset: usize, limit: usize, max_bytes: usize) -> Result<Page> {
         let current = &self.snapshot;
         let total = self.selected.len() + self.removed.len();
         ensure!(offset <= total, "{STALE}");
@@ -858,7 +979,7 @@ impl Selection {
             if let Some(id) = self.selected.get(index) {
                 let row = current.records.get(*id).context(STALE)?;
                 bytes += serde_json::to_vec(row)?.len() + 1;
-                if bytes > MAX_PAGE_BYTES {
+                if bytes > max_bytes {
                     break;
                 }
                 records.push(row.clone());
@@ -868,6 +989,7 @@ impl Selection {
         }
         let end = offset + records.len() + removed.len();
         Ok(Page {
+            issued: None,
             operation: current.key.operation,
             root: current
                 .key
@@ -897,6 +1019,52 @@ struct History {
     pages: VecDeque<(String, Arc<Selection>, usize)>,
 }
 
+impl History {
+    fn continuation(&self, cursor: &str) -> Result<(&Arc<Selection>, usize)> {
+        let (_, selection, offset) = self
+            .pages
+            .iter()
+            .find(|(token, _, _)| token == cursor)
+            .context(STALE)?;
+        ensure!(selection.can_resume(&self.snapshots), "{STALE}");
+        Ok((selection, *offset))
+    }
+
+    fn publish(
+        &mut self,
+        cursor: Option<&str>,
+        selection: Arc<Selection>,
+        page: &Page,
+    ) -> Result<()> {
+        // During file validation a new analysis can replace this snapshot
+        // without changing its revision, or its cursor can leave the cache.
+        if let Some(cursor) = cursor
+            && selection.snapshot.epoch.impact.is_some()
+        {
+            let (active, offset) = self.continuation(cursor)?;
+            ensure!(
+                Arc::ptr_eq(active, &selection) && offset == page.offset,
+                "{STALE}"
+            );
+        }
+        self.snapshots
+            .retain(|snapshot| snapshot.revision != page.revision);
+        self.snapshots.push_front(selection.snapshot.clone());
+        self.snapshots.truncate(4);
+        self.pages
+            .retain(|(_, selection, _)| selection.can_resume(&self.snapshots));
+        if let Some(cursor) = &page.next_cursor {
+            self.pages.push_front((
+                cursor.clone(),
+                selection,
+                page.offset + page.records.len() + page.removed.len(),
+            ));
+            self.pages.truncate(8);
+        }
+        Ok(())
+    }
+}
+
 /// Pagination and deltas never cross conversation or MCP connection boundaries.
 #[derive(Clone)]
 pub struct Session {
@@ -913,21 +1081,85 @@ pub struct Proof {
 }
 
 /// A static caller link to one test method. This is not runtime line coverage.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TestRelation {
     pub(crate) source: crate::ProjectPath,
     pub(crate) lines: std::ops::Range<u32>,
-    pub(crate) selector: String,
-    pub(crate) module: String,
+    target: PathBuf,
+    declaration: std::ops::RangeInclusive<u32>,
+    module: String,
+    class: String,
+    method: String,
     pub(crate) version: crate::java_project::JavaSemanticVersion,
     pub(crate) source_revision: u64,
+    epoch: Arc<Epoch>,
+}
+
+impl std::fmt::Debug for TestRelation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TestRelation")
+            .field("version", &self.version)
+            .field("source_revision", &self.source_revision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TestRelation {
+    pub(crate) async fn verify_checkout(&self, fs: &dyn fs::Fs) -> Result<()> {
+        self.epoch
+            .impact
+            .as_ref()
+            .context(STALE)?
+            .workspace
+            .verify_checkout(fs)
+            .await
+    }
+
+    pub fn module(&self) -> &str {
+        &self.module
+    }
+
+    pub fn class(&self) -> &str {
+        &self.class
+    }
+
+    pub fn method(&self) -> &str {
+        &self.method
+    }
+
+    pub fn matches_location(&self, tree: WorktreeId, path: &Path, line: u32) -> bool {
+        tree == self.epoch.tree && self.target == path && self.declaration.contains(&line)
+    }
+
+    pub fn is_current(&self, project: &Project, cx: &App) -> bool {
+        let tree = self.source.worktree_id;
+        if self.source_revision != project.java_source_revision(tree)
+            || project.java_semantic_state(tree, None) != JavaSemanticState::Ready(self.version)
+        {
+            return false;
+        }
+        let Ok(scope) = Scope::for_tree(
+            project,
+            tree,
+            self.source.path.as_unix_str(),
+            Access::AgentImpact,
+            cx,
+        ) else {
+            return false;
+        };
+        scope.epoch.same_impact_inputs(&self.epoch)
+            && scope.allows(&self.target)
+            && !project.is_generated_java(&self.target)
+            && !project.is_generated_java(&scope.path)
+    }
 }
 
 impl Proof {
     pub fn current(&self, cx: &mut App) -> bool {
         self.queries.iter().all(|(query, epoch)| {
             query
-                .capture(&self.project, cx)
+                .capture(&self.project, query.access(), cx)
                 .is_ok_and(|scope| scope.epoch == *epoch)
         })
     }
@@ -944,65 +1176,97 @@ impl Session {
         self.project
             .upgrade()
             .context(DENIED)?
-            .update(cx, |p, cx| Scope::capture(p, path, cx))
+            .update(cx, |p, cx| Scope::capture(p, path, Access::Agent, cx))
     }
     pub fn authorized_tree(&self, path: &str, cx: &mut App) -> Result<WorktreeId> {
         Ok(self.capture(path, cx)?.tree)
     }
 
-    pub fn test_relation(&self, page: &Page, record: &str, cx: &mut App) -> Option<TestRelation> {
-        if !self.current(page, cx) {
-            return None;
-        }
+    fn snapshot(&self, page: &Page) -> Option<Arc<Snapshot>> {
         let snapshot = self
             .history
             .lock()
             .snapshots
             .iter()
-            .find(|entry| entry.revision == page.revision)?
-            .clone();
-        let row = snapshot
+            .find(|entry| entry.revision == page.revision && entry.key.operation == page.operation)
+            .cloned()?;
+        if snapshot.epoch.impact.is_some() {
+            // A revision identifies a query, not which rows were actually
+            // returned on this page, nor the session that issued them.
+            let issued = page.issued.as_ref()?;
+            if !issued.snapshot.ptr_eq(&Arc::downgrade(&snapshot))
+                || issued.digest != digest(serde_json::to_vec(page).ok()?)
+            {
+                return None;
+            }
+        } else if page.issued.is_some() {
+            return None;
+        }
+        Some(snapshot)
+    }
+
+    pub fn test_relation(&self, page: &Page, record: &str, cx: &mut App) -> Option<TestRelation> {
+        let snapshot = self.snapshot(page)?;
+        let impact = snapshot
+            .epoch
+            .impact
+            .as_ref()
+            .filter(|impact| impact.connected)?;
+        let scope = snapshot
+            .key
+            .capture(&self.project, Access::AgentImpact, cx)
+            .ok()?;
+        if scope.epoch != snapshot.epoch {
+            return None;
+        }
+        let row = page
             .records
             .iter()
             .find(|row| row.id == record && row.kind == "related_test")?;
         let origin = row.related.as_ref()?;
-        let tree = self.authorized_tree(&origin.path, cx).ok()?;
-        let (_, relative) = origin.path.split_once('/')?;
+        let tree = scope.tree;
+        let (root, relative) = origin.path.split_once('/')?;
+        let (test_root, test) = row.site.path.split_once('/')?;
+        let target = scope
+            .root
+            .join(RelPath::from_unix_str(test).ok()?.as_std_path());
         let lines = row.detail.get("origin_start")?.parse().ok()?
             ..row.detail.get("origin_end")?.parse().ok()?;
-        if tree != snapshot.epoch.tree || !lines.contains(&origin.range?.start.line) {
+        if root != page.root || test_root != page.root || !lines.contains(&origin.range?.start.line)
+        {
             return None;
         }
-        let project = self.project.upgrade()?;
-        let project = project.read(cx);
-        let JavaSemanticState::Ready(version) = project.java_semantic_state(tree, None) else {
+        let [(_, JavaSemanticState::Ready(version))] = snapshot.epoch.servers.as_slice() else {
             return None;
         };
-        Some(TestRelation {
+        let relation = TestRelation {
             source: crate::ProjectPath {
                 worktree_id: tree,
                 path: RelPath::from_unix_str(relative).ok()?.into_arc(),
             },
             lines,
-            selector: format!("{}#{}", row.detail.get("class")?, row.name),
+            target,
+            declaration: row.test_declaration()?,
+            class: row.detail.get("class")?.clone(),
+            method: row.name.clone(),
             module: row.site.module.clone()?,
-            version,
-            source_revision: project.java_source_revision(tree),
-        })
+            version: *version,
+            source_revision: impact.sources,
+            epoch: Arc::new(snapshot.epoch.clone()),
+        };
+        relation
+            .is_current(self.project.upgrade()?.read(cx), cx)
+            .then_some(relation)
     }
 
     pub fn proof(&self, pages: &[Page]) -> Option<Proof> {
         if pages.is_empty() {
             return None;
         }
-        let history = self.history.lock();
         let queries = pages
             .iter()
             .map(|page| {
-                let snapshot = history
-                    .snapshots
-                    .iter()
-                    .find(|s| s.revision == page.revision)?;
+                let snapshot = self.snapshot(page)?;
                 Some((snapshot.key.clone(), snapshot.epoch.clone()))
             })
             .collect::<Option<Vec<_>>>()?;
@@ -1014,10 +1278,16 @@ impl Session {
 }
 
 impl Query {
-    fn capture(&self, project: &WeakEntity<Project>, cx: &mut App) -> Result<Scope> {
+    fn capture(
+        &self,
+        project: &WeakEntity<Project>,
+        access: Access,
+        cx: &mut App,
+    ) -> Result<Scope> {
         let project = project.upgrade().context(DENIED)?;
-        let mut scope =
-            project.update(cx, |project, cx| Scope::capture(project, &self.path, cx))?;
+        let mut scope = project.update(cx, |project, cx| {
+            Scope::capture(project, &self.path, access, cx)
+        })?;
         if self.operation == Operation::Sdk {
             scope.epoch.sdk = Some(crate::java_runtime::jdk_settings(cx));
         }
@@ -1050,16 +1320,9 @@ impl Query {
 
 impl Session {
     pub fn current(&self, page: &Page, cx: &mut App) -> bool {
-        let snapshot = self
-            .history
-            .lock()
-            .snapshots
-            .iter()
-            .find(|s| s.revision == page.revision)
-            .cloned();
-        snapshot.is_some_and(|s| {
+        self.snapshot(page).is_some_and(|s| {
             s.key
-                .capture(&self.project, cx)
+                .capture(&self.project, s.key.access(), cx)
                 .is_ok_and(|scope| s.epoch == scope.epoch)
         })
     }
@@ -1067,8 +1330,14 @@ impl Session {
     // JDT can resolve a member beneath a directory the user has never expanded.
     // Ask the worktree to discover only deferred Java roots. Never open a path
     // returned by a server to decide whether that path is visible.
-    async fn prepare(&self, query: &Query, cx: &mut gpui::AsyncApp) -> Result<Scope> {
+    async fn prepare(
+        &self,
+        query: &Query,
+        initial: Option<Scope>,
+        cx: &mut gpui::AsyncApp,
+    ) -> Result<Scope> {
         use futures::StreamExt as _;
+        let access = initial.as_ref().map_or(Access::Agent, |scope| scope.access);
         if query.cursor.is_some()
             || matches!(
                 query.operation,
@@ -1082,11 +1351,18 @@ impl Session {
                     | Operation::DependencyImpact
             )
         {
-            return cx.update(|cx| query.capture(&self.project, cx));
+            let scope = cx.update(|cx| query.capture(&self.project, access, cx))?;
+            if let Some(initial) = initial {
+                ensure!(initial.epoch == scope.epoch, "{STALE}");
+            }
+            return Ok(scope);
         }
         let name = query.path.split('/').next().context(INVALID)?;
         let mut visited = BTreeSet::new();
-        let mut current = cx.update(|cx| self.capture(name, cx))?;
+        let mut current = match initial {
+            Some(initial) => initial,
+            None => cx.update(|cx| self.capture(name, cx))?,
+        };
         let tree = current.tree;
         while current.files.deferred_scan_dir_count() > 0 && current.model.is_some() {
             if self.history.lock().prepared.as_ref() == Some(&current.epoch) {
@@ -1138,7 +1414,7 @@ impl Session {
                 .project
                 .update(cx, |project, cx| {
                     ensure!(
-                        Scope::capture(project, name, cx)?.epoch == current.epoch,
+                        Scope::capture(project, name, access, cx)?.epoch == current.epoch,
                         "{STALE}"
                     );
                     let worktree = project.worktree_for_id(tree, cx).context(STALE)?;
@@ -1148,32 +1424,62 @@ impl Session {
                 .ok()
                 .context(STALE)??;
             discovery.next().await;
-            current = cx.update(|cx| self.capture(name, cx))?;
+            let refreshed = self
+                .project
+                .update(cx, |project, cx| Scope::capture(project, name, access, cx))??;
+            if current.epoch.impact.is_some() {
+                ensure!(
+                    current.epoch.same_impact_inputs(&refreshed.epoch),
+                    "{STALE}"
+                );
+            }
+            current = refreshed;
             ensure!(current.tree == tree, "{STALE}");
         }
-        cx.update(|cx| query.capture(&self.project, cx))
+        let scope = cx.update(|cx| query.capture(&self.project, access, cx))?;
+        if current.epoch.impact.is_some() {
+            ensure!(scope.epoch == current.epoch, "{STALE}");
+        }
+        Ok(scope)
     }
 
     pub fn query(&self, query: Query, cx: &mut App) -> Task<Result<Page>> {
+        let initial = (query.access() == Access::AgentImpact).then(|| {
+            query.validate()?;
+            let root = query.path.split('/').next().context(INVALID)?;
+            self.project
+                .upgrade()
+                .context(DENIED)?
+                .update(cx, |project, cx| {
+                    Scope::capture(project, root, Access::AgentImpact, cx)
+                })
+        });
+        self.run(query, initial, cx)
+    }
+
+    fn run(
+        &self,
+        query: Query,
+        initial: Option<Result<Scope>>,
+        cx: &mut App,
+    ) -> Task<Result<Page>> {
         let session = self.clone();
         cx.spawn(async move |cx| {
             query.validate()?;
-            let scope = session.prepare(&query, cx).await?;
+            let scope = session.prepare(&query, initial.transpose()?, cx).await?;
+            let access = scope.access;
+            let native = matches!(access, Access::Refactoring(_));
             let epoch = scope.epoch.clone();
             let (selection, offset) = if let Some(cursor) = &query.cursor {
                 let history = session.history.lock();
-                let (_, selection, offset) = history
-                    .pages
-                    .iter()
-                    .find(|(key, _, _)| key == cursor)
-                    .context(STALE)?;
+                let (selection, offset) = history.continuation(cursor)?;
                 ensure!(
                     selection.snapshot.epoch == epoch
                         && selection.snapshot.key == query.key()
                         && selection.since == query.since,
                     "{STALE}"
                 );
-                (selection.clone(), *offset)
+                (selection.clone(), offset)
             } else {
                 let previous = query
                     .since
@@ -1189,12 +1495,18 @@ impl Session {
                                     && s.key == query.key()
                                     && s.epoch.tree == scope.tree
                                     && s.epoch.visibility == scope.epoch.visibility
+                                    && s.epoch.impact.as_ref().map(|revision| &revision.workspace)
+                                        == scope
+                                            .epoch
+                                            .impact
+                                            .as_ref()
+                                            .map(|revision| &revision.workspace)
                             })
                             .cloned()
                             .context(STALE)
                     })
                     .transpose()?;
-                let batch = session
+                let mut batch = session
                     .project
                     .update(cx, |project, cx| {
                         use Operation::*;
@@ -1213,6 +1525,9 @@ impl Session {
                     .context(STALE)?
                     .await
                     .map_err(|_| anyhow::anyhow!("java_context_service_unavailable"))?;
+                if native {
+                    batch.rows.retain(|row| row.kind == "related_test");
+                }
                 let selection = cx
                     .background_spawn({
                         let scope = scope.clone();
@@ -1225,30 +1540,62 @@ impl Session {
                     .await?;
                 (selection, 0)
             };
-            let page = selection.page(offset, query.limit.unwrap_or(20) as usize)?;
+            let mut page = if native {
+                selection.page_with_budget(0, MAX_ROWS, MAX_SNAPSHOT_BYTES + MAX_ROWS)?
+            } else {
+                selection.page(offset, query.limit.unwrap_or(20) as usize)?
+            };
+            let snapshot = Arc::downgrade(&selection.snapshot);
             let page = cx
                 .background_spawn(async move {
                     scope.validate_files(&page).await?;
+                    if access == Access::AgentImpact {
+                        page.issued = Some(IssuedPage {
+                            snapshot,
+                            digest: digest(serde_json::to_vec(&page)?),
+                        });
+                    }
                     anyhow::Ok(page)
                 })
                 .await?;
             ensure!(
-                cx.update(|cx| query.capture(&session.project, cx))?.epoch == epoch,
+                cx.update(|cx| query.capture(&session.project, access, cx))?
+                    .epoch
+                    == epoch,
                 "{STALE}"
             );
-            let mut history = session.history.lock();
-            history.snapshots.retain(|s| s.revision != page.revision);
-            history.snapshots.push_front(selection.snapshot.clone());
-            history.snapshots.truncate(4);
-            if let Some(cursor) = &page.next_cursor {
-                history.pages.push_front((
-                    cursor.clone(),
-                    selection,
-                    offset + page.records.len() + page.removed.len(),
-                ));
-                history.pages.truncate(8);
+            if native {
+                return Ok(page);
             }
+            session
+                .history
+                .lock()
+                .publish(query.cursor.as_deref(), selection, &page)?;
             Ok(page)
         })
+    }
+}
+
+impl Project {
+    pub(crate) fn java_refactoring_impact(
+        &mut self,
+        path: ProjectPath,
+        position: lsp::Position,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Page>> {
+        let Some(worktree) = self.worktree_for_id(path.worktree_id, cx) else {
+            return Task::ready(Err(anyhow::anyhow!(DENIED)));
+        };
+        let root = worktree.read(cx).root_name_str().to_owned();
+        let initial = Scope::capture(self, &root, Access::Refactoring(path.worktree_id), cx);
+        let query = Query {
+            line: Some(position.line),
+            column: Some(position.character),
+            ..Query::new(
+                Operation::RefactoringImpact,
+                format!("{root}/{}", path.path.as_unix_str()),
+            )
+        };
+        Session::new(&cx.entity()).run(query, Some(initial), cx)
     }
 }

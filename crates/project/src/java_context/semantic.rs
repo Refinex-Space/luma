@@ -1,6 +1,6 @@
 mod impact;
 
-use super::{Batch, Fact, Operation, Query, Scope};
+use super::{Access, Batch, Fact, Operation, Query, Scope};
 pub(super) use crate::java_project::source::{checked_offset, read_document};
 use crate::{
     Project,
@@ -42,22 +42,16 @@ pub(super) fn collect(
         .global_lsp_settings
         .get_request_timeout();
     let fs = project.fs().clone();
-    let impact_revision = matches!(
-        query.operation,
-        Operation::SymbolImpact | Operation::RefactoringImpact
-    )
-    .then(|| project.java_source_revision(scope.tree));
     cx.spawn(async move |project, cx| {
         let session = Session {
             project,
             scope,
-            impact_revision,
             timeout,
             server,
             fs,
         };
         let mut batch = Batch::default();
-        let result = if impact_revision.is_some() {
+        let result = if session.scope.epoch.impact.is_some() {
             // Keep confirmed paths even if a later branch exhausts the total budget.
             let timer = cx.background_executor().timer(Duration::from_secs(8));
             let result = smol::future::or(session.query(&query, &mut batch, cx), async {
@@ -132,7 +126,6 @@ fn trusted_server(project: &Project, scope: &Scope, cx: &mut App) -> Outcome<Arc
 struct Session {
     project: WeakEntity<Project>,
     scope: Scope,
-    impact_revision: Option<u64>,
     server: Arc<LanguageServer>,
     timeout: Duration,
     fs: Arc<dyn fs::Fs>,
@@ -152,10 +145,14 @@ impl Session {
     fn current(&self, cx: &mut AsyncApp) -> Outcome<()> {
         self.project
             .update(cx, |project, cx| {
-                if let Some(revision) = self.impact_revision
-                    && (project.java_source_revision(self.scope.tree) != revision
-                        || !Scope::capture(project, self.scope.files.root_name_str(), cx)
-                            .is_ok_and(|now| now.epoch == self.scope.epoch))
+                if self.scope.epoch.impact.is_some()
+                    && !Scope::capture(
+                        project,
+                        self.scope.files.root_name_str(),
+                        self.scope.access,
+                        cx,
+                    )
+                    .is_ok_and(|now| now.epoch == self.scope.epoch)
                 {
                     return Err("jdt_changed");
                 }
@@ -175,7 +172,8 @@ impl Session {
     ) -> Outcome<Vec<Value>> {
         self.current(cx)?;
         let response = self.server.request::<Wire<R>>(params, self.timeout).await;
-        if self.impact_revision.is_some() && matches!(response, util::ConnectionResult::Timeout) {
+        if self.scope.epoch.impact.is_some() && matches!(response, util::ConnectionResult::Timeout)
+        {
             return Err("jdt_impact_timeout");
         }
         response
@@ -291,7 +289,8 @@ impl Session {
         }
         let mut params = document_params(path)?;
         params["position"] = json!(position);
-        let impact = self.impact_revision.is_some();
+        let impact = self.scope.epoch.impact.is_some();
+        let native = matches!(self.scope.access, Access::Refactoring(_));
         let mut definition = None;
         if impact {
             if enabled(capabilities.definition_provider.as_ref()) {
@@ -326,7 +325,7 @@ impl Session {
             }
             batch.reasons.insert("dynamic_usages_unresolved");
         }
-        if impact || query.operation == Operation::References {
+        if (impact && !native) || query.operation == Operation::References {
             if enabled(capabilities.references_provider.as_ref()) {
                 let mut references = params.clone();
                 references["context"] = json!({"includeDeclaration":false});
@@ -347,7 +346,7 @@ impl Session {
                 batch.reasons.insert("jdt_references_unsupported");
             }
         }
-        if impact || query.operation == Operation::Implementations {
+        if (impact && !native) || query.operation == Operation::Implementations {
             if matches!(
                 capabilities.implementation_provider,
                 Some(
@@ -393,7 +392,8 @@ impl Session {
                 batch.reasons.insert(reason);
             }
         }
-        if query.operation == Operation::RefactoringImpact
+        if !native
+            && query.operation == Operation::RefactoringImpact
             && let Some(site) = definition
         {
             refactoring_steps(&self.scope, &site, batch);
@@ -740,6 +740,9 @@ impl Session {
                 return Err("jdt_call_root_mismatch");
             }
             self.impact_callers(&root, item, batch, cx).await?;
+            if matches!(self.scope.access, Access::Refactoring(_)) {
+                return Ok(());
+            }
         } else {
             let text = self.document(&root.path, cx).await?;
             if checked_offset(&text, root.range.start).is_none()
@@ -1369,6 +1372,795 @@ mod tests {
                 Ok(None)
             },
         );
+    }
+
+    #[gpui::test]
+    async fn impact_edit_and_undo_invalidates_pages_proofs_and_relations(cx: &mut TestAppContext) {
+        let fixture = fixture(cx).await;
+        impact_server(&fixture.server, false);
+        let session = ContextSession::new(&fixture.project);
+        let query = Query {
+            limit: Some(1),
+            ..charge_query()
+        };
+        let first = cx
+            .update(|cx| session.query(query.clone(), cx))
+            .await
+            .expect("first page");
+        let candidate = first.records.first().expect("direct test");
+        assert_eq!(candidate.kind, "related_test");
+        let more = Query {
+            cursor: Some(first.next_cursor.clone().expect("next page")),
+            ..query.clone()
+        };
+        let second = cx
+            .update(|cx| session.query(more.clone(), cx))
+            .await
+            .expect("second page");
+        let proof = session
+            .proof(&[first.clone(), second.clone()])
+            .expect("current proof");
+        assert!(cx.update(|cx| proof.current(cx)));
+        let relation = cx
+            .update(|cx| session.test_relation(&first, &candidate.id, cx))
+            .expect("current test");
+        assert!(
+            fixture
+                .project
+                .read_with(cx, |project, cx| relation.is_current(project, cx))
+        );
+        let ordinary = cx
+            .update(|cx| session.query(Query::new(Operation::Project, "app".into()), cx))
+            .await
+            .expect("project query");
+        let queued = cx.update(|cx| {
+            let queued = session.query(query.clone(), cx);
+            fixture.buffer.update(cx, |buffer, cx| {
+                let text = buffer.text();
+                buffer.finalize_last_transaction();
+                buffer.edit([(0..0, "\n")], None, cx);
+                buffer.finalize_last_transaction();
+                assert!(buffer.undo(cx).is_some());
+                assert_eq!(buffer.text(), text);
+                assert!(!buffer.is_dirty());
+            });
+            queued
+        });
+        assert!(queued.await.is_err());
+        assert!(cx.update(|cx| session.current(&ordinary, cx)));
+        assert_ne!(
+            fixture.project.read_with(cx, |project, _| project
+                .java_source_revision(relation.source.worktree_id)),
+            relation.source_revision
+        );
+        assert!(!cx.update(|cx| session.current(&first, cx)));
+        assert!(!cx.update(|cx| session.current(&second, cx)));
+        assert!(!cx.update(|cx| proof.current(cx)));
+        assert!(
+            !fixture
+                .project
+                .read_with(cx, |project, cx| relation.is_current(project, cx))
+        );
+        assert!(
+            cx.update(|cx| session.test_relation(&first, &candidate.id, cx))
+                .is_none()
+        );
+        assert!(cx.update(|cx| session.query(more, cx)).await.is_err());
+        let fresh = cx
+            .update(|cx| session.query(query, cx))
+            .await
+            .expect("fresh impact");
+        assert_ne!(first.revision, fresh.revision);
+        assert_eq!(
+            fresh.records.first().map(|row| &row.id),
+            Some(&candidate.id)
+        );
+        assert!(cx.update(|cx| session.current(&fresh, cx)));
+        assert!(!cx.update(|cx| session.current(&first, cx)));
+        assert!(!cx.update(|cx| proof.current(cx)));
+        let mut relabeled = first.clone();
+        relabeled.revision = fresh.revision.clone();
+        assert!(!cx.update(|cx| session.current(&relabeled, cx)));
+        assert!(session.proof(&[relabeled]).is_none());
+        assert!(
+            cx.update(|cx| session.test_relation(&fresh, &candidate.id, cx))
+                .is_some()
+        );
+    }
+
+    #[gpui::test]
+    async fn impact_old_cursor_cannot_revive_a_replaced_snapshot(cx: &mut TestAppContext) {
+        let fixture = fixture(cx).await;
+        impact_server(&fixture.server, false);
+        let session = ContextSession::new(&fixture.project);
+        let query = Query {
+            limit: Some(1),
+            ..charge_query()
+        };
+        let first = cx
+            .update(|cx| session.query(query.clone(), cx))
+            .await
+            .expect("first analysis");
+        let old_cursor = first.next_cursor.clone().expect("next page");
+        let (pending, offset) = {
+            let history = session.history.lock();
+            let (selection, offset) = history.continuation(&old_cursor).expect("active cursor");
+            (selection.clone(), offset)
+        };
+        let delayed = pending.page(offset, 1).expect("page under validation");
+        let candidate = first.records.first().expect("direct test");
+        assert!(
+            cx.update(|cx| session.test_relation(&first, &candidate.id, cx))
+                .is_some()
+        );
+        let latest = cx
+            .update(|cx| session.query(query.clone(), cx))
+            .await
+            .expect("repeat analysis");
+        let latest_cursor = latest.next_cursor.clone().expect("new cursor");
+        assert_eq!(first.revision, latest.revision);
+        assert_ne!(old_cursor, latest_cursor);
+        assert!(!cx.update(|cx| session.current(&first, cx)));
+        {
+            let mut history = session.history.lock();
+            assert!(
+                !history
+                    .pages
+                    .iter()
+                    .any(|(cursor, _, _)| cursor == &old_cursor)
+            );
+            assert!(
+                history
+                    .publish(Some(&old_cursor), pending.clone(), &delayed)
+                    .is_err()
+            );
+            assert!(
+                history
+                    .publish(Some(&latest_cursor), pending, &delayed)
+                    .is_err()
+            );
+        }
+        let next = |cursor: String, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                session.query(
+                    Query {
+                        cursor: Some(cursor),
+                        ..query.clone()
+                    },
+                    cx,
+                )
+            })
+        };
+        let replay = next(old_cursor, cx).await;
+        let proof = session.proof(std::slice::from_ref(&first));
+        let relation = cx.update(|cx| session.test_relation(&first, &candidate.id, cx));
+        assert_eq!(
+            (
+                replay.is_ok(),
+                cx.update(|cx| session.current(&first, cx)),
+                proof.is_some(),
+                relation.is_some(),
+                cx.update(|cx| session.current(&latest, cx)),
+            ),
+            (false, false, false, false, true),
+            "old cursor, old page, old proof, old relation, latest page"
+        );
+        let second = next(latest_cursor.clone(), cx)
+            .await
+            .expect("valid continuation");
+        assert_eq!(second.offset, 1);
+        assert!(session.proof(&[latest.clone(), second]).is_some());
+        assert!(
+            cx.update(|cx| session.test_relation(&latest, &candidate.id, cx))
+                .is_some()
+        );
+        for column in 21..25 {
+            let distinct = Query {
+                column: Some(column),
+                ..query.clone()
+            };
+            cx.update(|cx| session.query(distinct, cx))
+                .await
+                .expect("new analysis");
+        }
+        assert!(!cx.update(|cx| session.current(&latest, cx)));
+        assert!(
+            !session
+                .history
+                .lock()
+                .pages
+                .iter()
+                .any(|(cursor, _, _)| cursor == &latest_cursor)
+        );
+        assert!(next(latest_cursor, cx).await.is_err());
+    }
+
+    #[gpui::test]
+    async fn impact_rejects_forged_page_and_off_page_candidate(cx: &mut TestAppContext) {
+        let fixture = fixture(cx).await;
+        impact_server(&fixture.server, false);
+        let session = ContextSession::new(&fixture.project);
+        let mut query = Query {
+            limit: Some(1),
+            ..charge_query()
+        };
+        let mut first = cx
+            .update(|cx| session.query(query.clone(), cx))
+            .await
+            .expect("first page");
+        let other = ContextSession::new(&fixture.project);
+        let identical = cx
+            .update(|cx| other.query(query.clone(), cx))
+            .await
+            .expect("other session");
+        assert_eq!(identical.revision, first.revision);
+        assert!(!cx.update(|cx| other.current(&first, cx)));
+        assert!(other.proof(std::slice::from_ref(&first)).is_none());
+        query.cursor = Some(first.next_cursor.clone().expect("next page"));
+        let second = cx
+            .update(|cx| session.query(query, cx))
+            .await
+            .expect("second page");
+        let candidate = second.records.first().expect("indirect test");
+        assert_eq!(candidate.kind, "related_test");
+        assert!(
+            cx.update(|cx| session.test_relation(&second, &candidate.id, cx))
+                .is_some()
+        );
+        assert!(
+            cx.update(|cx| session.test_relation(&first, &candidate.id, cx))
+                .is_none()
+        );
+        let row = first.records.first_mut().expect("direct test");
+        let id = row.id.clone();
+        row.name = "differentMethod".into();
+        assert!(!cx.update(|cx| session.current(&first, cx)));
+        assert!(session.proof(std::slice::from_ref(&first)).is_none());
+        assert!(
+            cx.update(|cx| session.test_relation(&first, &id, cx))
+                .is_none()
+        );
+    }
+
+    fn native_impact(fixture: &Fixture, cx: &mut TestAppContext) -> Task<anyhow::Result<Page>> {
+        fixture.project.update(cx, |project, cx| {
+            let path = project
+                .find_project_path(Path::new(path!("/app/src/Charges.java")), cx)
+                .expect("Java source");
+            project.java_refactoring_impact(path, Position::new(2, 20), cx)
+        })
+    }
+
+    #[gpui::test]
+    async fn impact_native_preview_keeps_privacy_without_enabling_agent(cx: &mut TestAppContext) {
+        use gpui::UpdateGlobal as _;
+        let fixture = fixture(cx).await;
+        impact_server(&fixture.server, false);
+        let session = ContextSession::new(&fixture.project);
+        let agent_query = Query {
+            operation: Operation::RefactoringImpact,
+            ..charge_query()
+        };
+        let before = cx
+            .update(|cx| session.query(agent_query.clone(), cx))
+            .await
+            .expect("agent impact");
+        let relation = cx
+            .update(|cx| {
+                session.test_relation(&before, &before.records.first().expect("candidate").id, cx)
+            })
+            .expect("relation");
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.disable_ai = Some(true.into())
+                });
+            })
+        });
+        assert!(!cx.update(|cx| session.current(&before, cx)));
+        assert!(
+            !fixture
+                .project
+                .read_with(cx, |project, cx| relation.is_current(project, cx))
+        );
+        assert!(
+            cx.update(|cx| session.query(agent_query, cx))
+                .await
+                .is_err()
+        );
+        let page = native_impact(&fixture, cx)
+            .await
+            .expect("local native analysis");
+        assert_eq!(page.records.len(), 2, "{page:?}");
+        assert_eq!(page.total, page.records.len());
+        assert!(page.next_cursor.is_none() && !page.complete);
+        assert!(page.reasons.contains("java_generated_source_withheld"));
+        assert!(page.reasons.contains("jdt_location_withheld"));
+        assert!(page.records.iter().all(|row| row.kind == "related_test" && row.site.path == "app/spec/OrderTest.java"));
+        assert!(session.proof(&[page]).is_none());
+        let (store, trust) = fixture.project.read_with(cx, |project, cx| {
+            (
+                project.worktree_store(),
+                TrustedWorktrees::try_get_global(cx).expect("trust"),
+            )
+        });
+        trust.update(cx, |trust, cx| {
+            trust.restrict(
+                store.downgrade(),
+                [PathTrust::Worktree(relation.source.worktree_id)]
+                    .into_iter()
+                    .collect(),
+                cx,
+            )
+        });
+        assert!(native_impact(&fixture, cx).await.is_err());
+    }
+
+    #[gpui::test]
+    async fn impact_native_preview_includes_every_candidate_beyond_agent_page_size(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = fixture(cx).await;
+        impact_server(&fixture.server, false);
+        let fs = fixture
+            .project
+            .read_with(cx, |project, _| project.fs().as_fake());
+        let path = Path::new(path!("/app/spec/BatchTest.java"));
+        let uri = lsp::Uri::from_file_path(path).expect("test URI");
+        let mut source = String::from("package shop;\nclass BatchTest {\n");
+        let mut callers = Vec::new();
+        for index in 0..55 {
+            let name = format!("case{index}");
+            let text = format!("  void {name}() {{ Charges.total(1); }}");
+            let line = 3 + index * 2;
+            let call = text.find("total").expect("invocation") as u32;
+            callers.push(json!({
+                "from": {
+                    "uri":uri, "name":format!("{name}()"), "kind":6,
+                    "range":Range::new(Position::new(line - 1, 2), Position::new(line, text.len() as u32)),
+                    "selectionRange":span(line, 7, 7 + name.len() as u32)
+                },
+                "fromRanges":[span(line,call,call + 5)]
+            }));
+            source.push_str(&format!("  @Test\n{text}\n"));
+        }
+        source.push_str("}\n");
+        fs.insert_file(path, source.into_bytes()).await;
+        cx.run_until_parked();
+        fixture
+            .server
+            .set_request_handler::<Wire<request::CallHierarchyIncomingCalls>, _, _>(
+                move |params, _| {
+                    let results = (params["item"] == method("src/Charges.java", 2, "total"))
+                        .then(|| callers.clone());
+                    async move { Ok(results) }
+                },
+            );
+        let native = native_impact(&fixture, cx).await.expect("all candidates");
+        assert_eq!(native.total, 55, "{:?}", native.reasons);
+        assert!(native.next_cursor.is_none());
+        assert_eq!(native.records.len(), 55);
+        let first = native.records.first().expect("first candidate");
+        assert_eq!(first.name, "case0");
+        assert!(first.matches_test_line(3));
+        assert!(first.matches_test_line(4));
+        assert!(!first.matches_test_line(2));
+        assert!(!first.matches_test_line(5));
+        let limited = page(&fixture.project, charge_query(), cx).await;
+        assert_eq!(limited.records.len(), 20);
+        assert!(limited.next_cursor.is_some());
+    }
+
+    #[gpui::test]
+    async fn impact_run_rechecks_selector_discovery_line_and_original_revision(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::debugger::java::{TestScope, TestSpec, TestState};
+        let fixture = fixture(cx).await;
+        impact_server(&fixture.server, false);
+        let session = ContextSession::new(&fixture.project);
+        let page = cx
+            .update(|cx| session.query(charge_query(), cx))
+            .await
+            .expect("impact");
+        let candidate = page.records.first().expect("direct test");
+        let relation = cx
+            .update(|cx| session.test_relation(&page, &candidate.id, cx))
+            .expect("relation");
+        let tree = relation.source.worktree_id;
+        let path = Path::new(path!("/app/spec/OrderTest.java"));
+        assert!(relation.matches_location(tree, path, 3));
+        assert!(!relation.matches_location(tree, path, 4));
+        assert!(!relation.matches_location(
+            tree,
+            Path::new(path!("/app/generated/OrderTest.java")),
+            3
+        ));
+        fixture.server.set_request_handler::<request::ExecuteCommand, _, _>(|params, _| async move {
+            let test = lsp::Uri::from_file_path(path!("/app/spec/OrderTest.java")).expect("test URI");
+            let result = match params.command.as_str() {
+                "vscode.java.resolveMainClass" => json!([]),
+                "vscode.java.test.findJavaProjects" => json!([{
+                    "projectName":"app", "fullName":"app", "testLevel":3, "testKind":0,
+                    "uri":lsp::Uri::from_file_path(path!("/app")).expect("app URI"), "jdtHandler":"=app"
+                }]),
+                "vscode.java.test.findTestPackagesAndTypes" | "vscode.java.test.findTestTypesAndMethods" => json!([{
+                    "projectName":"app", "fullName":"shop.OrderTest", "testLevel":5, "testKind":0,
+                    "uri":test, "range":span(1,6,15), "children":[{
+                        "projectName":"app", "fullName":"shop.OrderTest#direct", "testLevel":6, "testKind":0,
+                        "uri":test, "range":span(3,13,19)
+                    }]
+                }]),
+                "java.project.getClasspaths" => anyhow::bail!("ordinary debug reached classpath lookup"),
+                other => panic!("unexpected launch command {other}"),
+            };
+            Ok(Some(result))
+        });
+        let catalog = fixture
+            .project
+            .update(cx, |project, cx| {
+                project.lsp_store().update(cx, |store, _| {
+                    store.java_debug_tools_initialized(relation.version.server)
+                });
+                project.java_catalog(tree, cx)
+            })
+            .await
+            .expect("catalog");
+        assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+        let run = |name: &str, cx: &mut TestAppContext| {
+            let spec = TestSpec {
+                scope: TestScope::Method,
+                names: vec![format!("shop.OrderTest#{name}")],
+                integration: false,
+            };
+            cx.update(|cx| {
+                catalog.run_with_relation(
+                    "app".into(),
+                    spec,
+                    name.into(),
+                    Some(relation.clone()),
+                    cx,
+                )
+            })
+        };
+        let wrong_selection = run("indirect", cx).await.expect_err("different selector");
+        assert!(
+            wrong_selection
+                .to_string()
+                .contains("related test has changed")
+        );
+        let wrong_line = run("direct", cx).await.expect_err("wrong declaration");
+        assert!(
+            wrong_line.to_string().contains("did not discover"),
+            "{wrong_line}"
+        );
+        let debug = |method: &str, reviewed: bool, cx: &mut TestAppContext| {
+            let project = fixture.project.clone();
+            let relation = reviewed.then(|| relation.clone());
+            let mut binary = dap::adapters::DebugAdapterBinary {
+                command: None,
+                arguments: Vec::new(),
+                envs: Default::default(),
+                cwd: None,
+                connection: None,
+                request_args: dap::StartDebuggingRequestArguments {
+                    request: dap::StartDebuggingRequestArgumentsRequest::Launch,
+                    configuration: json!({
+                        "request":"launch", "projectName":"app",
+                        "test":{"scope":"method","names":[format!("shop.OrderTest#{method}")]}
+                    }),
+                },
+            };
+            cx.update(|cx| {
+                cx.spawn(async move |cx| {
+                    crate::debugger::java::prepare(
+                        project,
+                        tree,
+                        "OrderTest".into(),
+                        &mut binary,
+                        relation,
+                        cx,
+                    )
+                    .await
+                    .map(drop)
+                })
+            })
+        };
+        let mismatch = debug("indirect", true, cx)
+            .await
+            .expect_err("another method");
+        assert!(
+            mismatch.to_string().contains("related test has changed"),
+            "{mismatch}"
+        );
+        let mismatch = debug("direct", true, cx)
+            .await
+            .expect_err("wrong debug declaration");
+        assert!(
+            mismatch.to_string().contains("did not discover"),
+            "{mismatch}"
+        );
+        drop(debug("direct", true, cx));
+        let plain = debug("direct", false, cx)
+            .await
+            .expect_err("unreviewed control");
+        assert!(plain.to_string().contains("getClasspaths"), "{plain}");
+        let (store, worktree) = fixture.project.read_with(cx, |project, cx| {
+            (
+                project.dap_store(),
+                project.worktree_for_id(tree, cx).expect("worktree"),
+            )
+        });
+        let foreign = store.update(cx, |store, cx| {
+            store.new_session(
+                None,
+                dap::FakeAdapter::ADAPTER_NAME.into(),
+                Default::default(),
+                None,
+                Default::default(),
+                cx,
+            )
+        });
+        let boot = |cx: &mut TestAppContext| {
+            store.update(cx, |store, cx| {
+                store.boot_session_with_review(
+                    foreign.clone(),
+                    dap::adapters::DebugTaskDefinition {
+                        adapter: dap::JAVA_JDT.into(),
+                        label: "OrderTest".into(),
+                        config: json!({"request":"launch", "projectName":"app",
+                            "test":{"scope":"method","names":["shop.OrderTest#direct"]}}),
+                        tcp_connection: None,
+                    },
+                    worktree.clone(),
+                    Some(relation.clone()),
+                    |_| true,
+                    cx,
+                )
+            })
+        };
+        let mismatch = boot(cx).await.expect_err("another session adapter");
+        assert!(
+            mismatch.to_string().contains("related test has changed"),
+            "{mismatch}"
+        );
+        foreign.update(cx, |session, cx| session.shutdown(cx)).await;
+        let stopped = boot(cx).await.expect_err("stopped session");
+        assert!(
+            stopped.to_string().contains("Debug session stopped"),
+            "{stopped}"
+        );
+        fixture.buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "\n")], None, cx);
+            assert!(buffer.undo(cx).is_some());
+        });
+        let stale = run("direct", cx).await.expect_err("stale relation");
+        assert!(stale.to_string().contains("related test has changed"));
+        let stale = debug("direct", true, cx)
+            .await
+            .expect_err("stale debug relation");
+        assert!(
+            stale.to_string().contains("related test has changed"),
+            "{stale}"
+        );
+        assert!(fixture.project.read_with(cx, |project, _| matches!(
+            project.java_tests(),
+            TestState::Idle
+        )));
+    }
+
+    #[gpui::test]
+    async fn impact_trust_round_trip_invalidates_discovery_evidence(cx: &mut TestAppContext) {
+        let fixture = fixture(cx).await;
+        impact_server(&fixture.server, false);
+        let session = ContextSession::new(&fixture.project);
+        let page = cx
+            .update(|cx| session.query(charge_query(), cx))
+            .await
+            .expect("impact");
+        let proof = session.proof(std::slice::from_ref(&page)).expect("proof");
+        let record = page.records.first().expect("candidate");
+        let relation = cx
+            .update(|cx| session.test_relation(&page, &record.id, cx))
+            .expect("relation");
+        let (store, trust) = fixture.project.read_with(cx, |project, cx| {
+            (
+                project.worktree_store(),
+                TrustedWorktrees::try_get_global(cx).expect("trust"),
+            )
+        });
+        let tree = relation.source.worktree_id;
+        let pending = native_impact(&fixture, cx);
+        trust.update(cx, |trust, cx| {
+            trust.restrict(
+                store.downgrade(),
+                [PathTrust::Worktree(tree)].into_iter().collect(),
+                cx,
+            );
+            trust.trust(
+                &store,
+                [PathTrust::Worktree(tree)].into_iter().collect(),
+                cx,
+            );
+        });
+        assert!(!cx.update(|cx| session.current(&page, cx)));
+        assert!(!cx.update(|cx| proof.current(cx)));
+        assert!(
+            !fixture
+                .project
+                .read_with(cx, |project, cx| relation.is_current(project, cx))
+        );
+        assert!(pending.await.is_err());
+    }
+
+    #[gpui::test]
+    async fn impact_maven_requires_the_original_inputs_after_preparing_the_launcher(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::maven::test_run::validate_related_launch;
+        use fs::Fs as _;
+        let fixture = fixture(cx).await;
+        let fs = fixture
+            .project
+            .read_with(cx, |project, _| project.fs().as_fake());
+        let git = Path::new(path!("/app/.git"));
+        fs.create_dir(git).await.expect("repository");
+        fs.insert_file(git.join("HEAD"), b"ref: refs/heads/main\n".to_vec())
+            .await;
+        fs.set_branch_name(git, Some("main"));
+        fs.set_head_for_repo(git, &[], "first");
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        fixture
+            .project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        impact_server(&fixture.server, false);
+        let session = ContextSession::new(&fixture.project);
+        let page = cx
+            .update(|cx| session.query(charge_query(), cx))
+            .await
+            .expect("impact");
+        let row = page.records.first().expect("candidate");
+        let relation = cx
+            .update(|cx| session.test_relation(&page, &row.id, cx))
+            .expect("relation");
+        let validate = |active, cx: &mut TestAppContext| {
+            let (send, receive) = async_channel::bounded(1);
+            cx.update(|cx| {
+                validate_related_launch(
+                    fixture.project.downgrade(),
+                    relation.clone(),
+                    send,
+                    move |_| active,
+                    cx,
+                )
+            });
+            receive
+        };
+        validate(true, cx)
+            .recv()
+            .await
+            .expect("permit")
+            .expect("unchanged inputs");
+        assert!(
+            validate(false, cx).recv().await.expect("reply").is_err(),
+            "cancelled job"
+        );
+
+        fs.pause_events();
+        fs.insert_file(git.join("HEAD"), b"ref: refs/heads/feature\n".to_vec())
+            .await;
+        assert!(
+            fixture
+                .project
+                .read_with(cx, |project, cx| relation.is_current(project, cx))
+        );
+        assert!(
+            validate(true, cx).recv().await.expect("reply").is_err(),
+            "the branch changed while Maven loaded the environment"
+        );
+        fs.unpause_events_and_flush();
+    }
+
+    #[gpui::test]
+    async fn impact_maven_launch_permit_does_not_survive_an_edit_and_undo(cx: &mut TestAppContext) {
+        let fixture = fixture(cx).await;
+        impact_server(&fixture.server, false);
+        let session = ContextSession::new(&fixture.project);
+        let page = cx
+            .update(|cx| session.query(charge_query(), cx))
+            .await
+            .expect("impact");
+        let row = page.records.first().expect("candidate");
+        let relation = cx
+            .update(|cx| session.test_relation(&page, &row.id, cx))
+            .expect("relation");
+        fixture.buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "\n")], None, cx);
+            assert!(buffer.undo(cx).is_some());
+        });
+        cx.run_until_parked();
+        let (send, receive) = async_channel::bounded(1);
+        cx.update(|cx| {
+            crate::maven::test_run::validate_related_launch(
+                fixture.project.downgrade(),
+                relation,
+                send,
+                |_| true,
+                cx,
+            )
+        });
+        assert!(receive.recv().await.expect("reply").is_err());
+    }
+
+    #[gpui::test]
+    async fn impact_branch_round_trip_invalidates_proof_and_relation(cx: &mut TestAppContext) {
+        use fs::Fs as _;
+        let fixture = fixture(cx).await;
+        impact_server(&fixture.server, false);
+        let fs = fixture
+            .project
+            .read_with(cx, |project, _| project.fs().as_fake());
+        let git = Path::new(path!("/app/.git"));
+        fs.create_dir(git).await.expect("local repository");
+        let mut original: Option<(
+            Page,
+            crate::java_context::Proof,
+            crate::java_context::TestRelation,
+        )> = None;
+        let session = ContextSession::new(&fixture.project);
+        for branch in ["main", "feature", "main"] {
+            fs.set_branch_name(git, Some(branch));
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_secs(1));
+            fixture
+                .project
+                .update(cx, |project, cx| project.git_scans_complete(cx))
+                .await;
+            cx.run_until_parked();
+            fixture.project.read_with(cx, |project, cx| {
+                let repository = project
+                    .repositories(cx)
+                    .values()
+                    .next()
+                    .expect("repository")
+                    .read(cx);
+                assert_eq!(
+                    repository.branch.as_ref().map(|current| current.name()),
+                    Some(branch)
+                );
+            });
+            let current = cx
+                .update(|cx| session.query(charge_query(), cx))
+                .await
+                .expect("impact");
+            if let Some((page, proof, relation)) = &original {
+                assert_ne!(current.revision, page.revision);
+                let delta = Query {
+                    since: Some(page.revision.clone()),
+                    ..charge_query()
+                };
+                assert!(cx.update(|cx| session.query(delta, cx)).await.is_err());
+                assert!(!cx.update(|cx| session.current(page, cx)));
+                assert!(!cx.update(|cx| proof.current(cx)));
+                assert!(
+                    !fixture
+                        .project
+                        .read_with(cx, |project, cx| relation.is_current(project, cx))
+                );
+            } else {
+                let proof = session
+                    .proof(std::slice::from_ref(&current))
+                    .expect("proof");
+                let row = current.records.first().expect("candidate");
+                let relation = cx
+                    .update(|cx| session.test_relation(&current, &row.id, cx))
+                    .expect("relation");
+                original = Some((current, proof, relation));
+            }
+        }
     }
 
     #[gpui::test]

@@ -2,6 +2,7 @@ mod actions;
 mod disk;
 mod impact;
 mod plan;
+mod review;
 mod transaction;
 
 use crate::{
@@ -12,12 +13,14 @@ use crate::{
     lsp_command::{GetCodeActions, LspCommand as _},
     project_settings::ProjectSettings,
 };
-pub use actions::{Candidate, Form, handles};
+pub use actions::{Candidate, Form, SignatureDraft, SignatureField, SignatureParameter, handles};
 use anyhow::{Context as _, Result, ensure};
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Task, WeakEntity};
 use language::Buffer;
 use lsp::{LanguageServer, LanguageServerId};
 use plan::{Change, Input, Plan};
+use review::PreviewSource;
+pub use review::{RelatedTest, RelatedTests};
 use serde_json::Value;
 use settings::Settings as _;
 use std::{
@@ -156,6 +159,7 @@ impl JavaOperation {
     }
 }
 
+#[derive(Clone)]
 pub enum Invocation {
     Menu,
     Operation(JavaOperation),
@@ -186,6 +190,7 @@ pub struct JavaPreview {
     pub files: Vec<PreviewFile>,
     pub warnings: Vec<String>,
     pub affected_modules: Vec<String>,
+    source: Option<PreviewSource>,
     analysis: impact::Revision,
     pub undo: bool,
     #[cfg(test)]
@@ -201,11 +206,32 @@ pub struct JavaPreview {
 #[derive(Default)]
 pub(crate) struct Session {
     generation: u64,
-    pub(crate) busy: bool,
+    publication: Option<Publication>,
     last: Option<Arc<transaction::History>>,
 }
 
+struct Publication {
+    tree: WorktreeId,
+    paths: collections::HashSet<Arc<RelPath>>,
+    source_changed: bool,
+}
+
 impl Session {
+    pub(crate) fn is_busy(&self) -> bool {
+        self.publication.is_some()
+    }
+
+    // The writes in this plan also advance the project's source revision.
+    // Changes outside its reserved set can add callers missing from the preview.
+    pub(crate) fn source_changed(&mut self, tree: WorktreeId, path: &RelPath) {
+        if let Some(publication) = self.publication.as_mut()
+            && publication.tree == tree
+            && !publication.paths.contains(path)
+        {
+            publication.source_changed = true;
+        }
+    }
+
     pub(crate) fn invalidate(&mut self) {
         self.generation += 1;
         self.last = None;
@@ -222,6 +248,7 @@ struct Root {
     server: Weak<LanguageServer>,
     java: Option<Arc<JavaProjectSnapshot>>,
     semantic_state: JavaSemanticState,
+    checkout: crate::RefactoringRevision,
 }
 
 impl Root {
@@ -253,6 +280,9 @@ impl Root {
                 && self.tree.read(cx).abs_path() == self.path,
             "Java refactoring needs its original trusted local worktree"
         );
+        if let Some(reason) = self.checkout.invalid_reason(project, cx) {
+            anyhow::bail!(reason);
+        }
         let server = project.lsp_store().update(cx, |store, cx| {
             store.trusted_jdt(self.server_id, self.id, cx)
         })?;
@@ -283,7 +313,9 @@ impl Root {
         let tree = self.tree.read(cx);
         ensure!(
             !settings.is_path_excluded(&relative)
-                && !settings.is_path_read_only(&relative)
+                && !relative
+                    .ancestors()
+                    .any(|path| crate::project_view::entry_is_read_only(self.id, path, cx))
                 && !settings.is_path_private(&relative)
                 && !settings.is_path_hidden(&relative)
                 && !tree.snapshot().is_path_ignored(&relative)
@@ -343,6 +375,11 @@ struct Document {
     buffer: Entity<Buffer>,
     version: clock::Global,
     lsp_version: Option<i32>,
+    entry: Option<worktree::ProjectEntryId>,
+    saved_mtime: Option<fs::MTime>,
+    line_ending: text::LineEnding,
+    encoding: &'static encoding_rs::Encoding,
+    has_bom: bool,
 }
 
 impl Document {
@@ -359,10 +396,24 @@ impl Document {
             .read(cx)
             .current_document_version(document, server);
         Self {
+            entry: worktree::File::from_dyn(document.file()).and_then(|file| file.entry_id),
+            saved_mtime: document.saved_mtime(),
+            line_ending: document.line_ending(),
+            encoding: document.encoding(),
+            has_bom: document.has_bom(),
             buffer,
             version,
             lsp_version,
         }
+    }
+
+    fn unchanged(&self, buffer: &Buffer) -> bool {
+        buffer.version() == self.version
+            && buffer.saved_mtime() == self.saved_mtime
+            && buffer.line_ending() == self.line_ending
+            && buffer.encoding() == self.encoding
+            && buffer.has_bom() == self.has_bom
+            && worktree::File::from_dyn(buffer.file()).and_then(|file| file.entry_id) == self.entry
     }
 
     fn check(&self, project: &Project, server: LanguageServerId, cx: &App) -> Result<()> {
@@ -371,7 +422,7 @@ impl Document {
             !buffer.read_only()
                 && !buffer.has_conflict()
                 && !buffer.is_dirty()
-                && buffer.version() == self.version
+                && self.unchanged(buffer)
                 && buffer.file().is_some_and(|file| file.disk_state().exists())
                 && self.lsp_version.is_none_or(|version| project
                     .lsp_store()
@@ -387,6 +438,8 @@ impl Document {
 pub struct JavaRequest {
     root: Root,
     source: Document,
+    target: PreviewSource,
+    analysis: impact::Revision,
     symbol: JavaSymbol,
     snapshot: worktree::Snapshot,
     started: std::time::SystemTime,
@@ -423,6 +476,7 @@ impl Project {
         let request = JavaRequest::new(self, buffer, range, server, cx);
         cx.spawn(async move |_, cx| {
             let mut request = request?;
+            request.target.invocation = invocation.clone();
             if let Invocation::Operation(operation) = invocation {
                 request.params.context.only = Some(
                     operation
@@ -579,7 +633,7 @@ impl JavaRequest {
         cx: &mut Context<Project>,
     ) -> Result<Self> {
         ensure!(
-            !project.java_refactoring.busy,
+            !project.java_refactoring.is_busy(),
             "A Java refactoring is already running"
         );
         let symbol = project.java_symbol(buffer.clone(), range.start, cx)?;
@@ -614,6 +668,9 @@ impl JavaRequest {
             project: cx.weak_entity(),
             path: tree.read(cx).abs_path(),
             id: symbol.worktree_id(),
+            checkout: project
+                .refactoring_revision(symbol.worktree_id(), cx)
+                .context("Java refactoring needs its original trusted local worktree")?,
             tree: tree.clone(),
             server_id: symbol.server_id(),
             server: Arc::downgrade(&server),
@@ -630,7 +687,7 @@ impl JavaRequest {
         );
         let document = buffer.read(cx);
         let params = GetCodeActions {
-            range,
+            range: range.clone(),
             kinds: None,
             jdt_tags: project.lsp_store().read(cx).jdt_code_action_tags(document),
         }
@@ -649,7 +706,19 @@ impl JavaRequest {
                 })
             })
             .collect();
+        let target = PreviewSource {
+            location: ProjectPath {
+                worktree_id: root.id,
+                path: root.relative(project, &path, cx)?,
+            },
+            document: source.clone(),
+            range,
+            position: params.range.start,
+            invocation: Invocation::Menu,
+        };
         Ok(Self {
+            target,
+            analysis: impact::Revision::capture(project, root.id),
             root,
             symbol,
             source,
@@ -668,9 +737,13 @@ impl JavaRequest {
     fn current(&self, cx: &mut AsyncApp) -> Result<Arc<LanguageServer>> {
         self.root.project.update(cx, |project, cx| {
             ensure!(
-                !project.java_refactoring.busy
+                !project.java_refactoring.is_busy()
                     && project.java_refactoring.generation == self.generation,
                 "Java refactoring has been superseded"
+            );
+            ensure!(
+                self.analysis == impact::Revision::capture(project, self.root.id),
+                "Java project changed. Request another preview"
             );
             self.source.check(project, self.root.server_id, cx)?;
             self.symbol.current_server(project, cx)?;
@@ -690,6 +763,10 @@ impl JavaRequest {
     async fn resolve(mut self, candidate: Candidate, cx: &mut AsyncApp) -> Result<Step> {
         let server = self.current(cx)?;
         self.title = candidate.title.clone();
+        self.target.invocation = Invocation::Action {
+            kind: candidate.kind.clone(),
+            title: candidate.title.clone(),
+        };
         let resolution = actions::resolve(&server, &self.params, &candidate, self.timeout).await?;
         self.current(cx)?;
         match resolution {
@@ -717,7 +794,11 @@ impl JavaRequest {
                 request.timeout,
             )
             .await?;
-            request.preview(request.title.clone(), edit, cx).await
+            let title = form
+                .signature()
+                .map(SignatureDraft::preview)
+                .unwrap_or_else(|| request.title.clone());
+            request.preview(title, edit, cx).await
         })
     }
 }
@@ -846,6 +927,7 @@ impl JavaRequest {
             cx,
         )
         .await?;
+        preview.source = Some(self.target.clone());
         preview.documents = documents;
         preview
             .documents
@@ -935,6 +1017,7 @@ impl JavaPreview {
             files,
             warnings,
             affected_modules,
+            source: None,
             analysis,
             undo,
             root,

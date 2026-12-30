@@ -128,7 +128,7 @@ impl Evidence {
         let related = match project.java_tests() {
             TestState::Finished(result)
                 if result.tree == path.worktree_id
-                    && result.is_current(project)
+                    && result.is_current(project, cx)
                     && result.report.outcome() == TestOutcome::Passed =>
             {
                 project.java_verified_test_lines(&path, cx).map(|ranges| {

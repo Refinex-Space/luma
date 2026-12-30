@@ -28,6 +28,7 @@ use language::Buffer;
 use project::debugger::session::{
     Session, SessionQuirks, SessionState, SessionStateEvent, ThreadId,
 };
+use project::java_context::TestRelation;
 use project::{DebugScenarioContext, Fs, ProjectPath, TaskSourceKind, WorktreeId};
 use project::{Project, debugger::session::ThreadStatus};
 use rpc::proto::{self};
@@ -60,6 +61,7 @@ pub(crate) struct DebugLaunch {
     pub(crate) tree: WorktreeId,
     source: TaskSourceSnapshot,
     selection: Option<(TaskSelection, TaskSourceKind)>,
+    test_relation: Option<TestRelation>,
     uses_editor: bool,
 }
 
@@ -99,6 +101,10 @@ impl DebugLaunch {
                     .is_some_and(|multi| multi.read(cx).workspace() == &owner)
             })
             && self.source.current(project, Some(self.tree), cx)
+            && self
+                .test_relation
+                .as_ref()
+                .is_none_or(|relation| relation.is_current(project, cx))
             && self.selection.as_ref().is_none_or(|(selection, kind)| {
                 selection.current(
                     workspace,
@@ -252,6 +258,7 @@ pub struct DebugPanel {
     toolbar_focus: FocusHandle,
     context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     debug_scenario_scheduled_last: bool,
+    last_reviewed_test: Option<(DebugScenario, WorktreeId, TestRelation)>,
     pub(crate) sessions_with_children:
         IndexMap<Entity<DebugSession>, Vec<WeakEntity<DebugSession>>>,
     pub(crate) thread_picker_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -309,6 +316,7 @@ impl DebugPanel {
                 is_zoomed: false,
                 _subscriptions: [focus_subscription, breakpoint_subscription],
                 debug_scenario_scheduled_last: true,
+                last_reviewed_test: None,
             }
         })
     }
@@ -410,6 +418,46 @@ impl DebugPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_session_with_review(scenario, context, selection, None, window, cx);
+    }
+
+    pub(crate) fn start_reviewed_java_test(
+        &mut self,
+        scenario: DebugScenario,
+        tree: WorktreeId,
+        relation: TestRelation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_session_with_review(
+            scenario,
+            DebugScenarioContext {
+                worktree_id: Some(tree),
+                ..Default::default()
+            },
+            None,
+            Some(relation),
+            window,
+            cx,
+        );
+    }
+
+    fn start_session_with_review(
+        &mut self,
+        scenario: DebugScenario,
+        context: DebugScenarioContext,
+        selection: Option<(TaskSelection, TaskSourceKind)>,
+        test_relation: Option<TestRelation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if test_relation.as_ref().is_some_and(|relation| {
+            scenario.adapter.as_ref() != dap::JAVA_JDT
+                || !relation.is_current(self.project.read(cx), cx)
+        }) {
+            Self::target_changed(window, cx);
+            return;
+        }
         if selection
             .as_ref()
             .is_some_and(|(_, source)| !source.is_supported())
@@ -462,6 +510,7 @@ impl DebugPanel {
             uses_editor: active_buffer.is_some()
                 || matches!(&selection, Some((_, TaskSourceKind::UserInput))),
             selection,
+            test_relation,
         };
         if scenario.adapter.as_ref() == dap::JAVA_JDT {
             let validated =
@@ -577,6 +626,8 @@ impl DebugPanel {
             let project = self.project.downgrade();
             async move |this, cx| {
                 let build_launch = launch.clone();
+                let test_relation = launch.test_relation.clone();
+                let tree = launch.tree;
                 let source = launch.source.clone();
                 let history_source = launch
                     .selection
@@ -619,12 +670,24 @@ impl DebugPanel {
                     .await?;
                 dap_store
                     .update(cx, |dap_store, cx| {
-                        dap_store.boot_session_checked(session, definition, worktree, current, cx)
+                        dap_store.boot_session_with_review(
+                            session,
+                            definition,
+                            worktree,
+                            test_relation.clone(),
+                            current,
+                            cx,
+                        )
                     })
                     .await?;
                 // A pending or failed launch must not replace the last runnable configuration.
                 this.update(cx, |panel, cx| {
-                    if !source.current(panel.project.read(cx), worktree_id, cx) {
+                    let project = panel.project.read(cx);
+                    if !source.current(project, worktree_id, cx)
+                        || test_relation
+                            .as_ref()
+                            .is_some_and(|relation| !relation.is_current(project, cx))
+                    {
                         return;
                     }
                     if scenario.build.is_some() || scenario.adapter.as_ref() == dap::JAVA_JDT {
@@ -635,6 +698,13 @@ impl DebugPanel {
                         });
                     }
                     panel.debug_scenario_scheduled_last = true;
+                    // A reviewed method has a live project binding that a
+                    // saved or shared debug configuration cannot represent.
+                    panel.last_reviewed_test =
+                        test_relation.map(|relation| (scenario.clone(), tree, relation));
+                    if panel.last_reviewed_test.is_some() {
+                        return;
+                    }
                     if let Some(inventory) = panel
                         .project
                         .read(cx)
@@ -690,6 +760,10 @@ impl DebugPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((scenario, tree, relation)) = self.last_reviewed_test.clone() {
+            self.start_reviewed_java_test(scenario, tree, relation, window, cx);
+            return;
+        }
         let task_store = workspace.project().read(cx).task_store().clone();
         let Some(task_inventory) = task_store.read(cx).task_inventory() else {
             return;
@@ -860,6 +934,14 @@ impl DebugPanel {
             let Some(scenario) = curr_session.read(cx).java_scenario().cloned() else {
                 return;
             };
+            let test_relation = curr_session.read(cx).java_test_relation().cloned();
+            if test_relation
+                .as_ref()
+                .is_some_and(|relation| !relation.is_current(self.project.read(cx), cx))
+            {
+                Self::target_changed(window, cx);
+                return;
+            }
             let tree = worktree.read(cx).id();
             let context = curr_session.read(cx).task_context().clone();
             let id = curr_session.read(cx).session_id();
@@ -876,7 +958,11 @@ impl DebugPanel {
                     return Ok(());
                 }
                 panel.update_in(cx, |panel, window, cx| {
-                    panel.start_session(scenario, context, None, Some(tree), window, cx)
+                    if let Some(relation) = test_relation {
+                        panel.start_reviewed_java_test(scenario, tree, relation, window, cx);
+                    } else {
+                        panel.start_session(scenario, context, None, Some(tree), window, cx);
+                    }
                 })?;
                 anyhow::Ok(())
             })

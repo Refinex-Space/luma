@@ -1227,6 +1227,72 @@ async fn generic_jdt_quickfix_cannot_smuggle_a_resource_rename(cx: &mut TestAppC
 }
 
 #[gpui::test]
+async fn rollback_cannot_unlink_an_atomic_save_while_checking_the_published_file(
+    cx: &mut TestAppContext,
+) {
+    let fixture = fixture(cx).await;
+    let original = fixture.preview(rename(), cx).await.expect("preview");
+    let (index, change) = original
+        .changes
+        .iter()
+        .enumerate()
+        .find(|(_, change)| change.old_path != change.new_path)
+        .expect("rename");
+    let fs = fixture.fs.clone();
+    let mut journal = disk::Journal::new(fs.clone(), original.root.path.clone());
+    let identity = journal
+        .write(index, change, original.before[index].as_ref(), None)
+        .await
+        .expect("publish")
+        .expect("published file");
+    let target = change.new_path.as_ref().expect("target");
+    let staged = target.with_file_name(".editor-save");
+    fs.insert_file(&staged, change.after.as_bytes().to_vec())
+        .await;
+    let saved = fs
+        .metadata(&staged)
+        .await
+        .expect("metadata")
+        .expect("staged file");
+    assert_ne!(identity.inode, saved.inode);
+    fs.before_load_bytes(
+        target,
+        Box::pin({
+            let fs = fs.clone();
+            let target = target.clone();
+            async move {
+                fs.rename(
+                    &staged,
+                    &target,
+                    fs::RenameOptions {
+                        overwrite: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("another editor saved the same text");
+            }
+        }),
+    );
+    let result = journal.rollback(&original.changes, &original.before).await;
+    assert_eq!(
+        fs.metadata(target)
+            .await
+            .expect("destination")
+            .map(|file| file.inode),
+        Some(saved.inode),
+        "rollback removed a file published by another editor"
+    );
+    assert!(result.is_err(), "a retained external edit must be reported");
+    assert_eq!(
+        fs.load(change.old_path.as_ref().expect("source"))
+            .await
+            .expect("restored"),
+        A
+    );
+}
+
+#[gpui::test]
 async fn rollback_preserves_concurrent_writers_and_the_last_recoverable_copy(
     cx: &mut TestAppContext,
 ) {
@@ -1295,5 +1361,167 @@ async fn explicit_close_of_the_preview_consumer_does_not_interrupt_publication(
             .update(cx, |project, cx| project.java_undo_preview(cx))
             .await
             .is_ok()
+    );
+}
+
+async fn switch_branch(fixture: &Fixture, name: &str, cx: &mut TestAppContext) {
+    let dot_git = Path::new(path!("/app/.git"));
+    if !fixture.fs.is_dir(dot_git).await {
+        fixture
+            .fs
+            .create_dir(dot_git)
+            .await
+            .expect("test repository");
+    }
+    fixture
+        .fs
+        .insert_file(
+            dot_git.join("HEAD"),
+            format!("ref: refs/heads/{name}\n").into_bytes(),
+        )
+        .await;
+    fixture.fs.set_branch_name(dot_git, Some(name));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    fixture
+        .project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.run_until_parked();
+    fixture.project.read_with(cx, |project, cx| {
+        let repository = project
+            .repositories(cx)
+            .values()
+            .next()
+            .expect("test repository")
+            .read(cx);
+        assert_eq!(
+            repository.branch.as_ref().map(|branch| branch.name()),
+            Some(name)
+        );
+    });
+}
+
+#[gpui::test]
+async fn java_preview_does_not_follow_or_revive_across_branch_changes(cx: &mut TestAppContext) {
+    let fixture = fixture(cx).await;
+    switch_branch(&fixture, "main", cx).await;
+    let first = fixture.preview(rename(), cx).await.expect("main preview");
+    switch_branch(&fixture, "review", cx).await;
+    assert!(fixture.apply(first.clone(), cx).await.is_err());
+    fixture.assert_original(cx).await;
+    switch_branch(&fixture, "main", cx).await;
+    assert!(fixture.apply(first, cx).await.is_err());
+    fixture.assert_original(cx).await;
+    let refreshed = fixture.preview(rename(), cx).await.expect("fresh preview");
+    fixture
+        .apply(refreshed, cx)
+        .await
+        .expect("apply fresh preview");
+    switch_branch(&fixture, "review", cx).await;
+    assert!(
+        fixture
+            .project
+            .update(cx, |project, cx| project.java_undo_preview(cx))
+            .await
+            .is_err()
+    );
+    assert!(
+        fixture
+            .fs
+            .is_file(Path::new(path!("/app/lib/Renamed.java")))
+            .await
+    );
+}
+
+#[gpui::test]
+async fn java_request_rejects_new_source_generation_after_edit_undo(cx: &mut TestAppContext) {
+    let fixture = fixture(cx).await;
+    let consumer = fixture
+        .project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/app/client/Client.java"), cx)
+        })
+        .await
+        .expect("consumer");
+    let request = fixture
+        .project
+        .update(cx, |project, cx| {
+            let anchor = fixture.buffer.read(cx).anchor_after(6);
+            JavaRequest::new(project, fixture.buffer.clone(), anchor..anchor, None, cx)
+        })
+        .expect("initial request");
+    consumer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "\n")], None, cx);
+        buffer.finalize_last_transaction();
+        assert!(buffer.undo(cx).is_some());
+        assert!(!buffer.is_dirty());
+    });
+    cx.run_until_parked();
+    assert!(request.current(&mut cx.to_async()).is_err());
+    fixture.assert_original(cx).await;
+}
+
+#[gpui::test]
+async fn java_refactoring_rolls_back_when_another_source_changes_during_publication(
+    cx: &mut TestAppContext,
+) {
+    use futures::{channel::oneshot, future};
+    let fixture = fixture(cx).await;
+    let path = Path::new(path!("/app/client/Other.java"));
+    fixture
+        .fs
+        .insert_file(path, b"class Other {}\n".to_vec())
+        .await;
+    let peer = fixture
+        .project
+        .update(cx, |project, cx| project.open_local_buffer(path, cx))
+        .await
+        .expect("another source");
+    cx.run_until_parked();
+    let preview = fixture.preview(rename(), cx).await.expect("preview");
+    let (paused, waiting) = oneshot::channel();
+    let (allow, resume) = oneshot::channel();
+    let destination = Path::new(path!("/app/lib/Renamed.java"));
+    fixture.fs.before_load_bytes(
+        destination,
+        Box::pin(async move {
+            paused.send(()).expect("new name published");
+            resume.await.expect("resume publication");
+        }),
+    );
+    let request = fixture.project.update(cx, |project, cx| {
+        project.apply_java_refactoring(preview, cx)
+    });
+    let request = match future::select(waiting, request).await {
+        future::Either::Left((result, request)) => {
+            result.expect("observe rename");
+            request
+        }
+        future::Either::Right((result, _)) => panic!("transaction completed early: {result:?}"),
+    };
+    assert!(fixture.fs.is_file(destination).await);
+    peer.update(cx, |buffer, cx| {
+        buffer.edit([(13..13, " A reference; ")], None, cx);
+        buffer.finalize_last_transaction();
+    });
+    cx.run_until_parked();
+    allow.send(()).expect("release");
+    assert!(
+        request.await.is_err(),
+        "a new caller was added to an unplanned file"
+    );
+    cx.run_until_parked();
+    fixture.assert_original(cx).await;
+    peer.read_with(cx, |buffer, _| {
+        assert!(buffer.is_dirty());
+        assert_eq!(buffer.text(), "class Other { A reference; }\n");
+    });
+    assert!(
+        fixture
+            .project
+            .update(cx, |project, cx| project.java_undo_preview(cx))
+            .await
+            .is_err()
     );
 }

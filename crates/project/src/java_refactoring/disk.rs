@@ -1,4 +1,5 @@
 use super::Change;
+use crate::refactoring::move_exclusive;
 use anyhow::{Context as _, Result, bail, ensure};
 use fs::{Fs, MTime};
 use std::{
@@ -184,7 +185,7 @@ impl Journal {
             check(fs, &self.root, source, Some((&change.before, identity))).await?;
             let path =
                 source.with_file_name(format!(".luma-refactor-{:032x}", rand::random::<u128>()));
-            fs.rename(source, &path, Default::default()).await?;
+            move_exclusive(fs, source, &path).await?;
             backup = Some(path);
         }
         // Record each successful mutation before the next fallible filesystem
@@ -294,66 +295,94 @@ impl Journal {
         Ok(())
     }
 
+    async fn retire(&self, target: &Path, text: &str, identity: &Identity) -> Result<PathBuf> {
+        let fs = self.fs.as_ref();
+        check(fs, &self.root, target, Some((text, identity))).await?;
+        // Another editor can atomically replace the public path after check().
+        // Only remove an isolated copy whose identity was verified after the move.
+        let held = target.with_file_name(format!(".luma-rollback-{:032x}", rand::random::<u128>()));
+        move_exclusive(fs, target, &held).await?;
+        if let Err(error) = check(fs, &self.root, &held, Some((text, identity))).await {
+            move_exclusive(fs, &held, target).await.with_context(|| {
+                format!("The concurrent save was retained at {}", held.display())
+            })?;
+            return Err(error);
+        }
+        Ok(held)
+    }
+
+    async fn restore_original(
+        &self,
+        step: &Step,
+        change: &Change,
+        original: Option<&Identity>,
+    ) -> Result<()> {
+        if let (Some(path), Some(source)) = (&step.backup, &change.old_path) {
+            let original = original.context("Missing backup")?;
+            check(
+                self.fs.as_ref(),
+                &self.root,
+                path,
+                Some((&change.before, original)),
+            )
+            .await?;
+            check(self.fs.as_ref(), &self.root, source, None).await?;
+            move_exclusive(self.fs.as_ref(), path, source).await?;
+        }
+        Ok(())
+    }
+
+    async fn recover(
+        &self,
+        step: &Step,
+        change: &Change,
+        original: Option<&Identity>,
+    ) -> Result<()> {
+        if let Some(path) = &step.backup {
+            check(
+                self.fs.as_ref(),
+                &self.root,
+                path,
+                Some((&change.before, original.context("Missing backup")?)),
+            )
+            .await?;
+        }
+        let (Some(target), Some(published)) = (&change.new_path, &step.published) else {
+            return self.restore_original(step, change, original).await;
+        };
+        let held = match self.retire(target, &change.after, published).await {
+            Ok(held) => held,
+            Err(error) => {
+                if change.old_path != change.new_path {
+                    self.restore_original(step, change, original)
+                        .await
+                        .with_context(|| format!("Failed to restore the source after {error:#}"))?;
+                }
+                return Err(error);
+            }
+        };
+        let restore = async {
+            self.restore_original(step, change, original).await?;
+            check(
+                self.fs.as_ref(),
+                &self.root,
+                &held,
+                Some((&change.after, published)),
+            )
+            .await?;
+            self.fs.remove_file(&held, Default::default()).await
+        }
+        .await;
+        restore.with_context(|| format!("Retained recovery file at {}", held.display()))
+    }
+
     pub async fn rollback(&self, changes: &[Change], before: &[Option<Identity>]) -> Result<()> {
         let mut errors = Vec::new();
         for step in self.steps.iter().rev() {
             let change = changes.get(step.index).context("Missing inverse edit")?;
-            let recover = async {
-                // Never discard the published copy before validating the backup.
-                if let Some(path) = &step.backup {
-                    let original = before
-                        .get(step.index)
-                        .and_then(Option::as_ref)
-                        .context("Missing backup")?;
-                    check(
-                        self.fs.as_ref(),
-                        &self.root,
-                        path,
-                        Some((&change.before, original)),
-                    )
-                    .await?;
-                }
-                if let Some(target) = &change.new_path
-                    && let Some(identity) = &step.published
-                {
-                    if let Err(error) = check(
-                        self.fs.as_ref(),
-                        &self.root,
-                        target,
-                        Some((&change.after, identity)),
-                    )
-                    .await
-                    {
-                        if let (Some(path), Some(source)) = (&step.backup, &change.old_path)
-                            && source != target
-                        {
-                            check(self.fs.as_ref(), &self.root, source, None).await?;
-                            self.fs.rename(path, source, Default::default()).await?;
-                        }
-                        return Err(error);
-                    }
-                    self.fs.remove_file(target, Default::default()).await?;
-                }
-                if let (Some(path), Some(source)) = (&step.backup, &change.old_path) {
-                    let original = before
-                        .get(step.index)
-                        .and_then(Option::as_ref)
-                        .context("Missing backup")?;
-                    check(
-                        self.fs.as_ref(),
-                        &self.root,
-                        path,
-                        Some((&change.before, original)),
-                    )
-                    .await?;
-                    check(self.fs.as_ref(), &self.root, source, None).await?;
-                    self.fs.rename(path, source, Default::default()).await?;
-                }
-                anyhow::Ok(())
-            }
-            .await;
-            if let Err(error) = recover {
-                errors.push(format!("{error} (backup {:?})", step.backup));
+            let original = before.get(step.index).and_then(Option::as_ref);
+            if let Err(error) = self.recover(step, change, original).await {
+                errors.push(format!("{error:#} (backup {:?})", step.backup));
             }
         }
         ensure!(

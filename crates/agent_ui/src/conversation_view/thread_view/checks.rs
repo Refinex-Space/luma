@@ -381,7 +381,7 @@ impl ThreadView {
         let import = project.java_project(run.tree)?;
         if tree.read(cx).abs_path().as_ref() != root.as_path()
             || project.is_shared()
-            || !run.is_current(project)
+            || !run.is_current(project, cx)
             || import.status() != &JavaImportStatus::Ready
             || import.snapshot()?.revision != run.revision
         {

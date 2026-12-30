@@ -9,6 +9,7 @@ use remote::Interactive;
 use crate::{
     InlayHint, InlayHintLabel, ProjectEnvironment, ResolveState,
     debugger::session::SessionQuirks,
+    java_context::TestRelation,
     project_settings::{DapBinary, ProjectSettings},
     worktree_store::WorktreeStore,
 };
@@ -615,6 +616,18 @@ impl DapStore {
         current: impl Fn(&App) -> bool + 'static,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        self.boot_session_with_review(session, definition, worktree, None, current, cx)
+    }
+
+    pub fn boot_session_with_review(
+        &self,
+        session: Entity<Session>,
+        definition: DebugTaskDefinition,
+        worktree: Entity<Worktree>,
+        test_relation: Option<TestRelation>,
+        current: impl Fn(&App) -> bool + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         let dap_store = cx.weak_entity();
         let console = session.update(cx, |session, cx| session.console_output(cx));
         let session_id = session.read(cx).session_id();
@@ -623,7 +636,30 @@ impl DapStore {
             let session = session.clone();
             async move |this, cx| {
                 let validate = |store: &Self, cx: &App| {
-                    anyhow::ensure!(!session.read(cx).is_terminated(), "Debug session stopped");
+                    let target = session.read(cx);
+                    anyhow::ensure!(!target.is_terminated(), "Debug session stopped");
+                    if test_relation.is_some() || target.java_test_relation().is_some() {
+                        anyhow::ensure!(
+                            target.java_session.is_none()
+                                && matches!(target.state, session::SessionState::Booting(_)),
+                            "Java debug session already started"
+                        );
+                    }
+                    if let Some(relation) = &test_relation {
+                        anyhow::ensure!(
+                            definition.adapter.as_ref() == dap::JAVA_JDT
+                                && target.adapter().as_ref() == dap::JAVA_JDT
+                                && relation.version.tree == worktree.read(cx).id()
+                                && store
+                                    .java_project
+                                    .as_ref()
+                                    .and_then(WeakEntity::upgrade)
+                                    .is_some_and(
+                                        |project| relation.is_current(project.read(cx), cx)
+                                    ),
+                            "The related test has changed. Analyze the method again"
+                        );
+                    }
                     anyhow::ensure!(
                         store.owns_boot_target(&session, &worktree, cx) && current(cx),
                         "Task configuration or workspace access changed"
@@ -656,6 +692,7 @@ impl DapStore {
                             tree,
                             definition.label.to_string(),
                             &mut binary,
+                            test_relation.clone(),
                             cx,
                         )
                         .await?,

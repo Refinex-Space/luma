@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result, ensure};
 pub use catalog::{JavaCatalog, MainClass, TestClass, TestMethod};
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Task, WeakEntity};
 pub(super) use launch::JavaSession;
-pub(super) use launch::prepare;
+pub(crate) use launch::prepare;
 pub use launch::validate_scenario;
 pub(crate) use launch::{BootDebug, BootRuntime};
 use lsp::{LanguageServer, LanguageServerId};

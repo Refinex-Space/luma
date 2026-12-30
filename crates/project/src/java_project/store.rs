@@ -817,10 +817,17 @@ impl Project {
         changes: &UpdatedEntriesSet,
         cx: &mut Context<Self>,
     ) {
-        if changes.iter().any(|(path, _, change)| {
+        let mut source_changes = changes.iter().filter(|(path, _, change)| {
             *change != PathChange::Loaded && JavaProjects::is_source_input(path)
-        }) {
+        });
+        if let Some((path, _, _)) = source_changes.next() {
             self.java_projects.source_changed(tree);
+            if self.java_refactoring.is_busy() {
+                self.java_refactoring.source_changed(tree, path);
+                for (path, _, _) in source_changes {
+                    self.java_refactoring.source_changed(tree, path);
+                }
+            }
         }
         // Keep menu opening independent of the number of files in a non-Java worktree.
         for (path, _, change) in changes.iter() {

@@ -43,12 +43,61 @@ pub struct JavaTestResult {
 }
 
 impl JavaTestResult {
-    pub fn is_current(&self, project: &Project) -> bool {
+    pub fn failed_selection(&self) -> Option<(&TestSpec, Option<&TestRelation>)> {
+        let failed = self.failed.as_ref()?;
+        if let Some(relation) = &self.relation {
+            // A reviewed run can only repeat its original method. The generic
+            // failed selector is allowed to span several methods and classes.
+            if !failed.repeats_method(&self.spec)
+                || !relation.matches_selection(self.version, &self.module, &self.spec)
+            {
+                return None;
+            }
+            Some((&self.spec, Some(relation)))
+        } else {
+            Some((failed, None))
+        }
+    }
+
+    pub fn is_current(&self, project: &Project, cx: &App) -> bool {
         project.java_runs.generation == self.generation
             && project.java_runs.current_source_revision
                 == Some(project.java_source_revision(self.tree))
             && project.java_semantic_state(self.tree, None)
                 == JavaSemanticState::Ready(self.version)
+            && self.relation.as_ref().is_none_or(|relation| {
+                self.source_revision == relation.source_revision
+                    && self.selectors == self.spec.names
+                    && relation.matches_selection(self.version, &self.module, &self.spec)
+                    && relation.is_current(project, cx)
+            })
+    }
+}
+
+impl TestSpec {
+    fn repeats_method(&self, original: &Self) -> bool {
+        self.scope == TestScope::Failed
+            && original.scope == TestScope::Method
+            && self.names.len() == 1
+            && self.names == original.names
+            && self.integration == original.integration
+    }
+}
+
+impl TestRelation {
+    pub(super) fn matches_selection(
+        &self,
+        version: JavaSemanticVersion,
+        module: &str,
+        spec: &TestSpec,
+    ) -> bool {
+        let [selector] = spec.names.as_slice() else {
+            return false;
+        };
+        self.version == version
+            && self.module() == module
+            && spec.scope == TestScope::Method
+            && selector.split_once('#') == Some((self.class(), self.method()))
     }
 }
 
@@ -143,22 +192,18 @@ impl Project {
             return None;
         };
         let relation = result.relation.as_ref()?;
+        let selector = result.selectors.first()?;
         if !self.is_local()
             || self.is_shared()
             || self.is_read_only(cx)
-            || !result.is_current(self)
-            || result.source_revision != relation.source_revision
-            || result.version != relation.version
-            || result.module != relation.module
-            || result.selectors.as_slice() != [relation.selector.as_str()]
-            || result.spec.scope != TestScope::Method
+            || !result.is_current(self, cx)
             || &relation.source != path
             || result.report.outcome() != crate::maven::test_run::TestOutcome::Passed
             || !result
                 .report
                 .cases
                 .iter()
-                .any(|case| passed_method(case, &relation.selector))
+                .any(|case| passed_method(case, selector))
         {
             return None;
         }
@@ -232,7 +277,7 @@ impl JavaCatalog {
             .await
     }
 
-    async fn start_with_relation(
+    pub(super) async fn start_with_relation(
         &self,
         module: String,
         spec: TestSpec,
@@ -243,7 +288,18 @@ impl JavaCatalog {
     ) -> Result<Option<TestFork>> {
         let binding = &self.binding;
         binding.server(cx)?;
-        let selectors = self.selectors(&module, &spec, cx).await?;
+        if let Some(relation) = &relation {
+            ensure!(
+                relation.matches_selection(binding.version, &module, &spec)
+                    && binding
+                        .project
+                        .read_with(cx, |project, cx| relation.is_current(project, cx))?,
+                "The related test has changed. Analyze the method again"
+            );
+        }
+        let selectors = self
+            .selectors(&module, &spec, relation.as_ref(), cx)
+            .await?;
         let class = selectors
             .first()
             .and_then(|name| name.split('#').next())
@@ -277,15 +333,21 @@ impl JavaCatalog {
             java: java.clone(),
             debug_port: debug.then_some(0),
         };
+        if let Some(relation) = &relation {
+            let fs = binding.project.read_with(cx, |project, cx| {
+                ensure!(
+                    relation.is_current(project, cx),
+                    "The related test has changed. Analyze the method again"
+                );
+                anyhow::Ok(project.fs().clone())
+            })??;
+            relation.verify_checkout(fs.as_ref()).await?;
+        }
         let maven = binding.project.update(cx, |project, cx| {
             binding.check(project, cx)?;
             if let Some(relation) = &relation {
                 ensure!(
-                    spec.scope == TestScope::Method
-                        && module == relation.module
-                        && selectors.as_slice() == [relation.selector.as_str()]
-                        && binding.version == relation.version
-                        && project.java_source_revision(binding.tree) == relation.source_revision,
+                    selectors == spec.names && relation.is_current(project, cx),
                     "The related test has changed. Analyze the method again"
                 );
             }
@@ -308,7 +370,9 @@ impl JavaCatalog {
             );
             anyhow::Ok(project.maven(cx))
         })??;
-        let run = maven.update(cx, |store, cx| store.run_java_tests(request, cx))?;
+        let run = maven.update(cx, |store, cx| {
+            store.run_java_tests(request, relation.clone(), cx)
+        })?;
         let id = run.id;
         let inputs = TestInputs::for_module(&binding.snapshot, &owner.directory);
         let tree = binding.tree;
@@ -473,6 +537,27 @@ fn map_results(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn related_test_retry_requires_the_original_method_and_runner() {
+        let original = TestSpec {
+            scope: TestScope::Method,
+            names: vec!["shop.OrderTest#direct".into()],
+            integration: false,
+        };
+        let mut failed = TestSpec {
+            scope: TestScope::Failed,
+            ..original.clone()
+        };
+        assert!(failed.repeats_method(&original));
+        failed.integration = true;
+        assert!(!failed.repeats_method(&original));
+        failed.integration = false;
+        failed.names.push("shop.OrderTest#another".into());
+        assert!(!failed.repeats_method(&original));
+        failed.names = vec!["other.OrderTest#direct".into()];
+        assert!(!failed.repeats_method(&original));
+    }
+
     #[test]
     fn test_run_invalidation_uses_the_deepest_input_root() {
         let inputs = TestInputs {

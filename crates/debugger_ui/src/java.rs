@@ -12,7 +12,7 @@ use project::{
         JavaCatalog, JavaTestResult, TestClass, TestMethod, TestScope, TestSpec, TestState,
         scenario,
     },
-    java_project::JavaSemanticState,
+    java_context::TestRelation,
     maven::test_run::{TestCase, TestOutcome, TestStatus},
     trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
 };
@@ -148,11 +148,11 @@ impl Source {
 
     fn review_current(&self, project: &Project, cx: &App) -> bool {
         self.review.as_ref().is_some_and(|review| {
-            review.version.tree == self.tree
+            review
+                .relation
+                .matches_location(self.tree, &self.path, self.line)
                 && self.unchanged(cx)
-                && project.java_semantic_state(self.tree, None)
-                    == JavaSemanticState::Ready(review.version)
-                && project.java_source_revision(self.tree) == review.source_revision
+                && review.relation.is_current(project, cx)
         })
     }
 }
@@ -346,11 +346,14 @@ fn review_class(classes: &[TestClass], path: &Path, module: &str, name: &str) ->
     (class.module == module && class.path == path).then_some(index)
 }
 
-fn review_method(index: usize, methods: &[TestMethod], name: &str, current: bool) -> Option<Node> {
-    if !current {
-        return None;
-    }
-    unique_index(methods, |method| method.name == name).map(|method| Node::Method(index, method))
+fn review_method(
+    index: usize,
+    methods: &[TestMethod],
+    name: &str,
+    matches_line: impl Fn(u32) -> bool,
+) -> Option<Node> {
+    let method = unique_index(methods, |method| method.name == name)?;
+    matches_line(methods.get(method)?.line).then_some(Node::Method(index, method))
 }
 
 fn jdwp_port(input: &str) -> Option<u16> {
@@ -597,6 +600,7 @@ impl JavaWorkspace {
 
     fn clear(&mut self) {
         self.catalog = None;
+        self.reviewed = None;
         self.loading = None;
         self.pending = None;
         self.navigation = None;
@@ -636,18 +640,33 @@ impl JavaWorkspace {
     fn reset_cursor(&mut self) {
         self.cursor = 0;
         self.selected = false;
-        self.reviewed = None;
         self.scroll = UniformListScrollHandle::new();
     }
 
     fn select(&mut self, index: usize) {
-        if index >= self.data.rows.len() {
+        let Some(next) = self.data.rows.get(index) else {
             return;
+        };
+        if self.view == View::Tests && self.reviewed.is_some() {
+            // Results can temporarily hide the selected test. Re-selecting it
+            // must not turn a reviewed launch into an unrestricted selection.
+            let previous = if self.selected {
+                self.data.rows.get(self.cursor)
+            } else {
+                self.data.selections.get(&View::Tests)
+            };
+            if previous != Some(next) {
+                self.reviewed = None;
+            }
         }
         self.cursor = index;
         self.selected = true;
-        self.reviewed = None;
         self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+    }
+
+    fn test_relation(&self) -> Option<TestRelation> {
+        let source = self.reviewed.as_ref()?;
+        Some(source.review.as_ref()?.relation.clone())
     }
 
     fn rebuild(&mut self) {
@@ -852,8 +871,8 @@ impl JavaWorkspace {
             let Some(index) = review_class(
                 &catalog.classes,
                 &source.path,
-                &review.module,
-                &review.class,
+                review.relation.module(),
+                review.relation.class(),
             ) else {
                 return self.error(
                     ui::t("No tests match the selected module, scope and runner"),
@@ -939,7 +958,15 @@ impl JavaWorkspace {
                         }
                         let current = this.can_start_from_editor(&source, cx)
                             && source.review_current(this.project.read(cx), cx);
-                        let Some(target) = review_method(index, methods, &review.method, current)
+                        let Some(target) =
+                            review_method(index, methods, review.relation.method(), |line| {
+                                current
+                                    && review.relation.matches_location(
+                                        source.tree,
+                                        &source.path,
+                                        line,
+                                    )
+                            })
                             .and_then(|target| {
                                 this.data.rows.iter().position(|row| *row == target)
                             })
@@ -1080,7 +1107,7 @@ impl JavaWorkspace {
                 };
                 let label = test_label(&module, &spec);
                 if command == Command::Run {
-                    self.run_tests(module, spec, label, window, cx);
+                    self.run_tests(module, spec, label, self.test_relation(), window, cx);
                     return;
                 }
                 scenario(
@@ -1100,6 +1127,11 @@ impl JavaWorkspace {
         cx: &mut Context<Self>,
     ) {
         let Some(tree) = self.tree else { return };
+        let relation = if command == Command::Debug && self.view == View::Tests {
+            self.test_relation()
+        } else {
+            None
+        };
         let Some(panel) = self
             .workspace
             .upgrade()
@@ -1148,14 +1180,18 @@ impl JavaWorkspace {
             } else {
                 cx.update(|window, cx| {
                     panel.update(cx, |panel, cx| {
-                        panel.start_session(
-                            scenario,
-                            Default::default(),
-                            None,
-                            Some(tree),
-                            window,
-                            cx,
-                        );
+                        if let Some(relation) = relation {
+                            panel.start_reviewed_java_test(scenario, tree, relation, window, cx);
+                        } else {
+                            panel.start_session(
+                                scenario,
+                                Default::default(),
+                                None,
+                                Some(tree),
+                                window,
+                                cx,
+                            );
+                        }
                     });
                 })
             };
@@ -1177,6 +1213,7 @@ impl JavaWorkspace {
         module: String,
         spec: TestSpec,
         label: String,
+        relation: Option<TestRelation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1184,11 +1221,6 @@ impl JavaWorkspace {
             return;
         }
         let Some(catalog) = &self.catalog else { return };
-        let relation = self
-            .reviewed
-            .as_ref()
-            .and_then(|source| source.review.as_ref())
-            .map(|review| review.relation.clone());
         let run = catalog.run_with_relation(module, spec, label, relation, cx);
         self.message = None;
         self.switch(View::Results, window, cx);
@@ -1211,13 +1243,17 @@ impl JavaWorkspace {
 
     fn rerun_failed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(result) = &self.data.result
-            && let Some(spec) = result.failed.clone()
+            && let Some((spec, relation)) = result.failed_selection()
         {
+            if relation.is_some() && !result.is_current(self.project.read(cx), cx) {
+                return self.invalidate(cx);
+            }
             // The original configuration label also selects the run-specific JDK.
             self.run_tests(
                 result.module.clone(),
-                spec,
+                spec.clone(),
                 result.label.clone(),
+                relation.cloned(),
                 window,
                 cx,
             );
@@ -1508,7 +1544,11 @@ impl JavaWorkspace {
                 let case = self.data.result.as_ref()?.report.cases.get(*index)?;
                 let (status, icon, color) = match case.status {
                     TestStatus::Passed => {
-                        let current = self.data.result.as_ref()?.is_current(self.project.read(cx));
+                        let current = self
+                            .data
+                            .result
+                            .as_ref()?
+                            .is_current(self.project.read(cx), cx);
                         (
                             ui::t("Passed"),
                             IconName::Check,
@@ -1795,7 +1835,7 @@ impl JavaWorkspace {
                                 .data
                                 .result
                                 .as_ref()
-                                .is_none_or(|result| result.failed.is_none()),
+                                .is_none_or(|result| result.failed_selection().is_none()),
                         )
                         .on_click(cx.listener(|this, _, window, cx| this.rerun_failed(window, cx))),
                 )
@@ -1851,7 +1891,8 @@ impl JavaWorkspace {
             && let Some(result) = &self.data.result
         {
             let summary = &self.data.summary;
-            let (status, color) = test_status(result.report.outcome(), result.is_current(project));
+            let (status, color) =
+                test_status(result.report.outcome(), result.is_current(project, cx));
             let error = result
                 .report
                 .error
@@ -2040,6 +2081,71 @@ pub fn selected_test(workspace: &Workspace, cx: &App) -> anyhow::Result<Option<T
 mod tests {
     use super::*;
 
+    #[gpui::test]
+    async fn java_review_survives_selecting_the_same_test(cx: &mut gpui::TestAppContext) {
+        crate::tests::init_test(cx);
+        let fs = project::FakeFs::new(cx.executor());
+        let root = Path::new(util::path!("/shop"));
+        fs.insert_tree(root, json!({"OrderTest.java":"class OrderTest {}"}))
+            .await;
+        let project = Project::test(fs, [root], cx).await;
+        let path = root.join("OrderTest.java");
+        let buffer = project
+            .update(cx, |project, cx| project.open_local_buffer(&path, cx))
+            .await
+            .expect("test file");
+        let workspace = crate::tests::init_test_workspace(&project, cx).await;
+        workspace
+            .update(cx, |multi, _, cx| {
+                let owner = multi.workspace().downgrade();
+                let tree = project
+                    .read(cx)
+                    .find_project_path(&path, cx)
+                    .expect("test path")
+                    .worktree_id;
+                let view = cx.new(|cx| JavaWorkspace::new(owner, project.clone(), cx));
+                view.update(cx, |view, cx| {
+                    view.data.rows = vec![Node::Class(0), Node::Method(0, 0)];
+                    view.select(1);
+                    view.reviewed = Some(Source {
+                        tree,
+                        path,
+                        line: 1,
+                        snapshot: buffer.read(cx).text_snapshot(),
+                        buffer,
+                        review: None,
+                    });
+                    view.select(1);
+                    assert!(
+                        view.reviewed.is_some(),
+                        "a second click must keep the review"
+                    );
+                    view.select((view.cursor + 1).min(view.data.rows.len() - 1));
+                    assert!(
+                        view.reviewed.is_some(),
+                        "Down on the final row must keep the review"
+                    );
+                    view.data.selections.insert(View::Tests, Node::Method(0, 0));
+                    view.view = View::Results;
+                    view.reset_cursor();
+                    view.select(0);
+                    view.view = View::Tests;
+                    view.reset_cursor();
+                    view.select(1);
+                    assert!(
+                        view.reviewed.is_some(),
+                        "restoring the test must keep the review"
+                    );
+                    view.select(0);
+                    assert!(
+                        view.reviewed.is_none(),
+                        "another target cannot inherit a review"
+                    );
+                });
+            })
+            .expect("workspace update");
+    }
+
     #[test]
     fn java_review_matches_module_path_class_and_method_without_widening() {
         let class = TestClass {
@@ -2081,13 +2187,13 @@ mod tests {
             },
         ];
         assert_eq!(
-            review_method(0, &methods, "price", true),
+            review_method(0, &methods, "price", |line| line == 4),
             Some(Node::Method(0, 1))
         );
-        assert!(review_method(0, &methods, "price", false).is_none());
-        assert!(review_method(0, &methods, "missing", true).is_none());
+        assert!(review_method(0, &methods, "price", |line| line == 5).is_none());
+        assert!(review_method(0, &methods, "missing", |_| true).is_none());
         let duplicate = [methods[0].clone(), methods[0].clone()];
-        assert!(review_method(0, &duplicate, "total", true).is_none());
+        assert!(review_method(0, &duplicate, "total", |_| true).is_none());
     }
 
     #[test]

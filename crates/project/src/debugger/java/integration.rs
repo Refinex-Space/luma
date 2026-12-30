@@ -286,6 +286,7 @@ async fn run_session(
             tree_id,
             label.into(),
             &mut binary,
+            None,
             &mut context,
         )
         .fuse();

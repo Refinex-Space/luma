@@ -818,33 +818,10 @@ impl Preview {
             return;
         };
         let review = if destination == Destination::Test {
-            let Some(tree) = self.tree else { return };
-            let project = self.project.read(cx);
-            let project::java_project::JavaSemanticState::Ready(version) =
-                project.java_semantic_state(tree, None)
-            else {
-                return self.stale(cx);
-            };
-            let (Some(module), Some(class)) = (&row.site.module, row.detail.get("class")) else {
-                return;
-            };
-            if row.kind != "related_test"
-                || row.detail.get("scope").map(String::as_str) != Some("test")
-            {
-                return;
-            }
-            let source_revision = project.java_source_revision(tree);
             let Some(relation) = self.session.test_relation(&page, &row.id, cx) else {
                 return self.stale(cx);
             };
-            Some(ReviewJavaTest {
-                relation,
-                module: module.clone(),
-                class: class.clone(),
-                method: row.name.clone(),
-                version,
-                source_revision,
-            })
+            Some(ReviewJavaTest { relation })
         } else {
             None
         };
@@ -889,7 +866,7 @@ impl Preview {
                     .update(cx, |this, cx| {
                         this.opening = None;
                         cx.notify();
-                        if !this.current(&page, cx) {
+                        if !this.authorized(cx) || !this.current(&page, cx) {
                             this.stale(cx);
                             return None;
                         }

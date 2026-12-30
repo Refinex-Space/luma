@@ -178,6 +178,7 @@ impl Method {
         .with("method", INCOMING)
         .with("class", &self.class)
         .with("scope", "test")
+        .with("declaration_start", self.body.start.line.to_string())
         .with("depth", chain.len().to_string())
         .with("call_path", path)
         .with("reason", "test_source_caller_requires_discovery");
@@ -203,7 +204,7 @@ impl Method {
 
 impl Session {
     pub(super) fn check_impact_path(&self, path: &Path, cx: &AsyncApp) -> Outcome<()> {
-        if self.impact_revision.is_some()
+        if self.scope.epoch.impact.is_some()
             && (self
                 .scope
                 .model

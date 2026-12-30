@@ -299,6 +299,7 @@ pub enum IconName {
     Table,
     Terminal,
     TerminalAlt,
+    TestSymbol,
     TextHighlight,
     TextSubscript,
     TextSuperscript,

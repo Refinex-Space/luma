@@ -1,6 +1,7 @@
 use super::tests_run::TestFork;
 use super::*;
 use crate::debugger::session::{Session, SessionEndReason};
+use crate::java_context::TestRelation;
 use dap::{adapters::DebugAdapterBinary, client::JavaConnection};
 use futures::channel::oneshot;
 use futures::{AsyncRead, AsyncReadExt as _, FutureExt as _, channel::mpsc::UnboundedSender};
@@ -369,6 +370,7 @@ impl BootRuntime {
                 env: Default::default(),
             }),
             test: None,
+            test_relation: None,
             child: None,
             reaped: None,
             connection: Some(connection),
@@ -394,6 +396,7 @@ pub(crate) struct JavaSession {
     binding: Binding,
     program: Option<Program>,
     test: Option<TestFork>,
+    test_relation: Option<TestRelation>,
     child: Option<async_channel::Sender<()>>,
     reaped: Option<async_channel::Receiver<()>>,
     pub(super) connection: Option<JavaConnection>,
@@ -407,6 +410,12 @@ impl JavaSession {
     pub(crate) fn current(&self, cx: &mut App) -> Result<()> {
         self.binding.project.update(cx, |project, cx| {
             self.binding.check(project, cx)?;
+            ensure!(
+                self.test_relation
+                    .as_ref()
+                    .is_none_or(|relation| relation.is_current(project, cx)),
+                "The related test has changed. Analyze the method again"
+            );
             if let Some(fork) = &self.test {
                 ensure!(
                     project
@@ -617,11 +626,25 @@ pub(crate) async fn prepare(
     tree: WorktreeId,
     label: String,
     binary: &mut DebugAdapterBinary,
+    test_relation: Option<TestRelation>,
     cx: &mut AsyncApp,
 ) -> Result<JavaSession> {
     let binding = project.update(cx, |project, cx| Binding::new(project, tree, cx))?;
     let scenario = scenario(label.clone(), binary.request_args.configuration.clone());
     let config = Configuration::parse(binary.request_args.configuration.take())?;
+    if let Some(relation) = &test_relation {
+        ensure!(
+            config
+                .project_name
+                .as_deref()
+                .zip(config.test.as_ref())
+                .is_some_and(|(module, spec)| {
+                    relation.matches_selection(binding.version, module, spec)
+                })
+                && project.read_with(cx, |project, cx| relation.is_current(project, cx)),
+            "The related test has changed. Analyze the method again"
+        );
+    }
     let mut program = None;
     let mut test = None;
     let source_paths = binding
@@ -687,10 +710,22 @@ pub(crate) async fn prepare(
         binding.module(&module)?;
         let port = if let Some(spec) = config.test {
             let catalog = JavaCatalog::discover(binding.clone(), cx).await?;
-            let mut fork = catalog
-                .start(module.clone(), spec, label, true, cx)
-                .await?
-                .context("Missing test process")?;
+            let mut fork = match &test_relation {
+                Some(relation) => {
+                    catalog
+                        .start_with_relation(
+                            module.clone(),
+                            spec,
+                            label,
+                            true,
+                            Some(relation.clone()),
+                            cx,
+                        )
+                        .await?
+                }
+                None => catalog.start(module.clone(), spec, label, true, cx).await?,
+            }
+            .context("Missing test process")?;
             let endpoint = futures::select_biased! {
                 port=fork.ready.recv().fuse()=>port.context("Maven did not start a test debugger. Check Maven Console")?,
                 _=cx.background_executor().timer(Duration::from_secs(180)).fuse()=>anyhow::bail!("Timed out waiting for the test JVM"),
@@ -720,6 +755,7 @@ pub(crate) async fn prepare(
         binding,
         program,
         test,
+        test_relation,
         child: None,
         reaped: None,
         connection: Some(connection),
@@ -734,6 +770,10 @@ impl dap::requests::Request for Redefine {
 }
 
 impl Session {
+    pub fn java_test_relation(&self) -> Option<&TestRelation> {
+        self.java_session.as_ref()?.test_relation.as_ref()
+    }
+
     pub fn java_scenario(&self) -> Option<&DebugScenario> {
         self.java_session
             .as_ref()
@@ -775,6 +815,23 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn java_debug_test_configuration_cannot_supply_review_evidence() {
+        let original = json!({
+            "request":"launch", "projectName":"orders",
+            "test":{"scope":"method","names":["shop.OrderTest#direct"]}
+        });
+        assert!(validate_scenario(&scenario("test".into(), original.clone())).is_ok());
+        for key in ["testRelation", "relation", "proof"] {
+            let mut forged = original.clone();
+            forged[key] = json!({"module":"orders"});
+            assert!(validate_scenario(&scenario("test".into(), forged)).is_err());
+            let mut forged = original.clone();
+            forged["test"][key] = json!({"module":"orders"});
+            assert!(validate_scenario(&scenario("test".into(), forged)).is_err());
+        }
+    }
 
     #[test]
     fn java_configuration_requires_explicit_local_attachment_and_no_shell() {

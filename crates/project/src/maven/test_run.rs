@@ -4,12 +4,14 @@ use super::{
     runner::{self, Request},
 };
 use crate::{
+    Project,
+    java_context::TestRelation,
     java_project::{JavaProjectKind, JavaProjectSnapshot},
     java_runtime::{JdkRole, check_compatibility, inspect_jdk, resolve_jdk},
 };
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use async_channel::{Receiver, Sender};
-use gpui::{App, Context, Subscription, Task};
+use gpui::{App, AsyncApp, Context, Subscription, Task, WeakEntity};
 use lsp::LanguageServerId;
 use quick_xml::{Reader, XmlVersion, events::Event};
 use std::{
@@ -135,6 +137,7 @@ pub enum TestStatus {
 
 pub(super) struct TestSession {
     module: PathBuf,
+    pub(super) relation: Option<TestRelation>,
     model: Arc<MavenModel>,
     pub(super) server: LanguageServerId,
     revision: u64,
@@ -143,6 +146,40 @@ pub(super) struct TestSession {
     result: Sender<Result<TestReport>>,
     _watch_import: Subscription,
     _watch_owner: Task<()>,
+}
+
+pub(crate) fn validate_related_launch(
+    project: WeakEntity<Project>,
+    relation: TestRelation,
+    permit: Sender<Result<()>>,
+    job_current: impl FnOnce(&mut AsyncApp) -> bool + 'static,
+    cx: &mut App,
+) {
+    // Reconstructing the impact scope reads the Maven model. Do it outside
+    // the MavenStore update, after the worker has prepared the real command.
+    cx.spawn(async move |cx| {
+        let result = async {
+            let current = |cx: &AsyncApp| {
+                project.read_with(cx, |project, cx| {
+                    ensure!(
+                        relation.is_current(project, cx),
+                        "The related test has changed. Analyze the method again"
+                    );
+                    anyhow::Ok(project.fs().clone())
+                })?
+            };
+            let fs = current(cx)?;
+            relation.verify_checkout(fs.as_ref()).await?;
+            current(cx)?;
+            ensure!(job_current(cx), "Maven operation cancelled");
+            anyhow::Ok(())
+        }
+        .await;
+        if permit.try_send(result).is_err() {
+            log::debug!("Maven test worker closed before receiving the launch decision");
+        }
+    })
+    .detach();
 }
 
 impl TestSession {
@@ -228,6 +265,7 @@ impl MavenStore {
     pub(crate) fn run_java_tests(
         &mut self,
         request: TestRequest,
+        relation: Option<TestRelation>,
         cx: &mut Context<Self>,
     ) -> Result<TestRun> {
         ensure!(
@@ -293,6 +331,7 @@ impl MavenStore {
         });
         self.testing = Some(TestSession {
             module,
+            relation,
             model,
             server,
             revision: snapshot.revision,
@@ -1727,7 +1766,7 @@ mod isolated {
                 while let Ok(event) = messages.recv().await {
                     match event {
                         Output::ValidateTests(check) => {
-                            check.try_send(()).context("Validation failed")?
+                            check.try_send(Ok(())).context("Validation failed")?
                         }
                         Output::Launcher(name) => wrapper = name == "mvnw",
                         Output::Java(version) => runner = version.starts_with("17."),

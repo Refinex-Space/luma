@@ -1,18 +1,20 @@
 mod impact;
+mod signature;
+
+use signature::{SignatureChanged, SignatureEditor};
 
 use anyhow::Result;
 use gpui::{
     DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, ListAlignment,
-    ListState, Role, ScrollHandle, Task, list,
+    ListState, Role, ScrollHandle, Subscription, Task, list,
 };
 use project::{
     Project,
-    java_refactoring::{JavaOperation, JavaPreview, PreviewFile, Step},
+    java_refactoring::{JavaOperation, JavaPreview, PreviewFile, RelatedTests, Step},
 };
 use std::{collections::BTreeSet, ops::Range};
 use ui::{
-    Checkbox, KeyBinding, Modal, ModalFooter, ModalHeader, TintColor, Tooltip, WithScrollbar,
-    prelude::*,
+    Checkbox, KeyBinding, ModalFooter, ModalHeader, TintColor, Tooltip, WithScrollbar, prelude::*,
 };
 use ui_input::InputField;
 use util::ResultExt as _;
@@ -76,8 +78,49 @@ pub(crate) fn show_operation(
             {
                 return;
             }
+            let owner = cx.entity();
             workspace.toggle_modal(window, cx, |window, cx| {
+                let git = project.read(cx).git_store().clone();
+                let mut subscriptions = vec![
+                    cx.subscribe(
+                        &owner,
+                        |this: &mut Refactoring, _, event: &workspace::Event, cx| {
+                            if matches!(event, workspace::Event::ItemRemoved { .. }) {
+                                this.check_open_targets(cx);
+                            }
+                        },
+                    ),
+                    cx.subscribe(
+                        &project,
+                        |this: &mut Refactoring, _, _: &project::Event, cx| this.revalidate(cx),
+                    ),
+                    cx.observe(&project, |this: &mut Refactoring, _, cx| {
+                        this.revalidate(cx)
+                    }),
+                    cx.subscribe(
+                        &git,
+                        |this: &mut Refactoring, _, _: &project::git_store::GitStoreEvent, cx| {
+                            this.revalidate(cx)
+                        },
+                    ),
+                ];
+                if let Some(trust) =
+                    project::trusted_worktrees::TrustedWorktrees::try_get_global(cx)
+                {
+                    subscriptions.push(cx.subscribe(
+                        &trust,
+                        |this: &mut Refactoring,
+                         _,
+                         _: &project::trusted_worktrees::TrustedWorktreesEvent,
+                         cx| this.revalidate(cx),
+                    ));
+                }
                 let mut dialog = Refactoring {
+                    _subscriptions: subscriptions,
+                    workspace: owner.downgrade(),
+                    open_targets: BTreeSet::new(),
+                    invalid: None,
+                    tests: None,
                     operation,
                     project,
                     focus: cx.focus_handle(),
@@ -85,6 +128,7 @@ pub(crate) fn show_operation(
                     pending: None,
                     saving: false,
                     error: None,
+                    signature: None,
                     fields: Vec::new(),
                     field_scroll: ScrollHandle::new(),
                     selected: BTreeSet::new(),
@@ -112,6 +156,22 @@ pub fn form_ready(workspace: &Workspace, cx: &App) -> bool {
         .is_some_and(|modal| {
             let view = modal.read(cx);
             view.pending.is_none() && matches!(&view.step, Some(Step::Input(..)))
+        })
+}
+
+#[cfg(feature = "test-support")]
+pub fn preview_test_count(workspace: &Workspace, cx: &App) -> Option<usize> {
+    let view = workspace.active_modal::<Refactoring>(cx)?;
+    view.read(cx).impact.test_count()
+}
+
+#[cfg(feature = "test-support")]
+pub fn stale_preview(workspace: &Workspace, cx: &App) -> bool {
+    workspace
+        .active_modal::<Refactoring>(cx)
+        .is_some_and(|view| {
+            let dialog = view.read(cx);
+            dialog.invalid.is_some() && !dialog.can_apply()
         })
 }
 
@@ -147,11 +207,17 @@ pub fn error(workspace: &Workspace, cx: &App) -> Option<String> {
 struct Refactoring {
     operation: Option<JavaOperation>,
     project: Entity<Project>,
+    workspace: gpui::WeakEntity<Workspace>,
+    open_targets: BTreeSet<gpui::EntityId>,
     focus: FocusHandle,
     step: Option<Step>,
     pending: Option<Task<()>>,
     saving: bool,
     error: Option<String>,
+    invalid: Option<&'static str>,
+    tests: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+    signature: Option<(Entity<SignatureEditor>, Subscription)>,
     fields: Vec<Entity<InputField>>,
     field_scroll: ScrollHandle,
     selected: BTreeSet<usize>,
@@ -179,14 +245,75 @@ impl ModalView for Refactoring {
             DismissDecision::Pending
         } else {
             self.pending = None;
+            self.tests = None;
             DismissDecision::Dismiss(true)
         }
     }
 }
 
 impl Refactoring {
+    fn open_buffers(&self, cx: &App) -> BTreeSet<gpui::EntityId> {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return BTreeSet::new();
+        };
+        workspace
+            .read(cx)
+            .items_of_type::<crate::Editor>(cx)
+            .filter_map(|editor| editor.read(cx).buffer().read(cx).as_singleton())
+            .map(|buffer| buffer.entity_id())
+            .collect()
+    }
+
+    fn check_open_targets(&mut self, cx: &mut Context<Self>) {
+        // The preview owns its documents. A live Entity alone cannot tell
+        // whether the user closed the last split displaying a target.
+        if self.pending.is_none()
+            && !self.saving
+            && self.invalid.is_none()
+            && !self.open_targets.is_empty()
+            && !self.open_targets.is_subset(&self.open_buffers(cx))
+        {
+            self.expire(
+                "A file in the preview was closed. Request another preview.",
+                cx,
+            );
+        }
+    }
+
+    fn expire(&mut self, reason: &'static str, cx: &mut Context<Self>) {
+        self.invalid = Some(reason);
+        self.tests = None;
+        self.impact.expire_tests();
+        cx.notify();
+    }
+
+    fn revalidate(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_some() || self.saving || self.invalid.is_some() {
+            return;
+        }
+        if let Some(reason) = self
+            .step
+            .as_ref()
+            .and_then(|step| step.invalid_reason(self.project.read(cx), cx))
+        {
+            self.expire(reason, cx);
+        }
+    }
+
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(step) = &self.step else { return };
+        if self.pending.is_some() || self.saving || !step.can_refresh(self.project.read(cx), cx) {
+            return;
+        }
+        let task = self
+            .project
+            .update(cx, |project, cx| step.refresh(project, cx));
+        self.load(task, window, cx);
+    }
+
     fn load(&mut self, task: Task<Result<Step>>, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
+        self.tests = None;
         window.focus(&self.focus, cx);
         self.pending = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -208,13 +335,26 @@ impl Refactoring {
 
     fn set_step(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
         self.cursor = 0;
+        self.invalid = None;
+        self.open_targets.clear();
         self.fields.clear();
+        self.signature = None;
         self.selected.clear();
         match &step {
             Step::Menu(_, candidates) => self
                 .rows
                 .reset_with_uniform_height(candidates.len(), px(32.)),
             Step::Input(_, form) => {
+                if form.is_signature() {
+                    let editor = cx.new(|cx| SignatureEditor::new(form, window, cx));
+                    let subscription =
+                        cx.subscribe(&editor, |this, _, _: &SignatureChanged, cx| {
+                            if this.error.take().is_some() {
+                                cx.notify();
+                            }
+                        });
+                    self.signature = Some((editor, subscription));
+                }
                 for field in &form.fields {
                     self.fields.push(cx.new(|cx| {
                         let input =
@@ -230,15 +370,51 @@ impl Refactoring {
                 self.focus_first_field(window, cx);
             }
             Step::Preview(preview) => {
+                let open = self.open_buffers(cx);
+                self.open_targets
+                    .extend(preview.affected_buffer_ids().filter(|id| open.contains(id)));
                 self.impact.reset(
                     &preview.files,
                     preview.affected_modules.len(),
                     &preview.warnings,
                 );
                 self.reset_diff(preview);
+                if let Some(task) = preview.related_tests(cx) {
+                    let owner = std::sync::Arc::downgrade(preview);
+                    self.impact.loading_tests();
+                    self.tests = Some(cx.spawn(async move |this, cx| {
+                        let response = task.await;
+                        this.update(cx, |this, cx| {
+                            let Some(Step::Preview(current)) = &this.step else {
+                                return;
+                            };
+                            if !owner.ptr_eq(&std::sync::Arc::downgrade(current))
+                                || this.saving
+                                || this.invalid.is_some()
+                            {
+                                return;
+                            }
+                            this.revalidate(cx);
+                            if this.invalid.is_none() {
+                                this.impact.finish_tests(match response {
+                                    Ok(result) => Some(result),
+                                    Err(error) => {
+                                        log::debug!(
+                                            "Unable to resolve tests for Java preview: {error:#}"
+                                        );
+                                        None
+                                    }
+                                });
+                                cx.notify();
+                            }
+                        })
+                        .log_err();
+                    }));
+                }
             }
         }
         self.step = Some(step);
+        self.revalidate(cx);
     }
 
     fn reset_diff(&mut self, preview: &JavaPreview) {
@@ -260,7 +436,9 @@ impl Refactoring {
     }
 
     fn focus_first_field(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(field) = self.fields.first() {
+        if let Some((signature, _)) = &self.signature {
+            signature.update(cx, |editor, cx| editor.focus_first(window, cx));
+        } else if let Some(field) = self.fields.first() {
             self.field_scroll.scroll_to_item(0);
             window.focus(&field.focus_handle(cx), cx);
         }
@@ -300,8 +478,19 @@ impl Refactoring {
         if self.pending.is_some() || self.saving || self.needs_selection() {
             return;
         }
+        if self.impact.warning_focus.is_focused(window) && self.has_warning_toggle(window) {
+            self.toggle_warnings(window, cx);
+            return;
+        }
         if matches!(&self.step, Some(Step::Preview(_))) && self.impact.focus.is_focused(window) {
             self.confirm_impact(window, cx);
+            return;
+        }
+        self.revalidate(cx);
+        if self.invalid.is_some()
+            || (self.error.is_some() && matches!(self.step, Some(Step::Preview(_))))
+        {
+            self.refresh(window, cx);
             return;
         }
         let task = match &self.step {
@@ -312,17 +501,22 @@ impl Refactoring {
                 request.choose(candidate.clone(), cx)
             }
             Some(Step::Input(request, form)) => {
+                let mut form = form.clone();
+                if let Some((signature, _)) = &self.signature {
+                    let editor = signature.read(cx);
+                    if let Err(error) = editor.apply_to(&mut form, cx) {
+                        self.error = (!editor.has_field_error(cx)).then(|| request_error(&error));
+                        self.focus_first_field(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                }
                 let values = self
                     .fields
                     .iter()
                     .map(|field| field.read(cx).text(cx))
                     .collect();
-                request.submit(
-                    form.clone(),
-                    values,
-                    self.selected.iter().copied().collect(),
-                    cx,
-                )
+                request.submit(form, values, self.selected.iter().copied().collect(), cx)
             }
             _ => return,
         };
@@ -333,16 +527,20 @@ impl Refactoring {
         self.pending.is_none()
             && !self.saving
             && self.error.is_none()
+            && self.invalid.is_none()
             && matches!(&self.step, Some(Step::Preview(preview)) if !preview.files.is_empty())
     }
 
     fn apply(&mut self, cx: &mut Context<Self>) {
+        self.check_open_targets(cx);
+        self.revalidate(cx);
         if !self.can_apply() {
             return;
         }
         let Some(Step::Preview(preview)) = &self.step else {
             return;
         };
+        self.tests = None;
         self.saving = true;
         cx.notify();
         let task = self.project.update(cx, |project, cx| {
@@ -356,7 +554,7 @@ impl Refactoring {
                 match result {
                     Ok(()) => cx.emit(DismissEvent),
                     Err(error) => {
-                        this.error = Some(ui::t(&error.to_string()).to_owned());
+                        this.error = Some(request_error(&error));
                         cx.notify();
                     }
                 }
@@ -408,7 +606,7 @@ impl Refactoring {
             return;
         };
         let next = self.cursor.saturating_add_signed(by);
-        if next != self.cursor && next < preview.files.len() {
+        if (next != self.cursor || self.impact.showing_detail()) && next < preview.files.len() {
             let preview = preview.clone();
             self.cursor = next;
             self.reset_diff(&preview);
@@ -418,7 +616,7 @@ impl Refactoring {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
-        if self.pending.is_some() || self.saving || modifiers.alt {
+        if self.pending.is_some() || self.saving || self.signature.is_some() || modifiers.alt {
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -431,6 +629,10 @@ impl Refactoring {
                 self.toggle_all(window, cx);
                 cx.stop_propagation();
             }
+            return;
+        }
+        if self.has_warning_toggle(window) && self.warning_key(key, modifiers.shift, window, cx) {
+            cx.stop_propagation();
             return;
         }
         if matches!(&self.step, Some(Step::Preview(_))) && self.impact_key(key, window, cx) {
@@ -777,6 +979,9 @@ impl Refactoring {
                 }
             }
         }
+        if let Some(indicator) = self.test_indicator(compact, cx) {
+            bar = bar.child(indicator);
+        }
         bar.child(
             IconButton::new("java-previous-file", IconName::ChevronLeft)
                 .tab_index(0_isize)
@@ -895,6 +1100,9 @@ impl Refactoring {
             .border_color(cx.theme().colors().border_variant)
             .when(show_tree, |pane| pane.child(self.impact_tree(window, cx)))
             .when(!compact || !show_tree, |pane| {
+                if let Some(detail) = self.impact_detail(preview, window, cx) {
+                    return pane.child(detail);
+                }
                 let list = list(
                     self.rows.clone(),
                     cx.processor(|this, index, window, cx| this.row(index, window, cx)),
@@ -921,17 +1129,40 @@ impl Refactoring {
                         ),
                 )
             });
-        v_flex().w_full().flex_1().min_h_0().gap_2()
+        let short = impact::short(window);
+        let show_notices = self.invalid.is_none() && self.error.is_none();
+        let consequence = if preview.undo {
+            ui::t("This will undo the entire refactoring and save all affected files.")
+        } else {
+            ui::t(
+                "All affected files will be saved. Use Refactor → Undo Java Refactoring to undo this change.",
+            )
+        };
+        v_flex()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .when(short, |body| body.gap_1())
             .child(self.preview_toolbar(preview, window, cx))
             .child(pane)
-            .when(!self.impact.warnings.is_empty(), |body| {
-                body.child(self.impact_warnings(window, cx))
+            .when(
+                show_notices
+                    && !self.impact.warnings.is_empty()
+                    && (!short || self.impact.warnings_expanded),
+                |body| body.child(self.impact_warnings(window, cx)),
+            )
+            .when(show_notices, |body| {
+                if short && !self.impact.warnings.is_empty() {
+                    body.child(self.warning_summary(preview.undo, consequence, cx))
+                } else {
+                    body.child(notice(
+                        "refactoring-save-consequence",
+                        consequence,
+                        Color::Muted,
+                    ))
+                }
             })
-            .child(notice("refactoring-save-consequence",if preview.undo {
-                ui::t("This will undo the entire refactoring and save all affected files.")
-            } else {
-                ui::t("All affected files will be saved. Use Refactor → Undo Java Refactoring to undo this change.")
-            }, Color::Muted))
     }
 
     fn body(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -963,13 +1194,18 @@ impl Refactoring {
                 }
             }
             Some(Step::Input(request, form)) => {
-                body = body.child(Label::new(ui::t(request.title()).to_owned()).truncate());
+                if self.signature.is_none() {
+                    body = body.child(Label::new(ui::t(request.title()).to_owned()).truncate());
+                }
                 if form.replaces_existing_methods() {
                     after = Some(notice(
                         "refactoring-replace-risk",
                         ui::t("Existing methods may be replaced. Review the diff before applying."),
                         Color::Warning,
                     ));
+                }
+                if let Some((editor, _)) = &self.signature {
+                    body = body.child(v_flex().flex_1().min_h_0().w_full().child(editor.clone()));
                 }
                 if !self.fields.is_empty() {
                     body = body.child(
@@ -1046,21 +1282,29 @@ impl Refactoring {
                     .child(rows.size_full()),
             );
         }
-        body.children(after)
-            .when_some(self.error.as_ref(), |body, error| {
-                body.child(
-                    div()
-                        .id("java-refactoring-error")
-                        .role(Role::Alert)
-                        .max_h(px(88.))
-                        .overflow_y_scroll()
-                        .child(notice("refactoring-error", error.clone(), Color::Error)),
-                )
-            })
+        let error = self
+            .error
+            .clone()
+            .or_else(|| self.invalid.map(|reason| ui::t(reason).to_owned()));
+        body.children(after).when_some(error, |body, error| {
+            body.child(
+                div()
+                    .id("java-refactoring-error")
+                    .debug_selector(|| "java-refactoring-error".into())
+                    .role(Role::Alert)
+                    .aria_label(error.clone())
+                    .flex_none()
+                    .max_h(px(88.))
+                    .overflow_y_scroll()
+                    .child(notice("refactoring-error", error, Color::Error)),
+            )
+        })
     }
 
     fn footer(&self, cx: &Context<Self>) -> ModalFooter {
-        let mut controls = h_flex().gap_2();
+        let mut controls = h_flex()
+            .gap_2()
+            .debug_selector(|| "java-refactoring-actions".into());
         if self.saving {
             controls = controls.child(Label::new(ui::t("Saving…")).color(Color::Muted));
         } else {
@@ -1069,7 +1313,25 @@ impl Refactoring {
                     .key_binding(KeyBinding::for_action_in(&menu::Cancel, &self.focus, cx))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
             );
-            if self.pending.is_none() {
+            if self.pending.is_none()
+                && (self.invalid.is_some()
+                    || (self.error.is_some() && matches!(self.step, Some(Step::Preview(_)))))
+            {
+                if self
+                    .step
+                    .as_ref()
+                    .is_some_and(|step| step.can_refresh(self.project.read(cx), cx))
+                {
+                    controls = controls.child(
+                        Button::new("java-refactoring-refresh", ui::t("Refresh preview"))
+                            .key_binding(KeyBinding::for_action_in(&menu::Confirm, &self.focus, cx))
+                            .start_icon(Icon::new(IconName::RotateCw).size(IconSize::Small))
+                            .tab_index(0_isize)
+                            .style(ButtonStyle::Tinted(TintColor::Accent))
+                            .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+                    );
+                }
+            } else if self.pending.is_none() {
                 let primary = match &self.step {
                     Some(Step::Menu(_, actions)) if !actions.is_empty() => Some(ui::t("Continue")),
                     Some(Step::Input(..)) => Some(ui::t("Preview")),
@@ -1131,15 +1393,19 @@ impl Render for Refactoring {
                 (118. + actions.len() as f32 * 32.).min(490.)
             }
             Some(Step::Menu(_, actions)) => (174. + actions.len() as f32 * 32.).min(490.),
+            Some(Step::Input(..)) if self.signature.is_some() => 492.,
             Some(Step::Input(_, form)) => {
                 (184. + self.fields.len() as f32 * 70. + form.choices.len() as f32 * 32.)
                     .clamp(280., 540.)
             }
             None => 190.,
         };
-        let title = self
-            .operation
-            .map_or_else(|| ui::t("Java Refactoring"), JavaOperation::label);
+        let title = if self.signature.is_some() {
+            JavaOperation::ChangeSignature.label()
+        } else {
+            self.operation
+                .map_or_else(|| ui::t("Java Refactoring"), JavaOperation::label)
+        };
         let header = ModalHeader::new()
             .icon(
                 Icon::new(if review {
@@ -1163,6 +1429,8 @@ impl Render for Refactoring {
             .w(
                 if self.operation.is_some() && matches!(&self.step, Some(Step::Menu(..))) {
                     dialog_width(window, false).min(rems(28.).to_pixels(window.rem_size()))
+                } else if self.signature.is_some() {
+                    px(716.).min(window.viewport_size().width * 0.94)
                 } else {
                     dialog_width(window, review)
                 },
@@ -1179,12 +1447,9 @@ impl Render for Refactoring {
             .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| this.submit(window, cx)))
             .on_action(cx.listener(|this, _: &menu::SecondaryConfirm, _, cx| this.apply(cx)))
             .on_key_down(cx.listener(Self::key_down))
-            .child(
-                Modal::new("java-refactoring-modal", None)
-                    .header(header)
-                    .child(self.body(window, cx))
-                    .footer(self.footer(cx)),
-            )
+            .child(header)
+            .child(self.body(window, cx))
+            .child(self.footer(cx))
     }
 }
 
@@ -1454,7 +1719,7 @@ mod tests {
         cx.simulate_click(row.center(), gpui::Modifiers::none());
         cx.run_until_parked();
         cx.update(|_, cx| assert_eq!(dialog.read(cx).cursor, 0));
-        for (width, height) in [(730., 610.), (465., 750.)] {
+        for (width, height) in [(730., 610.), (465., 750.), (465., 450.)] {
             let viewport = gpui::size(px(width), px(height));
             cx.simulate_resize(viewport);
             cx.run_until_parked();
@@ -1491,6 +1756,118 @@ mod tests {
             assert!(view.can_apply());
         });
         assert!(cx.debug_bounds("java-refactoring-diff").is_some());
+        cx.update(|_, cx| {
+            dialog.update(cx, |view, cx| {
+                view.impact.loading_tests();
+                view.impact.finish_tests(Some(RelatedTests {
+                    tests: vec![project::java_refactoring::RelatedTest {
+                        module: "multi-module-application".into(),
+                        class: "com.example.multimodule.application.OrderApplicationTest".into(),
+                        method: "contextLoads".into(),
+                        path: "application/src/test/java/com/example/OrderApplicationTest.java"
+                            .into(),
+                        line: 19,
+                        call_path: "OrderApplicationTest.contextLoads → Cart.submit → Order.total"
+                            .into(),
+                        depth: 2,
+                        discovered: false,
+                        change: Some(1),
+                    }],
+                    partial: true,
+                }));
+                cx.notify();
+            });
+        });
+        cx.simulate_keystrokes("tab end enter");
+        cx.run_until_parked();
+        let modal = cx.debug_bounds("java-refactoring-dialog").expect("dialog");
+        let detail = cx.debug_bounds("java-impact-detail").expect("test detail");
+        let actions = cx
+            .debug_bounds("java-refactoring-actions")
+            .expect("available actions");
+        assert!(
+            detail.bottom() <= actions.top() && actions.bottom() <= modal.bottom(),
+            "test details must scroll independently of the actions: {detail:?}, {actions:?}, {modal:?}"
+        );
+        assert!(cx.debug_bounds("java-refactoring-warnings").is_none());
+        cx.simulate_keystrokes("shift-tab space");
+        let warnings = cx
+            .debug_bounds("java-refactoring-warnings")
+            .expect("expanded warnings");
+        assert!(warnings.bottom() < actions.top());
+        cx.simulate_keystrokes("down up space tab");
+        assert!(cx.debug_bounds("java-refactoring-warnings").is_none());
+        cx.update(|window, cx| assert!(dialog.read(cx).focus.is_focused(window)));
+        let original = cx.update(|_, cx| dialog.read(cx).project.clone());
+        let peer = cx
+            .update(|_, cx| {
+                original.update(cx, |project, cx| {
+                    project.open_local_buffer(root.join("dir/Cart.java"), cx)
+                })
+            })
+            .await
+            .expect("second document");
+        let writes = fs.write_count_for_path(root.join("dir/Order.java"));
+        cx.update(|_, cx| {
+            peer.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, " ")], None, cx);
+                buffer.finalize_last_transaction();
+                assert!(buffer.undo(cx).is_some());
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("java-refactoring-error").is_some());
+        assert!(cx.debug_bounds("java-refactoring-diff").is_some());
+        cx.dispatch_action(menu::SecondaryConfirm);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = dialog.read(cx);
+            assert!(view.invalid.is_some());
+            assert!(!view.saving && !view.can_apply());
+            assert_eq!(buffer.read(cx).text(), declaration);
+            assert_eq!(peer.read(cx).text(), caller);
+        });
+        assert_eq!(fs.write_count_for_path(root.join("dir/Order.java")), writes);
+        let second_tab = cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_project_item::<crate::Editor>(
+                    None,
+                    peer.clone(),
+                    false,
+                    false,
+                    true,
+                    false,
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = dialog.read(cx);
+            assert!(view.can_apply(), "{:?} {:?}", view.error, view.invalid);
+            assert_eq!(view.cursor, 0);
+        });
+        assert_eq!(fs.write_count_for_path(root.join("dir/Order.java")), writes);
+        cx.update(|window, cx| {
+            let pane = workspace.read(cx).active_pane().clone();
+            pane.update(cx, |pane, cx| {
+                pane.remove_item(second_tab.entity_id(), false, false, window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = dialog.read(cx);
+            assert!(
+                !view.can_apply(),
+                "the preview cannot hold a closed editor open"
+            );
+        });
+        cx.dispatch_action(menu::SecondaryConfirm);
+        cx.run_until_parked();
+        assert_eq!(fs.write_count_for_path(root.join("dir/Order.java")), writes);
         cx.dispatch_action(menu::Cancel);
         cx.update(|_, cx| {
             assert!(workspace.read(cx).active_modal::<Refactoring>(cx).is_none());

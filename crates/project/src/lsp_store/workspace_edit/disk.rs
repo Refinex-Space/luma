@@ -1,3 +1,4 @@
+use crate::refactoring::move_exclusive;
 use anyhow::{Context as _, Result, bail, ensure};
 use fs::{FileSnapshot, Fs, MTime};
 use futures::StreamExt as _;
@@ -762,20 +763,6 @@ fn temporary_path(path: &Path) -> PathBuf {
         ".luma-workspace-edit-{:032x}",
         rand::random::<u128>()
     ))
-}
-
-async fn move_exclusive(fs: &dyn Fs, from: &Path, to: &Path) -> Result<()> {
-    // Fs::rename has a check-then-rename fallback on filesystems without
-    // exclusive moves. Here an unsupported move must leave the target alone.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if !fs.is_fake() {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        let from = from.to_owned();
-        let to = to.to_owned();
-        smol::unblock(move || renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)).await?;
-        return Ok(());
-    }
-    fs.rename(from, to, Default::default()).await
 }
 
 async fn metadata(fs: &dyn Fs, path: &Path) -> Result<Option<fs::Metadata>> {

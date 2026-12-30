@@ -1446,7 +1446,34 @@ impl MavenStore {
                         };
                         match message {
                             Output::ValidateTests(validate) => {
-                                if store.testing.is_none() || validate.try_send(()).is_err() {
+                                if let Some(relation) = store
+                                    .testing
+                                    .as_ref()
+                                    .and_then(|test| test.relation.clone())
+                                {
+                                    let owner = cx.weak_entity();
+                                    test_run::validate_related_launch(
+                                        store.project.clone(),
+                                        relation,
+                                        validate,
+                                        move |cx| {
+                                            owner
+                                                .update(cx, |store, cx| {
+                                                    store.job.as_ref().is_some_and(|job| {
+                                                        job.generation == generation
+                                                            && !job.cancel_requested
+                                                            && store
+                                                                .authorized_tree(&job.directory, cx)
+                                                                .is_some()
+                                                    }) && store.current_test(cx)
+                                                })
+                                                .unwrap_or(false)
+                                        },
+                                        cx,
+                                    );
+                                } else if store.testing.is_none()
+                                    || validate.try_send(Ok(())).is_err()
+                                {
                                     job.cancel.close();
                                     cancelled = true;
                                 }

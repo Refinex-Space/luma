@@ -61,7 +61,7 @@ pub(super) enum Output {
     Java(String),
     Line(String),
     Usage(Arc<super::usage::UsageReport>),
-    ValidateTests(Sender<()>),
+    ValidateTests(Sender<Result<()>>),
     TestReady((u32, u16)),
     Finished(Result<Completion>),
 }
@@ -590,7 +590,7 @@ impl Request {
             validated
                 .recv()
                 .await
-                .map_err(|_| anyhow!("Maven operation cancelled"))?;
+                .map_err(|_| anyhow!("Maven operation cancelled"))??;
             let status = run_collecting(
                 command,
                 output,

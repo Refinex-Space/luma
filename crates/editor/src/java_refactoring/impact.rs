@@ -7,6 +7,15 @@ enum Row {
     Group(usize),
     File(usize),
     Dependent(usize),
+    Test(usize),
+}
+
+enum Tests {
+    Hidden,
+    Pending,
+    Ready(RelatedTests),
+    Unavailable,
+    Stale,
 }
 
 struct Group {
@@ -19,6 +28,9 @@ pub(super) struct Impact {
     pub focus: FocusHandle,
     visible: Option<bool>,
     groups: Vec<Group>,
+    tests: Tests,
+    detail: Option<Row>,
+    detail_scroll: ScrollHandle,
     rows: Vec<Row>,
     cursor: usize,
     scroll: UniformListScrollHandle,
@@ -26,6 +38,8 @@ pub(super) struct Impact {
     pub operations: usize,
     pub warnings: Vec<SharedString>,
     warning_rows: ListState,
+    pub warning_focus: FocusHandle,
+    pub warnings_expanded: bool,
     pub notices: Vec<(SharedString, Color)>,
 }
 
@@ -35,6 +49,9 @@ impl Impact {
             focus: cx.focus_handle(),
             visible: None,
             groups: Vec::new(),
+            tests: Tests::Hidden,
+            detail: None,
+            detail_scroll: ScrollHandle::new(),
             rows: Vec::new(),
             cursor: 0,
             scroll: UniformListScrollHandle::new(),
@@ -42,11 +59,15 @@ impl Impact {
             operations: 0,
             warnings: Vec::new(),
             warning_rows: ListState::new(0, ListAlignment::Top, px(48.)),
+            warning_focus: cx.focus_handle(),
+            warnings_expanded: false,
             notices: Vec::new(),
         }
     }
 
     pub fn reset(&mut self, files: &[PreviewFile], dependents: usize, warnings: &[String]) {
+        self.tests = Tests::Hidden;
+        self.detail = None;
         self.group_files(files, dependents);
         let mut seen = files
             .iter()
@@ -64,6 +85,7 @@ impl Impact {
             .collect();
         // Warnings wrap independently at the current window width.
         self.warning_rows.reset(self.warnings.len());
+        self.warnings_expanded = false;
         self.visible = None;
     }
 
@@ -100,7 +122,59 @@ impl Impact {
         self.reveal(0);
     }
 
+    #[cfg(any(feature = "test-support", test))]
+    pub fn test_count(&self) -> Option<usize> {
+        if let Tests::Ready(related) = &self.tests {
+            Some(related.tests.len())
+        } else {
+            None
+        }
+    }
+
+    pub fn loading_tests(&mut self) {
+        self.tests = Tests::Pending;
+    }
+
+    pub fn finish_tests(&mut self, result: Option<RelatedTests>) {
+        if !matches!(self.tests, Tests::Pending) {
+            return;
+        }
+        let Some(result) = result else {
+            self.tests = Tests::Unavailable;
+            return;
+        };
+        if !result.tests.is_empty() {
+            // Append only. A late discovery result must not change a focused
+            // item's index, expand the user's groups or move keyboard focus.
+            self.groups.push(Group {
+                name: ui::t("Related tests").into(),
+                children: (0..result.tests.len()).map(Row::Test).collect(),
+                collapsed: false,
+            });
+            self.rebuild();
+        }
+        self.tests = Tests::Ready(result);
+    }
+
+    pub fn expire_tests(&mut self) {
+        if !matches!(self.tests, Tests::Hidden) {
+            self.tests = Tests::Stale;
+            self.groups
+                .retain(|group| !matches!(group.children.first(), Some(Row::Test(_))));
+            self.rebuild();
+            self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+            if matches!(self.detail, Some(Row::Test(_))) {
+                self.detail = None;
+            }
+        }
+    }
+
+    pub fn showing_detail(&self) -> bool {
+        self.detail.is_some()
+    }
+
     pub fn select_file(&mut self, index: usize, file: &PreviewFile) {
+        self.detail = None;
         self.reveal(index);
         self.notices.clear();
         let mut seen = BTreeSet::new();
@@ -137,7 +211,7 @@ impl Impact {
     }
 
     fn reveal(&mut self, index: usize) {
-        let item = Row::File(index);
+        let item = self.detail.unwrap_or(Row::File(index));
         if let Some(group) = self
             .groups
             .iter_mut()
@@ -166,6 +240,10 @@ impl Impact {
 
 pub(super) fn compact(window: &Window) -> bool {
     dialog_width(window, true) < rems(51.).to_pixels(window.rem_size())
+}
+
+pub(super) fn short(window: &Window) -> bool {
+    window.viewport_size().height * 0.76 < rems(27.).to_pixels(window.rem_size())
 }
 
 fn small(label: impl Into<SharedString>) -> Label {
@@ -247,6 +325,17 @@ impl Refactoring {
         cx.notify();
     }
 
+    fn select_impact(&mut self, row: Row, cx: &mut Context<Self>) {
+        match row {
+            Row::File(file) => self.change_file(file as isize - self.cursor as isize, cx),
+            Row::Dependent(_) | Row::Test(_) => {
+                self.impact.detail = Some(row);
+                self.impact.detail_scroll.set_offset(Default::default());
+            }
+            Row::Group(_) => {}
+        }
+    }
+
     fn activate_impact(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
             return;
@@ -255,20 +344,13 @@ impl Refactoring {
             return;
         };
         self.impact.select(index);
-        match row {
-            Row::File(file) => {
-                self.change_file(file as isize - self.cursor as isize, cx);
-                self.show_diff(window, cx);
-            }
-            Row::Group(group) => {
-                self.impact.focus.focus(window, cx);
-                self.impact.toggle(group);
-                cx.notify();
-            }
-            Row::Dependent(_) => {
-                self.impact.focus.focus(window, cx);
-                cx.notify();
-            }
+        if let Row::Group(group) = row {
+            self.impact.focus.focus(window, cx);
+            self.impact.toggle(group);
+            cx.notify();
+        } else {
+            self.select_impact(row, cx);
+            self.show_diff(window, cx);
         }
     }
 
@@ -294,6 +376,22 @@ impl Refactoring {
             return true;
         }
         if !tree_focused {
+            if self.impact.showing_detail() && self.focus.is_focused(window) {
+                let scroll = &self.impact.detail_scroll;
+                let mut offset = scroll.offset();
+                let page = scroll.bounds().size.height.max(px(30.));
+                match key {
+                    "up" => offset.y += px(22.),
+                    "down" => offset.y -= px(22.),
+                    "home" => offset.y = px(0.),
+                    "end" => offset.y = -scroll.max_offset().y,
+                    "pageup" => offset.y += page,
+                    "pagedown" => offset.y -= page,
+                    _ => return false,
+                }
+                scroll.set_offset(offset);
+                return true;
+            }
             return false;
         }
         let last = self.impact.rows.len().saturating_sub(1);
@@ -303,7 +401,27 @@ impl Refactoring {
             "home" => 0,
             "end" => last,
             "left" | "right" => {
-                self.change_file(if key == "left" { -1 } else { 1 }, cx);
+                if let Some(Row::Group(id)) = self.impact.rows.get(self.impact.cursor).copied() {
+                    if let Some(group) = self.impact.groups.get(id)
+                        && group.collapsed == (key == "right")
+                    {
+                        self.impact.toggle(id);
+                    } else if key == "right" {
+                        self.impact.select((self.impact.cursor + 1).min(last));
+                    }
+                } else if key == "left" {
+                    if let Some(parent) = self
+                        .impact
+                        .rows
+                        .iter()
+                        .take(self.impact.cursor)
+                        .rposition(|row| matches!(row, Row::Group(_)))
+                    {
+                        self.impact.select(parent);
+                    }
+                } else {
+                    self.confirm_impact(window, cx);
+                }
                 return true;
             }
             "space" | "enter" => {
@@ -314,9 +432,9 @@ impl Refactoring {
         };
         self.impact.select(next);
         if !compact(window)
-            && let Some(Row::File(file)) = self.impact.rows.get(next)
+            && let Some(row) = self.impact.rows.get(next).copied()
         {
-            self.change_file(*file as isize - self.cursor as isize, cx);
+            self.select_impact(row, cx);
         }
         true
     }
@@ -330,7 +448,7 @@ impl Refactoring {
         let selected = if focused {
             index == self.impact.cursor
         } else {
-            row == Row::File(self.cursor)
+            row == self.impact.detail.unwrap_or(Row::File(self.cursor))
         };
         let colors = cx.theme().colors();
         let item = h_flex()
@@ -344,9 +462,10 @@ impl Refactoring {
             .px_2()
             .gap_1()
             .when(selected, |item| {
-                item.aria_active_descendant().bg(colors.element_selected)
+                item.bg(colors.element_selected)
+                    .when(focused, |item| item.aria_active_descendant())
             })
-            .when(!self.saving && !matches!(row, Row::Dependent(_)), |item| {
+            .when(!self.saving, |item| {
                 item.cursor_pointer()
                     .when(!selected, |item| {
                         item.hover(|style| style.bg(colors.element_hover))
@@ -373,13 +492,11 @@ impl Refactoring {
                         .color(Color::Muted),
                     )
                     .child(
-                        Icon::new(
-                            if matches!(group.children.first(), Some(Row::Dependent(_))) {
-                                IconName::GitBranch
-                            } else {
-                                IconName::Box
-                            },
-                        )
+                        Icon::new(match group.children.first() {
+                            Some(Row::Dependent(_)) => IconName::GitBranch,
+                            Some(Row::Test(_)) => IconName::TestSymbol,
+                            _ => IconName::Box,
+                        })
                         .size(IconSize::Small)
                         .color(Color::Muted),
                     )
@@ -396,6 +513,46 @@ impl Refactoring {
                     .tooltip(Tooltip::text(label))
                     .child(content)
             }
+            Row::Test(index) => {
+                let Tests::Ready(tests) = &self.impact.tests else {
+                    return None;
+                };
+                let test = tests.tests.get(index)?;
+                let short = test.class.rsplit('.').next().unwrap_or(&test.class);
+                let label = format!("{short}.{}", test.method);
+                let status = if test.discovered {
+                    ui::t("Discovered")
+                } else {
+                    ui::t("Not verified")
+                };
+                let title = format!(
+                    "{} · {}.{} · {status}",
+                    test.module, test.class, test.method
+                );
+                item.aria_label(title.clone())
+                    .tooltip(Tooltip::text(title))
+                    .pl_7()
+                    .child(Icon::new(IconName::TestSymbol).size(IconSize::Small).color(
+                        if test.discovered {
+                            Color::Accent
+                        } else {
+                            Color::Muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(small(label).truncate_middle()),
+                    )
+                    .when(!test.discovered, |row| {
+                        row.child(
+                            Icon::new(IconName::CircleHelp)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                    })
+            }
             Row::Dependent(index) => {
                 let module = preview.affected_modules.get(index)?.clone();
                 item.aria_label(module.clone())
@@ -410,6 +567,348 @@ impl Refactoring {
             }
         };
         Some(item.into_any_element())
+    }
+
+    pub(super) fn test_indicator(&self, compact: bool, cx: &Context<Self>) -> Option<AnyElement> {
+        let (amount, tooltip, enabled) = match &self.impact.tests {
+            Tests::Hidden => return None,
+            Tests::Pending => (
+                "…".to_string(),
+                ui::t("Finding related tests…").to_owned(),
+                false,
+            ),
+            Tests::Stale => (
+                "–".to_string(),
+                ui::t("This preview has expired").to_owned(),
+                false,
+            ),
+            Tests::Unavailable => (
+                "?".to_string(),
+                ui::t("Related tests could not be verified.").to_owned(),
+                false,
+            ),
+            Tests::Ready(related) => {
+                let total = related.tests.len();
+                let suffix = if related.partial { "+" } else { "" };
+                let label = if related.partial && related.tests.iter().all(|test| test.discovered) {
+                    ui::t("The test search may be incomplete.")
+                } else if related.partial {
+                    ui::t("Some related tests could not be verified.")
+                } else if total == 0 {
+                    ui::t("No related tests found")
+                } else {
+                    ui::t("Show related tests")
+                };
+                (
+                    if total == 0 && related.partial {
+                        "?".to_owned()
+                    } else {
+                        format!("{total}{suffix}")
+                    },
+                    label.to_owned(),
+                    total > 0,
+                )
+            }
+        };
+        let label = if compact {
+            amount.clone()
+        } else {
+            format!("{}  {amount}", ui::t("Related tests"))
+        };
+        Some(
+            Button::new("java-related-tests", label)
+                .start_icon(Icon::new(IconName::TestSymbol).size(IconSize::Small))
+                .aria_label(format!("{tooltip} · {amount}"))
+                .label_size(LabelSize::Small)
+                .tooltip(Tooltip::text(tooltip))
+                .disabled(!enabled || self.saving)
+                .when(enabled, |button| button.tab_index(0_isize))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.saving {
+                        return;
+                    }
+                    let Some(group) = this
+                        .impact
+                        .groups
+                        .iter_mut()
+                        .find(|group| matches!(group.children.first(), Some(Row::Test(_))))
+                    else {
+                        return;
+                    };
+                    group.collapsed = false;
+                    this.impact.rebuild();
+                    if let Some(index) = this
+                        .impact
+                        .rows
+                        .iter()
+                        .position(|row| matches!(row, Row::Test(_)))
+                    {
+                        this.impact.visible = Some(true);
+                        this.impact.focus.focus(window, cx);
+                        this.impact.select(index);
+                        if !self::compact(window) {
+                            this.select_impact(Row::Test(0), cx);
+                        }
+                        cx.notify();
+                    }
+                }))
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn impact_detail(
+        &self,
+        preview: &JavaPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let scroll = &self.impact.detail_scroll;
+        let mut content = v_flex().w_full().min_w_0().gap_2().p_3();
+        let (label, icon) = match self.impact.detail? {
+            Row::Test(index) => {
+                let Tests::Ready(related) = &self.impact.tests else {
+                    return None;
+                };
+                let test = related.tests.get(index)?;
+                let status = if test.discovered {
+                    ui::t("Discovered")
+                } else {
+                    ui::t("Not verified")
+                };
+                let relation = if test.depth == 1 {
+                    ui::t("Direct call")
+                } else {
+                    ui::t("Indirect call")
+                };
+                content = content
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::TestSymbol)
+                                    .size(IconSize::Small)
+                                    .color(Color::Accent),
+                            )
+                            .child(small(test.module.clone()).truncate_middle())
+                            .child(div().flex_1())
+                            .child(small(status).color(if test.discovered {
+                                Color::Accent
+                            } else {
+                                Color::Warning
+                            })),
+                    )
+                    .child(div().w_full().whitespace_normal().child(
+                        Label::new(format!("{}.{}", test.class, test.method)).buffer_font(cx),
+                    ))
+                    .child(
+                        div()
+                            .id("java-related-path")
+                            .w_full()
+                            .tooltip(Tooltip::text(test.path.clone()))
+                            .child(
+                                small(format!("{}:{}", test.path, test.line))
+                                    .truncate_middle()
+                                    .color(Color::Muted),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .border_t_1()
+                            .border_color(cx.theme().colors().border_variant)
+                            .pt_2()
+                            .child(small(relation).weight(FontWeight::SEMIBOLD)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .whitespace_normal()
+                            .child(small(test.call_path.clone()).buffer_font(cx)),
+                    )
+                    .child(
+                        small(ui::t("Static call path. The test has not been run."))
+                            .color(Color::Muted),
+                    );
+                if let Some(file) = test.change {
+                    content = content.child(
+                        h_flex().child(
+                            Button::new("java-related-change", ui::t("Show test changes"))
+                                .start_icon(Icon::new(IconName::DiffUnified).size(IconSize::Small))
+                                .tab_index(0_isize)
+                                .disabled(self.saving)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.change_file(file as isize - this.cursor as isize, cx);
+                                    this.show_diff(window, cx);
+                                })),
+                        ),
+                    );
+                } else {
+                    content = content.child(
+                        small(ui::t("This test file will not be modified.")).color(Color::Muted),
+                    );
+                }
+                (ui::t("Related test"), IconName::TestSymbol)
+            }
+            Row::Dependent(index) => {
+                let module = preview.affected_modules.get(index)?.clone();
+                content=content.child(Label::new(module).weight(FontWeight::MEDIUM))
+                    .child(div().whitespace_normal().child(small(ui::t("This module depends on a changed module. Check its callers and tests.")).color(Color::Muted)));
+                (ui::t("Potentially affected modules"), IconName::GitBranch)
+            }
+            _ => return None,
+        };
+        let file = self.cursor;
+        Some(
+            v_flex()
+                .h_full()
+                .min_h_0()
+                .min_w_0()
+                .flex_1()
+                .overflow_hidden()
+                .debug_selector(|| "java-impact-detail".into())
+                .child(
+                    h_flex()
+                        .px_2()
+                        .h_8()
+                        .w_full()
+                        .flex_none()
+                        .gap_1p5()
+                        .border_b_1()
+                        .border_color(cx.theme().colors().border_variant)
+                        .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+                        .child(small(label).weight(FontWeight::SEMIBOLD))
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("return-to-diff", ui::t("Back to changes"))
+                                .label_size(LabelSize::Small)
+                                .tab_index(0_isize)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.change_file(file as isize - this.cursor as isize, cx);
+                                    this.show_diff(window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("java-impact-detail-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(scroll)
+                                .child(content),
+                        )
+                        .vertical_scrollbar_for(scroll, window, cx),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn has_warning_toggle(&self, window: &Window) -> bool {
+        matches!(self.step, Some(Step::Preview(_)))
+            && self.invalid.is_none()
+            && self.error.is_none()
+            && !self.impact.warnings.is_empty()
+            && short(window)
+    }
+
+    pub(super) fn toggle_warnings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.impact.warnings_expanded = !self.impact.warnings_expanded;
+        self.impact.warning_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn warning_key(
+        &mut self,
+        key: &str,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.impact.warning_focus.is_focused(window) {
+            match key {
+                "tab" => self.focus.focus(window, cx),
+                "space" | "enter" => self.toggle_warnings(window, cx),
+                "up" if self.impact.warnings_expanded => {
+                    self.impact.warning_rows.scroll_by(px(-22.))
+                }
+                "down" if self.impact.warnings_expanded => {
+                    self.impact.warning_rows.scroll_by(px(22.))
+                }
+                _ => return false,
+            }
+        } else if key == "tab" && shift && self.focus.is_focused(window) {
+            self.impact.warning_focus.focus(window, cx);
+        } else {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn warning_summary(
+        &self,
+        undo: bool,
+        consequence: &'static str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let expanded = self.impact.warnings_expanded;
+        let label = format!(
+            "{}  {}",
+            ui::t("Review warnings"),
+            self.impact.warnings.len()
+        );
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .gap_2()
+            .child(
+                Button::new("java-warning-toggle", label.clone())
+                    .track_focus(&self.impact.warning_focus)
+                    .tab_index(0_isize)
+                    .aria_expanded(expanded)
+                    .tooltip(Tooltip::text(format!("{label}  ·  Shift+Tab")))
+                    .label_size(LabelSize::Small)
+                    .color(Color::Warning)
+                    .start_icon(
+                        Icon::new(IconName::Warning)
+                            .size(IconSize::Small)
+                            .color(Color::Warning),
+                    )
+                    .end_icon(
+                        Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronUp
+                        })
+                        .size(IconSize::XSmall),
+                    )
+                    .disabled(self.saving)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_warnings(window, cx))),
+            )
+            .child(
+                div()
+                    .id("refactoring-save-consequence")
+                    .flex_1()
+                    .min_w_0()
+                    .aria_label(consequence)
+                    .tooltip(Tooltip::text(consequence))
+                    .child(
+                        small(if undo {
+                            ui::t("Undo and save all files")
+                        } else {
+                            ui::t("Save all files. Undo together.")
+                        })
+                        .color(Color::Muted)
+                        .truncate(),
+                    ),
+            )
     }
 
     pub(super) fn impact_warnings(
@@ -435,7 +934,9 @@ impl Refactoring {
         );
         div()
             .id("java-refactoring-warnings")
-            .role(Role::Alert)
+            .debug_selector(|| "java-refactoring-warnings".into())
+            .role(Role::Group)
+            .aria_label(ui::t("Review warnings"))
             .w_full()
             .min_w_0()
             .flex_none()
@@ -573,5 +1074,46 @@ mod tests {
         impact.select_file(1, files.get(1).expect("other module"));
         assert!(impact.notices.is_empty());
         assert_eq!(impact.rows.get(impact.cursor), Some(&Row::File(1)));
+    }
+    #[gpui::test]
+    fn java_refactoring_discovery_never_moves_the_review_or_revives_after_expiration(cx: &mut App) {
+        let mut impact = Impact::new(cx);
+        let files = [
+            change(Some("core"), "core/Order.java"),
+            change(Some("app"), "app/App.java"),
+        ];
+        impact.reset(&files, 1, &[]);
+        impact.select_file(1, files.get(1).expect("selected source"));
+        let cursor = impact.cursor;
+        let found = || RelatedTests {
+            partial: true,
+            tests: ["service", "client"]
+                .map(|module| project::java_refactoring::RelatedTest {
+                    module: module.into(),
+                    class: format!("sample.{module}.OrderTest"),
+                    method: "contextLoads".into(),
+                    path: format!("{module}/OrderTest.java"),
+                    line: 88,
+                    call_path: "contextLoads → message".into(),
+                    depth: 1,
+                    discovered: module == "service",
+                    change: None,
+                })
+                .to_vec(),
+        };
+        impact.loading_tests();
+        impact.finish_tests(Some(found()));
+        assert_eq!(impact.test_count(), Some(2));
+        assert_eq!(impact.cursor, cursor);
+        assert_eq!(impact.rows.get(cursor), Some(&Row::File(1)));
+        assert_eq!(impact.rows.last(), Some(&Row::Test(1)));
+        assert_eq!(impact.modules, 2);
+        assert_eq!(impact.operations, 0);
+        impact.detail = Some(Row::Test(1));
+        impact.expire_tests();
+        impact.finish_tests(Some(found()));
+        assert!(!impact.showing_detail());
+        assert!(impact.test_count().is_none());
+        assert!(!impact.rows.iter().any(|row| matches!(row, Row::Test(_))));
     }
 }

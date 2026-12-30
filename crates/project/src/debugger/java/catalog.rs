@@ -325,6 +325,7 @@ impl JavaCatalog {
         &self,
         module: &str,
         spec: &TestSpec,
+        relation: Option<&crate::java_context::TestRelation>,
         cx: &mut AsyncApp,
     ) -> Result<Vec<String>> {
         ensure!(self.complete, "Refresh Java test discovery");
@@ -338,7 +339,12 @@ impl JavaCatalog {
                     .context("Test not found")?;
                 let methods = Self::method_list(&self.binding, target, cx).await?;
                 ensure!(
-                    methods.iter().any(|item| item.name == method),
+                    methods.iter().any(|item| item.name == method
+                        && relation.is_none_or(|relation| relation.matches_location(
+                            self.tree,
+                            &target.path,
+                            item.line
+                        ))),
                     "JDT LS did not discover the selected method"
                 );
             }
