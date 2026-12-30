@@ -1,4 +1,3 @@
-mod command_palette_settings;
 mod persistence;
 
 use std::{
@@ -14,7 +13,6 @@ use command_palette_hooks::{
     CommandInterceptItem, CommandInterceptResult, CommandPaletteFilter,
     GlobalCommandPaletteInterceptor,
 };
-use command_palette_settings::CommandPaletteSettings;
 
 use fuzzy_nucleo::{StringMatch, StringMatchCandidate};
 use gpui::{
@@ -30,13 +28,12 @@ use ui::{
     ButtonLike, HighlightedLabel, KeyBinding, ListItem, ListItemSpacing, Tooltip, prelude::*,
 };
 use util::ResultExt;
-use workspace::{ActionContext, ModalView, Workspace, WorkspaceSettings};
+use workspace::{ActionContext, ActionHistorySettings, ModalView, Workspace, WorkspaceSettings};
 use zed_actions::{ChangeKeybinding, OpenZedUrl, command_palette::Toggle};
 
 actions!(command_palette, [RemoveSelected]);
 
 pub fn init(cx: &mut App) {
-    CommandPaletteSettings::register(cx);
     command_palette_hooks::init(cx);
     cx.observe_new(CommandPalette::register).detach();
 }
@@ -493,7 +490,7 @@ impl CommandPaletteDelegate {
     /// We only account for commands triggered directly via command palette and not by e.g. keystrokes because
     /// if a user already knows a keystroke for a command, they are unlikely to use a command palette to look for it.
     fn command_usage(&self, cx: &App) -> HashMap<SharedString, CommandUsage> {
-        if !CommandPaletteSettings::get_global(cx).use_command_history {
+        if !ActionHistorySettings::get_global(cx).use_command_history {
             return HashMap::new();
         }
 
@@ -1509,8 +1506,8 @@ mod tests {
         });
 
         picker.update_in(cx, |picker, window, cx| {
-            CommandPaletteSettings::override_global(
-                CommandPaletteSettings {
+            ActionHistorySettings::override_global(
+                ActionHistorySettings {
                     use_command_history: false,
                 },
                 cx,
@@ -1540,8 +1537,8 @@ mod tests {
         assert_eq!(db.list_commands_used().unwrap().len(), 2);
 
         picker.update_in(cx, |picker, window, cx| {
-            CommandPaletteSettings::override_global(
-                CommandPaletteSettings {
+            ActionHistorySettings::override_global(
+                ActionHistorySettings {
                     use_command_history: true,
                 },
                 cx,

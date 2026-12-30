@@ -29,8 +29,8 @@ use project::{
 use settings::Settings;
 use util::ResultExt;
 use workspace::{
-    ActionContext, DismissDecision, MAX_RECENT_SELECTIONS, ModalView, SplitDirection, Workspace,
-    item::PreviewTabsSettings, notifications::NotifyResultExt,
+    ActionContext, ActionHistorySettings, DismissDecision, MAX_RECENT_SELECTIONS, ModalView,
+    SplitDirection, Workspace, item::PreviewTabsSettings, notifications::NotifyResultExt,
 };
 use zed_actions::{ChangeKeybinding, search};
 
@@ -38,7 +38,29 @@ use providers::file_query;
 use scopes::SymbolScope;
 
 type CommandName = fn(&dyn Action, &App) -> Option<SharedString>;
-type History = VecDeque<(Tab, String)>;
+#[derive(Default)]
+struct History {
+    queries: VecDeque<(Tab, String)>,
+    // Keep only stable action IDs for this workspace. Arguments can contain
+    // project data, and each new search must resolve the live action again.
+    actions: VecDeque<&'static str>,
+}
+
+impl History {
+    fn remember(&mut self, name: &'static str) {
+        self.actions.retain(|previous| *previous != name);
+        self.actions.push_front(name);
+        self.actions.truncate(60);
+    }
+
+    fn clear(&mut self, tab: Tab) {
+        self.queries
+            .retain(|(source, _)| tab != Tab::All && *source != tab);
+        if matches!(tab, Tab::Actions | Tab::All) {
+            self.actions.clear();
+        }
+    }
+}
 
 pub fn init_search_everywhere(cx: &mut App, command_name: CommandName) {
     register_search(cx, command_name, SymbolIndex::shared)
@@ -50,7 +72,18 @@ fn register_search(
     make_index: impl Fn(Entity<Project>, &mut App) -> Entity<SymbolIndex> + 'static,
 ) {
     cx.observe_new(move |workspace: &mut Workspace, _, cx| {
-        let history = cx.new(|_| History::new());
+        let history = cx.new(|cx: &mut Context<History>| {
+            cx.observe_global::<settings::SettingsStore>(|history, cx| {
+                if !ActionHistorySettings::get_global(cx).use_command_history
+                    && !history.actions.is_empty()
+                {
+                    history.actions.clear();
+                    cx.notify();
+                }
+            })
+            .detach();
+            History::default()
+        });
         let index = make_index(workspace.project().clone(), cx);
         register::<search::SearchEverywhere>(workspace, Tab::All, command_name, &history, &index);
         register::<search::FindClass>(workspace, Tab::Classes, command_name, &history, &index);
@@ -172,6 +205,11 @@ fn register<A: Action>(
                     this.search_index(window, cx);
                 },
             )];
+            subscriptions.push(cx.observe_in(&history, window, |this, _, window, cx| {
+                if this.tab == Tab::Actions && this.query.is_empty() {
+                    this.refresh(window, cx);
+                }
+            }));
             subscriptions.push(cx.observe_in(&project, window, |this, _, _, cx| {
                 this.check_scope(cx);
             }));
@@ -548,9 +586,11 @@ impl ModalView for SearchEverywhere {
         }
         if !self.query.trim().is_empty() {
             self.history.update(cx, |history, _| {
-                history.retain(|(tab, query)| *tab != self.tab || *query != self.query);
-                history.push_front((self.tab, self.query.clone()));
-                history.truncate(60);
+                history
+                    .queries
+                    .retain(|(tab, query)| *tab != self.tab || *query != self.query);
+                history.queries.push_front((self.tab, self.query.clone()));
+                history.queries.truncate(60);
             });
         }
         DismissDecision::Dismiss(true)
@@ -1029,6 +1069,7 @@ impl SearchEverywhere {
             None
         };
         let command_name = self.command_name;
+        let history = self.history.clone();
         let action = action.boxed_clone();
         self.dismiss_and_dispatch(window, cx, move |context, window, cx| {
             let action = action.as_ref();
@@ -1040,6 +1081,9 @@ impl SearchEverywhere {
                     request.dispatch_if_current(action, &context.focus, window, cx);
                 }
             } else if context.unavailable_reason(action, window, cx).is_none() {
+                if ActionHistorySettings::get_global(cx).use_command_history {
+                    history.update(cx, |history, _| history.remember(action.name()));
+                }
                 context.focus.dispatch_action(action, window, cx);
             }
         });

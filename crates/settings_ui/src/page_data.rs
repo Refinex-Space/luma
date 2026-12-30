@@ -4199,12 +4199,12 @@ fn search_and_files_page() -> SettingsPage {
         ]
     }
 
-    fn command_palette_section() -> [SettingsPageItem; 2] {
+    fn action_history_section() -> [SettingsPageItem; 2] {
         [
-            SettingsPageItem::SectionHeader("Command Palette"),
+            SettingsPageItem::SectionHeader("Find Action"),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Use Command History",
-                description: "Whether to use command history ranking for sorting in the command palette.",
+                description: "Show recent actions first when you open Find Action. Use command history to rank Vim commands too.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("command_palette.use_command_history"),
@@ -4443,7 +4443,7 @@ fn search_and_files_page() -> SettingsPage {
         title: "Search & Files",
         items: concat_sections![
             search_section(),
-            command_palette_section(),
+            action_history_section(),
             file_finder_section(),
             file_scan_section(),
         ],

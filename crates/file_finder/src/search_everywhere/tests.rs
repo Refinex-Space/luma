@@ -908,6 +908,7 @@ async fn history_restores_queries_and_mouse_opens_a_result(cx: &mut TestAppConte
             modal
                 .history
                 .read(cx)
+                .queries
                 .iter()
                 .any(|(tab, query)| *tab == Tab::Files && query == "reader.rs:2")
         );
@@ -2437,5 +2438,152 @@ async fn batched_navigation_obeys_changes_to_nested_policy_before_repainting(
                 }
             }
         });
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn empty_editor_links_open_the_same_search_tabs_and_recent_files_as_the_keymap(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, cx) = setup(cx).await;
+    let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+    pane.update_in(cx, |pane, window, cx| {
+        pane.close_all_items(&workspace::pane::CloseAllItems::default(), window, cx)
+    })
+    .await
+    .expect("close both source tabs");
+    cx.focus(&pane);
+    cx.simulate_resize(size(px(520.), px(450.)));
+    settle(cx);
+    assert!(cx.debug_bounds("idle-commands").is_none());
+    for (name, tab, mac, other) in [
+        (
+            "idle-find-action",
+            Tab::Actions,
+            "cmd-shift-a",
+            "ctrl-shift-a",
+        ),
+        ("idle-go-to-file", Tab::Files, "cmd-shift-o", "ctrl-shift-n"),
+    ] {
+        let row = cx.debug_bounds(name).expect("navigation link");
+        assert!(
+            cx.debug_bounds("idle-actions")
+                .expect("editor")
+                .contains(&row.center())
+        );
+        cx.simulate_click(row.center(), Modifiers::none());
+        settle(cx);
+        modal(&workspace, cx).read_with(cx, |modal, _| assert_eq!(modal.tab, tab));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            mac
+        } else {
+            other
+        });
+        settle(cx);
+        modal(&workspace, cx).read_with(cx, |modal, _| assert_eq!(modal.tab, tab));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+    }
+    let recent = cx.debug_bounds("idle-recent").expect("recent files");
+    cx.simulate_click(recent.center(), Modifiers::none());
+    settle(cx);
+    assert!(cx.debug_bounds("recent-edits-filter").is_some());
+    assert!(cx.debug_bounds("recent-row-0").is_some());
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert!(workspace.read_with(cx, |workspace, cx| workspace.active_item(cx).is_some()));
+}
+
+#[gpui::test]
+async fn find_action_history_prioritizes_only_dispatched_actions_in_empty_queries(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, cx) = setup(cx).await;
+    let open = |cx: &mut VisualTestContext| {
+        cx.dispatch_action(search::FindAction);
+        settle(cx);
+        modal(&workspace, cx)
+    };
+    let names = |modal: &Entity<SearchEverywhere>, cx: &VisualTestContext| {
+        modal.read_with(cx, |modal, _| {
+            modal
+                .hits
+                .iter()
+                .map(|hit| hit.location.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let initial = names(&open(cx), cx);
+    assert!(initial.len() > 1);
+    assert_ne!(
+        initial.first().map(|name| name.as_ref()),
+        Some("editor::SelectAll")
+    );
+    cx.simulate_input("select all");
+    settle(cx);
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert_eq!(names(&open(cx), cx), initial);
+    cx.simulate_input("select all");
+    settle(cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    let reordered = names(&open(cx), cx);
+    assert_eq!(
+        reordered.first().map(|name| name.as_ref()),
+        Some("editor::SelectAll")
+    );
+    assert_eq!(reordered.len(), initial.len());
+    cx.simulate_input("find file");
+    settle(cx);
+    assert_eq!(
+        names(&modal(&workspace, cx), cx)
+            .first()
+            .map(|name| name.as_ref()),
+        Some("search::FindFile")
+    );
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    for enabled in [false, true] {
+        cx.update(|_, cx| {
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .command_palette
+                        .get_or_insert_default()
+                        .use_command_history = Some(enabled);
+                });
+            });
+        });
+        settle(cx);
+        assert_eq!(names(&open(cx), cx), initial);
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        open(cx);
+        cx.simulate_input("select all");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        let actions = open(cx);
+        assert_eq!(names(&actions, cx), reordered);
+        let history = cx.debug_bounds("ICON-Clock").expect("history");
+        cx.simulate_click(history.center(), Modifiers::none());
+        settle(cx);
+        let clear = cx
+            .debug_bounds("MENU_ITEM-Clear history")
+            .expect("clear history");
+        cx.simulate_click(clear.center(), Modifiers::none());
+        settle(cx);
+        assert_eq!(names(&actions, cx), initial);
+        assert!(actions.read_with(cx, |actions, cx| {
+            actions.history.read(cx).queries.is_empty()
+        }));
     }
 }

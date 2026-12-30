@@ -167,9 +167,9 @@ use util::{
 };
 use uuid::Uuid;
 pub use workspace_settings::{
-    AccessibleMode, AutosaveSetting, BottomDockLayout, EncodingDisplayOptions, FocusFollowsMouse,
-    RestoreOnStartupBehavior, StatusBarSettings, TabBarSettings, WorkspaceSettings,
-    closing_last_window_quits_app, observe_accessible_mode,
+    AccessibleMode, ActionHistorySettings, AutosaveSetting, BottomDockLayout,
+    EncodingDisplayOptions, FocusFollowsMouse, RestoreOnStartupBehavior, StatusBarSettings,
+    TabBarSettings, WorkspaceSettings, closing_last_window_quits_app, observe_accessible_mode,
 };
 use zed_actions::{Spawn, auto_update::Check, feedback::FileBugReport, theme::ToggleMode};
 
@@ -20243,7 +20243,10 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("idle-reopen").is_none());
         assert!(cx.debug_bounds("idle-search").is_some());
-        assert!(cx.debug_bounds("idle-commands").is_some());
+        assert!(cx.debug_bounds("idle-project").is_some());
+        assert!(cx.debug_bounds("idle-go-to-file").is_some());
+        assert!(cx.debug_bounds("idle-recent").is_some());
+        assert!(cx.debug_bounds("idle-find-action").is_some());
         assert!(cx.debug_bounds("idle-agent").is_some());
         cx.update(|_, cx| {
             SettingsStore::update_global(cx, |settings, cx| {

@@ -211,6 +211,7 @@ impl SearchEverywhere {
                     let mut seen = collections::HashSet::default();
                     for (_, query) in history
                         .read(cx)
+                        .queries
                         .iter()
                         .filter(|(source, query)| {
                             (tab == Tab::All || *source == tab) && seen.insert(query.clone())
@@ -226,15 +227,21 @@ impl SearchEverywhere {
                         });
                     }
                     if seen.is_empty() {
-                        return menu.header(ui::t("No recent searches"));
+                        if !matches!(tab, Tab::Actions | Tab::All)
+                            || history.read(cx).actions.is_empty()
+                        {
+                            return menu.header(ui::t("No recent searches"));
+                        }
+                    } else {
+                        menu = menu.separator();
                     }
                     let history = history.clone();
-                    menu.separator()
-                        .entry(ui::t("Clear history"), None, move |_, cx| {
-                            history.update(cx, |history, _| {
-                                history.retain(|(source, _)| tab != Tab::All && *source != tab)
-                            });
-                        })
+                    menu.entry(ui::t("Clear history"), None, move |_, cx| {
+                        history.update(cx, |history, cx| {
+                            history.clear(tab);
+                            cx.notify();
+                        });
+                    })
                 }))
             })
     }

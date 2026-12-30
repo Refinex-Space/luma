@@ -24,7 +24,9 @@ use settings::{DefaultOpenBehavior, Settings};
 use ui::{ButtonLike, Divider, DividerColor, KeyBinding, Vector, VectorName, prelude::*};
 use ui_input::{ErasedEditorEvent, InputField};
 use util::{ResultExt, paths::PathExt};
-use zed_actions::{Extensions, OpenKeymap, OpenSettings, assistant::ToggleFocus, command_palette};
+use zed_actions::{
+    Extensions, OpenKeymap, OpenSettings, assistant::ToggleFocus, file_finder, project_panel,
+};
 
 #[derive(PartialEq, Clone, Debug, Deserialize, Serialize, JsonSchema, Action)]
 #[action(namespace = welcome)]
@@ -76,6 +78,7 @@ struct SectionButton {
     icon: IconName,
     action: Box<dyn Action>,
     panel: Option<AgentPanelToggle>,
+    compact: bool,
     tab_index: usize,
     focus_handle: FocusHandle,
 }
@@ -93,6 +96,7 @@ impl SectionButton {
             icon,
             action: action.boxed_clone(),
             panel: None,
+            compact: false,
             tab_index,
             focus_handle,
         }
@@ -107,6 +111,14 @@ impl RenderOnce for SectionButton {
 
         ButtonLike::new(id)
             .aria_label(self.label.clone())
+            .when(self.compact, |button| {
+                let label = self.label.clone();
+                let action = self.action.boxed_clone();
+                let focus = self.focus_handle.clone();
+                button.tooltip(move |_, cx| {
+                    ui::Tooltip::for_action_in(label.clone(), action.as_ref(), &focus, cx)
+                })
+            })
             .when_some(
                 binding.keyboard_shortcut_text(window, cx),
                 |button, shortcut| button.aria_keyshortcuts(shortcut),
@@ -135,9 +147,13 @@ impl RenderOnce for SectionButton {
                                     .color(Color::Muted)
                                     .size(IconSize::Small),
                             )
-                            .child(Label::new(self.label).truncate()),
+                            .child(
+                                Label::new(self.label)
+                                    .when(self.compact, |label| label.size(LabelSize::Small))
+                                    .truncate(),
+                            ),
                     )
-                    .child(binding),
+                    .when(!self.compact, |row| row.child(binding)),
             )
             .on_click(move |_, window, cx| {
                 if let Some(panel) = &self.panel {
@@ -154,11 +170,15 @@ pub(super) fn idle_actions(
     split: bool,
     can_reopen: bool,
     tools: Option<Vec<AgentTool>>,
+    size: gpui::Size<Pixels>,
+    window: &Window,
     cx: &App,
-) -> impl IntoElement {
+) -> gpui::Stateful<Div> {
+    let narrow = size.width < window.rem_size() * 16.;
     let mut rows = Vec::new();
     let mut add = |id: &'static str, title: &'static str, icon, action: &dyn Action| {
-        let button = SectionButton::new(ui::t(title), icon, action, rows.len(), focus.clone());
+        let mut button = SectionButton::new(ui::t(title), icon, action, rows.len(), focus.clone());
+        button.compact = narrow;
         rows.push(div().w_full().debug_selector(|| id.into()).child(button));
     };
     add(
@@ -168,6 +188,24 @@ pub(super) fn idle_actions(
         &zed_actions::search::SearchEverywhere,
     );
     if !split && tools.is_none() {
+        add(
+            "idle-project",
+            "Project",
+            IconName::FileTree,
+            &project_panel::ToggleFocus,
+        );
+        add(
+            "idle-go-to-file",
+            "Go to File",
+            IconName::File,
+            &zed_actions::search::FindFile,
+        );
+        add(
+            "idle-recent",
+            "Recent Files",
+            IconName::Clock,
+            &file_finder::RecentFiles,
+        );
         add(
             "idle-search",
             "Find in Files",
@@ -186,10 +224,10 @@ pub(super) fn idle_actions(
     }
     if !split {
         add(
-            "idle-commands",
-            "Open Command Palette",
-            IconName::ListCollapse,
-            &command_palette::Toggle,
+            "idle-find-action",
+            "Find Action",
+            IconName::Command,
+            &zed_actions::search::FindAction,
         );
         if tools.is_none() && AgentSettings::get_global(cx).enabled(cx) {
             add(
@@ -201,7 +239,7 @@ pub(super) fn idle_actions(
         }
     }
 
-    let agent_mode = tools.is_some();
+    let compact = tools.is_some() || size.height < window.rem_size() * 30.;
     if let Some(tools) = tools {
         let mut group = v_flex()
             .w_full()
@@ -217,6 +255,7 @@ pub(super) fn idle_actions(
                 label: tool.label.into(),
                 icon: tool.icon,
                 action: tool.action,
+                compact: narrow,
                 panel: match tool.target {
                     AgentToolTarget::Panel(panel) => Some(panel),
                     AgentToolTarget::Command(_) => None,
@@ -234,7 +273,7 @@ pub(super) fn idle_actions(
         .size_full()
         .overflow_y_scroll()
         .items_center()
-        .px_3()
+        .when_else(narrow, |area| area.px_1(), |area| area.px_3())
         .py_3()
         .child(div().flex_1())
         .child(
@@ -244,12 +283,13 @@ pub(super) fn idle_actions(
                 .flex_none()
                 .gap_1()
                 .when(!split, |content| {
-                    let logo_size = if agent_mode { 48_f32 } else { 88_f32 };
-                    content.when(!agent_mode, |content| content.pb_12()).child(
+                    let logo_size = if compact { 40_f32 } else { 88_f32 };
+                    content.when(!compact, |content| content.pb_12()).child(
                         h_flex()
                             .debug_selector(|| "idle-logo".into())
                             .justify_center()
-                            .mb_5()
+                            .when(compact, |logo| logo.mb_2())
+                            .when(!compact, |logo| logo.mb_5())
                             .opacity(0.4)
                             .child(
                                 Vector::square(VectorName::LumaLogo, rems_from_px(logo_size))

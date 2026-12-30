@@ -11,6 +11,23 @@ pub use settings::{
 };
 use settings::{CommandAliasTarget, SettingsStore};
 
+#[derive(Clone, Debug, PartialEq, RegisterSetting)]
+pub struct ActionHistorySettings {
+    pub use_command_history: bool,
+}
+
+impl Settings for ActionHistorySettings {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        Self {
+            use_command_history: content
+                .command_palette
+                .as_ref()
+                .and_then(|settings| settings.use_command_history)
+                .expect("missing default for command_palette.use_command_history"),
+        }
+    }
+}
+
 #[derive(RegisterSetting)]
 pub struct WorkspaceSettings {
     pub active_pane_modifiers: ActivePanelModifiers,

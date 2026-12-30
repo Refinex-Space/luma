@@ -1070,9 +1070,12 @@ impl Pane {
                 .rev()
                 .any(|entry| history.paths_by_item.contains_key(&entry.item.id()))
         };
+        let focus = self.focus_handle.clone();
         Some(
-            crate::welcome::idle_actions(self.focus_handle.clone(), split, can_reopen, tools, cx)
-                .into_any_element(),
+            gpui::container_query(move |size, window, cx| {
+                crate::welcome::idle_actions(focus, split, can_reopen, tools, size, window, cx)
+            })
+            .into_any_element(),
         )
     }
 

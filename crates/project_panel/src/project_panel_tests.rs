@@ -241,6 +241,40 @@ async fn test_opening_file_with_project_panel_previews_disabled(cx: &mut gpui::T
     });
 }
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn empty_editor_project_link_and_shortcut_focus_the_same_tool_window(
+    cx: &mut TestAppContext,
+) {
+    let (panel, mut cx) = project_view_panel(cx).await;
+    let workspace = panel.read_with(&cx, |panel, _| {
+        panel.workspace.upgrade().expect("workspace")
+    });
+    let pane = workspace.read_with(&cx, |workspace, _| workspace.active_pane().clone());
+    for from_keyboard in [false, true] {
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.close_panel::<ProjectPanel>(window, cx);
+            window.focus(&pane.focus_handle(cx), cx);
+        });
+        cx.run_until_parked();
+        if from_keyboard {
+            cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-1"
+            } else {
+                "alt-1"
+            });
+        } else {
+            let row = cx.debug_bounds("idle-project").expect("Project link");
+            cx.simulate_click(row.center(), Modifiers::none());
+        }
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(panel.focus_handle(cx).contains_focused(window, cx));
+            assert!(workspace.read(cx).active_item(cx).is_none());
+        });
+    }
+}
+
 #[gpui::test]
 async fn local_history_uses_the_selected_tree_path_with_no_open_editor(cx: &mut TestAppContext) {
     let (panel, mut cx) = project_view_panel(cx).await;

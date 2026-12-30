@@ -207,6 +207,15 @@ impl SearchEverywhere {
                                 .filter_map(|position| position.checked_sub(offset))
                                 .collect();
                             let verb = english.split_once(": ").map_or(english, |(_, verb)| verb);
+                            let rank = if query.is_empty() {
+                                let recent = &this.history.read(cx).actions;
+                                recent
+                                    .iter()
+                                    .position(|name| *name == command.action.name())
+                                    .unwrap_or(recent.len() + index)
+                            } else {
+                                index
+                            };
                             Some(Hit {
                                 tab: Tab::Actions,
                                 title,
@@ -214,7 +223,7 @@ impl SearchEverywhere {
                                 location: command.action.name().into(),
                                 target: Target::Action(matched.candidate_id),
                                 positions,
-                                rank: (3 + match_quality(verb, &query), index),
+                                rank: (3 + match_quality(verb, &query), rank),
                                 symbol_score: 0.,
                             })
                         })

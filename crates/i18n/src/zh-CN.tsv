@@ -2977,7 +2977,6 @@ Open	打开
 Open Agent Panel	打开智能体面板
 Open Application Menu	打开应用菜单
 Open Channel Notes	打开频道笔记
-Open Command Palette	打开命令面板
 Open Commit Modal	打开提交对话框
 Open Commit Permalink	打开提交永久链接
 Open Debug Adapter Logs	打开调试适配器日志
@@ -5161,7 +5160,7 @@ Whether to stick parent directories at top of the project panel.	将上级目录
 Whether to stick scopes to the top of the editor	将当前作用域固定在编辑器顶部。
 Whether to suggest installing extensions based on the files you open.	根据打开的文件推荐安装相应扩展。
 Whether to use additional LSP queries to format (and amend) the code after every "trigger" symbol input, defined by LSP server capabilities	每次输入语言服务器指定的触发符号后，发送额外的 LSP 请求来格式化和调整代码。
-Whether to use command history ranking for sorting in the command palette.	根据命令历史记录对命令面板中的结果排序。
+Show recent actions first when you open Find Action. Use command history to rank Vim commands too.	打开「查找操作」时优先显示近期执行的操作。Vim 命令也会参考使用记录排序。
 Whether to use language servers to provide code intelligence.	使用语言服务器提供智能代码功能。
 Whether to zoom the editor font size with the mouse wheel while holding the primary modifier key.	按住主修饰键并滚动鼠标滚轮时调整编辑器字号。
 Whether type hints should be shown.	显示类型提示。

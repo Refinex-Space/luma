@@ -504,6 +504,20 @@ pub mod text_finder {
     );
 }
 
+pub mod file_finder {
+    use gpui::actions;
+
+    actions!(
+        file_finder,
+        [
+            /// Shows files visited in the current workspace.
+            RecentFiles,
+            /// Shows recent navigation locations in the current workspace.
+            RecentLocations
+        ]
+    );
+}
+
 pub mod project_panel {
     use gpui::actions;
 

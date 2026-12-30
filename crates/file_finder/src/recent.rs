@@ -9,7 +9,6 @@ use file_icons::FileIcons;
 use fuzzy_nucleo::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
     Action, App, Context, DismissEvent, EntityId, Focusable, Role, Task, WeakEntity, Window,
-    actions,
 };
 use language::{Bias, BufferSnapshot, Point, ToPoint};
 use open_path_prompt::file_finder_settings::FileFinderSettings;
@@ -20,15 +19,7 @@ use ui::{HighlightedLabel, ListItem, ListItemSpacing, Switch, prelude::*};
 use util::ResultExt;
 use workspace::{MAX_RECENT_SELECTIONS, NavigationEntry, Workspace};
 
-actions!(
-    file_finder,
-    [
-        /// Shows files visited in the current workspace.
-        RecentFiles,
-        /// Shows recent navigation locations in the current workspace.
-        RecentLocations
-    ]
-);
+pub use zed_actions::file_finder::{RecentFiles, RecentLocations};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
