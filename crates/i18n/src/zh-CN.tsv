@@ -5897,6 +5897,9 @@ The draft changed. Review it again.	草稿已更改，请重新检查。
 The draft contains unsupported control characters.	草稿包含不受支持的控制字符。
 The file can no longer be safely edited.	无法继续安全地编辑该文件。
 The file changed. Refresh the preview.	文件已更改，请刷新预览。
+The file operation ended before publishing its result.	文件操作意外中断，请检查文件状态。
+The file moved or was removed while waiting to save. Save again.	等待保存时文件已移动或移除，请核对位置后重新保存。
+Worktree moved while saving. Save again	保存时工作树位置已更改，请重新保存。
 The file is no longer available.	该文件已不可用。
 The folder changed. Review the selection again.	文件夹已更改，请重新检查所选项目。
 The item changed. Refresh the folder and try again.	项目已更改，请刷新文件夹后重试。

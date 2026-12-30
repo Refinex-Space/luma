@@ -399,3 +399,122 @@ async fn saved_buffer_history_survives_a_real_reopen_without_accepting_replaced_
         .await;
     assert!(preview.is_err() || preview.is_ok_and(|preview| !preview.conflicts.is_empty()));
 }
+#[gpui::test]
+async fn local_history_consecutive_saves_publish_in_order_and_keep_later_edits(
+    cx: &mut TestAppContext,
+) {
+    let (_temporary, root) = setup(cx);
+    let file = root.join("src/Order.txt");
+    fs::write(&file, "one\r\n").expect("source");
+    let (project, _) = open(&root, cx).await;
+    let handle = buffer(&project, &file, cx).await;
+    for (earlier, later) in [
+        ("two\n", "three\n"),
+        ("a much longer first revision\n", "short\n"),
+        ("first\n", "终版\n"),
+    ] {
+        let mut saves = Vec::new();
+        for content in [earlier, later] {
+            handle.update(cx, |buffer, cx| buffer.set_text(content, cx));
+            saves.push(project.update(cx, |project, cx| project.save_buffer(handle.clone(), cx)));
+        }
+        for save in saves.into_iter().rev() {
+            save.await.expect("both saves");
+        }
+        assert_eq!(
+            fs::read_to_string(&file).expect("last request"),
+            later.replace('\n', "\r\n")
+        );
+        handle.read_with(cx, |buffer, _| {
+            assert_eq!(buffer.text(), later);
+            assert!(!buffer.is_dirty() && !buffer.has_conflict());
+        });
+    }
+    handle.update(cx, |buffer, cx| buffer.set_text("saving\n", cx));
+    let save = project.update(cx, |project, cx| project.save_buffer(handle.clone(), cx));
+    handle.update(cx, |buffer, cx| buffer.set_text("typed later\n", cx));
+    save.await.expect("earlier version");
+    assert_eq!(
+        fs::read_to_string(&file).expect("frozen text"),
+        "saving\r\n"
+    );
+    handle.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.text(), "typed later\n");
+        assert!(buffer.is_dirty() && !buffer.has_conflict());
+    });
+}
+#[gpui::test]
+async fn local_history_save_all_awaits_good_writes_when_one_buffer_has_no_file(
+    cx: &mut TestAppContext,
+) {
+    let (_temporary, root) = setup(cx);
+    let path = root.join("src/Good.txt");
+    fs::write(&path, "original").expect("input");
+    let (project, _) = open(&root, cx).await;
+    let good = buffer(&project, &path, cx).await;
+    good.update(cx, |buffer, cx| buffer.set_text("changed", cx));
+    let scratch = project.update(cx, |project, cx| {
+        project.create_local_buffer("unbound", None, false, cx)
+    });
+    let outcome = project
+        .update(cx, |project, cx| {
+            project.save_buffers([good.clone(), scratch].into_iter().collect(), cx)
+        })
+        .await;
+    assert!(outcome.is_err(), "unbound buffer cannot be written");
+    assert_eq!(
+        fs::read_to_string(&path).expect("completed write"),
+        "changed"
+    );
+    assert!(!good.read_with(cx, |buffer, _| buffer.is_dirty()));
+}
+
+#[gpui::test]
+async fn local_history_concurrent_save_as_does_not_redirect_the_same_untitled_buffer(
+    cx: &mut TestAppContext,
+) {
+    let (_temporary, root) = setup(cx);
+    let (project, tree) = open(&root, cx).await;
+    let handle = project.update(cx, |project, cx| {
+        project.create_local_buffer("first", None, false, cx)
+    });
+    let request = |name: &str, cx: &mut TestAppContext| {
+        let location = ProjectPath {
+            worktree_id: tree,
+            path: RelPath::from_unix_str(name).expect("path").into(),
+        };
+        project.update(cx, |project, cx| {
+            project.save_buffer_as(handle.clone(), location, cx)
+        })
+    };
+    let first = request("src/First.txt", cx);
+    handle.update(cx, |buffer, cx| buffer.set_text("second", cx));
+    let second = request("src/Second.txt", cx);
+    first.await.expect("first save as");
+    assert!(
+        second.await.is_err(),
+        "a second request used an obsolete source path"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("src/First.txt")).expect("first"),
+        "first"
+    );
+    assert!(!root.join("src/Second.txt").exists());
+    handle.read_with(cx, |buffer, cx| {
+        assert_eq!(
+            buffer.file().expect("file").path().as_unix_str(),
+            "src/First.txt"
+        );
+        assert_eq!(buffer.text(), "second");
+        assert!(buffer.is_dirty());
+        assert!(
+            buffer
+                .file()
+                .expect("file")
+                .as_local()
+                .expect("local")
+                .abs_path(cx)
+                .starts_with(&root)
+        );
+    });
+}

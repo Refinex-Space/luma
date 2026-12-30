@@ -96,7 +96,7 @@ pub use environment::ProjectEnvironment;
 use futures::{
     StreamExt,
     channel::mpsc::{self, UnboundedReceiver},
-    future::try_join_all,
+    future::join_all,
 };
 pub use image_store::{ImageItem, ImageStore};
 use image_store::{ImageItemEvent, ImageStoreEvent};
@@ -3749,12 +3749,15 @@ impl Project {
         buffers: HashSet<Entity<Buffer>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        cx.spawn(async move |this, cx| {
-            let save_tasks = buffers.into_iter().filter_map(|buffer| {
-                this.update(cx, |this, cx| this.save_buffer(buffer, cx))
-                    .ok()
-            });
-            try_join_all(save_tasks).await?;
+        let saves = buffers
+            .into_iter()
+            .map(|buffer| self.save_buffer(buffer, cx))
+            .collect::<Vec<_>>();
+        cx.spawn(async move |_, _| {
+            // An error in one file must not cancel the other pending writes.
+            for saved in join_all(saves).await {
+                saved?;
+            }
             Ok(())
         })
     }
@@ -7175,7 +7178,6 @@ impl Project {
 
     #[cfg(feature = "test-support")]
     pub fn git_scans_complete(&self, cx: &Context<Self>) -> Task<()> {
-        use futures::future::join_all;
         cx.spawn(async move |this, cx| {
             let scans_complete = this
                 .read_with(cx, |this, cx| {
