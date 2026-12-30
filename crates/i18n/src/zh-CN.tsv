@@ -8589,3 +8589,74 @@ Generate Getters and Setters...	生成 getter 和 setter…
 The original window is unavailable. Open Settings from a project to edit keybindings.	原窗口已关闭。请从项目窗口打开设置，编辑快捷键。
 No refactorings are available for this selection.	当前选区没有可用的重构操作。
 Run Anything…	运行任意命令…
+Fix the invalid settings file and try again.	请修复设置文件中的格式错误后重试。
+The file changed. Review the conflicting settings before retrying.	设置文件已更改，请核对冲突项后重试。
+Could not save settings. Check write access and try again.	无法保存设置，请检查写入权限后重试。
+The settings update was interrupted. Try again.	设置更新中断，请重试。
+The project is no longer available.	项目已不可用。
+Could not save settings	无法保存设置
+Apply settings before closing?	关闭前应用设置吗？
+Discarding removes all unapplied changes in this window.	放弃后，此窗口中尚未应用的更改将丢失。
+Discard unapplied changes in this scope	放弃当前范围内未应用的更改
+Apply changes and close	应用更改并关闭
+Enter a positive whole number.	请输入正整数。
+Enter a value or remove the empty row.	请输入内容或移除空行。
+Each plugin can appear only once.	同一个插件只能添加一次。
+Enter a server name after !.	请在 ! 后输入服务器名称。
+Empty argument	空参数
+Use ... to include inherited entries.	使用 ... 包含继承的条目。
+Use ! to disable a server and ... to include the rest.	在名称前加 ! 停用该服务器，使用 ... 包含其他服务器。
+These patterns extend the inherited list.	这些模式会追加到继承列表。
+Boolean	布尔值
+Null	空值
+Object	对象
+File patterns	文件匹配模式
+Add pattern	添加模式
+Replace value	替换值
+Keep current value	保留当前值
+Enter a name	请输入名称
+Enter a value	请输入值
+Use four ASCII letters or digits	请输入四个 ASCII 字母或数字
+Enter a whole number from 0 to 4294967295	请输入 0 到 4294967295 范围内的整数
+Use exactly two characters	请输入两个字符
+Enter a valid variable name	请输入有效的变量名称
+Enter a valid file pattern	请输入有效的文件匹配模式
+Enter a valid file pattern.	请输入有效的文件匹配模式。
+Each pattern must be unique	匹配模式不可重复
+This value contains nested options	此值包含嵌套选项
+Settings changed. Reopen this list.	设置已更改，请重新打开此列表。
+Language server	语言服务器
+Named server	指定服务器
+Server name	服务器名称
+Code action	代码操作
+Code action ID	代码操作 ID
+External command	外部命令
+Add formatter	添加格式化工具
+Add argument	添加参数
+Conda manager	Conda 管理器
+Turning this off removes the configured environment options.	关闭后将移除已配置的环境选项。
+Enter a command.	请输入命令。
+Enter a language server name.	请输入语言服务器名称。
+Enter a code action ID.	请输入代码操作 ID。
+Use a line height of at least 1 with up to two decimal places.	行高至少为 1，最多保留两位小数。
+Remove the null character.	请移除空字符。
+Limit open tabs	限制打开的标签数
+Maximum number of tabs	标签数上限
+Enter one visible character.	请输入一个可见字符。
+Preview settings	预览版设置
+Edit Preview Settings	编辑预览版设置
+Choose Profile	选择配置
+Settings Profile	设置配置
+Profile	配置
+Choose a saved settings profile for this session.	为当前会话选择已保存的偏好设置。
+Edit the preferences used only by preview builds.	编辑仅在预览版中使用的偏好设置。
+Enter a worktree-relative XML or JSON report path.	请输入工作树内的 XML 或 JSON 报告相对路径。
+Disable Discovery	停用自动发现
+Report discovery disabled	已停用报告自动发现
+Parameters	参数
+Add parameter	添加参数
+Use a lowercase file extension without a dot	请输入不含点号的小写文件扩展名
+Use a rule key such as python:S139	请输入形如 python:S139 的规则键
+Enter a number within the allowed range.	请输入有效范围内的数字。
+Use the matching Prettier setting for this option.	请在对应的 Prettier 设置项中修改此选项。
+Enable or disable this rule, or add a parameter.	请启用或禁用这条规则，或添加参数。

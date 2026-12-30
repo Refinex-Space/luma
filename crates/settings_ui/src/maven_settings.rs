@@ -233,9 +233,10 @@ impl SettingsWindow {
                 input = store.update(cx, |store, cx| store.preview_input(root, cx));
             }
         }
-        let input = input.unwrap_or_else(|| {
-            let config = SettingsStore::global(cx)
-                .get_content_for_file(settings::SettingsFile::User)
+        let mut input = input.unwrap_or_else(|| {
+            let config = self
+                .changes
+                .content(&SettingsUiFile::User, cx)
                 .and_then(|settings| settings.project.maven.clone())
                 .unwrap_or_default();
             let excluded = project
@@ -245,6 +246,13 @@ impl SettingsWindow {
                 .collect();
             PreviewInput::system(config, project::java_runtime::jdk_settings(cx), excluded)
         });
+        if self.changes.modified(&SettingsUiFile::User) {
+            input.config = self
+                .changes
+                .content(&SettingsUiFile::User, cx)
+                .and_then(|content| content.project.maven.clone())
+                .unwrap_or_default();
+        }
         if self.maven.input.as_ref() == Some(&input) {
             return;
         }
@@ -399,8 +407,9 @@ impl SettingsWindow {
         let title = ui::t(item.title);
         let preview = self.maven.preview.as_ref();
         let current = self.maven.input.as_ref();
-        let stored = SettingsStore::global(cx)
-            .get_content_for_file(settings::SettingsFile::User)
+        let stored = self
+            .changes
+            .content(&SettingsUiFile::User, cx)
             .and_then(field.pick)
             .cloned();
         let resolved = preview
@@ -712,6 +721,7 @@ impl SettingsWindow {
 }
 
 pub(super) fn test_option<T: Copy + PartialEq + Send + Sync>(
+    changes: &SettingsChanges,
     field: SettingField<T>,
     file: SettingsUiFile,
     title: &'static str,
@@ -719,8 +729,8 @@ pub(super) fn test_option<T: Copy + PartialEq + Send + Sync>(
     labels: &'static [&'static str],
     cx: &App,
 ) -> AnyElement {
-    let selected = SettingsStore::global(cx)
-        .get_content_for_file(file.to_settings())
+    let selected = changes
+        .content(&file, cx)
         .and_then(field.pick)
         .and_then(|current| values.iter().position(|value| value == current))
         .map_or(0, |index| index + 1);
@@ -750,7 +760,7 @@ pub(super) fn test_option<T: Copy + PartialEq + Send + Sync>(
 }
 
 pub(super) fn render_list(
-    _: &SettingsWindow,
+    settings: &SettingsWindow,
     item: &SettingItem,
     field: SettingField<Vec<PathBuf>>,
     _: SettingsUiFile,
@@ -760,8 +770,9 @@ pub(super) fn render_list(
     cx: &mut Context<SettingsWindow>,
 ) -> Stateful<Div> {
     let key = field.json_path.unwrap_or_default();
-    let paths = SettingsStore::global(cx)
-        .get_content_for_file(settings::SettingsFile::User)
+    let paths = settings
+        .changes
+        .content(&SettingsUiFile::User, cx)
         .and_then(field.pick)
         .cloned()
         .unwrap_or_default();

@@ -9,6 +9,12 @@ Use **Code Quality** in the bottom dock or search for **Code Quality: Toggle Foc
 - **Analyze** offers the current file, open files, current file’s directory or workspace. The directory action uses the active file’s parent. For a module rooted there, it includes nested files. Scans are bounded. Cancel stops pending work and the engine. Previously completed results may remain. Use **Restart Analyzer** to discard results and recheck open files.
 - When an analyzer supplies a fix, inspect the proposed edits in the panel or use **Show Code Actions** in the editor. Applying it modifies the buffer. Review before saving. One undo restores a multi-edit fix. If the file has changed, open it and reanalyze first. Only fixes confined to the analyzed file are offered.
 
+## Configure analysis
+
+Open [Settings](./configuring-zed.md), select **User** or the project folder, and go to **Languages & Tools → Code Quality**. Use **Languages** for lowercase extensions such as `java`, and **Excluded Files** for file patterns.
+
+To change a rule, open **Rule Overrides** and enter its key, such as `java:S1128`. Choose **Enabled**, **Disabled** or **Inherit**. If the rule has parameters, add each name once. Confirm the rule, then choose **Apply** in Settings.
+
 ## Java inspections {#java-inspections}
 
 Open a Java file in a trusted local folder. Right-click and choose **Java Inspections**, select **Java** in the Code Quality panel, or run `java::OpenInspections`. The list combines the compiler diagnostics published by JDT LS with the offline SonarLint findings. A shared or restricted workspace pauses this view. The regular editor continues to show its language server diagnostics.
@@ -52,7 +58,7 @@ Open **Java Inspections → Inspect → Java Quality and Security**, or run `cod
 | Checkstyle             | XML, typically `target/checkstyle-result.xml`                           |
 | OWASP Dependency-Check | JSON report schema 1.1, typically `target/dependency-check-report.json` |
 
-A scan checks conventional Maven and Gradle report locations. Use the following user or project settings to replace discovery with paths relative to the worktree. An empty list disables discovery and keeps manual imports available. Turn off **Check for Sensitive Literals** to skip Luma's extra check.
+A scan checks conventional Maven and Gradle report locations. In **Java Build Reports**, enter paths to XML or JSON files relative to the worktree, or select **Disable Discovery** to skip the search. An empty list disables discovery and keeps manual imports available. Turn off **Check for Sensitive Literals** to skip Luma's extra check.
 
 ```json [settings]
 {

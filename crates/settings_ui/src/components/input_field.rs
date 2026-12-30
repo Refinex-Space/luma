@@ -22,6 +22,7 @@ pub struct SettingsInputField {
     display_clear_button: bool,
     clear_on_confirm: bool,
     confirm_on_focus_out: bool,
+    stage_on_edit: bool,
     focus_on_create: bool,
     fill_width: bool,
     action_slot: Option<AnyElement>,
@@ -49,6 +50,7 @@ impl SettingsInputField {
             display_clear_button: false,
             clear_on_confirm: false,
             confirm_on_focus_out: false,
+            stage_on_edit: false,
             focus_on_create: false,
             fill_width: false,
             action_slot: None,
@@ -93,6 +95,11 @@ impl SettingsInputField {
 
     pub fn confirm_on_focus_out(mut self) -> Self {
         self.confirm_on_focus_out = true;
+        self
+    }
+
+    pub(crate) fn stage_on_edit(mut self) -> Self {
+        self.stage_on_edit = true;
         self
     }
 
@@ -162,7 +169,8 @@ impl RenderOnce for SettingsInputField {
         let editor = window.use_keyed_state((self.id.clone(), "editor"), cx, {
             let initial_text = self.initial_text.clone();
             let placeholder = self.placeholder;
-            let mut confirm = self.confirm.clone();
+            let confirm = self.confirm.clone();
+            let last_value = first_render_initial_text.clone();
 
             move |window, cx| {
                 let mut editor = Editor::single_line(window, cx);
@@ -171,21 +179,42 @@ impl RenderOnce for SettingsInputField {
                     editor.set_text(text, window, cx);
                 }
 
-                if let Some(confirm) = confirm.take()
-                    && (self.confirm_on_focus_out
+                if let Some(confirm) = confirm {
+                    if self.stage_on_edit {
+                        cx.subscribe_in(
+                            &cx.entity(),
+                            window,
+                            move |editor, _, event: &editor::EditorEvent, window, cx| {
+                                if matches!(event, editor::EditorEvent::Edited { .. })
+                                    && editor.is_focused(window)
+                                {
+                                    let text = editor.text(cx);
+                                    if text != last_value.read(cx).as_deref().unwrap_or_default() {
+                                        let value = (!text.is_empty()).then_some(text);
+                                        *last_value.as_mut(cx) = value.clone();
+                                        confirm(value, window, cx);
+                                    }
+                                }
+                            },
+                        )
+                        .detach();
+                    } else if self.confirm_on_focus_out
                         || (!self.display_confirm_button
                             && !self.display_clear_button
-                            && !self.clear_on_confirm))
-                {
-                    cx.on_focus_out(
-                        &editor_focus_handle,
-                        window,
-                        move |editor, _, window, cx| {
-                            let text = Some(editor.text(cx));
-                            confirm(text, window, cx);
-                        },
-                    )
-                    .detach();
+                            && !self.clear_on_confirm)
+                    {
+                        cx.on_focus_out(
+                            &editor_focus_handle,
+                            window,
+                            move |editor, _, window, cx| {
+                                let text = editor.text(cx);
+                                if text != last_value.read(cx).as_deref().unwrap_or_default() {
+                                    confirm(Some(text), window, cx);
+                                }
+                            },
+                        )
+                        .detach();
+                    }
                 }
 
                 if let Some(placeholder) = placeholder {

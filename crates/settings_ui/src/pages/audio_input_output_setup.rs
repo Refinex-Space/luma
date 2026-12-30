@@ -1,12 +1,14 @@
 use audio::{AudioDeviceInfo, AvailableAudioDevices};
 use cpal::DeviceId;
-use gpui::{AnyElement, App, ElementId, ReadGlobal, SharedString, Window};
-use settings::{AudioInputDeviceName, AudioOutputDeviceName, SettingsStore};
+use gpui::{AnyElement, App, ElementId, SharedString, Window};
+use settings::{AudioInputDeviceName, AudioOutputDeviceName};
 use std::str::FromStr;
 use ui::{ContextMenu, DropdownMenu, DropdownStyle, FluentBuilder, IconPosition, IntoElement};
 use util::ResultExt;
 
-use crate::{SettingField, SettingsFieldMetadata, SettingsUiFile, update_settings_file};
+use crate::{
+    SettingField, SettingsChanges, SettingsFieldMetadata, SettingsUiFile, update_settings_file,
+};
 
 pub(crate) const SYSTEM_DEFAULT: &str = "System Default";
 
@@ -99,6 +101,7 @@ where
 }
 
 fn render_settings_audio_device_dropdown<T: AsRef<Option<String>> + From<Option<String>> + Send>(
+    changes: &SettingsChanges,
     field: SettingField<T>,
     file: SettingsUiFile,
     is_input: bool,
@@ -107,8 +110,7 @@ fn render_settings_audio_device_dropdown<T: AsRef<Option<String>> + From<Option<
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let (_, current_value): (_, Option<&T>) =
-        SettingsStore::global(cx).get_value_from_file(file.to_settings(), field.pick);
+    let (_, current_value): (_, Option<&T>) = changes.value(&file, field.pick, cx);
     let current_device_id =
         current_value.and_then(|x| x.as_ref().clone().and_then(|x| DeviceId::from_str(&x).ok()));
 
@@ -143,6 +145,7 @@ fn render_settings_audio_device_dropdown<T: AsRef<Option<String>> + From<Option<
 }
 
 pub fn render_input_audio_device_dropdown(
+    changes: &SettingsChanges,
     field: SettingField<AudioInputDeviceName>,
     file: SettingsUiFile,
     _metadata: Option<&SettingsFieldMetadata>,
@@ -151,10 +154,20 @@ pub fn render_input_audio_device_dropdown(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    render_settings_audio_device_dropdown(field, file, true, title, description, window, cx)
+    render_settings_audio_device_dropdown(
+        changes,
+        field,
+        file,
+        true,
+        title,
+        description,
+        window,
+        cx,
+    )
 }
 
 pub fn render_output_audio_device_dropdown(
+    changes: &SettingsChanges,
     field: SettingField<AudioOutputDeviceName>,
     file: SettingsUiFile,
     _metadata: Option<&SettingsFieldMetadata>,
@@ -163,5 +176,14 @@ pub fn render_output_audio_device_dropdown(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    render_settings_audio_device_dropdown(field, file, false, title, description, window, cx)
+    render_settings_audio_device_dropdown(
+        changes,
+        field,
+        file,
+        false,
+        title,
+        description,
+        window,
+        cx,
+    )
 }

@@ -1,135 +1,113 @@
 ---
-title: Configuring Zed - Settings and Preferences
-description: Configure Zed with the Settings Editor, JSON files, and project-specific overrides. Covers all settings options.
+title: Settings and Preferences - Luma
+description: Find a setting, change it for a project or a language, and review and apply your changes in Luma.
 ---
 
-# Configuring Zed
+# Settings and Preferences
 
-This guide explains how Zed's settings system works, including the Settings Editor, JSON configuration files, and project-specific settings.
-
-For visual customization (themes, fonts, icons), see [Appearance](./appearance.md).
+Open **Settings** with {#kb zed::OpenSettings} or run {#action zed::OpenSettings} in the [command palette](./command-palette.md). To change an editor shortcut, choose **Keymap → Open Keymap** and [edit the binding](./key-bindings.md).
 
 ## Settings Editor
 
-The **Settings Editor** ({#kb zed::OpenSettings}) is the primary way to configure Zed. It provides a searchable interface where you can browse available settings, see their current values, and make changes.
+To set a wrap guide for one project, open its folder and follow these steps.
 
-To open it:
+1. Select the project at the top of Settings. **User** applies to every project. If you have several folders open, use the scope menu to find the right folder.
+2. Search for **Wrap Guides** or go to **Appearance → Guides**. Enable **Show Wrap Guides**.
+3. Open **Wrap Guides**, enter a column such as `96` and confirm the list. The pencil marks a scope with pending changes.
+4. Choose **Apply** to save and keep working. Choose **OK** to save and close.
 
-- Press {#kb zed::OpenSettings}
-- Or run {#action zed::OpenSettings} from the command palette
+You can move between pages and scopes while you edit. **Apply** and **OK** save all pending scopes. **Reset** in the footer discards pending changes in the current scope. The undo arrow beside a setting removes that specific override so the inherited value can take effect when you apply. **Cancel** closes the window and discards all unapplied changes.
 
-As you type in the search box, matching settings appear with descriptions and controls to modify them. Changes save automatically to your settings file.
+If a field is invalid, choose **Locate** to return to it. Correct the input or reset the scope. If another editor has changed the same setting, review the updated file before retrying. Finish saving or reverting any unsaved edits to the project settings file first. Luma checks all changes to one file together. If an earlier file saved successfully, **Retry** only processes the remaining changes.
 
-> **Note:** Not all settings are available in the Settings Editor yet. Some advanced options, like language formatters, require editing the JSON file directly.
+| Action in Settings             | Shortcut                                      |
+| ------------------------------ | --------------------------------------------- |
+| Focus the search field         | {#kb search::FocusSearch}                     |
+| Search by exact setting path   | Type `#buffer_font_size` or `#terminal.shell` |
+| Clear an active search         | `Esc`                                         |
+| Apply and keep the window open | {#kb settings_editor::ApplySettings}          |
+| Apply and close on success     | {#kb settings_editor::AcceptSettings}         |
+
+For [themes, fonts and icons](./appearance.md), start in **Appearance**. For a particular programming language, choose it under **Languages & Tools**. See [Configuring Languages](./configuring-languages.md) for file associations, formatters and language servers.
 
 ## Settings Files
 
 ### User Settings
 
-Your user settings apply globally across all projects. Open the file with {#kb zed::OpenSettingsFile} or run {#action zed::OpenSettingsFile} from the command palette.
+Run {#action zed::OpenSettingsFile} to inspect the personal settings file. Luma accepts JSON with comments.
 
-The file is located at:
-
-- macOS: `~/.config/zed/settings.json`
-- Linux: `~/.config/zed/settings.json` (or `$XDG_CONFIG_HOME/zed/settings.json`)
-- Windows: `%APPDATA%\Zed\settings.json`
-
-The syntax is JSON with support for `//` comments.
+| Platform                                          | File                                                                                                                           |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| macOS                                             | `~/.config/luma/settings.json`                                                                                                 |
+| Linux and FreeBSD                                 | `$XDG_CONFIG_HOME/luma/settings.json`, usually `~/.config/luma/settings.json`. Flatpak checks `FLATPAK_XDG_CONFIG_HOME` first. |
+| Windows                                           | `%APPDATA%\Luma\settings.json`                                                                                                 |
+| Any platform started with `--user-data-dir <dir>` | `<dir>/config/settings.json`                                                                                                   |
 
 ### Default Settings
 
-To see all available settings with their default values, run {#action zed::OpenDefaultSettings} from the command palette. This opens a read-only reference you can use when editing your own settings.
+Run {#action zed::OpenDefaultSettings} to read the built-in defaults. The [settings reference](./reference/all-settings.md) describes the available values.
 
 ### Project Settings
 
-Override user settings for a specific project by creating a `.zed/settings.json` file in your project root. Run {#action zed::OpenProjectSettings} to create this file.
+Run {#action zed::OpenProjectSettings} or choose **File → Project Settings…** to open the settings for a project folder. Review the folder before [trusting it](./worktree-trust.md). A project can override editor and tool settings such as tab size, formatters and analysis rules. Appearance settings that affect the whole application, such as the color theme, belong to your personal configuration.
 
-Project settings take precedence over user settings for that project only.
+Project settings are stored in `.zed/settings.json`. You can also place a settings file inside a subdirectory's `.zed` folder. The following example sets the default indentation to two columns and enables formatting on save.
 
 ```json [settings]
-// .zed/settings.json
 {
   "tab_size": 2,
-  "formatter": "prettier",
   "format_on_save": "on"
 }
 ```
 
-You can also add settings files in subdirectories for more granular control.
-
-**Limitation:** Not all settings can be set at the project level. Settings that affect the editor globally (like `theme` or `vim_mode`) only work in user settings. Project settings are limited to editor behavior and language tooling options like `tab_size`, `formatter`, and `format_on_save`.
-
 ## How Settings Merge
 
-Settings are applied in layers:
+Luma starts with its built-in defaults, layers on your personal preferences, then applies project settings from the root down to the file's directory. A narrower scope can change one property without copying every preference from its parent. For example, a project may define the shell for new terminals while your personal terminal font still applies.
 
-1. **Default settings** — Zed's built-in defaults
-2. **User settings** — Your global preferences
-3. **Project settings** — Project-specific overrides
-
-Later layers override earlier ones. For object settings (like `terminal`), properties merge rather than replace entirely.
+Under **General → Scoped Settings**, choose **Choose Profile** to select a saved profile for this session. To edit an existing profile, select it in the scope menu. A profile with `"base": "user"` inherits your preferences. A profile with `"base": "default"` starts from the built-in defaults.
 
 ## Per-file Settings
 
-Zed has some compatibility support for Emacs and Vim [modelines](./modelines.md), so you can set some settings per-file.
+Some settings can be set on individual files through [modelines](./modelines.md).
 
 ## Per-Release Channel Overrides
 
-Use different settings for Stable, Preview, or Nightly builds by adding top-level channel keys:
+Choose **General → Scoped Settings → Edit Preview Settings** for preferences that apply to Preview builds. Select **User** to go back to common preferences.
+
+For example, this configuration uses the dark theme by default and switches to the light theme on Preview.
 
 ```json [settings]
 {
-  "theme": "One Dark",
-  "vim_mode": false,
-  "nightly": {
-    "theme": "Rosé Pine",
-    "vim_mode": true
-  },
+  "theme": "Luma Dark",
   "preview": {
-    "theme": "Catppuccin Mocha"
+    "theme": "Luma Light"
   }
 }
 ```
 
-With this configuration:
-
-- **Stable** uses One Dark with vim mode off
-- **Preview** uses Catppuccin Mocha with vim mode off
-- **Nightly** uses Rosé Pine with vim mode on
-
-Changes made in the Settings Editor apply across all channels.
+See [Platform and Release-Channel Overrides](./reference/all-settings.md#platform-and-release-channel-overrides) for platform-specific settings.
 
 ## Settings Deep Links
 
-Zed supports deep links that open specific settings directly:
+Copy the link beside a setting to open it directly in Luma. On a language page the link also identifies the language. Clear the search to see the rest of its settings.
 
 ```
-zed://settings/theme
-zed://settings/vim_mode
-zed://settings/buffer_font_size
+luma://settings/theme
+luma://settings/buffer_font_size
+luma://settings/terminal.line_height
+luma://settings/languages/Rust/tab_size
 ```
-
-These are useful for sharing configuration tips or linking from documentation.
 
 ## Example Configuration
 
+This example changes the editor font, sets Python indentation and adds two vertical guides.
+
 ```json [settings]
 {
-  "theme": {
-    "mode": "system",
-    "light": "One Light",
-    "dark": "One Dark"
-  },
   "buffer_font_family": "JetBrains Mono",
   "buffer_font_size": 14,
-  "tab_size": 2,
-  "format_on_save": "on",
-  "autosave": "on_focus_change",
-  "vim_mode": false,
-  "terminal": {
-    "font_family": "JetBrains Mono",
-    "font_size": 14
-  },
+  "show_wrap_guides": true,
+  "wrap_guides": [80, 120],
   "languages": {
     "Python": {
       "tab_size": 4
@@ -140,7 +118,8 @@ These are useful for sharing configuration tips or linking from documentation.
 
 ## What's Next
 
-- [Appearance](./appearance.md) — Themes, fonts, and visual customization
-- [Key bindings](./key-bindings.md) — Customize keyboard shortcuts
-- [AI Quick Start](./ai/quick-start.md) — Set up AI providers, models, and agent settings
-- [All Settings](./reference/all-settings.md) — Complete settings reference
+- [Appearance](./appearance.md)
+- [Key bindings](./key-bindings.md)
+- [Integrated terminal](./terminal.md)
+- [Local code quality](./code-quality.md)
+- [All settings](./reference/all-settings.md)

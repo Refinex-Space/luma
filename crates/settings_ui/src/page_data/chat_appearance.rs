@@ -1,5 +1,5 @@
+use crate::{SettingsChanges, SettingsUiFile};
 use gpui::App;
-use settings::SettingsStore;
 use ui::IntoElement;
 
 use super::{
@@ -30,7 +30,7 @@ pub(super) fn link() -> SettingsPageItem {
         in_json: false,
         files: USER,
         render: |settings, scroll_handle, window, cx| {
-            let items = items(cx);
+            let items = items(&settings.changes, &settings.current_file, cx);
             settings
                 .render_sub_page_items(items.iter().enumerate(), scroll_handle, window, cx)
                 .into_any_element()
@@ -38,27 +38,31 @@ pub(super) fn link() -> SettingsPageItem {
     })
 }
 
-fn items(cx: &App) -> Vec<SettingsPageItem> {
-    let agent = cx
-        .global::<SettingsStore>()
-        .merged_settings()
-        .agent
-        .as_ref();
+fn items(changes: &SettingsChanges, file: &SettingsUiFile, cx: &App) -> Vec<SettingsPageItem> {
+    let limited = changes
+        .value(
+            file,
+            |content| content.agent.as_ref()?.limit_content_width,
+            cx,
+        )
+        .1
+        .unwrap_or(true);
+    let flexible_panel = changes
+        .value(file, |content| content.agent.as_ref()?.flexible, cx)
+        .1
+        .unwrap_or(true);
     let [limit, panel_width, workspace_width] = reading_width();
     let [flexible, default_width] = dock_width();
     let mut items = Vec::from(fonts());
     items.push(SettingsPageItem::SectionHeader("Conversation Width"));
     items.push(SettingsPageItem::SettingItem(limit));
-    if agent
-        .and_then(|agent| agent.limit_content_width)
-        .unwrap_or(true)
-    {
+    if limited {
         items.push(SettingsPageItem::SettingItem(panel_width));
         items.push(SettingsPageItem::SettingItem(workspace_width));
     }
     items.push(SettingsPageItem::SectionHeader("Docked Panel"));
     items.push(SettingsPageItem::SettingItem(flexible));
-    if !agent.and_then(|agent| agent.flexible).unwrap_or(true) {
+    if !flexible_panel {
         items.push(SettingsPageItem::SettingItem(default_width));
     }
     items
@@ -225,6 +229,7 @@ pub(super) fn dock_width() -> [SettingItem; 2] {
 mod tests {
     use super::*;
     use gpui::UpdateGlobal as _;
+    use settings::SettingsStore;
     use settings::{FontSize, PixelSetting, SettingsContent};
 
     fn field<T: 'static>(items: &[SettingsPageItem], name: &str) -> Option<SettingField<T>> {
@@ -244,7 +249,7 @@ mod tests {
     fn reading_controls_write_distinct_keys_and_reset(cx: &mut App) {
         let store = SettingsStore::test(cx);
         cx.set_global(store);
-        let controls = items(cx);
+        let controls = items(&SettingsChanges::default(), &SettingsUiFile::User, cx);
         let panel = field::<FontSize>(&controls, "agent_panel_font_size").expect("panel");
         let workspace = field::<FontSize>(&controls, "agent_ui_font_size").expect("workspace");
         let input = field::<FontSize>(&controls, "agent_buffer_font_size").expect("input");
@@ -277,7 +282,7 @@ mod tests {
                 agent.flexible = Some(false);
             })
         });
-        let controls = items(cx);
+        let controls = items(&SettingsChanges::default(), &SettingsUiFile::User, cx);
         assert!(field::<PixelSetting>(&controls, "agent.workspace_content_width").is_none());
         assert!(field::<PixelSetting>(&controls, "agent.max_content_width").is_none());
         assert!(field::<PixelSetting>(&controls, "agent.default_width").is_some());

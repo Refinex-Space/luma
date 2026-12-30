@@ -75,11 +75,11 @@ Drag a panel button to a different corner, the title bar, or the status bar. Rig
 
 ### 3. Configure Your Editor
 
-On the welcome page, select **Customize** to change the color theme, icon theme, or [keybindings](./key-bindings.md). Select **Open Settings** or press {#kb zed::OpenSettings} for the Settings Editor.
+On the welcome page, select **Customize** to change the color theme, icon theme, or [keybindings](./key-bindings.md). Select **Open Settings** or press {#kb zed::OpenSettings} for [Settings and Preferences](./configuring-zed.md).
 
 - Run {#action theme_selector::Toggle} to preview and change the color theme.
-- Search for [`buffer_font_family`](./reference/all-settings.md#buffer-font-family) to change the editor font.
-- Set `format_on_save` to `on` to format each file when you save it.
+- In **Appearance**, search for **Font Family** and choose a font for the editor.
+- Search for **Format on Save** and select **On**. Choose **Apply** to save changes or **OK** to save and close.
 
 #### Personal and project settings {#personal-and-project-settings}
 
@@ -92,7 +92,7 @@ Run {#action zed::OpenSettingsFile} for your personal `settings.json` or {#actio
 | Windows                                   | `%APPDATA%\Luma\`                                                                                    |
 | Any platform with `--user-data-dir <dir>` | `<dir>/config/`                                                                                      |
 
-For settings specific to one folder, choose **File → Project Settings…** or run {#action zed::OpenProjectSettingsFile} to edit `.zed/settings.json` in that project. Review the project before [trusting the folder](./worktree-trust.md).
+For settings specific to one folder, choose **File → Project Settings…** and select the folder at the top of the window. Luma stores those preferences in `.zed/settings.json` when you apply them. Review the project before [trusting the folder](./worktree-trust.md).
 
 ### 4. Set Up Your Language
 

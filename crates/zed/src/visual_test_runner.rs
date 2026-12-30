@@ -45,6 +45,7 @@
 //!     Use {en,zh-CN}/recents-{light,dark} for recent navigation and semantic popups.
 //!     Use {en,zh-CN}/run-{light,dark} for task output without opening a shell.
 //!     Use {en,zh-CN}/keymap-{light,dark} for Settings and shortcut editing.
+//!     Use {en,zh-CN}/settings-{light,dark} for personal and project settings.
 //!     Use {en,zh-CN}/java-keys-{light,dark} with LUMA_JAVA_TEST_GRAMMAR and LUMA_JAVA_KEYS_CAPTURE.
 //!     Use {en,zh-CN}/inspection-{light,dark} for offline inspection scopes and quick fixes.
 //!     Use dense or scaled for narrow toolbars, long result titles and keyboard overflow.
@@ -131,6 +132,10 @@ mod java_keys;
 mod keymap;
 
 #[cfg(target_os = "macos")]
+#[path = "visual_test_runner/settings.rs"]
+mod settings_preview;
+
+#[cfg(target_os = "macos")]
 #[path = "visual_test_runner/navigation.rs"]
 mod navigation;
 
@@ -164,6 +169,7 @@ fn keyboard_workbench(output: &std::path::Path) -> bool {
         || recent_navigation::requested(output)
         || java_keys::requested(output)
         || keymap::requested(output)
+        || settings_preview::requested(output)
         || run_panel::requested(output)
 }
 
@@ -730,6 +736,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         if keymap::requested(Path::new(&output)) {
             cx.update(keymap_editor::init);
             return keymap::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if settings_preview::requested(Path::new(&output)) {
+            return settings_preview::preview(Path::new(&output), app_state, &mut cx);
         }
         if recent_navigation::requested(Path::new(&output)) {
             cx.update(file_finder::init);

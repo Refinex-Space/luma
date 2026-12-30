@@ -365,6 +365,18 @@ fn is_input(path: &Path) -> bool {
 }
 
 impl Input {
+    /// Validate a configured name before a worktree is available. The scan
+    /// still checks ownership, access, conflicts and the file on disk.
+    pub fn valid_report_path(relative: &Path) -> bool {
+        regular_relative(relative)
+            && matches!(
+                relative
+                    .extension()
+                    .and_then(|extension| extension.to_str()),
+                Some("xml" | "json")
+            )
+    }
+
     fn tree(&self, path: &Path) -> Option<(&Path, &Tree)> {
         path.ancestors().find_map(|parent| {
             self.trees
@@ -390,7 +402,12 @@ impl Input {
         let Ok(relative) = path.strip_prefix(root) else {
             return false;
         };
-        if !regular_relative(relative)
+        let valid_name = if report {
+            Self::valid_report_path(relative)
+        } else {
+            regular_relative(relative)
+        };
+        if !valid_name
             || !tree.access.allows(path)
             || self.dirty.contains(path)
             || !self.filter(path).accepts(relative, report)
@@ -398,10 +415,7 @@ impl Input {
             return false;
         }
         if report {
-            return matches!(
-                path.extension().and_then(|s| s.to_str()),
-                Some("xml" | "json")
-            );
+            return true;
         }
         let Ok(rel) = RelPath::new(relative, tree.files.path_style()) else {
             return false;

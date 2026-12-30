@@ -8,8 +8,8 @@ use ui::{ListItem, ListItemSpacing, PopoverMenu, prelude::*};
 use util::ResultExt;
 
 use crate::{
-    SettingField, SettingsFieldMetadata, SettingsUiFile, render_picker_trigger_button,
-    update_settings_file,
+    SettingField, SettingsChanges, SettingsFieldMetadata, SettingsUiFile,
+    render_picker_trigger_button, update_settings_file,
 };
 
 type OllamaModelPicker = Picker<OllamaModelPickerDelegate>;
@@ -194,6 +194,7 @@ impl PickerDelegate for OllamaModelPickerDelegate {
 }
 
 pub fn render_ollama_model_picker(
+    changes: &SettingsChanges,
     field: SettingField<settings::OllamaModelName>,
     file: SettingsUiFile,
     _metadata: Option<&SettingsFieldMetadata>,
@@ -202,7 +203,7 @@ pub fn render_ollama_model_picker(
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let (_, value) = SettingsStore::global(cx).get_value_from_file(file.to_settings(), field.pick);
+    let (_, value) = changes.value(&file, field.pick, cx);
     let current_value: SharedString = value
         .map(|m| m.0.clone().into())
         .unwrap_or_else(|| "".into());

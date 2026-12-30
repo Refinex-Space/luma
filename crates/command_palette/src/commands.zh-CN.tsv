@@ -1285,3 +1285,5 @@ NewElement	新建
 ShowRun	显示运行工具窗口
 ToggleProblems	切换问题工具窗口
 RefactorThis	重构此处
+ApplySettings	应用设置
+AcceptSettings	应用设置并关闭

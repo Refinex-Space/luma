@@ -761,3 +761,44 @@ fn native_keymap_reloads_modes_even_with_an_unfinished_personal_edit(cx: &mut Te
         );
     });
 }
+
+#[gpui::test]
+fn native_keymap_settings_keep_apply_accept_and_search_in_the_dialog(cx: &mut TestAppContext) {
+    let _app = init_keymap_test(cx);
+    cx.update(|cx| {
+        for platform in ["macos", "windows", "linux"] {
+            let keymap = platform_keymap(platform, cx);
+            let mac = platform == "macos";
+            for context in [
+                "SettingsWindow",
+                "SettingsWindow > NavigationMenu",
+                "SettingsWindow > Editor mode=single_line",
+                "SettingsWindow > SettingsChoice",
+                "SettingsWindow > SettingsMap",
+                "SettingsWindow > SettingsCollection",
+                "SettingsWindow > SettingsChoice > Editor mode=single_line",
+                "SettingsWindow > SettingsCollection > Editor mode=single_line",
+                "SettingsWindow > SettingsMap > Editor mode=single_line",
+            ] {
+                for (mac_key, pc_key, action) in [
+                    ("cmd-s", "ctrl-s", "settings_editor::ApplySettings"),
+                    ("cmd-enter", "ctrl-enter", "settings_editor::AcceptSettings"),
+                    ("cmd-,", "ctrl-alt-s", "search::FocusSearch"),
+                    (
+                        "cmd-alt-,",
+                        "ctrl-alt-,",
+                        "settings_editor::OpenCurrentFile",
+                    ),
+                ] {
+                    let key = if mac { mac_key } else { pc_key };
+                    let actual = commands(&keymap, key, context, cx);
+                    assert_eq!(
+                        actual.first().map(String::as_str),
+                        Some(action),
+                        "{platform} {key} in {context} {actual:?}"
+                    );
+                }
+            }
+        }
+    });
+}

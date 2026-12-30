@@ -30,7 +30,6 @@
       "escape": "menu::Cancel",
       "shift-alt-enter": "menu::Restart",
       "ctrl-shift-=": ["zed::IncreaseBufferFontSize", {"persist": false}],
-      "ctrl-alt-,": "zed::OpenSettingsFile",
       "ctrl-shift-i": "edit_prediction::ToggleMenu",
       "shift-alt-l": "lsp_tool::ToggleMenu",
       "ctrl-shift-alt-c": "editor::DisplayCursorNames",
@@ -1637,7 +1636,18 @@
     "context": "!SettingsWindow",
     "use_key_equivalents": true,
     "bindings": {
+      "ctrl-alt-,": "zed::OpenSettingsFile",
       "ctrl-alt-s": "zed::OpenSettings",
+    },
+  },
+  {
+    "context": "SettingsWindow || (SettingsWindow > (Editor || NavigationMenu || SettingsCollection || SettingsMap || SettingsChoice))",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-alt-s": "search::FocusSearch",
+      "ctrl-alt-,": "settings_editor::OpenCurrentFile",
+      "ctrl-s": "settings_editor::ApplySettings",
+      "ctrl-enter": "settings_editor::AcceptSettings",
     },
   },
   {
@@ -1645,7 +1655,7 @@
     "use_key_equivalents": true,
     "bindings": {
       "ctrl-w": "workspace::CloseWindow",
-      "escape": "workspace::CloseWindow",
+      "escape": "menu::Cancel",
       "ctrl-m": "settings_editor::Minimize",
       "ctrl-f": "search::FocusSearch",
       "left": "settings_editor::ToggleFocusNav",
@@ -1662,7 +1672,6 @@
       "ctrl-0": ["settings_editor::FocusFile", 9],
       "ctrl-pageup": "settings_editor::FocusPreviousFile",
       "ctrl-pagedown": "settings_editor::FocusNextFile",
-      "ctrl-alt-s": "settings_editor::OpenCurrentFile",
     },
   },
   {

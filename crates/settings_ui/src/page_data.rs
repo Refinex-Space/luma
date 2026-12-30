@@ -9,11 +9,10 @@ use settings::{
 use std::sync::{Arc, OnceLock};
 use strum::{EnumMessage, IntoDiscriminant as _, VariantArray};
 use theme::SystemAppearance;
-use ui::IntoElement;
 
 use crate::{
     ActionLink, DynamicItem, PROJECT, SettingField, SettingItem, SettingsFieldMetadata,
-    SettingsPage, SettingsPageItem, SubPageLink, USER, active_language, all_language_names,
+    SettingsPage, SettingsPageItem, SubPageLink, USER, all_language_names, capture_language,
     pages::{
         open_audio_test_window, render_edit_prediction_setup_page, render_external_agents_page,
         render_llm_providers_page, render_mcp_servers_page, render_native_runtimes_page,
@@ -419,20 +418,20 @@ fn general_page(cx: &App) -> SettingsPage {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Private Files",
                 description: "Globs to match against file paths to determine if a file is private.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("private_files"),
-                        pick: |settings_content| {
-                            settings_content.project.worktree.private_files.as_ref()
-                        },
-                        write: |settings_content, value, _| {
-                            settings_content.project.worktree.private_files = value;
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("private_files"),
+                    pick: |settings_content| {
+                        settings_content.project.worktree.private_files.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.project.worktree.private_files = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -565,40 +564,42 @@ fn general_page(cx: &App) -> SettingsPage {
     fn scoped_settings_section() -> [SettingsPageItem; 3] {
         [
             SettingsPageItem::SectionHeader("Scoped Settings"),
-            SettingsPageItem::SettingItem(SettingItem {
+            SettingsPageItem::ActionLink(ActionLink {
                 files: USER,
-                title: "Preview Channel",
-                description: "Which settings should be activated only in Preview build of Luma.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("preview_channel_settings"),
-                        pick: |settings_content| Some(settings_content),
-                        write: |_settings_content, _value, _| {},
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                title: "Preview Channel".into(),
+                description: Some("Edit the preferences used only by preview builds.".into()),
+                button_text: "Edit Preview Settings".into(),
+                on_click: Arc::new(crate::SettingsWindow::edit_preview_settings),
             }),
-            SettingsPageItem::SettingItem(SettingItem {
+            SettingsPageItem::ActionLink(ActionLink {
                 files: USER,
-                title: "Settings Profiles",
-                description: "Any number of settings profiles that are temporarily applied on top of your existing user settings.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("settings_profiles"),
-                        pick: |settings_content| Some(settings_content),
-                        write: |_settings_content, _value, _| {},
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                title: "Settings Profiles".into(),
+                description: Some("Choose a saved settings profile for this session.".into()),
+                button_text: "Choose Profile".into(),
+                on_click: Arc::new(|settings, window, cx| {
+                    settings.open_workspace_action(
+                        &zed_actions::settings_profile_selector::Toggle,
+                        window,
+                        cx,
+                    );
+                }),
             }),
         ]
     }
 
     fn privacy_section() -> [SettingsPageItem; 4] {
+        fn telemetry(content: &mut SettingsContent) -> &mut settings::TelemetrySettingsContent {
+            // Telemetry defaults explicitly disable all options. A single
+            // override must not opt out of unrelated inherited preferences.
+            content
+                .telemetry
+                .get_or_insert_with(|| settings::TelemetrySettingsContent {
+                    diagnostics: None,
+                    metrics: None,
+                    anthropic_retention: None,
+                })
+        }
+
         [
             SettingsPageItem::SectionHeader("Privacy"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -614,10 +615,7 @@ fn general_page(cx: &App) -> SettingsPage {
                             .and_then(|telemetry| telemetry.diagnostics.as_ref())
                     },
                     write: |settings_content, value, _| {
-                        settings_content
-                            .telemetry
-                            .get_or_insert_default()
-                            .diagnostics = value;
+                        telemetry(settings_content).diagnostics = value;
                     },
                 }),
                 metadata: None,
@@ -636,7 +634,7 @@ fn general_page(cx: &App) -> SettingsPage {
                             .and_then(|telemetry| telemetry.metrics.as_ref())
                     },
                     write: |settings_content, value, _| {
-                        settings_content.telemetry.get_or_insert_default().metrics = value;
+                        telemetry(settings_content).metrics = value;
                     },
                 }),
                 metadata: None,
@@ -655,10 +653,7 @@ fn general_page(cx: &App) -> SettingsPage {
                             .and_then(|telemetry| telemetry.anthropic_retention.as_ref())
                     },
                     write: |settings_content, value, _| {
-                        settings_content
-                            .telemetry
-                            .get_or_insert_default()
-                            .anthropic_retention = value;
+                        telemetry(settings_content).anthropic_retention = value;
                     },
                 }),
                 metadata: None,
@@ -806,15 +801,7 @@ fn appearance_page() -> SettingsPage {
                                         }
                                     },
                                     write: |settings_content, value, _| {
-                                        let Some(value) = value else {
-                                            return;
-                                        };
-                                        match settings_content
-                                            .theme
-                                            .theme.get_or_insert_default() {
-                                                settings::ThemeSelection::Static(theme_name) => *theme_name = value,
-                                                _ => return
-                                            }
+                                        settings_content.theme.theme = value.map(settings::ThemeSelection::Static);
                                     },
                                 }),
                                 metadata: None,
@@ -987,15 +974,7 @@ fn appearance_page() -> SettingsPage {
                                         }
                                     },
                                     write: |settings_content, value, _| {
-                                        let Some(value) = value else {
-                                            return;
-                                        };
-                                        match settings_content
-                                            .theme
-                                            .icon_theme.as_mut() {
-                                                Some(settings::IconThemeSelection::Static(theme_name)) => *theme_name = value,
-                                                _ => return
-                                            }
+                                        settings_content.theme.icon_theme = value.map(settings::IconThemeSelection::Static);
                                     },
                                 }),
                                 metadata: None,
@@ -1212,15 +1191,12 @@ fn appearance_page() -> SettingsPage {
                                     _ => None,
                                 },
                                 write: |settings_content, value, _| {
-                                    let Some(value) = value else {
-                                        return;
-                                    };
-                                    match settings_content.theme.buffer_line_height.as_mut() {
-                                        Some(settings::BufferLineHeight::Custom(line_height)) => {
-                                            *line_height = f32::max(value, 1.0)
-                                        }
-                                        _ => return,
-                                    }
+                                    settings_content.theme.buffer_line_height =
+                                        value.map(|height| {
+                                            settings::BufferLineHeight::Custom(f32::max(
+                                                height, 1.0,
+                                            ))
+                                        });
                                 },
                             }),
                             metadata: None,
@@ -1232,39 +1208,35 @@ fn appearance_page() -> SettingsPage {
                 files: USER,
                 title: "Font Features",
                 description: "The OpenType features to enable for rendering in text buffers.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("buffer_font_features"),
-                        pick: |settings_content| {
-                            settings_content.theme.buffer_font_features.as_ref()
-                        },
-                        write: |settings_content, value, _| {
-                            settings_content.theme.buffer_font_features = value;
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("buffer_font_features"),
+                    pick: |settings_content| settings_content.theme.buffer_font_features.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.theme.buffer_font_features = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 files: USER,
                 title: "Font Fallbacks",
                 description: "The font fallbacks to use for rendering in text buffers.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("buffer_font_fallbacks"),
-                        pick: |settings_content| {
-                            settings_content.theme.buffer_font_fallbacks.as_ref()
-                        },
-                        write: |settings_content, value, _| {
-                            settings_content.theme.buffer_font_fallbacks = value;
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("buffer_font_fallbacks"),
+                    pick: |settings_content| settings_content.theme.buffer_font_fallbacks.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.theme.buffer_font_fallbacks = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
             }),
         ]
     }
@@ -1318,35 +1290,35 @@ fn appearance_page() -> SettingsPage {
                 files: USER,
                 title: "Font Features",
                 description: "The OpenType features to enable for rendering in UI elements.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("ui_font_features"),
-                        pick: |settings_content| settings_content.theme.ui_font_features.as_ref(),
-                        write: |settings_content, value, _| {
-                            settings_content.theme.ui_font_features = value;
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("ui_font_features"),
+                    pick: |settings_content| settings_content.theme.ui_font_features.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.theme.ui_font_features = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 files: USER,
                 title: "Font Fallbacks",
                 description: "The font fallbacks to use for rendering in the UI.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("ui_font_fallbacks"),
-                        pick: |settings_content| settings_content.theme.ui_font_fallbacks.as_ref(),
-                        write: |settings_content, value, _| {
-                            settings_content.theme.ui_font_fallbacks = value;
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("ui_font_fallbacks"),
+                    pick: |settings_content| settings_content.theme.ui_font_fallbacks.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.theme.ui_font_fallbacks = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
             }),
         ]
     }
@@ -1625,29 +1597,28 @@ fn appearance_page() -> SettingsPage {
                 metadata: None,
                 files: USER | PROJECT,
             }),
-            // todo(settings_ui): This needs a custom component
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Wrap Guides",
                 description: "Character counts at which to show wrap guides.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("wrap_guides"),
-                        pick: |settings_content| {
-                            settings_content
-                                .project
-                                .all_languages
-                                .defaults
-                                .wrap_guides
-                                .as_ref()
-                        },
-                        write: |settings_content, value, _| {
-                            settings_content.project.all_languages.defaults.wrap_guides = value;
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("wrap_guides"),
+                    pick: |settings_content| {
+                        settings_content
+                            .project
+                            .all_languages
+                            .defaults
+                            .wrap_guides
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.project.all_languages.defaults.wrap_guides = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER | PROJECT,
             }),
         ]
@@ -1961,7 +1932,9 @@ fn keymap_page() -> SettingsPage {
                 title: "Edit Keybindings".into(),
                 description: Some("Customize keybindings in the keymap editor.".into()),
                 button_text: "Open Keymap".into(),
-                on_click: Arc::new(crate::SettingsWindow::open_keymap),
+                on_click: Arc::new(|settings, window, cx| {
+                    settings.open_workspace_action(&zed_actions::OpenKeymap, window, cx);
+                }),
                 files: USER,
             }),
         ]
@@ -2085,16 +2058,10 @@ fn editor_page() -> SettingsPage {
                                     _ => None,
                                 },
                                 write: |settings_content, value, _| {
-                                    let Some(value) = value else {
-                                        settings_content.workspace.autosave = None;
-                                        return;
-                                    };
-                                    match settings_content.workspace.autosave.as_mut() {
-                                        Some(settings::AutosaveSetting::AfterDelay {
-                                            milliseconds,
-                                        }) => *milliseconds = value,
-                                        _ => return,
-                                    }
+                                    settings_content.workspace.autosave =
+                                        value.map(|milliseconds| {
+                                            settings::AutosaveSetting::AfterDelay { milliseconds }
+                                        });
                                 },
                             }),
                             metadata: None,
@@ -2793,18 +2760,12 @@ fn editor_page() -> SettingsPage {
                                     _ => None,
                                 },
                                 write: |settings_content, value, _| {
-                                    let Some(value) = value else {
-                                        return;
-                                    };
-                                    if let Some(settings::GitGutterWidth::Custom(width)) =
-                                        settings_content
-                                            .editor
-                                            .gutter
-                                            .as_mut()
-                                            .and_then(|gutter| gutter.git_gutter_width.as_mut())
-                                    {
-                                        *width = value;
-                                    }
+                                    settings_content
+                                        .editor
+                                        .gutter
+                                        .get_or_insert_default()
+                                        .git_gutter_width =
+                                        value.map(settings::GitGutterWidth::Custom);
                                 },
                             }),
                             metadata: None,
@@ -3599,20 +3560,20 @@ fn editor_page() -> SettingsPage {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Custom Digraphs",
                 description: "Custom digraph mappings for Vim mode.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("vim.custom_digraphs"),
-                        pick: |settings_content| {
-                            settings_content.vim.as_ref()?.custom_digraphs.as_ref()
-                        },
-                        write: |settings_content, value, _| {
-                            settings_content.vim.get_or_insert_default().custom_digraphs = value;
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("vim.custom_digraphs"),
+                    pick: |settings_content| {
+                        settings_content.vim.as_ref()?.custom_digraphs.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.vim.get_or_insert_default().custom_digraphs = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER,
             }),
         ]
@@ -3647,20 +3608,20 @@ fn languages_and_tools_page(cx: &App) -> SettingsPage {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "File Type Associations",
                 description: "A mapping from languages to files and file extensions that should be treated as that language.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("file_type_associations"),
-                        pick: |settings_content| {
-                            settings_content.project.all_languages.file_types.as_ref()
-                        },
-                        write: |settings_content, value, _| {
-                            settings_content.project.all_languages.file_types = value;
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("file_types"),
+                    pick: |settings_content| {
+                        settings_content.project.all_languages.file_types.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.project.all_languages.file_types = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER | PROJECT,
             }),
         ]
@@ -3668,7 +3629,7 @@ fn languages_and_tools_page(cx: &App) -> SettingsPage {
 
     fn code_quality_section() -> [SettingsPageItem; 14] {
         macro_rules! setting {
-            ($field:ident, $files:expr, $title:literal, $description:literal $(, $renderer:ident)?) => {
+            ($field:ident, $files:expr, $title:literal, $description:literal) => {
                 SettingsPageItem::SettingItem(SettingItem {
                     title: $title,
                     description: $description,
@@ -3679,8 +3640,11 @@ fn languages_and_tools_page(cx: &App) -> SettingsPage {
                         write: |settings, value, _| {
                             settings.project.code_quality.get_or_insert_default().$field = value;
                         },
-                    }$(.$renderer())?),
-                    metadata: None,
+                    }),
+                    metadata: Some(Box::new(SettingsFieldMetadata {
+                        allow_unset: true,
+                        ..Default::default()
+                    })),
                     files: $files,
                 })
             };
@@ -3704,29 +3668,25 @@ fn languages_and_tools_page(cx: &App) -> SettingsPage {
                 languages,
                 USER | PROJECT,
                 "Languages",
-                "Enable or disable analysis by lowercase file extension, without the dot.",
-                unimplemented
+                "Enable or disable analysis by lowercase file extension, without the dot."
             ),
             setting!(
                 exclude,
                 USER | PROJECT,
                 "Excluded Files",
-                "File patterns to exclude from analysis.",
-                unimplemented
+                "File patterns to exclude from analysis."
             ),
             setting!(
                 rules,
                 USER | PROJECT,
                 "Rule Overrides",
-                "Enable or disable rules and set parameters by rule key.",
-                unimplemented
+                "Enable or disable rules and set parameters by rule key."
             ),
             setting!(
                 java_reports,
                 USER | PROJECT,
                 "Java Build Reports",
-                "Worktree-relative XML or JSON paths for manual reviews. Use an empty list to skip report discovery.",
-                unimplemented
+                "Worktree-relative XML or JSON paths for manual reviews. Use an empty list to skip report discovery."
             ),
             setting!(
                 java_sensitive_literals,
@@ -4020,29 +3980,15 @@ fn languages_and_tools_page(cx: &App) -> SettingsPage {
         // Note that `crates/json_schema_store` solves the same problem, there is probably a way to unify the two
         std::iter::once(SettingsPageItem::SectionHeader("Languages"))
             .chain(all_language_names(cx).into_iter().map(|language_name| {
-                let link = format!("languages.{language_name}");
                 SettingsPageItem::SubPageLink(SubPageLink {
                     title: language_name,
                     r#type: crate::SubPageType::Language,
                     description: None,
                     search_aliases: &[],
-                    json_path: Some(link.leak()),
+                    json_path: None,
                     in_json: true,
                     files: USER | PROJECT,
-                    render: |this, scroll_handle, window, cx| {
-                        let items: Box<[SettingsPageItem]> = concat_sections!(
-                            language_settings_data(),
-                            non_editor_language_settings_data(),
-                            edit_prediction_language_settings_section()
-                        );
-                        this.render_sub_page_items(
-                            items.iter().enumerate(),
-                            scroll_handle,
-                            window,
-                            cx,
-                        )
-                        .into_any_element()
-                    },
+                    render: crate::SettingsWindow::render_language_settings,
                 })
             }))
             .collect()
@@ -4383,47 +4329,47 @@ fn search_and_files_page() -> SettingsPage {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "File Scan Exclusions",
                 description: "Files or globs of files that will be excluded by Luma entirely. They will be skipped during file scans, file searches, and not be displayed in the project file tree. Takes precedence over \"File Scan Inclusions\"",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("file_scan_exclusions"),
-                        pick: |settings_content| {
-                            settings_content
-                                .project
-                                .worktree
-                                .file_scan_exclusions
-                                .as_ref()
-                        },
-                        write: |settings_content, value, _| {
-                            settings_content.project.worktree.file_scan_exclusions = value;
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("file_scan_exclusions"),
+                    pick: |settings_content| {
+                        settings_content
+                            .project
+                            .worktree
+                            .file_scan_exclusions
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.project.worktree.file_scan_exclusions = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "File Scan Inclusions",
                 description: "Files or globs of files that will be included by Luma, even when ignored by git. This is useful for files that are not tracked by git, but are still important to your project. Note that globs that are overly broad can slow down Luma's file scanning. \"File Scan Exclusions\" takes precedence over these inclusions",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("file_scan_inclusions"),
-                        pick: |settings_content| {
-                            settings_content
-                                .project
-                                .worktree
-                                .file_scan_inclusions
-                                .as_ref()
-                        },
-                        write: |settings_content, value, _| {
-                            settings_content.project.worktree.file_scan_inclusions = value;
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("file_scan_inclusions"),
+                    pick: |settings_content| {
+                        settings_content
+                            .project
+                            .worktree
+                            .file_scan_inclusions
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.project.worktree.file_scan_inclusions = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -5174,20 +5120,18 @@ fn window_and_layout_page() -> SettingsPage {
                 files: USER,
                 title: "Maximum Tabs",
                 description: "Maximum open tabs in a pane. Will not close an unsaved tab.",
-                // todo(settings_ui): The default for this value is null and it's use in code
-                // is complex, so I'm going to come back to this later
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("max_tabs"),
-                        pick: |settings_content| settings_content.workspace.max_tabs.as_ref(),
-                        write: |settings_content, value, _| {
-                            settings_content.workspace.max_tabs = value;
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("max_tabs"),
+                    pick: |settings_content| settings_content.workspace.max_tabs.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.workspace.max_tabs = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Show Navigation History Buttons",
@@ -5961,18 +5905,7 @@ fn panels_page() -> SettingsPage {
                                         _ => None,
                                     },
                                     write: |settings_content, value, _| {
-                                        let Some(value) = value else {
-                                            return;
-                                        };
-                                        if let Some(
-                                            settings::ProjectPanelTitleTooltipDelay::Custom(width),
-                                        ) = settings_content.project_panel.as_mut().and_then(
-                                            |project_panel| {
-                                                project_panel.title_tooltip_delay.as_mut()
-                                            },
-                                        ) {
-                                            *width = value;
-                                        }
+                                        settings_content.project_panel.get_or_insert_default().title_tooltip_delay = value.map(settings::ProjectPanelTitleTooltipDelay::Custom);
                                     },
                                 }),
                                 metadata: None,
@@ -6575,10 +6508,9 @@ fn panels_page() -> SettingsPage {
                         write: |settings_content, value, _| {
                             settings_content.project.worktree.hidden_files = value;
                         },
-                    }
-                    .unimplemented(),
+                    },
                 ),
-                metadata: None,
+                metadata: Some(Box::new(SettingsFieldMetadata { allow_unset: true, ..Default::default() })),
                 files: USER,
             }),
         ]
@@ -7601,6 +7533,30 @@ fn debugger_page() -> SettingsPage {
     }
 }
 
+// Worktree settings deserialize the project subset alone. Personal settings
+// flatten that same subset into the full terminal section.
+pub(super) fn terminal_project(
+    content: &SettingsContent,
+) -> Option<&settings::ProjectTerminalSettingsContent> {
+    content
+        .terminal
+        .as_ref()
+        .map(|terminal| &terminal.project)
+        .or(content.project.terminal.as_ref())
+}
+
+pub(super) fn terminal_project_mut(
+    content: &mut SettingsContent,
+) -> &mut settings::ProjectTerminalSettingsContent {
+    if content.terminal.is_none()
+        && let Some(project) = content.project.terminal.as_mut()
+    {
+        project
+    } else {
+        &mut content.terminal.get_or_insert_default().project
+    }
+}
+
 fn terminal_page() -> SettingsPage {
     fn environment_section() -> [SettingsPageItem; 5] {
         [
@@ -7615,10 +7571,7 @@ fn terminal_page() -> SettingsPage {
                             json_path: Some("terminal.shell$"),
                             pick: |settings_content| {
                                 Some(&dynamic_variants::<settings::Shell>()[
-                                    settings_content
-                                        .terminal
-                                        .as_ref()?
-                                        .project
+                                    terminal_project(settings_content)?
                                         .shell
                                         .as_ref()?
                                         .discriminant() as usize
@@ -7626,15 +7579,10 @@ fn terminal_page() -> SettingsPage {
                             },
                             write: |settings_content, value, _| {
                                 let Some(value) = value else {
-                                    if let Some(terminal) = settings_content.terminal.as_mut() {
-                                        terminal.project.shell = None;
-                                    }
+                                    terminal_project_mut(settings_content).shell = None;
                                     return;
                                 };
-                                let settings_value = settings_content
-                                    .terminal
-                                    .get_or_insert_default()
-                                    .project
+                                let settings_value = terminal_project_mut(settings_content)
                                     .shell
                                     .get_or_insert_with(|| settings::Shell::default());
                                 let default_shell = if cfg!(target_os = "windows") {
@@ -7675,10 +7623,7 @@ fn terminal_page() -> SettingsPage {
                     },
                     pick_discriminant: |settings_content| {
                         Some(
-                            settings_content
-                                .terminal
-                                .as_ref()?
-                                .project
+                            terminal_project(settings_content)?
                                 .shell
                                 .as_ref()?
                                 .discriminant() as usize,
@@ -7695,7 +7640,7 @@ fn terminal_page() -> SettingsPage {
                                 field: Box::new(SettingField {
                                     organization_override: None,
                                     json_path: Some("terminal.shell"),
-                                    pick: |settings_content| match settings_content.terminal.as_ref()?.project.shell.as_ref()
+                                    pick: |settings_content| match terminal_project(settings_content)?.shell.as_ref()
                                     {
                                         Some(settings::Shell::Program(program)) => Some(program),
                                         _ => None,
@@ -7704,10 +7649,7 @@ fn terminal_page() -> SettingsPage {
                                         let Some(value) = value else {
                                             return;
                                         };
-                                        match settings_content
-                                            .terminal
-                                            .get_or_insert_default()
-                                            .project
+                                        match terminal_project_mut(settings_content)
                                             .shell
                                             .as_mut()
                                         {
@@ -7727,7 +7669,7 @@ fn terminal_page() -> SettingsPage {
                                         organization_override: None,
                                         json_path: Some("terminal.shell.program"),
                                         pick: |settings_content| {
-                                            match settings_content.terminal.as_ref()?.project.shell.as_ref() {
+                                            match terminal_project(settings_content)?.shell.as_ref() {
                                                 Some(settings::Shell::WithArguments { program, .. }) => Some(program),
                                                 _ => None,
                                             }
@@ -7736,10 +7678,7 @@ fn terminal_page() -> SettingsPage {
                                             let Some(value) = value else {
                                                 return;
                                             };
-                                            match settings_content
-                                                .terminal
-                                                .get_or_insert_default()
-                                                .project
+                                            match terminal_project_mut(settings_content)
                                                 .shell
                                                 .as_mut()
                                             {
@@ -7761,30 +7700,21 @@ fn terminal_page() -> SettingsPage {
                                             organization_override: None,
                                             json_path: Some("terminal.shell.args"),
                                             pick: |settings_content| {
-                                                match settings_content.terminal.as_ref()?.project.shell.as_ref() {
+                                                match terminal_project(settings_content)?.shell.as_ref() {
                                                     Some(settings::Shell::WithArguments { args, .. }) => Some(args),
                                                     _ => None,
                                                 }
                                             },
                                             write: |settings_content, value, _| {
-                                                let Some(value) = value else {
-                                                    return;
-                                                };
-                                                match settings_content
-                                                    .terminal
-                                                    .get_or_insert_default()
-                                                    .project
-                                                    .shell
-                                                    .as_mut()
+                                                if let Some(settings::Shell::WithArguments { args, .. }) =
+                                                    terminal_project_mut(settings_content).shell.as_mut()
                                                 {
-                                                    Some(settings::Shell::WithArguments { args, .. }) => *args = value,
-                                                    _ => return,
+                                                    *args = value.unwrap_or_default();
                                                 }
                                             },
-                                        }
-                                        .unimplemented(),
+                                        },
                                     ),
-                                    metadata: None,
+                                    metadata: Some(Box::new(SettingsFieldMetadata { allow_unset: true, ..Default::default() })),
                                 },
                                 SettingItem {
                                     files: USER | PROJECT,
@@ -7794,7 +7724,7 @@ fn terminal_page() -> SettingsPage {
                                         organization_override: None,
                                         json_path: Some("terminal.shell.title_override"),
                                         pick: |settings_content| {
-                                            match settings_content.terminal.as_ref()?.project.shell.as_ref() {
+                                            match terminal_project(settings_content)?.shell.as_ref() {
                                                 Some(settings::Shell::WithArguments { title_override, .. }) => {
                                                     title_override.as_ref().or(DEFAULT_EMPTY_STRING)
                                                 }
@@ -7802,10 +7732,7 @@ fn terminal_page() -> SettingsPage {
                                             }
                                         },
                                         write: |settings_content, value, _| {
-                                            match settings_content
-                                                .terminal
-                                                .get_or_insert_default()
-                                                .project
+                                            match terminal_project_mut(settings_content)
                                                 .shell
                                                 .as_mut()
                                             {
@@ -7832,10 +7759,7 @@ fn terminal_page() -> SettingsPage {
                             json_path: Some("terminal.working_directory$"),
                             pick: |settings_content| {
                                 Some(&dynamic_variants::<settings::WorkingDirectory>()[
-                                    settings_content
-                                        .terminal
-                                        .as_ref()?
-                                        .project
+                                    terminal_project(settings_content)?
                                         .working_directory
                                         .as_ref()?
                                         .discriminant() as usize
@@ -7843,15 +7767,10 @@ fn terminal_page() -> SettingsPage {
                             },
                             write: |settings_content, value, _| {
                                 let Some(value) = value else {
-                                    if let Some(terminal) = settings_content.terminal.as_mut() {
-                                        terminal.project.working_directory = None;
-                                    }
+                                    terminal_project_mut(settings_content).working_directory = None;
                                     return;
                                 };
-                                let settings_value = settings_content
-                                    .terminal
-                                    .get_or_insert_default()
-                                    .project
+                                let settings_value = terminal_project_mut(settings_content)
                                     .working_directory
                                     .get_or_insert_with(|| settings::WorkingDirectory::CurrentProjectDirectory);
                                 *settings_value = match value {
@@ -7881,10 +7800,7 @@ fn terminal_page() -> SettingsPage {
                     },
                     pick_discriminant: |settings_content| {
                         Some(
-                            settings_content
-                                .terminal
-                                .as_ref()?
-                                .project
+                            terminal_project(settings_content)?
                                 .working_directory
                                 .as_ref()?
                                 .discriminant() as usize,
@@ -7905,22 +7821,15 @@ fn terminal_page() -> SettingsPage {
                                     organization_override: None,
                                     json_path: Some("terminal.working_directory.always"),
                                     pick: |settings_content| {
-                                        match settings_content.terminal.as_ref()?.project.working_directory.as_ref() {
+                                        match terminal_project(settings_content)?.working_directory.as_ref() {
                                             Some(settings::WorkingDirectory::Always { directory }) => Some(directory),
                                             _ => None,
                                         }
                                     },
                                     write: |settings_content, value, _| {
-                                        let value = value.unwrap_or_default();
-                                        match settings_content
-                                            .terminal
-                                            .get_or_insert_default()
-                                            .project
-                                            .working_directory
-                                            .as_mut()
-                                        {
-                                            Some(settings::WorkingDirectory::Always { directory }) => *directory = value,
-                                            _ => return,
+                                        if let Some(directory) = value {
+                                            terminal_project_mut(settings_content).working_directory =
+                                                Some(settings::WorkingDirectory::Always { directory });
                                         }
                                     },
                                 }),
@@ -7936,14 +7845,13 @@ fn terminal_page() -> SettingsPage {
                         SettingField {
                             organization_override: None,
                             json_path: Some("terminal.env"),
-                            pick: |settings_content| settings_content.terminal.as_ref()?.project.env.as_ref(),
+                            pick: |settings_content| terminal_project(settings_content)?.env.as_ref(),
                             write: |settings_content, value, _| {
-                                settings_content.terminal.get_or_insert_default().project.env = value;
+                                terminal_project_mut(settings_content).env = value;
                             },
-                        }
-                        .unimplemented(),
+                        },
                     ),
-                    metadata: None,
+                    metadata: Some(Box::new(SettingsFieldMetadata { allow_unset: true, ..Default::default() })),
                     files: USER | PROJECT,
                 }),
                 SettingsPageItem::SettingItem(SettingItem {
@@ -7953,18 +7861,14 @@ fn terminal_page() -> SettingsPage {
                         SettingField {
                             organization_override: None,
                             json_path: Some("terminal.detect_venv"),
-                            pick: |settings_content| settings_content.terminal.as_ref()?.project.detect_venv.as_ref(),
+                            pick: |settings_content| terminal_project(settings_content)?.detect_venv.as_ref(),
                             write: |settings_content, value, _| {
-                                settings_content
-                                    .terminal
-                                    .get_or_insert_default()
-                                    .project
+                                terminal_project_mut(settings_content)
                                     .detect_venv = value;
                             },
-                        }
-                        .unimplemented(),
+                        },
                     ),
-                    metadata: None,
+                    metadata: Some(Box::new(SettingsFieldMetadata { allow_unset: true, ..Default::default() })),
                     files: USER | PROJECT,
                 }),
             ]
@@ -8019,27 +7923,23 @@ fn terminal_page() -> SettingsPage {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Font Fallbacks",
                 description: "Font fallbacks for terminal text. If not set, defaults to buffer font fallbacks.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("terminal.font_fallbacks"),
-                        pick: |settings_content| {
-                            settings_content
-                                .terminal
-                                .as_ref()
-                                .and_then(|terminal| terminal.font_fallbacks.as_ref())
-                                .or(settings_content.theme.buffer_font_fallbacks.as_ref())
-                        },
-                        write: |settings_content, value, _| {
-                            settings_content
-                                .terminal
-                                .get_or_insert_default()
-                                .font_fallbacks = value;
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("terminal.font_fallbacks"),
+                    pick: |settings_content| {
+                        settings_content.terminal.as_ref()?.font_fallbacks.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .terminal
+                            .get_or_insert_default()
+                            .font_fallbacks = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8064,27 +7964,23 @@ fn terminal_page() -> SettingsPage {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Font Features",
                 description: "Font features for terminal text.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("terminal.font_features"),
-                        pick: |settings_content| {
-                            settings_content
-                                .terminal
-                                .as_ref()
-                                .and_then(|terminal| terminal.font_features.as_ref())
-                                .or(settings_content.theme.buffer_font_features.as_ref())
-                        },
-                        write: |settings_content, value, _| {
-                            settings_content
-                                .terminal
-                                .get_or_insert_default()
-                                .font_features = value;
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("terminal.font_features"),
+                    pick: |settings_content| {
+                        settings_content.terminal.as_ref()?.font_features.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .terminal
+                            .get_or_insert_default()
+                            .font_features = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER,
             }),
         ]
@@ -8096,23 +7992,23 @@ fn terminal_page() -> SettingsPage {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Line Height",
                 description: "Line height for terminal text.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("terminal.line_height"),
-                        pick: |settings_content| {
-                            settings_content.terminal.as_ref()?.line_height.as_ref()
-                        },
-                        write: |settings_content, value, _| {
-                            settings_content
-                                .terminal
-                                .get_or_insert_default()
-                                .line_height = value;
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("terminal.line_height"),
+                    pick: |settings_content| {
+                        settings_content.terminal.as_ref()?.line_height.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .terminal
+                            .get_or_insert_default()
+                            .line_height = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -10258,15 +10154,19 @@ fn language_settings_field<T>(
 ) -> Option<&T> {
     let all_languages = &settings_content.project.all_languages;
 
-    active_language()
-        .and_then(|current_language_name| {
-            all_languages
-                .languages
-                .0
-                .get(current_language_name.as_ref())
-        })
-        .and_then(get_language_setting_field)
-        .or_else(|| get_language_setting_field(&all_languages.defaults))
+    let Some(language) = capture_language() else {
+        return get_language_setting_field(&all_languages.defaults);
+    };
+    let selected = all_languages
+        .languages
+        .0
+        .get(language.as_ref())
+        .and_then(get_language_setting_field);
+    if super::EXPLICIT_FIELD.get() {
+        selected
+    } else {
+        selected.or_else(|| get_language_setting_field(&all_languages.defaults))
+    }
 }
 
 fn language_settings_field_mut<T>(
@@ -10275,7 +10175,7 @@ fn language_settings_field_mut<T>(
     write: fn(&mut LanguageSettingsContent, Option<T>),
 ) {
     let all_languages = &mut settings_content.project.all_languages;
-    let language_content = if let Some(current_language) = active_language() {
+    let language_content = if let Some(current_language) = capture_language() {
         all_languages
             .languages
             .0
@@ -10287,6 +10187,14 @@ fn language_settings_field_mut<T>(
     write(language_content, value);
 }
 
+pub(super) fn language_page_items() -> Box<[SettingsPageItem]> {
+    concat_sections!(
+        language_settings_data(),
+        non_editor_language_settings_data(),
+        edit_prediction_language_settings_section()
+    )
+}
+
 fn language_settings_data() -> Box<[SettingsPageItem]> {
     fn indentation_section() -> [SettingsPageItem; 5] {
         [
@@ -10296,7 +10204,7 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
                 description: "How many columns a tab should occupy.",
                 field: Box::new(SettingField {
                     organization_override: None,
-                    json_path: Some("languages.$(language).tab_size"), // TODO(cameron): not JQ syntax because not URL-safe
+                    json_path: Some("languages.$(language).tab_size"),
                     pick: |settings_content| {
                         language_settings_field(settings_content, |language| {
                             language.tab_size.as_ref()
@@ -10460,28 +10368,24 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Wrap Guides",
                 description: "Character counts at which to show wrap guides in the editor.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("languages.$(language).wrap_guides"),
-                        pick: |settings_content| {
-                            language_settings_field(settings_content, |language| {
-                                language.wrap_guides.as_ref()
-                            })
-                        },
-                        write: |settings_content, value, _| {
-                            language_settings_field_mut(
-                                settings_content,
-                                value,
-                                |language, value| {
-                                    language.wrap_guides = value;
-                                },
-                            )
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("languages.$(language).wrap_guides"),
+                    pick: |settings_content| {
+                        language_settings_field(settings_content, |language| {
+                            language.wrap_guides.as_ref()
+                        })
+                    },
+                    write: |settings_content, value, _| {
+                        language_settings_field_mut(settings_content, value, |language, value| {
+                            language.wrap_guides = value;
+                        })
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER | PROJECT,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -10729,28 +10633,24 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Formatter",
                 description: "How to perform a buffer format.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("languages.$(language).formatter"),
-                        pick: |settings_content| {
-                            language_settings_field(settings_content, |language| {
-                                language.formatter.as_ref()
-                            })
-                        },
-                        write: |settings_content, value, _| {
-                            language_settings_field_mut(
-                                settings_content,
-                                value,
-                                |language, value| {
-                                    language.formatter = value;
-                                },
-                            )
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("languages.$(language).formatter"),
+                    pick: |settings_content| {
+                        language_settings_field(settings_content, |language| {
+                            language.formatter.as_ref()
+                        })
+                    },
+                    write: |settings_content, value, _| {
+                        language_settings_field_mut(settings_content, value, |language, value| {
+                            language.formatter = value;
+                        })
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER | PROJECT,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -10776,28 +10676,24 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Code Actions On Format",
                 description: "Additional code actions to run when formatting.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("languages.$(language).code_actions_on_format"),
-                        pick: |settings_content| {
-                            language_settings_field(settings_content, |language| {
-                                language.code_actions_on_format.as_ref()
-                            })
-                        },
-                        write: |settings_content, value, _| {
-                            language_settings_field_mut(
-                                settings_content,
-                                value,
-                                |language, value| {
-                                    language.code_actions_on_format = value;
-                                },
-                            )
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("languages.$(language).code_actions_on_format"),
+                    pick: |settings_content| {
+                        language_settings_field(settings_content, |language| {
+                            language.code_actions_on_format.as_ref()
+                        })
+                    },
+                    write: |settings_content, value, _| {
+                        language_settings_field_mut(settings_content, value, |language, value| {
+                            language.code_actions_on_format = value;
+                        })
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER | PROJECT,
             }),
         ]
@@ -10916,55 +10812,47 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Space Whitespace Indicator",
                 description: "Visible character used to render space characters when show_whitespaces is enabled (default: \"•\")",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("languages.$(language).whitespace_map.space"),
-                        pick: |settings_content| {
-                            language_settings_field(settings_content, |language| {
-                                language.whitespace_map.as_ref()?.space.as_ref()
-                            })
-                        },
-                        write: |settings_content, value, _| {
-                            language_settings_field_mut(
-                                settings_content,
-                                value,
-                                |language, value| {
-                                    language.whitespace_map.get_or_insert_default().space = value;
-                                },
-                            )
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("languages.$(language).whitespace_map.space"),
+                    pick: |settings_content| {
+                        language_settings_field(settings_content, |language| {
+                            language.whitespace_map.as_ref()?.space.as_ref()
+                        })
+                    },
+                    write: |settings_content, value, _| {
+                        language_settings_field_mut(settings_content, value, |language, value| {
+                            language.whitespace_map.get_or_insert_default().space = value;
+                        })
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER | PROJECT,
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Tab Whitespace Indicator",
                 description: "Visible character used to render tab characters when show_whitespaces is enabled (default: \"→\")",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("languages.$(language).whitespace_map.tab"),
-                        pick: |settings_content| {
-                            language_settings_field(settings_content, |language| {
-                                language.whitespace_map.as_ref()?.tab.as_ref()
-                            })
-                        },
-                        write: |settings_content, value, _| {
-                            language_settings_field_mut(
-                                settings_content,
-                                value,
-                                |language, value| {
-                                    language.whitespace_map.get_or_insert_default().tab = value;
-                                },
-                            )
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("languages.$(language).whitespace_map.tab"),
+                    pick: |settings_content| {
+                        language_settings_field(settings_content, |language| {
+                            language.whitespace_map.as_ref()?.tab.as_ref()
+                        })
+                    },
+                    write: |settings_content, value, _| {
+                        language_settings_field_mut(settings_content, value, |language, value| {
+                            language.whitespace_map.get_or_insert_default().tab = value;
+                        })
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER | PROJECT,
             }),
         ]
@@ -11288,37 +11176,31 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Toggle On Modifiers Press",
                 description: "Toggles inlay hints (hides or shows) when the user presses the modifiers specified.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some(
-                            "languages.$(language).inlay_hints.toggle_on_modifiers_press",
-                        ),
-                        pick: |settings_content| {
-                            language_settings_field(settings_content, |language| {
-                                language
-                                    .inlay_hints
-                                    .as_ref()?
-                                    .toggle_on_modifiers_press
-                                    .as_ref()
-                            })
-                        },
-                        write: |settings_content, value, _| {
-                            language_settings_field_mut(
-                                settings_content,
-                                value,
-                                |language, value| {
-                                    language
-                                        .inlay_hints
-                                        .get_or_insert_default()
-                                        .toggle_on_modifiers_press = value;
-                                },
-                            )
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("languages.$(language).inlay_hints.toggle_on_modifiers_press"),
+                    pick: |settings_content| {
+                        language_settings_field(settings_content, |language| {
+                            language
+                                .inlay_hints
+                                .as_ref()?
+                                .toggle_on_modifiers_press
+                                .as_ref()
+                        })
+                    },
+                    write: |settings_content, value, _| {
+                        language_settings_field_mut(settings_content, value, |language, value| {
+                            language
+                                .inlay_hints
+                                .get_or_insert_default()
+                                .toggle_on_modifiers_press = value;
+                        })
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER | PROJECT,
             }),
         ]
@@ -11350,28 +11232,24 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Variables",
                 description: "Extra task variables to set for a particular language.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("languages.$(language).tasks.variables"),
-                        pick: |settings_content| {
-                            language_settings_field(settings_content, |language| {
-                                language.tasks.as_ref()?.variables.as_ref()
-                            })
-                        },
-                        write: |settings_content, value, _| {
-                            language_settings_field_mut(
-                                settings_content,
-                                value,
-                                |language, value| {
-                                    language.tasks.get_or_insert_default().variables = value;
-                                },
-                            )
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("languages.$(language).tasks.variables"),
+                    pick: |settings_content| {
+                        language_settings_field(settings_content, |language| {
+                            language.tasks.as_ref()?.variables.as_ref()
+                        })
+                    },
+                    write: |settings_content, value, _| {
+                        language_settings_field_mut(settings_content, value, |language, value| {
+                            language.tasks.get_or_insert_default().variables = value;
+                        })
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER | PROJECT,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -11397,7 +11275,7 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
         ]
     }
 
-    fn miscellaneous_section() -> [SettingsPageItem; 8] {
+    fn miscellaneous_section() -> [SettingsPageItem; 7] {
         [
             SettingsPageItem::SectionHeader("Miscellaneous"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -11435,38 +11313,11 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
                 files: USER | PROJECT,
             }),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Debuggers",
-                description: "Preferred debuggers for this language.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("languages.$(language).debuggers"),
-                        pick: |settings_content| {
-                            language_settings_field(settings_content, |language| {
-                                language.debuggers.as_ref()
-                            })
-                        },
-                        write: |settings_content, value, _| {
-                            language_settings_field_mut(
-                                settings_content,
-                                value,
-                                |language, value| {
-                                    language.debuggers = value;
-                                },
-                            )
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
-                files: USER | PROJECT,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
                 title: "Middle Click Paste",
                 description: "Enable middle-click paste on Linux.",
                 field: Box::new(SettingField {
                     organization_override: None,
-                    json_path: Some("languages.$(language).editor.middle_click_paste"),
+                    json_path: Some("middle_click_paste"),
                     pick: |settings_content| settings_content.editor.middle_click_paste.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.editor.middle_click_paste = value;
@@ -11570,7 +11421,7 @@ fn language_settings_data() -> Box<[SettingsPageItem]> {
         ]
     }
 
-    let is_global = active_language().is_none();
+    let is_global = capture_language().is_none();
 
     let code_lens_item = [SettingsPageItem::SettingItem(SettingItem {
         title: "Code Lens",
@@ -11664,28 +11515,24 @@ fn non_editor_language_settings_data() -> Box<[SettingsPageItem]> {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Language Servers",
                 description: "The list of language servers to use (or disable) for this language.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("languages.$(language).language_servers"),
-                        pick: |settings_content| {
-                            language_settings_field(settings_content, |language| {
-                                language.language_servers.as_ref()
-                            })
-                        },
-                        write: |settings_content, value, _| {
-                            language_settings_field_mut(
-                                settings_content,
-                                value,
-                                |language, value| {
-                                    language.language_servers = value;
-                                },
-                            )
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("languages.$(language).language_servers"),
+                    pick: |settings_content| {
+                        language_settings_field(settings_content, |language| {
+                            language.language_servers.as_ref()
+                        })
+                    },
+                    write: |settings_content, value, _| {
+                        language_settings_field_mut(settings_content, value, |language, value| {
+                            language.language_servers = value;
+                        })
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER | PROJECT,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -11775,19 +11622,14 @@ fn non_editor_language_settings_data() -> Box<[SettingsPageItem]> {
                     organization_override: None,
                     json_path: Some("languages.$(language).semantic_tokens"),
                     pick: |settings_content| {
-                        settings_content
-                            .project
-                            .all_languages
-                            .defaults
-                            .semantic_tokens
-                            .as_ref()
+                        language_settings_field(settings_content, |language| {
+                            language.semantic_tokens.as_ref()
+                        })
                     },
                     write: |settings_content, value, _| {
-                        settings_content
-                            .project
-                            .all_languages
-                            .defaults
-                            .semantic_tokens = value;
+                        language_settings_field_mut(settings_content, value, |language, value| {
+                            language.semantic_tokens = value;
+                        });
                     },
                 }),
                 metadata: None,
@@ -11911,28 +11753,24 @@ fn non_editor_language_settings_data() -> Box<[SettingsPageItem]> {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Debuggers",
                 description: "Preferred debuggers for this language.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("languages.$(language).debuggers"),
-                        pick: |settings_content| {
-                            language_settings_field(settings_content, |language| {
-                                language.debuggers.as_ref()
-                            })
-                        },
-                        write: |settings_content, value, _| {
-                            language_settings_field_mut(
-                                settings_content,
-                                value,
-                                |language, value| {
-                                    language.debuggers = value;
-                                },
-                            )
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("languages.$(language).debuggers"),
+                    pick: |settings_content| {
+                        language_settings_field(settings_content, |language| {
+                            language.debuggers.as_ref()
+                        })
+                    },
+                    write: |settings_content, value, _| {
+                        language_settings_field_mut(settings_content, value, |language, value| {
+                            language.debuggers = value;
+                        })
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER | PROJECT,
             }),
         ]
@@ -11984,55 +11822,47 @@ fn non_editor_language_settings_data() -> Box<[SettingsPageItem]> {
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Plugins",
                 description: "Forces Prettier integration to use specific plugins when formatting files with the language.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("languages.$(language).prettier.plugins"),
-                        pick: |settings_content| {
-                            language_settings_field(settings_content, |language| {
-                                language.prettier.as_ref()?.plugins.as_ref()
-                            })
-                        },
-                        write: |settings_content, value, _| {
-                            language_settings_field_mut(
-                                settings_content,
-                                value,
-                                |language, value| {
-                                    language.prettier.get_or_insert_default().plugins = value;
-                                },
-                            )
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("languages.$(language).prettier.plugins"),
+                    pick: |settings_content| {
+                        language_settings_field(settings_content, |language| {
+                            language.prettier.as_ref()?.plugins.as_ref()
+                        })
+                    },
+                    write: |settings_content, value, _| {
+                        language_settings_field_mut(settings_content, value, |language, value| {
+                            language.prettier.get_or_insert_default().plugins = value;
+                        })
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER | PROJECT,
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Options",
                 description: "Default Prettier options, in the format as in package.json section for Prettier.",
-                field: Box::new(
-                    SettingField {
-                        organization_override: None,
-                        json_path: Some("languages.$(language).prettier.options"),
-                        pick: |settings_content| {
-                            language_settings_field(settings_content, |language| {
-                                language.prettier.as_ref()?.options.as_ref()
-                            })
-                        },
-                        write: |settings_content, value, _| {
-                            language_settings_field_mut(
-                                settings_content,
-                                value,
-                                |language, value| {
-                                    language.prettier.get_or_insert_default().options = value;
-                                },
-                            )
-                        },
-                    }
-                    .unimplemented(),
-                ),
-                metadata: None,
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("languages.$(language).prettier.options"),
+                    pick: |settings_content| {
+                        language_settings_field(settings_content, |language| {
+                            language.prettier.as_ref()?.options.as_ref()
+                        })
+                    },
+                    write: |settings_content, value, _| {
+                        language_settings_field_mut(settings_content, value, |language, value| {
+                            language.prettier.get_or_insert_default().options = value;
+                        })
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER | PROJECT,
             }),
         ]
@@ -12131,10 +11961,9 @@ fn edit_prediction_language_settings_section() -> [SettingsPageItem; 5] {
                             language.edit_predictions_disabled_in = value;
                         })
                     },
-                }
-                .unimplemented(),
+                },
             ),
-            metadata: None,
+            metadata: Some(Box::new(SettingsFieldMetadata { allow_unset: true, ..Default::default() })),
             files: USER | PROJECT,
         }),
     ]
@@ -12382,7 +12211,7 @@ mod tests {
         assert!(fields.next().is_none());
         settings::init(cx);
         assert_eq!(
-            field.file_set_in(SettingsUiFile::User, cx),
+            field.file_set_in(SettingsUiFile::User, &crate::SettingsChanges::default(), cx),
             (SettingsFile::Default, false)
         );
         for (preferences, expected) in [
@@ -12445,7 +12274,7 @@ mod tests {
                 .expect("cleared preferences");
         });
         assert_eq!(
-            field.file_set_in(SettingsUiFile::User, cx),
+            field.file_set_in(SettingsUiFile::User, &crate::SettingsChanges::default(), cx),
             (SettingsFile::Default, false)
         );
         assert!(

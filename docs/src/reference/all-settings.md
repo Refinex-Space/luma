@@ -1,19 +1,19 @@
 ---
 title: All Settings
-description: "Complete reference for all Zed settings."
+description: "Find Luma preferences, their defaults and file formats."
 ---
 
 # All Settings
 
-This is the complete reference for all Zed settings.
+Use this reference to look up settings, defaults and accepted values in Luma.
 
 You may also want to change your [theme](../themes.md), configure your [key bindings](../key-bindings.md), set up [tasks](../tasks.md), or install [extensions](../extensions.md).
 
 # Settings
 
-The sections below document supported Zed settings.
-Open the Settings Editor with {#action zed::OpenSettings} and search for a setting, or add the JSON configuration to your `settings.json`.
-Defaults shown here are the top-level defaults; language, platform, and release-channel overrides can change them.
+Open [Settings](../configuring-zed.md) with {#kb zed::OpenSettings}. Select the scope, search for a setting, then choose **Apply** to save or **OK** to save and close. The examples show the corresponding `settings.json` entries.
+
+Language, platform and release-channel overrides can change these defaults.
 
 ## Accessible Mode {#accessible-mode}
 
@@ -5967,28 +5967,9 @@ See Buffer Font Features
 
 ## Terminal: Detect Virtual Environments {#terminal-detect_venv}
 
-- Description: Activate the [Python Virtual Environment](https://docs.python.org/3/library/venv.html), if one is found, in the terminal's working directory (as resolved by the `working_directory` setting), automatically activating the virtual environment.
-- Setting: `detect_venv`
-- Default:
+Use **Terminal → Detect Virtual Environment** to control activation of the active Python toolchain when opening a terminal. See [Python virtual environment detection](../terminal.md#python-virtual-environment-detection).
 
-```json [settings]
-{
-  "terminal": {
-    "detect_venv": {
-      "on": {
-        // Default directories to search for virtual environments, relative
-        // to the current working directory. We recommend overriding this
-        // in your project's settings, rather than globally.
-        "directories": [".env", "env", ".venv", "venv"],
-        // Can also be `csh`, `fish`, and `nushell`
-        "activate_script": "default"
-      }
-    }
-  }
-}
-```
-
-Disable with:
+The default is on. `detect_venv.on.conda_manager` accepts `"auto"`, `"conda"`, `"mamba"` and `"micromamba"`. To disable automatic activation, use the following setting.
 
 ```json [settings]
 {
@@ -5997,8 +5978,6 @@ Disable with:
   }
 }
 ```
-
-`detect_venv.on.conda_manager` selects the Conda manager: `"auto"` (default), `"conda"`, `"mamba"`, or `"micromamba"`.
 
 ### Terminal: Scroll Multiplier
 
@@ -7534,7 +7513,7 @@ Apply settings only on a specific operating system or release channel by nesting
 - `stable` or `preview`: applies only to that release channel.
 - `linux`, `macos`, or `windows`: applies only to that operating system.
 
-When the same setting is set in several places, Zed applies them in this order, with later layers taking precedence:
+Luma applies the following layers in order. A later layer can override an earlier one.
 
 1. Top-level user settings
 2. The block for the current release channel
@@ -7558,7 +7537,7 @@ The [Per-Release Channel Overrides](../configuring-zed.md#per-release-channel-ov
 ## An example configuration:
 
 ```json [settings]
-// ~/.config/zed/settings.json
+// ~/.config/luma/settings.json
 {
   "theme": "cave-light",
   "tab_size": 2,

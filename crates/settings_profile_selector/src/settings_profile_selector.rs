@@ -9,6 +9,16 @@ use ui::{Button, Color, HighlightedLabel, KeyBinding, ListItem, ListItemSpacing,
 use workspace::{DismissDecision, ModalView, Workspace};
 
 pub fn init(cx: &mut App) {
+    // A settings dialog can request the picker on its original workspace
+    // while the dialog itself is still the active OS window.
+    cx.observe_new(|workspace: &mut Workspace, _, _| {
+        workspace.register_action(
+            |workspace, _: &zed_actions::settings_profile_selector::Toggle, window, cx| {
+                toggle_settings_profile_selector(workspace, window, cx);
+            },
+        );
+    })
+    .detach();
     cx.on_action(|_: &zed_actions::settings_profile_selector::Toggle, cx| {
         workspace::with_active_or_new_workspace(cx, |workspace, window, cx| {
             toggle_settings_profile_selector(workspace, window, cx);

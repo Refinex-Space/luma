@@ -108,6 +108,7 @@
 
 # Customization
 
+- [Settings and Preferences](./configuring-zed.md)
 - [Appearance](./appearance.md)
   - [Themes](./themes.md)
   - [Icon Themes](./icon-themes.md)

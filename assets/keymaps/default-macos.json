@@ -38,7 +38,6 @@
       "alt-shift-enter": "menu::Restart",
       "cmd-shift-w": "workspace::CloseWindow",
       "cmd-+": ["zed::IncreaseBufferFontSize", {"persist": false}],
-      "cmd-alt-,": "zed::OpenSettingsFile",
       "cmd-q": "zed::Quit",
       "cmd-h": "zed::Hide",
       "alt-cmd-h": "zed::HideOthers",
@@ -1701,12 +1700,21 @@
     },
   },
   {
-    // Handled under a more specific context to avoid conflicts with the
-    // `OpenCurrentFile` keybind from the settings UI
     "context": "!SettingsWindow",
     "use_key_equivalents": true,
     "bindings": {
+      "cmd-alt-,": "zed::OpenSettingsFile",
       "cmd-,": "zed::OpenSettings",
+    },
+  },
+  {
+    "context": "SettingsWindow || (SettingsWindow > (Editor || NavigationMenu || SettingsCollection || SettingsMap || SettingsChoice))",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-,": "search::FocusSearch",
+      "cmd-alt-,": "settings_editor::OpenCurrentFile",
+      "cmd-s": "settings_editor::ApplySettings",
+      "cmd-enter": "settings_editor::AcceptSettings",
     },
   },
   {
@@ -1714,10 +1722,9 @@
     "use_key_equivalents": true,
     "bindings": {
       "cmd-w": "workspace::CloseWindow",
-      "escape": "workspace::CloseWindow",
+      "escape": "menu::Cancel",
       "cmd-m": "settings_editor::Minimize",
       "cmd-f": "search::FocusSearch",
-      "cmd-,": "settings_editor::OpenCurrentFile",
       "left": "settings_editor::ToggleFocusNav",
       "cmd-shift-e": "settings_editor::ToggleFocusNav",
       // todo(settings_ui): cut this down based on the max files and overflow UI
