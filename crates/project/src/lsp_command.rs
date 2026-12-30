@@ -1451,7 +1451,15 @@ impl LspCommand for GetDefinitions {
         server_id: LanguageServerId,
         cx: AsyncApp,
     ) -> Result<Vec<LocationLink>> {
-        location_links_from_lsp(message, lsp_store, buffer, server_id, cx).await
+        location_links_at(
+            message,
+            lsp_store,
+            buffer,
+            server_id,
+            Some(self.position),
+            cx,
+        )
+        .await
     }
 
     fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::GetDefinition {
@@ -1656,7 +1664,15 @@ impl LspCommand for GetDeclarations {
         server_id: LanguageServerId,
         cx: AsyncApp,
     ) -> Result<Vec<LocationLink>> {
-        location_links_from_lsp(message, lsp_store, buffer, server_id, cx).await
+        location_links_at(
+            message,
+            lsp_store,
+            buffer,
+            server_id,
+            Some(self.position),
+            cx,
+        )
+        .await
     }
 
     fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::GetDeclaration {
@@ -1759,7 +1775,15 @@ impl LspCommand for GetImplementations {
         server_id: LanguageServerId,
         cx: AsyncApp,
     ) -> Result<Vec<LocationLink>> {
-        location_links_from_lsp(message, lsp_store, buffer, server_id, cx).await
+        location_links_at(
+            message,
+            lsp_store,
+            buffer,
+            server_id,
+            Some(self.position),
+            cx,
+        )
+        .await
     }
 
     fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::GetImplementation {
@@ -1858,7 +1882,7 @@ impl LspCommand for GetTypeDefinitions {
         server_id: LanguageServerId,
         cx: AsyncApp,
     ) -> Result<Vec<LocationLink>> {
-        location_links_from_lsp(message, project, buffer, server_id, cx).await
+        location_links_at(message, project, buffer, server_id, Some(self.position), cx).await
     }
 
     fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::GetTypeDefinition {
@@ -2110,6 +2134,17 @@ pub async fn location_links_from_lsp(
     lsp_store: Entity<LspStore>,
     buffer: Entity<Buffer>,
     server_id: LanguageServerId,
+    cx: AsyncApp,
+) -> Result<Vec<LocationLink>> {
+    location_links_at(message, lsp_store, buffer, server_id, None, cx).await
+}
+
+async fn location_links_at(
+    message: Option<lsp::GotoDefinitionResponse>,
+    lsp_store: Entity<LspStore>,
+    buffer: Entity<Buffer>,
+    server_id: LanguageServerId,
+    position: Option<PointUtf16>,
     mut cx: AsyncApp,
 ) -> Result<Vec<LocationLink>> {
     let unresolved_links = definition_locations_from_lsp(message);
@@ -2144,13 +2179,32 @@ pub async fn location_links_from_lsp(
             });
 
             let target_buffer = target_buffer_handle.read(cx);
-            let target_range = range_from_lsp(target_range);
-            let target_start = target_buffer.clip_point_utf16(target_range.start, Bias::Left);
-            let target_end = target_buffer.clip_point_utf16(target_range.end, Bias::Left);
+            let compiled = if target_buffer.file().is_none()
+                && language_server.name() == crate::java_runtime::JDTLS
+            {
+                let word = position.and_then(|point| {
+                    let snapshot = buffer.read(cx).snapshot();
+                    let point = snapshot.clip_point_utf16(Unclipped(point), Bias::Left);
+                    let (range, _) = snapshot.surrounding_word(point, None);
+                    (range.len() <= 512).then(|| snapshot.text_for_range(range).collect::<String>())
+                });
+                lsp_store
+                    .read(cx)
+                    .compiled_java_selection(&target_buffer_handle, word.as_deref())
+            } else {
+                None
+            };
+            let range = if let Some(range) = compiled {
+                target_buffer.anchor_after(range.start)..target_buffer.anchor_before(range.end)
+            } else {
+                let target_range = range_from_lsp(target_range);
+                let target_start = target_buffer.clip_point_utf16(target_range.start, Bias::Left);
+                let target_end = target_buffer.clip_point_utf16(target_range.end, Bias::Left);
+                target_buffer.anchor_after(target_start)..target_buffer.anchor_before(target_end)
+            };
             let target_location = Location {
                 buffer: target_buffer_handle,
-                range: target_buffer.anchor_after(target_start)
-                    ..target_buffer.anchor_before(target_end),
+                range,
             };
 
             definitions.push(LocationLink {

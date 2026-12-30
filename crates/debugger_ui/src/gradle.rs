@@ -1846,7 +1846,15 @@ mod tests {
         ] {
             let file = root.join(path);
             std::fs::create_dir_all(file.parent().expect("parent")).expect("fixture directory");
-            std::fs::write(file, "").expect("fixture file");
+            // Project Structure rejects empty Wrapper components and a
+            // launcher without execute permission before showing consent.
+            std::fs::write(&file, b"# inert fixture\n").expect("fixture file");
+            #[cfg(unix)]
+            if path == "gradlew" {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o500))
+                    .expect("Wrapper permissions");
+            }
         }
         fs.insert_tree(
             &root,

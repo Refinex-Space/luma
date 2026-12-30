@@ -95,9 +95,17 @@ fn server(data: Value, id: usize, cx: &mut TestAppContext) -> Server {
         let calls = calls.clone();
         move |params, _| {
             calls.lock().push(params.command.clone());
-            let data = data.lock();
+            let mut data = data.lock();
             let response = match params.command.as_str() {
-                "java.project.getAll" if params.arguments.is_empty() => data["projects"].clone(),
+                "java.project.getAll" if params.arguments.is_empty() => {
+                    let current = data["projects"].clone();
+                    if let Some(next) = data.get_mut("nextProjects").map(Value::take)
+                        && !next.is_null()
+                    {
+                        data["projects"] = next;
+                    }
+                    current
+                }
                 "java.project.getAll" => data["all"].clone(),
                 "java.project.listSourcePaths" => data["sourcePaths"].clone(),
                 "java.project.getSettings" => {
@@ -1114,6 +1122,93 @@ async fn java_project_replays_eclipse_and_gradle(cx: &mut TestAppContext) {
             .with_gradle_source_sets(&serde_json::to_vec(&invalid).expect("bad input"))
             .is_err()
     );
+}
+
+#[gpui::test]
+async fn java_project_recovery_rejects_unchanged_data_without_server_confirmation(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    let root = Path::new(util::path!("/project"));
+    let service = server(fixture(root), 1, cx);
+    let previous = Arc::new(read(&service, root).await.expect("old model"));
+    let request = || jdt::Import {
+        server: service.client.clone(),
+        root: root.into(),
+        revision: previous.revision + 1,
+        previous: Some(previous.clone()),
+        changed: None,
+        deleted: Default::default(),
+        default_sdk: None,
+    };
+    let required = BTreeSet::from([root.join("application"), root.join("library")]);
+    assert!(
+        request().recover(&required, false).await.is_err(),
+        "local generation is not an acknowledgement"
+    );
+    let acknowledged = request()
+        .recover(&required, true)
+        .await
+        .expect("same data after JDT classpath event");
+    assert_eq!(acknowledged.modules, previous.modules);
+    service.data.lock()["entries"][uri(&root.join("library"))]["org.eclipse.jdt.core.compiler.source"] =
+        json!("17");
+    let updated = request()
+        .recover(&required, false)
+        .await
+        .expect("changed model");
+    assert_eq!(
+        updated
+            .module(&root.join("library"))
+            .expect("library")
+            .compiler
+            .source
+            .as_deref(),
+        Some("17")
+    );
+}
+
+#[gpui::test]
+async fn java_project_recovery_requires_all_source_modules_and_stable_membership(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    let root = Path::new(util::path!("/project"));
+    let service = server(fixture(root), 1, cx);
+    let app = root.join("application");
+    let library = root.join("library");
+    let required = BTreeSet::from([app.clone(), library.clone()]);
+    let request = || jdt::Import {
+        server: service.client.clone(),
+        root: root.into(),
+        revision: 1,
+        previous: None,
+        changed: None,
+        deleted: Default::default(),
+        default_sdk: None,
+    };
+    service.data.lock()["projects"] = json!([uri(&library)]);
+    assert!(request().recover(&required, false).await.is_err());
+    service.data.lock()["nextProjects"] = json!([uri(&app), uri(&library)]);
+    assert!(
+        request()
+            .recover(&BTreeSet::from([library.clone()]), false)
+            .await
+            .is_err()
+    );
+    let full = request()
+        .recover(&required, false)
+        .await
+        .expect("both Java modules");
+    assert_eq!(full.modules().len(), 3);
+    assert!(full.module(&app).is_some());
+    assert!(full.module(&library).is_some());
+    assert_eq!(
+        full.module(root).expect("parent").kind,
+        JavaProjectKind::Container
+    );
+    service.data.lock()["nextProjects"] = json!([uri(&app)]);
+    assert!(request().recover(&required, false).await.is_err());
 }
 
 #[gpui::test]

@@ -12,15 +12,15 @@ use util::paths::SanitizedPath;
 
 pub(super) const REPORT_LIMIT: usize = 16 * 1024 * 1024;
 const SCRIPT: &str = include_str!("../../../../script/gradle-project-model.gradle");
-const SETTINGS: [&str; 2] = ["settings.gradle", "settings.gradle.kts"];
-const BUILD: [&str; 2] = ["build.gradle", "build.gradle.kts"];
+pub(super) const SETTINGS: [&str; 2] = ["settings.gradle", "settings.gradle.kts"];
+pub(super) const BUILD: [&str; 2] = ["build.gradle", "build.gradle.kts"];
 const WRAPPER: &str = if cfg!(windows) {
     "gradlew.bat"
 } else {
     "gradlew"
 };
 
-fn canonical(path: &Path) -> bool {
+pub(super) fn canonical(path: &Path) -> bool {
     path.canonicalize()
         .is_ok_and(|real| SanitizedPath::new(&real).as_path() == path)
 }
@@ -103,7 +103,9 @@ pub(super) fn discover(anchor: &Path, scope: &Scope) -> Result<PathBuf> {
 #[derive(Clone, Debug)]
 pub(super) struct Origin {
     pub(super) worktree: PathBuf,
+    pub(super) trust: Option<WorktreeTrustVersion>,
     pub(super) selection: Selection,
+    launcher_jdk: Option<PathBuf>,
     inputs: BTreeMap<PathBuf, Option<[u8; 32]>>,
     executable_digest: [u8; 32],
 }
@@ -143,31 +145,59 @@ fn snapshot<'a>(
     Ok(inputs)
 }
 
-fn installation(selection: &Selection, roots: &[PathBuf]) -> Result<PathBuf> {
-    let unavailable =
-        i18n::t("Configure a local Gradle installation, add a Wrapper or check PATH.");
-    let binary = if cfg!(windows) {
-        "gradle.bat"
-    } else {
-        "gradle"
-    };
-    let candidate = if let Some(home) = selection
-        .installation
-        .clone()
-        .or_else(|| std::env::var_os("GRADLE_HOME").map(PathBuf::from))
+fn wrapper_files(root: &Path) -> [PathBuf; 4] {
+    [
+        root.join(WRAPPER),
+        root.join("gradle/wrapper/gradle-wrapper.jar"),
+        root.join("gradle/wrapper/gradle-wrapper.properties"),
+        root.join(if cfg!(windows) {
+            "gradlew"
+        } else {
+            "gradlew.bat"
+        }),
+    ]
+}
+
+pub(super) fn environment(
+    scope: &Scope,
+    root: &Path,
+    selection: &Selection,
+) -> Result<GradleEnvironment> {
+    let [script, jar, properties, other_script] = wrapper_files(root);
+    let script_present = present(&script, &scope.access)?;
+    let jar_present = present(&jar, &scope.access)?;
+    let properties_present = present(&properties, &scope.access)?;
+    let (source, executable) = if script_present
+        && jar_present
+        && properties_present
+        && environment::executable(&script)
+        && [&jar, &properties]
+            .iter()
+            .all(|path| path.metadata().is_ok_and(|info| info.len() > 0))
     {
-        ensure!(absolute(&home), "{unavailable}");
-        home.join("bin").join(binary)
+        (GradleSource::Wrapper, Some(script))
+    } else if script_present
+        || jar_present
+        || properties_present
+        || present(&other_script, &scope.access)?
+    {
+        (GradleSource::IncompleteWrapper, None)
     } else {
-        which::which(binary).ok().context(unavailable)?
+        environment::installation(
+            selection.installation.as_deref(),
+            std::env::var_os("GRADLE_HOME").as_deref(),
+            std::env::var_os("PATH").as_deref(),
+            &scope.roots,
+        )
     };
-    let path = candidate.canonicalize().ok().context(unavailable)?;
-    let path = SanitizedPath::new(&path).as_path().to_path_buf();
-    ensure!(
-        path.is_file() && !roots.iter().any(|root| path.starts_with(root)),
-        "{unavailable}"
-    );
-    Ok(path)
+    Ok(GradleEnvironment {
+        tree: scope.tree,
+        root: root.to_path_buf(),
+        configured: selection.installation.clone(),
+        source,
+        executable,
+        launcher_jdk: environment::launcher_jdk(selection, &scope.roots)?,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -184,19 +214,21 @@ pub struct GradleImport {
 impl GradleImport {
     pub(super) fn identify(
         scope: &Scope,
-        anchor: PathBuf,
-        root: PathBuf,
-        selection: Selection,
+        anchor: &Path,
+        root: &Path,
+        selection: &Selection,
     ) -> Result<Self> {
-        ensure!(discover(&root, scope)? == root, "{}", stale());
-        let settings = descriptor(&root, SETTINGS, &scope.access)?;
-        let wrapper_files = [
-            root.join(WRAPPER),
-            root.join("gradle/wrapper/gradle-wrapper.jar"),
-            root.join("gradle/wrapper/gradle-wrapper.properties"),
-        ];
+        ensure!(discover(root, scope)? == root, "{}", stale());
+        let settings = descriptor(root, SETTINGS, &scope.access)?;
+        let preview = environment(scope, root, selection)?;
+        let executable = preview.executable.context(match preview.source {
+            GradleSource::IncompleteWrapper => i18n::t(
+                "Incomplete Gradle Wrapper. Restore the script, JAR and properties together.",
+            ),
+            _ => i18n::t("Configure a local Gradle installation, add a Wrapper or check PATH."),
+        })?;
         let inputs = snapshot(
-            wrapper_files.iter().chain(
+            wrapper_files(root).iter().chain(
                 SETTINGS
                     .into_iter()
                     .chain(BUILD)
@@ -213,30 +245,19 @@ impl GradleImport {
             ),
             scope,
         )?;
-        let wrapper = inputs.get(&root.join(WRAPPER)).is_some_and(Option::is_some);
-        ensure!(
-            wrapper_files.iter().all(|file| inputs
-                .get(file)
-                .is_some_and(|digest| digest.is_some() == wrapper)),
-            "{}",
-            i18n::t("Incomplete Gradle Wrapper. Restore the script, JAR and properties together.")
-        );
-        let executable = if wrapper {
-            root.join(WRAPPER)
-        } else {
-            installation(&selection, &scope.roots)?
-        };
         let executable_digest = hash(&executable, &mut (2 * 1024 * 1024))?;
         Ok(Self {
-            anchor,
+            anchor: anchor.to_path_buf(),
             tree: scope.tree,
-            root,
+            root: root.to_path_buf(),
             settings,
-            wrapper,
+            wrapper: preview.source == GradleSource::Wrapper,
             executable,
             origin: Origin {
                 worktree: scope.worktree.clone(),
-                selection,
+                trust: Some(scope.trust),
+                launcher_jdk: preview.launcher_jdk,
+                selection: selection.clone(),
                 inputs,
                 executable_digest,
             },
@@ -301,7 +322,7 @@ impl GradleImport {
             wrapper: self.wrapper,
             executable: self.executable,
             gradle_version: report.gradle_version,
-            launcher_jdk: self.origin.selection.launcher.clone(),
+            launcher_jdk: self.origin.launcher_jdk.clone(),
             project_sdk: self.origin.selection.sdk.clone(),
             jvm_home: report.jvm_home,
             jvm_version: report.jvm_version,
@@ -324,7 +345,15 @@ impl Origin {
     pub(super) fn recheck(&self, scope: &Scope, root: &Path, executable: &Path) -> Result<()> {
         ensure!(
             scope.worktree == self.worktree
-                && discover(root, scope)? == root
+                && self.trust == Some(scope.trust)
+                && discover(root, scope)? == root,
+            "{}",
+            stale()
+        );
+        let preview = environment(scope, root, &self.selection)?;
+        ensure!(
+            preview.executable.as_deref() == Some(executable)
+                && preview.launcher_jdk == self.launcher_jdk
                 && hash(executable, &mut (2 * 1024 * 1024))? == self.executable_digest
                 && snapshot(self.inputs.keys(), scope)? == self.inputs,
             "{}",
@@ -351,6 +380,8 @@ pub(super) fn sample(
         executable: root.join(WRAPPER),
         origin: Origin {
             worktree: root,
+            trust: None,
+            launcher_jdk: selection.launcher.clone(),
             selection,
             inputs: BTreeMap::new(),
             executable_digest: [0; 32],
@@ -396,17 +427,10 @@ pub(super) fn command(
         "-Porg.gradle.java.installations.auto-download=false",
         "-q",
     ]);
-    if let Some(home) = &selection.launcher {
-        let invalid = i18n::t("Check the Gradle JVM in the JDK manager.");
-        let jdk = java_runtime::inspect_jdk(home, &scope.roots)
-            .ok()
-            .context(invalid)?;
-        java_runtime::check_compatibility(&jdk, JdkRole::Gradle, None)
-            .ok()
-            .context(invalid)?;
+    if let Some(home) = environment::launcher_jdk(selection, &scope.roots)? {
         let mut argument = std::ffi::OsString::from("-Dorg.gradle.java.home=");
-        argument.push(&jdk.home);
-        command.env("JAVA_HOME", jdk.home).arg(argument);
+        argument.push(&home);
+        command.env("JAVA_HOME", home).arg(argument);
     }
     Ok(command)
 }

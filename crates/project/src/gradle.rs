@@ -1,8 +1,10 @@
 //! Immutable build-system facts from an explicit Gradle import. Java language
 //! services can join by project directory, but are not required to run Gradle.
+mod environment;
 mod process;
 mod runner;
 mod testing;
+pub use environment::{GradleEnvironment, GradleSource};
 pub use runner::GradleImport;
 pub use testing::{GradleTestReport, GradleTestTarget, TestTask};
 
@@ -18,7 +20,7 @@ use crate::{
     Project, WorktreeId,
     java_project::generated::Access,
     java_runtime::{self, JdkRole},
-    trusted_worktrees::TrustedWorktrees,
+    trusted_worktrees::{TrustedWorktrees, WorktreeTrustVersion},
 };
 use anyhow::{Context as _, Result, ensure};
 use gpui::{App, AppContext as _, Context, Task};
@@ -29,7 +31,8 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
-use worktree::{PathChange, UpdatedEntriesSet};
+use util::rel_path::RelPath;
+use worktree::{PathChange, Snapshot, UpdatedEntriesSet};
 
 #[derive(Debug)]
 pub struct GradleProject {
@@ -430,19 +433,103 @@ impl State {
         Ok((Operation { revoke, cancelled }, worker))
     }
 
-    pub(crate) fn changed(&mut self, tree: WorktreeId, changes: &UpdatedEntriesSet) -> bool {
-        if !self.running.contains_key(&tree) && !self.projects.values().any(|m| m.tree == tree) {
+    fn owner<'a>(&self, tree: &Snapshot, path: &'a Path, standalone: bool) -> Option<&'a Path> {
+        path.ancestors()
+            .take_while(|dir| dir.starts_with(tree.abs_path()))
+            .find(|dir| {
+                if self.projects.contains_key(*dir)
+                    || self
+                        .running
+                        .get(&tree.id())
+                        .is_some_and(|op| op.root == *dir)
+                {
+                    return true;
+                }
+                let Ok(relative) = dir.strip_prefix(tree.abs_path()) else {
+                    return false;
+                };
+                let Ok(relative) = RelPath::new(relative, tree.path_style()) else {
+                    return false;
+                };
+                runner::SETTINGS
+                    .into_iter()
+                    .chain(
+                        runner::BUILD
+                            .into_iter()
+                            .filter(|_| standalone && !dir.ends_with("buildSrc")),
+                    )
+                    .any(|name| {
+                        path == dir.join(name)
+                            || RelPath::from_unix_str(name).is_ok_and(|name| {
+                                tree.entry_for_path(&relative.join(name))
+                                    .is_some_and(|entry| entry.is_file())
+                            })
+                    })
+            })
+    }
+
+    fn affects(&self, tree: &Snapshot, root: &Path, path: &Path) -> bool {
+        // A script outside an identifiable sibling build may be shared by
+        // several builds. Gradle can load such scripts dynamically.
+        path.starts_with(root)
+            || self
+                .owner(tree, path, true)
+                .is_none_or(|dir| root.starts_with(dir))
+    }
+
+    fn changed<'a>(
+        &mut self,
+        tree: &Snapshot,
+        changes: impl Iterator<Item = (&'a Path, PathChange)>,
+    ) -> bool {
+        let id = tree.id();
+        let running = self.running.get(&id);
+        if running.is_none() && !self.projects.values().any(|model| model.tree == id) {
             return false;
         }
-        changes.iter().any(|(path, _, change)| {
-            *change != PathChange::Loaded && is_control(Path::new(path.as_unix_str()))
-        }) && self.remove(tree)
+        let mut invalid = BTreeSet::new();
+        let mut cancelled = false;
+        for (relative, change) in changes {
+            if change == PathChange::Loaded {
+                continue;
+            }
+            let removed = change == PathChange::Removed;
+            let control = is_control(relative);
+            if !control && !removed {
+                continue;
+            }
+            let path = tree.abs_path().join(relative);
+            let affects = |root: &Path| {
+                (removed
+                    && (root.starts_with(&path)
+                        || path == root.join("gradle")
+                        || path == root.join("gradle/wrapper")
+                        || path == root.join("buildSrc")))
+                    || (control && self.affects(tree, root, &path))
+            };
+            for model in self.projects.values().filter(|model| model.tree == id) {
+                if affects(&model.root) || (removed && model.module_for_directory(&path).is_some())
+                {
+                    invalid.insert(model.root.clone());
+                }
+            }
+            if let Some(running) = running
+                && (affects(&running.root) || invalid.contains(&running.root))
+            {
+                cancelled |= running.revoke.close();
+            }
+        }
+        for root in &invalid {
+            self.projects.remove(root);
+        }
+        cancelled || !invalid.is_empty()
     }
 }
 
 struct Scope {
     tree: WorktreeId,
     worktree: PathBuf,
+    trust: WorktreeTrustVersion,
     access: Access,
     roots: Vec<PathBuf>,
 }
@@ -452,7 +539,20 @@ fn stale() -> &'static str {
 }
 
 impl Scope {
-    fn new(project: &Project, anchor: &Path, cx: &mut App) -> Result<Self> {
+    fn refresh(&self, project: &Project, anchor: &Path, cx: &App) -> Result<Self> {
+        let current = Self::new(project, anchor, cx)?;
+        ensure!(
+            self.tree == current.tree
+                && self.worktree == current.worktree
+                && self.trust == current.trust
+                && self.roots == current.roots,
+            "{}",
+            stale()
+        );
+        Ok(current)
+    }
+
+    fn new(project: &Project, anchor: &Path, cx: &App) -> Result<Self> {
         let message = i18n::t("Gradle requires a trusted, local, unshared worktree.");
         ensure!(
             absolute(anchor) && project.is_local() && !project.is_shared(),
@@ -469,24 +569,21 @@ impl Scope {
             "{message}"
         );
         let worktree = folder.abs_path().to_path_buf();
-        let trust = TrustedWorktrees::try_get_global(cx).context(message)?;
+        let store = TrustedWorktrees::try_get_global(cx).context(message)?;
+        let trusted = |id| {
+            store
+                .read(cx)
+                .worktree_trust_version(&project.worktree_store, id, cx)
+        };
+        let trust = trusted(tree).context(message)?;
         // Gradle configures sibling projects before selecting tasks.
-        let nested = project
-            .visible_worktrees(cx)
-            .filter_map(|other| {
-                let other = other.read(cx);
-                (other.id() != tree && other.abs_path().starts_with(&worktree))
-                    .then_some(other.id())
-            })
-            .collect::<Vec<_>>();
         ensure!(
-            trust.update(cx, |store, cx| store.can_trust(
-                &project.worktree_store,
-                tree,
-                cx
-            ) && nested
-                .into_iter()
-                .all(|id| store.can_trust(&project.worktree_store, id, cx))),
+            project.visible_worktrees(cx).all(|other| {
+                let other = other.read(cx);
+                other.id() == tree
+                    || !other.abs_path().starts_with(&worktree)
+                    || trusted(other.id()).is_some()
+            }),
             "{message}"
         );
         let access = Access::new(project, tree, cx).context(message)?;
@@ -500,7 +597,8 @@ impl Scope {
                         .and_then(|file| file.as_local())
                         .is_some_and(|file| {
                             let path = file.abs_path(cx);
-                            path.starts_with(&worktree) && is_control(&path)
+                            path.strip_prefix(&worktree).is_ok_and(is_control)
+                                && project.gradle.affects(folder, anchor, &path)
                         })
             }),
             "{}",
@@ -509,6 +607,7 @@ impl Scope {
         Ok(Self {
             tree,
             worktree,
+            trust,
             access,
             roots: java_runtime::local_roots(&project.worktree_store, cx),
         })
@@ -535,6 +634,41 @@ async fn supervise<T: Send + 'static>(
 }
 
 impl Project {
+    pub(super) fn gradle_entries_changed(
+        &mut self,
+        tree: WorktreeId,
+        changes: &UpdatedEntriesSet,
+        cx: &App,
+    ) -> bool {
+        let Some(handle) = self.worktree_for_id(tree, cx) else {
+            return self.gradle.remove(tree);
+        };
+        self.gradle.changed(
+            handle.read(cx),
+            changes
+                .iter()
+                .map(|(path, _, change)| (path.as_std_path(), *change)),
+        )
+    }
+
+    pub(super) fn gradle_buffer_changed(
+        &mut self,
+        tree: WorktreeId,
+        path: &Path,
+        cx: &App,
+    ) -> bool {
+        if !is_control(path) {
+            return false;
+        }
+        let Some(handle) = self.worktree_for_id(tree, cx) else {
+            return self.gradle.remove(tree);
+        };
+        self.gradle.changed(
+            handle.read(cx),
+            std::iter::once((path, PathChange::Updated)),
+        )
+    }
+
     pub fn current_gradle_projects(&self, cx: &App) -> Vec<Arc<GradleProject>> {
         self.gradle
             .projects
@@ -579,39 +713,12 @@ impl Project {
             })
     }
 
-    /// Resolves the build root and executable without invoking project code.
-    pub fn prepare_gradle_import(
-        &mut self,
-        anchor: PathBuf,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<Arc<GradleImport>>> {
-        cx.spawn(async move |project, cx| {
-            let scope = project.update(cx, |p, cx| Scope::new(p, &anchor, cx))??;
-            let tree = scope.tree;
-            let (anchor, root) = cx
-                .background_spawn(async move {
-                    let root = runner::discover(&anchor, &scope)?;
-                    anyhow::Ok((anchor, root))
-                })
-                .await?;
-            let (scope, selection) = project.update(cx, |p, cx| {
-                let scope = Scope::new(p, &root, cx)?;
-                ensure!(scope.tree == tree, "{}", stale());
-                let selection = Selection::new(&scope.worktree, &root, cx);
-                anyhow::Ok((scope, selection))
-            })??;
-            cx.background_spawn(async move {
-                GradleImport::identify(&scope, anchor, root, selection).map(Arc::new)
-            })
-            .await
-        })
-    }
-
     fn gradle_scope(&self, request: &GradleImport, cx: &mut App) -> Result<Scope> {
         let scope = Scope::new(self, &request.root, cx)?;
         ensure!(
             scope.tree == request.tree
                 && scope.worktree == request.origin.worktree
+                && Some(scope.trust) == request.origin.trust
                 && Selection::new(&scope.worktree, &request.root, cx) == request.origin.selection,
             "{}",
             stale()
@@ -690,6 +797,7 @@ impl Project {
                     !operation.cancelled.is_closed()
                         && scope.tree == result.tree
                         && scope.worktree == result.origin.worktree
+                        && Some(scope.trust) == result.origin.trust
                         && Selection::new(&scope.worktree, &result.root, cx)
                             == result.origin.selection,
                     "{}",
@@ -706,8 +814,19 @@ impl Project {
     }
 
     pub fn cancel_gradle(&mut self, anchor: &Path, cx: &mut Context<Self>) -> bool {
-        self.find_project_path(anchor, cx)
-            .is_some_and(|path| self.gradle.cancel(path.worktree_id))
+        if !absolute(anchor) {
+            return false;
+        }
+        let Some(tree) = self
+            .find_project_path(anchor, cx)
+            .and_then(|path| self.worktree_for_id(path.worktree_id, cx))
+        else {
+            return false;
+        };
+        let tree = tree.read(cx);
+        self.gradle.running.get(&tree.id()).is_some_and(|running| {
+            self.gradle.owner(tree, anchor, false) == Some(&running.root) && running.revoke.close()
+        })
     }
 
     /// A task must be selected from the exact report that was confirmed.
@@ -757,7 +876,7 @@ impl Project {
     ) -> Task<Result<crate::Location>> {
         cx.spawn(async move |project, cx| {
             let validate = |project: &Project, cx: &mut App| {
-                let scope = Scope::new(project, &path, cx)?;
+                let scope = Scope::new(project, &model.root, cx)?;
                 ensure!(
                     project.gradle_is_current(&model, cx)
                         && model.tree == scope.tree
@@ -806,8 +925,15 @@ impl Project {
         report: &[u8],
         cx: &mut Context<Self>,
     ) -> Result<Arc<GradleProject>> {
-        let selection = Selection::new(&root, &root, cx);
-        let model = Arc::new(runner::sample(tree, root, selection, report)?);
+        let worktree = self
+            .worktree_for_id(tree, cx)
+            .context(stale())?
+            .read(cx)
+            .abs_path();
+        let selection = Selection::new(&worktree, &root, cx);
+        let mut model = runner::sample(tree, root, selection, report)?;
+        model.origin.worktree = worktree.to_path_buf();
+        let model = Arc::new(model);
         self.gradle
             .projects
             .insert(model.root.clone(), model.clone());

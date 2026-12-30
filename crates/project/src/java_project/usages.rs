@@ -155,6 +155,13 @@ impl Project {
         );
         let store = self.lsp_store();
         let store = store.read(cx);
+        // Locally rendered signatures do not use the line numbers of the
+        // server's virtual source document.
+        ensure!(
+            store.compiled_java_selection(&source, None).is_none(),
+            "{}",
+            i18n::t("Find usages of a compiled declaration from a source reference.")
+        );
         let (server_id, uri, tree) = if let Some(origin) = store.java_class_origin(&source) {
             origin
         } else {

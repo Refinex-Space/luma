@@ -11,9 +11,10 @@ pub mod usage;
 
 use crate::{
     Event, Project, Worktree, WorktreeId,
-    trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent},
+    trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent, WorktreeTrustVersion},
 };
 pub(crate) use boot::BootRequest;
+use futures::channel::oneshot;
 use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity};
 pub use model::{
     MavenDependency, MavenModel, MavenModule, MavenPlugin, MavenProcessing, MavenProfile,
@@ -229,6 +230,152 @@ struct Job {
     description: bool,
     analyze: bool,
     refresh_after_success: bool,
+    test_module: Option<PathBuf>,
+    reload: Option<Reload>,
+}
+
+#[derive(Clone, Copy)]
+enum ReloadError {
+    Busy,
+    Changed,
+    Restricted,
+    Unavailable,
+    Cancelled,
+    Failed,
+}
+
+impl ReloadError {
+    fn error(self) -> anyhow::Error {
+        anyhow::Error::msg(match self {
+            Self::Busy => i18n::t("Maven is already running"),
+            Self::Changed => i18n::t("Maven project changed. Select the project again."),
+            Self::Restricted => i18n::t("Trust this project to import or run Maven goals"),
+            Self::Unavailable => i18n::t("Maven is unavailable in this workspace"),
+            Self::Cancelled => i18n::t("Maven import cancelled"),
+            Self::Failed => i18n::t("Maven import failed. Check the Maven settings and try again."),
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ReloadTarget {
+    tree: WorktreeId,
+    root: Arc<Path>,
+    directory: PathBuf,
+    pom: worktree::Entry,
+    trust: WorktreeTrustVersion,
+}
+
+impl ReloadTarget {
+    fn capture(
+        project: &Project,
+        tree: WorktreeId,
+        directory: &Path,
+        cx: &App,
+    ) -> Result<Self, ReloadError> {
+        if !project.is_local() || project.is_shared() {
+            return Err(ReloadError::Unavailable);
+        }
+        let handle = project
+            .worktree_for_id(tree, cx)
+            .ok_or(ReloadError::Changed)?;
+        let worktree = handle.read(cx);
+        let root = worktree.abs_path();
+        if !worktree.is_local()
+            || !worktree.is_visible()
+            || worktree.is_single_file()
+            || !directory.is_absolute()
+            || !directory.starts_with(&root)
+            || excluded(&user_config(cx), directory)
+        {
+            return Err(ReloadError::Changed);
+        }
+        let trust = TrustedWorktrees::try_get_global(cx)
+            .and_then(|trust| {
+                trust
+                    .read(cx)
+                    .worktree_trust_version(&project.worktree_store(), tree, cx)
+            })
+            .ok_or(ReloadError::Restricted)?;
+        let path = project
+            .find_project_path(directory.join("pom.xml"), cx)
+            .filter(|path| path.worktree_id == tree)
+            .ok_or(ReloadError::Changed)?;
+        let pom = worktree
+            .entry_for_path(&path.path)
+            .ok_or(ReloadError::Changed)?;
+        let settings =
+            <worktree::WorktreeSettings as settings::Settings>::get(Some((&path).into()), cx);
+        if !pom.is_file()
+            || pom.is_fifo
+            || path.path.components().any(excluded_directory)
+            || settings.is_path_private(&path.path)
+            || settings.is_path_hidden(&path.path)
+            || settings.is_path_excluded(&path.path)
+            || !path.path.ancestors().all(|ancestor| {
+                worktree.entry_for_path(ancestor).is_some_and(|entry| {
+                    !entry.is_hidden
+                        && !entry.is_private
+                        && !entry.is_external
+                        && !entry.is_ignored
+                        && entry.canonical_path.is_none()
+                })
+            })
+            || project.get_open_buffer(&path, cx).is_some_and(|buffer| {
+                let buffer = buffer.read(cx);
+                buffer.is_dirty() || buffer.has_conflict()
+            })
+        {
+            return Err(ReloadError::Changed);
+        }
+        Ok(Self {
+            tree,
+            root,
+            directory: directory.to_owned(),
+            pom: pom.clone(),
+            trust,
+        })
+    }
+
+    fn current(&self, store: &MavenStore, cx: &App) -> bool {
+        store.enabled
+            && !store.closed
+            && !store.excluded(&self.directory)
+            && !store.members.contains(&self.directory)
+            && store.get(&self.directory).is_some_and(|reactor| {
+                reactor.worktree == self.tree && reactor.status != MavenStatus::Restricted
+            })
+            && store.project.upgrade().is_some_and(|project| {
+                Self::capture(project.read(cx), self.tree, &self.directory, cx)
+                    .is_ok_and(|current| current == *self)
+            })
+    }
+}
+
+/// Inputs bound to the confirmation shown by Project Structure. Do not reuse
+/// it if the reactor was discovered, replaced, or reconfigured in the meantime.
+#[derive(PartialEq, Eq)]
+pub struct MavenReload {
+    target: ReloadTarget,
+    config: MavenSettingsContent,
+    profiles: BTreeMap<String, bool>,
+    revision: Option<(u64, u64)>,
+    java: [crate::java_runtime::JdkSelection; 3],
+    launcher_files: Vec<worktree::Entry>,
+}
+
+struct Reload {
+    target: ReloadTarget,
+    result: oneshot::Sender<Result<(), ReloadError>>,
+    cancelled: bool,
+}
+
+impl Reload {
+    fn finish(self, result: Result<(), ReloadError>) {
+        if self.result.send(result).is_err() {
+            log::debug!("Maven reload owner closed");
+        }
+    }
 }
 
 pub struct MavenStore {
@@ -237,6 +384,8 @@ pub struct MavenStore {
     java: settings::JdkSettingsContent,
     roots: BTreeMap<PathBuf, MavenProject>,
     discovery: Option<Task<()>>,
+    pending_reload: Option<Reload>,
+    pause_initial_imports: bool,
     job: Option<Job>,
     testing: Option<test_run::TestSession>,
     queue: BTreeMap<PathBuf, ImportReason>,
@@ -258,6 +407,134 @@ enum ImportReason {
 impl Project {
     pub fn maven_store(&self) -> Option<&Entity<MavenStore>> {
         self.maven.as_ref()
+    }
+
+    pub fn prepare_maven_reload(
+        &self,
+        tree: WorktreeId,
+        directory: &Path,
+        cx: &App,
+    ) -> anyhow::Result<MavenReload> {
+        use crate::java_runtime::{JdkRole, jdk_settings, resolve_jdk};
+        let target =
+            ReloadTarget::capture(self, tree, directory, cx).map_err(ReloadError::error)?;
+        let mut config = user_config(cx);
+        let local = project_options(tree, directory, &target.root, cx);
+        apply_build_options(&mut config, &local);
+        let mut profiles = initial_profiles(&config);
+        let mut revision = None;
+        if let Some(store) = self.maven_store() {
+            let model = store.read(cx);
+            if !model.enabled() || model.closed || model.members.contains(directory) {
+                return Err(ReloadError::Unavailable.error());
+            }
+            if let Some(reactor) = model.get(directory) {
+                if reactor.status == MavenStatus::Restricted || reactor.worktree != tree {
+                    return Err(ReloadError::Restricted.error());
+                }
+                config.offline = Some(reactor.offline);
+                profiles.clone_from(&reactor.profiles);
+                revision = Some((reactor.revision, reactor.environment_revision));
+            }
+        }
+        let mut launcher_files = Vec::new();
+        for parent in directory
+            .ancestors()
+            .take_while(|path| path.starts_with(&target.root))
+        {
+            for file in [
+                "mvnw",
+                "mvnw.cmd",
+                ".mvn/wrapper/maven-wrapper.properties",
+                ".mvn/wrapper/maven-wrapper.jar",
+                ".mvn/maven.config",
+                ".mvn/jvm.config",
+                ".mvn/extensions.xml",
+            ] {
+                let Some(path) = self.find_project_path(parent.join(file), cx) else {
+                    continue;
+                };
+                if let Some(entry) = self.entry_for_path(&path, cx) {
+                    if path.worktree_id != tree
+                        || self.get_open_buffer(&path, cx).is_some_and(|buffer| {
+                            let buffer = buffer.read(cx);
+                            buffer.is_dirty() || buffer.has_conflict()
+                        })
+                    {
+                        return Err(ReloadError::Changed.error());
+                    }
+                    launcher_files.push(entry.clone());
+                }
+            }
+        }
+        let settings = jdk_settings(cx);
+        let java = [
+            JdkRole::MavenImporter,
+            JdkRole::MavenToolchain,
+            JdkRole::Compiler,
+        ]
+        .map(|role| resolve_jdk(&settings, &target.root, None, role, None));
+        Ok(MavenReload {
+            target,
+            config,
+            profiles,
+            revision,
+            java,
+            launcher_files,
+        })
+    }
+
+    /// Runs Maven only after the user confirms the selected reactor in Project Structure.
+    pub fn reload_maven_root(
+        &mut self,
+        request: MavenReload,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        match self.prepare_maven_reload(request.target.tree, &request.target.directory, cx) {
+            Ok(current) if request == current => {}
+            Ok(_) => return Task::ready(Err(ReloadError::Changed.error())),
+            Err(error) => return Task::ready(Err(error)),
+        }
+        let target = request.target;
+        if let Some(store) = self.maven_store() {
+            let store = store.read(cx);
+            if store.closed {
+                return Task::ready(Err(ReloadError::Unavailable.error()));
+            }
+            if store.job.is_some() || store.pending_reload.is_some() || !store.queue.is_empty() {
+                return Task::ready(Err(ReloadError::Busy.error()));
+            }
+        }
+        let fresh = self.maven.is_none();
+        let store = self.maven(cx);
+        let (result, completed) = oneshot::channel();
+        store.update(cx, |store, _| {
+            store.pause_initial_imports |= fresh;
+            store.pending_reload = Some(Reload {
+                target,
+                result,
+                cancelled: false,
+            });
+        });
+        // authorized_tree needs to read Project, which is still borrowed here.
+        let store = store.downgrade();
+        cx.defer(move |cx| {
+            if let Some(store) = store.upgrade() {
+                store.update(cx, |store, cx| {
+                    if store.pending_reload.is_some()
+                        && store.discovery.as_ref().is_none_or(Task::is_ready)
+                    {
+                        store.start_pending_reload(cx);
+                    }
+                });
+            }
+        });
+        cx.spawn(async move |_, _| {
+            completed
+                .await
+                .unwrap_or(Err(ReloadError::Changed))
+                .map_err(ReloadError::error)
+        })
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -336,6 +613,54 @@ fn user_config(cx: &App) -> MavenSettingsContent {
         .get_content_for_file(SettingsFile::User)
         .and_then(|settings| settings.project.maven.clone())
         .unwrap_or_default()
+}
+
+fn maven_jdk_changed(
+    previous: &settings::JdkSettingsContent,
+    current: &settings::JdkSettingsContent,
+    root: &Path,
+) -> bool {
+    let binding = |config: &settings::JdkSettingsContent| {
+        config
+            .projects
+            .as_ref()
+            .and_then(|projects| projects.get(root.to_str()?))
+            .map(|project| {
+                (
+                    project.maven_importer.clone(),
+                    project.maven_runner.clone(),
+                    project.maven_toolchain.clone(),
+                    project.compiler.clone(),
+                    project.language_level,
+                )
+            })
+            .unwrap_or_default()
+    };
+    binding(previous) != binding(current)
+}
+
+fn test_jdk_changed(
+    previous: &settings::JdkSettingsContent,
+    current: &settings::JdkSettingsContent,
+    root: &Path,
+    module: &Path,
+) -> bool {
+    use crate::java_runtime::{JdkRole, resolve_jdk};
+
+    let binding = |settings: &settings::JdkSettingsContent| {
+        let project = settings
+            .projects
+            .as_ref()
+            .and_then(|projects| projects.get(root.to_str()?));
+        (
+            resolve_jdk(settings, root, Some(module), JdkRole::Run, None),
+            resolve_jdk(settings, root, Some(module), JdkRole::Compiler, None),
+            // The fork retains its executable but not its task label.
+            project.and_then(|project| project.runs.clone()),
+            project.and_then(|project| project.jdtls.clone()),
+        )
+    };
+    binding(previous) != binding(current)
 }
 
 fn project_options(
@@ -426,9 +751,26 @@ impl MavenStore {
                 .unlinked_projects
                 .clone_from(&config.unlinked_projects);
             let maven_changed = previous != config;
-            if this.testing.is_some() && this.java != java {
+            if this.java != java
+                && let Some(job) = &this.job
+                && let Some(module) = &job.test_module
+                && this
+                    .project
+                    .upgrade()
+                    .and_then(|project| project.read(cx).worktree_for_id(job.worktree, cx))
+                    .is_none_or(|tree| {
+                        test_jdk_changed(&this.java, &java, &tree.read(cx).abs_path(), module)
+                    })
+            {
                 this.abort();
                 cx.notify();
+            }
+            if this.pending_reload.as_ref().is_some_and(|reload| {
+                maven_changed
+                    || excluded(&config, &reload.target.directory)
+                    || maven_jdk_changed(&this.java, &java, &reload.target.root)
+            }) {
+                this.reject_pending(ReloadError::Changed);
             }
             let changed = this
                 .roots
@@ -440,24 +782,8 @@ impl MavenStore {
                         .read(cx)
                         .worktree_for_id(reactor.worktree, cx)?;
                     let root = worktree.read(cx).abs_path();
-                    let relevant = |config: &settings::JdkSettingsContent| {
-                        config
-                            .projects
-                            .as_ref()
-                            .and_then(|projects| projects.get(root.to_str()?))
-                            .map(|project| {
-                                (
-                                    project.maven_importer.clone(),
-                                    project.maven_runner.clone(),
-                                    project.maven_toolchain.clone(),
-                                    project.compiler.clone(),
-                                    project.language_level,
-                                )
-                            })
-                            .unwrap_or_default()
-                    };
                     (maven_changed
-                        || relevant(&java) != relevant(&this.java)
+                        || maven_jdk_changed(&this.java, &java, &root)
                         || project_options(reactor.worktree, path, &root, cx)
                             != reactor.build_options)
                         .then(|| path.clone())
@@ -475,7 +801,8 @@ impl MavenStore {
                 this.abort();
             }
             if policy_changed {
-                this.queue.clear();
+                this.queue
+                    .retain(|path, _| !maven_changed && !excluded(&this.config, path));
                 this.roots.retain(|path, _| !excluded(&this.config, path));
                 this.rebuild_members();
                 cx.notify();
@@ -525,6 +852,11 @@ impl MavenStore {
                     return;
                 }
                 if revoke {
+                    if this.pending_reload.as_ref().is_some_and(|reload| {
+                        paths.is_empty() || paths.contains(&PathTrust::Worktree(reload.target.tree))
+                    }) {
+                        this.reject_pending(ReloadError::Changed);
+                    }
                     let affected = |reactor: &MavenProject| {
                         paths.is_empty() || paths.contains(&PathTrust::Worktree(reactor.worktree))
                     };
@@ -567,6 +899,8 @@ impl MavenStore {
             java: crate::java_runtime::jdk_settings(cx),
             roots: BTreeMap::new(),
             discovery: None,
+            pending_reload: None,
+            pause_initial_imports: false,
             generation: 0,
             job: None,
             testing: None,
@@ -725,6 +1059,8 @@ impl MavenStore {
                     || !project.read(cx).is_local()
                     || project.read(cx).is_shared()
                 {
+                    self.reject_pending(ReloadError::Changed);
+                    self.queue.clear();
                     self.abort();
                     self.discovery = None;
                     self.enabled = false;
@@ -735,6 +1071,13 @@ impl MavenStore {
                 }
                 if let Event::WorktreeRemoved(id) = event {
                     if self
+                        .pending_reload
+                        .as_ref()
+                        .is_some_and(|reload| reload.target.tree == *id)
+                    {
+                        self.reject_pending(ReloadError::Changed);
+                    }
+                    if self
                         .job
                         .as_ref()
                         .and_then(|job| self.roots.get(&job.directory))
@@ -743,6 +1086,7 @@ impl MavenStore {
                         self.abort()
                     }
                     self.roots.retain(|_, root| root.worktree != *id);
+                    self.queue.retain(|path, _| self.roots.contains_key(path));
                 }
                 self.discover(cx);
             }
@@ -798,6 +1142,12 @@ impl MavenStore {
                         if self.excluded(&changed) {
                             continue;
                         }
+                        if self.pending_reload.as_ref().is_some_and(|reload| {
+                            reload.target.tree == *tree
+                                && changed.starts_with(&reload.target.directory)
+                        }) {
+                            self.reject_pending(ReloadError::Changed);
+                        }
                         // Worktree::write_file refreshes the entry before BufferEvent::Saved.
                         let saving = project.read(cx).buffer_store().read(cx).is_saving(
                             &crate::ProjectPath {
@@ -835,6 +1185,7 @@ impl MavenStore {
 
     fn discover(&mut self, cx: &mut Context<Self>) {
         let Some(project) = self.project.upgrade() else {
+            self.reject_pending(ReloadError::Changed);
             return;
         };
         let project = project.read(cx);
@@ -843,6 +1194,7 @@ impl MavenStore {
             self.resumed_roots = Some(BTreeSet::new());
         }
         if !self.enabled {
+            self.reject_pending(ReloadError::Unavailable);
             return;
         }
         let trees = project
@@ -893,6 +1245,7 @@ impl MavenStore {
         cx: &mut Context<Self>,
     ) {
         if !self.enabled {
+            self.reject_pending(ReloadError::Unavailable);
             return;
         }
         if self
@@ -911,6 +1264,9 @@ impl MavenStore {
                     .restricted_worktrees(&project.read(cx).worktree_store(), cx)
             })
         });
+        // A store created for one confirmed import must not enroll its neighbors
+        // in automatic execution. Later edits or explicit syncs can resume them.
+        let pause_initial_imports = std::mem::take(&mut self.pause_initial_imports);
         for (directory, tree) in candidates {
             if self.excluded(&directory)
                 && !self
@@ -924,6 +1280,7 @@ impl MavenStore {
             }
             self.roots.entry(directory.clone()).or_insert_with(|| {
                 let mut reactor = MavenProject::new(directory, tree, &self.config);
+                reactor.auto_import_paused = pause_initial_imports;
                 if let Some(worktree) = self
                     .project
                     .upgrade()
@@ -946,6 +1303,7 @@ impl MavenStore {
             });
         }
         self.rebuild_members();
+        self.start_pending_reload(cx);
         for path in self.roots.keys() {
             if self.should_import(path) {
                 self.queue
@@ -955,6 +1313,35 @@ impl MavenStore {
         }
         self.next(cx);
         cx.notify();
+    }
+
+    fn reject_pending(&mut self, error: ReloadError) {
+        if let Some(reload) = self.pending_reload.take() {
+            reload.finish(Err(error));
+        }
+    }
+
+    fn start_pending_reload(&mut self, cx: &mut Context<Self>) {
+        let Some(reload) = self.pending_reload.take() else {
+            return;
+        };
+        if reload.result.is_canceled() {
+            return;
+        }
+        if self.job.is_some() || !self.queue.is_empty() {
+            reload.finish(Err(ReloadError::Busy));
+            return;
+        }
+        if !reload.target.current(self, cx) {
+            reload.finish(Err(ReloadError::Changed));
+            return;
+        }
+        self.sync(&reload.target.directory, cx);
+        if let Some(job) = &mut self.job {
+            job.reload = Some(reload);
+        } else {
+            reload.finish(Err(ReloadError::Changed));
+        }
     }
 
     fn next(&mut self, cx: &mut Context<Self>) {
@@ -1208,6 +1595,13 @@ impl MavenStore {
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.reject_pending(ReloadError::Cancelled);
+        self.queue.clear();
+        if let Some(job) = self.job.as_mut().filter(|job| !job.cancel_requested)
+            && let Some(reload) = &mut job.reload
+        {
+            reload.cancelled = true;
+        }
         if let Some(job) = self.job.as_ref().filter(|job| job.import)
             && let Some(reactor) = self.roots.get_mut(&job.directory)
         {
@@ -1217,8 +1611,8 @@ impl MavenStore {
         cx.notify();
     }
     fn abort(&mut self) {
-        self.queue.clear();
         if let Some(job) = &mut self.job {
+            self.queue.remove(&job.directory);
             job.cancel_requested = true;
             job.cancel.close();
             if let Some(reactor) = self.roots.get_mut(&job.directory) {
@@ -1312,6 +1706,11 @@ impl MavenStore {
             cancel,
             cancel_requested: false,
             import,
+            test_module: match &operation {
+                Operation::Tests { request, .. } => Some(request.module.clone()),
+                _ => None,
+            },
+            reload: None,
         });
         reactor.usage = None;
         reactor.console.clear();
@@ -1355,17 +1754,36 @@ impl MavenStore {
         let environment = environment.update(cx, |environment, cx| {
             environment.worktree_environment(tree, cx)
         });
+        // Resolving the shell environment may outlive the original authorization.
+        let environment = cx.spawn(async move |store, cx| {
+            let environment = environment.await.unwrap_or_default();
+            store.upgrade()?.update(cx, |store, cx| {
+                let job = store
+                    .job
+                    .as_ref()
+                    .filter(|job| job.generation == generation && !job.cancel_requested)?;
+                if job.reload.as_ref().is_some_and(|reload| {
+                    reload.result.is_canceled() || !reload.target.current(store, cx)
+                }) {
+                    store.abort();
+                    cx.notify();
+                    return None;
+                }
+                Some(environment)
+            })
+        });
         let executor = cx.background_executor().clone();
         // Closing the cancellation channel also works when the entire Project is dropped.
         // Keep the worker alive long enough to reap its process tree before dropping reports.
         cx.background_spawn(async move {
-            let environment = environment.await.unwrap_or_default();
-            let result = if cancelled.is_closed() {
-                Err(anyhow::anyhow!("Maven operation cancelled"))
-            } else {
+            let result = if let Some(environment) = environment.await
+                && !cancelled.is_closed()
+            {
                 request
                     .execute(environment, &output, &cancelled, &executor)
                     .await
+            } else {
+                Err(anyhow::anyhow!("Maven operation cancelled"))
             };
             if output.send(Output::Finished(result)).await.is_err() {
                 log::debug!("Maven workspace closed");
@@ -1401,6 +1819,7 @@ impl MavenStore {
                             .is_none_or(|root| root.worktree != job.worktree);
                     let mut cancelled = cancelled;
                     let mut finished = false;
+                    let mut imported = false;
                     for message in std::iter::once(first)
                         .chain(std::iter::from_fn(|| messages.try_recv().ok()).take(255))
                     {
@@ -1416,6 +1835,17 @@ impl MavenStore {
                             job.cancel.close();
                             if let Some(reactor) = store.roots.get_mut(&job.directory) {
                                 reactor.restrict();
+                            }
+                            cancelled = true;
+                        }
+                        if !cancelled
+                            && matches!(message, Output::Finished(_))
+                            && let Some(reload) = &job.reload
+                            && !reload.target.current(store, cx)
+                        {
+                            if let Some(reactor) = store.roots.get_mut(&job.directory) {
+                                reactor.status = MavenStatus::Cancelled;
+                                reactor.stale = true;
                             }
                             cancelled = true;
                         }
@@ -1505,6 +1935,8 @@ impl MavenStore {
                                 finished = true;
                                 match result {
                                     Ok(Completion::Model(model)) => {
+                                        imported = job.import
+                                            && model.root_index(&job.directory).is_some();
                                         reactor.model = Some(model);
                                         reactor.revision += 1;
                                         reactor.stale = false;
@@ -1571,8 +2003,20 @@ impl MavenStore {
                         {
                             build.duration = Some(build.started.elapsed());
                         }
-                        store.job = None;
+                        let reload = store.job.take().and_then(|job| job.reload);
                         store.rebuild_members();
+                        if let Some(reload) = reload {
+                            let outcome = if reload.cancelled {
+                                Err(ReloadError::Cancelled)
+                            } else if cancelled || !reload.target.current(store, cx) {
+                                Err(ReloadError::Changed)
+                            } else if imported {
+                                Ok(())
+                            } else {
+                                Err(ReloadError::Failed)
+                            };
+                            reload.finish(outcome);
+                        }
                         if let Some(directory) = refresh {
                             store.sync(&directory, cx);
                         }

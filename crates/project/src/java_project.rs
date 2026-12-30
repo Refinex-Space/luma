@@ -1,3 +1,4 @@
+pub(crate) mod binary;
 pub(crate) mod generated;
 mod graph;
 mod jdt;
@@ -24,7 +25,9 @@ pub use graph::JavaDependencyGraph;
 pub(crate) use jdt::{default_sdk, source_attachment};
 use serde::Deserialize;
 pub(crate) use store::JavaProjects;
-pub use store::{JavaImportStatus, JavaProjectState, JavaSemanticState, JavaSemanticVersion};
+pub use store::{
+    JavaImportStatus, JavaModelReload, JavaProjectState, JavaSemanticState, JavaSemanticVersion,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JavaProjectKind {

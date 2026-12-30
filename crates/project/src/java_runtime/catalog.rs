@@ -35,6 +35,16 @@ pub struct JdkInstallation {
 pub struct JdkInventory {
     pub installations: Vec<JdkInstallation>,
     pub problems: Vec<String>,
+    aliases: BTreeMap<PathBuf, PathBuf>,
+}
+
+impl JdkInventory {
+    /// Resolves only the paths validated by this scan, without following links on the UI thread.
+    pub fn installation(&self, path: &Path) -> Option<&JdkInstallation> {
+        let path = SanitizedPath::new(path).as_path();
+        let home = self.aliases.get(path).map_or(path, PathBuf::as_path);
+        self.installations.iter().find(|jdk| jdk.home == home)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,9 +78,21 @@ impl JdkRole {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JdkOrigin {
+    UserDefault,
+    Project,
+    ProjectCompiler,
+    Module(PathBuf),
+    ModuleCompiler(PathBuf),
+    Tool(JdkRole),
+    Task,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JdkSelection {
     pub home: Option<PathBuf>,
+    pub origin: Option<JdkOrigin>,
     pub language_level: Option<u32>,
     pub inherited: bool,
 }
@@ -97,10 +119,16 @@ pub fn resolve_jdk(
     run: Option<&str>,
 ) -> JdkSelection {
     let project = project_settings(settings, root);
-    let mut sdk = project
-        .and_then(|project| project.sdk.as_ref())
-        .or(settings.default.as_ref());
+    let project_sdk = project.and_then(|project| project.sdk.as_ref());
+    let project_origin = if project_sdk.is_some() {
+        JdkOrigin::Project
+    } else {
+        JdkOrigin::UserDefault
+    };
+    let mut sdk = project_sdk.or(settings.default.as_ref());
+    let mut sdk_origin = project_origin.clone();
     let mut compiler = project.and_then(|project| project.compiler.as_ref());
+    let mut compiler_origin = JdkOrigin::ProjectCompiler;
     let mut level = project.and_then(|project| project.language_level);
     let mut module_sdk = false;
     let mut module_compiler = false;
@@ -123,45 +151,57 @@ pub fn resolve_jdk(
             module_sdk = false;
             module_compiler = false;
             if let Some(binding) = modules.get(&key) {
-                if binding.sdk.is_some() {
-                    sdk = binding.sdk.as_ref();
+                if let Some(home) = &binding.sdk {
+                    sdk = Some(home);
+                    sdk_origin = JdkOrigin::Module(root.join(&key));
                     module_sdk = true;
                 }
-                if binding.compiler.is_some() {
-                    compiler = binding.compiler.as_ref();
+                if let Some(home) = &binding.compiler {
+                    compiler = Some(home);
+                    compiler_origin = JdkOrigin::ModuleCompiler(root.join(&key));
                     module_compiler = true;
                 }
                 level = binding.language_level.or(level);
             }
         }
     }
-    let (home, inherited) = match role {
+    let tool = |home| (home, JdkOrigin::Tool(role), false);
+    let (home, origin, inherited) = match role {
         JdkRole::Project => (
-            project
-                .and_then(|p| p.sdk.as_ref())
-                .or(settings.default.as_ref()),
-            project.is_none_or(|p| p.sdk.is_none()),
+            project_sdk.or(settings.default.as_ref()),
+            project_origin,
+            project_sdk.is_none(),
         ),
-        JdkRole::Module => (sdk, !module_sdk),
+        JdkRole::Module => (sdk, sdk_origin, !module_sdk),
         JdkRole::Compiler => (
             compiler.or(sdk),
+            if compiler.is_some() {
+                compiler_origin
+            } else {
+                sdk_origin
+            },
             compiler.is_none() || (module.is_some() && !module_compiler),
         ),
         JdkRole::Run => {
             let named = project
                 .and_then(|p| p.runs.as_ref())
                 .and_then(|runs| run.and_then(|name| runs.get(name)));
-            (named.or(sdk), named.is_none())
+            if named.is_some() {
+                (named, JdkOrigin::Task, false)
+            } else {
+                (sdk, sdk_origin, true)
+            }
         }
-        JdkRole::MavenImporter => (project.and_then(|p| p.maven_importer.as_ref()), false),
-        JdkRole::MavenRunner => (project.and_then(|p| p.maven_runner.as_ref()), false),
-        JdkRole::Gradle => (project.and_then(|p| p.gradle.as_ref()), false),
-        JdkRole::MavenToolchain => (project.and_then(|p| p.maven_toolchain.as_ref()), false),
-        JdkRole::Jdtls => (project.and_then(|p| p.jdtls.as_ref()), false),
-        JdkRole::Spring => (project.and_then(|p| p.spring.as_ref()), false),
+        JdkRole::MavenImporter => tool(project.and_then(|p| p.maven_importer.as_ref())),
+        JdkRole::MavenRunner => tool(project.and_then(|p| p.maven_runner.as_ref())),
+        JdkRole::Gradle => tool(project.and_then(|p| p.gradle.as_ref())),
+        JdkRole::MavenToolchain => tool(project.and_then(|p| p.maven_toolchain.as_ref())),
+        JdkRole::Jdtls => tool(project.and_then(|p| p.jdtls.as_ref())),
+        JdkRole::Spring => tool(project.and_then(|p| p.spring.as_ref())),
     };
     JdkSelection {
         home: home.map(PathBuf::from),
+        origin: home.map(|_| origin),
         language_level: level,
         inherited,
     }
@@ -246,29 +286,41 @@ pub fn check_compatibility(jdk: &JdkInstallation, role: JdkRole, level: Option<u
 }
 
 pub fn inspect_jdk(home: &Path, excluded_roots: &[PathBuf]) -> Result<JdkInstallation> {
+    inspect_installation(home, excluded_roots).map(|(jdk, _)| jdk)
+}
+
+fn inspect_installation(
+    home: &Path,
+    excluded_roots: &[PathBuf],
+) -> Result<(JdkInstallation, PathBuf)> {
     ensure!(home.is_absolute(), "JDK home must be an absolute path");
     let directory = home
         .canonicalize()
         .context("JDK home is missing or inaccessible")?;
+    let requested = SanitizedPath::new(home).as_path();
     for root in excluded_roots {
-        let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let resolved = root.canonicalize().unwrap_or_else(|_| root.clone());
+        // A project can replace a symlink even when its current target is outside the worktree.
         ensure!(
-            !directory.starts_with(&root),
+            !requested.starts_with(SanitizedPath::new(root).as_path())
+                && !requested.starts_with(SanitizedPath::new(&resolved).as_path())
+                && !directory.starts_with(&resolved),
             "A JDK inside a project cannot be used"
         );
     }
-    let directory = if directory.join("Contents/Home/release").is_file() {
-        directory.join("Contents/Home")
+    let bundle_home = directory.join("Contents/Home");
+    let installation = if bundle_home.join("release").is_file() {
+        &bundle_home
     } else {
-        directory
+        &directory
     };
     // A macOS shim can link release and bin into a nested .jdk bundle.
-    let release = directory
+    let release = installation
         .join("release")
         .canonicalize()
         .context("Missing JDK release file")?;
     ensure!(
-        release.starts_with(&directory) && release.ends_with("release"),
+        release.starts_with(installation) && release.ends_with("release"),
         "JDK release file points outside its installation"
     );
     let home = release.parent().context("Invalid JDK home")?;
@@ -334,7 +386,7 @@ pub fn inspect_jdk(home: &Path, excluded_roots: &[PathBuf]) -> Result<JdkInstall
             );
         }
     }
-    Ok(JdkInstallation {
+    let jdk = JdkInstallation {
         home: SanitizedPath::new(home).as_path().to_owned(),
         major,
         version: version.to_owned(),
@@ -345,7 +397,8 @@ pub fn inspect_jdk(home: &Path, excluded_roots: &[PathBuf]) -> Result<JdkInstall
         architecture: architecture(field("OS_ARCH").unwrap_or("unknown")).to_owned(),
         os: field("OS_NAME").map(str::to_owned),
         source: JdkSource::Manual,
-    })
+    };
+    Ok((jdk, directory))
 }
 
 pub(super) fn candidates() -> Vec<(PathBuf, JdkSource)> {
@@ -444,9 +497,25 @@ pub(super) fn candidates() -> Vec<(PathBuf, JdkSource)> {
     result
 }
 
+pub(super) fn hidden_homes(
+    config: &JdkSettingsContent,
+    excluded_roots: &[PathBuf],
+) -> BTreeSet<PathBuf> {
+    config
+        .hidden
+        .iter()
+        .flatten()
+        .map(|path| {
+            inspect_jdk(Path::new(path), excluded_roots)
+                .map(|jdk| jdk.home)
+                .unwrap_or_else(|_| PathBuf::from(path))
+        })
+        .collect()
+}
+
 pub fn scan_jdks(config: &JdkSettingsContent, excluded_roots: &[PathBuf]) -> JdkInventory {
     let mut inventory = JdkInventory::default();
-    let hidden: BTreeSet<_> = config.hidden.iter().flatten().map(PathBuf::from).collect();
+    let hidden = hidden_homes(config, excluded_roots);
     let mut by_path = BTreeMap::new();
     let mut configured = BTreeSet::new();
     configured.extend(config.default.iter().cloned());
@@ -489,10 +558,16 @@ pub fn scan_jdks(config: &JdkSettingsContent, excluded_roots: &[PathBuf]) -> Jdk
                 .map(|home| (PathBuf::from(home), JdkSource::Configured)),
         );
     for (path, source) in candidates {
-        match inspect_jdk(&path, excluded_roots) {
-            Ok(mut jdk) => {
+        match inspect_installation(&path, excluded_roots) {
+            Ok((mut jdk, directory)) => {
                 if hidden.contains(&jdk.home) {
                     continue;
+                }
+                for alias in [&path, &directory] {
+                    let alias = SanitizedPath::new(alias).as_path();
+                    if alias != jdk.home {
+                        inventory.aliases.insert(alias.to_owned(), jdk.home.clone());
+                    }
                 }
                 jdk.source = source;
                 by_path.entry(jdk.home.clone()).or_insert(jdk);
@@ -508,6 +583,16 @@ pub fn scan_jdks(config: &JdkSettingsContent, excluded_roots: &[PathBuf]) -> Jdk
                     .push(format!("{} · {error}", path.display()));
             }
             Err(_) => {}
+        }
+    }
+    // Some tools report the bundle, even when the configured path was Contents/Home.
+    for home in by_path.keys() {
+        if home.ends_with("Contents/Home")
+            && let Some(bundle) = home.parent().and_then(Path::parent)
+            && !inventory.aliases.contains_key(bundle)
+            && inspect_jdk(bundle, excluded_roots).is_ok_and(|jdk| jdk.home == *home)
+        {
+            inventory.aliases.insert(bundle.to_owned(), home.clone());
         }
     }
     inventory.installations = by_path.into_values().collect();
@@ -645,6 +730,123 @@ mod tests {
     use task::SpawnInTerminal;
 
     #[test]
+    fn hiding_a_bundle_also_hides_its_verified_home() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let bundle = base.path().join("sample.jdk");
+        let home = jdk(&bundle.join("Contents/Home"), "17")?;
+        let mut config = JdkSettingsContent::default();
+        config.register(&home)?;
+        config.remove(&bundle)?;
+        let inventory = scan_jdks(&config, &[]);
+        assert!(!inventory.installations.iter().any(|jdk| jdk.home == home));
+        assert!(inventory.installation(&bundle).is_none());
+        assert!(inventory.installation(&home).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_preserves_validated_bundle_aliases_without_rereading_the_disk() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let bundle = SanitizedPath::new(&base.path().canonicalize()?).join("sample.jdk");
+        let home = jdk(&bundle.join("Contents/Home"), "17")?;
+        let other = jdk(&base.path().join("other"), "17")?;
+        let root = base.path().join("project");
+        let forbidden = jdk(&root.join("sdk"), "17")?;
+        let mut config = JdkSettingsContent::default();
+        config.register(&home)?;
+        config.register(&other)?;
+        config.assign(&root, None, "sdk", None, Some(&forbidden))?;
+        let inventory = scan_jdks(&config, std::slice::from_ref(&root));
+        fs::remove_file(home.join("release"))?;
+        let sdk = inventory.installation(&bundle).context("bundle")?;
+        assert_eq!(sdk.home, home);
+        assert_eq!(inventory.installation(&home), Some(sdk));
+        assert_eq!(
+            inventory.installation(&other).context("second JDK")?.home,
+            other
+        );
+        assert!(inventory.installation(&forbidden).is_none());
+        assert!(inventory.installation(&bundle.join("Contents")).is_none());
+        assert!(scan_jdks(&config, &[root]).installation(&home).is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lookup_only_merges_verified_release_and_symlink_aliases() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir()?;
+        let shim = base.path().canonicalize()?.join("shim");
+        let bundle = shim.join("sample.jdk");
+        let home = jdk(&bundle.join("Contents/Home"), "17")?;
+        symlink(home.join("release"), shim.join("release"))?;
+        let link = base.path().join("current");
+        symlink(&shim, &link)?;
+        let broken = base.path().join("broken");
+        fs::create_dir(&broken)?;
+        symlink(home.join("release"), broken.join("release"))?;
+        let mut config = JdkSettingsContent::default();
+        config.register(&link)?;
+        config.register(&broken)?;
+        config.set_default(Some(&bundle))?;
+        let inventory = scan_jdks(&config, &[]);
+        let selected = inventory.installation(&home).context("real home")?;
+        for alias in [&shim, &link, &bundle] {
+            assert_eq!(inventory.installation(alias), Some(selected));
+        }
+        assert!(inventory.installation(&broken).is_none());
+        assert_eq!(
+            inventory
+                .installations
+                .iter()
+                .filter(|item| item.home == home)
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_project_and_inherited_module_levels_do_not_bind_jdt() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let root = base.path().join("project");
+        let sdk = jdk(&base.path().join("project-sdk"), "17")?;
+        let module = jdk(&base.path().join("module-sdk"), "21")?;
+        let mut config = JdkSettingsContent::default();
+        config.assign(&root, None, "sdk", None, Some(&sdk))?;
+        config.set_level(&root, None, Some(21))?;
+        config.set_level(&root, Some(&root.join("parent")), Some(25))?;
+        config.assign(
+            &root,
+            Some(&root.join("parent/child")),
+            "module",
+            None,
+            Some(&module),
+        )?;
+        let installations = JavaHomes {
+            config,
+            ..Default::default()
+        }
+        .discover(&root);
+        assert_eq!(installations.project_sdk, None);
+        assert!(installations.module_sdks.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_alias_cannot_select_an_external_jdk() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let home = jdk(&base.path().join("jdk"), "25")?;
+        let root = base.path().join("project");
+        fs::create_dir(&root)?;
+        let alias = root.join("replacement");
+        std::os::unix::fs::symlink(home, &alias)?;
+        assert!(inspect_jdk(&alias, &[root]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn preserves_distinct_installations_and_rejects_other_worktrees() -> Result<()> {
         let base = tempfile::tempdir()?;
         let first = jdk(&base.path().join("first"), "17.0.9")?;
@@ -719,6 +921,30 @@ mod tests {
             |root: &Path, role, task| resolve_jdk(&settings, root, Some(&nested), role, task);
         assert!(selected(&root, JdkRole::Module, None).inherited);
         assert!(selected(&root, JdkRole::Compiler, None).inherited);
+        assert_eq!(
+            selected(&root, JdkRole::Module, None).origin,
+            Some(JdkOrigin::Module(module.clone()))
+        );
+        assert_eq!(
+            selected(&root, JdkRole::Compiler, None).origin,
+            Some(JdkOrigin::ModuleCompiler(module.clone()))
+        );
+        assert_eq!(
+            selected(&root, JdkRole::Run, Some("debug web")).origin,
+            Some(JdkOrigin::Task)
+        );
+        assert_eq!(
+            selected(&root, JdkRole::Run, Some("other")).origin,
+            Some(JdkOrigin::Module(module.clone()))
+        );
+        assert_eq!(
+            selected(&second, JdkRole::Module, None).origin,
+            Some(JdkOrigin::UserDefault)
+        );
+        assert_eq!(
+            selected(&root, JdkRole::Project, None).origin,
+            Some(JdkOrigin::Project)
+        );
         assert!(!resolve_jdk(&settings, &root, Some(&module), JdkRole::Module, None).inherited);
         assert_eq!(
             selected(&root, JdkRole::Module, None).home.as_ref(),
@@ -757,13 +983,55 @@ mod tests {
             JdkRole::Spring,
         ] {
             assert_eq!(selected(&root, role, None).home, None);
+            assert_eq!(selected(&root, role, None).origin, None);
         }
         settings.assign(&root, None, "gradle", None, Some(&run))?;
+        assert_eq!(
+            resolve_jdk(&settings, &root, None, JdkRole::Gradle, None).origin,
+            Some(JdkOrigin::Tool(JdkRole::Gradle))
+        );
         let resolve = |project: &Path, role| resolve_jdk(&settings, project, None, role, None).home;
         assert_eq!(resolve(&root, JdkRole::Gradle).as_ref(), Some(&run));
         assert_eq!(resolve(&root, JdkRole::Project).as_ref(), Some(&main));
         assert_eq!(resolve(&second, JdkRole::Gradle), None);
         assert_eq!(resolve(&root, JdkRole::MavenRunner), None);
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_inheritance_tracks_the_binding_even_when_paths_are_identical() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let root = base.path().join("project");
+        let parent = root.join("parent");
+        let child = parent.join("child");
+        let sdk = base.path().join("same");
+        let mut settings = JdkSettingsContent::default();
+        let selection = |settings: &JdkSettingsContent| {
+            resolve_jdk(settings, &root, Some(&child), JdkRole::Compiler, None)
+        };
+        assert_eq!(selection(&settings).origin, None);
+        settings.assign(&root, Some(&child), "module", None, Some(&sdk))?;
+        assert_eq!(
+            selection(&settings).origin,
+            Some(JdkOrigin::Module(child.clone()))
+        );
+        settings.assign(&root, None, "compiler", None, Some(&sdk))?;
+        assert_eq!(
+            selection(&settings).origin,
+            Some(JdkOrigin::ProjectCompiler)
+        );
+        settings.assign(&root, Some(&parent), "compiler", None, Some(&sdk))?;
+        assert_eq!(
+            selection(&settings).origin,
+            Some(JdkOrigin::ModuleCompiler(parent))
+        );
+        assert!(selection(&settings).inherited);
+        settings.assign(&root, Some(&child), "compiler", None, Some(&sdk))?;
+        assert_eq!(
+            selection(&settings).origin,
+            Some(JdkOrigin::ModuleCompiler(child.clone()))
+        );
+        assert!(!selection(&settings).inherited);
         Ok(())
     }
 
@@ -849,6 +1117,7 @@ mod tests {
             settings
                 .pointer("/java/configuration/runtimes")
                 .context("workspace settings")?,
+            &[],
         );
         let mappings = initial
             .pointer("/java/configuration/runtimes")

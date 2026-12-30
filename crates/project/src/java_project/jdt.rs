@@ -272,6 +272,20 @@ async fn command<T: DeserializeOwned>(
     serde_json::from_value(value).map_err(|_| anyhow::anyhow!("Invalid response to {name}"))
 }
 
+pub(super) async fn project_directories(
+    server: &LanguageServer,
+    root: &Path,
+    include_non_java: bool,
+) -> Result<BTreeSet<PathBuf>> {
+    let arguments = if include_non_java {
+        vec![json!({"includeNonJava":true})]
+    } else {
+        Vec::new()
+    };
+    let all: Vec<String> = command(server, "java.project.getAll", arguments).await?;
+    Ok(all.iter().filter_map(|uri| local_path(uri, root)).collect())
+}
+
 pub(super) struct Import {
     pub server: Arc<LanguageServer>,
     pub root: Arc<Path>,
@@ -283,6 +297,36 @@ pub(super) struct Import {
 }
 
 impl Import {
+    pub(super) async fn recover(
+        self,
+        required: &BTreeSet<PathBuf>,
+        confirmed: bool,
+    ) -> Result<JavaProjectSnapshot> {
+        let previous = self.previous.clone();
+        let server = self.server.clone();
+        let snapshot = self.run().await?;
+        let java = project_directories(&server, &snapshot.root, false).await?;
+        let imported = snapshot
+            .modules()
+            .filter(|module| module.kind != JavaProjectKind::Container)
+            .map(|module| module.directory.clone())
+            .collect::<BTreeSet<_>>();
+        // M2E can add the second Java nature while the first module's settings
+        // are in flight. Never publish that one-module intermediate result.
+        ensure!(
+            !imported.is_empty() && required.is_subset(&imported) && java == imported,
+            "Waiting for JDT project import"
+        );
+        // A projectConfigurationsUpdate notification has no response. The
+        // local revision advances even when the server never observes it.
+        ensure!(
+            confirmed || previous.is_none_or(|old| old.modules != snapshot.modules),
+            "{}",
+            super::store::unconfirmed()
+        );
+        Ok(snapshot)
+    }
+
     pub(super) async fn run(self) -> Result<JavaProjectSnapshot> {
         let Self {
             server,

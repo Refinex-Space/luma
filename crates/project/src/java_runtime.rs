@@ -2,8 +2,9 @@ pub(crate) use catalog::JavaTaskBinding;
 mod catalog;
 pub mod installer;
 pub use catalog::{
-    JdkCompatibilityIssue, JdkInstallation, JdkInventory, JdkRole, JdkSelection, JdkSource,
-    check_compatibility, compatibility_issue, inspect_jdk, jdk_settings, resolve_jdk, scan_jdks,
+    JdkCompatibilityIssue, JdkInstallation, JdkInventory, JdkOrigin, JdkRole, JdkSelection,
+    JdkSource, check_compatibility, compatibility_issue, inspect_jdk, jdk_settings, resolve_jdk,
+    scan_jdks,
 };
 
 use crate::project_settings::ProjectSettings;
@@ -12,15 +13,29 @@ use collections::HashMap;
 use gpui::App;
 use lsp::LanguageServerName;
 use serde_json::{Value, json};
-use settings::Settings as _;
+use settings::{JdkSettingsContent, Settings as _};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     path::{Path, PathBuf},
 };
 use util::paths::SanitizedPath;
 
 pub(crate) const JDTLS: LanguageServerName = LanguageServerName::new_static("jdtls");
+
+pub fn java_service_role(server: &LanguageServerName) -> Option<JdkRole> {
+    if *server == JDTLS {
+        return Some(JdkRole::Jdtls);
+    }
+    match server.0.as_str() {
+        "spring-boot"
+        | "spring-boot-ls"
+        | "spring-boot-language-server"
+        | "spring-tools"
+        | "springboot" => Some(JdkRole::Spring),
+        _ => None,
+    }
+}
 
 pub(crate) fn local_roots(
     store: &gpui::Entity<crate::worktree_store::WorktreeStore>,
@@ -40,9 +55,16 @@ pub(crate) fn local_roots(
 pub struct JavaHomes {
     launcher: Option<PathBuf>,
     runtimes: Vec<(u32, PathBuf)>,
-    config: settings::JdkSettingsContent,
+    config: JdkSettingsContent,
     excluded_roots: Vec<PathBuf>,
     spring: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JdkPreview {
+    pub jdt_launcher: Option<PathBuf>,
+    pub project_sdk: Option<PathBuf>,
+    pub runtimes: BTreeMap<u32, PathBuf>,
 }
 
 #[derive(Default)]
@@ -64,6 +86,14 @@ fn major(version: &str) -> Option<u32> {
         .ok()
 }
 
+fn runtime_name(version: u32) -> String {
+    if version == 8 {
+        "JavaSE-1.8".to_owned()
+    } else {
+        format!("JavaSE-{version}")
+    }
+}
+
 fn configured_home(value: &Value) -> Option<PathBuf> {
     let path = Path::new(value.as_str()?);
     Some(match path.strip_prefix("~") {
@@ -72,10 +102,29 @@ fn configured_home(value: &Value) -> Option<PathBuf> {
     })
 }
 
+pub(crate) fn jdt_launcher_hint() -> &'static str {
+    i18n::t(
+        "JDT LS requires a full JDK 25. Select one in Project Structure → Build tools → JDT LS.",
+    )
+}
+
 impl JavaHomes {
     pub fn for_user(cx: &App) -> Self {
+        Self::from_config(cx, jdk_settings(cx), Vec::new())
+    }
+
+    pub fn for_settings(
+        cx: &App,
+        settings: &JdkSettingsContent,
+        excluded_roots: Vec<PathBuf>,
+    ) -> Self {
+        Self::from_config(cx, settings.clone(), excluded_roots)
+    }
+
+    fn from_config(cx: &App, config: JdkSettingsContent, excluded_roots: Vec<PathBuf>) -> Self {
         let mut homes = Self {
-            config: jdk_settings(cx),
+            config,
+            excluded_roots,
             ..Default::default()
         };
         let Some(settings) = ProjectSettings::get_global(cx).lsp.get(&JDTLS) else {
@@ -97,6 +146,16 @@ impl JavaHomes {
         homes
     }
 
+    /// Run on a background executor. This probes the same installations as a new JDT LS launch.
+    pub fn project_preview(self, root: &Path) -> JdkPreview {
+        let installations = self.discover(root);
+        JdkPreview {
+            jdt_launcher: installations.launcher().ok().map(Path::to_owned),
+            runtimes: installations.runtime_mappings(),
+            project_sdk: installations.project_sdk.map(|(_, home)| home),
+        }
+    }
+
     fn add_runtimes(&mut self, values: Option<&Value>) {
         if let Some(runtimes) = values.and_then(Value::as_array) {
             self.runtimes.extend(runtimes.iter().filter_map(|runtime| {
@@ -112,17 +171,7 @@ impl JavaHomes {
         excluded_roots: impl FnOnce() -> Vec<PathBuf>,
         cx: &App,
     ) -> Option<Self> {
-        let spring = matches!(
-            server.0.as_ref(),
-            "spring-boot"
-                | "spring-boot-ls"
-                | "spring-boot-language-server"
-                | "spring-tools"
-                | "springboot"
-        );
-        if *server != JDTLS && !spring {
-            return None;
-        }
+        let spring = java_service_role(server)? == JdkRole::Spring;
         let mut homes = Self::for_user(cx);
         if spring
             && resolve_jdk(&homes.config, root, None, JdkRole::Spring, None)
@@ -139,6 +188,7 @@ impl JavaHomes {
     pub(crate) fn discover(mut self, root: &Path) -> Installations {
         let mut installations = Installations::default();
         self.excluded_roots.push(root.to_owned());
+        let hidden = catalog::hidden_homes(&self.config, &self.excluded_roots);
         let role = if self.spring {
             JdkRole::Spring
         } else {
@@ -148,10 +198,21 @@ impl JavaHomes {
             installations.launcher_override = Some(
                 inspect_jdk(&home, &self.excluded_roots)
                     .and_then(|jdk| {
+                        anyhow::ensure!(
+                            !hidden.contains(&jdk.home),
+                            i18n::t("This JDK is hidden.")
+                        );
                         check_compatibility(&jdk, role, None)?;
                         Ok(jdk.home)
                     })
-                    .map_err(|err| format!("{} ({}): {err}", role.key(), home.display())),
+                    .map_err(|err| {
+                        let detail = format!("{} ({}): {err}", role.key(), home.display());
+                        if role == JdkRole::Jdtls {
+                            format!("{} {detail}", jdt_launcher_hint())
+                        } else {
+                            detail
+                        }
+                    }),
             );
         }
         if self.spring {
@@ -169,33 +230,14 @@ impl JavaHomes {
             }
         }
         if let Some(launcher) = self.launcher {
-            installations.register(&launcher, &self.excluded_roots, Some(25));
+            installations.register(&launcher, &self.excluded_roots, &hidden, Some(25));
         }
         for (version, home) in self.runtimes {
             if version != 25 {
-                installations.register(&home, &self.excluded_roots, Some(version));
+                installations.register(&home, &self.excluded_roots, &hidden, Some(version));
             }
         }
-        if let Some(project) = catalog::project_settings(&self.config, root) {
-            for module in project.modules.iter().flat_map(|modules| modules.values()) {
-                if let Some(path) = &module.sdk
-                    && let Ok(jdk) = inspect_jdk(Path::new(path), &self.excluded_roots)
-                    && check_compatibility(&jdk, JdkRole::Module, module.language_level).is_ok()
-                {
-                    installations
-                        .module_sdks
-                        .entry(jdk.major)
-                        .or_insert(jdk.home);
-                }
-            }
-        }
-        if let Some(home) = resolve_jdk(&self.config, root, None, JdkRole::Project, None).home
-            && let Ok(jdk) = inspect_jdk(&home, &self.excluded_roots)
-            && check_compatibility(&jdk, JdkRole::Project, None).is_ok()
-        {
-            installations.project_sdk = Some((jdk.major, jdk.home));
-        }
-        let hidden = self.config.hidden.unwrap_or_default();
+        installations.bind_sdks(&self.config, root, &self.excluded_roots, &hidden);
         for (path, source) in catalog::candidates().into_iter().chain(
             self.config
                 .homes
@@ -208,13 +250,12 @@ impl JavaHomes {
             if source == JdkSource::Managed {
                 continue;
             }
-            if let Ok(jdk) = inspect_jdk(&path, &self.excluded_roots)
-                && (source != JdkSource::Bundled || jdk.major == 25)
-                && !hidden.iter().any(|home| Path::new(home) == jdk.home)
-                && check_compatibility(&jdk, JdkRole::Project, None).is_ok()
-            {
-                installations.homes.entry(jdk.major).or_insert(jdk.home);
-            }
+            installations.register(
+                &path,
+                &self.excluded_roots,
+                &hidden,
+                (source == JdkSource::Bundled).then_some(25),
+            );
         }
         installations
     }
@@ -222,10 +263,7 @@ impl JavaHomes {
     pub fn analysis_properties(self, root: &Path) -> BTreeMap<String, String> {
         let homes = self.discover(root);
         let mut properties = BTreeMap::new();
-        let mut selected = homes.homes;
-        selected.extend(homes.module_sdks);
-        selected.extend(homes.project_sdk);
-        for (version, home) in selected {
+        for (version, home) in homes.runtime_mappings() {
             if version <= 22
                 && let Some(path) = home.to_str()
             {
@@ -258,13 +296,70 @@ impl JavaHomes {
 }
 
 impl Installations {
-    fn register(&mut self, home: &Path, roots: &[PathBuf], expected: Option<u32>) {
+    fn register(
+        &mut self,
+        home: &Path,
+        roots: &[PathBuf],
+        hidden: &BTreeSet<PathBuf>,
+        expected: Option<u32>,
+    ) {
         if let Ok(jdk) = inspect_jdk(home, roots)
             && expected.is_none_or(|expected| expected == jdk.major)
+            && !hidden.contains(&jdk.home)
             && check_compatibility(&jdk, JdkRole::Project, None).is_ok()
         {
             self.homes.entry(jdk.major).or_insert(jdk.home);
         }
+    }
+
+    fn bind_sdks(
+        &mut self,
+        config: &JdkSettingsContent,
+        root: &Path,
+        excluded_roots: &[PathBuf],
+        hidden: &BTreeSet<PathBuf>,
+    ) {
+        let verified = |role, module: Option<&Path>| {
+            let selected = resolve_jdk(config, root, module, role, None);
+            if let Some(directory) = module
+                && !matches!(selected.origin, Some(JdkOrigin::Module(ref owner)) if owner == directory)
+            {
+                return None;
+            }
+            let jdk = inspect_jdk(selected.home.as_deref()?, excluded_roots).ok()?;
+            if hidden.contains(&jdk.home)
+                || compatibility_issue(&jdk, role, selected.language_level).is_some()
+            {
+                return None;
+            }
+            Some((jdk.major, jdk.home))
+        };
+        self.project_sdk = verified(JdkRole::Project, None);
+        if let Some(modules) =
+            catalog::project_settings(config, root).and_then(|p| p.modules.as_ref())
+        {
+            for (key, binding) in modules {
+                if binding.sdk.is_some()
+                    && let Some((version, home)) = verified(JdkRole::Module, Some(&root.join(key)))
+                {
+                    self.module_sdks.entry(version).or_insert(home);
+                }
+            }
+        }
+    }
+
+    fn runtime_mappings(&self) -> BTreeMap<u32, PathBuf> {
+        // JDT has one slot per JavaSE version. Explicit bindings may include JDK 25,
+        // but the automatically chosen launcher must not become a project default.
+        let mut mappings: BTreeMap<_, _> = self
+            .homes
+            .range(..25)
+            .map(|(&version, home)| (version, home.clone()))
+            .collect();
+        mappings.extend(self.module_sdks.clone());
+        mappings.extend(self.project_sdk.clone());
+        mappings.retain(|_, home| home.to_str().is_some());
+        mappings
     }
 
     pub(crate) fn launcher(&self) -> Result<&Path> {
@@ -273,10 +368,10 @@ impl Installations {
                 .as_deref()
                 .map_err(|message| anyhow::anyhow!("{message}"));
         }
-        self.homes.get(&25).map(PathBuf::as_path).context(
-            "JDT LS requires a full JDK 25. Repair the Luma installation or set \
-             lsp.jdtls.settings.java_home to a JDK 25 in user settings.",
-        )
+        self.homes
+            .get(&25)
+            .map(PathBuf::as_path)
+            .context(jdt_launcher_hint())
     }
 
     pub(crate) fn configure_binary(&self, binary: &mut lsp::LanguageServerBinary) -> Result<()> {
@@ -326,46 +421,41 @@ impl Installations {
     }
 
     pub(crate) fn merge_runtimes(&self, settings: &mut Value) {
-        let runtimes: Vec<_> = self
-            .homes
-            .range(..25)
-            .filter_map(|(&version, home)| {
-                let name = if version == 8 {
-                    "JavaSE-1.8".into()
-                } else {
-                    format!("JavaSE-{version}")
-                };
-                let path = home.to_str()?;
-                Some(json!({"name":name, "path":path}))
+        let project_version = self.project_sdk.as_ref().map(|(version, _)| *version);
+        let mut bound = BTreeMap::new();
+        let runtimes = self
+            .runtime_mappings()
+            .into_iter()
+            .map(|(version, home)| {
+                let name = runtime_name(version);
+                let mut entry = json!({"name":name, "path":home});
+                let is_project = project_version == Some(version);
+                if is_project || self.module_sdks.contains_key(&version) {
+                    entry["default"] = Value::Bool(is_project);
+                    bound.insert(name, (home, is_project));
+                }
+                entry
             })
             .collect();
         copy_runtimes(settings, &Value::Array(runtimes));
-        if self.project_sdk.is_none() && self.module_sdks.is_empty() {
+        if bound.is_empty() {
             return;
         }
-        let mut bound = self.module_sdks.clone();
-        if let Some((major, home)) = &self.project_sdk {
-            bound.insert(*major, home.clone());
-        }
-        let mappings=bound.into_iter().map(|(version,path)|{
-            let name=if version==8{"JavaSE-1.8".to_owned()}else{format!("JavaSE-{version}")};
-            json!({"name":name,"path":path,"default":self.project_sdk.as_ref().is_some_and(|(major,_)|*major==version)})
-        }).collect::<Vec<_>>();
-        copy_runtimes(settings, &Value::Array(mappings.clone()));
         if let Some(values) = settings
             .pointer_mut("/java/configuration/runtimes")
             .and_then(Value::as_array_mut)
         {
             for runtime in values {
-                if let Some(mapping) = mappings
-                    .iter()
-                    .find(|item| item.get("name") == runtime.get("name"))
+                if let Some((home, is_project)) = runtime
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(|name| bound.get(name))
                 {
-                    runtime["path"] = mapping["path"].clone();
-                    if self.project_sdk.is_some() {
-                        runtime["default"] = mapping["default"].clone();
+                    runtime["path"] = json!(home);
+                    if project_version.is_some() {
+                        runtime["default"] = Value::Bool(*is_project);
                     }
-                } else if self.project_sdk.is_some()
+                } else if project_version.is_some()
                     && let Some(obj) = runtime.as_object_mut()
                 {
                     obj.remove("default");
@@ -376,56 +466,41 @@ impl Installations {
 }
 
 pub(crate) fn initialize_runtimes(
-    config: &settings::JdkSettingsContent,
+    config: &JdkSettingsContent,
     root: &Path,
     settings: &mut Value,
     source: &Value,
+    excluded_roots: &[PathBuf],
 ) {
     copy_runtimes(settings, source);
     let project = catalog::project_settings(config, root);
-    let module_homes = project
-        .and_then(|p| p.modules.as_ref())
-        .into_iter()
-        .flat_map(|modules| modules.values())
-        .filter_map(|module| module.sdk.as_deref())
-        .collect::<std::collections::BTreeSet<_>>();
-    let bind_default = config.default.is_some() || project.is_some_and(|p| p.sdk.is_some());
-    let Some(source) = source.as_array() else {
+    if config.default.is_none() && project.is_none_or(|p| p.sdk.is_none() && p.modules.is_none()) {
+        return;
+    }
+    let Some(source) = source.as_array().filter(|entries| !entries.is_empty()) else {
         return;
     };
-    let Some(values) = settings
-        .pointer_mut("/java/configuration/runtimes")
-        .and_then(Value::as_array_mut)
-    else {
-        return;
+    // The workspace mappings use verified homes, while a binding may name a bundle or a link.
+    // Do not replace initialization options if the binding changed after discovery.
+    let mut roots = excluded_roots.to_vec();
+    roots.push(root.to_owned());
+    let mut bindings = Installations::default();
+    bindings.bind_sdks(config, root, &roots, &catalog::hidden_homes(config, &roots));
+    let matches_source = |version, home: &Path, is_project: bool| {
+        let name = runtime_name(version);
+        source.iter().any(|item| {
+            item.get("name").and_then(Value::as_str) == Some(name.as_str())
+                && item.get("path").and_then(Value::as_str).map(Path::new) == Some(home)
+                && (!is_project || item.get("default").and_then(Value::as_bool) == Some(true))
+        })
     };
-    if bind_default
-        && source
-            .iter()
-            .any(|runtime| runtime.get("default") == Some(&Value::Bool(true)))
-    {
-        for value in &mut *values {
-            if let Some(object) = value.as_object_mut() {
-                object.remove("default");
-            }
-        }
-    }
-    for mapping in source {
-        let Some(path) = mapping.get("path").and_then(Value::as_str) else {
-            continue;
-        };
-        if !module_homes.contains(path)
-            && !(bind_default && mapping.get("default") == Some(&Value::Bool(true)))
-        {
-            continue;
-        }
-        if let Some(value) = values
-            .iter_mut()
-            .find(|item| item.get("name") == mapping.get("name"))
-        {
-            *value = mapping.clone();
-        }
-    }
+    bindings
+        .module_sdks
+        .retain(|version, home| matches_source(*version, home, false));
+    bindings.project_sdk = bindings
+        .project_sdk
+        .filter(|(version, home)| matches_source(*version, home, true));
+    bindings.merge_runtimes(settings);
 }
 
 pub(crate) fn copy_runtimes(settings: &mut Value, source: &Value) {
@@ -613,6 +688,156 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn java_service_roles_only_match_known_launchers() {
+        assert_eq!(java_service_role(&JDTLS), Some(JdkRole::Jdtls));
+        for name in [
+            "spring-boot",
+            "spring-boot-ls",
+            "spring-boot-language-server",
+            "spring-tools",
+            "springboot",
+        ] {
+            assert_eq!(
+                java_service_role(&LanguageServerName::new_static(name)),
+                Some(JdkRole::Spring)
+            );
+        }
+        for name in ["spring", "springboot-fork", "jdtls-other", "java"] {
+            assert_eq!(
+                java_service_role(&LanguageServerName::new_static(name)),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn preview_and_jdt_use_one_verified_home_per_version() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let root = base.path().join("project");
+        let launcher = jdk(&base.path().join("launcher"), "25")?;
+        let bundle = base.path().join("module.jdk");
+        let first = jdk(&bundle.join("Contents/Home"), "17.0.1")?;
+        let second = jdk(&base.path().join("other"), "17.0.2")?;
+        let project = jdk(&base.path().join("default"), "17.0.3")?;
+        let mut config = JdkSettingsContent::default();
+        config.assign(&root, None, "jdtls", None, Some(&launcher))?;
+        config.assign(&root, Some(&root.join("z")), "module", None, Some(&second))?;
+        config.assign(&root, Some(&root.join("a")), "module", None, Some(&bundle))?;
+        let homes = |config: &JdkSettingsContent| JavaHomes {
+            config: config.clone(),
+            runtimes: vec![(17, second.clone())],
+            ..Default::default()
+        };
+        for (selection, expected) in [(None, &first), (Some(project.as_path()), &project)] {
+            config.assign(&root, None, "sdk", None, selection)?;
+            let preview = homes(&config).project_preview(&root);
+            assert_eq!(preview.jdt_launcher.as_ref(), Some(&launcher));
+            assert_eq!(preview.project_sdk.as_deref(), selection);
+            assert_eq!(preview.runtimes.get(&17), Some(expected));
+            assert!(!preview.runtimes.contains_key(&25));
+            let mut workspace = json!({});
+            homes(&config)
+                .discover(&root)
+                .merge_runtimes(&mut workspace);
+            let source = workspace
+                .pointer("/java/configuration/runtimes")
+                .context("JDT mappings")?;
+            let mut initial = json!({"java":{"configuration":{"runtimes":[
+                {"name":"JavaSE-17","path":"stale"}
+            ]}}});
+            initialize_runtimes(&config, &root, &mut initial, source, &[]);
+            for settings in [&workspace, &initial] {
+                let mapped: Vec<_> = settings
+                    .pointer("/java/configuration/runtimes")
+                    .and_then(Value::as_array)
+                    .context("verified runtime")?
+                    .iter()
+                    .filter(|item| item["name"] == "JavaSE-17")
+                    .collect();
+                assert_eq!(mapped.len(), 1);
+                let mapping = mapped.first().context("JavaSE-17")?;
+                assert_eq!(mapping["path"], json!(expected));
+                assert_eq!(mapping["default"] == true, selection.is_some());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preview_never_substitutes_an_invalid_explicit_binding() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let root = base.path().join("project");
+        let other = base.path().join("neighbor");
+        let fallback = jdk(&base.path().join("fallback"), "25")?;
+        let local = jdk(&root.join("jdk"), "25")?;
+        let neighbor = jdk(&other.join("jdk"), "25")?;
+        let hidden = jdk(&base.path().join("hidden"), "25")?;
+        let missing = base.path().join("missing");
+        let mut config = JdkSettingsContent::default();
+        config.set_default(Some(&fallback))?;
+        config.remove(&hidden)?;
+        for invalid in [&local, &neighbor, &hidden, &missing] {
+            config.assign(&root, None, "jdtls", None, Some(invalid))?;
+            config.assign(&root, None, "sdk", None, Some(invalid))?;
+            let preview = JavaHomes {
+                config: config.clone(),
+                launcher: Some(fallback.clone()),
+                excluded_roots: vec![other.clone()],
+                ..Default::default()
+            }
+            .project_preview(&root);
+            assert_eq!(preview.project_sdk, None);
+            assert_eq!(preview.jdt_launcher, None);
+            assert!(!preview.runtimes.contains_key(&25));
+        }
+        config.assign(&root, None, "jdtls", None, None)?;
+        config.assign(&root, None, "sdk", None, None)?;
+        let preview = JavaHomes {
+            config,
+            launcher: Some(fallback.clone()),
+            ..Default::default()
+        }
+        .project_preview(&root);
+        assert_eq!(preview.jdt_launcher.as_ref(), Some(&fallback));
+        assert_eq!(preview.project_sdk.as_ref(), Some(&fallback));
+        assert_eq!(preview.runtimes.get(&25), Some(&fallback));
+        Ok(())
+    }
+
+    #[test]
+    fn initialization_does_not_promote_worktree_or_replaced_bindings() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let root = base.path().join("project");
+        let other = base.path().join("neighbor");
+        let source = jdk(&base.path().join("source"), "17")?;
+        let replacement = jdk(&base.path().join("replacement"), "17")?;
+        let local = jdk(&root.join("jdk"), "17")?;
+        let neighbor = jdk(&other.join("jdk"), "17")?;
+        let mut config = JdkSettingsContent::default();
+        for (bound, reported) in [
+            (&local, &local),
+            (&neighbor, &neighbor),
+            (&replacement, &source),
+        ] {
+            config.assign(&root, Some(&root.join("app")), "module", None, Some(bound))?;
+            let runtimes = json!([{"name":"JavaSE-17","path":reported}]);
+            let original = json!({"java":{"configuration":{"runtimes":[
+                {"name":"JavaSE-17","path":"retained"}
+            ]}}});
+            let mut initial = original.clone();
+            initialize_runtimes(
+                &config,
+                &root,
+                &mut initial,
+                &runtimes,
+                std::slice::from_ref(&other),
+            );
+            assert_eq!(initial, original);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn java_inspections_keep_jdt_metadata_out_of_the_offline_classpath() {
         let setting = "-Djava.import.generatesMetadataFilesAtProjectRoot=false";
         for (path, expected) in [
@@ -656,14 +881,16 @@ pub(crate) mod tests {
         let partial = jdk(&temp.path().join("partial"), "25")?;
         fs::remove_file(partial.join("lib/modules"))?;
         let mut installations = Installations::default();
-        installations.register(&partial, std::slice::from_ref(&root), Some(25));
-        assert!(installations.launcher().is_err());
+        let hidden = BTreeSet::new();
+        installations.register(&partial, std::slice::from_ref(&root), &hidden, Some(25));
+        let error = installations.launcher().expect_err("incomplete JDK");
+        assert_eq!(error.to_string(), jdt_launcher_hint());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             let damaged = jdk(&temp.path().join("damaged"), "25")?;
             fs::set_permissions(damaged.join("bin/java"), fs::Permissions::from_mode(0o644))?;
-            installations.register(&damaged, std::slice::from_ref(&root), Some(25));
+            installations.register(&damaged, std::slice::from_ref(&root), &hidden, Some(25));
             assert!(installations.launcher().is_err());
         }
         Ok(())
@@ -748,10 +975,11 @@ pub(crate) mod tests {
         let root = root.canonicalize()?;
         let bundle = jdk(&temp.path().join("bundle"), "25.0.5")?;
         let mut installations = Installations::default();
-        installations.register(&old, std::slice::from_ref(&root), None);
-        installations.register(&fake, std::slice::from_ref(&root), None);
+        let hidden = BTreeSet::new();
+        installations.register(&old, std::slice::from_ref(&root), &hidden, None);
+        installations.register(&fake, std::slice::from_ref(&root), &hidden, None);
         assert!(installations.launcher().is_err());
-        installations.register(&bundle, std::slice::from_ref(&root), Some(25));
+        installations.register(&bundle, std::slice::from_ref(&root), &hidden, Some(25));
         let selected = installations.launcher()?;
         assert_eq!(selected, bundle);
         for executable in ["java", "old/bin/java", "old/bin/java.exe", "jdtls-proxy"] {
@@ -811,9 +1039,10 @@ pub(crate) mod tests {
         fs::create_dir(&root)?;
         let jdk17 = jdk(&temp.path().join("java17"), "17.0.15")?;
         let mut installations = Installations::default();
-        installations.register(&jdk17, std::slice::from_ref(&root), Some(25));
+        let hidden = BTreeSet::new();
+        installations.register(&jdk17, std::slice::from_ref(&root), &hidden, Some(25));
         assert!(installations.launcher().is_err());
-        installations.register(&jdk17, std::slice::from_ref(&root), None);
+        installations.register(&jdk17, std::slice::from_ref(&root), &hidden, None);
         let mut settings =
             json!({"java":{"configuration":{"runtimes":[{"name":"JavaSE-17","path":"explicit"}]}}});
         let original = settings.clone();

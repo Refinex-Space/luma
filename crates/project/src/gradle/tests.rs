@@ -205,6 +205,310 @@ async fn local_project(
     (project, tree)
 }
 
+#[gpui::test]
+async fn sibling_builds_do_not_cancel_each_other(cx: &mut TestAppContext) {
+    sibling_builds(cx).await.expect("independent Gradle roots");
+}
+
+async fn sibling_builds(cx: &mut TestAppContext) -> Result<()> {
+    use crate::worktree_store::WorktreeStoreEvent;
+    use util::rel_path::RelPath;
+    use worktree::ProjectEntryId;
+
+    let directory = fixture_directory()?;
+    let workspace = util::paths::SanitizedPath::new(&directory.path().canonicalize()?)
+        .as_path()
+        .to_path_buf();
+    let left = workspace.join("left");
+    let right = workspace.join("right");
+    for root in [&left, &right] {
+        fs::create_dir_all(root.join("web-ui"))?;
+        fs::write(root.join("settings.gradle"), "")?;
+        fs::write(root.join("web-ui/build.gradle"), "")?;
+    }
+    let (project, tree) = local_project(&workspace, json!({}), cx).await;
+    let changed = |path: &str, change, cx: &mut TestAppContext| -> Result<()> {
+        let entries: UpdatedEntriesSet = Arc::from([(
+            RelPath::from_unix_str(path)?.into(),
+            ProjectEntryId::from_usize(1),
+            change,
+        )]);
+        project.update(cx, |project, cx| {
+            project.on_worktree_store_event(
+                project.worktree_store(),
+                &WorktreeStoreEvent::WorktreeUpdatedEntries(tree, entries),
+                cx,
+            );
+        });
+        Ok(())
+    };
+    let install = |root: &Path, cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| {
+            project.set_gradle_project_for_test(
+                tree,
+                root.to_path_buf(),
+                &serde_json::to_vec(&report(root))?,
+                cx,
+            )
+        })
+    };
+    let first = install(&left, cx)?;
+    let second = install(&right, cx)?;
+    let (operation, worker) =
+        project.update(cx, |project, _| project.gradle.begin(tree, &right))?;
+    assert!(
+        project
+            .update(cx, |project, _| project.gradle.begin(tree, &left))
+            .is_err()
+    );
+    let cancel = |root: &Path, cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| {
+            project.cancel_gradle(&root.join("web-ui/build.gradle"), cx)
+        })
+    };
+    assert!(!cancel(&left, cx), "wrong root cancelled the active task");
+    changed("left/web-ui/build.gradle", PathChange::Updated, cx)?;
+    assert!(!operation.cancelled.is_closed());
+    project.read_with(cx, |project, cx| {
+        assert!(!project.gradle_is_current(&first, cx));
+        assert!(project.gradle_is_current(&second, cx));
+    });
+    let first = install(&left, cx)?;
+    let document = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(left.join("web-ui/build.gradle"), cx)
+        })
+        .await?;
+    document.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "// edit\n")], None, cx)
+    });
+    project.read_with(cx, |project, cx| {
+        assert!(!project.gradle_is_current(&first, cx));
+        assert!(project.gradle_is_current(&second, cx));
+        assert!(Scope::new(project, &left, cx).is_err());
+        assert!(Scope::new(project, &right, cx).is_ok());
+    });
+    assert!(!operation.cancelled.is_closed());
+    assert!(cancel(&right, cx));
+    assert!(operation.cancelled.is_closed());
+    drop(worker);
+    for path in [
+        "settings.gradle",
+        "gradle/shared.gradle.kts",
+        "shared/base.gradle",
+    ] {
+        let first = install(&left, cx)?;
+        let second = install(&right, cx)?;
+        let (operation, _worker) =
+            project.update(cx, |project, _| project.gradle.begin(tree, &left))?;
+        changed(path, PathChange::Updated, cx)?;
+        assert!(operation.cancelled.is_closed(), "{path}");
+        project.read_with(cx, |project, cx| {
+            assert!(!project.gradle_is_current(&first, cx), "{path}");
+            assert!(!project.gradle_is_current(&second, cx), "{path}");
+        });
+    }
+    let first = install(&left, cx)?;
+    let second = install(&right, cx)?;
+    let (operation, _worker) =
+        project.update(cx, |project, _| project.gradle.begin(tree, &left))?;
+    changed("left/settings.gradle", PathChange::Loaded, cx)?;
+    changed("left/web-ui/Main.java", PathChange::Removed, cx)?;
+    assert!(!operation.cancelled.is_closed());
+    changed("left", PathChange::Removed, cx)?;
+    assert!(operation.cancelled.is_closed());
+    project.read_with(cx, |project, cx| {
+        assert!(!project.gradle_is_current(&first, cx));
+        assert!(project.gradle_is_current(&second, cx));
+    });
+    Ok(())
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn environment_and_import_share_launcher_resolution(cx: &mut TestAppContext) {
+    environment_and_import(cx)
+        .await
+        .expect("Gradle environment");
+}
+
+#[cfg(unix)]
+async fn environment_and_import(cx: &mut TestAppContext) -> Result<()> {
+    use gpui::BorrowAppContext as _;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let directory = fixture_directory()?;
+    let base = directory.path().canonicalize()?;
+    let workspace = base.join("workspace");
+    let left = workspace.join("left");
+    let right = workspace.join("right");
+    for root in [&left, &right] {
+        fs::create_dir_all(root)?;
+        fs::write(root.join("settings.gradle"), "")?;
+    }
+    let home = base.join("gradle");
+    let embedded = workspace.join("gradle");
+    let launcher = home.join("bin/gradle");
+    for candidate in [&home, &embedded] {
+        fs::create_dir_all(candidate.join("bin"))?;
+        fs::create_dir(candidate.join("lib"))?;
+        fs::write(candidate.join("lib/gradle-core-8.14.3.jar"), "fixture")?;
+        let script = candidate.join("bin/gradle");
+        fs::write(&script, "#!/bin/sh\ntouch ran\n")?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+    }
+    let roots = std::slice::from_ref(&workspace);
+    let path = std::env::join_paths([embedded.join("bin"), home.join("bin")])?;
+    assert_eq!(
+        environment::installation(None, Some(home.as_os_str()), Some(&path), roots),
+        (GradleSource::Environment, Some(launcher.clone()))
+    );
+    assert_eq!(
+        environment::installation(None, None, Some(&path), roots),
+        (GradleSource::Path, Some(launcher.clone()))
+    );
+    assert_eq!(
+        environment::installation(None, Some(embedded.as_os_str()), Some(&path), roots),
+        (GradleSource::Environment, None)
+    );
+    assert_eq!(
+        environment::installation(None, None, Some(embedded.join("bin").as_os_str()), roots),
+        (GradleSource::Missing, None)
+    );
+    let settings = |chosen: &Path| {
+        json!({
+            "gradle_installations": {
+                (left.to_str().expect("left")):chosen,
+                (right.to_str().expect("right")):home
+            }
+        })
+    };
+    let (project, tree) = local_project(&workspace, settings(&home), cx).await;
+    let inspect = |anchor: &Path, cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| {
+            project.gradle_environment(anchor.to_owned(), cx)
+        })
+    };
+    let validate = |candidate: &Path, cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| {
+            project.validate_gradle_home(left.clone(), candidate.to_owned(), cx)
+        })
+    };
+    let prepare = |cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| {
+            project.prepare_gradle_import(left.clone(), cx)
+        })
+    };
+    let preview = inspect(&left.join("settings.gradle"), cx).await?;
+    assert_eq!(preview.tree, tree);
+    assert_eq!(preview.root, left);
+    assert_eq!(preview.source, GradleSource::Configured);
+    assert_eq!(preview.configured.as_ref(), Some(&home));
+    assert_eq!(preview.executable.as_ref(), Some(&launcher));
+    assert_eq!(preview.launcher_jdk, None);
+    let request = prepare(cx).await?;
+    assert_eq!(request.executable, launcher);
+    let alias = base.join("alias");
+    symlink(&home, &alias)?;
+    assert_eq!(validate(&alias, cx).await?, home);
+    let redirected = base.join("redirected");
+    symlink(&embedded, &redirected)?;
+    for invalid in [&embedded, &redirected, &launcher, Path::new("relative")] {
+        assert!(validate(invalid, cx).await.is_err(), "{invalid:?}");
+    }
+    let install = |root: &Path, cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| {
+            project.set_gradle_project_for_test(
+                tree,
+                root.to_owned(),
+                &serde_json::to_vec(&report(root))?,
+                cx,
+            )
+        })
+    };
+    let first = install(&left, cx)?;
+    let second = install(&right, cx)?;
+    let apply = |value: Value, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(&value.to_string(), cx)
+                    .result()
+                    .expect("Gradle settings");
+            });
+        });
+    };
+    apply(settings(&embedded), cx);
+    project.update(cx, |project, cx| {
+        assert!(!project.gradle_is_current(&first, cx));
+        assert!(project.gradle_is_current(&second, cx));
+        assert!(project.gradle_scope(&request, cx).is_err());
+    });
+    let invalid = inspect(&left, cx).await?;
+    assert_eq!(invalid.source, GradleSource::Configured);
+    assert_eq!(invalid.executable, None);
+    assert!(prepare(cx).await.is_err());
+    assert_eq!(
+        inspect(&right, cx).await?.executable.as_ref(),
+        Some(&launcher)
+    );
+
+    let mut invalid_jdk = settings(&home);
+    invalid_jdk["jdk"] = json!({"projects":{(workspace.to_str().expect("workspace")):{"gradle":base.join("missing-jdk")}}});
+    apply(invalid_jdk, cx);
+    assert!(inspect(&left, cx).await.is_err());
+    assert!(prepare(cx).await.is_err());
+    apply(settings(&home), cx);
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o600))?;
+    assert!(validate(&home, cx).await.is_err());
+    assert!(inspect(&left, cx).await?.executable.is_none());
+    assert!(prepare(cx).await.is_err());
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700))?;
+    let request = prepare(cx).await?;
+    let pending = inspect(&left, cx);
+    let store = project.read_with(cx, |project, _| project.worktree_store());
+    cx.update(|cx| {
+        TrustedWorktrees::try_get_global(cx)
+            .expect("trust")
+            .update(cx, |trusted, cx| {
+                trusted.restrict(
+                    store.downgrade(),
+                    collections::HashSet::from_iter([PathTrust::Worktree(tree)]),
+                    cx,
+                );
+            })
+    });
+    assert!(inspect(&left, cx).await.is_err());
+    assert!(validate(&home, cx).await.is_err());
+    assert!(prepare(cx).await.is_err());
+    cx.update(|cx| {
+        TrustedWorktrees::try_get_global(cx)
+            .expect("trust")
+            .update(cx, |trusted, cx| {
+                trusted.trust(
+                    &store,
+                    collections::HashSet::from_iter([PathTrust::Worktree(tree)]),
+                    cx,
+                );
+            })
+    });
+    assert!(pending.await.is_err());
+    assert!(
+        project
+            .update(cx, |project, cx| project.gradle_scope(&request, cx))
+            .is_err()
+    );
+    let request = prepare(cx).await?;
+    fs::remove_file(home.join("lib/gradle-core-8.14.3.jar"))?;
+    assert!(validate(&home, cx).await.is_err());
+    assert!(inspect(&left, cx).await?.executable.is_none());
+    let scope = project.update(cx, |project, cx| project.gradle_scope(&request, cx))?;
+    assert!(request.recheck(&scope).is_err());
+    fs::remove_file(&launcher)?;
+    assert!(prepare(cx).await.is_err());
+    assert!(!left.join("ran").exists() && !right.join("ran").exists());
+    Ok(())
+}
+
 #[cfg(unix)]
 #[gpui::test]
 async fn confirmation_cannot_be_reused_for_changed_files(cx: &mut TestAppContext) {
@@ -231,6 +535,14 @@ async fn confirmation(cx: &mut TestAppContext) -> Result<()> {
     let prepare = |cx: &mut TestAppContext| {
         project.update(cx, |p, cx| p.prepare_gradle_import(build.clone(), cx))
     };
+    let inspect = |cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| {
+            project.gradle_environment(build.clone(), cx)
+        })
+    };
+    let preview = inspect(cx).await?;
+    assert_eq!(preview.source, GradleSource::IncompleteWrapper);
+    assert!(preview.executable.is_none());
     assert!(prepare(cx).await.is_err(), "incomplete wrapper");
     fs::write(root.join("gradle/wrapper/gradle-wrapper.jar"), "test")?;
     let properties = root.join("gradle/wrapper/gradle-wrapper.properties");
@@ -238,6 +550,13 @@ async fn confirmation(cx: &mut TestAppContext) -> Result<()> {
     assert!(prepare(cx).await.is_err(), "symlinked wrapper input");
     fs::remove_file(&properties)?;
     fs::write(&properties, "test")?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o600))?;
+    assert!(inspect(cx).await?.executable.is_none());
+    assert!(prepare(cx).await.is_err());
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+    let preview = inspect(cx).await?;
+    assert_eq!(preview.source, GradleSource::Wrapper);
+    assert_eq!(preview.executable.as_ref(), Some(&executable));
     let request = prepare(cx).await?;
     assert!(request.wrapper && request.root == root && request.executable == executable);
     fs::write(&properties, "edit")?;
@@ -280,10 +599,25 @@ async fn real_filtered_gradle_tests(cx: &mut TestAppContext) {
     let installation = std::env::var("LUMA_LOCAL_GRADLE").expect("offline distribution");
     let settings = json!({"maven":{"auto_import":false},"gradle_installations":{(root.to_str().expect("root")):installation}});
     let (project, _) = local_project(&root, settings, cx).await;
+    let preview = project
+        .update(cx, |project, cx| {
+            project.gradle_environment(root.clone(), cx)
+        })
+        .await
+        .expect("inspect local distribution");
+    assert_eq!(preview.source, GradleSource::Configured);
+    let home = project
+        .update(cx, |project, cx| {
+            project.validate_gradle_home(root.clone(), installation.into(), cx)
+        })
+        .await
+        .expect("local Gradle home");
+    assert_eq!(preview.executable, Some(home.join("bin/gradle")));
     let request = project
         .update(cx, |project, cx| project.prepare_gradle_import(root, cx))
         .await
         .expect("review import");
+    assert_eq!(preview.executable.as_ref(), Some(&request.executable));
     let model = project
         .update(cx, |project, cx| {
             project.import_prepared_gradle(request, cx)
@@ -388,6 +722,19 @@ async fn exercise(cx: &mut TestAppContext) -> Result<()> {
     });
     let (project, tree) = local_project(&root, settings, cx).await;
     let source = root.join("app/src/main/java/sample/app/Welcome.java");
+    let preview = project
+        .update(cx, |project, cx| {
+            project.gradle_environment(source.clone(), cx)
+        })
+        .await?;
+    ensure!(
+        preview.source == GradleSource::Wrapper
+            && preview.root == root
+            && preview.configured.as_ref() == Some(&local)
+            && preview.executable.as_ref() == Some(&root.join("gradlew"))
+            && preview.launcher_jdk.as_ref() == Some(&launcher.canonicalize()?),
+        "Gradle environment did not reflect wrapper and launcher selection"
+    );
     let prepare = |cx: &mut TestAppContext| {
         project.update(cx, |p, cx| p.prepare_gradle_import(source.clone(), cx))
     };

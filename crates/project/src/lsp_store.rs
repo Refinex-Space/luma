@@ -23,6 +23,8 @@ pub(crate) mod generated_java;
 mod inlay_hints;
 pub(crate) mod java;
 pub mod java_diagnostic;
+mod java_services;
+pub use java_services::{JavaServerInfo, JavaServerStatus};
 pub mod json_language_server_ext;
 pub mod log_store;
 pub mod lsp_ext_command;
@@ -761,15 +763,30 @@ impl LocalLspStore {
                         && let Some(runtimes) =
                             workspace_config.pointer("/java/configuration/runtimes")
                     {
-                        let bindings = cx.update(|cx| java_runtime::jdk_settings(cx));
-                        java_runtime::initialize_runtimes(
-                            &bindings,
-                            delegate.worktree_root_path(),
-                            options
-                                .entry("settings")
-                                .or_insert_with(|| serde_json::json!({})),
-                            runtimes,
-                        );
+                        let (bindings, excluded) = lsp_store.read_with(cx, |store, cx| {
+                            (
+                                java_runtime::jdk_settings(cx),
+                                java_runtime::local_roots(&store.worktree_store, cx),
+                            )
+                        })?;
+                        let root = delegate.worktree_root_path().to_path_buf();
+                        let runtimes = runtimes.clone();
+                        let mut settings = options
+                            .remove("settings")
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        let settings = cx
+                            .background_spawn(async move {
+                                java_runtime::initialize_runtimes(
+                                    &bindings,
+                                    &root,
+                                    &mut settings,
+                                    &runtimes,
+                                    &excluded,
+                                );
+                                settings
+                            })
+                            .await;
+                        options.insert("settings".to_owned(), settings);
                     }
 
                     let initialization_params = cx.update(|cx| {
@@ -857,23 +874,45 @@ impl LocalLspStore {
 
                     Err(err) => {
                         let log = stderr_capture.lock().take().unwrap_or_default();
-                        delegate.update_status(
-                            adapter.name(),
-                            BinaryStatus::Failed {
-                                error: if log.is_empty() {
-                                    format!("{err:#}")
-                                } else {
-                                    format!("{err:#}\n-- stderr --\n{log}")
-                                },
-                            },
-                        );
-                        log::error!(
-                            "Failed to start language server {server_name:?}: {}",
-                            redact_command(&format!("{err:?}"))
-                        );
-                        if !log.is_empty() {
-                            log::error!("server stderr: {}", redact_command(&log));
+                        if !lsp_store
+                            .update(cx, |store, cx| {
+                                store.record_launch_failure(&key, server_id, cx)
+                            })
+                            .unwrap_or(false)
+                        {
+                            return None;
                         }
+                        let name = adapter.name();
+                        let error = if java_runtime::java_service_role(&name).is_some() {
+                            // A process failure may include the command environment in
+                            // both the error chain and stderr. Send only known diagnostics.
+                            let summary = if name == JDTLS
+                                && err.chain().any(|cause| {
+                                    cause
+                                        .to_string()
+                                        .starts_with(java_runtime::jdt_launcher_hint())
+                                }) {
+                                java_runtime::jdt_launcher_hint()
+                            } else {
+                                java_services::startup_failed()
+                            };
+                            log::error!(
+                                "Failed to start language server {server_name:?}: {summary}"
+                            );
+                            summary.to_owned()
+                        } else {
+                            log::error!(
+                                "Failed to start language server {server_name:?}: {}",
+                                redact_command(&format!("{err:?}"))
+                            );
+                            if log.is_empty() {
+                                format!("{err:#}")
+                            } else {
+                                log::error!("server stderr: {}", redact_command(&log));
+                                format!("{err:#}\n-- stderr --\n{log}")
+                            }
+                        };
+                        delegate.update_status(name, BinaryStatus::Failed { error });
                         None
                     }
                 }
@@ -1547,6 +1586,7 @@ impl LocalLspStore {
 
     async fn shutdown_server(server_state: LanguageServerState) -> anyhow::Result<()> {
         match server_state {
+            LanguageServerState::Failed => {}
             LanguageServerState::Running { server, .. } => {
                 if let Some(shutdown) = server.shutdown() {
                     shutdown.await;
@@ -5145,6 +5185,11 @@ impl BufferLspData {
 pub enum LspStoreEvent {
     LanguageServerAdded(LanguageServerId, LanguageServerName, Option<WorktreeId>),
     JavaRuntimeChanged(LanguageServerId, Option<PathBuf>),
+    JavaServerFailed {
+        worktree_id: WorktreeId,
+        server_id: LanguageServerId,
+        role: java_runtime::JdkRole,
+    },
     SupplementaryLanguageServerAdded(LanguageServerId, LanguageServerName),
     LanguageServerRemoved(LanguageServerId),
     SupplementaryLanguageServerRemoved(LanguageServerId),
@@ -11111,7 +11156,8 @@ impl LspStore {
                             let states = local.language_servers.get(&server_id)?;
 
                             match states {
-                                LanguageServerState::Starting { .. } => None,
+                                LanguageServerState::Starting { .. }
+                                | LanguageServerState::Failed => None,
                                 LanguageServerState::Running {
                                     adapter, server, ..
                                 } => {
@@ -14485,8 +14531,7 @@ impl LspStore {
             }
 
             Some(LanguageServerState::Running { server, .. }) => Some(server),
-
-            None => None,
+            Some(LanguageServerState::Failed) | None => None,
         };
 
         let Some(server) = server else { return };
@@ -14509,6 +14554,7 @@ impl LspStore {
             }
         };
 
+        local.java.pending_restarts.remove(&server_id);
         // Remove this server ID from all entries in the given worktree.
         local
             .language_server_ids
@@ -15197,19 +15243,14 @@ impl LspStore {
         workspace_folders: Arc<Mutex<BTreeSet<Uri>>>,
         cx: &mut Context<Self>,
     ) {
+        // A shutdown may be waiting on this very startup task. Do not let a
+        // late initialize response reinsert a stopped or revoked instance.
+        if !self.accept_pending_launch(&key, server_id, cx) {
+            return;
+        }
         let Some(local) = self.as_local_mut() else {
             return;
         };
-        // If the language server for this key doesn't match the server id, don't store the
-        // server. Which will cause it to be dropped, killing the process
-        if local
-            .language_server_ids
-            .get(&key)
-            .map(|state| state.id != server_id)
-            .unwrap_or(false)
-        {
-            return;
-        }
 
         // Update language_servers collection with Running variant of LanguageServerState
         // indicating that the server is up and running and ready
@@ -15943,12 +15984,7 @@ impl LspStore {
         if let Some(local) = self.as_local_mut() {
             local.java.debug_tools.remove(&for_server);
         }
-        if self
-            .as_local()
-            .is_some_and(|local| local.java.has_classes_for(for_server))
-        {
-            self.invalidate_java_classes();
-        }
+        self.invalidate_java_classes_for(for_server);
         self.lsp_server_capabilities.remove(&for_server);
         self.remote_trace_sessions.remove(&for_server);
         self.lsp_server_initial_capabilities.remove(&for_server);
@@ -18485,6 +18521,7 @@ pub struct WorkspaceRefreshTask {
 }
 
 pub enum LanguageServerState {
+    Failed,
     Starting {
         startup: Task<Option<Arc<LanguageServer>>>,
         /// List of language servers that will be added to the workspace once it's initialization completes.
@@ -18502,6 +18539,7 @@ pub enum LanguageServerState {
 impl LanguageServerState {
     fn add_workspace_folder(&self, uri: Uri) {
         match self {
+            LanguageServerState::Failed => {}
             LanguageServerState::Starting {
                 pending_workspace_folders,
                 ..
@@ -18515,6 +18553,7 @@ impl LanguageServerState {
     }
     fn _remove_workspace_folder(&self, uri: Uri) {
         match self {
+            LanguageServerState::Failed => {}
             LanguageServerState::Starting {
                 pending_workspace_folders,
                 ..
@@ -18529,6 +18568,7 @@ impl LanguageServerState {
 impl std::fmt::Debug for LanguageServerState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            LanguageServerState::Failed => f.write_str("LanguageServerState::Failed"),
             LanguageServerState::Starting { .. } => {
                 f.debug_struct("LanguageServerState::Starting").finish()
             }

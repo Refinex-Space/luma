@@ -8743,3 +8743,75 @@ Use a rule key such as python:S139	请输入形如 python:S139 的规则键
 Enter a number within the allowed range.	请输入有效范围内的数字。
 Use the matching Prettier setting for this option.	请在对应的 Prettier 设置项中修改此选项。
 Enable or disable this rule, or add a parameter.	请启用或禁用这条规则，或添加参数。
+Choose a Gradle installation outside the workspace with an executable launcher and a Gradle core JAR.	请选择工作区外的 Gradle 安装目录。目录中须有可执行的启动脚本和 Gradle 核心 JAR。
+Java project changed. Review it before reloading.	Java 项目已变化。请核对后再重新加载。
+No imported Java build files were found for this project.	此项目中未找到已导入的 Java 构建文件。
+Save changes to the build files before reloading.	请先保存构建文件的更改，再重新加载。
+JDT did not confirm a new Java model. Check the build tools and dependencies.	JDT 未确认新的 Java 项目模型。请检查构建工具和依赖。
+Find usages of a compiled declaration from a source reference.	请从源码引用处查找此编译声明的用法。
+JDT LS requires a full JDK 25. Select one in Project Structure → Build tools → JDT LS.	JDT LS 需要完整的 JDK 25。请在「项目结构 → 构建工具 → JDT LS」中选择。
+This JDK is hidden.	此 JDK 已隐藏。
+Compiled declaration	编译声明
+Java services require a trusted local project that is not shared.	Java 服务仅适用于受信任、未共享的本地项目。
+The project or its Java settings changed. Check the selected project and retry.	项目或 Java 设置已变化。请核对所选项目后重试。
+Open a Java source file in this project and try again.	请打开此项目中的 Java 源文件后重试。
+No matching Java language service is enabled for this project.	此项目尚未启用对应的 Java 语言服务。
+This Java service is already restarting.	此 Java 服务正在重启。
+This Java service is shared by multiple projects. Restart it from the language services menu.	多个项目共用此 Java 服务。请从语言服务菜单重启。
+Java service startup failed. Check the selected JDK in Project Structure.	Java 服务启动失败。请在项目结构中检查所选 JDK。
+Timed out waiting for the Java language service.	等待 Java 语言服务超时。
+Maven is already running	Maven 正在运行
+Maven import failed. Check the Maven settings and try again.	Maven 导入失败。请检查 Maven 设置后重试。
+Maven import cancelled	已取消 Maven 导入
+Maven project changed. Select the project again.	Maven 项目已变化。请重新选择项目。
+Select Gradle home	选择 Gradle 安装目录
+Could not select a Gradle installation.	无法选择 Gradle 安装目录。
+Incomplete Maven Wrapper. Restore the script and properties together.	Maven Wrapper 不完整。请一并恢复启动脚本和属性文件。
+Last import	上次导入
+Maven importer JVM	Maven 导入器 JVM
+No Maven or Gradle builds found.	未找到 Maven 或 Gradle 构建。
+Choose a build root	选择构建根目录
+Checking build tools	正在检查构建工具
+Gradle installation	Gradle 安装目录
+Choose Gradle installation…	选择 Gradle 安装目录…
+Use automatic detection	使用自动检测
+Apply changes before reloading.	请先应用更改，再重新加载。
+Checking Gradle installation…	正在检查 Gradle 安装目录…
+Restarting language service…	正在重启语言服务…
+Reloading project model…	正在重新加载项目模型…
+The selected project changed. Reopen Project Structure and try again.	所选项目已变化。请重新打开项目结构后重试。
+This Gradle installation changed in another window. Discard changes and try again.	另一窗口已修改此 Gradle 安装目录。请放弃当前更改后重试。
+JDT LS could not start.	JDT LS 启动失败。
+Spring Tools could not start.	Spring Tools 启动失败。
+Check JDK	检查 JDK
+Project settings saved.	项目设置已保存。
+Project model reloaded.	项目模型已重新加载。
+Check the Gradle installation, Wrapper and JVM, then retry.	请检查 Gradle 安装目录、Wrapper 和 JVM 后重试。
+Reload Gradle project?	重新加载 Gradle 项目？
+Reload Maven project?	重新加载 Maven 项目？
+Reloading can run build scripts, download dependencies and modify project files.	重新加载可能运行构建脚本、下载依赖并修改项目文件。
+Gradle import failed. Check the build and reload it from the Gradle window.	Gradle 导入失败。请检查构建配置，然后在 Gradle 窗口中重新加载。
+Reload Java project?	重新加载 Java 项目？
+A full JDK 25 is required to start JDT LS.	启动 JDT LS 需要完整的 JDK 25。
+Java import failed. Check the build tools and dependencies.	Java 导入失败。请检查构建工具和依赖。
+JDT uses a different installation for this Java version	此 Java 版本在 JDT 中使用另一套安装
+Starting JDT LS…	正在启动 JDT LS…
+Multiple Java services are active in this project.	此项目中有多个 Java 服务正在运行。
+Java model ready	Java 项目模型已就绪
+Importing Java modules…	正在导入 Java 模块…
+Java import failed. Showing the last successful model.	Java 导入失败。当前显示上次成功导入的模型。
+No Java modules were imported. Check the build tools and dependencies.	未导入任何 Java 模块。请检查构建工具和依赖。
+Java model not loaded	尚未加载 Java 项目模型
+Load Java project	加载 Java 项目
+Reload Java project	重新加载 Java 项目
+Language service failed to start.	语言服务启动失败。
+Running with	当前运行环境
+Apply and restart	应用并重启
+Restart service	重启服务
+Start service	启动服务
+Language services	语言服务
+Build JVMs	构建 JVM
+Maven project unavailable. Reopen it from Project Structure.	Maven 项目不可用。请从项目结构中重新打开。
+Trust this project to preview its Maven environment.	信任此项目后即可预览 Maven 环境。
+Check the POM and save any pending changes before reloading.	请检查 POM 并保存未提交的编辑，再重新加载。
+Review project trust before loading the Java model or running build tools.	加载 Java 项目模型或运行构建工具前，请核对项目信任设置。

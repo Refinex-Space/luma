@@ -4132,6 +4132,7 @@ impl Project {
                     language_server_id: *server_id,
                 })
             }
+            LspStoreEvent::JavaServerFailed { .. } => cx.notify(),
             LspStoreEvent::JavaRuntimeChanged(id, sdk) => {
                 self.java_runtime_changed(*id, sdk.clone(), cx);
             }
@@ -4462,7 +4463,7 @@ impl Project {
             WorktreeStoreEvent::WorktreeOrderChanged => cx.emit(Event::WorktreeOrderChanged),
             WorktreeStoreEvent::WorktreeUpdateSent(_) => {}
             WorktreeStoreEvent::WorktreeUpdatedEntries(worktree_id, changes) => {
-                if self.gradle.changed(*worktree_id, changes) {
+                if self.gradle_entries_changed(*worktree_id, changes, cx) {
                     cx.notify();
                 }
                 if self.orm.active(*worktree_id)
@@ -4547,8 +4548,11 @@ impl Project {
                 self.java_refactoring.source_changed(tree, &file.path);
             }
             if let Some(file) = File::from_dyn(buffer.read(cx).file())
-                && gradle::is_control(Path::new(file.path.as_unix_str()))
-                && self.gradle.remove(file.worktree_id(cx))
+                && self.gradle_buffer_changed(
+                    file.worktree_id(cx),
+                    Path::new(file.path.as_unix_str()),
+                    cx,
+                )
             {
                 cx.notify();
             }
