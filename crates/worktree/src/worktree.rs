@@ -3174,45 +3174,73 @@ impl LocalSnapshot {
         inodes
     }
 
+    /// Consult the rule stack even for an absent leaf. Its nearest ancestor
+    /// can be visible while the proposed or previously deleted name is ignored.
+    pub fn is_file_ignored(&self, path: &RelPath) -> bool {
+        if let Some(entry) = self.entry_for_path(path) {
+            return entry.is_ignored;
+        }
+        let absolute = self.absolutize(path);
+        let outer = self.root_repo_work_directory();
+        let repository = self
+            .git_repositories
+            .values()
+            .map(|entry| &entry.work_directory_abs_path)
+            .filter(|root| absolute.starts_with(root))
+            .max_by_key(|root| root.as_os_str().len())
+            .or(outer)
+            .cloned();
+        self.ignore_rules(&absolute, false, repository, outer.map(AsRef::as_ref))
+            .is_abs_path_ignored(&absolute, false)
+    }
+
     async fn ignore_stack_for_abs_path(
         &self,
         abs_path: &Path,
         is_dir: bool,
         fs: &dyn Fs,
     ) -> IgnoreStack {
-        let mut new_ignores = Vec::new();
-        let mut repo_excludes = Vec::new();
         let mut repo_root = None;
-        for (index, ancestor) in abs_path.ancestors().enumerate() {
-            if index > 0 {
-                if let Some((ignore, _)) = self.ignores_by_parent_abs_path.get(ancestor) {
-                    new_ignores.push((ancestor, Some(ignore.clone())));
-                } else {
-                    new_ignores.push((ancestor, None));
-                }
-            }
-
-            // Collect the `info/exclude` rules of every containing repository, not just
-            // the innermost one: a nested repository's files are still governed by the
-            // exclude rules of the outer repository that contains it.
-            if let Some((repo_exclude, _)) = self.repo_exclude_by_work_dir_abs_path.get(ancestor) {
-                repo_excludes.push(repo_exclude.clone());
-            }
-
-            let is_repo_root = fs
+        let mut outer = None;
+        for ancestor in abs_path.ancestors() {
+            if fs
                 .metadata(&ancestor.join(DOT_GIT))
                 .await
-                .is_ok_and(|metadata| metadata.is_some());
-            if is_repo_root {
-                if repo_root.is_none() {
-                    repo_root = Some(Arc::from(ancestor));
-                }
-
-                // Stop at the repository containing the worktree root, but not at
-                // ones nested below it, where its rules still apply.
+                .is_ok_and(|metadata| metadata.is_some())
+            {
+                repo_root.get_or_insert_with(|| Arc::from(ancestor));
                 if self.abs_path.as_path().starts_with(ancestor) {
+                    outer = Some(ancestor);
                     break;
                 }
+            }
+        }
+        self.ignore_rules(abs_path, is_dir, repo_root, outer)
+    }
+
+    fn ignore_rules(
+        &self,
+        abs_path: &Path,
+        is_dir: bool,
+        repo_root: Option<Arc<Path>>,
+        outer: Option<&Path>,
+    ) -> IgnoreStack {
+        let mut new_ignores = Vec::new();
+        let mut repo_excludes = Vec::new();
+        for (index, ancestor) in abs_path.ancestors().enumerate() {
+            if index > 0 {
+                let rules = self
+                    .ignores_by_parent_abs_path
+                    .get(ancestor)
+                    .map(|(ignore, _)| ignore.clone());
+                new_ignores.push((ancestor, rules));
+            }
+            // A nested repository is also governed by its outer repo's info/exclude.
+            if let Some((rules, _)) = self.repo_exclude_by_work_dir_abs_path.get(ancestor) {
+                repo_excludes.push(rules.clone());
+            }
+            if Some(ancestor) == outer {
+                break;
             }
         }
 
@@ -8126,6 +8154,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    async fn missing_files_respect_the_same_ignore_rules_as_scanned_files(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/project"));
+        fs.insert_tree(
+            root,
+            json!({
+                ".git": {"HEAD": "ref: refs/heads/main\n", "info": {"exclude": "*.draft\n"}},
+                ".gitignore": "*.cache\n/outputs/\n!keep.cache\n",
+                "src": {".gitignore": "scratch*.txt\n", "report.cache": "example"},
+            }),
+        )
+        .await;
+        let tree = Worktree::local(
+            root,
+            true,
+            fs,
+            Arc::default(),
+            true,
+            WorktreeId::from_usize(1),
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("worktree");
+        tree.read_with(cx, |tree, _| {
+            tree.as_local().expect("local").scan_complete()
+        })
+        .await;
+        tree.read_with(cx, |tree, _| {
+            let local = tree.as_local().expect("local");
+            for (name, ignored) in [
+                ("src/report.cache", true),
+                ("src/not-created.cache", true),
+                ("src/keep.cache", false),
+                ("outputs/inner/data.txt", true),
+                ("src/scratch.txt", true),
+                ("scratch.txt", false),
+                ("src/notes.draft", true),
+                ("src/normal.txt", false),
+            ] {
+                let path = rel_path(name);
+                assert_eq!(local.is_file_ignored(path), ignored, "{name}");
+            }
+        });
     }
 
     #[gpui::test]
