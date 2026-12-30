@@ -1911,6 +1911,19 @@ impl LocalWorktree {
         has_bom: bool,
         cx: &Context<Worktree>,
     ) -> Task<Result<Arc<File>>> {
+        self.write_file_with_snapshot(path, text, line_ending, encoding, has_bom, None, cx)
+    }
+
+    pub fn write_file_with_snapshot(
+        &self,
+        path: Arc<RelPath>,
+        text: Rope,
+        line_ending: LineEnding,
+        encoding: &'static Encoding,
+        has_bom: bool,
+        expected: Option<fs::FileSnapshot>,
+        cx: &Context<Worktree>,
+    ) -> Task<Result<Arc<File>>> {
         let fs = self.fs.clone();
         let is_private = self.is_path_private(&path);
         let abs_path = self.absolutize(&path);
@@ -1921,7 +1934,7 @@ impl LocalWorktree {
             async move {
                 // For UTF-8, use the optimized `fs.save` which writes Rope chunks directly to disk
                 // without allocating a contiguous string.
-                if encoding == encoding_rs::UTF_8 && !has_bom {
+                if expected.is_none() && encoding == encoding_rs::UTF_8 && !has_bom {
                     return fs.save(&abs_path, &text, line_ending).await;
                 }
 
@@ -1938,7 +1951,15 @@ impl LocalWorktree {
                 };
 
                 let bytes = encode_text(normalized_text, encoding, has_bom);
-                fs.write(&abs_path, &bytes).await
+                if let Some(expected) = expected {
+                    if matches!(expected, fs::FileSnapshot::Missing) {
+                        fs.create_dir(abs_path.parent().context("Missing destination directory")?)
+                            .await?;
+                    }
+                    fs.atomic_write_checked(abs_path, expected, bytes).await
+                } else {
+                    fs.write(&abs_path, &bytes).await
+                }
             }
         });
 

@@ -33,6 +33,23 @@ use text::{BufferId, ReplicaId};
 use util::{ResultExt as _, TryFutureExt, debug_panic, maybe, rel_path::RelPath};
 use worktree::{File, PathChange, ProjectEntryId, Worktree, WorktreeId, WorktreeSettings};
 
+/// A clean editor may still be waiting for a filesystem notification. Compare
+/// its full encoded text, including the BOM and line endings, before using it
+/// as the base of a programmatic edit.
+pub fn matches_disk_snapshot(buffer: &Buffer, snapshot: &fs::FileSnapshot) -> bool {
+    match (buffer.file().map(|file| file.disk_state()), snapshot) {
+        (Some(DiskState::New), fs::FileSnapshot::Missing) => buffer.is_empty(),
+        (Some(DiskState::Present { .. }), fs::FileSnapshot::Present(bytes)) => {
+            file_content::encode_text(
+                buffer.text_with_line_endings(),
+                buffer.encoding(),
+                buffer.has_bom(),
+            ) == *bytes
+        }
+        _ => false,
+    }
+}
+
 /// A set of open buffers.
 pub struct BufferStore {
     state: BufferStoreState,
@@ -401,6 +418,7 @@ impl LocalBufferStore {
         worktree: Entity<Worktree>,
         path: Arc<RelPath>,
         old_file: Option<Option<Arc<dyn language::File>>>,
+        expected: Option<fs::FileSnapshot>,
         guard: JavaWriteGuard,
         cx: &mut Context<BufferStore>,
     ) -> Task<Result<()>> {
@@ -452,7 +470,18 @@ impl LocalBufferStore {
             let worktree = worktree.clone();
             move |cx: &mut App| {
                 worktree.update(cx, |worktree, cx| {
-                    worktree.write_file(path, text, line_ending, encoding, has_bom, cx)
+                    let Some(local) = worktree.as_local() else {
+                        return Task::ready(Err(anyhow!("Expected a local worktree")));
+                    };
+                    local.write_file_with_snapshot(
+                        path,
+                        text,
+                        line_ending,
+                        encoding,
+                        has_bom,
+                        expected,
+                        cx,
+                    )
                 })
             }
         };
@@ -729,6 +758,7 @@ impl LocalBufferStore {
     fn save_buffer(
         &self,
         buffer: Entity<Buffer>,
+        expected: Option<fs::FileSnapshot>,
         guard: JavaWriteGuard,
         cx: &mut Context<BufferStore>,
     ) -> Task<Result<()>> {
@@ -736,7 +766,15 @@ impl LocalBufferStore {
             return Task::ready(Err(anyhow!("buffer doesn't have a file")));
         };
         let worktree = file.worktree.clone();
-        self.save_local_buffer(buffer, worktree, file.path.clone(), None, guard, cx)
+        self.save_local_buffer(
+            buffer,
+            worktree,
+            file.path.clone(),
+            None,
+            expected,
+            guard,
+            cx,
+        )
     }
 
     fn save_buffer_as(
@@ -754,7 +792,7 @@ impl LocalBufferStore {
             return Task::ready(Err(anyhow!("no such worktree")));
         };
         let old_file = buffer.read(cx).file().cloned();
-        self.save_local_buffer(buffer, worktree, path.path, Some(old_file), guard, cx)
+        self.save_local_buffer(buffer, worktree, path.path, Some(old_file), None, guard, cx)
     }
 
     #[ztracing::instrument(skip_all)]
@@ -1218,6 +1256,26 @@ impl BufferStore {
         buffer: Entity<Buffer>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        self.save_buffer_inner(buffer, None, cx)
+    }
+
+    /// Use an already verified base for local edits prepared outside the editor.
+    /// The ordinary save path still owns reservations, encoding, and notifications.
+    pub fn save_buffer_if_unchanged(
+        &mut self,
+        buffer: Entity<Buffer>,
+        expected: fs::FileSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.save_buffer_inner(buffer, Some(expected), cx)
+    }
+
+    fn save_buffer_inner(
+        &mut self,
+        buffer: Entity<Buffer>,
+        expected: Option<fs::FileSnapshot>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         if self.reserved(&buffer, cx) {
             return Task::ready(Err(anyhow!("Java refactoring is in progress")));
         }
@@ -1225,8 +1283,14 @@ impl BufferStore {
             return Task::ready(Err(error));
         }
         match &mut self.state {
-            BufferStoreState::Local(this) => {
-                this.save_buffer(buffer, self.generated_java.write_guard(cx.entity()), cx)
+            BufferStoreState::Local(this) => this.save_buffer(
+                buffer,
+                expected,
+                self.generated_java.write_guard(cx.entity()),
+                cx,
+            ),
+            BufferStoreState::Remote(_) if expected.is_some() => {
+                Task::ready(Err(anyhow!("Expected a local worktree")))
             }
             BufferStoreState::Remote(this) => this.save_remote_buffer(buffer, None, cx),
         }

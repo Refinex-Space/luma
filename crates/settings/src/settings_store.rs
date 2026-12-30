@@ -43,6 +43,9 @@ use crate::{
 
 use settings_json::{infer_json_indent_size, update_value_in_json_text};
 
+mod draft;
+pub use draft::{SettingsDraft, SettingsDraftError, UserSettingsLayer};
+
 pub const LSP_SETTINGS_SCHEMA_URL_PREFIX: &str = "zed://schemas/settings/lsp/";
 
 // GPUI resolves these aliases, but they are not part of the platform font inventory.
@@ -165,6 +168,14 @@ pub struct SettingsStore {
     setting_file_updates_tx:
         mpsc::UnboundedSender<Box<dyn FnOnce(AsyncApp) -> LocalBoxFuture<'static, Result<()>>>>,
     file_errors: BTreeMap<SettingsFile, SettingsParseResult>,
+}
+
+type EditSettings = Box<dyn Send + FnOnce(String, AsyncApp) -> Result<String>>;
+
+enum SettingsFileUpdate {
+    User(EditSettings),
+    Server(EditSettings),
+    Draft(Vec<SettingsDraft>),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -546,79 +557,152 @@ impl SettingsStore {
     }
 
     pub async fn load_settings(fs: &Arc<dyn Fs>) -> Result<String> {
+        Ok(Self::read_settings_file(fs)
+            .await?
+            .unwrap_or_else(|| crate::initial_user_settings_content().into_owned()))
+    }
+
+    async fn read_settings_file(fs: &Arc<dyn Fs>) -> Result<Option<String>> {
         match fs.load(paths::settings_file()).await {
-            result @ Ok(_) => result,
+            Ok(text) => Ok(Some(text)),
             Err(err) => {
                 if let Some(e) = err.downcast_ref::<std::io::Error>()
                     && e.kind() == std::io::ErrorKind::NotFound
                 {
-                    return Ok(crate::initial_user_settings_content().to_string());
+                    return Ok(None);
                 }
                 Err(err)
             }
         }
     }
 
+    async fn apply_settings_file_update(
+        fs: Arc<dyn Fs>,
+        update: SettingsFileUpdate,
+        cx: AsyncApp,
+        receipt: &oneshot::Sender<Result<()>>,
+    ) -> Result<()> {
+        let server = matches!(update, SettingsFileUpdate::Server(_));
+        let draft = matches!(update, SettingsFileUpdate::Draft(_));
+        // Ordinary updates may be fire-and-forget. Only an explicit draft
+        // owns a cancellable receipt, up to the atomic write.
+        if draft && receipt.is_canceled() {
+            anyhow::bail!("Settings update cancelled.");
+        }
+        let path = paths::settings_file();
+        let resolve = || async {
+            if fs.metadata(path).await?.is_some() {
+                fs.canonicalize(path).await
+            } else {
+                Ok(path.to_path_buf())
+            }
+        };
+        let resolved = resolve()
+            .await
+            .map_err(|_| anyhow::anyhow!("Could not resolve the settings file."))?;
+        let write_error = || anyhow::anyhow!("Could not write the settings file.");
+        let new_text = match update {
+            SettingsFileUpdate::Draft(drafts) => {
+                let previous = Self::read_settings_file(&fs)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Could not read the settings file."))?;
+                // Migration and JSONC edits can parse the document several
+                // times. Keep the window responsive while the queue waits.
+                let (previous, merged) = cx
+                    .background_spawn(async move {
+                        let merged = SettingsDraft::merge_file(
+                            &drafts,
+                            previous.as_deref().unwrap_or_default(),
+                        )?;
+                        anyhow::Ok((previous, merged))
+                    })
+                    .await?;
+                if receipt.is_canceled() {
+                    anyhow::bail!("Settings update cancelled.");
+                }
+                if resolved != resolve().await.map_err(|_| SettingsDraftError::Conflict)? {
+                    return Err(SettingsDraftError::Conflict.into());
+                }
+                let unchanged = previous.as_deref().unwrap_or_default() == merged;
+                let expected = match previous {
+                    Some(text) => fs::FileSnapshot::Present(text.into_bytes()),
+                    None => fs::FileSnapshot::Missing,
+                };
+                if unchanged {
+                    // The background merge may have overlapped an external
+                    // save even when this request did not need to write.
+                    let latest = fs::FileSnapshot::read(fs.as_ref(), &resolved)
+                        .await
+                        .map_err(|_| SettingsDraftError::Conflict)?;
+                    if latest != expected {
+                        return Err(SettingsDraftError::Conflict.into());
+                    }
+                } else {
+                    if matches!(expected, fs::FileSnapshot::Missing) {
+                        fs.create_dir(paths::config_dir())
+                            .await
+                            .map_err(|_| write_error())?;
+                    }
+                    if receipt.is_canceled() {
+                        anyhow::bail!("Settings update cancelled.");
+                    }
+                    fs.atomic_write_checked(resolved, expected, merged.as_bytes().to_vec())
+                        .await
+                        .map_err(|error| {
+                            if error.is::<fs::FileChanged>() {
+                                SettingsDraftError::Conflict.into()
+                            } else {
+                                write_error()
+                            }
+                        })?;
+                }
+                merged
+            }
+            SettingsFileUpdate::User(edit) | SettingsFileUpdate::Server(edit) => {
+                let text = edit(Self::load_settings(&fs).await?, cx.clone())?;
+                fs.atomic_write(resolved, text.clone())
+                    .await
+                    .map_err(|_| write_error())?;
+                text
+            }
+        };
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            if server {
+                store.set_server_settings(&new_text, cx)
+            } else {
+                store.set_user_settings(&new_text, cx).result().map(|_| ())
+            }
+        })
+        .map_err(|error| {
+            if draft {
+                anyhow::anyhow!("Could not apply the updated settings.")
+            } else {
+                error
+            }
+        })
+    }
+
     fn update_settings_file_inner(
         &self,
         fs: Arc<dyn Fs>,
-        server_settings: bool,
-        update: Box<dyn Send + FnOnce(String, AsyncApp) -> Result<String>>,
+        update: SettingsFileUpdate,
     ) -> oneshot::Receiver<Result<()>> {
         let (tx, rx) = oneshot::channel::<Result<()>>();
         self.setting_file_updates_tx
             .unbounded_send(Box::new(move |cx: AsyncApp| {
                 async move {
-                    let res = async move {
-                        let old_text = Self::load_settings(&fs).await?;
-                        let new_text = update(old_text, cx.clone())?;
-
-                        let settings_path = paths::settings_file().as_path();
-                        if fs.is_file(settings_path).await {
-                            let resolved_path =
-                                fs.canonicalize(settings_path).await.with_context(|| {
-                                    format!(
-                                        "Failed to canonicalize settings path {:?}",
-                                        settings_path
-                                    )
-                                })?;
-
-                            fs.atomic_write(resolved_path.clone(), new_text.clone())
-                                .await
-                                .with_context(|| {
-                                    format!("Failed to write settings to file {:?}", resolved_path)
-                                })?;
-                        } else {
-                            fs.atomic_write(settings_path.to_path_buf(), new_text.clone())
-                                .await
-                                .with_context(|| {
-                                    format!("Failed to write settings to file {:?}", settings_path)
-                                })?;
-                        }
-
-                        cx.update_global(|store: &mut SettingsStore, cx| {
-                            if server_settings {
-                                store.set_server_settings(&new_text, cx)
-                            } else {
-                                store.set_user_settings(&new_text, cx).result().map(|_| ())
-                            }
-                        })
+                    let result = Self::apply_settings_file_update(fs, update, cx, &tx).await;
+                    // Forward unobserved failures to the queue's error logger.
+                    match tx.send(result) {
+                        Ok(()) => Ok(()),
+                        Err(unobserved) => unobserved,
                     }
-                    .await;
-
-                    let new_res = match &res {
-                        Ok(_) => anyhow::Ok(()),
-                        Err(e) => Err(anyhow::anyhow!("{:?}", e)),
-                    };
-
-                    _ = tx.send(new_res);
-                    res
                 }
                 .boxed_local()
             }))
             .map_err(|err| anyhow::format_err!("Failed to update settings file: {}", err))
             .log_with_level(log::Level::Warn);
-        return rx;
+        rx
     }
 
     pub fn update_settings_file(
@@ -637,15 +721,31 @@ impl SettingsStore {
         let mut update = Some(update);
         self.update_settings_file_inner(
             fs,
-            false,
-            Box::new(move |old_text: String, cx: AsyncApp| {
+            SettingsFileUpdate::User(Box::new(move |old_text, cx| {
                 cx.read_global(|store: &SettingsStore, cx| {
                     store.new_text_for_update_inner(old_text, &mut |content| {
                         (update.take().expect("called once"))(content, cx)
                     })
                 })
-            }),
+            })),
         )
+    }
+
+    pub fn apply_user_drafts(
+        &self,
+        fs: Arc<dyn Fs>,
+        drafts: Vec<SettingsDraft>,
+    ) -> oneshot::Receiver<Result<()>> {
+        self.update_settings_file_inner(fs, SettingsFileUpdate::Draft(drafts))
+    }
+
+    #[cfg(test)]
+    fn apply_user_draft(
+        &self,
+        fs: Arc<dyn Fs>,
+        draft: SettingsDraft,
+    ) -> oneshot::Receiver<Result<()>> {
+        self.apply_user_drafts(fs, vec![draft])
     }
 
     /// Writes this host's settings file and applies it to the server settings layer.
@@ -656,12 +756,11 @@ impl SettingsStore {
     ) -> oneshot::Receiver<Result<()>> {
         self.update_settings_file_inner(
             fs,
-            true,
-            Box::new(move |old_text, cx| {
+            SettingsFileUpdate::Server(Box::new(move |old_text, cx| {
                 cx.read_global(|store: &SettingsStore, _| {
                     store.new_text_for_update(old_text, update)
                 })
-            }),
+            })),
         )
     }
 
@@ -747,7 +846,18 @@ impl SettingsStore {
         target_file: SettingsFile,
         pick: fn(&'a SettingsContent) -> Option<T>,
     ) -> (SettingsFile, Option<T>) {
-        self.get_value_from_file_inner(target_file, pick, true)
+        self.get_value_with_drafts(target_file, pick, [])
+    }
+
+    /// A draft replaces the entire file at its scope, so an unset field inherits
+    /// from the next applicable scope rather than its previously saved value.
+    pub fn get_value_with_drafts<'a, T: 'a>(
+        &'a self,
+        target_file: SettingsFile,
+        pick: fn(&'a SettingsContent) -> Option<T>,
+        drafts: impl IntoIterator<Item = (SettingsFile, &'a SettingsContent)>,
+    ) -> (SettingsFile, Option<T>) {
+        self.get_value_from_file_inner(target_file, pick, true, drafts)
     }
 
     /// Same as `Self::get_value_from_file` except that it does not include the current file.
@@ -757,7 +867,7 @@ impl SettingsStore {
         target_file: SettingsFile,
         pick: fn(&'a SettingsContent) -> Option<T>,
     ) -> (SettingsFile, Option<T>) {
-        self.get_value_from_file_inner(target_file, pick, false)
+        self.get_value_from_file_inner(target_file, pick, false, [])
     }
 
     fn get_value_from_file_inner<'a, T: 'a>(
@@ -765,42 +875,36 @@ impl SettingsStore {
         target_file: SettingsFile,
         pick: fn(&'a SettingsContent) -> Option<T>,
         include_target_file: bool,
+        drafts: impl IntoIterator<Item = (SettingsFile, &'a SettingsContent)>,
     ) -> (SettingsFile, Option<T>) {
-        // todo(settings_ui): Add a metadata field for overriding the "overrides" tag, for contextually different settings
-        //  e.g. disable AI isn't overridden, or a vec that gets extended instead or some such
-
-        // todo(settings_ui) cache all files
-        let all_files = self.get_all_files();
-        let mut found_file = false;
-
-        for file in all_files.into_iter() {
-            if !found_file && file != SettingsFile::Default {
-                if file != target_file {
-                    continue;
-                }
-                found_file = true;
-                if !include_target_file {
-                    continue;
-                }
+        let drafts = BTreeMap::from_iter(drafts);
+        let lookup = |file: SettingsFile| {
+            if file < target_file || (!include_target_file && file == target_file) {
+                return None;
             }
-
-            if let SettingsFile::Project((worktree_id, ref path)) = file
-                && let SettingsFile::Project((target_worktree_id, ref target_path)) = target_file
-                && (worktree_id != target_worktree_id || !target_path.starts_with(&path))
-            {
-                // if requesting value from a local file, don't return values from local files in different worktrees
-                continue;
-            }
-
-            let Some(content) = self.get_content_for_file(file.clone()) else {
-                continue;
-            };
-            if let Some(value) = pick(content) {
-                return (file, Some(value));
+            let content = drafts
+                .get(&file)
+                .copied()
+                .or_else(|| self.get_content_for_file(file.clone()))?;
+            Some((file, Some(pick(content)?)))
+        };
+        // A new file may not exist in the store yet. Only its own ancestors
+        // can contribute project overrides, including unsaved parent drafts.
+        if let SettingsFile::Project((root, path)) = &target_file {
+            for ancestor in path.ancestors() {
+                if let Some(found) = lookup(SettingsFile::Project((*root, ancestor.into_arc()))) {
+                    return found;
+                }
             }
         }
-
-        (SettingsFile::Default, None)
+        [
+            SettingsFile::Server,
+            SettingsFile::User,
+            SettingsFile::Default,
+        ]
+        .into_iter()
+        .find_map(lookup)
+        .unwrap_or((SettingsFile::Default, None))
     }
 
     #[inline(always)]
@@ -1946,6 +2050,84 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn settings_draft_no_op_checks_the_last_read_before_publishing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let path = paths::settings_file();
+        fs.create_dir(paths::config_dir()).await.expect("root");
+        fs.insert_file(path, br#"{"tab_size":4}"#.to_vec()).await;
+        let mut draft = SettingsDraft::new(&SettingsContent::default());
+        draft.edit(|content| content.project.all_languages.defaults.tab_size = NonZeroU32::new(4));
+        fs.before_load_bytes(path, {
+            let fs = fs.clone();
+            async move {
+                fs.insert_file(path, br#"{"tab_size":8}"#.to_vec()).await;
+            }
+            .boxed()
+        });
+        let result = cx
+            .update(|cx| {
+                cx.global::<SettingsStore>()
+                    .apply_user_draft(fs.clone(), draft)
+            })
+            .await
+            .expect("receipt");
+        let error = result.expect_err("disk value changed during merge");
+        assert_eq!(error.downcast_ref(), Some(&SettingsDraftError::Conflict));
+        assert_eq!(fs.load(path).await.expect("disk"), r#"{"tab_size":8}"#);
+        cx.read(|cx| assert!(cx.global::<SettingsStore>().raw_user_settings().is_none()));
+    }
+
+    #[gpui::test]
+    async fn settings_writes_preserve_dangling_symlink_and_retry_at_valid_target(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let path = paths::settings_file();
+        let target = paths::config_dir().join("linked.json");
+        fs.create_dir(paths::config_dir()).await.expect("test root");
+        fs.insert_symlink(path, target.clone()).await;
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let mut draft = SettingsDraft::new(&SettingsContent::default());
+        draft.edit(|content| content.vim_mode = Some(true));
+        for destination_exists in [false, true] {
+            if destination_exists {
+                fs.insert_file(&target, br#"{"auto_update":false}"#.to_vec())
+                    .await;
+            }
+            let result = cx
+                .update(|cx| {
+                    cx.global::<SettingsStore>()
+                        .apply_user_draft(fs.clone(), draft.clone())
+                })
+                .await
+                .expect("open queue");
+            assert_eq!(result.is_ok(), destination_exists);
+            assert_eq!(fs.read_link(path).await.expect("link retained"), target);
+            if destination_exists {
+                let json = settings_json::parse_json_with_comments::<serde_json::Value>(
+                    &fs.load(&target).await.expect("written"),
+                )
+                .expect("JSON");
+                assert_eq!(
+                    json,
+                    serde_json::json!({"auto_update":false,"vim_mode":true})
+                );
+            } else {
+                assert!(!fs.is_file(&target).await);
+            }
+        }
+    }
+
+    #[gpui::test]
     async fn test_update_settings_file_updates_store_before_watcher(cx: &mut gpui::TestAppContext) {
         let fs = FakeFs::new(cx.background_executor.clone());
         fs.create_dir(paths::settings_file().parent().unwrap())
@@ -2820,6 +3002,139 @@ mod tests {
         assert_eq!(
             store.get_value_from_file(SettingsFile::User, get),
             (SettingsFile::Default, Some(&default_value))
+        );
+    }
+
+    #[gpui::test]
+    fn settings_draft_missing_project_scope_inherits_without_crossing_roots(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &test_settings());
+        store
+            .set_user_settings(r#"{"preferred_line_length": 91}"#, cx)
+            .expect("user settings");
+        let root = WorktreeId::from_usize(1);
+        let other = WorktreeId::from_usize(2);
+        let parent = rel_path("src").into_arc();
+        for (worktree, path, length) in [
+            (root, parent.clone(), 92),
+            (root, rel_path("src/sibling").into_arc(), 93),
+            (root, rel_path("src/new/child").into_arc(), 94),
+            (other, RelPath::empty_arc(), 95),
+        ] {
+            store
+                .set_local_settings(
+                    worktree,
+                    LocalSettingsPath::InWorktree(path),
+                    LocalSettingsKind::Settings,
+                    Some(&format!(r#"{{"preferred_line_length":{length}}}"#)),
+                    cx,
+                )
+                .expect("project settings");
+        }
+        let pick = |content: &SettingsContent| {
+            content.project.all_languages.defaults.preferred_line_length
+        };
+        for (path, expected) in [
+            (
+                rel_path("src/new").into_arc(),
+                (SettingsFile::Project((root, parent)), Some(92)),
+            ),
+            (RelPath::empty_arc(), (SettingsFile::User, Some(91))),
+        ] {
+            let missing = SettingsFile::Project((root, path));
+            assert_eq!(store.get_value_from_file(missing.clone(), pick), expected);
+            assert_eq!(store.get_value_up_to_file(missing, pick), expected);
+        }
+    }
+
+    #[gpui::test]
+    fn settings_draft_resets_inherit_from_parent_and_user_drafts(cx: &mut App) {
+        fn pick(settings: &SettingsContent) -> Option<&u32> {
+            settings
+                .project
+                .all_languages
+                .defaults
+                .preferred_line_length
+                .as_ref()
+        }
+
+        let mut store = SettingsStore::test(cx);
+        let root = WorktreeId::from_usize(1);
+        let child = rel_path("src/new").into_arc();
+        store
+            .set_user_settings(r#"{"preferred_line_length": 91}"#, cx)
+            .expect("user settings");
+        store
+            .set_local_settings(
+                root,
+                LocalSettingsPath::InWorktree(child.clone()),
+                LocalSettingsKind::Settings,
+                Some(r#"{"preferred_line_length": 92}"#),
+                cx,
+            )
+            .expect("project settings");
+        let target = SettingsFile::Project((root, child));
+        let parent = SettingsFile::Project((root, rel_path("src").into_arc()));
+        let other = SettingsFile::Project((WorktreeId::from_usize(2), rel_path("src").into_arc()));
+        let draft = |length| {
+            let mut draft = SettingsDraft::new(&SettingsContent::default());
+            draft.edit(|settings| {
+                settings
+                    .project
+                    .all_languages
+                    .defaults
+                    .preferred_line_length = Some(length)
+            });
+            draft
+        };
+        let user = draft(101);
+        let ancestor = draft(102);
+        let unrelated = draft(103);
+        let local = draft(104);
+        let reset = SettingsContent::default();
+        for (at_target, at_parent, at_user, expected) in [
+            (
+                local.content(),
+                ancestor.content(),
+                user.content(),
+                (target.clone(), Some(&104)),
+            ),
+            (
+                &reset,
+                ancestor.content(),
+                user.content(),
+                (parent.clone(), Some(&102)),
+            ),
+            (
+                &reset,
+                &reset,
+                user.content(),
+                (SettingsFile::User, Some(&101)),
+            ),
+            (
+                &reset,
+                &reset,
+                &reset,
+                (SettingsFile::Default, pick(store.raw_default_settings())),
+            ),
+        ] {
+            let drafts = [
+                (SettingsFile::User, at_user),
+                (parent.clone(), at_parent),
+                (target.clone(), at_target),
+                (other.clone(), unrelated.content()),
+            ];
+            assert_eq!(
+                store.get_value_with_drafts(target.clone(), pick, drafts),
+                expected
+            );
+        }
+        assert_eq!(
+            store.get_value_from_file(target.clone(), pick),
+            (target, Some(&92))
+        );
+        assert_eq!(
+            store.get_value_from_file(SettingsFile::User, pick),
+            (SettingsFile::User, Some(&91))
         );
     }
 

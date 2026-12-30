@@ -42,8 +42,9 @@ pub use settings_file::*;
 pub use settings_json::*;
 pub use settings_store::{
     DefaultSemanticTokenRules, InvalidSettingsError, LSP_SETTINGS_SCHEMA_URL_PREFIX,
-    LocalSettingsKind, LocalSettingsPath, MigrationStatus, Settings, SettingsFile,
-    SettingsJsonSchemaParams, SettingsLocation, SettingsParseResult, SettingsStore,
+    LocalSettingsKind, LocalSettingsPath, MigrationStatus, Settings, SettingsDraft,
+    SettingsDraftError, SettingsFile, SettingsJsonSchemaParams, SettingsLocation,
+    SettingsParseResult, SettingsStore, UserSettingsLayer,
 };
 
 pub use keymap_file::ActionSequence;
