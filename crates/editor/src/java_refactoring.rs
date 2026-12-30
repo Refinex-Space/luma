@@ -1710,12 +1710,30 @@ mod tests {
             assert!(dialog.read(cx).can_apply(), "{:?}", dialog.read(cx).error);
             dialog
         });
-        let tree = cx.debug_bounds("java-impact-tree").expect("module tree");
-        let diff = cx.debug_bounds("java-refactoring-diff").expect("diff");
+        cx.simulate_accessibility_activation();
+        // The optimized GPUI renderer omits selector bounds. Use actual list
+        // geometry for pointer input and verify the accessible surface in both builds.
+        let surface = |cx: &mut EditorLspTestContext| {
+            cx.update(|window, _| window.debug_a11y_tree_json().expect("dialog accessibility"))
+        };
+        let tree = cx.update(|_, cx| dialog.read(cx).impact.row_bounds(1));
+        let diff = cx.update(|_, cx| dialog.read(cx).rows.viewport_bounds());
         assert!(tree.right() <= diff.left());
+        #[cfg(debug_assertions)]
+        {
+            let tree = cx.debug_bounds("java-impact-tree").expect("module tree");
+            let diff = cx.debug_bounds("java-refactoring-diff").expect("diff");
+            assert!(tree.right() <= diff.left());
+        }
         cx.simulate_keystrokes("right");
         cx.update(|_, cx| assert_eq!(dialog.read(cx).cursor, 1));
-        let row = cx.debug_bounds("java-impact-row-1").expect("first file");
+        let row = cx.update(|_, cx| dialog.read(cx).impact.row_bounds(1));
+        #[cfg(debug_assertions)]
+        assert!(
+            cx.debug_bounds("java-impact-row-1")
+                .expect("first file")
+                .contains(&row.center())
+        );
         cx.simulate_click(row.center(), gpui::Modifiers::none());
         cx.run_until_parked();
         cx.update(|_, cx| assert_eq!(dialog.read(cx).cursor, 0));
@@ -1723,8 +1741,7 @@ mod tests {
             let viewport = gpui::size(px(width), px(height));
             cx.simulate_resize(viewport);
             cx.run_until_parked();
-            let assert_visible = |cx: &mut EditorLspTestContext, selector| {
-                let bounds = cx.debug_bounds(selector).expect("visible preview element");
+            let visible = |bounds: gpui::Bounds<Pixels>| {
                 assert!(
                     bounds.left() >= px(0.)
                         && bounds.right() <= viewport.width
@@ -1732,19 +1749,40 @@ mod tests {
                         && bounds.bottom() <= viewport.height
                         && bounds.size.width > px(0.)
                         && bounds.size.height > px(0.),
-                    "{selector} outside {viewport:?}: {bounds:?}"
+                    "{bounds:?} outside {viewport:?}"
                 );
             };
-            assert_visible(&mut cx, "java-refactoring-dialog");
-            assert_visible(&mut cx, "java-refactoring-diff");
-            assert!(cx.debug_bounds("java-impact-tree").is_none());
+            let assert_pane = |cx: &mut EditorLspTestContext, tree: bool| {
+                let aria = surface(cx);
+                assert!(aria.contains("Dialog"));
+                assert_eq!(aria.contains("TreeItem"), tree);
+                cx.update(|window, cx| {
+                    let view = dialog.read(cx);
+                    assert_eq!(view.impact.shown(window), tree);
+                    visible(if tree {
+                        view.impact.row_bounds(1)
+                    } else {
+                        view.rows.viewport_bounds()
+                    });
+                });
+                #[cfg(debug_assertions)]
+                {
+                    visible(cx.debug_bounds("java-refactoring-dialog").expect("dialog"));
+                    if tree {
+                        visible(cx.debug_bounds("java-impact-tree").expect("impact"));
+                        visible(cx.debug_bounds("java-impact-row-1").expect("first file"));
+                        assert!(cx.debug_bounds("java-refactoring-diff").is_none());
+                    } else {
+                        visible(cx.debug_bounds("java-refactoring-diff").expect("diff"));
+                        assert!(cx.debug_bounds("java-impact-tree").is_none());
+                    }
+                }
+            };
+            assert_pane(&mut cx, false);
             cx.simulate_keystrokes("tab");
-            assert_visible(&mut cx, "java-refactoring-dialog");
-            assert_visible(&mut cx, "java-impact-tree");
-            assert_visible(&mut cx, "java-impact-row-1");
-            assert!(cx.debug_bounds("java-refactoring-diff").is_none());
+            assert_pane(&mut cx, true);
             cx.simulate_keystrokes("tab");
-            assert_visible(&mut cx, "java-refactoring-diff");
+            assert_pane(&mut cx, false);
         }
         cx.simulate_keystrokes("tab down");
         cx.dispatch_action(menu::Confirm);
@@ -1755,6 +1793,7 @@ mod tests {
             assert!(view.focus.is_focused(window));
             assert!(view.can_apply());
         });
+        #[cfg(debug_assertions)]
         assert!(cx.debug_bounds("java-refactoring-diff").is_some());
         cx.update(|_, cx| {
             dialog.update(cx, |view, cx| {
@@ -1780,23 +1819,38 @@ mod tests {
         });
         cx.simulate_keystrokes("tab end enter");
         cx.run_until_parked();
-        let modal = cx.debug_bounds("java-refactoring-dialog").expect("dialog");
-        let detail = cx.debug_bounds("java-impact-detail").expect("test detail");
-        let actions = cx
-            .debug_bounds("java-refactoring-actions")
-            .expect("available actions");
-        assert!(
-            detail.bottom() <= actions.top() && actions.bottom() <= modal.bottom(),
-            "test details must scroll independently of the actions: {detail:?}, {actions:?}, {modal:?}"
-        );
-        assert!(cx.debug_bounds("java-refactoring-warnings").is_none());
+        let check_warnings = |cx: &mut EditorLspTestContext, expanded: bool| {
+            let aria = surface(cx);
+            assert!(aria.contains(ui::t("Show test changes")));
+            assert!(aria.contains(ui::t("Apply and save")));
+            cx.update(|_, cx| {
+                let view = dialog.read(cx);
+                assert!(view.impact.showing_detail() && view.can_apply());
+                assert_eq!(view.impact.warnings_expanded, expanded);
+            });
+            #[cfg(debug_assertions)]
+            {
+                let modal = cx.debug_bounds("java-refactoring-dialog").expect("dialog");
+                let detail = cx.debug_bounds("java-impact-detail").expect("test detail");
+                let actions = cx
+                    .debug_bounds("java-refactoring-actions")
+                    .expect("available actions");
+                assert!(
+                    detail.bottom() <= actions.top() && actions.bottom() <= modal.bottom(),
+                    "test details must scroll independently of the actions: {detail:?}, {actions:?}, {modal:?}"
+                );
+                let warnings = cx.debug_bounds("java-refactoring-warnings");
+                assert_eq!(warnings.is_some(), expanded);
+                if let Some(warnings) = warnings {
+                    assert!(warnings.bottom() < actions.top());
+                }
+            }
+        };
+        check_warnings(&mut cx, false);
         cx.simulate_keystrokes("shift-tab space");
-        let warnings = cx
-            .debug_bounds("java-refactoring-warnings")
-            .expect("expanded warnings");
-        assert!(warnings.bottom() < actions.top());
+        check_warnings(&mut cx, true);
         cx.simulate_keystrokes("down up space tab");
-        assert!(cx.debug_bounds("java-refactoring-warnings").is_none());
+        check_warnings(&mut cx, false);
         cx.update(|window, cx| assert!(dialog.read(cx).focus.is_focused(window)));
         let original = cx.update(|_, cx| dialog.read(cx).project.clone());
         let peer = cx
@@ -1816,8 +1870,14 @@ mod tests {
             })
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("java-refactoring-error").is_some());
-        assert!(cx.debug_bounds("java-refactoring-diff").is_some());
+        let aria = surface(&mut cx);
+        assert!(aria.contains("Alert") && aria.contains(ui::t("Refresh preview")));
+        assert!(!aria.contains(ui::t("Apply and save")));
+        #[cfg(debug_assertions)]
+        {
+            assert!(cx.debug_bounds("java-refactoring-error").is_some());
+            assert!(cx.debug_bounds("java-refactoring-diff").is_some());
+        }
         cx.dispatch_action(menu::SecondaryConfirm);
         cx.run_until_parked();
         cx.update(|_, cx| {

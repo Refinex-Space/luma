@@ -131,6 +131,20 @@ impl Impact {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn row_bounds(&self, index: usize) -> gpui::Bounds<Pixels> {
+        let state = self.scroll.0.borrow();
+        let viewport = state.base_handle.bounds();
+        let item = state.last_item_size.expect("measured impact rows");
+        let height = item.contents.height / self.rows.len() as f32;
+        gpui::Bounds {
+            origin: viewport.origin
+                + state.base_handle.offset()
+                + gpui::point(px(0.), height * index as f32),
+            size: gpui::size(viewport.size.width, height),
+        }
+    }
+
     pub fn loading_tests(&mut self) {
         self.tests = Tests::Pending;
     }

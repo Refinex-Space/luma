@@ -901,10 +901,25 @@ mod tests {
             );
         });
         assert_eq!(changes.get(), 1);
-        let add = cx.debug_bounds("ICON-Plus").expect("add parameter");
-        cx.simulate_click(add.center(), Default::default());
-        let remove = cx.debug_bounds("ICON-Dash").expect("remove parameter");
-        cx.simulate_click(remove.center(), Default::default());
+        cx.simulate_accessibility_activation();
+        let aria =
+            cx.update(|window, _| window.debug_a11y_tree_json().expect("parameter controls"));
+        assert!(aria.contains(t("Add parameter")) && aria.contains(t("Remove parameter")));
+        #[cfg(debug_assertions)]
+        {
+            let add = cx.debug_bounds("ICON-Plus").expect("add parameter");
+            cx.simulate_click(add.center(), Default::default());
+            let remove = cx.debug_bounds("ICON-Dash").expect("remove parameter");
+            cx.simulate_click(remove.center(), Default::default());
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let buttons = view.read_with(cx, |view, _| view.buttons.clone());
+            for handle in buttons.iter().take(2) {
+                cx.update(|window, cx| window.focus(handle, cx));
+                cx.simulate_keystrokes("space");
+            }
+        }
         assert_eq!(changes.get(), 3);
         assert_eq!(view.read_with(cx, |view, _| view.rows.len()), 2);
     }
@@ -919,10 +934,26 @@ mod tests {
         for _ in 0..8 {
             cx.simulate_keystrokes("alt-insert");
         }
-        let viewport = cx
-            .debug_bounds("java-signature-rows")
-            .expect("table viewport");
-        let last = cx.debug_bounds("java-signature-row-8").expect("new row");
+        let scroll = view.read_with(cx, |view, _| view.scroll.clone());
+        let viewport = scroll.bounds();
+        let measured = |index| {
+            let mut row = scroll.bounds_for_item(index).expect("parameter row");
+            row.origin += scroll.offset();
+            row
+        };
+        let last = measured(8);
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(
+                viewport,
+                cx.debug_bounds("java-signature-rows")
+                    .expect("table viewport")
+            );
+            assert_eq!(
+                last,
+                cx.debug_bounds("java-signature-row-8").expect("new row")
+            );
+        }
         assert!(
             last.top() >= viewport.top() && last.bottom() <= viewport.bottom(),
             "{last:?} outside {viewport:?}"
@@ -930,9 +961,13 @@ mod tests {
         assert!(last.left() >= px(0.) && last.right() <= px(410.));
         view.update_in(cx, |view, window, cx| view.focus_first(window, cx));
         cx.run_until_parked();
-        let first = cx
-            .debug_bounds("java-signature-row-1")
-            .expect("first error");
+        let first = measured(1);
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            first,
+            cx.debug_bounds("java-signature-row-1")
+                .expect("first error")
+        );
         assert!(
             first.top() >= viewport.top() && first.bottom() <= viewport.bottom(),
             "{first:?} outside {viewport:?}"
