@@ -1751,7 +1751,9 @@ impl Buffer {
         let mut file_changed = false;
 
         if let Some(old_file) = self.file.as_ref() {
-            if new_file.path() != old_file.path() {
+            if new_file.path() != old_file.path()
+                || new_file.worktree_id(cx) != old_file.worktree_id(cx)
+            {
                 file_changed = true;
             }
 

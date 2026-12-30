@@ -1615,6 +1615,13 @@ struct SnippetState {
     ranges: Vec<Vec<Range<Anchor>>>,
     active_index: usize,
     choices: Vec<Option<Vec<String>>>,
+    workspace_transaction: Option<TransactionId>,
+}
+
+struct SnippetTabstop {
+    is_end_tabstop: bool,
+    ranges: Vec<Range<Anchor>>,
+    choices: Option<Vec<String>>,
 }
 
 pub struct RenameTarget {
@@ -2239,27 +2246,14 @@ impl Editor {
                             cx.notify();
                         }
                     }
-                    project::Event::SnippetEdit(id, snippet_edits) => {
-                        // todo(lw): Non singletons
-                        if let Some(buffer) = editor.buffer.read(cx).as_singleton() {
-                            let snapshot = buffer.read(cx).snapshot();
-                            let focus_handle = editor.focus_handle(cx);
-                            if snapshot.remote_id() == *id && focus_handle.is_focused(window) {
-                                for (range, snippet) in snippet_edits {
-                                    let buffer_range =
-                                        language::range_from_lsp(*range).to_offset(&snapshot);
-                                    editor
-                                        .insert_snippet(
-                                            &[MultiBufferOffset(buffer_range.start)
-                                                ..MultiBufferOffset(buffer_range.end)],
-                                            snippet.clone(),
-                                            window,
-                                            cx,
-                                        )
-                                        .ok();
-                                }
-                            }
-                        }
+                    project::Event::SnippetEdit(id, transaction, edits) => {
+                        editor.activate_workspace_edit_snippets(
+                            *id,
+                            *transaction,
+                            edits,
+                            window,
+                            cx,
+                        );
                     }
                     project::Event::LanguageServerBufferRegistered { buffer_id, .. } => {
                         let buffer_id = *buffer_id;
@@ -5199,12 +5193,6 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        struct Tabstop<T> {
-            is_end_tabstop: bool,
-            ranges: Vec<Range<T>>,
-            choices: Option<Vec<String>>,
-        }
-
         let tabstops = self.buffer.update(cx, |buffer, cx| {
             let snippet_text: Arc<str> = snippet.text.clone().into();
             let edits = insertion_ranges
@@ -5213,42 +5201,157 @@ impl Editor {
                 .map(|range| (range, snippet_text.clone()));
             buffer.edit(edits, autoindent_mode, cx);
 
-            let snapshot = &*buffer.read(cx);
-            let snippet = &snippet;
-            snippet
-                .tabstops
-                .iter()
-                .map(|tabstop| {
-                    let is_end_tabstop = tabstop.ranges.first().is_some_and(|tabstop| {
-                        tabstop.is_empty() && tabstop.start == snippet.text.len() as isize
-                    });
-                    let mut tabstop_ranges = tabstop
-                        .ranges
-                        .iter()
-                        .flat_map(|tabstop_range| {
-                            let mut delta = 0_isize;
-                            insertion_ranges.iter().map(move |insertion_range| {
-                                let insertion_start = insertion_range.start + delta;
-                                delta += snippet.text.len() as isize
-                                    - (insertion_range.end - insertion_range.start) as isize;
-
-                                let start =
-                                    (insertion_start + tabstop_range.start).min(snapshot.len());
-                                let end = (insertion_start + tabstop_range.end).min(snapshot.len());
-                                snapshot.anchor_before(start)..snapshot.anchor_after(end)
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    tabstop_ranges.sort_unstable_by(|a, b| a.start.cmp(&b.start, snapshot));
-
-                    Tabstop {
-                        is_end_tabstop,
-                        ranges: tabstop_ranges,
-                        choices: tabstop.choices.clone(),
-                    }
-                })
-                .collect::<Vec<_>>()
+            let snippet_len = snippet.text.len() as isize;
+            let mut delta = 0_isize;
+            let starts = insertion_ranges.iter().map(move |range| {
+                let start = range.start + delta;
+                delta += snippet_len - (range.end - range.start) as isize;
+                start
+            });
+            Self::snippet_tabstops(&buffer.read(cx), &snippet, starts)
         });
+        self.activate_snippet_tabstops(tabstops, None, window, cx);
+        Ok(())
+    }
+
+    fn activate_workspace_edit_snippets(
+        &mut self,
+        buffer_id: BufferId,
+        transaction: Option<TransactionId>,
+        edits: &[(Range<text::Anchor>, Snippet)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.is_window_active() || !self.is_focused(window) || self.read_only(cx) {
+            return;
+        }
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let cursor = self.selections.newest_anchor().head();
+        let Some((buffer, excerpt)) = snapshot.excerpt_containing(cursor..cursor) else {
+            return;
+        };
+        if buffer.remote_id() != buffer_id || !buffer.capability.editable() {
+            return;
+        }
+
+        // The project has already committed the text. If any placement has gone stale,
+        // leave the user's selections and the previous snippet session untouched.
+        let mut placements = Vec::with_capacity(edits.len());
+        for (range, snippet) in edits {
+            if !range.start.is_valid(buffer)
+                || !range.end.is_valid(buffer)
+                || !excerpt.contains(&range.start, buffer)
+                || !excerpt.contains(&range.end, buffer)
+            {
+                return;
+            }
+            let Some(mapped) = snapshot.anchor_range_in_buffer(range.clone()) else {
+                return;
+            };
+            let offsets = mapped.to_offset(&snapshot);
+            // Deleted diff hunks can add bytes between otherwise valid buffer anchors.
+            if offsets.end.0.checked_sub(offsets.start.0) != Some(snippet.text.len())
+                || !snapshot.contains_str_at(offsets.start, &snippet.text)
+                || snippet.tabstops.iter().any(|stop| {
+                    stop.ranges.is_empty()
+                        || stop.ranges.iter().any(|range| {
+                            snippet
+                                .text
+                                .get(range.start as usize..range.end as usize)
+                                .is_none()
+                        })
+                })
+            {
+                return;
+            }
+            placements.push((offsets.start, snippet));
+        }
+        placements.sort_by_key(|(start, _)| *start);
+        let mut tabstops: Vec<SnippetTabstop> = Vec::new();
+        for group in placements.chunk_by(|a, b| a.1 == b.1) {
+            let Some((_, snippet)) = group.first() else {
+                continue;
+            };
+            // Identical insertions share cursors. With different snippets, Tab goes
+            // directly to the next one's first placeholder instead of stopping in between.
+            if tabstops.last().is_some_and(|stop| stop.is_end_tabstop) {
+                tabstops.pop();
+            }
+            tabstops.extend(Self::snippet_tabstops(
+                &snapshot,
+                snippet,
+                group.iter().map(|(start, _)| *start),
+            ));
+        }
+        if tabstops.is_empty() {
+            return;
+        }
+
+        // A multi-buffer owns its own transaction IDs. Only a singleton can directly
+        // associate the project's ID with this editor's selection history.
+        let transaction = transaction.filter(|_| snapshot.is_singleton());
+        if let Some(id) = transaction {
+            if self.buffer.read(cx).last_transaction_id(cx) != Some(id) {
+                return;
+            }
+            if self.selection_history.transaction(id).is_none() {
+                let selections = self.selections.all_anchors(&self.display_snapshot(cx));
+                self.selection_history.insert_transaction(
+                    id,
+                    selections,
+                    self.add_selections_state.clone(),
+                );
+            }
+        }
+        self.activate_snippet_tabstops(tabstops, transaction, window, cx);
+        if let Some(id) = transaction
+            && let Some(history) = self.selection_history.transaction_mut(id)
+        {
+            history.redo = Some(self.selections.disjoint_anchors_arc());
+            history.redo_add_selections_state = self.add_selections_state.clone();
+        }
+    }
+
+    fn snippet_tabstops(
+        snapshot: &MultiBufferSnapshot,
+        snippet: &Snippet,
+        starts: impl Iterator<Item = MultiBufferOffset> + Clone,
+    ) -> Vec<SnippetTabstop> {
+        snippet
+            .tabstops
+            .iter()
+            .map(|tabstop| {
+                let is_end_tabstop = tabstop.ranges.first().is_some_and(|tabstop| {
+                    tabstop.is_empty() && tabstop.start == snippet.text.len() as isize
+                });
+                let mut ranges = tabstop
+                    .ranges
+                    .iter()
+                    .flat_map(|range| {
+                        starts.clone().map(move |start| {
+                            let end = (start + range.end).min(snapshot.len());
+                            let start = (start + range.start).min(snapshot.len());
+                            snapshot.anchor_before(start)..snapshot.anchor_after(end)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                ranges.sort_unstable_by(|a, b| a.start.cmp(&b.start, snapshot));
+                SnippetTabstop {
+                    is_end_tabstop,
+                    ranges,
+                    choices: tabstop.choices.clone(),
+                }
+            })
+            .collect()
+    }
+
+    fn activate_snippet_tabstops(
+        &mut self,
+        tabstops: Vec<SnippetTabstop>,
+        workspace_transaction: Option<TransactionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(tabstop) = tabstops.first() {
             self.change_selections(Default::default(), window, cx, |s| {
                 // Reverse order so that the first range is the newest created selection.
@@ -5265,20 +5368,16 @@ impl Editor {
             // If we're already at the last tabstop and it's at the end of the snippet,
             // we're done, we don't need to keep the state around.
             if !tabstop.is_end_tabstop {
-                let choices = tabstops
-                    .iter()
-                    .map(|tabstop| tabstop.choices.clone())
-                    .collect();
-
-                let ranges = tabstops
+                let (ranges, choices) = tabstops
                     .into_iter()
-                    .map(|tabstop| tabstop.ranges)
-                    .collect::<Vec<_>>();
+                    .map(|tabstop| (tabstop.ranges, tabstop.choices))
+                    .unzip();
 
                 self.snippet_stack.push(SnippetState {
                     active_index: 0,
                     ranges,
                     choices,
+                    workspace_transaction,
                 });
             }
 
@@ -5341,7 +5440,6 @@ impl Editor {
                 }
             }
         }
-        Ok(())
     }
 
     pub fn move_to_next_snippet_tabstop(
@@ -10569,6 +10667,25 @@ impl Editor {
             }
             multi_buffer::Event::DirtyChanged => cx.emit(EditorEvent::DirtyChanged),
             multi_buffer::Event::Saved => cx.emit(EditorEvent::Saved),
+            multi_buffer::Event::TransactionUndone { transaction_id } => {
+                // Undo can collapse the placeholder onto the original cursor, so
+                // selection movement alone cannot invalidate this snippet session.
+                if let Some(index) = self
+                    .snippet_stack
+                    .iter()
+                    .position(|snippet| snippet.workspace_transaction == Some(*transaction_id))
+                {
+                    self.snippet_stack.truncate(index);
+                    if matches!(
+                        self.context_menu.borrow().as_ref(),
+                        Some(CodeContextMenu::Completions(menu))
+                            if menu.source == CompletionsMenuSource::SnippetChoices
+                    ) {
+                        self.hide_context_menu(window, cx);
+                    }
+                    cx.notify();
+                }
+            }
             multi_buffer::Event::FileHandleChanged(buffer_id) => {
                 self.discard_stale_completions(cx);
                 self.invalidate_code_actions();
@@ -10594,7 +10711,6 @@ impl Editor {
             multi_buffer::Event::DiagnosticsUpdated => {
                 self.update_diagnostics_state(window, cx);
             }
-            _ => {}
         };
     }
 

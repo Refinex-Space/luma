@@ -19546,6 +19546,436 @@ async fn test_auto_replace_emoji_shortcode(cx: &mut TestAppContext) {
     });
 }
 
+fn emit_workspace_edit_snippets(
+    cx: &mut EditorTestContext,
+    buffer_id: BufferId,
+    transaction: Option<TransactionId>,
+    edits: Vec<(Range<text::Anchor>, Snippet)>,
+) {
+    cx.update_editor(|editor, _, cx| {
+        editor.project().expect("project").update(cx, |_, cx| {
+            cx.emit(project::Event::SnippetEdit(buffer_id, transaction, edits));
+        });
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_workspace_edit_lsp_snippet_late_failure_and_retry(cx: &mut TestAppContext) {
+    async fn apply(
+        server: &lsp::FakeLanguageServer,
+        changes: Vec<serde_json::Value>,
+    ) -> lsp::ApplyWorkspaceEditResponse {
+        let params = serde_json::from_value(json!({"edit": {"documentChanges": changes}}))
+            .expect("valid workspace edit");
+        server
+            .request::<lsp::request::ApplyWorkspaceEdit>(params, DEFAULT_LSP_REQUEST_TIMEOUT)
+            .await
+            .into_response()
+            .expect("workspace edit response")
+    }
+
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            text_document_sync: Some(lsp::TextDocumentSyncCapability::Kind(
+                lsp::TextDocumentSyncKind::INCREMENTAL,
+            )),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    let directory = EditorLspTestContext::root_path().join("dir");
+    let original = directory.join("file.rs");
+    let moved = directory.join("after.rs");
+    let last = directory.join("last.rs");
+    let fs = cx.update_workspace(|workspace, _, cx| workspace.project().read(cx).fs().as_fake());
+    fs.insert_file(&last, b"keep".to_vec()).await;
+    cx.set_state("«ˇbase» name");
+    cx.update_editor(|editor, window, cx| {
+        window.activate_window();
+        let buffer = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single file");
+        editor
+            .project()
+            .expect("project")
+            .update(cx, |project, cx| project.save_buffer(buffer, cx))
+    })
+    .await
+    .expect("save initial file");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        assert!(editor.is_focused(window));
+        editor.finalize_last_transaction(cx);
+        editor.handle_input("draft", window, cx);
+    });
+    cx.set_selections_state("draft «ˇname»");
+    cx.run_until_parked();
+    let (document, path) = cx.update_editor(|editor, _, cx| {
+        let document = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single file");
+        let path = editor.active_project_path(cx).expect("active project path");
+        let project = editor.project().expect("project").read(cx);
+        assert_eq!(
+            project.active_entry(),
+            Some(project.entry_for_path(&path, cx).expect("initial entry").id)
+        );
+        (document, path)
+    });
+    assert_eq!(path.path.as_ref(), rel_path("dir/file.rs"));
+    let baseline = cx.buffer(|buffer, _| {
+        assert!(buffer.is_dirty());
+        (
+            buffer.version(),
+            buffer.peek_undo_stack().expect("draft").transaction_id(),
+        )
+    });
+
+    let mixed = json!({
+        "textDocument": {"uri": cx.buffer_lsp_url, "version": null},
+        "edits": [
+            {
+                "range": cx.lsp_range("draft «name»"),
+                "snippet": {"kind": "snippet", "value": "${1|value,other|} = ${2:1};$0"}
+            },
+            {"range": cx.lsp_range("«draft» name"), "newText": "let"}
+        ]
+    });
+    let rename = json!({
+        "kind": "rename",
+        "oldUri": cx.buffer_lsp_url,
+        "newUri": lsp::Uri::from_file_path(&moved).expect("rename URI")
+    });
+    let delete =
+        json!({"kind": "delete", "uri": lsp::Uri::from_file_path(&last).expect("delete URI")});
+    let published = Arc::new(AtomicBool::new(false));
+    fs.before_load_bytes(&moved, {
+        let fs = fs.clone();
+        let moved = moved.clone();
+        let last = last.clone();
+        let published = published.clone();
+        async move {
+            // Only interfere once the rename has made the planned contents visible.
+            assert_eq!(
+                fs.load(&moved).await.expect("renamed file"),
+                "let value = 1;"
+            );
+            fs.insert_file(&last, b"external".to_vec()).await;
+            published.store(true, atomic::Ordering::Release);
+        }
+        .boxed()
+    });
+    let failed = apply(&cx.lsp, vec![mixed.clone(), rename, delete]).await;
+    cx.run_until_parked();
+    assert!(published.load(atomic::Ordering::Acquire), "{failed:?}");
+    assert!(!failed.applied && failed.failure_reason.is_some());
+    assert_eq!(
+        fs.load(&original).await.expect("restored file"),
+        "base name"
+    );
+    assert_eq!(fs.load(&last).await.expect("external file"), "external");
+    assert!(!fs.is_file(&moved).await);
+    cx.assert_editor_state("draft «ˇname»");
+    cx.buffer(|buffer, _| {
+        assert!(buffer.is_dirty() && !buffer.has_conflict());
+        assert_eq!(
+            (
+                buffer.version(),
+                buffer.peek_undo_stack().expect("draft").transaction_id()
+            ),
+            baseline
+        );
+    });
+    cx.editor(|editor, window, cx| {
+        assert!(editor.is_focused(window));
+        assert!(editor.snippet_stack.is_empty());
+        assert!(!editor.context_menu_visible());
+        let project = editor.project().expect("project").read(cx);
+        assert_eq!(
+            editor.buffer().read(cx).as_singleton().as_ref(),
+            Some(&document)
+        );
+        assert_eq!(
+            document.read(cx).file().expect("original file").path(),
+            &path.path
+        );
+        assert_eq!(project.get_open_buffer(&path, cx).as_ref(), Some(&document));
+        assert_eq!(
+            project
+                .active_entry()
+                .and_then(|entry| project.path_for_entry(entry, cx)),
+            Some(path.clone())
+        );
+    });
+
+    let retry = apply(&cx.lsp, vec![mixed]).await;
+    cx.run_until_parked();
+    assert!(retry.applied, "{retry:?}");
+    cx.assert_editor_state("let «valueˇ» = 1;");
+    cx.buffer(|buffer, _| {
+        let id = buffer
+            .peek_undo_stack()
+            .expect("workspace edit")
+            .transaction_id();
+        assert_ne!(id, baseline.1);
+        assert_eq!(
+            buffer
+                .get_transaction(id)
+                .expect("recorded edit")
+                .edit_ids
+                .len(),
+            1
+        );
+    });
+    cx.update_editor(|editor, window, cx| {
+        assert!(editor.is_focused(window));
+        assert!(editor.context_menu_visible());
+        assert!(editor.move_to_next_snippet_tabstop(window, cx));
+    });
+    cx.assert_editor_state("let value = «1ˇ»;");
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("draft «ˇname»");
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("«ˇbase» name");
+    assert_eq!(
+        fs.load(&original).await.expect("unchanged disk"),
+        "base name"
+    );
+}
+
+#[gpui::test]
+async fn test_workspace_edit_snippet_tabstops_and_undo(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_editor(|_, window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.editor(|editor, window, _| {
+        assert!(window.is_window_active() && editor.is_focused(window));
+    });
+    cx.set_state("old «ˇone» / «twoˇ»");
+    let split = cx.update_editor(|editor, window, cx| cx.new(|cx| editor.clone(window, cx)));
+    let snippet = Snippet::parse("f(${1|α,β|}, ${2:arg}, ${1:copy})$0").expect("valid snippet");
+    let (transaction, edits, snapshot) = cx.update_buffer(|buffer, cx| {
+        buffer.finalize_last_transaction();
+        buffer.start_transaction();
+        buffer.edit(
+            [
+                (0..3, "🚀"),
+                (4..7, snippet.text.as_str()),
+                (10..13, snippet.text.as_str()),
+            ],
+            None,
+            cx,
+        );
+        let transaction = buffer.end_transaction(cx).expect("workspace edit");
+        buffer.finalize_last_transaction();
+        let start = "🚀 ".len();
+        let end = start + snippet.text.len();
+        let second = end + " / ".len();
+        let edits = vec![
+            (
+                buffer.anchor_range_inside(second..second + snippet.text.len()),
+                snippet.clone(),
+            ),
+            (buffer.anchor_range_inside(start..end), snippet),
+        ];
+        (transaction, edits, buffer.snapshot())
+    });
+    let split_selections =
+        split.read_with(&cx.cx, |editor, _| editor.selections.disjoint_anchors_arc());
+    emit_workspace_edit_snippets(&mut cx, snapshot.remote_id(), Some(transaction), edits);
+    assert_eq!(cx.buffer_snapshot().version(), snapshot.version());
+    let placeholders = "🚀 f(«αˇ», arg, «copyˇ») / f(«αˇ», arg, «copyˇ»)";
+    cx.assert_editor_state(placeholders);
+    split.update_in(&mut cx.cx, |editor, window, _| {
+        assert!(!editor.is_focused(window));
+        assert!(editor.snippet_stack.is_empty());
+        assert_eq!(editor.selections.disjoint_anchors_arc(), split_selections);
+    });
+    cx.update_editor(|editor, window, cx| {
+        assert!(editor.context_menu_visible());
+        assert!(editor.move_to_next_snippet_tabstop(window, cx));
+        assert!(!editor.context_menu_visible());
+    });
+    cx.assert_editor_state("🚀 f(α, «argˇ», copy) / f(α, «argˇ», copy)");
+    cx.update_editor(|editor, window, cx| {
+        assert!(editor.move_to_prev_snippet_tabstop(window, cx));
+        assert!(editor.context_menu_visible());
+        assert!(editor.move_to_next_snippet_tabstop(window, cx));
+        assert!(editor.move_to_next_snippet_tabstop(window, cx));
+        assert!(!editor.move_to_next_snippet_tabstop(window, cx));
+    });
+    cx.assert_editor_state("🚀 f(α, arg, copy)ˇ / f(α, arg, copy)ˇ");
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("old «ˇone» / «twoˇ»");
+    cx.update_editor(|editor, window, cx| editor.redo(&Redo, window, cx));
+    cx.assert_editor_state(placeholders);
+}
+
+#[gpui::test]
+async fn test_workspace_edit_snippet_undo_ends_session_and_preserves_prior_edit(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_editor(|_, window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        assert!(window.is_window_active() && editor.is_focused(window));
+        editor.handle_input("x", window, cx);
+    });
+    let snippet = Snippet::parse("${1|foo,bar|} ${2:value}").expect("valid snippet");
+    let (transaction, snapshot) = cx.update_buffer(|buffer, cx| {
+        buffer.finalize_last_transaction();
+        buffer.start_transaction();
+        buffer.edit([(1..1, snippet.text.as_str())], None, cx);
+        let transaction = buffer.end_transaction(cx).expect("workspace edit");
+        buffer.finalize_last_transaction();
+        (transaction, buffer.snapshot())
+    });
+    emit_workspace_edit_snippets(
+        &mut cx,
+        snapshot.remote_id(),
+        Some(transaction),
+        vec![(snapshot.anchor_range_inside(1..snapshot.len()), snippet)],
+    );
+    cx.assert_editor_state("x«fooˇ» value");
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("xˇ");
+    cx.update_editor(|editor, window, cx| {
+        assert!(!editor.context_menu_visible());
+        assert!(!editor.move_to_next_snippet_tabstop(window, cx));
+    });
+    let snapshot = cx.buffer_snapshot();
+    emit_workspace_edit_snippets(
+        &mut cx,
+        snapshot.remote_id(),
+        None,
+        vec![(
+            snapshot.anchor_range_inside(0..1),
+            Snippet::parse("${1:x}").expect("valid snippet"),
+        )],
+    );
+    cx.assert_editor_state("«xˇ»");
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("ˇ");
+    cx.update_editor(|editor, window, cx| editor.redo(&Redo, window, cx));
+    cx.assert_editor_state("xˇ");
+}
+
+#[gpui::test]
+async fn test_workspace_edit_snippet_ignores_unfocused_or_stale_events(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_editor(|_, window, _| window.activate_window());
+    cx.set_state("ˇfoo bar");
+    let snapshot = cx.buffer_snapshot();
+    let buffer_id = snapshot.remote_id();
+    let edits = vec![
+        (
+            snapshot.anchor_range_inside(0..3),
+            Snippet::parse("${1:foo}").expect("valid snippet"),
+        ),
+        (
+            snapshot.anchor_range_inside(4..7),
+            Snippet::parse("${1:bar}").expect("valid snippet"),
+        ),
+    ];
+    cx.cx.deactivate_window();
+    emit_workspace_edit_snippets(&mut cx, buffer_id, None, edits.clone());
+    cx.assert_editor_state("ˇfoo bar");
+    cx.update_editor(|_, window, cx| {
+        assert!(!window.is_window_active());
+        window.activate_window();
+        window.blur(cx);
+    });
+    emit_workspace_edit_snippets(&mut cx, buffer_id, None, edits.clone());
+    cx.assert_editor_state("ˇfoo bar");
+    let other_id = cx.update_editor(|editor, window, cx| {
+        assert!(!editor.is_focused(window));
+        window.focus(&editor.focus_handle(cx), cx);
+        cx.new(|cx| Buffer::local("foo bar", cx))
+            .read(cx)
+            .remote_id()
+    });
+    emit_workspace_edit_snippets(&mut cx, other_id, None, edits.clone());
+    cx.assert_editor_state("ˇfoo bar");
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit([(5..6, "x")], None, cx);
+    });
+    emit_workspace_edit_snippets(&mut cx, buffer_id, None, edits);
+    cx.assert_editor_state("ˇfoo bxr");
+    cx.editor(|editor, window, _| {
+        assert!(editor.is_focused(window));
+        assert!(editor.snippet_stack.is_empty());
+        assert!(!editor.context_menu_visible());
+    });
+}
+
+#[gpui::test]
+async fn test_workspace_edit_snippet_requires_one_focused_excerpt(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let source = "first\nhidden\nsecond bar";
+    let buffer = cx.new(|cx| Buffer::local(source, cx));
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let excerpts = cx.new(|cx| {
+        let mut excerpts = MultiBuffer::new(ReadWrite);
+        excerpts.set_excerpts_for_path(
+            PathKey::sorted(0),
+            buffer,
+            [
+                Point::zero()..Point::new(0, 5),
+                Point::new(2, 0)..Point::new(2, 10),
+            ],
+            0,
+            cx,
+        );
+        excerpts
+    });
+    let editor = cx.add_window(|window, cx| {
+        let editor = Editor::for_multibuffer(excerpts, Some(project), window, cx);
+        window.focus(&editor.focus_handle(cx), cx);
+        window.activate_window();
+        editor
+    });
+    let mut cx = EditorTestContext::for_editor(editor, cx).await;
+    cx.set_selections_state("first\nˇsecond bar");
+    let buffer_id = snapshot.remote_id();
+    for snippet in ["${1:first}", "${1:first}\nhidden\nsecond bar"] {
+        let snippet = Snippet::parse(snippet).expect("valid snippet");
+        let range = snapshot.anchor_range_inside(0..snippet.text.len());
+        emit_workspace_edit_snippets(&mut cx, buffer_id, None, vec![(range, snippet)]);
+        cx.assert_editor_state("first\nˇsecond bar");
+    }
+
+    let second = "first\nhidden\n".len();
+    let edits = vec![
+        (
+            snapshot.anchor_range_inside(second + 7..source.len()),
+            Snippet::parse("${1|bar,baz|}").expect("valid snippet"),
+        ),
+        (
+            snapshot.anchor_range_inside(second..second + 6),
+            Snippet::parse("${1:second}").expect("valid snippet"),
+        ),
+    ];
+    emit_workspace_edit_snippets(&mut cx, buffer_id, None, edits);
+    cx.assert_editor_state("first\n«secondˇ» bar");
+    cx.update_editor(|editor, window, cx| {
+        assert!(editor.move_to_next_snippet_tabstop(window, cx));
+        assert!(editor.context_menu_visible());
+    });
+    cx.assert_editor_state("first\nsecond «barˇ»");
+}
+
 #[gpui::test]
 async fn test_snippet_placeholder_choices(cx: &mut TestAppContext) {
     init_test(cx, |_| {});

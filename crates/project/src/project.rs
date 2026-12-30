@@ -466,7 +466,11 @@ pub enum Event {
         server_id: Option<LanguageServerId>,
     },
     RevealInProjectPanel(ProjectEntryId),
-    SnippetEdit(BufferId, Vec<(lsp::Range, Snippet)>),
+    SnippetEdit(
+        BufferId,
+        Option<text::TransactionId>,
+        Vec<(Range<Anchor>, Snippet)>,
+    ),
     ExpandedAllForEntry(WorktreeId, ProjectEntryId),
     EntryRenamed {
         transaction: ProjectTransaction,
@@ -3949,6 +3953,18 @@ impl Project {
             BufferStoreEvent::BufferAdded(buffer) => {
                 self.register_buffer(buffer, cx).log_err();
             }
+            BufferStoreEvent::BufferChangedFilePath { buffer, old_file } => {
+                if let Some(previous) =
+                    File::from_dyn(old_file.as_ref()).and_then(|file| file.entry_id)
+                    && self.active_entry == Some(previous)
+                {
+                    let location = buffer
+                        .read(cx)
+                        .file()
+                        .map(|file| ProjectPath::from_file(file.as_ref(), cx));
+                    self.set_active_path(location, cx);
+                }
+            }
             BufferStoreEvent::BufferDropped(buffer_id) => {
                 if let Some(ref remote_client) = self.remote_client {
                     remote_client
@@ -4196,11 +4212,16 @@ impl Project {
             }),
             LspStoreEvent::SnippetEdit {
                 buffer_id,
+                transaction_id,
                 edits,
                 most_recent_edit,
             } => {
-                if most_recent_edit.replica_id == self.replica_id() {
-                    cx.emit(Event::SnippetEdit(*buffer_id, edits.clone()))
+                if most_recent_edit.is_none_or(|edit| edit.replica_id == self.replica_id()) {
+                    cx.emit(Event::SnippetEdit(
+                        *buffer_id,
+                        *transaction_id,
+                        edits.clone(),
+                    ))
                 }
             }
             LspStoreEvent::WorkspaceEditApplied(transaction) => {

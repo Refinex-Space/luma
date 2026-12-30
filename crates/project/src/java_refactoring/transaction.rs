@@ -111,7 +111,7 @@ impl JavaPreview {
         let paths = self.paths(project, cx)?;
         project
             .buffer_store()
-            .update(cx, |store, _| store.reserve_java_paths(paths))?;
+            .update(cx, |store, _| store.reserve_edit_paths(paths))?;
         project.java_refactoring.busy = true;
         for document in self.documents.values() {
             document.buffer.update(cx, |buffer, cx| {
@@ -299,14 +299,10 @@ impl JavaPreview {
                         }
                     }
                 });
+                let saved = mtime.map(|_| buffer.read(cx).version());
                 project.buffer_store().update(cx, |store, cx| {
-                    store.finish_java_file(buffer.clone(), file, cx)
+                    store.finish_edit_file(buffer, file, saved, cx)
                 });
-                if mtime.is_some() {
-                    buffer.update(cx, |buffer, cx| {
-                        buffer.did_save(buffer.version(), mtime, cx)
-                    });
-                }
             }
             project.java_refactoring.generation += 1;
             project.java_refactoring.last = (!self.undo).then(|| {
@@ -362,9 +358,9 @@ impl JavaPreview {
             }
         };
         project.update(cx, |project, cx| {
-            project.buffer_store().update(cx, |store, cx| {
-                store.release_java_paths(&self.root.tree, cx)
-            });
+            project
+                .buffer_store()
+                .update(cx, |store, cx| store.release_edit_paths(cx));
             for document in self.documents.values() {
                 document.buffer.update(cx, |buffer, cx| {
                     if buffer.capability() == Capability::ReadOnly {

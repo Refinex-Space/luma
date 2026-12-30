@@ -3,6 +3,7 @@ pub use directory::CheckedDirectories;
 mod jvm;
 mod packages;
 mod write;
+pub(crate) use write::read_only as entry_is_read_only;
 
 use crate::{
     Entry, Project, ProjectEntryId, ProjectPath, WorktreeId, WorktreeSettings,

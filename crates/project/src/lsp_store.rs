@@ -31,6 +31,7 @@ mod semantic_tokens;
 #[cfg(test)]
 mod value_trace_registration;
 pub mod vue_language_server_ext;
+mod workspace_edit;
 
 use self::code_lens::CodeLensData;
 use self::document_colors::DocumentColorData;
@@ -4031,8 +4032,16 @@ impl LocalLspStore {
         language_server: Arc<LanguageServer>,
         cx: &mut AsyncApp,
     ) -> Result<ProjectTransaction> {
-        let fs = this.read_with(cx, |this, _| this.as_local().unwrap().fs.clone());
-
+        // An untagged text edit can deserialize as a plain edit and lose
+        // its annotation ID. Never infer consent from that representation.
+        anyhow::ensure!(
+            !edit.change_annotations.as_ref().is_some_and(|annotations| {
+                annotations
+                    .values()
+                    .any(|annotation| annotation.needs_confirmation == Some(true))
+            }),
+            "Workspace edit requires preview and confirmation"
+        );
         let mut operations = Vec::new();
         if let Some(document_changes) = edit.document_changes {
             match document_changes {
@@ -4053,270 +4062,7 @@ impl LocalLspStore {
             }));
         }
 
-        let guard =
-            LspStore::check_generated_java_workspace_edit(&this, &operations, fs.as_ref(), cx)
-                .await?;
-        let mut project_transaction = ProjectTransaction::default();
-        for operation in operations {
-            // An earlier resource operation may have changed a link since preflight.
-            guard.check_operation(fs.as_ref(), &operation, cx).await?;
-            match operation {
-                lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Create(op)) => {
-                    let abs_path = op
-                        .uri
-                        .to_file_path()
-                        .map_err(|()| anyhow!("can't convert URI to path"))?;
-
-                    if let Some(parent_path) = abs_path.parent() {
-                        fs.create_dir(parent_path).await?;
-                        guard.check_path(fs.as_ref(), &abs_path, false, cx).await?;
-                    }
-                    if abs_path.ends_with("/") {
-                        fs.create_dir(&abs_path).await?;
-                    } else {
-                        fs.create_file(
-                            &abs_path,
-                            op.options
-                                .map(|options| fs::CreateOptions {
-                                    overwrite: options.overwrite.unwrap_or(false),
-                                    ignore_if_exists: options.ignore_if_exists.unwrap_or(false),
-                                })
-                                .unwrap_or_default(),
-                        )
-                        .await?;
-                    }
-                }
-
-                lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Rename(op)) => {
-                    let source_abs_path = op
-                        .old_uri
-                        .to_file_path()
-                        .map_err(|()| anyhow!("can't convert URI to path"))?;
-                    let target_abs_path = op
-                        .new_uri
-                        .to_file_path()
-                        .map_err(|()| anyhow!("can't convert URI to path"))?;
-
-                    // An LSP "rename symbol" can also rename the file, with the text edit
-                    // applied only to the in-memory buffer. Persist it before renaming, or
-                    // fs.rename moves the stale on-disk content and the files' contents swap.
-                    let dirty_buffer = this.update(cx, |this, cx| {
-                        let project_path = this
-                            .worktree_store()
-                            .read(cx)
-                            .project_path_for_absolute_path(&source_abs_path, cx)?;
-                        let buffer = this.buffer_store().read(cx).get_by_path(&project_path)?;
-                        buffer.read(cx).is_dirty().then_some(buffer)
-                    });
-                    if let Some(buffer) = dirty_buffer {
-                        this.update(cx, |this, cx| {
-                            this.buffer_store()
-                                .update(cx, |buffer_store, cx| buffer_store.save_buffer(buffer, cx))
-                        })
-                        .await?;
-                        let directory = guard
-                            .check_path(fs.as_ref(), &source_abs_path, false, cx)
-                            .await?;
-                        guard
-                            .check_path(fs.as_ref(), &target_abs_path, directory, cx)
-                            .await?;
-                    }
-
-                    let options = fs::RenameOptions {
-                        overwrite: op
-                            .options
-                            .as_ref()
-                            .and_then(|options| options.overwrite)
-                            .unwrap_or(false),
-                        ignore_if_exists: op
-                            .options
-                            .as_ref()
-                            .and_then(|options| options.ignore_if_exists)
-                            .unwrap_or(false),
-                        create_parents: true,
-                    };
-
-                    fs.rename(&source_abs_path, &target_abs_path, options)
-                        .await?;
-
-                    // Preserve the entry id across the rename so an open buffer follows it
-                    // to the new path, instead of being stranded at the old path when the
-                    // filesystem watcher reports the deletion before the creation. Only a
-                    // rename within one worktree can do this; anything else falls back to
-                    // the watcher.
-                    let refresh = this.update(cx, |this, cx| {
-                        let (source_worktree, source_rel_path) = this
-                            .worktree_store()
-                            .read(cx)
-                            .find_worktree(&source_abs_path, cx)?;
-                        let (target_worktree, target_rel_path) = this
-                            .worktree_store()
-                            .read(cx)
-                            .find_worktree(&target_abs_path, cx)?;
-                        if source_worktree != target_worktree {
-                            return None;
-                        }
-                        target_worktree.update(cx, |worktree, cx| {
-                            Some(worktree.as_local()?.refresh_entry(
-                                target_rel_path,
-                                Some(source_rel_path),
-                                cx,
-                            ))
-                        })
-                    });
-                    if let Some(refresh) = refresh {
-                        refresh.await?;
-                    }
-                }
-
-                lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Delete(op)) => {
-                    let abs_path = op
-                        .uri
-                        .to_file_path()
-                        .map_err(|()| anyhow!("can't convert URI to path"))?;
-                    let options = op
-                        .options
-                        .map(|options| fs::RemoveOptions {
-                            recursive: options.recursive.unwrap_or(false),
-                            ignore_if_not_exists: options.ignore_if_not_exists.unwrap_or(false),
-                        })
-                        .unwrap_or_default();
-                    if abs_path.ends_with("/") {
-                        fs.remove_dir(&abs_path, options).await?;
-                    } else {
-                        fs.remove_file(&abs_path, options).await?;
-                    }
-                }
-
-                lsp::DocumentChangeOperation::Edit(op) => {
-                    let buffer_to_edit = this
-                        .update(cx, |this, cx| {
-                            this.open_local_buffer_via_lsp(
-                                op.text_document.uri.clone(),
-                                language_server.server_id(),
-                                cx,
-                            )
-                        })
-                        .await?;
-
-                    guard.check(cx)?;
-                    this.read_with(cx, |store, cx| {
-                        store.check_generated_java_buffer(&buffer_to_edit, cx)
-                    })?;
-                    let edits = this
-                        .update(cx, |this, cx| {
-                            let path = buffer_to_edit.read(cx).project_path(cx);
-                            let active_entry = this.active_entry;
-                            let is_active_entry = path.is_some_and(|project_path| {
-                                this.worktree_store
-                                    .read(cx)
-                                    .entry_for_path(&project_path, cx)
-                                    .is_some_and(|entry| Some(entry.id) == active_entry)
-                            });
-                            let local = this.as_local_mut().unwrap();
-
-                            let (mut edits, mut snippet_edits) = (vec![], vec![]);
-                            for edit in op.edits {
-                                match edit {
-                                    Edit::Plain(edit) => {
-                                        if !edits.contains(&edit) {
-                                            edits.push(edit)
-                                        }
-                                    }
-                                    Edit::Annotated(edit) => {
-                                        if !edits.contains(&edit.text_edit) {
-                                            edits.push(edit.text_edit)
-                                        }
-                                    }
-                                    Edit::Snippet(edit) => {
-                                        let Ok(snippet) = Snippet::parse(&edit.snippet.value)
-                                        else {
-                                            continue;
-                                        };
-
-                                        if is_active_entry {
-                                            snippet_edits.push((edit.range, snippet));
-                                        } else {
-                                            // Since this buffer is not focused, apply a normal edit.
-                                            let new_edit = TextEdit {
-                                                range: edit.range,
-                                                new_text: snippet.text,
-                                            };
-                                            if !edits.contains(&new_edit) {
-                                                edits.push(new_edit);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if !snippet_edits.is_empty() {
-                                let buffer_id = buffer_to_edit.read(cx).remote_id();
-                                let version = if let Some(buffer_version) = op.text_document.version
-                                {
-                                    local
-                                        .buffer_snapshot_for_lsp_version(
-                                            &buffer_to_edit,
-                                            language_server.server_id(),
-                                            Some(buffer_version),
-                                            cx,
-                                        )
-                                        .ok()
-                                        .map(|snapshot| snapshot.version)
-                                } else {
-                                    Some(buffer_to_edit.read(cx).saved_version().clone())
-                                };
-
-                                let most_recent_edit =
-                                    version.and_then(|version| version.most_recent());
-                                // Check if the edit that triggered that edit has been made by this participant.
-
-                                if let Some(most_recent_edit) = most_recent_edit {
-                                    cx.emit(LspStoreEvent::SnippetEdit {
-                                        buffer_id,
-                                        edits: snippet_edits,
-                                        most_recent_edit,
-                                    });
-                                }
-                            }
-
-                            local.edits_from_lsp(
-                                &buffer_to_edit,
-                                edits,
-                                language_server.server_id(),
-                                op.text_document.version,
-                                cx,
-                            )
-                        })
-                        .await?;
-
-                    guard.check(cx)?;
-                    this.read_with(cx, |store, cx| {
-                        store.check_generated_java_buffer(&buffer_to_edit, cx)
-                    })?;
-                    let transaction = buffer_to_edit.update(cx, |buffer, cx| {
-                        buffer.finalize_last_transaction();
-                        buffer.start_transaction();
-                        for (range, text) in edits {
-                            buffer.edit([(range, text)], None, cx);
-                        }
-
-                        buffer.end_transaction(cx).and_then(|transaction_id| {
-                            if push_to_history {
-                                buffer.finalize_last_transaction();
-                                buffer.get_transaction(transaction_id).cloned()
-                            } else {
-                                buffer.forget_transaction(transaction_id)
-                            }
-                        })
-                    });
-                    if let Some(transaction) = transaction {
-                        project_transaction.0.insert(buffer_to_edit, transaction);
-                    }
-                }
-            }
-        }
-
-        Ok(project_transaction)
+        workspace_edit::apply(this, operations, push_to_history, language_server, cx).await
     }
 
     fn cursor_line_edits(
@@ -5451,8 +5197,9 @@ pub enum LspStoreEvent {
     },
     SnippetEdit {
         buffer_id: BufferId,
-        edits: Vec<(lsp::Range, Snippet)>,
-        most_recent_edit: clock::Lamport,
+        transaction_id: Option<text::TransactionId>,
+        edits: Vec<(Range<Anchor>, Snippet)>,
+        most_recent_edit: Option<clock::Lamport>,
     },
     WorkspaceEditApplied(ProjectTransaction),
 }
@@ -5842,6 +5589,12 @@ impl LspStore {
                 if let Some(local) = self.as_local_mut()
                     && let Some(old_file) = File::from_dyn(old_file.as_ref())
                 {
+                    if File::from_dyn(buffer.read(cx).file()).is_some_and(|file| {
+                        file.worktree == old_file.worktree && file.path == old_file.path
+                    }) {
+                        // Replacing the on-disk entry keeps the same LSP document.
+                        return;
+                    }
                     local.reset_buffer(buffer, old_file, cx);
 
                     if local.has_buffer_registration(buffer_id) {
@@ -11294,12 +11047,20 @@ impl LspStore {
                 Some((server.clone(), include_text))
             })
             .collect::<Vec<_>>();
+        let mut saved_text = None;
         for (server, include_text) in servers_to_notify {
-            let text = if include_text {
-                Some(buffer.read(cx).text())
-            } else {
-                None
-            };
+            let text = include_text.then(|| {
+                saved_text
+                    .get_or_insert_with(|| {
+                        let buffer = buffer.read(cx);
+                        if buffer.saved_version() == &buffer.version() {
+                            buffer.text()
+                        } else {
+                            buffer.rope_for_version(buffer.saved_version()).to_string()
+                        }
+                    })
+                    .clone()
+            });
             server
                 .notify::<lsp::notification::DidSaveTextDocument>(lsp::DidSaveTextDocumentParams {
                     text_document: text_document.clone(),

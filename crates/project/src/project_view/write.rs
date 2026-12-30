@@ -5,7 +5,7 @@ use settings::{Settings as _, SettingsLocation, SettingsStore};
 use std::path::{Path, PathBuf};
 use util::rel_path::RelPath;
 
-fn read_only(tree: WorktreeId, path: &RelPath, cx: &App) -> bool {
+pub(crate) fn read_only(tree: WorktreeId, path: &RelPath, cx: &App) -> bool {
     // The directory's parent governs the directory itself. A nested override
     // may replace an inherited file glob, but cannot unlock its enclosing folder.
     let Some(parent) = path.parent() else {
