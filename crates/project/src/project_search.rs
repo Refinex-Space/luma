@@ -697,7 +697,7 @@ impl Search {
                         .into_iter()
                         .map(|(path, _)| {
                             if text_only {
-                                this.open_for_text_search(path, cx)
+                                this.open_for_text(path, cx)
                             } else {
                                 this.open_buffer(path, cx)
                             }

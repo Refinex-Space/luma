@@ -1359,3 +1359,149 @@ async fn benchmark_workspace_edit_corpus(cx: &mut TestAppContext) {
         );
     }
 }
+
+#[gpui::test]
+async fn workspace_edit_hidden_buffers_parse_only_when_displayed(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx).await;
+    let path = fixture.project.read_with(cx, |project, cx| {
+        project
+            .find_project_path(&absolute("two.rs"), cx)
+            .expect("secondary source")
+    });
+    let response = fixture
+        .apply(vec![
+            edit("one.rs", 0, 1, "C"),
+            edit("two.rs", 0, 4, "fn renamed() {}"),
+        ])
+        .await;
+    assert!(response.applied, "{response:?}");
+    cx.run_until_parked();
+    let hidden = fixture.project.read_with(cx, |project, cx| {
+        project
+            .get_open_buffer(&path, cx)
+            .expect("changed document retained")
+    });
+    hidden.read_with(cx, |buffer, _| {
+        assert!(buffer.is_syntax_deferred());
+        assert_eq!(buffer.text(), "fn renamed() {}\n");
+        assert!(buffer.snapshot().syntax_layers().next().is_none());
+    });
+    assert!(
+        !fixture
+            .buffer
+            .read_with(cx, |buffer, _| buffer.is_syntax_deferred())
+    );
+    let visible = fixture
+        .project
+        .update(cx, |project, cx| project.open_buffer(path, cx))
+        .await
+        .expect("user opened file");
+    cx.run_until_parked();
+    assert_eq!(visible, hidden);
+    visible.update(cx, |buffer, cx| {
+        assert!(!buffer.is_syntax_deferred());
+        assert_eq!(
+            buffer
+                .snapshot()
+                .shared_declarations(Path::new("two.rs"))
+                .expect("current declarations")
+                .first()
+                .expect("function")
+                .name,
+            "renamed"
+        );
+        assert!(buffer.undo(cx).is_some());
+        assert_eq!(buffer.text(), "keep\n");
+    });
+}
+
+#[gpui::test]
+async fn workspace_edit_later_document_is_pinned_while_first_target_loads(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx).await;
+    let (paused, wait) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    fixture.fs.before_load_bytes(
+        absolute("two.rs"),
+        async move {
+            paused.send(()).expect("first disk read");
+            resume.await.expect("resume load");
+        }
+        .boxed(),
+    );
+    let future = fixture.apply(vec![
+        edit("two.rs", 0, 4, "first"),
+        edit("one.rs", 0, 1, "C"),
+    ]);
+    futures::pin_mut!(future);
+    let pending = match future::select(wait, future).await {
+        future::Either::Left((result, pending)) => {
+            result.expect("paused");
+            pending
+        }
+        future::Either::Right((receipt, _)) => panic!("expected a preflight read: {receipt:?}"),
+    };
+    fixture.buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..1, "user")], None, cx);
+        buffer.finalize_last_transaction();
+    });
+    release.send(()).expect("release");
+    let receipt = pending.await;
+    assert!(!receipt.applied);
+    fixture.buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.text(), "user base\n");
+        assert!(buffer.is_dirty() && !buffer.has_conflict());
+    });
+    assert_eq!(fixture.disk("one.rs").await, "A base\n");
+    assert_eq!(fixture.disk("two.rs").await, "keep\n");
+}
+
+#[gpui::test]
+async fn workspace_edit_ignored_resource_does_not_claim_a_conflicting_editor(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new(cx).await;
+    fixture.dirty(cx);
+    fixture.buffer.update(cx, |buffer, _| buffer.set_conflict());
+    let before = fixture.buffer.read_with(cx, |buffer, _| buffer.version());
+    let create_if_missing =
+        json!({"kind":"create","uri":uri_for("one.rs"),"options":{"ignoreIfExists":true}});
+    let mut rename_if_missing = rename("one.rs", "two.rs");
+    rename_if_missing["options"] = json!({"ignoreIfExists":true});
+    let selected = fixture
+        .project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(absolute("two.rs"), cx)
+        })
+        .await
+        .expect("existing destination");
+    let result = fixture
+        .apply(vec![
+            create_if_missing,
+            rename_if_missing,
+            edit("two.rs", 0, 4, "edited"),
+        ])
+        .await;
+    assert!(result.applied, "{result:?}");
+    assert_eq!(
+        selected.read_with(cx, |buffer, _| buffer.text()),
+        "edited\n"
+    );
+    fixture.buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.version(), before);
+        assert_eq!(buffer.text(), "B base\n");
+        assert!(buffer.has_conflict() && buffer.is_dirty());
+    });
+    let result = fixture
+        .apply(vec![
+            edit("two.rs", 0, 6, "changed"),
+            edit("one.rs", 0, 1, "bad"),
+        ])
+        .await;
+    assert!(!result.applied);
+    assert_eq!(
+        selected.read_with(cx, |buffer, _| buffer.text()),
+        "edited\n"
+    );
+    assert_eq!(fixture.disk("one.rs").await, "A base\n");
+    assert_eq!(fixture.disk("two.rs").await, "keep\n");
+}

@@ -19,6 +19,7 @@ use language::Buffer;
 use lsp::{DocumentChangeOperation as Operation, LanguageServer, ResourceOp, Uri};
 use postage::prelude::Stream as _;
 use settings::Settings as _;
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -183,6 +184,21 @@ impl DocumentFormat {
         }
     }
 
+    fn digest(self, text: &text::Rope) -> Result<[u8; 32]> {
+        if self.encoding == encoding_rs::UTF_8 && self.line_ending == text::LineEnding::Unix {
+            let mut digest = Sha256::new();
+            if self.has_bom {
+                digest.update(b"\xef\xbb\xbf");
+            }
+            for chunk in text.chunks() {
+                digest.update(chunk.as_bytes());
+            }
+            Ok(digest.finalize().into())
+        } else {
+            Ok(Sha256::digest(self.encode(text.to_string())?).into())
+        }
+    }
+
     fn encode(self, mut text: String) -> Result<Vec<u8>> {
         if self.line_ending == text::LineEnding::Windows {
             text = text.replace('\n', "\r\n");
@@ -243,7 +259,7 @@ impl WorkingDocument {
         let saved = document.saved_version().clone();
         let saved_mtime = document.saved_mtime();
         let format = DocumentFormat::capture(document);
-        let text = DocumentPlan::new(document.text());
+        let text = DocumentPlan::new(document.as_rope().clone());
         let save_at = source.is_none().then_some(0);
         Ok(Self {
             buffer,
@@ -315,6 +331,9 @@ struct Plan {
     fs: Arc<dyn Fs>,
     guard: JavaWriteGuard,
     targets: BTreeMap<PathBuf, Target>,
+    // A skipped resource (ignoreIfExists) does not claim its buffer.
+    // Preserve the initial refusal, but only report it for an actual edit.
+    inputs: HashMap<PathBuf, Result<WorkingDocument>>,
     documents: BTreeMap<PathBuf, WorkingDocument>,
     retired: Vec<WorkingDocument>,
     resources: Vec<Resource>,
@@ -367,6 +386,10 @@ impl Plan {
                 roots,
             ))
         })?;
+        let mut targets = BTreeMap::new();
+        // Keep generated-source diagnostics authoritative without delaying
+        // the initial snapshots until after the asynchronous alias checks.
+        let inputs = Self::pin_open_documents(&store, &operations, &mut targets, cx);
         let guard =
             LspStore::check_generated_java_workspace_edit(&store, &operations, fs.as_ref(), cx)
                 .await?;
@@ -389,7 +412,8 @@ impl Plan {
             fs,
             guard,
             journal,
-            targets: BTreeMap::new(),
+            targets,
+            inputs: inputs?,
             documents: BTreeMap::new(),
             retired: Vec::new(),
             resources: Vec::new(),
@@ -398,14 +422,29 @@ impl Plan {
             verify_disk: operations.len() > 1
                 || matches!(operations.first(), Some(Operation::Op(_))),
         };
-        for operation in operations {
+        let mut operations = operations.into_iter().peekable();
+        while let Some(operation) = operations.next() {
             match operation {
-                Operation::Edit(edit) => plan.edit(edit, cx).await?,
+                Operation::Edit(edit) => {
+                    // Only adjacent text operations may share the read phase.
+                    // Never resolve a URI across an intervening resource change.
+                    let mut batch = vec![(file_path(&edit.text_document.uri)?, edit)];
+                    while batch.len() < 8 && matches!(operations.peek(), Some(Operation::Edit(_))) {
+                        if let Some(Operation::Edit(edit)) = operations.next() {
+                            batch.push((file_path(&edit.text_document.uri)?, edit));
+                        }
+                    }
+                    plan.load_documents(&batch, cx).await?;
+                    for (path, edit) in batch {
+                        plan.edit(&path, edit, cx).await?;
+                    }
+                }
                 Operation::Op(ResourceOp::Create(create)) => plan.create(create, cx).await?,
                 Operation::Op(ResourceOp::Rename(rename)) => plan.rename(rename, cx).await?,
                 Operation::Op(ResourceOp::Delete(delete)) => plan.delete(delete, cx).await?,
             }
         }
+        plan.inputs.clear();
         let affected = plan
             .resources
             .iter()
@@ -430,6 +469,132 @@ impl Plan {
             );
         }
         Ok(plan)
+    }
+
+    fn pin_open_documents(
+        store: &Entity<LspStore>,
+        operations: &[Operation],
+        targets: &mut BTreeMap<PathBuf, Target>,
+        cx: &AsyncApp,
+    ) -> Result<HashMap<PathBuf, Result<WorkingDocument>>> {
+        // Pin all affected editors before the first await. A versionless edit
+        // for the last document still refers to the text before the request.
+        store.read_with(cx, |store, cx| {
+            let buffers = store.buffer_store.read(cx);
+            let mut inputs = HashMap::default();
+            let mut subtrees = HashSet::default();
+            let mut pin = |uri: &Uri, resource: bool| -> Result<()> {
+                let path = file_path(uri)?;
+                if targets.contains_key(&path) && !resource {
+                    return Ok(());
+                }
+                let target = Target::capture(
+                    &store.worktree_store,
+                    &store.buffer_store,
+                    &path,
+                    resource,
+                    cx,
+                )?;
+                let owner = &target.primary;
+                if let Some(buffer) = buffers.get_by_path(&owner.location) {
+                    let document = WorkingDocument::capture(buffer, Some(path.clone()), store, cx);
+                    inputs.insert(path.clone(), document);
+                }
+                if resource
+                    && owner
+                        .tree
+                        .read(cx)
+                        .entry_for_path(&owner.location.path)
+                        .is_none_or(|entry| entry.is_dir())
+                {
+                    subtrees.insert(path.clone());
+                }
+                targets.insert(path, target);
+                Ok(())
+            };
+            for operation in operations {
+                match operation {
+                    Operation::Edit(edit) => pin(&edit.text_document.uri, false)?,
+                    Operation::Op(ResourceOp::Create(create)) => pin(&create.uri, true)?,
+                    Operation::Op(ResourceOp::Delete(delete)) => pin(&delete.uri, true)?,
+                    Operation::Op(ResourceOp::Rename(rename)) => {
+                        pin(&rename.old_uri, true)?;
+                        pin(&rename.new_uri, true)?;
+                    }
+                }
+            }
+            if !subtrees.is_empty() {
+                for buffer in buffers.buffers() {
+                    let Some(file) = File::from_dyn(buffer.read(cx).file()) else {
+                        continue;
+                    };
+                    let path = file.worktree.read(cx).absolutize(&file.path);
+                    if !targets.contains_key(&path)
+                        && path
+                            .ancestors()
+                            .skip(1)
+                            .any(|ancestor| subtrees.contains(ancestor))
+                    {
+                        let document =
+                            WorkingDocument::capture(buffer, Some(path.clone()), store, cx);
+                        ensure!(
+                            inputs.insert(path, document).is_none(),
+                            "The same file is open through multiple project roots"
+                        );
+                    }
+                }
+            }
+            Ok(inputs)
+        })
+    }
+
+    async fn load_documents(
+        &mut self,
+        edits: &[(PathBuf, lsp::TextDocumentEdit)],
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let mut pending = BTreeMap::new();
+        for (path, _) in edits {
+            if self.documents.contains_key(path) {
+                continue;
+            }
+            let Origin::Existing(source) = self.origin(path) else {
+                continue;
+            };
+            if self.inputs.contains_key(&source) || pending.contains_key(&source) {
+                continue;
+            }
+            self.target(path, false, cx)?;
+            let owner = self.target(&source, false, cx)?.primary;
+            if !owner.tree.read_with(cx, |tree, _| {
+                tree.entry_for_path(&owner.location.path)
+                    .is_some_and(|entry| entry.is_file())
+            }) {
+                ensure!(
+                    self.fs.is_file(&source).await,
+                    "A text edit refers to a missing document"
+                );
+            }
+            let load = self.buffers.update(cx, |store, cx| {
+                store.open_for_text(owner.location.clone(), cx)
+            });
+            pending.insert(source, (owner.location, load));
+        }
+        for (source, (location, load)) in pending {
+            let buffer = load.await?;
+            let document = self.store.read_with(cx, |store, cx| {
+                let live = buffer.read(cx);
+                ensure!(
+                    !live.has_unsaved_edits()
+                        && live.file().is_some_and(|file| file.disk_state().exists()
+                            && ProjectPath::from_file(file.as_ref(), cx) == location),
+                    "Document changed while opening"
+                );
+                WorkingDocument::capture(buffer, Some(source.clone()), store, cx)
+            })?;
+            self.inputs.insert(source, Ok(document));
+        }
+        Ok(())
     }
 
     // Include closed children at every intermediate name. A later move can
@@ -601,39 +766,34 @@ impl Plan {
     ) -> Result<&mut WorkingDocument> {
         if !self.documents.contains_key(path) {
             self.target(path, false, cx)?;
-            let (source, buffer) = match self.origin(path) {
+            let document = match self.origin(path) {
                 Origin::Existing(source) => {
                     let original = self.target(&source, false, cx)?;
-                    if !self.fs.is_file(&source).await {
-                        let open = self.buffers.read_with(cx, |store, _| {
-                            store.get_by_path(&original.primary.location)
-                        });
-                        ensure!(open.is_some(), "A text edit refers to a missing document");
-                    }
-                    let buffer = self
-                        .buffers
-                        .update(cx, |store, cx| {
-                            store.open_buffer(original.primary.location.clone(), cx)
-                        })
-                        .await?;
-                    ensure!(
-                        buffer.read_with(cx, |buffer, cx| buffer
-                            .file()
-                            .is_some_and(|file| ProjectPath::from_file(file.as_ref(), cx)
-                                == original.primary.location)),
-                        "Document changed while opening"
-                    );
-                    (Some(source), buffer)
+                    let ready = self
+                        .inputs
+                        .remove(&source)
+                        .context("An affected document opened while the edit was pending")??;
+                    self.store.read_with(cx, |store, cx| {
+                        ready.validate(store, cx)?;
+                        let buffers = self.buffers.read(cx);
+                        ensure!(
+                            buffers.get_by_path(&original.primary.location).as_ref()
+                                == Some(&ready.buffer)
+                                && !buffers.reserved(&ready.buffer, cx),
+                            "A workspace document is being refactored or was moved"
+                        );
+                        Ok::<_, anyhow::Error>(())
+                    })?;
+                    ready
                 }
                 Origin::Created(Kind::File) if allow_new => {
                     let buffer = cx.update(BufferStore::new_edit_buffer);
-                    (None, buffer)
+                    self.store.read_with(cx, |store, cx| {
+                        WorkingDocument::capture(buffer, None, store, cx)
+                    })?
                 }
                 _ => bail!("A text edit refers to a deleted document or directory"),
             };
-            let document = self.store.read_with(cx, |store, cx| {
-                WorkingDocument::capture(buffer, source, store, cx)
-            })?;
             if self.verify_disk
                 && let Some(source) = &document.source
                 && self
@@ -649,18 +809,22 @@ impl Plan {
                     {
                         None
                     } else {
-                        Some(buffer.rope_for_version(&document.saved))
+                        Some(if buffer.has_unsaved_edits() {
+                            buffer.rope_for_version(&document.saved)
+                        } else {
+                            buffer.as_rope().clone()
+                        })
                     }
                 });
                 if let Some(saved) = saved {
                     let format = document.format;
-                    let bytes = cx
+                    let digest = cx
                         .background_spawn({
                             let saved = saved.clone();
-                            async move { format.encode(saved.to_string()) }
+                            async move { format.digest(&saved) }
                         })
                         .await?;
-                    if !self.journal.matches_original(source, &bytes) {
+                    if self.journal.original_digest(source) != Some(digest) {
                         // Buffers normalize CRLF and bare CR on load. A mixed
                         // file cannot round-trip through a single line ending.
                         // Still require its original mtime and byte digest.
@@ -697,11 +861,15 @@ impl Plan {
             .context("Missing workspace document")
     }
 
-    async fn edit(&mut self, edit: lsp::TextDocumentEdit, cx: &mut AsyncApp) -> Result<()> {
-        let path = file_path(&edit.text_document.uri)?;
+    async fn edit(
+        &mut self,
+        path: &Path,
+        edit: lsp::TextDocumentEdit,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
         let store = self.store.clone();
         let server_id = self.server.server_id();
-        let document = self.document(&path, true, cx).await?;
+        let document = self.document(path, true, cx).await?;
         if let Some(version) = edit.text_document.version {
             ensure!(
                 document.text.batches().is_empty() || version == 0 && document.source.is_none(),
@@ -718,7 +886,7 @@ impl Plan {
                 "Workspace edit targets a stale document version"
             );
         }
-        let mut text = std::mem::replace(&mut document.text, DocumentPlan::new(String::new()));
+        let mut text = std::mem::take(&mut document.text);
         document.text = cx
             .background_spawn(async move {
                 text.stage(edit.edits)?;
@@ -771,16 +939,7 @@ impl Plan {
                     .read_with(cx, |buffer, _| buffer.has_unsaved_edits()),
                 "Cannot replace an unsaved document"
             );
-            let end = document
-                .text
-                .text()
-                .split('\n')
-                .enumerate()
-                .last()
-                .map(|(row, line)| {
-                    lsp::Position::new(row as u32, line.encode_utf16().count() as u32)
-                })
-                .unwrap_or_default();
+            let end = language::point_to_lsp(document.text.text().max_point_utf16());
             document
                 .text
                 .stage(vec![lsp::Edit::Plain(lsp::TextEdit::new(
@@ -903,9 +1062,9 @@ impl Plan {
                 .any(|batch| !batch.is_empty());
             if initial_save || changes_since_save {
                 let format = document.format;
-                let text = document.text.text().to_owned();
+                let text = document.text.text().clone();
                 let bytes = cx
-                    .background_spawn(async move { format.encode(text) })
+                    .background_spawn(async move { format.encode(text.to_string()) })
                     .await?;
                 self.resources.push(Resource::Save { path: old, bytes });
                 document.save_at = Some(document.text.batches().len());

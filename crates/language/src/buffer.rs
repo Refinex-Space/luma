@@ -1497,8 +1497,8 @@ impl Buffer {
         self.set_language_(language, cfg!(any(test, feature = "test-support")), cx);
     }
 
-    /// Only newly loaded text-search results can opt out of building a tree.
-    /// A later search cannot put an already-open editor back into this state.
+    /// Only newly loaded text-only documents can opt out of building a tree.
+    /// A later search or edit must not put an open editor back into this state.
     pub fn with_deferred_syntax(mut self) -> Self {
         self.syntax_deferred = self.language.is_none() && self.reparse.is_none();
         self

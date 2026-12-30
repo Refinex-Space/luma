@@ -100,6 +100,13 @@ impl Journal {
         self.allowed = Box::new(allowed);
     }
 
+    pub(super) fn original_digest(&self, path: &Path) -> Option<[u8; 32]> {
+        match &self.originals.get(path)?.entry {
+            Entry::File { digest, .. } => Some(*digest),
+            Entry::Missing | Entry::Directory(_) => None,
+        }
+    }
+
     pub(super) fn matches_original(&self, path: &Path, expected: &[u8]) -> bool {
         self.originals
             .get(path)

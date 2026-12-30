@@ -1044,7 +1044,7 @@ impl BufferStore {
         self.load_buffer(project_path, false, cx)
     }
 
-    pub(crate) fn open_for_text_search(
+    pub(crate) fn open_for_text(
         &mut self,
         project_path: ProjectPath,
         cx: &mut Context<Self>,
@@ -1117,7 +1117,7 @@ impl BufferStore {
                 }
             })
         });
-        // A regular open can join a pending search load. Promote the *same*
+        // A regular open can join a pending text-only load. Promote the *same*
         // entity before returning it, regardless of which waiter ran first.
         if joined && !text_only {
             cx.spawn(async move |_, cx| {
@@ -1313,7 +1313,7 @@ impl BufferStore {
         }
     }
 
-    fn reserved(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
+    pub(crate) fn reserved(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
         !self.refactoring_paths.is_empty()
             && buffer.read(cx).file().is_some_and(|file| {
                 Self::path_reserved(

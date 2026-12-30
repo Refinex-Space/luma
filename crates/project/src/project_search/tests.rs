@@ -92,7 +92,7 @@ async fn text_search_open_and_regular_open_share_one_eager_document(cx: &mut Tes
                  search,
                  cx: &mut gpui::Context<crate::buffer_store::BufferStore>| {
                     if search {
-                        store.open_for_text_search(path.clone(), cx)
+                        store.open_for_text(path.clone(), cx)
                     } else {
                         store.open_buffer(path.clone(), cx)
                     }
@@ -129,7 +129,7 @@ async fn delayed_document_keeps_current_text_and_resumes_on_same_path(cx: &mut T
         )
     });
     let buffer = store
-        .update(cx, |store, cx| store.open_for_text_search(path.clone(), cx))
+        .update(cx, |store, cx| store.open_for_text(path.clone(), cx))
         .await
         .expect("search");
     cx.run_until_parked();
@@ -161,7 +161,7 @@ async fn delayed_document_keeps_current_text_and_resumes_on_same_path(cx: &mut T
         );
     });
     let reused = store
-        .update(cx, |store, cx| store.open_for_text_search(path, cx))
+        .update(cx, |store, cx| store.open_for_text(path, cx))
         .await
         .expect("search again");
     assert_eq!(reused, opened);

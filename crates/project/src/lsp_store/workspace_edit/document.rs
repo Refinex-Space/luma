@@ -1,4 +1,4 @@
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Result, ensure};
 use snippet::Snippet;
 use std::{ops::Range, sync::Arc};
 use text::{Bias, Edit, LineEnding, Rope};
@@ -8,14 +8,15 @@ mod tests;
 
 type BufferEdit = (Range<usize>, Arc<str>);
 
+#[derive(Default)]
 pub(super) struct DocumentPlan {
-    text: String,
+    text: Rope,
     batches: Vec<Vec<BufferEdit>>,
     snippets: Vec<(Range<usize>, Snippet)>,
 }
 
 impl DocumentPlan {
-    pub(super) fn new(text: String) -> Self {
+    pub(super) fn new(text: Rope) -> Self {
         Self {
             text,
             batches: Vec::new(),
@@ -23,7 +24,7 @@ impl DocumentPlan {
         }
     }
 
-    pub(super) fn text(&self) -> &str {
+    pub(super) fn text(&self) -> &Rope {
         &self.text
     }
 
@@ -42,22 +43,26 @@ impl DocumentPlan {
         }
 
         let edits = replacements(&self.text, edits)?;
-        let mut result = String::with_capacity(self.text.len());
+        // Reuse unmodified chunks and their UTF-16 summaries. Rebuilding
+        // each file for a one-token change also retains two full strings.
+        let mut result = Rope::new();
         let mut groups: Vec<Edit<usize>> = Vec::new();
         let mut snippets = Vec::new();
-        let mut cursor = 0;
+        let mut cursor = self.text.cursor(0);
         for (old, replacement) in edits {
-            let gap = self
-                .text
-                .get(cursor..old.start)
-                .context("Overlapping workspace edits")?;
-            result.push_str(gap);
+            ensure!(cursor.offset() <= old.start, "Overlapping workspace edits");
+            result.append(cursor.slice(old.start));
             let start = result.len();
-            result.push_str(&replacement.text);
+            result.push(&replacement.text);
             let new = start..result.len();
-            cursor = old.end;
+            cursor.seek_forward(old.end);
 
-            let unchanged = self.text.get(old.clone()) == Some(replacement.text.as_str());
+            let unchanged = old.len() == replacement.text.len()
+                && self
+                    .text
+                    .chunks_in_range(old.clone())
+                    .flat_map(str::bytes)
+                    .eq(replacement.text.bytes());
             if !replacement.tabstops.is_empty() {
                 snippets.push((new.clone(), replacement));
             }
@@ -68,7 +73,9 @@ impl DocumentPlan {
             // Servers can express a move as a large insert and a delete separated
             // by one untouched newline. Diff them together to preserve anchors.
             if let Some(previous) = groups.last_mut()
-                && matches!(self.text.get(previous.old.end..old.start), Some("" | "\n"))
+                && (previous.old.end == old.start
+                    || (old.start - previous.old.end == 1
+                        && self.text.chars_at(previous.old.end).next() == Some('\n')))
             {
                 previous.old.end = old.end;
                 previous.new.end = new.end;
@@ -76,27 +83,18 @@ impl DocumentPlan {
                 groups.push(Edit { old, new });
             }
         }
-        result.push_str(
-            self.text
-                .get(cursor..)
-                .context("Invalid workspace edit end")?,
-        );
+        result.append(cursor.suffix());
 
-        let mut batch = Vec::new();
+        let mut batch = Vec::with_capacity(groups.len());
         for Edit { old, new } in groups {
-            let before = self
-                .text
-                .get(old.clone())
-                .context("Invalid workspace edit range")?;
-            let after = result
-                .get(new)
-                .context("Invalid workspace replacement range")?;
+            let before = self.text.chunks_in_range(old.clone()).collect::<String>();
+            let after = result.chunks_in_range(new).collect::<String>();
             if before == after {
                 continue;
             }
             if before.contains('\n') {
                 batch.extend(
-                    language::text_diff(before, after)
+                    language::text_diff(&before, &after)
                         .into_iter()
                         .map(|(range, text)| {
                             (old.start + range.start..old.start + range.end, text)
@@ -143,8 +141,7 @@ impl DocumentPlan {
     }
 }
 
-fn replacements(text: &str, edits: Vec<lsp::Edit>) -> Result<Vec<(Range<usize>, Snippet)>> {
-    let rope = Rope::from(text);
+fn replacements(rope: &Rope, edits: Vec<lsp::Edit>) -> Result<Vec<(Range<usize>, Snippet)>> {
     let offset = |position: lsp::Position| -> Result<usize> {
         let point = language::point_from_lsp(position);
         ensure!(

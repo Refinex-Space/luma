@@ -42,7 +42,7 @@ fn check_replay(original: &str, plan: &DocumentPlan) {
         buffer.edit(batch.iter().cloned());
     }
     let text = buffer.text();
-    assert_eq!(text, plan.text());
+    assert_eq!(text, plan.text().to_string());
     for (range, snippet) in plan.snippets() {
         assert_eq!(text.get(range.clone()), Some(snippet.text.as_str()));
     }
@@ -64,7 +64,7 @@ fn workspace_edit_orders_inserts_and_deduplicates_only_replacements() -> Result<
             annotation_id: "rename".into(),
         }),
     ])?;
-    assert_eq!(plan.text(), "首🍵+\n中🙂+!\nz?");
+    assert_eq!(plan.text().to_string(), "首🍵+\n中🙂+!\nz?");
     let [(location, parsed)] = plan.snippets() else {
         anyhow::bail!("expected a single snippet");
     };
@@ -89,12 +89,12 @@ fn workspace_edit_rebases_snippets_across_batches_until_overwritten() -> Result<
         plain((0, 1), (0, 1), "中"),
         plain((0, 3), (0, 3), "+"),
     ])?;
-    assert_eq!(plan.text(), "é中🚀+!");
+    assert_eq!(plan.text().to_string(), "é中🚀+!");
     assert_eq!(plan.snippets().first().map(|entry| &entry.0), Some(&(5..9)));
     check_replay(original, &plan);
 
     plan.stage(vec![plain((0, 2), (0, 4), "z")])?;
-    assert_eq!(plan.text(), "é中z+!");
+    assert_eq!(plan.text().to_string(), "é中z+!");
     assert!(plan.snippets().is_empty());
     assert_eq!(plan.batches().len(), 3);
     check_replay(original, &plan);
@@ -114,7 +114,7 @@ fn workspace_edit_unchanged_replacements_keep_snippets_between_inserts() -> Resu
         plain((0, 1), (0, 1), "["),
         plain((0, 4), (0, 4), "]"),
     ])?;
-    assert_eq!(plan.text(), "x[abc]!");
+    assert_eq!(plan.text().to_string(), "x[abc]!");
     assert_eq!(plan.snippets().first().map(|entry| &entry.0), Some(&(2..5)));
     plan.stage(vec![snippet((0, 2), (0, 5), "${1|abc,xyz|}")])?;
     assert_eq!(
@@ -147,7 +147,7 @@ fn workspace_edit_rejects_invalid_batch_without_changing_previous_state() -> Res
             plan.stage(vec![plain((0, 0), (0, 1), "A"), invalid])
                 .is_err()
         );
-        assert_eq!(plan.text(), "a🚀b\n值");
+        assert_eq!(plan.text().to_string(), "a🚀b\n值");
         assert_eq!(plan.batches(), batches);
         assert_eq!(plan.snippets(), snippets);
     }
@@ -160,7 +160,7 @@ fn workspace_edit_rejects_invalid_batch_without_changing_previous_state() -> Res
     );
     plan.stage(vec![plain((0, 0), (1, 1), "")])?;
     assert!(plan.stage(vec![plain((0, 1), (0, 1), "stale")]).is_err());
-    assert_eq!(plan.text(), "");
+    assert_eq!(plan.text().to_string(), "");
     check_replay("a🚀b\n", &plan);
     Ok(())
 }
@@ -174,7 +174,7 @@ fn workspace_edit_multiline_diff_preserves_unchanged_lines_and_snippets() -> Res
     plan.stage(vec![plain((0, 0), (3, 0), "a\r\nkeep\r\nb\r\n")])?;
     assert!(plan.batches().iter().all(Vec::is_empty));
     plan.stage(vec![plain((0, 0), (3, 0), "start\r\nkeep\rend\n")])?;
-    assert_eq!(plan.text(), "start\nkeep\nend\n");
+    assert_eq!(plan.text().to_string(), "start\nkeep\nend\n");
     assert_eq!(plan.snippets().len(), 1);
     assert_eq!(
         plan.snippets().first().map(|entry| &entry.0),
@@ -197,7 +197,7 @@ fn workspace_edit_combines_rewrites_split_across_newlines_before_diffing() -> Re
         plain((0, 5), (0, 5), "\r\nkeep"),
         plain((1, 0), (3, 0), ""),
     ])?;
-    assert_eq!(plan.text(), "first\nkeep\n");
+    assert_eq!(plan.text().to_string(), "first\nkeep\n");
     assert_eq!(plan.batches(), &[vec![(6..13, "".into())]]);
     check_replay(original, &plan);
     Ok(())
@@ -205,9 +205,9 @@ fn workspace_edit_combines_rewrites_split_across_newlines_before_diffing() -> Re
 
 #[test]
 fn workspace_edit_coalesces_large_runs_of_inserts_at_an_empty_file() -> Result<()> {
-    let mut plan = DocumentPlan::new(String::new());
+    let mut plan = DocumentPlan::default();
     plan.stage(vec![plain((0, 0), (0, 0), "a"); 4096])?;
-    assert_eq!(plan.text(), "a".repeat(4096));
+    assert_eq!(plan.text().to_string(), "a".repeat(4096));
     assert!(plan.batches().first().is_some_and(|batch| batch.len() == 1));
     check_replay("", &plan);
     Ok(())
@@ -216,13 +216,13 @@ fn workspace_edit_coalesces_large_runs_of_inserts_at_an_empty_file() -> Result<(
 #[test]
 fn workspace_edit_resolves_unsorted_utf16_ranges_across_rope_chunks() -> Result<()> {
     let original = "a🚀e\u{301}中".repeat(512);
-    let mut plan = DocumentPlan::new(original.clone());
+    let mut plan = DocumentPlan::new(original.clone().into());
     let edits = (0..512)
         .rev()
         .map(|index| plain((0, index * 6 + 1), (0, index * 6 + 3), "β"))
         .collect();
     plan.stage(edits)?;
-    assert_eq!(plan.text(), original.replace('🚀', "β"));
+    assert_eq!(plan.text().to_string(), original.replace('🚀', "β"));
     check_replay(&original, &plan);
     Ok(())
 }
