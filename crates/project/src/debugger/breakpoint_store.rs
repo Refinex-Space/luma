@@ -675,19 +675,17 @@ impl BreakpointStore {
         session_id: Option<SessionId>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(session_id) = session_id {
-            if self
+        if let Some(session_id) = session_id
+            && !self
                 .active_stack_frame
-                .take_if(|active_stack_frame| active_stack_frame.session_id == session_id)
-                .is_some()
-            {
-                self.active_debug_line_pane_id = None;
-            }
-        } else {
-            self.active_stack_frame.take();
-            self.active_debug_line_pane_id = None;
+                .as_ref()
+                .is_some_and(|frame| frame.session_id == session_id)
+        {
+            return;
         }
 
+        self.active_stack_frame.take();
+        self.active_debug_line_pane_id = None;
         cx.emit(BreakpointStoreEvent::ClearDebugLines);
         cx.notify();
     }

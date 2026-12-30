@@ -171,10 +171,34 @@ pub struct BootLogUpdate(pub BootKey);
 
 impl gpui::EventEmitter<BootLogUpdate> for SpringDashboard {}
 
+#[derive(Default)]
+struct ServiceAccess {
+    writes: std::sync::Arc<()>,
+    // A stopped or superseded session can still have an open console tab.
+    consoles: Vec<WeakEntity<Session>>,
+}
+
+impl ServiceAccess {
+    fn track(&mut self, session: &Entity<Session>) {
+        self.consoles.retain(|session| session.upgrade().is_some());
+        self.consoles.push(session.downgrade());
+    }
+
+    fn revoke(&mut self, cx: &mut App) {
+        for session in self.consoles.drain(..) {
+            cx.defer(move |cx| {
+                if let Some(session) = session.upgrade() {
+                    session.update(cx, Session::revoke_workspace_access);
+                }
+            });
+        }
+    }
+}
+
 pub struct SpringDashboard {
     project: WeakEntity<Project>,
     roots: BTreeMap<WorktreeId, ServiceRoot>,
-    write_access: BTreeMap<WorktreeId, std::sync::Arc<()>>,
+    access: BTreeMap<WorktreeId, ServiceAccess>,
     saved: BTreeMap<WorktreeId, config::Settings>,
     warnings: Vec<String>,
     jdks: java_runtime::JdkInventory,
@@ -251,7 +275,13 @@ impl SpringDashboard {
             })
             .detach();
         }
-        cx.on_release(|this, _| this.cancel_all()).detach();
+        cx.on_release(|this, cx| {
+            this.cancel_all();
+            for access in this.access.values_mut() {
+                access.revoke(cx);
+            }
+        })
+        .detach();
         cx.on_app_quit(|this, cx| {
             this.cancel_all();
             let jobs = this
@@ -283,7 +313,7 @@ impl SpringDashboard {
         Self {
             project: project.downgrade(),
             roots: Default::default(),
-            write_access: Default::default(),
+            access: Default::default(),
             saved: Default::default(),
             warnings: Vec::new(),
             jdks: java_runtime::JdkInventory::default(),
@@ -353,10 +383,16 @@ impl SpringDashboard {
         let roots = self.roots.clone();
         // A re-grant at the same path must not revive an earlier write that
         // was waiting behind another window or flushing a temporary file.
-        self.write_access
-            .retain(|tree, _| roots.contains_key(tree) && previous.get(tree) == roots.get(tree));
+        self.access.retain(|tree, access| {
+            if roots.contains_key(tree) && previous.get(tree) == roots.get(tree) {
+                true
+            } else {
+                access.revoke(cx);
+                false
+            }
+        });
         for tree in roots.keys() {
-            self.write_access.entry(*tree).or_default();
+            self.access.entry(*tree).or_default();
         }
         self.runs.retain(|key, run| {
             if roots.get(&key.tree) == Some(&run.target.owner) {
@@ -663,9 +699,9 @@ impl SpringDashboard {
             return Task::ready(Err(anyhow::anyhow!(changed)));
         };
         let Some(grant) = self
-            .write_access
+            .access
             .get(&key.tree)
-            .map(std::sync::Arc::downgrade)
+            .map(|access| std::sync::Arc::downgrade(&access.writes))
         else {
             return Task::ready(Err(anyhow::anyhow!(changed)));
         };
@@ -1033,6 +1069,10 @@ impl SpringDashboard {
         let generation = self.generation;
         let (cancel, stop) = async_channel::bounded(1);
         let (complete, reaped) = async_channel::bounded(1);
+        let access = self
+            .access
+            .get_mut(&key.tree)
+            .context("Spring Boot project closed")?;
         let session = debug.then(|| {
             let store = owner.read(cx).dap_store();
             let session = store.update(cx, |store, cx| {
@@ -1045,6 +1085,7 @@ impl SpringDashboard {
                     cx,
                 )
             });
+            access.track(&session);
             let cancel = cancel.clone();
             cx.subscribe(&session, move |_, _, event: &SessionStateEvent, _| {
                 if matches!(event, SessionStateEvent::Shutdown(_)) {
@@ -1452,16 +1493,35 @@ impl Request {
                         // or refresh the main toolbar on every console write.
                         let mut state_changed = false;
                         let mut new_output = false;
+                        let mut debug_output = Vec::new();
                         for update in std::iter::once(first)
                             .chain(std::iter::from_fn(|| messages.try_recv().ok()))
                             .take(128)
                         {
-                            if matches!(&update, process::Update::Line(_)) {
+                            if let process::Update::Line(line) = &update {
                                 new_output = true;
+                                // The process reader has already redacted this line.
+                                // Never mirror unfiltered bytes or another generation's log.
+                                if run.session.is_some() {
+                                    debug_output.push(format!("{line}\n"));
+                                }
                             } else {
                                 state_changed |= run.changes_display(&update);
                             }
                             run.update(update);
+                        }
+                        if state_changed
+                            && let Some(pid) = run.app.pid
+                            && let Some(session) = &run.session
+                        {
+                            session.update(cx, |session, cx| session.record_java_process(pid, cx));
+                        }
+                        if !debug_output.is_empty()
+                            && let Some(session) = &run.session
+                        {
+                            session.update(cx, |session, cx| {
+                                session.append_console_output(debug_output, cx)
+                            });
                         }
                         if state_changed {
                             cx.notify();

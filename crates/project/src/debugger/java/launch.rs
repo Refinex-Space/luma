@@ -496,6 +496,7 @@ impl BootRuntime {
             test: None,
             test_relation: None,
             child: None,
+            finishing_child: false,
             reaped: None,
             connection: Some(connection),
         };
@@ -521,6 +522,7 @@ pub(crate) struct JavaSession {
     test: Option<TestFork>,
     test_relation: Option<TestRelation>,
     child: Option<async_channel::Sender<()>>,
+    finishing_child: bool,
     reaped: Option<async_channel::Receiver<()>>,
     pub(super) connection: Option<JavaConnection>,
 }
@@ -598,6 +600,21 @@ impl JavaSession {
         }))
     }
 
+    /// JDT can disconnect while the JVM is still flushing stderr and shutdown
+    /// hooks. Only the owner of a direct child can wait for its real exit code.
+    pub(crate) fn finish_owned_process(&mut self) -> bool {
+        let Some(child) = &self.child else {
+            return false;
+        };
+        if !self.finishing_child {
+            self.finishing_child = true;
+            if child.try_send(()).is_err() {
+                log::debug!("The Java process has already finished");
+            }
+        }
+        true
+    }
+
     pub(crate) fn end(&mut self) -> Option<async_channel::Receiver<()>> {
         self.application = None;
         if let Some((dashboard, _)) = self.dashboard.as_mut() {
@@ -654,8 +671,9 @@ impl JavaSession {
         let (done, wait) = async_channel::bounded::<()>(1);
         self.reaped = Some(wait);
         let child = OwnedJvm(child);
+        let executor = cx.background_executor().clone();
         let status = cx.background_spawn(async move {
-            let result = reap(child, stop).await;
+            let result = reap(child, stop, executor).await;
             done.close();
             result
         });
@@ -663,12 +681,12 @@ impl JavaSession {
             let result = status.await;
             if let Some(session) = session.upgrade() {
                 session.update(cx, |session, cx| {
+                    if let Ok(Some(status)) = &result
+                        && let Some(code) = status.code()
+                    {
+                        session.record_process_exit(i64::from(code), cx);
+                    }
                     if !session.is_terminated() {
-                        if let Ok(Some(status)) = &result {
-                            console
-                                .unbounded_send(format!("Java exited ({status})\n"))
-                                .log_err();
-                        }
                         session
                             .end_session(SessionEndReason::AdapterTerminated, cx)
                             .detach();
@@ -705,17 +723,28 @@ impl Drop for OwnedJvm {
 async fn reap(
     mut owned: OwnedJvm,
     stop: async_channel::Receiver<()>,
+    executor: gpui::BackgroundExecutor,
 ) -> Result<Option<std::process::ExitStatus>> {
     let child = &mut owned.0;
-    let exit = futures::select_biased! {
-        exit=child.status().fuse()=>Some(exit?),
-        _=stop.recv().fuse()=>None,
+    let disconnected = futures::select_biased! {
+        exit = child.status().fuse() => return Ok(Some(exit?)),
+        message = stop.recv().fuse() => message.is_ok(),
     };
-    if exit.is_none() && child.try_status()?.is_none() {
-        child.kill()?;
-        child.status().await?;
+    if disconnected {
+        // An explicit Stop or owner release closes the channel, interrupting
+        // the grace period even if the adapter has already disconnected.
+        futures::select_biased! {
+            exit = child.status().fuse() => return Ok(Some(exit?)),
+            _ = stop.recv().fuse() => {},
+            _ = executor.timer(Duration::from_secs(2)).fuse() => {},
+        }
     }
-    Ok(exit)
+    if let Some(exit) = child.try_status()? {
+        return Ok(Some(exit));
+    }
+    child.kill()?;
+    child.status().await?;
+    Ok(None)
 }
 
 async fn send_output(
@@ -723,15 +752,36 @@ async fn send_output(
     console: UnboundedSender<String>,
 ) -> Result<()> {
     let mut chunk = [0u8; 8192];
+    let mut carried = 0;
     loop {
-        let n = pipe.read(&mut chunk).await?;
-        if n == 0
-            || console
-                .unbounded_send(String::from_utf8_lossy(&chunk[..n]).into_owned())
+        let read = pipe.read(&mut chunk[carried..]).await?;
+        let filled = carried + read;
+        if filled == 0 {
+            return Ok(());
+        }
+        // Pipe boundaries need not coincide with a UTF-8 scalar or a line.
+        // Keep only a potential partial suffix. A malformed byte elsewhere
+        // cannot prevent delivery or cause the rest of the stream to grow.
+        let bytes = &chunk[..filled];
+        let complete = bytes
+            .iter()
+            .rposition(|byte| byte & 0xc0 != 0x80)
+            .filter(|&start| {
+                read > 0
+                    && filled - start <= 3
+                    && std::str::from_utf8(&bytes[start..])
+                        .is_err_and(|error| error.error_len().is_none())
+            })
+            .unwrap_or(filled);
+        if complete > 0
+            && console
+                .unbounded_send(String::from_utf8_lossy(&bytes[..complete]).into_owned())
                 .is_err()
         {
             return Ok(());
         }
+        carried = filled - complete;
+        chunk.copy_within(complete..filled, 0);
     }
 }
 
@@ -844,6 +894,7 @@ pub(crate) async fn prepare(
         test,
         test_relation,
         child: None,
+        finishing_child: false,
         reaped: None,
         connection: Some(connection),
     })
@@ -912,6 +963,19 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn java_console_output_preserves_utf8_across_pipe_boundaries() -> Result<()> {
+        use futures::StreamExt as _;
+        smol::block_on(async {
+            let expected = format!("{}界\n\n结果  \n", "x".repeat(8191));
+            let (sender, receiver) = futures::channel::mpsc::unbounded();
+            send_output(futures::io::Cursor::new(expected.as_bytes()), sender).await?;
+            let actual = receiver.collect::<Vec<_>>().await.concat();
+            ensure!(actual == expected, "UTF-8 was split at the read boundary");
+            Ok(())
+        })
+    }
 
     #[test]
     fn spring_boot_builder_debug_prefers_the_selected_production_source_before_build() -> Result<()>

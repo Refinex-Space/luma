@@ -282,6 +282,167 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn debugger_java_process_exit_comes_from_the_child_not_jdi(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let store = project.read_with(cx, |project, _| project.dap_store());
+        let session = store.update(cx, |store, cx| {
+            store.new_session(
+                None,
+                dap::JAVA_JDT.into(),
+                Default::default(),
+                None,
+                Default::default(),
+                cx,
+            )
+        });
+        let vm_death = || {
+            Box::new(dap::messages::Events::Exited(dap::ExitedEvent {
+                exit_code: 0,
+            }))
+        };
+        session.update(cx, |session, cx| {
+            session.record_java_process(123, cx);
+            session.handle_dap_event(vm_death(), cx);
+            assert_eq!(
+                session.process_exit_code(),
+                None,
+                "JDI VMDeathEvent cannot supply the JVM exit code"
+            );
+            assert_eq!(
+                session.thread_status(crate::debugger::session::ThreadId(1)),
+                crate::debugger::session::ThreadStatus::Exited
+            );
+            session.record_process_exit(1, cx);
+            session.handle_dap_event(vm_death(), cx);
+            assert_eq!(session.process_exit_code(), Some(1));
+            assert_eq!(session.process_id(), Some(123));
+        });
+        session.update(cx, |session, cx| session.shutdown(cx)).await;
+    }
+
+    #[gpui::test]
+    async fn debugger_late_continue_cannot_clear_a_new_exception(cx: &mut TestAppContext) {
+        use crate::debugger::session::{ThreadId, ThreadStatus};
+        use dap::{StoppedEventReason, messages::Events};
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            trusted_worktrees::init(Default::default(), cx);
+            DapRegistry::global(cx).add_adapter(Arc::new(FakeAdapter::new()));
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/app"), json!({"main.rs":""})).await;
+        let project = Project::test_with_worktree_trust(fs, [path!("/app").as_ref()], cx).await;
+        let (store, root, roots) = project.read_with(cx, |project, cx| {
+            let root = project.visible_worktrees(cx).next().expect("root");
+            let roots = project.worktree_store();
+            (project.dap_store(), root, roots)
+        });
+        cx.update(|cx| {
+            let tree = root.read(cx).id();
+            TrustedWorktrees::try_get_global(cx)
+                .expect("trust")
+                .update(cx, |trust, cx| {
+                    trust.trust(
+                        &roots,
+                        [PathTrust::Worktree(tree)].into_iter().collect(),
+                        cx,
+                    );
+                });
+        });
+        let _adapter = intercept_debug_sessions(cx, |client| {
+            client.on_request::<dap::requests::Continue, _>(|_, _| {
+                Ok(dap::ContinueResponse {
+                    all_threads_continued: Some(true),
+                })
+            });
+            client.on_request::<dap::requests::Next, _>(|_, _| Ok(()));
+        });
+        let definition = DebugTaskDefinition {
+            label: "Late response".into(),
+            adapter: FakeAdapter::ADAPTER_NAME.into(),
+            config: json!({"request": "launch"}),
+            tcp_connection: None,
+        };
+        let session = store.update(cx, |store, cx| {
+            store.new_session(
+                Some(definition.label.clone()),
+                definition.adapter.clone(),
+                Default::default(),
+                None,
+                Default::default(),
+                cx,
+            )
+        });
+        store
+            .update(cx, |store, cx| {
+                store.boot_session(session.clone(), definition, root, cx)
+            })
+            .await
+            .expect("handshake");
+        let file = Path::new(path!("/app/main.rs"));
+        let buffer = project
+            .update(cx, |project, cx| project.open_local_buffer(file, cx))
+            .await
+            .expect("debug source");
+        let position = buffer.read_with(cx, |buffer, _| buffer.anchor_after(0));
+        let thread = ThreadId(1);
+        let stop = |reason: &str| {
+            Box::new(Events::Stopped(
+                serde_json::from_value(json!({
+                    "reason":reason, "threadId":thread.0, "allThreadsStopped":true
+                }))
+                .expect("pause"),
+            ))
+        };
+        session.update(cx, |session, cx| {
+            session.handle_dap_event(stop("breakpoint"), cx);
+            session.continue_program(thread, cx);
+            // Simulate a fast target. Its exception is delivered on the foreground
+            // thread while the response task is still queued.
+            session.handle_dap_event(stop("exception"), cx);
+        });
+        cx.run_until_parked();
+        session.read_with(cx, |session, _| {
+            assert_eq!(session.thread_status(thread), ThreadStatus::Stopped);
+            assert_eq!(session.pause_reason(), Some(&StoppedEventReason::Exception));
+        });
+        session.update(cx, |session, cx| {
+            session.step_over(thread, dap::SteppingGranularity::Line, cx);
+            session.handle_dap_event(stop("step"), cx);
+            session.breakpoint_store.update(cx, |store, cx| {
+                store.set_active_position(
+                    crate::debugger::breakpoint_store::ActiveStackFrame {
+                        session_id: session.session_id(),
+                        thread_id: thread,
+                        stack_frame_id: 55,
+                        path: file.into(),
+                        position,
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        session.read_with(cx, |session, cx| {
+            assert_eq!(session.thread_status(thread), ThreadStatus::Stopped);
+            assert_eq!(
+                session
+                    .breakpoint_store
+                    .read(cx)
+                    .active_position()
+                    .map(|frame| frame.stack_frame_id),
+                Some(55)
+            );
+        });
+        session.update(cx, |session, cx| session.shutdown(cx)).await;
+    }
+
+    #[gpui::test]
     async fn dap_handshake_launch_rejects_retrust(cx: &mut TestAppContext) {
         check_handshake("launch", Change::Retrust, cx).await;
     }

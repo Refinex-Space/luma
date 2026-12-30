@@ -26,6 +26,8 @@ rpc!(Stack, "stackTrace");
 rpc!(Evaluate, "evaluate");
 rpc!(Scopes, "scopes");
 
+mod journey;
+
 #[gpui::test]
 #[ignore = "requires the isolated T09, JDT LS, Java Debug Server and Spring Guides fixture"]
 async fn real_boot_session(cx: &mut TestAppContext) {
@@ -373,6 +375,7 @@ async fn tick(cx: &TestAppContext) {
 enum ExpectedStop<'a> {
     Boot,
     Test,
+    Journey,
     Probe {
         directory: &'a Path,
         version: &'static str,
@@ -473,7 +476,7 @@ async fn run_session(
 async fn validate_stop(
     session: &Entity<Session>,
     expected: ExpectedStop<'_>,
-    thread: async_channel::Receiver<ThreadId>,
+    stops: async_channel::Receiver<ThreadId>,
     cx: &mut TestAppContext,
 ) -> Result<()> {
     let deadline = Instant::now();
@@ -491,7 +494,7 @@ async fn validate_stop(
     let threads = client.request::<Threads>(json!({})).await?;
     // JDI labels may include the thread group and JVM state. Use the stopped
     // event's identity, just as the debugger's threads view does.
-    let id = thread.try_recv().context("Stopped Java thread ID")?;
+    let id = stops.try_recv().context("Stopped Java thread ID")?;
     let thread = threads["threads"]
         .as_array()
         .context("threads")?
@@ -505,6 +508,7 @@ async fn validate_stop(
     let (method, line, version) = match expected {
         ExpectedStop::Test => ("MyServiceTest.contextLoads", 19, "17"),
         ExpectedStop::Boot => ("DemoApplication.main", 25, "17"),
+        ExpectedStop::Journey => ("DebugJourney.main", 24, "17"),
         ExpectedStop::Probe { directory, version } => {
             let path = frame["source"]["path"]
                 .as_str()
@@ -544,6 +548,7 @@ async fn validate_stop(
     );
     println!("Stopped at {method}:{line}, local scopes and JDK {version} evaluation passed");
     match expected {
+        ExpectedStop::Journey => journey::select_and_continue(session, id, &stops, cx).await?,
         ExpectedStop::Boot => {
             // Lose the transport while paused. No terminate event or explicit stop.
             client.kill();
@@ -564,6 +569,9 @@ async fn validate_stop(
             "DAP session did not end"
         );
         tick(cx).await;
+    }
+    if matches!(expected, ExpectedStop::Journey) {
+        journey::check_output(session, cx).await?;
     }
     if let ExpectedStop::Probe { directory, version } = expected {
         let module = directory

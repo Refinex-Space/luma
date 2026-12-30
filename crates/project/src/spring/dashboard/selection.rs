@@ -351,7 +351,7 @@ mod tests {
             let owner = dashboard.roots.get(&tree).context("access")?.clone();
             ensure!(dashboard.same_access(tree, &owner, cx));
             let lease = std::sync::Arc::downgrade(
-                dashboard.write_access.get(&tree).context("write scope")?,
+                &dashboard.access.get(&tree).context("write scope")?.writes,
             );
             anyhow::Ok((owner, lease))
         })?;

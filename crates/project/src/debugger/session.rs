@@ -68,7 +68,10 @@ use util::command::new_command;
 use util::{ResultExt, debug_panic, maybe};
 use worktree::Worktree;
 
-const MAX_TRACKED_OUTPUT_EVENTS: usize = 5000;
+pub const MAX_TRACKED_OUTPUT_EVENTS: usize = 5000;
+// Adapter events are not necessarily lines. A single event can contain
+// megabytes, so the event limit alone cannot bound a long-running session.
+pub const MAX_TRACKED_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const DEBUG_HISTORY_LIMIT: usize = 10;
 
 #[derive(Debug, Copy, Clone, Hash, PartialEq, PartialOrd, Ord, Eq)]
@@ -148,6 +151,7 @@ pub struct Watcher {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DataBreakpointState {
     pub dap: dap::DataBreakpoint,
+    pub verified: Option<bool>,
     pub is_enabled: bool,
     pub context: Arc<DataBreakpointContext>,
 }
@@ -624,37 +628,53 @@ impl SessionState {
 struct ThreadStates {
     global_state: Option<ThreadStatus>,
     known_thread_states: IndexMap<ThreadId, ThreadStatus>,
+    pending_resumes: HashMap<ThreadId, u64>,
 }
 
 impl ThreadStates {
     fn stop_all_threads(&mut self) {
         self.global_state = Some(ThreadStatus::Stopped);
         self.known_thread_states.clear();
+        self.pending_resumes.clear();
     }
 
     fn exit_all_threads(&mut self) {
         self.global_state = Some(ThreadStatus::Exited);
         self.known_thread_states.clear();
+        self.pending_resumes.clear();
     }
 
     fn continue_all_threads(&mut self) {
         self.global_state = Some(ThreadStatus::Running);
         self.known_thread_states.clear();
+        self.pending_resumes.clear();
     }
 
     fn stop_thread(&mut self, thread_id: ThreadId) {
+        self.pending_resumes.remove(&thread_id);
         self.known_thread_states
             .insert(thread_id, ThreadStatus::Stopped);
     }
 
     fn continue_thread(&mut self, thread_id: ThreadId) {
+        self.pending_resumes.remove(&thread_id);
         self.known_thread_states
             .insert(thread_id, ThreadStatus::Running);
     }
 
-    fn process_step(&mut self, thread_id: ThreadId) {
-        self.known_thread_states
-            .insert(thread_id, ThreadStatus::Stepping);
+    fn begin_resume(&mut self, thread_id: ThreadId, generation: u64, status: ThreadStatus) {
+        self.known_thread_states.insert(thread_id, status);
+        self.pending_resumes.insert(thread_id, generation);
+    }
+
+    // DAP may deliver a new stop before acknowledging continue or step. A
+    // thread event for a different thread must not retire this request.
+    fn finish_resume(&mut self, thread_id: ThreadId, generation: u64) -> bool {
+        if self.pending_resumes.get(&thread_id) != Some(&generation) {
+            return false;
+        }
+        self.pending_resumes.remove(&thread_id);
+        true
     }
 
     fn thread_status(&self, thread_id: ThreadId) -> ThreadStatus {
@@ -670,6 +690,7 @@ impl ThreadStates {
     }
 
     fn exit_thread(&mut self, thread_id: ThreadId) {
+        self.pending_resumes.remove(&thread_id);
         self.known_thread_states
             .insert(thread_id, ThreadStatus::Exited);
     }
@@ -687,6 +708,7 @@ impl ThreadStates {
 // TODO(debugger): Wrap dap types with reference counting so the UI doesn't have to clone them on refresh
 #[derive(Default)]
 pub struct SessionSnapshot {
+    pause_reason: Option<dap::StoppedEventReason>,
     threads: IndexMap<ThreadId, Thread>,
     thread_states: ThreadStates,
     variables: HashMap<VariableReference, Vec<dap::Variable>>,
@@ -747,13 +769,19 @@ pub struct Session {
     parent_session: Option<Entity<Session>>,
     output_token: OutputToken,
     output: VecDeque<dap::OutputEvent>,
+    output_bytes: usize,
+    console_history_limited: bool,
     watchers: HashMap<SharedString, Watcher>,
-    is_session_terminated: bool,
+    end_reason: Option<SessionEndReason>,
+    process_id: Option<u32>,
+    process_exit: Option<ProcessExit>,
     requests: TypeIdHashMap<HashMap<RequestSlot, Shared<Task<Option<()>>>>>,
     pub(crate) breakpoint_store: Entity<BreakpointStore>,
     ignore_breakpoints: bool,
     exception_breakpoints: BTreeMap<String, (ExceptionBreakpointsFilter, IsEnabled)>,
     data_breakpoints: BTreeMap<String, DataBreakpointState>,
+    data_breakpoint_update: Option<Task<()>>,
+    data_breakpoint_update_failed: bool,
     background_tasks: Vec<Task<()>>,
     restart_task: Option<Task<()>>,
     restart_store: WeakEntity<crate::worktree_store::WorktreeStore>,
@@ -843,6 +871,11 @@ pub enum SessionEvent {
     Modules,
     LoadedSources,
     Stopped(Option<ThreadId>),
+    StepInFailed {
+        thread: ThreadId,
+        frame: StackFrameId,
+        generation: u64,
+    },
     StackTrace,
     Variables,
     Watchers,
@@ -856,6 +889,12 @@ pub enum SessionEvent {
     DataBreakpointInfo,
     ConsoleOutput,
     HistoricSnapshotSelected,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcessExit {
+    Unknown,
+    Code(i64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -934,17 +973,23 @@ impl Session {
                 capabilities: Capabilities::default(),
                 watchers: HashMap::default(),
                 output_token: OutputToken(0),
-                output: VecDeque::with_capacity(MAX_TRACKED_OUTPUT_EVENTS),
+                output: VecDeque::new(),
+                output_bytes: 0,
+                console_history_limited: false,
                 requests: Default::default(),
                 background_tasks: Vec::default(),
                 restart_task: None,
                 restart_store,
                 restart_revoked: false,
                 restart_subscription: None,
-                is_session_terminated: false,
+                end_reason: None,
+                process_id: None,
+                process_exit: None,
                 ignore_breakpoints: false,
                 breakpoint_store,
                 data_breakpoints: Default::default(),
+                data_breakpoint_update: None,
+                data_breakpoint_update_failed: false,
                 exception_breakpoints: Default::default(),
                 label,
                 adapter,
@@ -996,9 +1041,7 @@ impl Session {
                     && *owner == store
                     && (paths.is_empty() || paths.contains(&PathTrust::Worktree(tree)))
                 {
-                    session.restart_revoked = true;
-                    session.restart_task = None;
-                    cx.notify();
+                    session.revoke_workspace_access(cx);
                 }
             }));
         }
@@ -1054,11 +1097,7 @@ impl Session {
                 }
             }
             if private && let Some(session) = this.upgrade() {
-                session
-                    .update(cx, |session, cx| {
-                        session.end_session(SessionEndReason::AdapterTerminated, cx)
-                    })
-                    .detach();
+                session.update(cx, Session::adapter_disconnected);
             }
         })];
         self.background_tasks = background_tasks;
@@ -1150,8 +1189,7 @@ impl Session {
                 handle.update(cx, |session, cx| {
                     anyhow::ensure!(!session.is_terminated(), "Debug session stopped");
                     if !valid || session.restart_revoked {
-                        session.restart_revoked = true;
-                        session.restart_task = None;
+                        session.revoke_workspace_access(cx);
                         session
                             .end_session(SessionEndReason::StartCancelled, cx)
                             .detach();
@@ -1261,34 +1299,133 @@ impl Session {
     }
 
     pub fn is_terminated(&self) -> bool {
-        self.is_session_terminated
+        self.end_reason.is_some()
+    }
+
+    pub fn end_reason(&self) -> Option<SessionEndReason> {
+        self.end_reason
+    }
+
+    /// The PID is display metadata. Stopping a process uses its owned
+    /// handle or the adapter session, never this potentially recycled ID.
+    pub fn process_id(&self) -> Option<u32> {
+        self.process_id
+    }
+
+    pub fn process_exited(&self) -> bool {
+        self.process_exit.is_some()
+    }
+
+    pub fn process_exit_code(&self) -> Option<i64> {
+        match self.process_exit? {
+            ProcessExit::Unknown => None,
+            ProcessExit::Code(code) => Some(code),
+        }
+    }
+
+    pub fn pause_reason(&self) -> Option<&dap::StoppedEventReason> {
+        let snapshot = self.session_state();
+        if !snapshot.thread_states.any_stopped_thread() {
+            return None;
+        }
+        snapshot.pause_reason.as_ref()
+    }
+
+    pub(crate) fn record_java_process(&mut self, pid: u32, cx: &mut Context<Self>) {
+        if !self.is_terminated() && self.process_id.is_none() && pid != 0 {
+            self.process_id = Some(pid);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn record_process_exit(&mut self, code: i64, cx: &mut Context<Self>) {
+        self.set_process_exit(ProcessExit::Code(code), cx);
+    }
+
+    fn set_process_exit(&mut self, exit: ProcessExit, cx: &mut Context<Self>) {
+        if matches!(self.process_exit, Some(ProcessExit::Code(_)))
+            || self.process_exit == Some(exit)
+        {
+            return;
+        }
+        if self.process_exit.is_none() {
+            self.active_snapshot.thread_states.exit_all_threads();
+            self.clear_active_debug_line(cx);
+            self.requests.clear();
+            self.data_breakpoint_update = None;
+            self.invalidate_step_selection(cx);
+        }
+        self.process_exit = Some(exit);
+        cx.notify();
     }
 
     pub fn console_output(&mut self, cx: &mut Context<Self>) -> mpsc::UnboundedSender<String> {
-        let (tx, mut rx) = mpsc::unbounded();
-
+        let (tx, rx) = mpsc::unbounded();
         cx.spawn(async move |this, cx| {
-            while let Some(output) = rx.next().await {
-                this.update(cx, |this, _| {
-                    let event = dap::OutputEvent {
-                        category: None,
-                        output,
-                        group: None,
-                        variables_reference: None,
-                        source: None,
-                        line: None,
-                        column: None,
-                        data: None,
-                        location_reference: None,
-                    };
-                    this.push_output(event);
-                })?;
+            let mut batches = rx.ready_chunks(128);
+            while let Some(batch) = batches.next().await {
+                let Some(session) = this.upgrade() else { break };
+                session.update(cx, |session, cx| session.append_console_output(batch, cx));
             }
-            anyhow::Ok(())
         })
         .detach();
-
         tx
+    }
+
+    pub(crate) fn append_console_output(
+        &mut self,
+        batch: impl IntoIterator<Item = String>,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.output_token;
+        for output in batch {
+            self.push_output(dap::OutputEvent {
+                category: None,
+                output,
+                group: None,
+                variables_reference: None,
+                source: None,
+                line: None,
+                column: None,
+                data: None,
+                location_reference: None,
+            });
+        }
+        if self.output_token != before {
+            cx.emit(SessionEvent::ConsoleOutput);
+        }
+    }
+
+    pub(crate) fn revoke_workspace_access(&mut self, cx: &mut Context<Self>) {
+        if self.restart_revoked {
+            return;
+        }
+        self.restart_revoked = true;
+        self.restart_task = None;
+        self.data_breakpoint_update = None;
+        self.data_breakpoints.clear();
+        self.data_breakpoint_update_failed = false;
+        cx.emit(SessionEvent::DataBreakpointInfo);
+        self.invalidate_step_selection(cx);
+        self.clear_console(cx);
+        self.clear_active_debug_line(cx);
+    }
+
+    pub fn clear_console(&mut self, cx: &mut Context<Self>) {
+        self.output.clear();
+        self.output_bytes = 0;
+        self.console_history_limited = false;
+        // Increment even when empty to invalidate in-flight ANSI parsing.
+        self.output_token.0 += 1;
+        cx.emit(SessionEvent::ConsoleOutput);
+    }
+
+    pub fn console_history_limited(&self) -> bool {
+        self.console_history_limited
+    }
+
+    pub fn output_start(&self) -> OutputToken {
+        OutputToken(self.output_token.0.saturating_sub(self.output.len()))
     }
 
     pub fn is_started(&self) -> bool {
@@ -1383,8 +1520,11 @@ impl Session {
                             cx,
                         )
                     });
-                    if let Err(error) = &result {
-                        console.unbounded_send(format!("{error}\n")).log_err();
+                    match &result {
+                        Ok(pid) => session.record_java_process(*pid, cx),
+                        Err(error) => {
+                            console.unbounded_send(format!("{error}\n")).log_err();
+                        }
                     }
                     session.respond_to_client(
                         request.seq,
@@ -1708,6 +1848,33 @@ impl Session {
         self.pause_generation
     }
 
+    /// Revalidate the entire frame after source loading. Historical frames can be
+    /// inspected even if their thread had resumed when the snapshot was saved.
+    pub fn frame_is_current(
+        &self,
+        thread: ThreadId,
+        generation: u64,
+        frame: &dap::StackFrame,
+    ) -> bool {
+        self.pause_generation == generation
+            && !self.restart_revoked
+            && !self.is_terminated()
+            && !self.process_exited()
+            && (self.selected_snapshot_index.is_some()
+                || self.thread_status(thread) == ThreadStatus::Stopped)
+            && frame.presentation_hint != Some(StackFramePresentationHint::Label)
+            && self
+                .session_state()
+                .threads
+                .get(&thread)
+                .is_some_and(|current| {
+                    current
+                        .stack_frames
+                        .iter()
+                        .any(|candidate| candidate.dap == *frame)
+                })
+    }
+
     pub fn select_historic_snapshot(&mut self, ix: Option<usize>, cx: &mut Context<Session>) {
         if self.selected_snapshot_index == ix
             || ix.is_some_and(|index| index >= self.snapshots.len())
@@ -1727,6 +1894,7 @@ impl Session {
 
     fn handle_stopped_event(&mut self, event: StoppedEvent, cx: &mut Context<Self>) {
         self.push_to_history();
+        self.active_snapshot.pause_reason = Some(event.reason.clone());
 
         self.state.stopped();
         // todo(debugger): Find a clean way to get around the clone
@@ -1784,12 +1952,11 @@ impl Session {
     pub(crate) fn handle_dap_event(&mut self, event: Box<Events>, cx: &mut Context<Self>) {
         if matches!(
             event.as_ref(),
-            Events::Stopped(_)
-                | Events::Continued(_)
-                | Events::Exited(_)
-                | Events::Thread(_)
-                | Events::Invalidated(_)
+            Events::Stopped(_) | Events::Continued(_) | Events::Thread(_) | Events::Invalidated(_)
         ) {
+            if self.process_exited() || self.is_terminated() {
+                return;
+            }
             self.invalidate_step_selection(cx);
         }
         match *event {
@@ -1808,22 +1975,28 @@ impl Session {
                         store.remove_active_position(Some(self.session_id()), cx)
                     });
                 } else {
-                    self.active_snapshot
-                        .thread_states
-                        .continue_thread(ThreadId(event.thread_id));
+                    let thread = ThreadId(event.thread_id);
+                    self.active_snapshot.thread_states.continue_thread(thread);
+                    self.clear_thread_position(thread, cx);
                 }
                 // todo(debugger): We should be able to get away with only invalidating generic if all threads were continued
                 self.invalidate_generic();
             }
-            Events::Exited(_event) => {
-                self.clear_active_debug_line(cx);
+            Events::Exited(event) => {
+                // JDT sends Exited(0) on JDI VMDeathEvent even for an uncaught
+                // exception. Only the owner of the JVM knows its actual exit code.
+                let exit = if self.adapter.as_ref() == dap::JAVA_JDT {
+                    ProcessExit::Unknown
+                } else {
+                    i64::try_from(event.exit_code).map_or(ProcessExit::Unknown, ProcessExit::Code)
+                };
+                self.set_process_exit(exit, cx);
             }
             Events::Terminated(_) => {
                 if let Some(java) = self.java_session.as_mut() {
                     java.test_ended();
                 }
-                self.end_session(SessionEndReason::AdapterTerminated, cx)
-                    .detach();
+                self.adapter_disconnected(cx);
             }
             Events::Thread(event) => {
                 let thread_id = ThreadId(event.thread_id);
@@ -1854,6 +2027,7 @@ impl Session {
                 }
 
                 self.push_output(event);
+                cx.emit(SessionEvent::ConsoleOutput);
                 cx.notify();
             }
             Events::Breakpoint(event) => self.breakpoint_store.update(cx, |store, _| {
@@ -1914,7 +2088,22 @@ impl Session {
                 cx.notify();
             }
             Events::Memory(_) => {}
-            Events::Process(_) => {}
+            Events::Process(event) => {
+                // A Java build launcher may be a Maven/Gradle parent.
+                // Only the native launcher or monitor can identify its JVM.
+                if self.java_session.is_none() && !self.is_terminated() {
+                    if self.process_exit.take().is_some() {
+                        self.active_snapshot = SessionSnapshot::default();
+                        self.invalidate_step_selection(cx);
+                    }
+                    self.process_id = event
+                        .system_process_id
+                        .filter(|_| event.is_local_process != Some(false))
+                        .and_then(|pid| u32::try_from(pid).ok())
+                        .filter(|pid| *pid != 0);
+                    cx.notify();
+                }
+            }
             Events::ProgressEnd(_) => {}
             Events::ProgressStart(_) => {}
             Events::ProgressUpdate(_) => {}
@@ -1954,7 +2143,8 @@ impl Session {
         if (!self.active_snapshot.thread_states.any_stopped_thread()
             && request.type_id() != TypeId::of::<ThreadsCommand>())
             || self.selected_snapshot_index.is_some()
-            || self.is_session_terminated
+            || self.end_reason.is_some()
+            || self.process_exited()
         {
             return;
         }
@@ -2064,10 +2254,28 @@ impl Session {
             });
     }
 
-    fn push_output(&mut self, event: OutputEvent) {
-        if self.output.len() == MAX_TRACKED_OUTPUT_EVENTS {
-            self.output.pop_front();
+    fn push_output(&mut self, mut event: OutputEvent) {
+        if self.restart_revoked {
+            return;
         }
+        if event.output.len() > MAX_TRACKED_OUTPUT_BYTES {
+            self.console_history_limited = true;
+            let mut start = event.output.len() - MAX_TRACKED_OUTPUT_BYTES;
+            while !event.output.is_char_boundary(start) {
+                start += 1;
+            }
+            event.output = event.output.split_off(start);
+        }
+        while self.output.len() >= MAX_TRACKED_OUTPUT_EVENTS
+            || self.output_bytes + event.output.len() > MAX_TRACKED_OUTPUT_BYTES
+        {
+            let Some(expired) = self.output.pop_front() else {
+                break;
+            };
+            self.console_history_limited = true;
+            self.output_bytes -= expired.output.len();
+        }
+        self.output_bytes += event.output.len();
         self.output.push_back(event);
         self.output_token.0 += 1;
     }
@@ -2084,6 +2292,9 @@ impl Session {
         self.fetch(
             dap_command::ThreadsCommand,
             |this, result, cx| {
+                if this.process_exited() || this.is_terminated() {
+                    return;
+                }
                 let Some(result) = result.log_err() else {
                     return;
                 };
@@ -2329,23 +2540,23 @@ impl Session {
         }
     }
 
-    pub fn toggle_data_breakpoint(&mut self, id: &str, cx: &mut Context<'_, Session>) {
-        if let Some(state) = self.data_breakpoints.get_mut(id) {
-            state.is_enabled = !state.is_enabled;
-            self.send_exception_breakpoints(cx);
-        }
+    pub fn data_breakpoint_update_failed(&self) -> bool {
+        self.data_breakpoint_update_failed
     }
 
-    fn send_data_breakpoints(&mut self, cx: &mut Context<Self>) {
-        if let Some(mode) = self.as_running() {
-            let breakpoints = self
-                .data_breakpoints
-                .values()
-                .filter_map(|state| state.is_enabled.then(|| state.dap.clone()))
-                .collect();
-            let command = SetDataBreakpointsCommand { breakpoints };
-            mode.request(command).detach_and_log_err(cx);
-        }
+    pub fn toggle_data_breakpoint(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.edit_data_breakpoints(cx, |points| {
+            if let Some(state) = points.get_mut(id) {
+                state.is_enabled = !state.is_enabled;
+                state.verified = None;
+            }
+        });
+    }
+
+    pub fn remove_data_breakpoint(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.edit_data_breakpoints(cx, |points| {
+            points.remove(id);
+        });
     }
 
     pub fn create_data_breakpoint(
@@ -2355,17 +2566,101 @@ impl Session {
         dap: dap::DataBreakpoint,
         cx: &mut Context<Self>,
     ) {
-        if self.data_breakpoints.remove(&data_id).is_none() {
-            self.data_breakpoints.insert(
-                data_id,
-                DataBreakpointState {
-                    dap,
-                    is_enabled: true,
-                    context,
-                },
-            );
+        if dap.data_id != data_id {
+            return;
         }
-        self.send_data_breakpoints(cx);
+        self.edit_data_breakpoints(cx, |points| {
+            if points.remove(&data_id).is_none() {
+                points.insert(
+                    data_id,
+                    DataBreakpointState {
+                        dap,
+                        is_enabled: true,
+                        verified: None,
+                        context,
+                    },
+                );
+            }
+        });
+    }
+
+    fn edit_data_breakpoints(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut BTreeMap<String, DataBreakpointState>),
+    ) {
+        if self.is_terminated()
+            || self.restart_revoked
+            || self.process_exited()
+            || !SetDataBreakpointsCommand::is_supported(&self.capabilities)
+            || !self.is_started()
+        {
+            return;
+        }
+        let previous = self.data_breakpoints.clone();
+        edit(&mut self.data_breakpoints);
+        if previous == self.data_breakpoints {
+            return;
+        }
+        self.data_breakpoint_update_failed = false;
+        if self.data_breakpoint_update.is_none() {
+            self.send_data_breakpoints(previous, cx);
+        }
+        cx.emit(SessionEvent::DataBreakpointInfo);
+        cx.notify();
+    }
+
+    fn send_data_breakpoints(
+        &mut self,
+        previous: BTreeMap<String, DataBreakpointState>,
+        cx: &mut Context<Self>,
+    ) {
+        // DAP replaces the entire set, including when disabling the last point.
+        // Serialize writes so a slow reply cannot overwrite a newer selection.
+        let mut requested = self.data_breakpoints.clone();
+        let breakpoints = requested
+            .values()
+            .filter(|point| point.is_enabled)
+            .map(|point| point.dap.clone())
+            .collect::<Vec<_>>();
+        let count = breakpoints.len();
+        let request = self
+            .state
+            .request_dap(SetDataBreakpointsCommand { breakpoints });
+        self.data_breakpoint_update = Some(cx.spawn(async move |this, cx| {
+            let response = request.await;
+            let Some(session) = this.upgrade() else {
+                return;
+            };
+            session.update(cx, |session, cx| {
+                session.data_breakpoint_update = None;
+                if session.is_terminated() || session.restart_revoked || session.process_exited() {
+                    return;
+                }
+                let changed = session.data_breakpoints != requested;
+                let (accepted, failed) = match response {
+                    Ok(results) if results.len() == count => {
+                        for (point, result) in requested
+                            .values_mut()
+                            .filter(|point| point.is_enabled)
+                            .zip(results)
+                        {
+                            point.verified = Some(result.verified);
+                        }
+                        (requested, false)
+                    }
+                    _ => (previous, true),
+                };
+                if changed {
+                    session.send_data_breakpoints(accepted, cx);
+                } else {
+                    session.data_breakpoints = accepted;
+                    session.data_breakpoint_update_failed = failed;
+                    cx.emit(SessionEvent::DataBreakpointInfo);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     pub fn loaded_sources(&mut self, cx: &mut Context<Self>) -> &[Source] {
@@ -2403,54 +2698,91 @@ impl Session {
         Some(())
     }
 
+    fn clear_thread_position(&self, thread: ThreadId, cx: &mut Context<Self>) {
+        if self
+            .breakpoint_store
+            .read(cx)
+            .active_position()
+            .is_some_and(|frame| frame.session_id == self.id && frame.thread_id == thread)
+        {
+            self.breakpoint_store.update(cx, |store, cx| {
+                store.remove_active_position(Some(self.id), cx)
+            });
+        }
+    }
+
+    fn begin_resume(
+        &mut self,
+        thread: ThreadId,
+        status: ThreadStatus,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.invalidate_step_selection(cx);
+        self.active_snapshot
+            .thread_states
+            .begin_resume(thread, self.pause_generation, status);
+        self.pause_generation
+    }
+
+    fn reject_resume(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
+        self.active_snapshot.thread_states.stop_thread(thread);
+        cx.emit(SessionEvent::StackTrace);
+        cx.notify();
+    }
+
     fn on_step_response<T: LocalDapCommand + PartialEq + Eq + Hash>(
         thread_id: ThreadId,
+        generation: u64,
     ) -> impl FnOnce(&mut Self, Result<T::Response>, &mut Context<Self>) -> Option<T::Response> + 'static
     {
-        move |this, response, cx| match response.log_err() {
-            Some(response) => {
-                this.breakpoint_store.update(cx, |store, cx| {
-                    store.remove_active_position(Some(this.session_id()), cx)
-                });
-                Some(response)
+        move |this, response, cx| {
+            let response = response.log_err();
+            if this
+                .active_snapshot
+                .thread_states
+                .finish_resume(thread_id, generation)
+            {
+                if response.is_some() {
+                    this.clear_thread_position(thread_id, cx);
+                } else {
+                    this.reject_resume(thread_id, cx);
+                }
             }
-            None => {
-                this.active_snapshot.thread_states.stop_thread(thread_id);
-                cx.notify();
-                None
-            }
+            response
         }
     }
 
     fn on_continue_response(
         thread_id: ThreadId,
+        generation: u64,
     ) -> impl FnOnce(
         &mut Self,
         Result<dap::ContinueResponse>,
         &mut Context<Self>,
     ) -> Option<dap::ContinueResponse>
     + 'static {
-        move |this, response, cx| match response.log_err() {
-            Some(response) => {
-                if response.all_threads_continued.unwrap_or(true) {
-                    this.active_snapshot.thread_states.continue_all_threads();
-                } else {
-                    this.active_snapshot
-                        .thread_states
-                        .continue_thread(thread_id);
-                }
-                this.breakpoint_store.update(cx, |store, cx| {
-                    store.remove_active_position(Some(this.session_id()), cx)
-                });
-                this.invalidate_generic();
-                cx.notify();
-                Some(response)
+        move |this, response, cx| {
+            let response = response.log_err();
+            if !this
+                .active_snapshot
+                .thread_states
+                .finish_resume(thread_id, generation)
+            {
+                return response;
             }
-            None => {
-                this.active_snapshot.thread_states.stop_thread(thread_id);
-                cx.notify();
-                None
+            let Some(response) = response else {
+                this.reject_resume(thread_id, cx);
+                return None;
+            };
+            if response.all_threads_continued.unwrap_or(true) {
+                this.active_snapshot.thread_states.continue_all_threads();
+                this.clear_active_debug_line(cx);
+            } else {
+                this.clear_thread_position(thread_id, cx);
             }
+            this.invalidate_generic();
+            cx.notify();
+            Some(response)
         }
     }
 
@@ -2549,6 +2881,22 @@ impl Session {
         }));
     }
 
+    fn adapter_disconnected(&mut self, cx: &mut Context<Self>) {
+        if self.is_terminated() {
+            return;
+        }
+        if self
+            .java_session
+            .as_mut()
+            .is_some_and(super::java::JavaSession::finish_owned_process)
+        {
+            self.set_process_exit(ProcessExit::Unknown, cx);
+            return;
+        }
+        self.end_session(SessionEndReason::AdapterTerminated, cx)
+            .detach();
+    }
+
     pub fn shutdown(&mut self, cx: &mut Context<Self>) -> Task<()> {
         self.end_session(SessionEndReason::StopRequested, cx)
     }
@@ -2558,12 +2906,13 @@ impl Session {
         reason: SessionEndReason,
         cx: &mut Context<Self>,
     ) -> Task<()> {
-        if self.is_session_terminated {
+        if self.end_reason.is_some() {
             return Task::ready(());
         }
 
         self.invalidate_step_selection(cx);
-        self.is_session_terminated = true;
+        self.end_reason = Some(reason);
+        self.data_breakpoint_update = None;
         self.active_snapshot.thread_states.exit_all_threads();
         cx.notify();
 
@@ -2674,10 +3023,7 @@ impl Session {
     ) {
         self.select_historic_snapshot(None, cx);
 
-        self.invalidate_step_selection(cx);
-        self.active_snapshot
-            .thread_states
-            .continue_thread(thread_id);
+        let generation = self.begin_resume(thread_id, ThreadStatus::Running, cx);
         self.request(
             ContinueCommand {
                 args: ContinueArguments {
@@ -2685,7 +3031,7 @@ impl Session {
                     single_thread,
                 },
             },
-            Self::on_continue_response(thread_id),
+            Self::on_continue_response(thread_id, generation),
             cx,
         )
         .detach();
@@ -2725,11 +3071,10 @@ impl Session {
             },
         };
 
-        self.invalidate_step_selection(cx);
-        self.active_snapshot.thread_states.process_step(thread_id);
+        let generation = self.begin_resume(thread_id, ThreadStatus::Stepping, cx);
         self.request(
             command,
-            Self::on_step_response::<NextCommand>(thread_id),
+            Self::on_step_response::<NextCommand>(thread_id, generation),
             cx,
         )
         .detach();
@@ -2740,24 +3085,34 @@ impl Session {
         cx.notify();
     }
 
+    fn step_in_frames(&self, thread: ThreadId) -> impl Iterator<Item = &dap::StackFrame> {
+        self.active_snapshot
+            .threads
+            .get(&thread)
+            .into_iter()
+            .flat_map(|thread| &thread.stack_frames)
+            .map(|frame| &frame.dap)
+            .filter(|frame| frame.presentation_hint != Some(StackFramePresentationHint::Label))
+    }
+
+    /// DAP queries targets by frame but steps the thread at its current instruction.
+    /// A caller selected for inspection cannot supply targets for the callee.
+    pub fn top_step_in_frame(&self, thread: ThreadId) -> Option<&dap::StackFrame> {
+        self.step_in_frames(thread).next()
+    }
+
     fn step_in_available(&self, thread: ThreadId, frame: StackFrameId, generation: u64) -> bool {
         generation == self.pause_generation
-            && !self.is_session_terminated
+            && self.end_reason.is_none()
+            && !self.restart_revoked
+            && !self.process_exited()
             && self.as_running().is_some()
             && self.selected_snapshot_index.is_none()
             && StepInTargetsCommand::is_supported(&self.capabilities)
             && self.thread_status(thread) == ThreadStatus::Stopped
             && self
-                .active_snapshot
-                .threads
-                .get(&thread)
-                .is_some_and(|thread| {
-                    thread.stack_frames.iter().any(|candidate| {
-                        candidate.dap.id == frame
-                            && candidate.dap.presentation_hint
-                                != Some(StackFramePresentationHint::Label)
-                    })
-                })
+                .top_step_in_frame(thread)
+                .is_some_and(|candidate| candidate.id == frame)
     }
 
     pub fn step_in_targets(
@@ -2798,7 +3153,12 @@ impl Session {
             return;
         }
         if let Some(target) = selection.targets.get(index) {
-            self.dispatch_step_in(selection.thread, Some(target.id), granularity, cx);
+            self.dispatch_step_in(
+                selection.thread,
+                Some((selection.frame, target.id)),
+                granularity,
+                cx,
+            );
         }
     }
 
@@ -2814,7 +3174,7 @@ impl Session {
     fn dispatch_step_in(
         &mut self,
         thread_id: ThreadId,
-        target_id: Option<u64>,
+        target: Option<(StackFrameId, u64)>,
         granularity: SteppingGranularity,
         cx: &mut Context<Self>,
     ) {
@@ -2828,7 +3188,7 @@ impl Session {
             .unwrap_or_default();
 
         let command = StepInCommand {
-            target_id,
+            target_id: target.map(|(_, id)| id),
             inner: StepCommand {
                 thread_id: thread_id.0,
                 granularity: supports_stepping_granularity.then(|| granularity),
@@ -2836,11 +3196,24 @@ impl Session {
             },
         };
 
-        self.invalidate_step_selection(cx);
-        self.active_snapshot.thread_states.process_step(thread_id);
+        let generation = self.begin_resume(thread_id, ThreadStatus::Stepping, cx);
+        let on_response = Self::on_step_response::<StepInCommand>(thread_id, generation);
         self.request(
             command,
-            Self::on_step_response::<StepInCommand>(thread_id),
+            move |this, response, cx| {
+                if let Some((frame, _)) = target
+                    && response.is_err()
+                    && !this.is_terminated()
+                    && this.pause_generation == generation
+                {
+                    cx.emit(SessionEvent::StepInFailed {
+                        thread: thread_id,
+                        frame,
+                        generation,
+                    });
+                }
+                on_response(this, response, cx)
+            },
             cx,
         )
         .detach();
@@ -2869,11 +3242,10 @@ impl Session {
             },
         };
 
-        self.invalidate_step_selection(cx);
-        self.active_snapshot.thread_states.process_step(thread_id);
+        let generation = self.begin_resume(thread_id, ThreadStatus::Stepping, cx);
         self.request(
             command,
-            Self::on_step_response::<StepOutCommand>(thread_id),
+            Self::on_step_response::<StepOutCommand>(thread_id, generation),
             cx,
         )
         .detach();
@@ -2902,12 +3274,11 @@ impl Session {
             },
         };
 
-        self.invalidate_step_selection(cx);
-        self.active_snapshot.thread_states.process_step(thread_id);
+        let generation = self.begin_resume(thread_id, ThreadStatus::Stepping, cx);
 
         self.request(
             command,
-            Self::on_step_response::<StepBackCommand>(thread_id),
+            Self::on_step_response::<StepBackCommand>(thread_id, generation),
             cx,
         )
         .detach();
@@ -3263,8 +3634,20 @@ impl Session {
         cx: &mut Context<Self>,
     ) -> Task<Option<dap::DataBreakpointInfoResponse>> {
         let command = DataBreakpointInfoCommand { context, mode };
-
-        self.request(command, |_, response, _| response.ok(), cx)
+        let generation = self.pause_generation;
+        self.request(
+            command,
+            move |session, response, _| {
+                if session.pause_generation != generation
+                    || session.restart_revoked
+                    || session.is_terminated()
+                {
+                    return None;
+                }
+                response.log_err()
+            },
+            cx,
+        )
     }
 
     pub fn set_variable_value(
@@ -3306,7 +3689,7 @@ impl Session {
         cx: &mut Context<Self>,
     ) -> Task<()> {
         let event = dap::OutputEvent {
-            category: None,
+            category: Some(OutputEventCategory::Console),
             output: format!("> {expression}"),
             group: None,
             variables_reference: None,
@@ -3317,6 +3700,7 @@ impl Session {
             location_reference: None,
         };
         self.push_output(event);
+        cx.emit(SessionEvent::ConsoleOutput);
         let request = self.state.request_dap(EvaluateCommand {
             expression,
             context,
@@ -3333,7 +3717,7 @@ impl Session {
                 match response {
                     Ok(response) => {
                         let event = dap::OutputEvent {
-                            category: None,
+                            category: Some(OutputEventCategory::Console),
                             output: format!("< {}", response.result),
                             group: None,
                             variables_reference: Some(response.variables_reference),
@@ -3347,7 +3731,7 @@ impl Session {
                     }
                     Err(e) => {
                         let event = dap::OutputEvent {
-                            category: None,
+                            category: Some(OutputEventCategory::Console),
                             output: format!("{}", e),
                             group: None,
                             variables_reference: None,
@@ -3360,6 +3744,7 @@ impl Session {
                         this.push_output(event);
                     }
                 };
+                cx.emit(SessionEvent::ConsoleOutput);
                 cx.notify();
             })
             .ok();

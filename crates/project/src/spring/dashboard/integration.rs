@@ -191,7 +191,9 @@ async fn check(cx: &mut TestAppContext) -> Result<()> {
         "Environment value persisted"
     );
     let result = if spec["tools"] == true {
-        launchers(&project, &dashboard, &key, &first, &second, &root, cx).await
+        launchers(&project, &dashboard, &key, &first, &second, &root, cx)
+            .await
+            .map(|()| None)
     } else {
         async {
             verify_application_projection(&project, &dashboard, &key, &folder, cx).await?;
@@ -205,6 +207,7 @@ async fn check(cx: &mut TestAppContext) -> Result<()> {
                 cx,
             )
             .await
+            .map(Some)
         }
         .await
     };
@@ -227,12 +230,16 @@ async fn check(cx: &mut TestAppContext) -> Result<()> {
         );
         tick(cx).await;
     }
-    if result.is_ok() {
-        dashboard.update(cx, |dashboard, cx| {
-            dashboard.start(&key, first.clone(), false, cx)
+    let nested = spec["actuator"] == true && spec["tools"] != true;
+    let running_debugger = if result.is_ok() {
+        let active = dashboard.update(cx, |dashboard, cx| {
+            dashboard.start(&key, first.clone(), nested, cx)
         })?;
         wait(&dashboard, &key, cx, live).await?;
-    }
+        active
+    } else {
+        None
+    };
     let before_revoke = dashboard.read_with(cx, |dashboard, _| {
         dashboard.runs.get(&key).map(|run| run.reaped.clone())
     });
@@ -242,6 +249,43 @@ async fn check(cx: &mut TestAppContext) -> Result<()> {
             TrustedWorktrees::try_get_global(cx).expect("trust"),
         )
     });
+    if let Some(active) = running_debugger {
+        ensure!(active.read_with(cx, |session, _| session.has_new_output(Default::default())));
+        let child = project
+            .update(cx, |project, cx| {
+                project.create_worktree(root.join("application/src"), true, cx)
+            })
+            .await?;
+        let child = child.read_with(cx, |tree, _| tree.id());
+        ensure!(child != tree);
+        trust.update(cx, |trusted, cx| {
+            trusted.restrict(
+                store.downgrade(),
+                [PathTrust::Worktree(child)].into_iter().collect(),
+                cx,
+            )
+        });
+        tick(cx).await;
+        ensure!(!dashboard.read_with(cx, |dashboard, _| dashboard.roots.contains_key(&tree)));
+        for session in std::iter::once(&active).chain(result.as_ref().ok().and_then(Option::as_ref))
+        {
+            session.update(cx, |session, cx| {
+                ensure!(
+                    session.output(Default::default()).0.next().is_none(),
+                    "Lost Spring root retained a debug console"
+                );
+                session.append_console_output(["late event".into()], cx);
+                ensure!(
+                    session.output(Default::default()).0.next().is_none(),
+                    "A late batch revived a revoked console"
+                );
+                anyhow::Ok(())
+            })?;
+        }
+        println!(
+            "Nested worktree restriction removed running and stopped Spring consoles and rejected late output"
+        );
+    }
     let pending = dashboard.update(cx, |dashboard, cx| dashboard.remove(&other, cx));
     trust.update(cx, |trust, cx| {
         trust.restrict(
@@ -284,7 +328,7 @@ async fn check(cx: &mut TestAppContext) -> Result<()> {
         shutdown.await.context("JDT did not shut down")?;
     }
     println!("Revoked trust, denied relaunch and closed the servers");
-    result
+    result.map(|_| ())
 }
 
 async fn verify_application_projection(
@@ -483,7 +527,7 @@ async fn exercise(
     second: &BootConfig,
     actuator: bool,
     cx: &mut TestAppContext,
-) -> Result<()> {
+) -> Result<Entity<Session>> {
     dashboard.update(cx, |dashboard, cx| {
         dashboard.start(key, first.clone(), false, cx)
     })?;
@@ -635,6 +679,7 @@ async fn exercise(
     .await?;
     ensure!(
         debug.read_with(cx, |session, _| session.adapter_client().is_some()
+            && session.process_id() == relaunched.pid
             && !session.is_terminated()),
         "Debugger disconnected"
     );
@@ -642,6 +687,36 @@ async fn exercise(
         relaunched.debug && relaunched.generation > blue.generation && relaunched.config == *first,
         "Debug configuration drift"
     );
+    let deadline = Instant::now();
+    loop {
+        let delivered = dashboard.read_with(cx, |dashboard, cx| {
+            let Some(line) = dashboard
+                .logs(key)
+                .iter()
+                .find(|line| line.contains("Started DemoApplication"))
+            else {
+                return false;
+            };
+            let console = debug
+                .read(cx)
+                .output(Default::default())
+                .0
+                .map(|event| event.output.as_str())
+                .collect::<String>();
+            console.lines().filter(|text| *text == line).count() == 1
+                && !console.contains("green-response")
+                && !console.contains("blue-response")
+        });
+        if delivered {
+            break;
+        }
+        ensure!(
+            deadline.elapsed() < Duration::from_secs(4),
+            "Spring Boot startup output missing from the active debug session"
+        );
+        tick(cx).await;
+    }
+    println!("Spring Boot application output reached its own debug session once");
     println!(
         "Recovered after nonzero exit, authenticated Java debug reused the run configuration and HTTP response"
     );
@@ -659,7 +734,14 @@ async fn exercise(
         );
     }
     println!("Debug stop and explicit stop released listeners");
-    Ok(())
+    ensure!(
+        debug.read_with(cx, |session, _| session
+            .output(Default::default())
+            .0
+            .any(|event| event.output.contains("Started DemoApplication"))),
+        "An ordinary stop lost console history"
+    );
+    Ok(debug)
 }
 
 async fn launchers(
