@@ -1348,33 +1348,54 @@ impl Session {
                     .await
             });
         }
-        let result = if !self.is_terminated() && request.command == RunInTerminal::COMMAND {
-            self.java_session
-                .as_mut()
-                .context("Java session is unavailable")
-                .and_then(|java| {
-                    java.launch(
-                        &request.arguments.unwrap_or_default(),
-                        console.clone(),
-                        cx.weak_entity(),
+        let application = self
+            .java_session
+            .as_ref()
+            .and_then(|java| java.application())
+            .cloned();
+        cx.spawn(async move |session, cx| {
+            let checked = async {
+                anyhow::ensure!(
+                    request.command == RunInTerminal::COMMAND,
+                    "Java debug adapter requested an unsupported reverse operation"
+                );
+                let application = application.context("Java attach cannot launch a process")?;
+                application.revalidate(cx).await?;
+                anyhow::Ok(application)
+            }
+            .await;
+            session
+                .update(cx, |session, cx| {
+                    let result = checked.and_then(|application| {
+                        anyhow::ensure!(
+                            !session.is_terminated(),
+                            "Java debug session ended during launch"
+                        );
+                        let java = session
+                            .java_session
+                            .as_mut()
+                            .context("Java session is unavailable")?;
+                        java.launch(
+                            &application,
+                            &request.arguments.unwrap_or_default(),
+                            console.clone(),
+                            cx.weak_entity(),
+                            cx,
+                        )
+                    });
+                    if let Err(error) = &result {
+                        console.unbounded_send(format!("{error}\n")).log_err();
+                    }
+                    session.respond_to_client(
+                        request.seq,
+                        result.is_ok(),
+                        request.command,
+                        result.ok().map(|pid| serde_json::json!({"processId":pid})),
                         cx,
                     )
-                })
-        } else {
-            Err(anyhow!(
-                "Java debug adapter requested an unsupported reverse operation"
-            ))
-        };
-        if let Err(error) = &result {
-            console.unbounded_send(format!("{error}\n")).log_err();
-        }
-        self.respond_to_client(
-            request.seq,
-            result.is_ok(),
-            request.command,
-            result.ok().map(|pid| serde_json::json!({"processId":pid})),
-            cx,
-        )
+                })?
+                .await
+        })
     }
 
     fn handle_start_debugging_request(

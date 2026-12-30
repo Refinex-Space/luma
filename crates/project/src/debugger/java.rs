@@ -1,4 +1,6 @@
+mod application_paths;
 mod catalog;
+mod configuration;
 mod launch;
 mod tests_run;
 pub mod tools;
@@ -10,11 +12,12 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 pub use catalog::{JavaCatalog, MainClass, TestClass, TestMethod};
+pub use configuration::ApplicationFile;
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Task, WeakEntity};
 pub(super) use launch::JavaSession;
 pub(crate) use launch::prepare;
-pub use launch::validate_scenario;
 pub(crate) use launch::{BootDebug, BootRuntime};
+pub use launch::{PreparedJavaApplication, is_application, validate_scenario};
 use lsp::{LanguageServer, LanguageServerId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -36,7 +39,109 @@ struct Binding {
     id: LanguageServerId,
     version: JavaSemanticVersion,
     jdks: settings::JdkSettingsContent,
+    trust: crate::trusted_worktrees::WorktreeTrustVersion,
     require_tools: bool,
+    configuration_revision: Option<(gpui::EntityId, u64)>,
+}
+
+fn configuration_revision(project: &Project, cx: &App) -> Option<(gpui::EntityId, u64)> {
+    let inventory = project.task_store().read(cx).task_inventory()?;
+    Some((
+        inventory.entity_id(),
+        inventory.read(cx).configuration_revision(),
+    ))
+}
+
+fn same_runtime_settings(
+    previous: &settings::JdkSettingsContent,
+    current: &settings::JdkSettingsContent,
+    root: &Path,
+) -> bool {
+    let Some(key) = root.to_str() else {
+        return false;
+    };
+    let original = previous
+        .projects
+        .as_ref()
+        .and_then(|projects| projects.get(key));
+    let selected = current
+        .projects
+        .as_ref()
+        .and_then(|projects| projects.get(key));
+    original == selected
+        && previous.hidden == current.hidden
+        && previous.homes == current.homes
+        && (selected.is_some_and(|config| config.sdk.is_some())
+            || previous.default == current.default)
+}
+
+pub fn run_jdk_selection(
+    snapshot: &JavaProjectSnapshot,
+    module: &JavaModule,
+    settings: &settings::JdkSettingsContent,
+    label: &str,
+) -> java_runtime::JdkSelection {
+    let mut selection = java_runtime::resolve_jdk(
+        settings,
+        &snapshot.root,
+        Some(&module.directory),
+        JdkRole::Run,
+        Some(label),
+    );
+    selection.home = selection
+        .home
+        .or_else(|| module.compiler.vm_location.clone())
+        .or_else(|| snapshot.default_sdk.clone());
+    let target = module.compiler.target.as_deref().and_then(|target| {
+        target
+            .strip_prefix("1.")
+            .unwrap_or(target)
+            .parse::<u32>()
+            .ok()
+    });
+    selection.language_level = target.max(selection.language_level);
+    selection
+}
+
+pub fn application_jdk<'a>(
+    inventory: &'a java_runtime::JdkInventory,
+    selection: &java_runtime::JdkSelection,
+    version: Option<u32>,
+) -> Result<&'a java_runtime::JdkInstallation> {
+    let configured = selection
+        .home
+        .as_deref()
+        .and_then(|home| inventory.installation(home));
+    let installation = if let Some(version) = version {
+        // A project file can request a Java release, never an executable path.
+        // Preserve a local per-configuration binding when several vendors match.
+        if let Some(installation) = configured.filter(|jdk| jdk.major == version) {
+            installation
+        } else {
+            let mut matches = inventory.installations.iter().filter(|jdk| {
+                jdk.major == version
+                    && java_runtime::compatibility_issue(
+                        jdk,
+                        JdkRole::Run,
+                        selection.language_level,
+                    )
+                    .is_none()
+            });
+            let installation = matches.next().context(i18n::t(
+                "No compatible JDK for this release. Check Project Structure.",
+            ))?;
+            ensure!(
+                matches.next().is_none(),
+                "{}",
+                i18n::t("Several JDKs match. Choose a run JDK in Project Structure.")
+            );
+            installation
+        }
+    } else {
+        configured.context(i18n::t("Select a project, module or run JDK"))?
+    };
+    java_runtime::check_compatibility(installation, JdkRole::Run, selection.language_level)?;
+    Ok(installation)
 }
 
 impl Binding {
@@ -69,6 +174,13 @@ impl Binding {
         let server = project
             .lsp_store()
             .update(cx, |store, cx| store.trusted_jdt(id, tree, cx))?;
+        let trust = crate::trusted_worktrees::TrustedWorktrees::try_get_global(cx)
+            .and_then(|trust| {
+                trust
+                    .read(cx)
+                    .worktree_trust_version(&project.worktree_store(), tree, cx)
+            })
+            .context("Trust the project before running a Java application")?;
         let binding = Self {
             project: cx.weak_entity(),
             snapshot,
@@ -77,7 +189,9 @@ impl Binding {
             id,
             version,
             jdks: java_runtime::jdk_settings(cx),
+            trust,
             require_tools,
+            configuration_revision: configuration_revision(project, cx),
         };
         binding.check(project, cx)?;
         Ok(binding)
@@ -96,7 +210,18 @@ impl Binding {
                 && state
                     .snapshot()
                     .is_some_and(|snapshot| snapshot.root == self.snapshot.root)
-                && self.jdks == java_runtime::jdk_settings(cx),
+                && same_runtime_settings(
+                    &self.jdks,
+                    &java_runtime::jdk_settings(cx),
+                    &self.snapshot.root
+                )
+                && crate::trusted_worktrees::TrustedWorktrees::try_get_global(cx).and_then(
+                    |trust| trust.read(cx).worktree_trust_version(
+                        &project.worktree_store(),
+                        self.tree,
+                        cx
+                    )
+                ) == Some(self.trust),
             "Java classpath or JDK changed. Refresh before running"
         );
         let server = project
@@ -193,39 +318,47 @@ impl Binding {
         serde_json::from_value(value).with_context(|| format!("Invalid response to {name}"))
     }
 
-    async fn runtime(&self, name: &str, label: &str, cx: &mut AsyncApp) -> Result<PathBuf> {
-        let module = self.module(name)?;
-        let selection = java_runtime::resolve_jdk(
-            &self.jdks,
-            &self.snapshot.root,
-            Some(&module.directory),
-            JdkRole::Run,
-            Some(label),
+    fn application_settings(&self) -> settings::JdkSettingsContent {
+        let mut settings = self.jdks.clone();
+        let snapshot = &self.snapshot;
+        let homes = settings.homes.get_or_insert_default();
+        homes.extend(
+            snapshot
+                .modules()
+                .filter_map(|module| module.compiler.vm_location.as_ref())
+                .chain(snapshot.default_sdk.as_ref())
+                .filter_map(|path| path.to_str().map(str::to_owned)),
         );
-        let home = selection
-            .home
-            .or_else(|| module.compiler.vm_location.clone())
-            .or_else(|| self.snapshot.default_sdk.clone())
-            .context("Select a project, module or run JDK")?;
-        let level = module
-            .compiler
-            .target
-            .as_deref()
-            .and_then(|target| {
-                target
-                    .strip_prefix("1.")
-                    .unwrap_or(target)
-                    .parse::<u32>()
-                    .ok()
-            })
-            .max(selection.language_level);
+        homes.sort_unstable();
+        homes.dedup();
+        settings
+    }
+
+    async fn runtime(
+        &self,
+        name: &str,
+        label: &str,
+        version: Option<u32>,
+        cx: &mut AsyncApp,
+    ) -> Result<PathBuf> {
+        let module = self.module(name)?;
+        let selection = run_jdk_selection(&self.snapshot, module, &self.jdks, label);
+        let settings = version.map(|version| (version, self.application_settings()));
         let roots = self
             .project
             .read_with(cx, |project, cx| project.local_java_roots(cx))?;
         let java = cx
             .background_spawn(async move {
-                let jdk = java_runtime::inspect_jdk(&home, &roots)?;
-                java_runtime::check_compatibility(&jdk, JdkRole::Run, level)?;
+                let jdk = if let Some((version, settings)) = settings {
+                    let inventory = java_runtime::scan_jdks(&settings, &roots);
+                    application_jdk(&inventory, &selection, Some(version))?.clone()
+                } else {
+                    let home = selection
+                        .home
+                        .context(i18n::t("Select a project, module or run JDK"))?;
+                    java_runtime::inspect_jdk(&home, &roots)?
+                };
+                java_runtime::check_compatibility(&jdk, JdkRole::Run, selection.language_level)?;
                 anyhow::Ok(
                     jdk.home
                         .join("bin")
@@ -356,12 +489,34 @@ impl Project {
         Binding::new(self, tree, cx).map(|_| ())
     }
 
+    pub fn java_application_catalog(
+        &self,
+        tree: WorktreeId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(JavaCatalog, java_runtime::JdkInventory)>> {
+        let binding = Binding::for_launch(self, tree, false, cx);
+        let roots = self.local_java_roots(cx);
+        cx.spawn(async move |_, cx| {
+            let binding = binding?;
+            let settings = binding.application_settings();
+            let jdks =
+                cx.background_spawn(async move { java_runtime::scan_jdks(&settings, &roots) });
+            let catalog = JavaCatalog::applications(binding, cx).await?;
+            let inventory = jdks.await;
+            catalog.binding.server(cx)?;
+            Ok((catalog, inventory))
+        })
+    }
+
     pub fn java_catalog(
         &self,
         tree: WorktreeId,
         cx: &mut Context<Self>,
     ) -> Task<Result<JavaCatalog>> {
-        let binding = Binding::new(self, tree, cx);
+        let tools = self
+            .java_projects_for_worktree(tree)
+            .any(|(id, _)| self.lsp_store().read(cx).java_debug_tools_loaded(id));
+        let binding = Binding::for_launch(self, tree, tools, cx);
         cx.spawn(async move |_, cx| JavaCatalog::discover(binding?, cx).await)
     }
 }

@@ -8815,3 +8815,66 @@ Maven project unavailable. Reopen it from Project Structure.	Maven 项目不可�
 Trust this project to preview its Maven environment.	信任此项目后即可预览 Maven 环境。
 Check the POM and save any pending changes before reloading.	请检查 POM 并保存未提交的编辑，再重新加载。
 Review project trust before loading the Java model or running build tools.	加载 Java 项目模型或运行构建工具前，请核对项目信任设置。
+Java Application	Java 应用程序
+Java Application…	Java 应用程序…
+Choose a Java project file first.	请先选择 Java 项目文件。
+Select a main class in this module.	选择此模块中的主类
+VM options	虚拟机选项
+Choose a working directory inside the selected Java project.	请在所选 Java 项目内指定工作目录。
+Enter a valid environment variable name.	请输入有效的环境变量名。
+Variable name	变量名
+Choose a module.	选择模块
+A configuration already uses this name.	已有同名配置，请更换名称。
+Save or reset your changes before switching configurations.	切换配置前，请先保存或重置当前更改。
+Copy of {}	{} 的副本
+Configuration saved. Select it after the project refreshes.	配置已保存，项目刷新后可重新选择。
+New Configuration	新建配置
+Duplicate Configuration	复制配置
+Use project settings	跟随项目设置
+Run JDK	运行 JDK
+Stop on entry when debugging	调试时在入口处暂停
+Add variable	添加变量
+Remove variable	移除变量
+Build and run	构建与运行
+Build module before launch	启动前构建模块
+Run/Debug Configurations	运行与调试配置
+Discard changes to this configuration?	要放弃对此配置的更改吗？
+Continue Editing	继续编辑
+Keep Java arguments on a single line.	请在一行内输入 Java 参数。
+Close the double quote in the argument list.	参数中的双引号未闭合。
+Save the Java source file before launching the application.	请先保存 Java 源文件，再启动应用。
+Save Configuration…	保存配置…
+Preparing Java application…	正在准备启动 Java 应用…
+Cancel Java launch	取消启动 Java 应用
+Main class not found in the selected module.	在所选模块中找不到主类。
+Java entry point scan incomplete. Check the source package and module.	Java 入口扫描未完成，请检查源码包和模块。
+Some Java main classes have not been checked. Open the source file and refresh.	部分 Java 主类尚未核实，请打开源文件后刷新。
+Java Run is available for verified main classes. Install Java debug and test tools for debugging and test discovery.	可直接运行已确认的主类。调试和发现测试需要安装 Java 调试与测试工具。
+The Java application changed. Check its module, save your changes and run again.	Java 应用已更改，请检查模块并保存更改后重新运行。
+This Java main class occurs in several modules. Select the module to run.	多个模块包含同名 Java 主类，请指定要运行的模块。
+JDT LS could not build the selected Java module.	JDT LS 无法构建所选 Java 模块。
+Java build failed or was cancelled. Check project diagnostics.	Java 构建失败或已取消，请查看项目诊断。
+Select a project, module or run JDK	请为项目、模块或运行配置选择 JDK
+No compatible JDK for this release. Check Project Structure.	未找到此版本的兼容 JDK，请检查项目结构。
+Several JDKs match. Choose a run JDK in Project Structure.	多个 JDK 符合要求，请在项目结构中指定运行 JDK。
+Select a trusted local project with writable run configurations.	请选择运行配置可写的受信任本地项目。
+The project or debug configuration changed. Reload the configurations.	项目或调试配置已更改，请重新加载配置。
+Finish editing or saving your run configurations before making this change.	请先完成运行配置的编辑或保存。
+Fix invalid or duplicate fields in the run configurations file before saving.	请先修复运行配置文件中无效或重复的字段。
+Check the Java application name and launch settings.	请检查 Java 应用名称和启动设置。
+Use JVM properties or memory options, without agents or classpath overrides	请使用 JVM 属性或内存选项，不支持添加代理或覆盖类路径。
+Invalid Java environment override	无法应用此 Java 环境变量，请检查名称和保留变量。
+Invalid Java arguments	Java 参数无效
+Java classpath or JDK changed. Refresh before running	Java 类路径或 JDK 已更改，请刷新后再运行。
+Choose a production Java source file	请选择非测试目录中的 Java 源文件。
+Choose a module inside the Java project	请选择 Java 项目内的模块。
+Choose JDK 8 or newer	请选择 JDK 8 或更高版本。
+JDT project is not in the current import	当前导入中找不到此 JDT 项目。
+Ambiguous JDT project name	多个 JDT 项目使用同一名称。
+Compiled main class does not match the selected Java application	编译产物中的主类与所选 Java 应用不匹配。
+Missing, linked or ambiguous Java main class. Rebuild the selected module	主类缺失、使用了链接或存在多个匹配项，请重新构建所选模块。
+Java runtime or source path crosses a worktree boundary	Java 运行时路径或源码路径超出了工作树范围。
+The selected Java module's production output is missing from the runtime paths	运行路径中缺少所选 Java 模块的生产编译产物。
+No unique production source root and output for the Java main class	无法确定此 Java 主类的生产源码根和输出目录。
+Choose a Java application configuration	请选择 Java 应用程序配置。
+Edit Configuration…	编辑配置…

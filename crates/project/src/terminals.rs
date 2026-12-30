@@ -23,7 +23,7 @@ use util::{
     command::new_std_command, get_default_system_shell, get_system_shell, maybe, rel_path::RelPath,
 };
 
-use crate::{Project, ProjectPath};
+use crate::{Project, ProjectPath, debugger::java::PreparedJavaApplication};
 
 pub struct Terminals {
     pub(crate) local_handles: Vec<WeakEntity<terminal::Terminal>>,
@@ -92,6 +92,55 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
         self.create_guarded_terminal_task(spawn_task, Arc::default(), |_, _| Ok(()), cx)
+    }
+
+    pub fn create_java_application_terminal(
+        &mut self,
+        application: PreparedJavaApplication,
+        revoked: Arc<AtomicBool>,
+        check: impl Fn(&Project, &mut gpui::App) -> Result<()> + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Terminal>>> {
+        let validate =
+            move |project: &Project, application: &PreparedJavaApplication, cx: &mut gpui::App| {
+                anyhow::ensure!(
+                    project.is_local() && !project.is_shared() && !project.is_read_only(cx),
+                    i18n::t("Open a trusted, unshared local worktree")
+                );
+                check(project, cx)?;
+                application.check(project, cx)
+            };
+        if let Err(error) = validate(self, &application, cx) {
+            return Task::ready(Err(error));
+        }
+        cx.spawn(async move |project, cx| {
+            // A shell's directory environment or a cwd-based SDK lookup would
+            // replace the module's validated JVM and could reintroduce JVM options.
+            let command = application.command(cx).await?;
+            let builder = project
+                .update(cx, |project, cx| {
+                    validate(project, &application, cx)?;
+                    let settings = TerminalSettings::get(
+                        Some(SettingsLocation {
+                            worktree_id: application.tree(),
+                            path: RelPath::empty(),
+                        }),
+                        cx,
+                    );
+                    anyhow::Ok(TerminalBuilder::direct_program(
+                        command,
+                        TerminalMode::guarded_task(application.task(), revoked),
+                        settings,
+                        cx.entity_id().as_u64(),
+                        cx,
+                    ))
+                })??
+                .await?;
+            project.update(cx, |project, cx| {
+                validate(project, &application, cx)?;
+                Ok(project.register_task_terminal(builder, cx))
+            })?
+        })
     }
 
     pub fn create_guarded_terminal_task(
@@ -338,29 +387,31 @@ impl Project {
                 // A rejected builder still owns its new child. Dropping it here
                 // tears down that launch before a terminal is exposed to the UI.
                 check(this, cx)?;
-                let terminal_handle = cx.new(|cx| builder.subscribe(cx));
-
-                this.terminals
-                    .local_handles
-                    .push(terminal_handle.downgrade());
-
-                let id = terminal_handle.entity_id();
-                cx.observe_release(&terminal_handle, move |project, _terminal, cx| {
-                    let handles = &mut project.terminals.local_handles;
-
-                    if let Some(index) = handles
-                        .iter()
-                        .position(|terminal| terminal.entity_id() == id)
-                    {
-                        handles.remove(index);
-                        cx.notify();
-                    }
-                })
-                .detach();
-
-                anyhow::Ok(terminal_handle)
+                anyhow::Ok(this.register_task_terminal(builder, cx))
             })?
         })
+    }
+
+    fn register_task_terminal(
+        &mut self,
+        builder: TerminalBuilder,
+        cx: &mut Context<Self>,
+    ) -> Entity<Terminal> {
+        let terminal = cx.new(|cx| builder.subscribe(cx));
+        self.terminals.local_handles.push(terminal.downgrade());
+        let id = terminal.entity_id();
+        cx.observe_release(&terminal, move |project, _, cx| {
+            let handles = &mut project.terminals.local_handles;
+            if let Some(index) = handles
+                .iter()
+                .position(|terminal| terminal.entity_id() == id)
+            {
+                handles.remove(index);
+                cx.notify();
+            }
+        })
+        .detach();
+        terminal
     }
 
     pub fn create_terminal_shell(

@@ -129,26 +129,33 @@ impl TaskRequest {
         project: &mut Project,
         cx: &mut Context<Project>,
     ) -> Task<Result<Entity<Terminal>>> {
-        project.create_guarded_terminal_task(
-            self.task,
-            self.launch
+        let application = self
+            .launch
+            .as_ref()
+            .and_then(TaskLaunch::java_application)
+            .cloned();
+        let revoked = self
+            .launch
+            .as_ref()
+            .map(TaskLaunch::cancellation_flag)
+            .unwrap_or_default();
+        let check = move |project: &Project, cx: &mut App| {
+            if self
+                .launch
                 .as_ref()
-                .map(TaskLaunch::cancellation_flag)
-                .unwrap_or_default(),
-            move |project, cx| {
-                if self
-                    .launch
-                    .as_ref()
-                    .is_some_and(|launch| !launch.permits(project, cx))
-                {
-                    return Err(anyhow!(ui::t(
-                        "Task configuration or workspace access changed"
-                    )));
-                }
-                Ok(())
-            },
-            cx,
-        )
+                .is_some_and(|launch| !launch.permits(project, cx))
+            {
+                return Err(anyhow!(ui::t(
+                    "Task configuration or workspace access changed"
+                )));
+            }
+            Ok(())
+        };
+        if let Some(application) = application {
+            project.create_java_application_terminal(application, revoked, check, cx)
+        } else {
+            project.create_guarded_terminal_task(self.task, revoked, check, cx)
+        }
     }
 }
 
@@ -810,6 +817,24 @@ impl TerminalPanel {
 
         if project.is_via_collab() {
             return Task::ready(Err(anyhow!("cannot spawn tasks as a guest")));
+        }
+
+        if let Some(application) = launch.as_ref().and_then(TaskLaunch::java_application) {
+            if !project.is_local() || project.is_shared() || application.task() != *task {
+                return Task::ready(Err(anyhow!(ui::t(
+                    "Task configuration or workspace access changed"
+                ))));
+            }
+            // Only a verified application can bypass shell preparation. Its
+            // public task metadata has no command and cannot be replayed.
+            return self.spawn_in_new_terminal(
+                TaskRequest {
+                    task: task.clone(),
+                    launch,
+                },
+                window,
+                cx,
+            );
         }
 
         let remote_client = project.remote_client();
@@ -2250,16 +2275,38 @@ impl TerminalProvider {
             match terminal {
                 Ok(terminal) => {
                     if let Some(launch) = launch {
-                        cx.update(|_, cx| {
-                            launch.started(
-                                TerminalControl {
+                        let registered = cx
+                            .update(|_, cx| {
+                                let control = TerminalControl {
                                     terminal: terminal.clone(),
                                     id: task.id,
-                                },
-                                cx,
-                            )
-                        })
-                        .ok()?;
+                                };
+                                // Installing the tab yields after the last project check.
+                                // A stale run must not remain live without a stop handle.
+                                if let Some(application) = launch.java_application() {
+                                    let panel = terminal_panel.read(cx);
+                                    let project = panel.project.clone();
+                                    let current = panel.window_binding == WindowBinding::Attached
+                                        && project
+                                            .update(cx, |project, cx| {
+                                                launch.permits(project, cx)
+                                                    && application.check(project, cx).is_ok()
+                                            })
+                                            .unwrap_or(false);
+                                    if !current {
+                                        control.stop(cx);
+                                        return Err(anyhow!(ui::t(
+                                            "Task configuration or workspace access changed"
+                                        )));
+                                    }
+                                }
+                                launch.started(control, cx);
+                                Ok(())
+                            })
+                            .ok()?;
+                        if let Err(error) = registered {
+                            return Some(Err(error));
+                        }
                     }
                     let exit_status = terminal
                         .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))

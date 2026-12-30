@@ -269,6 +269,53 @@ async fn navigation_reparses_normalized_text_and_renamed_overlays(cx: &mut TestA
 }
 
 #[gpui::test]
+async fn java_application_prefilter_skips_only_unchanged_indexed_sources(cx: &mut TestAppContext) {
+    let (fs, project) = setup(cx).await;
+    let source = include_bytes!("../debugger/java/fixtures/launch/LaunchProbe.java");
+    fs.insert_file(path!("/alpha/LaunchProbe.java"), source.to_vec())
+        .await;
+    let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));
+    wait(cx);
+    let snapshot = index.read_with(cx, |index, _| index.snapshot());
+    let tree = project.read_with(cx, |project, cx| {
+        project
+            .find_worktree(std::path::Path::new(path!("/alpha/LaunchProbe.java")), cx)
+            .expect("worktree")
+            .0
+    });
+    let before = tree.read_with(cx, |tree, _| tree.snapshot());
+    let file = before
+        .entry_for_path(util::rel_path::rel_path("LaunchProbe.java"))
+        .expect("source");
+    assert_eq!(
+        snapshot
+            .declaration_presence(&before, "java", "main")
+            .get(&file.id),
+        Some(&true)
+    );
+    assert_eq!(
+        snapshot
+            .declaration_presence(&before, "java", "missing")
+            .get(&file.id),
+        Some(&false)
+    );
+    assert!(
+        !snapshot
+            .declaration_presence(&before, "rs", "main")
+            .contains_key(&file.id)
+    );
+    fs.insert_file(path!("/alpha/LaunchProbe.java"), Vec::new())
+        .await;
+    wait(cx);
+    let after = tree.read_with(cx, |tree, _| tree.snapshot());
+    assert!(
+        snapshot
+            .declaration_presence(&after, "java", "main")
+            .is_empty()
+    );
+}
+
+#[gpui::test]
 async fn updates_and_removals_maintain_worktree_identity(cx: &mut TestAppContext) {
     let (fs, project) = setup(cx).await;
     let index = cx.new(|cx| SymbolIndex::new(project.clone(), cx));

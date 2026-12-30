@@ -1,4 +1,5 @@
 pub(crate) mod binary;
+pub(crate) mod entry;
 pub(crate) mod generated;
 mod graph;
 mod jdt;
@@ -185,7 +186,7 @@ pub(crate) fn set_trigger_file(options: &mut Option<serde_json::Value>, path: &P
 }
 
 impl JavaProjectSnapshot {
-    fn index(
+    pub(crate) fn index(
         revision: u64,
         root: Arc<Path>,
         default_sdk: Option<PathBuf>,

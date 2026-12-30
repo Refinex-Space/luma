@@ -4,8 +4,10 @@ use anyhow::{Context as _, Result, bail, ensure};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::{test_class, test_module};
 
-const MAX_CLASS: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_CLASS: usize = 16 * 1024 * 1024;
 const MAX_DECLARATION: usize = 4 * 1024 * 1024;
 const MAX_DEPTH: usize = 48;
 
@@ -66,6 +68,7 @@ impl<'a> Reader<'a> {
 enum Constant<'a> {
     Utf(Cow<'a, str>),
     Class(u16),
+    Module(u16),
     Other,
 }
 
@@ -89,6 +92,7 @@ impl<'a> Pool<'a> {
                     modified_utf8(bytes).map_or(Constant::Other, Constant::Utf)
                 }
                 7 => Constant::Class(input.short()?),
+                19 => Constant::Module(input.short()?),
                 tag => {
                     let length = match tag {
                         3 | 4 | 9..=12 | 17 | 18 => 4,
@@ -97,7 +101,7 @@ impl<'a> Pool<'a> {
                             ensure!(entries.len() < count, "Missing wide constant slot");
                             8
                         }
-                        8 | 16 | 19 | 20 => 2,
+                        8 | 16 | 20 => 2,
                         15 => 3,
                         _ => bail!("Unknown constant tag"),
                     };
@@ -888,7 +892,17 @@ impl Declaration {
     }
 }
 
+pub(crate) fn verify_name(bytes: &[u8], expected: &str) -> Result<()> {
+    parse(bytes, expected, None)
+}
+
 pub(crate) fn declaration(bytes: &[u8], expected: &str) -> Result<Declaration> {
+    let mut result = Declaration::default();
+    parse(bytes, expected, Some(&mut result))?;
+    Ok(result)
+}
+
+fn header(bytes: &[u8]) -> Result<(Reader<'_>, Pool<'_>, u16)> {
     ensure!(bytes.len() <= MAX_CLASS, "Class file too large");
     let mut input = Reader(bytes);
     ensure!(input.word()? == 0xcafebabe, "Missing class file magic");
@@ -899,6 +913,72 @@ pub(crate) fn declaration(bytes: &[u8], expected: &str) -> Result<Declaration> {
         "Invalid class version"
     );
     let pool = Pool::read(&mut input)?;
+    Ok((input, pool, major))
+}
+
+pub(crate) fn module_name(bytes: &[u8]) -> Result<String> {
+    let (mut input, pool, major) = header(bytes)?;
+    ensure!(
+        major >= 53 && input.short()? == MODULE,
+        "Expected a Java module descriptor"
+    );
+    let Some(Constant::Class(index)) = pool.entries.get(usize::from(input.short()?)) else {
+        bail!("Missing module descriptor class");
+    };
+    // A module descriptor has no superclass, interfaces, fields or methods.
+    ensure!(
+        pool.utf(*index)? == "module-info" && input.take(8)? == [0; 8],
+        "Invalid module descriptor class"
+    );
+    let mut name = None;
+    for _ in 0..input.short()? {
+        let attribute = pool.utf(input.short()?)?;
+        let length = input.word()?;
+        let contents = input.take(length as usize)?;
+        if attribute != "Module" {
+            continue;
+        }
+        ensure!(name.is_none(), "Duplicate Java module descriptor");
+        let mut descriptor = Reader(contents);
+        let Some(Constant::Module(index)) = pool.entries.get(usize::from(descriptor.short()?))
+        else {
+            bail!("Expected a Java module name constant");
+        };
+        let module = pool.utf(*index)?;
+        ensure!(
+            module.split('.').all(super::package_part),
+            "Invalid Java module name"
+        );
+        name = Some(module.to_owned());
+
+        // JVMS 4.7.25 stores variable-width exports, opens and provides tables.
+        // Check their extents without resolving the entire dependency graph.
+        let skip_table = |input: &mut Reader<'_>, width: usize| -> Result<()> {
+            let count = usize::from(input.short()?);
+            input.take(count * width)?;
+            Ok(())
+        };
+        descriptor.take(4)?;
+        skip_table(&mut descriptor, 6)?;
+        for _ in 0..2 {
+            for _ in 0..descriptor.short()? {
+                descriptor.take(4)?;
+                skip_table(&mut descriptor, 2)?;
+            }
+        }
+        skip_table(&mut descriptor, 2)?;
+        for _ in 0..descriptor.short()? {
+            descriptor.short()?;
+            skip_table(&mut descriptor, 2)?;
+        }
+        descriptor.finish()?;
+    }
+    input.finish()?;
+    name.context("Missing Java module descriptor")
+}
+
+fn parse(bytes: &[u8], expected: &str, result: Option<&mut Declaration>) -> Result<()> {
+    let (mut input, pool, _) = header(bytes)?;
     let flags = input.short()?;
     ensure!(
         flags & MODULE == 0
@@ -920,7 +1000,11 @@ pub(crate) fn declaration(bytes: &[u8], expected: &str) -> Result<Declaration> {
     let attributes = Attributes::read(&mut input, &pool)?;
     input.finish()?;
 
-    let mut result = Declaration::default();
+    // Launch checks need the exact binary name, independent of whether the
+    // decompiler can render every generic signature or compiler extension.
+    let Some(result) = result else {
+        return Ok(());
+    };
     let name = if let Some((package, name)) = name.rsplit_once('/') {
         result.text.push_str("package ");
         result.text.push_str(&package.replace('/', "."));
@@ -953,5 +1037,5 @@ pub(crate) fn declaration(bytes: &[u8], expected: &str) -> Result<Declaration> {
         result.text.len() <= MAX_DECLARATION,
         "Class declaration too large"
     );
-    Ok(result)
+    Ok(())
 }

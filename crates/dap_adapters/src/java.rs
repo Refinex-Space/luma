@@ -78,6 +78,8 @@ impl DebugAdapter for JavaAdapter {
             "type":"object",
             "properties":{
                 "projectName":{"type":"string","description":"Imported JDT project name"},
+                "moduleDirectory":{"type":"string","description":"Project-relative module directory"},
+                "jdkVersion":{"type":"integer","minimum":8,"description":"Required major version of an installed JDK"},
                 "mainClass":{"type":"string"},
                 "stopOnEntry":{"type":"boolean"},
                 "cwd":{"type":["string","null"]},

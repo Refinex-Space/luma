@@ -325,7 +325,7 @@ impl JavaCatalog {
                 )),
             "JDT test classpath does not contain this module's output"
         );
-        let java = binding.runtime(&module, &label, cx).await?;
+        let java = binding.runtime(&module, &label, None, cx).await?;
         let request = TestRequest {
             module: owner.directory.clone(),
             selectors: selectors.clone(),

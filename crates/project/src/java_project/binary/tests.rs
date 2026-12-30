@@ -58,7 +58,11 @@ impl Fixture {
     }
 
     fn build_class(mut self, flags: u16, class: u16, parent: &str) -> Vec<u8> {
-        let parent = self.class(parent.as_bytes());
+        let parent = if parent.is_empty() {
+            0
+        } else {
+            self.class(parent.as_bytes())
+        };
         let mut bytes = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 61];
         bytes.extend((self.entries + 1).to_be_bytes());
         bytes.extend(self.pool);
@@ -78,6 +82,64 @@ impl Fixture {
     fn simple(self) -> Vec<u8> {
         self.build(0x21, b"test/Box", "java/lang/Object")
     }
+}
+
+pub(crate) fn test_class(name: &str) -> Vec<u8> {
+    Fixture::default().build(0x21, name.as_bytes(), "java/lang/Object")
+}
+
+fn descriptor(name: &str, tag: u8) -> Fixture {
+    let mut file = Fixture::default();
+    let index = file.utf(name.as_bytes());
+    file.pool.push(tag);
+    file.pool.extend(index.to_be_bytes());
+    file.entries += 1;
+    let mut contents = file.entries.to_be_bytes().to_vec();
+    contents.extend([0u8; 14]);
+    let attribute = file.attribute("Module", &contents);
+    file.attributes.push(attribute);
+    file
+}
+
+pub(crate) fn test_module(name: &str) -> Vec<u8> {
+    descriptor(name, 19).build(super::MODULE, b"module-info", "")
+}
+
+#[test]
+fn reads_only_an_unambiguous_module_descriptor_and_module_constant() -> anyhow::Result<()> {
+    let valid = test_module("com.example.app");
+    assert_eq!(super::module_name(&valid)?, "com.example.app");
+    let mut duplicate = descriptor("one", 19);
+    duplicate.attributes.extend(duplicate.attributes.clone());
+    for invalid in [
+        test_class("p/App"),
+        test_module("invalid/module"),
+        test_module("empty..part"),
+        descriptor("one", 7).build(super::MODULE, b"module-info", ""),
+        descriptor("one", 19).build(super::MODULE, b"p/App", ""),
+        descriptor("one", 19).build(super::MODULE, b"module-info", "java/lang/Object"),
+        duplicate.build(super::MODULE, b"module-info", ""),
+        Fixture::default().build(super::MODULE, b"module-info", ""),
+    ] {
+        assert!(super::module_name(&invalid).is_err());
+    }
+    for length in 0..valid.len() {
+        assert!(super::module_name(&valid[..length]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn checks_binary_identity_without_rendering_generic_signatures() -> anyhow::Result<()> {
+    let mut file = Fixture::default();
+    let signature = file.signature("unrenderable");
+    file.attributes.push(signature);
+    let bytes = file.simple();
+    assert!(declaration(&bytes, "test/Box").is_err());
+    super::verify_name(&bytes, "test/Box")?;
+    assert!(super::verify_name(&bytes, "other/Box").is_err());
+    assert!(super::verify_name(&bytes[..bytes.len() - 1], "test/Box").is_err());
+    Ok(())
 }
 
 #[test]

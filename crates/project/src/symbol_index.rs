@@ -163,6 +163,50 @@ impl SymbolSnapshot {
     pub fn search(&self, query: SymbolQuery<'_>, cancelled: &AtomicBool) -> Vec<SymbolMatch> {
         names::search(self, query, SearchPurpose::Navigation, cancelled, |_| true)
     }
+
+    // A top-N name search cannot distinguish an unindexed file from a file
+    // without the requested declaration. Only the latter may skip cold discovery.
+    pub(crate) fn declaration_presence(
+        &self,
+        tree: &worktree::Snapshot,
+        extension: &str,
+        name: &str,
+    ) -> HashMap<ProjectEntryId, bool> {
+        if !self
+            .versions
+            .get(&tree.id())
+            .is_some_and(AnalysisVersion::is_live)
+        {
+            return HashMap::default();
+        }
+        self.segments
+            .iter()
+            .filter(|segment| segment.root == tree.id())
+            .flat_map(|segment| &segment.files)
+            .filter(|file| {
+                !file.ignored
+                    && file.path.path.extension() == Some(extension)
+                    && !self.invalid.contains(&file.path)
+            })
+            .filter_map(|file| {
+                let entry = tree.entry_for_path(&file.path.path)?;
+                let revision = &file.revision;
+                (entry.id == revision.id
+                    && entry.inode == revision.inode
+                    && entry.mtime == revision.mtime
+                    && entry.size == revision.size)
+                    .then(|| {
+                        (
+                            entry.id,
+                            file.data
+                                .records
+                                .iter()
+                                .any(|record| record.name.as_str() == name),
+                        )
+                    })
+            })
+            .collect()
+    }
 }
 
 /// The destination is checked again in the window update that applies the
@@ -1316,6 +1360,15 @@ pub fn prepare_inspection_sources(
     include: impl Fn(WorktreeId, &std::path::Path, &RelPath) -> bool + Send + Sync + 'static,
     cx: &App,
 ) -> Task<anyhow::Result<bool>> {
+    prepare_sources_for_tree(project, None, include, cx)
+}
+
+pub(crate) fn prepare_sources_for_tree(
+    project: &Entity<Project>,
+    tree: Option<WorktreeId>,
+    include: impl Fn(WorktreeId, &std::path::Path, &RelPath) -> bool + Send + Sync + 'static,
+    cx: &App,
+) -> Task<anyhow::Result<bool>> {
     use anyhow::{Context as _, ensure};
     let changed = i18n::t("Analysis target is no longer available");
     let trust = |project: &Project, id: WorktreeId, cx: &App| {
@@ -1332,6 +1385,7 @@ pub fn prepare_inspection_sources(
     let roots = project
         .read(cx)
         .visible_worktrees(cx)
+        .filter(|candidate| tree.is_none_or(|id| candidate.read(cx).id() == id))
         .filter_map(|tree| {
             let owner = tree.read(cx);
             if !owner.is_local()

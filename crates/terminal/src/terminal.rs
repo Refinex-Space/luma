@@ -754,6 +754,7 @@ impl fmt::Debug for TerminalBackendEvent {
 
 enum PtyEvent {
     Event(TerminalBackendEvent, u64),
+    InputError(std::io::ErrorKind),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1099,6 +1100,74 @@ impl TerminalBuilder {
         }
     }
 
+    /// A verified local program can require environment removals and literal
+    /// argument boundaries that the PTY shell options cannot represent.
+    pub fn direct_program(
+        command: std::process::Command,
+        mode: TerminalMode,
+        settings: &TerminalSettings,
+        window_id: u64,
+        cx: &App,
+    ) -> Task<Result<Self>> {
+        let cursor_shape = settings.cursor_shape;
+        let alternate_scroll = settings.alternate_scroll;
+        let regexes = settings.path_hyperlink_regexes.clone();
+        let timeout = Duration::from_millis(settings.path_hyperlink_timeout_ms);
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            let TerminalModeKind::Task {
+                state,
+                completion_tx,
+            } = mode.0
+            else {
+                bail!("Expected a guarded task");
+            };
+            check_task_launch(Some(&state))?;
+            let metadata = &state.spawned_task;
+            anyhow::ensure!(
+                Path::new(command.get_program()).is_absolute()
+                    && command.get_current_dir().is_some_and(Path::is_absolute)
+                    && command.get_current_dir() == metadata.cwd.as_deref()
+                    && !metadata.id.0.is_empty()
+                    && !metadata.label.trim().is_empty()
+                    && metadata.command.is_none()
+                    && metadata.args.is_empty()
+                    && metadata.env.is_empty()
+                    && metadata.command_label.is_empty()
+                    && metadata.shell == Shell::System
+                    && !metadata.show_command
+                    && !metadata.show_rerun,
+                "Invalid direct program metadata"
+            );
+            let mut builder = Self::new_display_only(
+                cursor_shape,
+                alternate_scroll,
+                Some(MAX_SCROLL_HISTORY_LINES),
+                window_id,
+                &executor,
+                PathStyle::local(),
+            );
+            let terminal = &mut builder.terminal;
+            terminal.hyperlink_regex_searches = RegexSearches::new(&regexes, timeout);
+            let events = terminal
+                .output_events_tx
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Missing console output channel"))?;
+            terminal.task = Some(state);
+            terminal.completion_tx = Some(completion_tx);
+            terminal.subprocess = Some(spawn_task_subprocess(
+                command,
+                true,
+                terminal.term.clone(),
+                events,
+                &executor,
+                terminal.task(),
+            )?);
+            check_task_launch(terminal.task())?;
+            Ok(builder)
+        })
+    }
+
     pub fn new(
         working_directory: Option<PathBuf>,
         mode: TerminalMode,
@@ -1255,10 +1324,14 @@ impl TerminalBuilder {
                     ),
                     None => (util::shell::get_system_shell(), Vec::new()),
                 };
+                let mut command = util::command::new_std_command(&program);
+                command.args(args).envs(&env);
+                if let Some(directory) = &working_directory {
+                    command.current_dir(directory);
+                }
                 let subprocess = match spawn_task_subprocess(
-                    (program, args),
-                    env.clone(),
-                    working_directory.clone(),
+                    command,
+                    false,
                     term.clone(),
                     events_tx,
                     &background_executor,
@@ -1666,6 +1739,9 @@ const SELECTION_DRAG_THRESHOLD: f64 = 2.0;
 impl Terminal {
     fn process_pty_event(&mut self, event: PtyEvent, cx: &mut Context<Self>) {
         match event {
+            PtyEvent::InputError(kind) => {
+                self.write_output(format!("\n{TASK_DELIMITER}stdin: {kind}\n").as_bytes(), cx);
+            }
             PtyEvent::Event(event, generation) => {
                 if self.output_events_tx.is_none() || generation == self.output_generation {
                     self.process_event(event, cx);
@@ -2248,6 +2324,31 @@ impl Terminal {
     pub fn input(&mut self, input: impl Into<Cow<'static, [u8]>>) {
         self.keyboard_input_sent = true;
         self.complete_init_command_startup_handshake();
+        // Only explicit user input reaches a program's stdin. Terminal protocol
+        // replies and startup commands must never become application data.
+        if let Some(console) = self
+            .subprocess
+            .as_ref()
+            .and_then(|child| child.input.as_ref())
+        {
+            let input = input.into();
+            if input.as_ref() == b"\x03" {
+                self.kill_active_task();
+                return;
+            }
+            self.events.push_back(InternalEvent::Scroll(Scroll::Bottom));
+            self.events.push_back(InternalEvent::SetSelection(None));
+            if let Err(error) = console.sender.try_send(input)
+                && let Some(events) = self.output_events_tx.as_ref()
+            {
+                let kind = match error {
+                    async_channel::TrySendError::Closed(_) => std::io::ErrorKind::BrokenPipe,
+                    async_channel::TrySendError::Full(_) => std::io::ErrorKind::WouldBlock,
+                };
+                events.unbounded_send(PtyEvent::InputError(kind)).log_err();
+            }
+            return;
+        }
         self.write_input(input);
     }
 
@@ -2518,6 +2619,20 @@ impl Terminal {
 
     ///Paste text into the terminal
     pub fn paste(&mut self, text: &str) {
+        if self
+            .subprocess
+            .as_ref()
+            .is_some_and(|child| child.input.is_some())
+        {
+            // Pasting text should not send EOF, interrupt a process, or edit
+            // the existing input line through embedded control characters.
+            let mut text = text.to_owned();
+            text.retain(|character| {
+                !character.is_control() || matches!(character, '\t' | '\r' | '\n')
+            });
+            self.input(text.into_bytes());
+            return;
+        }
         let paste_text = if self.last_content.mode.contains(Modes::BRACKETED_PASTE) {
             format!("{}{}{}", "\x1b[200~", text.replace('\x1b', ""), "\x1b[201~")
         } else {
@@ -3171,8 +3286,9 @@ impl Terminal {
                 }
                 TerminalType::DisplayOnly => {
                     // Non-PTY task terminals own their subprocess directly.
-                    if let Some(subprocess) = &self.subprocess {
+                    if let Some(subprocess) = &mut self.subprocess {
                         subprocess.kill();
+                        subprocess.input.take();
                     }
                 }
             }
@@ -3293,6 +3409,9 @@ impl Terminal {
         exit_status: Option<ExitStatus>,
         cx: &mut Context<Terminal>,
     ) {
+        if let Some(subprocess) = self.subprocess.as_mut() {
+            subprocess.input.take();
+        }
         if let Some(tx) = &self.completion_tx {
             tx.try_send(exit_status).ok();
         }
@@ -3450,7 +3569,106 @@ fn convert_lf_to_crlf(bytes: &[u8], previous_byte_was_cr: &mut bool) -> Vec<u8> 
 /// PTY allocation fails with `ENOTTY`. Dropping this kills the child.
 struct SubprocessHandle {
     child: Arc<parking_lot::Mutex<Option<util::process::Child>>>,
+    input: Option<ConsoleInput>,
     _reader: Task<()>,
+}
+
+struct ConsoleInput {
+    sender: Sender<Cow<'static, [u8]>>,
+    _writer: Task<()>,
+}
+
+// A pipe has no PTY line discipline. Buffer the current line and echo only
+// printable text so editing works without interpreting pasted control codes.
+async fn write_console_input(
+    mut stdin: impl futures::io::AsyncWrite + Unpin,
+    input: Receiver<Cow<'static, [u8]>>,
+    term: Arc<AlacrittyTermLock>,
+    events: &futures::channel::mpsc::UnboundedSender<PtyEvent>,
+) -> std::io::Result<()> {
+    use futures::io::AsyncWriteExt as _;
+
+    let mut pending = String::new();
+    let mut processor = OutputParser::new();
+    while let Ok(chunk) = input.recv().await {
+        if chunk.starts_with(b"\x1b") {
+            continue;
+        }
+        let mut echo = String::new();
+        let mut ready = String::new();
+        let mut eof = false;
+        let mut characters = std::str::from_utf8(&chunk)
+            .map_err(|_| std::io::ErrorKind::InvalidData)?
+            .chars()
+            .peekable();
+        while let Some(character) = characters.next() {
+            match character {
+                '\r' | '\n' => {
+                    if character == '\r' && characters.peek() == Some(&'\n') {
+                        characters.next();
+                    }
+                    ready.push_str(&pending);
+                    ready.push('\n');
+                    pending.clear();
+                    echo.push_str("\r\n");
+                }
+                '\x08' | '\x7f' => {
+                    if let Some(removed) = pending.pop() {
+                        if !removed.is_ascii() {
+                            // Use the emulator's actual cell width, including
+                            // double-width characters entered through an IME.
+                            let mut terminal = term.lock();
+                            processor.advance(&mut terminal, echo.as_bytes());
+                            echo.clear();
+                            let mut start = terminal.grid().cursor.point;
+                            if let Some(column) = start.column.0.checked_sub(2) {
+                                start.column.0 = column;
+                                let mut previous = RenderableCells {
+                                    cells: terminal.grid().iter_from(start),
+                                };
+                                if previous
+                                    .next()
+                                    .is_some_and(|cell| cell.is_wide_char_spacer())
+                                {
+                                    echo.push('\x08');
+                                }
+                            }
+                        }
+                        echo.push_str("\x08\x1b[K");
+                    }
+                }
+                '\x04' => {
+                    ready.push_str(&pending);
+                    eof = true;
+                    break;
+                }
+                character if character.is_control() && character != '\t' => {}
+                character => {
+                    pending.push(character);
+                    echo.push(character);
+                }
+            }
+        }
+        if !echo.is_empty() {
+            for bytes in echo.as_bytes().chunks(8192) {
+                processor.advance(&mut term.lock(), bytes);
+            }
+            if events
+                .unbounded_send(PtyEvent::Event(TerminalBackendEvent::Wakeup, 0))
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+        if !ready.is_empty() {
+            stdin.write_all(ready.as_bytes()).await?;
+            stdin.flush().await?;
+        }
+        if eof {
+            break;
+        }
+    }
+    Ok(())
 }
 
 impl SubprocessHandle {
@@ -3461,13 +3679,9 @@ impl SubprocessHandle {
     }
 }
 
-/// Spawns `program`/`args` as a plain subprocess with piped stdout/stderr and
-/// drives its output into `term`, mirroring what the Alacritty event loop does
-/// for a PTY but without one. Used when [`HeadlessTerminal`] is enabled.
 fn spawn_task_subprocess(
-    (program, args): (String, Vec<String>),
-    env: HashMap<String, String>,
-    working_directory: Option<PathBuf>,
+    command: std::process::Command,
+    direct_program: bool,
     term: Arc<AlacrittyTermLock>,
     events_tx: futures::channel::mpsc::UnboundedSender<PtyEvent>,
     executor: &BackgroundExecutor,
@@ -3476,16 +3690,44 @@ fn spawn_task_subprocess(
     use futures::io::AsyncReadExt as _;
     use std::process::Stdio;
 
-    let mut command = util::command::new_std_command(&program);
-    command.args(&args);
-    command.envs(&env);
-    if let Some(directory) = &working_directory {
-        command.current_dir(directory);
-    }
-
     check_task_launch(task)?;
-    let mut child =
-        util::process::Child::spawn(command, Stdio::null(), Stdio::piped(), Stdio::piped())?;
+    let stdin = if direct_program {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    let mut child = util::process::Child::spawn(command, stdin, Stdio::piped(), Stdio::piped())
+        .map_err(|error| {
+            if !direct_program {
+                return error;
+            }
+            // The process wrapper's error context includes a debug rendering
+            // of the command. Only retain the OS failure, never the inputs.
+            let kind = error
+                .downcast_ref::<std::io::Error>()
+                .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
+            anyhow::anyhow!("Failed to start application: {kind}")
+        })?;
+    let input = child.stdin.take().map(|stdin| {
+        let (sender, receiver) = async_channel::bounded(256);
+        let term = term.clone();
+        let events = events_tx.clone();
+        let writer = executor.spawn(async move {
+            if let Err(error) = write_console_input(stdin, receiver, term, &events).await {
+                events
+                    .unbounded_send(PtyEvent::InputError(error.kind()))
+                    .log_err();
+            }
+        });
+        ConsoleInput {
+            sender,
+            _writer: writer,
+        }
+    });
+    if direct_program && input.is_none() {
+        child.kill()?;
+        bail!("Application stdin unavailable");
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let child = Arc::new(parking_lot::Mutex::new(Some(child)));
@@ -3563,6 +3805,7 @@ fn spawn_task_subprocess(
 
     Ok(SubprocessHandle {
         child,
+        input,
         _reader: reader,
     })
 }
@@ -3996,6 +4239,146 @@ mod tests {
             b"\nthree"
         );
         assert!(!previous_byte_was_cr);
+    }
+
+    fn direct_program(
+        mut command: std::process::Command,
+        task: SpawnInTerminal,
+        revoked: Arc<AtomicBool>,
+        cx: &mut TestAppContext,
+    ) -> Task<Result<TerminalBuilder>> {
+        command.current_dir(std::env::temp_dir());
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            TerminalBuilder::direct_program(
+                command,
+                TerminalMode::guarded_task(task, revoked),
+                TerminalSettings::get_global(cx),
+                0,
+                cx,
+            )
+        })
+    }
+
+    fn direct_program_metadata() -> SpawnInTerminal {
+        SpawnInTerminal {
+            id: task::TaskId("application-run".into()),
+            label: "App".into(),
+            full_label: "App".into(),
+            cwd: Some(std::env::temp_dir()),
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    async fn direct_program_keeps_arguments_private_and_accepts_console_input(
+        cx: &mut TestAppContext,
+    ) {
+        const ARGUMENT: &str = "literal $(nothing) & \"quoted\"";
+        const VALUE: &str = "only-in-the-child";
+        if std::env::var_os("LUMA_TEST_CONSOLE_CHILD").is_some() {
+            assert!(std::env::args().any(|argument| argument == ARGUMENT));
+            assert_eq!(
+                std::env::var("LUMA_TEST_CONSOLE_CHILD").as_deref(),
+                Ok(VALUE)
+            );
+            assert!(std::env::var_os("PATH").is_none());
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).expect("read input");
+            assert_eq!(line, "你好\n");
+            line.clear();
+            std::io::stdin().read_line(&mut line).expect("read paste");
+            assert_eq!(line, "second\n");
+            assert_eq!(std::io::stdin().read_line(&mut line).expect("EOF"), 0);
+            println!("stdin-ok");
+            eprintln!("stderr-ok");
+            return;
+        }
+
+        cx.executor().allow_parking();
+        for (headless, stop) in [(false, false), (true, false), (false, true)] {
+            cx.update(|cx| cx.set_global(HeadlessTerminal(headless)));
+            let mut command = std::process::Command::new(std::env::current_exe().expect("fixture"));
+            command
+                .args([
+                    "--exact",
+                    "tests::direct_program_keeps_arguments_private_and_accepts_console_input",
+                    "--nocapture",
+                    "--skip",
+                    ARGUMENT,
+                ])
+                .env("LUMA_TEST_CONSOLE_CHILD", VALUE)
+                .env("ITERATIONS", "1")
+                .env_remove("PATH");
+            let metadata = direct_program_metadata();
+            let builder = direct_program(command, metadata.clone(), Arc::default(), cx)
+                .await
+                .expect("console");
+            let terminal = cx.new(|cx| builder.subscribe(cx));
+            let completion = terminal.update(cx, |terminal, cx| {
+                assert_eq!(terminal.task().expect("task").spawned_task, metadata);
+                assert_eq!(terminal.template.shell, Shell::System);
+                assert!(terminal.template.env.is_empty());
+                if stop {
+                    terminal.kill_active_task();
+                    return terminal.wait_for_completed_task(cx);
+                }
+                terminal.write_init_command(b"not-stdin\r");
+                terminal.input("你坏".as_bytes());
+                assert!(
+                    terminal.try_keystroke(&Keystroke::parse("backspace").expect("key"), false)
+                );
+                terminal.input("好".as_bytes());
+                assert!(terminal.try_keystroke(&Keystroke::parse("enter").expect("key"), false));
+                terminal.paste("sec\x04ond\r\n");
+                terminal.input(b"\x04");
+                terminal.wait_for_completed_task(cx)
+            });
+            assert_eq!(completion.await.expect("exit").success(), !stop);
+            if stop {
+                continue;
+            }
+            let output = terminal.update(cx, |terminal, _| terminal.get_content());
+            assert!(output.contains("stdin-ok") && output.contains("stderr-ok"));
+            assert!(output.contains("你好") && !output.contains("坏"));
+            assert!(!output.contains(ARGUMENT) && !output.contains(VALUE));
+        }
+    }
+
+    #[gpui::test]
+    async fn direct_program_rejects_stale_or_replayable_tasks_without_leaking_input(
+        cx: &mut TestAppContext,
+    ) {
+        let missing = || {
+            let mut command = std::process::Command::new(
+                std::env::temp_dir().join("luma-nonexistent-direct-program"),
+            );
+            command
+                .arg("private-argument")
+                .env("LUMA_TEST", "private-value");
+            command
+        };
+        let metadata = direct_program_metadata();
+        let revoked = Arc::new(AtomicBool::new(false));
+        let pending = direct_program(missing(), metadata.clone(), revoked.clone(), cx);
+        revoked.store(true, Ordering::Release);
+        let error = pending.await.err().expect("revoked");
+        assert_eq!(error.to_string(), "Task launch cancelled");
+        let replayable = SpawnInTerminal {
+            show_rerun: true,
+            ..metadata.clone()
+        };
+        let error = direct_program(missing(), replayable, Arc::default(), cx)
+            .await
+            .err()
+            .expect("replayable");
+        assert!(error.to_string().contains("metadata"));
+        let error = direct_program(missing(), metadata, Arc::default(), cx)
+            .await
+            .err()
+            .expect("missing executable");
+        assert!(!format!("{error:?}").contains("private-"));
     }
 
     #[gpui::test]

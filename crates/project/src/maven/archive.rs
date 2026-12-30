@@ -768,14 +768,14 @@ fn check_records(mut records: &[u8], count: u16) -> Result<()> {
     Ok(())
 }
 
-type JarIndex = ZipFileReader<Cursor<Vec<u8>>>;
+pub(crate) type JarIndex = ZipFileReader<Cursor<Vec<u8>>>;
 
 pub(crate) async fn validate_binary_jar(file: &mut File) -> Result<()> {
     jar_index(file).await?;
     Ok(())
 }
 
-async fn jar_index(file: &mut File) -> Result<(JarIndex, u64)> {
+pub(crate) async fn jar_index(file: &mut File) -> Result<(JarIndex, u64)> {
     let mut footer = jar_footer(file)?;
     let count = u16::from_le_bytes([footer[10], footer[11]]);
     let size = u32::from_le_bytes(footer[12..16].try_into()?);
@@ -1169,7 +1169,7 @@ async fn read_checked_entry(
     String::from_utf8(bytes).map_err(|_| anyhow!("Expected UTF-8 Java source"))
 }
 
-async fn read_checked_bytes(
+pub(crate) async fn read_checked_bytes(
     mut file: File,
     index: &JarIndex,
     directory_offset: u64,

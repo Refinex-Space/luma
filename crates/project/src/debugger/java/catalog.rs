@@ -9,6 +9,102 @@ pub struct MainClass {
     pub path: PathBuf,
 }
 
+impl MainClass {
+    pub fn application(&self, snapshot: &JavaProjectSnapshot) -> Result<DebugScenario> {
+        let Some((owner, Some(root))) = snapshot.source_ownership(&self.path) else {
+            anyhow::bail!(i18n::t("Main class not found in the selected module."));
+        };
+        ensure!(
+            owner.name.as_deref() == Some(self.module.as_str())
+                && !root.test
+                && root.generated.is_none(),
+            "{}",
+            i18n::t("Main class not found in the selected module.")
+        );
+        let relative = owner.directory.strip_prefix(&snapshot.root)?;
+        let directory = if relative.as_os_str().is_empty() {
+            ".".to_owned()
+        } else {
+            relative
+                .to_str()
+                .context("Invalid Java module path")?
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        };
+        Ok(scenario(
+            format!("{} · {}", self.module, self.main_class),
+            json!({"request":"launch","projectName":self.module,
+                "moduleDirectory":directory,"mainClass":self.main_class}),
+        ))
+    }
+}
+
+impl Project {
+    pub fn java_main_in_file(
+        &self,
+        tree: WorktreeId,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<DebugScenario>>> {
+        let binding = Binding::for_launch(self, tree, false, cx);
+        cx.spawn(async move |_, cx| {
+            let binding = binding?;
+            let Some((owner, Some(root))) = binding.snapshot.source_ownership(&path) else {
+                return Ok(None);
+            };
+            let Some(name) = owner.name.as_deref() else {
+                return Ok(None);
+            };
+            ensure!(
+                !root.test && root.generated.is_none(),
+                "Choose a production Java source file"
+            );
+            binding.source(name, &path, false, cx)?;
+            let tools = binding.project.read_with(cx, |project, cx| {
+                project
+                    .lsp_store()
+                    .read(cx)
+                    .java_debug_tools_loaded(binding.id)
+            })?;
+            let entries = if tools {
+                binding
+                    .mains(cx)
+                    .await?
+                    .into_iter()
+                    .filter(|entry| entry.module == name && entry.path == path)
+                    .collect::<Vec<_>>()
+            } else {
+                let server = binding.server(cx)?;
+                let methods = crate::java_project::entry::main_methods(&server, &path).await?;
+                binding.server(cx)?;
+                let package = path
+                    .parent()
+                    .and_then(|parent| binding.snapshot.package_for_directory(parent))
+                    .context("No Java source package")?;
+                methods
+                    .into_iter()
+                    .map(|method| MainClass {
+                        module: name.to_owned(),
+                        main_class: qualified_name(&package, method.class),
+                        path: path.clone(),
+                    })
+                    .collect()
+            };
+            match entries.as_slice() {
+                [main] => main.application(&binding.snapshot).map(Some),
+                _ => Ok(None),
+            }
+        })
+    }
+}
+
+fn qualified_name(package: &str, class: String) -> String {
+    if package.is_empty() {
+        class
+    } else {
+        format!("{package}.{class}")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestClass {
     pub module: String,
@@ -171,6 +267,343 @@ impl TestItem {
 }
 
 impl Binding {
+    async fn materialize_application_sources(
+        &self,
+        locations: BTreeSet<PathBuf>,
+        cx: &mut AsyncApp,
+    ) -> Result<bool> {
+        let project = self.project.upgrade().context("Java project closed")?;
+        let pending = cx.update(|cx| {
+            crate::symbol_index::prepare_sources_for_tree(
+                &project,
+                Some(self.tree),
+                move |_, root, relative| {
+                    let directory = root.join(relative.as_std_path());
+                    // Resolve metadata only below the selected production roots or
+                    // along the ancestor chain to a specific saved configuration.
+                    directory
+                        .ancestors()
+                        .any(|parent| locations.contains(parent))
+                        || locations
+                            .range(directory.clone()..)
+                            .next()
+                            .is_some_and(|path| path.starts_with(&directory))
+                },
+                cx,
+            )
+        });
+        let complete = pending.await?;
+        self.server(cx)?;
+        Ok(complete)
+    }
+
+    pub(super) async fn application_entries(
+        &self,
+        requested: Option<&str>,
+        directory: Option<&Path>,
+        cx: &mut AsyncApp,
+    ) -> Result<(Vec<MainClass>, bool)> {
+        use futures::{StreamExt as _, stream};
+        self.server(cx)?;
+        let tools = self.project.read_with(cx, |project, cx| {
+            project
+                .lsp_store()
+                .read(cx)
+                .java_debug_tools_loaded(self.id)
+        })?;
+        if tools {
+            let mut entries = self.mains(cx).await?;
+            if let Some(directory) = directory {
+                entries.retain(|entry| {
+                    self.snapshot
+                        .source_ownership(&entry.path)
+                        .is_some_and(|(module, _)| module.directory == directory)
+                });
+            }
+            if let Some(main) = requested {
+                let locations = entries
+                    .iter()
+                    .filter(|entry| entry.main_class == main)
+                    .map(|entry| entry.path.clone())
+                    .collect::<BTreeSet<_>>();
+                if !locations.is_empty() {
+                    ensure!(
+                        self.materialize_application_sources(locations, cx).await?,
+                        "The Java source root is not fully available"
+                    );
+                }
+            }
+            return Ok((entries, false));
+        }
+        let requested_path = requested.map(|name| {
+            let outer = name.split('$').next().unwrap_or(name);
+            format!("{}.java", outer.replace('.', "/"))
+        });
+        let locations = self
+            .snapshot
+            .modules()
+            .filter(|module| directory.is_none_or(|directory| directory == module.directory))
+            .flat_map(|module| &module.roots)
+            .filter(|root| {
+                root.kind == crate::java_project::JavaRootKind::Source
+                    && !root.test
+                    && root.generated.is_none()
+            })
+            .map(|root| {
+                requested_path
+                    .as_ref()
+                    .map_or_else(|| root.path.clone(), |name| root.path.join(name))
+            })
+            .collect::<BTreeSet<_>>();
+        let loaded = self.materialize_application_sources(locations, cx).await?;
+        let (paths, mut partial) = self.native_candidates(requested, directory, cx).await?;
+        partial |= !loaded;
+        ensure!(
+            !partial || requested.is_none(),
+            "{}",
+            i18n::t("Java entry point scan incomplete. Check the source package and module.")
+        );
+        let java = self.server(cx)?;
+        let mut eligible = Vec::new();
+        for path in paths {
+            let Some((owner, Some(root))) = self.snapshot.source_ownership(&path) else {
+                continue;
+            };
+            let Some(name) = owner.name.as_deref() else {
+                continue;
+            };
+            if root.test || root.generated.is_some() || self.source(name, &path, false, cx).is_err()
+            {
+                continue;
+            }
+            let Some(package) = path
+                .parent()
+                .and_then(|path| self.snapshot.package_for_directory(path))
+            else {
+                continue;
+            };
+            eligible.push((path, name, package));
+        }
+        let mut results = Vec::new();
+        let mut requests = stream::iter(eligible)
+            .map(|(path, name, package)| {
+                let java = &java;
+                async move {
+                    let methods = crate::java_project::entry::main_methods(java, &path).await;
+                    (path, name, package, methods)
+                }
+            })
+            .buffer_unordered(4);
+        while let Some((path, name, package, methods)) = requests.next().await {
+            self.server(cx)?;
+            let methods = match methods {
+                Ok(methods) => methods,
+                Err(_) if requested.is_none() => {
+                    partial = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            for method in methods {
+                let main_class = qualified_name(&package, method.class);
+                if requested.is_none_or(|requested| requested == main_class)
+                    && class_name(&main_class)
+                {
+                    results.push(MainClass {
+                        module: name.to_owned(),
+                        main_class,
+                        path: path.clone(),
+                    });
+                }
+            }
+        }
+        results.sort_by(|left, right| {
+            (&left.module, &left.main_class).cmp(&(&right.module, &right.main_class))
+        });
+        Ok((results, partial))
+    }
+
+    async fn native_candidates(
+        &self,
+        requested: Option<&str>,
+        directory: Option<&Path>,
+        cx: &mut AsyncApp,
+    ) -> Result<(BTreeSet<PathBuf>, bool)> {
+        const LIMIT: usize = 256;
+        let tree = self.tree;
+        let model = self.snapshot.clone();
+        let (snapshot, index, mut candidates, access, fs) =
+            self.project.read_with(cx, |project, cx| {
+                let handle = project
+                    .worktree_for_id(tree, cx)
+                    .context("Java folder closed")?;
+                let access = crate::java_project::generated::Access::new(project, tree, cx)
+                    .context("Missing Java worktree")?;
+                let index = project
+                    .symbol_index
+                    .as_ref()
+                    .and_then(|index| index.upgrade())
+                    .map(|index| index.read(cx).snapshot());
+                let candidates = project
+                    .opened_buffers(cx)
+                    .into_iter()
+                    .filter_map(|buffer| {
+                        let file = buffer.read(cx).file()?;
+                        let path = crate::ProjectPath::from_file(file.as_ref(), cx);
+                        (path.worktree_id == tree && path.path.extension() == Some("java"))
+                            .then(|| model.root.join(path.path.as_std_path()))
+                    })
+                    .collect::<BTreeSet<_>>();
+                anyhow::Ok((
+                    handle.read(cx).snapshot(),
+                    index,
+                    candidates,
+                    access,
+                    project.fs().clone(),
+                ))
+            })??;
+        let requested = requested.map(str::to_owned);
+        let directory = directory.map(Path::to_owned);
+        let (mut candidates, missing, mut partial) = cx
+            .background_spawn(async move {
+                let mut partial = false;
+                let mut missing = Vec::new();
+                let allowed = |path: &Path| {
+                    let Ok(relative) = path.strip_prefix(&model.root) else {
+                        return false;
+                    };
+                    let Ok(relative) =
+                        util::rel_path::RelPath::new(relative, snapshot.path_style())
+                    else {
+                        return false;
+                    };
+                    access.allows(path)
+                        && snapshot.entry_for_path(&relative).is_some_and(|entry| {
+                            entry.is_file()
+                                && !entry.is_private
+                                && !entry.is_external
+                                && !entry.is_hidden
+                                && !entry.is_ignored
+                                && !entry.is_fifo
+                                && entry.canonical_path.is_none()
+                        })
+                        && model.source_ownership(path).is_some_and(|(module, root)| {
+                            directory
+                                .as_ref()
+                                .is_none_or(|directory| *directory == module.directory)
+                                && root.is_some_and(|root| !root.test && root.generated.is_none())
+                        })
+                };
+                let known = if requested.is_none() {
+                    index
+                        .map(|index| index.declaration_presence(&snapshot, "java", "main"))
+                        .unwrap_or_default()
+                } else {
+                    Default::default()
+                };
+                let mut budget = 16 * 1024 * 1024u64;
+                if let Some(main) = requested.as_deref() {
+                    let package = main.rsplit_once('.').map_or("", |(package, _)| package);
+                    candidates.retain(|path| {
+                        path.parent().is_some_and(|dir| {
+                            model.package_for_directory(dir).as_deref() == Some(package)
+                        })
+                    });
+                }
+                candidates.retain(|path| allowed(path));
+                let mut consider = |file: &worktree::Entry| {
+                    if file.path.extension() != Some("java")
+                        || !file.is_file()
+                        || known.get(&file.id) == Some(&false)
+                    {
+                        return true;
+                    }
+                    let path = model.root.join(file.path.as_std_path());
+                    if candidates.contains(&path) || !allowed(&path) {
+                        return true;
+                    }
+                    if known.contains_key(&file.id) {
+                        candidates.insert(path);
+                        if candidates.len() > LIMIT {
+                            partial = true;
+                            return false;
+                        }
+                    } else if file.size > budget || missing.len() >= 1024 {
+                        partial = true;
+                    } else {
+                        budget -= file.size;
+                        missing.push(path);
+                    }
+                    true
+                };
+                if let Some(main) = &requested {
+                    // Package-private top-level classes may live in any .java
+                    // file in the package. A filename hit in another module
+                    // cannot prove that the saved name is unique.
+                    let package = main.rsplit_once('.').map_or("", |(package, _)| package);
+                    let directories = model
+                        .modules()
+                        .filter(|module| {
+                            directory
+                                .as_deref()
+                                .is_none_or(|path| path == module.directory)
+                        })
+                        .flat_map(|module| model.package_directories(&module.directory, package))
+                        .collect::<BTreeSet<_>>();
+                    for dir in directories {
+                        let Some(relative) = dir.strip_prefix(&model.root).ok().and_then(|path| {
+                            util::rel_path::RelPath::new(path, snapshot.path_style()).ok()
+                        }) else {
+                            continue;
+                        };
+                        if !snapshot.child_entries(&relative).all(&mut consider) {
+                            break;
+                        }
+                    }
+                } else {
+                    for file in snapshot.files(false, 0) {
+                        if !consider(file) {
+                            break;
+                        }
+                    }
+                }
+                (candidates, missing, partial)
+            })
+            .await;
+        // A revoked worktree must not keep feeding the cold scan. Check the
+        // original grant again between bounded batches and before querying JDT.
+        for batch in missing.chunks(32) {
+            if candidates.len() >= LIMIT {
+                partial = true;
+                break;
+            }
+            self.server(cx)?;
+            let paths = batch.to_owned();
+            let fs = fs.clone();
+            let (matches, incomplete) = cx
+                .background_spawn(async move {
+                    let mut matches = Vec::new();
+                    let mut incomplete = false;
+                    for path in paths {
+                        match crate::java_project::source::read_document(&path, &fs).await {
+                            Ok(text) => {
+                                if text.to_string().contains("main") {
+                                    matches.push(path);
+                                }
+                            }
+                            Err(_) => incomplete = true,
+                        }
+                    }
+                    (matches, incomplete)
+                })
+                .await;
+            partial |= incomplete;
+            candidates.extend(matches);
+        }
+        partial |= candidates.len() > LIMIT;
+        Ok((candidates.into_iter().take(LIMIT).collect(), partial))
+    }
+
     pub(super) async fn mains(&self, cx: &mut AsyncApp) -> Result<Vec<MainClass>> {
         let entries: Vec<Entry> = self
             .command(
@@ -246,19 +679,15 @@ impl Binding {
 }
 
 impl JavaCatalog {
-    pub(super) async fn discover(binding: Binding, cx: &mut AsyncApp) -> Result<Self> {
+    pub(super) async fn applications(binding: Binding, cx: &mut AsyncApp) -> Result<Self> {
         let mut warnings = Vec::new();
-        let applications = match binding.mains(cx).await {
-            Ok(items) => items,
-            Err(error) => {
-                warnings.push(error.to_string());
-                Vec::new()
+        let applications = match binding.application_entries(None, None, cx).await {
+            Ok((items, partial)) => {
+                if partial {
+                    warnings.push(i18n::t("Some Java main classes have not been checked. Open the source file and refresh.").to_owned());
+                }
+                items
             }
-        };
-        let classes = binding.classes(cx).await;
-        let complete = classes.is_ok();
-        let classes = match classes {
-            Ok(items) => items,
             Err(error) => {
                 warnings.push(error.to_string());
                 Vec::new()
@@ -269,11 +698,32 @@ impl JavaCatalog {
             tree: binding.tree,
             revision: binding.snapshot.revision,
             applications,
-            classes,
+            classes: Vec::new(),
             warnings,
             binding,
-            complete,
+            complete: false,
         })
+    }
+
+    pub(super) async fn discover(binding: Binding, cx: &mut AsyncApp) -> Result<Self> {
+        let mut catalog = Self::applications(binding, cx).await?;
+        let binding = &catalog.binding;
+        let classes = if binding.require_tools {
+            binding.classes(cx).await
+        } else {
+            Err(anyhow::anyhow!(i18n::t(
+                "Java Run is available for verified main classes. Install Java debug and test tools for debugging and test discovery."
+            )))
+        };
+        match classes {
+            Ok(items) => {
+                catalog.complete = true;
+                catalog.classes = items;
+            }
+            Err(error) => catalog.warnings.push(error.to_string()),
+        }
+        binding.server(cx)?;
+        Ok(catalog)
     }
 
     pub fn is_current(&self, cx: &mut App) -> bool {
