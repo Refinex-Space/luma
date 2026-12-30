@@ -33,28 +33,28 @@ description: "按操作目标查找 Luma 的 20 项 Java 功能，涵盖项目�
 
 例如，要查依赖版本，在「查找操作」中输入 `Maven`，选择 **打开依赖分析器**。英文界面可直接搜索 `dependency analyzer`。如果命令没出现，先点一下相关文件的正文，再按 {#kb search::FindAction}。
 
-| 想做什么                                   | 从哪里打开                                                     | 命令                                                      |
-| ------------------------------------------ | -------------------------------------------------------------- | --------------------------------------------------------- |
-| [01 确认工程和模块](#project)              | 打开项目结构，核对工程、模块和构建环境                         | {#action workspace::OpenProjectStructure}                 |
-| [02 同步 Maven、运行目标](#maven)          | 右侧工具栏的 **m** 图标，或搜「Maven 项目」                    | {#action Maven::ToggleFocus}                              |
-| [03 选择和安装 JDK](#jdk)                  | 搜「JDK」「打开管理器」                                        | {#action jdk::OpenManager}                                |
-| [04 查定义、实现和用法](#navigation)       | Java 符号右键 → 查找 Java 用法                                 | {#action java::FindUsages}                                |
-| [05 看诊断并快速修复](#inspections)        | Java 右键 → Java 检查                                          | {#action java::OpenInspections}                           |
-| [06 连接 Spring、找 Bean](#spring)         | 搜「选择 Spring 语言服务器」，随后在 Java 里右键 → Spring Bean | {#action spring::ShowSpringBeans}                         |
-| [07 追踪依赖版本和引入路径](#dependencies) | Maven 面板 → 依赖分析器                                        | {#action Maven::OpenDependencyAnalyzer}                   |
-| [08 预览和撤销重构](#refactoring)          | Java 右键 → Java 重构                                          | {#action java::Refactor}                                  |
-| [09 运行应用、调试和测试](#debug-tests)    | 运行 → Java 应用程序，或搜「打开 Java 测试」                   | {#action java::EditApplication} / {#action java::ShowJavaTests} |
-| [10 管理 Spring Boot 服务](#dashboard)     | 搜「打开 Spring Boot 工作台」                                  | {#action spring::ShowBootDashboard}                       |
-| [11 看 Bean 依赖图](#bean-graph)           | Java 右键 → Spring Bean 依赖图                                 | {#action spring::ShowSpringBeanGraph}                     |
-| [12 按 URL 找 Controller](#endpoints)      | Java 右键 → REST 端点浏览器                                    | {#action spring::ShowSpringEndpoints}                     |
-| [13 比较配置和 Profile](#configuration)    | Java 或应用配置文件右键 → Spring 配置                          | {#action spring::ShowSpringConfiguration}                 |
-| [14 查看字节码和 JVM 数据](#jvm)           | Java 右键 → JVM 分析工作台                                     | {#action jvm::ShowJvmIntelligence}                        |
-| [15 检查 Lombok 和生成代码](#processors)   | Java 右键 → Java 注解处理                                      | {#action java::ShowAnnotationProcessing}                  |
-| [16 追踪实体和 SQL 映射](#persistence)     | Java 或 XML 右键 → Java 持久化映射                             | {#action java::ShowPersistence}                           |
-| [17 导入 Gradle、执行任务](#gradle)        | 构建脚本右键 → Gradle 项目                                     | {#action gradle::ShowGradleProjects}                      |
-| [18 追踪微服务调用](#services)             | Java 或应用配置文件右键 → 微服务浏览器                         | {#action spring::ShowMicroservices}                       |
-| [19 汇总质量和安全报告](#quality)          | Java 检查 → 检查 → Java 质量与安全                             | {#action code_quality::ShowJavaQuality}                   |
-| [20 给智能体提供 Java 上下文](#agent)      | 搜「显示 Java 上下文」                                         | {#action agent::ShowJavaContext}                          |
+| 想做什么                                   | 从哪里打开                                   | 命令                                                            |
+| ------------------------------------------ | -------------------------------------------- | --------------------------------------------------------------- |
+| [01 确认工程和模块](#project)              | 打开项目结构，核对工程、模块和构建环境       | {#action workspace::OpenProjectStructure}                       |
+| [02 同步 Maven、运行目标](#maven)          | 右侧工具栏的 **m** 图标，或搜「Maven 项目」  | {#action Maven::ToggleFocus}                                    |
+| [03 选择和安装 JDK](#jdk)                  | 搜「JDK」「打开管理器」                      | {#action jdk::OpenManager}                                      |
+| [04 查定义、实现和用法](#navigation)       | Java 符号右键 → 查找 Java 用法               | {#action java::FindUsages}                                      |
+| [05 看诊断并快速修复](#inspections)        | Java 右键 → Java 检查                        | {#action java::OpenInspections}                                 |
+| [06 连接 Spring、找 Bean](#spring)         | 项目结构 → 构建工具 → 语言服务               | {#action spring::ShowSpringBeans}                               |
+| [07 追踪依赖版本和引入路径](#dependencies) | Maven 面板 → 依赖分析器                      | {#action Maven::OpenDependencyAnalyzer}                         |
+| [08 预览和撤销重构](#refactoring)          | Java 右键 → Java 重构                        | {#action java::Refactor}                                        |
+| [09 运行应用、调试和测试](#debug-tests)    | 运行 → Java 应用程序，或搜「打开 Java 测试」 | {#action java::EditApplication} / {#action java::ShowJavaTests} |
+| [10 管理 Spring Boot 服务](#dashboard)     | 视图 → 工具窗口 → 服务                       | {#action spring::ShowBootDashboard}                             |
+| [11 看 Bean 依赖图](#bean-graph)           | Java 右键 → Spring Bean 依赖图               | {#action spring::ShowSpringBeanGraph}                           |
+| [12 按 URL 找 Controller](#endpoints)      | Java 右键 → REST 端点浏览器                  | {#action spring::ShowSpringEndpoints}                           |
+| [13 比较配置和 Profile](#configuration)    | Java 或应用配置文件右键 → Spring 配置        | {#action spring::ShowSpringConfiguration}                       |
+| [14 查看字节码和 JVM 数据](#jvm)           | Java 右键 → JVM 分析工作台                   | {#action jvm::ShowJvmIntelligence}                              |
+| [15 检查 Lombok 和生成代码](#processors)   | Java 右键 → Java 注解处理                    | {#action java::ShowAnnotationProcessing}                        |
+| [16 追踪实体和 SQL 映射](#persistence)     | Java 或 XML 右键 → Java 持久化映射           | {#action java::ShowPersistence}                                 |
+| [17 导入 Gradle、执行任务](#gradle)        | 构建脚本右键 → Gradle 项目                   | {#action gradle::ShowGradleProjects}                            |
+| [18 追踪微服务调用](#services)             | Java 或应用配置文件右键 → 微服务浏览器       | {#action spring::ShowMicroservices}                             |
+| [19 汇总质量和安全报告](#quality)          | Java 检查 → 检查 → Java 质量与安全           | {#action code_quality::ShowJavaQuality}                         |
+| [20 给智能体提供 Java 上下文](#agent)      | 搜「显示 Java 上下文」                       | {#action agent::ShowJavaContext}                                |
 
 ## 导入工程和配置工具链 {#project-setup}
 
@@ -162,14 +162,14 @@ description: "按操作目标查找 Luma 的 20 项 Java 功能，涵盖项目�
 
 ### 06 连接 Spring Tools 并定位 Bean {#spring}
 
-**入口** 在「查找操作」中搜 **选择 Spring 语言服务器**。如果已配置，直接打开 Spring 模块中的 Java 文件，在编辑器里右键选 **Spring Bean**。
+**入口** 打开 **项目结构 → 构建工具 → 语言服务**。如果已经配置，直接在 Spring 模块的 Java 文件中右键选 **Spring Bean**。
 
-首次配置时按下面的步骤操作。
+1. 从可信的 Spring Tools 发行包中取出 [Spring Boot 语言服务器](https://github.com/spring-projects/spring-tools/wiki/Developer-Manual-Integrate-Language-Server-Into-Client)。把可执行 JAR 和旁边的 `lib` 文件夹一起放到工作区外。
+2. 为 **Spring Tools** 选择 JDK 21 或更高版本，也可以保留自动选择。语言服务、JDT LS 和应用程序各自使用独立的 JDK。
+3. 在 **Spring Tools JAR（用户）** 下点 **选择可信 JAR…**，选择 `spring-boot-language-server-…-exec.jar`。核对路径后点 **应用**，允许 Luma 在本机受信任的 Spring 项目中运行它。要取消这次编辑，点 **放弃更改**。要断开服务，点 **清除绑定** 后再点 **应用**。
+4. 等待索引完成。打开 **Spring Bean**，输入 `OrderService` 或 Bean 名称，选中匹配项进入源码。
 
-1. 从可信来源获取 [Spring Boot Tools](https://open-vsx.org/extension/VMware/vscode-spring-boot) 发行包。将解压后的 `language-server` 文件夹放到工程目录之外，保留可执行 JAR 旁的 `lib` 文件夹。
-2. 在 **项目结构 → 构建工具 → 语言服务** 为 **Spring Tools** 选择 JDK 21 或更高版本。
-3. 执行 {#action spring::SelectSpringLanguageServer}，选择 `spring-boot-language-server-…-exec.jar`。选择文件即允许 Luma 在受信任的 Spring 项目中运行它。
-4. 等待索引完成。打开 **Spring Bean**，输入 `OrderService` 或 Bean 名称，选择匹配项进入源码。
+也可以执行 {#action spring::SelectSpringLanguageServer}。这个快捷入口在选中文件后立即保存用户级绑定，项目无法指定可执行 JAR。
 
 要从构造器参数或字段找实现，把光标放在注入点，选 **跳转到 Spring Bean**。反过来，从 Bean 定义选 **查找 Spring 注入点**。出现多个候选时，用[依赖图](#bean-graph)比较限定符和生效条件。
 
@@ -240,12 +240,16 @@ description: "按操作目标查找 Luma 的 20 项 Java 功能，涵盖项目�
 
 ### 10 管理多个 Spring Boot 服务 {#dashboard}
 
-**入口** [连接 Spring Tools](#spring)后，打开项目中的 Java 文件，执行 **打开 Spring Boot 工作台**。
+**入口** 打开 Spring Boot 主类，按 {#kb spring::ShowBootDashboard}，或选择 **视图 → 工具窗口 → 服务**。底部的 **服务** 窗口会定位到该主类所在模块，源码标签保持打开。尚未[连接 Spring Tools](#spring)时，可以点 **Java 应用程序…** 直接运行 Java 主类。
 
-1. 从列表中选主类。直接按 Java 模块类路径启动时选 **Java**。依赖构建插件启动逻辑时，选 **Maven** 或 **Gradle**，分别使用 `spring-boot:run` 或 `bootRun`。
-2. 选择运行 JDK，填写 **激活的 Spring Profile**。多个名称用逗号分隔，例如 `dev,local`。工作目录使用项目内的相对路径。端口留空会沿用应用配置，填 `0` 请求空闲端口。
-3. JVM 参数和程序参数分别使用 JSON 字符串数组，例如 `["-Xmx512m"]` 和 `["--spring.application.name=orders"]`。环境变量每行一个，单独填写名称可继承其值。保存配置后，临时填写的环境变量值不会随配置保存。
-4. 点 **运行** 或 **调试**，在 **日志** 核对启动结果。再选择另一个服务启动。要同时运行同一应用的两个实例，先换名称另存，再指定不同端口。点 **停止** 只结束选中的实例。
+1. 核对模块和主类。选 **Java** 使用模块类路径启动。需要构建插件时，选 **Maven** 或 **Gradle**，分别使用 `spring-boot:run` 或 `bootRun`。
+2. 选择运行 JDK，填写 **激活的 Spring Profile**。多个名称用逗号分隔，例如 `dev,local`。工作目录留空时使用模块目录，也可填相对工作区根目录的路径。端口留空沿用应用设置，填 `0` 请求空闲端口。
+3. 在 **JVM 参数** 中输入 `-Xmx512m -Djava.awt.headless=true`，在 **程序参数** 中输入 `--spring.application.name=orders`。含空格的单个参数用引号包住。环境变量每行一个，单写名称可继承其值。重开项目后需要重新输入临时值。
+4. 点 **运行** 或 **调试**，在 **日志** 中核对启动结果。在 **调试** 窗口可按 {#kb debugger::RerunSession} 重新启动，即使还没命中断点也能使用。要同时运行两个实例，先换名称另存，再指定不同端口或随机端口。**重启** 和 **停止** 只作用于选中实例。
+
+在服务列表中用 ↑ 和 ↓ 选应用，用 ← 看配置，→ 看日志，按 {#kb spring::OpenServiceSource} 回到主方法，按 {#kb spring::RerunService} 重新运行。按 Enter 编辑已停止的配置，用 Tab 切换字段，按 Esc 返回列表。同一应用重建索引时会保留草稿。撤销项目信任会停止服务并清除草稿。
+
+对已识别的 Boot 主类，也可在 **运行 → Java 应用程序…** 中编辑 Profile 和端口。主工具栏选中保存的配置后，即使切换到其他模块，运行和调试仍使用选定的启动目标。服务窗口会列出可以完整表示的项目配置。改名另存会创建本机副本，原项目配置保持不变。
 
 在 macOS 或 Linux 上，应用已开放本机 HTTP 健康端点时，可选监听端口，点 **检查健康状态**，核对地址后确认一次请求。默认路径是 `/actuator/health`。未开放或需要认证时，检查可能失败，请结合日志判断服务状态。
 

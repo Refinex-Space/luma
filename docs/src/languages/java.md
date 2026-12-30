@@ -445,38 +445,27 @@ does not enable production Spring support.
 
 ### Connect Spring Tools {#connect-spring-tools}
 
-1. Install [Spring Boot Tools](https://open-vsx.org/extension/VMware/vscode-spring-boot)
-   from a source you trust. Keep the language server's executable JAR and
-   the adjacent `lib` directory together outside your worktrees. Luma was
-   tested with the server distributed in version 2.5.0.
-2. In **JDK Manager**, choose a JDK 21 or newer for **Spring Tools**.
-   If you leave this unset, Luma looks for a compatible local installation.
-   JDT LS keeps its own JDK 25, and your modules keep their project JDKs.
-3. Run `spring::SelectSpringLanguageServer` in **Find Action** and
-   select the `spring-boot-language-server-…-exec.jar` file.
-   Selecting this file authorizes Luma to run it for trusted Spring
-   projects. Only choose a distribution you trust.
+1. Get the [Spring Boot language server](https://github.com/spring-projects/spring-tools/wiki/Developer-Manual-Integrate-Language-Server-Into-Client)
+   from a trusted Spring Tools distribution. Keep its executable JAR and
+   adjacent `lib` directory together outside your workspace.
+2. Open **Project Structure → Build tools → Language services**.
+   Select a JDK 21 or newer for **Spring Tools**, or let Luma find a
+   compatible installation. The language server has its own JDK.
+   JDT LS and the application keep their separate JDK selections.
+3. Under **Spring Tools JAR (user)**, click **Choose trusted JAR…**
+   and select `spring-boot-language-server-…-exec.jar`. Review the
+   path and choose **Apply**. This allows Luma to run that executable
+   in trusted Spring projects on this computer. **Discard Changes** cancels
+   your edits. Use **Clear binding** and **Apply** to disconnect the server.
+4. Open a Java file in a Spring module. After the import completes,
+   check the service status or open **Spring Beans**.
 
-You can also set an absolute path in your **user** settings. The following
-example uses a placeholder installation directory. Project settings
-cannot select this executable.
-
-```json [settings]
-{
-  "lsp": {
-    "spring-boot": {
-      "settings": {
-        "server_jar": "/opt/spring-tools/language-server/spring-boot-language-server-2.5.0-SNAPSHOT-exec.jar"
-      }
-    }
-  }
-}
-```
-
-To disconnect Spring Tools, remove `server_jar` from your user settings.
-If the service stops responding, use `spring::RestartSpringLanguageServer`.
-A restart sends the latest imported module classpaths to a new service
-instance. A build file change may need a JDT LS project reload first.
+The shortcut action {#action spring::SelectSpringLanguageServer} saves
+your selection immediately. A project cannot set the executable path.
+If the service stops responding, use **Restart service** in Project Structure
+or {#action spring::RestartSpringLanguageServer}. After a build file
+change, reload the Java project first so the new service receives the
+updated module classpaths.
 
 ### Navigate beans and injection points {#spring-bean-navigation}
 
@@ -677,8 +666,9 @@ references to that declaration.
   **Build dependencies** shows libraries identified on the production
   classpath. A client configured with a direct URL bypasses lookup by
   service name. The URL itself is withheld.
-- **Launch configurations** links to application entry points. Use
-  [Spring Boot Dashboard](#spring-boot-dashboard) to manage the services.
+- **Launch configurations** links to application entry points. When a
+  row identifies a local Boot application, open it in
+  [Services](#spring-boot-dashboard) to select the module without starting it.
 
 Enter comma-separated Spring profiles and apply them to compare static
 targets. This leaves application launch profiles and Maven profiles
@@ -702,37 +692,45 @@ scope or access limits. It does not establish that the service is offline.
 Switching selections or losing project trust clears the snapshot. Static
 matches remain independent of these observations.
 
-### Run services in the Spring Boot Dashboard {#spring-boot-dashboard}
+### Run Spring Boot applications in Services {#spring-boot-dashboard}
 
-[Connect Spring Tools](#connect-spring-tools), open a Java file and wait for
-project import. In a trusted, local, unshared workspace, run
-`spring::ShowBootDashboard` from **Find Action**. The dashboard lists
-Boot applications that Spring Tools identifies and JDT confirms have a
-runnable main method. If a service is missing, save your changes, check
-the module's build output and refresh the dashboard.
+Open the main class and press {#kb spring::ShowBootDashboard}, or choose
+**View → Tool Windows → Services**. The tool window keeps your editor
+open. It lists applications in trusted, unshared local projects where
+Spring Tools identifies the Boot entry point and JDT LS confirms the
+main method. If you have not [connected Spring Tools](#connect-spring-tools),
+choose **Java Application…** to run a Java main class directly.
 
-1. Choose an application and select the runtime. The JDK selector inherits
-   the run, module or project JDK from [JDK Manager](#jdk-manager). You can
-   choose a different application JDK for this configuration.
-2. Enter comma-separated Spring profiles, a worktree-relative working
-   directory and a server port. Leave the port empty to use the application's
-   settings or enter `0` to request a free port. The default directory is the
-   module directory.
-3. Enter JVM and program arguments as separate JSON arrays of strings, such
-   as `["-Xmx512m"]` and `["--spring.application.name=orders"]`. Enter one
-   environment variable per line. A name alone inherits the value. A
-   `NAME=value` assignment lasts for the current project session.
-4. Choose **Run** or **Debug**. For debugging, first
-   [install the Java debug tools](#debugging) and restart JDT LS. Use
-   the standard debugger panel for breakpoints, watches and stepping.
-5. Open **Logs** for the selected instance. To run the same application
-   twice, save a copy with another name and a different or random port.
-   **Stop** ends the selected launch. After an error, review its exit status
-   and recent logs, adjust the configuration and launch it again.
+1. Select the application and check its module. Choose **Java**, **Maven**
+   or **Gradle**. For Java launches, you can also edit **Active profiles**
+   and **Server port** in **Run → Java Application…** for a detected Boot
+   entry point. Pick the saved configuration on the main toolbar to run it
+   even when you are editing a different module.
+2. Choose the application JDK or keep the inherited selection from
+   [Project Structure](#jdk-manager). Enter profiles separated by commas,
+   such as `dev,local`. Leave the working directory empty to use the module
+   directory, or enter a path relative to the workspace root. Leave the
+   port empty to use the application's settings, or enter `0` for a free port.
+3. Enter JVM options such as `-Xmx512m -Djava.awt.headless=true` and
+   program arguments such as `--spring.application.name=orders` in their
+   respective fields. Quote individual arguments that contain spaces.
+   Enter one environment variable per line. A name alone inherits the
+   value. A `NAME=value` assignment lasts for the current project session.
+4. Choose **Run** or **Debug** and inspect **Logs**. Debugging requires
+   the [Java debug tools](#debugging). You can restart a running debug
+   session with {#kb debugger::RerunSession} in **Debug**, even before the first breakpoint.
+5. To run a second instance, save a copy with another name and a different
+   or random port. **Restart** replaces the selected instance. **Stop**
+   ends that instance. Review its exit status and logs after an error.
 
-Use the arrow keys to select a service and switch between the configuration
-and logs. Luma keeps up to 1,500 lines per instance in memory. Logs can
-contain application data. Review them before sharing.
+With the service list focused, press Up or Down to select an instance,
+Left for its configuration, Right for logs and {#kb spring::OpenServiceSource}
+to open the main method. Use {#kb spring::RerunService} to run it again.
+Press Enter to edit an idle configuration. Tab moves between fields and
+Escape returns to the list. Your draft survives reindexing of the same
+application. Revoking project trust stops the services and clears drafts.
+Luma keeps up to 1,500 log lines per instance in memory. Review logs for
+application data before sharing them.
 
 | Runtime | How Luma launches the application                                                                                                                                                                                                                                                                                                  |
 | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -745,10 +743,11 @@ the [Maven panel](#maven-projects). Build scripts and plugins can execute
 project code. Review them before trusting a workspace.
 
 **Save** stores a local configuration for this project under
-`spring-boot` in Luma's configuration directory. Compatible Java launch
-entries from the worktree's debug configurations appear with an `IDE ·`
-prefix. Change the name to save a local copy. Luma leaves the original
-configuration and build files intact.
+`spring-boot` in Luma's configuration directory. Services also lists
+project Java configurations whose module and launch options can be
+represented in full. Edit other configurations in **Java Application…**.
+To customize a project entry locally, change its name before saving.
+The original configuration and build files stay intact.
 
 Saved configurations keep environment variable names. Re-enter session
 values after reopening the project. Luma saves a limited set of ordinary
@@ -838,7 +837,7 @@ JDK for that worktree. Luma also requests this home for the build JVM.
 Gradle's own daemon JVM criteria can select a different runtime. Compare
 the reported build JVM with the configured launcher, the Project SDK
 and the compiler in each source set. The same Gradle JVM choice applies
-to processor imports and Gradle launches in Spring Boot Dashboard.
+to processor imports and Gradle launches in the Services tool window.
 Application runtimes and JDT LS have their own settings.
 
 Save changes to build scripts, catalogs or tool settings and refresh the
@@ -1122,7 +1121,7 @@ affected choice.
 | Module SDK                | Select an imported module or enter a relative folder such as `services/api`. Nested folders inherit the closest assignment.                              |
 | Language level            | Sets the target of managed `javac` tasks. If the task already sets a conflicting release, correct the task or the binding.                               |
 | Java compiler             | Selects the JDK for `javac`. An explicit project compiler also requests a forked compiler for Maven goals.                                               |
-| Gradle JVM                | Selects the launcher JDK for Gradle import, tasks, processor discovery and Gradle runs in Spring Boot Dashboard.                                         |
+| Gradle JVM                | Selects the launcher JDK for Gradle import, tasks, processor discovery and Gradle runs in the Services tool window.                                      |
 | Maven importer and runner | Choose separate JDKs for model import and goal execution. Sync again after a change.                                                                     |
 | Maven toolchain           | Offers this JDK to toolchain-aware Maven plugins through a temporary user toolchains file. Clear the selection to use the regular Maven toolchains file. |
 | JDT LS and Spring Tools   | Select a launch JDK for each installed service. Restart the affected language server to use the new VM.                                                  |
