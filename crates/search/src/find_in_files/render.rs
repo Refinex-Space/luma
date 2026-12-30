@@ -665,10 +665,11 @@ impl FindDialog {
                 .when(self.replace, |el| {
                     el.child(
                         Checkbox::new(("find-include", index), (!hit.excluded).into())
+                            .disabled(self.phase == Phase::Invalid)
                             .tooltip(Tooltip::text(ui::t("Include in replacement")))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.toggle_excluded(first, cx);
+                                this.toggle_excluded(first, window, cx);
                                 this.select(first, window, cx);
                             })),
                     )
@@ -722,6 +723,37 @@ impl FindDialog {
 
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.results.hits.is_empty() {
+            if self.problem_in_results()
+                && let Some(reason) = self.message(cx)
+            {
+                return v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .p_3()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::Warning)
+                            .size(IconSize::XLarge)
+                            .color(Color::Warning),
+                    )
+                    .child(
+                        div()
+                            .id("find-empty-problem")
+                            .debug_selector(|| "find-empty-problem".into())
+                            .role(Role::Alert)
+                            .aria_label(reason.clone())
+                            .min_h_0()
+                            .max_h(rems(7.))
+                            .max_w_full()
+                            .overflow_y_scroll()
+                            .whitespace_normal()
+                            .child(Label::new(reason).text_center()),
+                    )
+                    .into_any_element();
+            }
             let (icon, message) = match self.phase {
                 Phase::Waiting | Phase::Scanning => {
                     (IconName::MagnifyingGlass, ui::t("Searching…"))
@@ -771,15 +803,30 @@ impl FindDialog {
         .into_any_element()
     }
 
+    fn problem_in_results(&self) -> bool {
+        self.results.hits.is_empty()
+            && matches!(
+                self.phase,
+                Phase::Invalid | Phase::Incomplete | Phase::Cancelled
+            )
+    }
+
     fn render_footer(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let colors = cx.theme().colors();
-        let selected = self.results.selected();
+        let selected = self
+            .results
+            .selected()
+            .filter(|_| self.phase != Phase::Invalid);
         let count = self
             .results
             .hits
             .len()
             .saturating_sub(self.results.excluded);
-        let warning = self.message(cx);
+        let warning = if self.problem_in_results() {
+            None
+        } else {
+            self.message(cx)
+        };
         let expanded = self.confirming;
         v_flex()
             .flex_none()
@@ -821,6 +868,7 @@ impl FindDialog {
                         .child(
                             Button::new("find-confirm-all", ui::t("Replace all"))
                                 .style(ButtonStyle::Tinted(TintColor::Accent))
+                                .disabled(!self.can_run(Operation::All, cx))
                                 .end_icon(Icon::new(IconName::Return).size(IconSize::Small))
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.confirm_all(window, cx)),
@@ -925,6 +973,7 @@ impl FindDialog {
                                         )
                                         .label_size(LabelSize::Small)
                                         .tooltip(Tooltip::text(ui::t("Include all")))
+                                        .disabled(self.phase == Phase::Invalid)
                                         .on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 this.cancel_confirmation(cx);
@@ -1013,6 +1062,7 @@ impl Render for FindDialog {
             + if self.message(cx).is_some() { 1.5 } else { 0. };
         let preview_height = (height * 0.32).min(height - window.rem_size() * reserved);
         let preview = self.show_preview
+            && self.phase != Phase::Invalid
             && !self.results.hits.is_empty()
             && preview_height >= window.rem_size() * 4.;
         let layout = (
@@ -1079,8 +1129,8 @@ impl Render for FindDialog {
                     this.run(Operation::All, window, cx)
                 }),
             )
-            .on_action(cx.listener(|this, _: &ToggleExcluded, _, cx| {
-                this.toggle_excluded(this.results.selected, cx)
+            .on_action(cx.listener(|this, _: &ToggleExcluded, window, cx| {
+                this.toggle_excluded(this.results.selected, window, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &ResetFilters, window, cx| this.reset_filters(window, cx)),

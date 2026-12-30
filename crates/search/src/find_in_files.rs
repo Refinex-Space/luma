@@ -350,6 +350,7 @@ struct FindDialog {
     preserve_case: bool,
     use_mask: bool,
     filter: Option<Filter>,
+    structural_inputs: Option<structural::Inputs>,
     phase: Phase,
     error: Option<SharedString>,
     generation: usize,
@@ -357,7 +358,6 @@ struct FindDialog {
     applying: Option<Task<()>>,
     confirming: bool,
     confirmation_focus: FocusHandle,
-    resume: Option<replace::Resume>,
     results: Results,
     scroll: UniformListScrollHandle,
     preview: Arc<dyn PreviewBackend>,
@@ -375,6 +375,7 @@ impl ModalView for FindDialog {
     fn on_before_dismiss(&mut self, _: &mut Window, cx: &mut Context<Self>) -> DismissDecision {
         self.search.take();
         self.applying.take();
+        self.structural_inputs = None;
         self.remember(cx);
         DismissDecision::Dismiss(true)
     }
@@ -476,30 +477,42 @@ impl FindDialog {
                 .unzip();
             let mut subscriptions = Vec::new();
             if let Some(trust) = project::trusted_worktrees::TrustedWorktrees::try_get_global(cx) {
-                subscriptions.push(cx.subscribe(&trust, |dialog: &mut Self, _, event, cx| {
-                    if let project::trusted_worktrees::TrustedWorktreesEvent::Restricted(owner, _) =
-                        event
-                        && *owner == dialog.project.read(cx).worktree_store().downgrade()
-                    {
-                        dialog.clear_structural_results(cx);
-                    }
-                }));
+                subscriptions.push(cx.subscribe_in(
+                    &trust,
+                    window,
+                    |dialog: &mut Self, _, event, window, cx| {
+                        if let project::trusted_worktrees::TrustedWorktreesEvent::Restricted(
+                            owner,
+                            _,
+                        ) = event
+                            && *owner == dialog.project.read(cx).worktree_store().downgrade()
+                        {
+                            dialog.clear_structural_results(window, cx);
+                        }
+                    },
+                ));
             }
-            subscriptions.push(cx.subscribe(&project, |dialog: &mut Self, _, event, cx| {
-                if matches!(
-                    event,
-                    project::Event::RemoteIdChanged(_)
-                        | project::Event::Closed
-                        | project::Event::WorktreeRemoved(_)
-                        | project::Event::WorktreeAdded(_)
-                        | project::Event::WorktreePathsChanged { .. }
-                ) {
-                    dialog.clear_structural_results(cx);
-                }
-            }));
-            subscriptions.push(cx.observe_global::<settings::SettingsStore>(
-                |dialog: &mut Self, cx| {
+            subscriptions.push(cx.subscribe_in(
+                &project,
+                window,
+                |dialog: &mut Self, _, event, window, cx| {
+                    if matches!(
+                        event,
+                        project::Event::RemoteIdChanged(_)
+                            | project::Event::Closed
+                            | project::Event::WorktreeRemoved(_)
+                            | project::Event::WorktreeAdded(_)
+                            | project::Event::WorktreePathsChanged { .. }
+                    ) {
+                        dialog.clear_structural_results(window, cx);
+                    }
+                },
+            ));
+            subscriptions.push(cx.observe_global_in::<settings::SettingsStore>(
+                window,
+                |dialog: &mut Self, window, cx| {
                     if dialog.context == SearchContext::Structural
+                        && dialog.phase != Phase::Empty
                         && (dialog.confirming
                             || dialog.applying.is_some()
                             || dialog.pattern_input(cx).is_err()
@@ -509,7 +522,7 @@ impl FindDialog {
                                 .iter()
                                 .any(|file| !dialog.structural_current(file, cx)))
                     {
-                        dialog.clear_structural_results(cx);
+                        dialog.clear_structural_results(window, cx);
                     }
                 },
             ));
@@ -603,6 +616,7 @@ impl FindDialog {
                 preserve_case: preset.preserve_case,
                 use_mask: preset.mask.is_some(),
                 filter: None,
+                structural_inputs: None,
                 phase: Phase::Empty,
                 error: None,
                 generation: 0,
@@ -610,7 +624,6 @@ impl FindDialog {
                 applying: None,
                 confirming: false,
                 confirmation_focus: cx.focus_handle(),
-                resume: None,
                 results: Results::default(),
                 scroll: UniformListScrollHandle::new(),
                 preview,
@@ -781,13 +794,22 @@ impl FindDialog {
     }
 
     fn schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.schedule_with_resume(None, window, cx);
+    }
+
+    fn schedule_with_resume(
+        &mut self,
+        resume: Option<replace::Resume>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.generation += 1;
         let generation = self.generation;
         self.cancel_confirmation(cx);
         self.search.take();
         self.filter = None;
+        self.structural_inputs = None;
         self.error = None;
-        self.resume = None;
         self.results = Results::default();
         self.preview_task.take();
         self.replacement_preview = None;
@@ -797,6 +819,9 @@ impl FindDialog {
             return;
         }
 
+        if self.context == SearchContext::Structural {
+            self.structural_inputs = Some(structural::Inputs::capture(&self.project, window, cx));
+        }
         self.phase = Phase::Waiting;
         self.search = Some(cx.spawn_in(window, async move |dialog, cx| {
             cx.background_executor()
@@ -817,33 +842,42 @@ impl FindDialog {
                 Ok(None) => Ok(None),
                 Err(error) => Err(error),
             };
-            let Ok(Some((search, context, pattern))) = dialog.update(cx, |dialog, cx| {
-                if generation != dialog.generation {
-                    return None;
-                }
-                cx.notify();
-                match compiled.and_then(|pattern| dialog.build_filter(pattern, cx)) {
-                    Err(error) => {
-                        dialog.phase = Phase::Invalid;
-                        dialog.error = Some(error.to_string().into());
-                        None
+            let Ok(Some((search, context, pattern))) =
+                dialog.update_in(cx, |dialog, window, cx| {
+                    if generation != dialog.generation {
+                        return None;
                     }
-                    Ok(filter) => {
-                        let context = filter.context;
-                        let pattern = filter.pattern.clone();
-                        let search = dialog.project.update(cx, |project, cx| {
-                            if context == SearchContext::Anywhere {
-                                project.search_for_text_matches(filter.query.clone(), cx)
-                            } else {
-                                project.search(filter.query.clone(), cx)
+                    cx.notify();
+                    match compiled.and_then(|pattern| dialog.build_filter(pattern, cx)) {
+                        Err(error) => {
+                            dialog.phase = Phase::Invalid;
+                            dialog.error = Some(error.to_string().into());
+                            None
+                        }
+                        Ok(filter) => {
+                            let context = filter.context;
+                            if context == SearchContext::Structural {
+                                if !dialog.structural_roots_current(cx) {
+                                    dialog.invalidate_structural_results(window, cx);
+                                    return None;
+                                }
+                                dialog.track_structural_editors(window, cx);
                             }
-                        });
-                        dialog.phase = Phase::Scanning;
-                        dialog.filter = Some(filter);
-                        Some((search, context, pattern))
+                            let pattern = filter.pattern.clone();
+                            let search = dialog.project.update(cx, |project, cx| {
+                                if context == SearchContext::Anywhere {
+                                    project.search_for_text_matches(filter.query.clone(), cx)
+                                } else {
+                                    project.search(filter.query.clone(), cx)
+                                }
+                            });
+                            dialog.phase = Phase::Scanning;
+                            dialog.filter = Some(filter);
+                            Some((search, context, pattern))
+                        }
                     }
-                }
-            }) else {
+                })
+            else {
                 return;
             };
             let mut chunks = std::pin::pin!(search.rx.clone().ready_chunks(48));
@@ -1005,11 +1039,14 @@ impl FindDialog {
                                 !file.current(cx) || !dialog.structural_current(file, cx)
                             })
                         {
-                            dialog.clear_structural_results(cx);
+                            dialog.invalidate_structural_results(window, cx);
                             return false;
                         }
                         let start = dialog.results.hits.len();
                         for (file, mut hits) in batch {
+                            if context == SearchContext::Structural {
+                                dialog.watch_structural_file(&file, window, cx);
+                            }
                             for hit in &mut hits {
                                 hit.file = dialog.results.files.len();
                             }
@@ -1017,8 +1054,7 @@ impl FindDialog {
                             dialog.results.hits.append(&mut hits);
                         }
                         dialog.results.append_rows(start, dialog.replace);
-                        let restored = dialog
-                            .resume
+                        let restored = resume
                             .as_ref()
                             .and_then(|resume| resume.restore(&mut dialog.results, start));
                         if start == 0 || restored.is_some() {
@@ -1037,8 +1073,18 @@ impl FindDialog {
             }
             let incomplete = search.incomplete() || incomplete_syntax;
             if dialog
-                .update(cx, |dialog, cx| {
+                .update_in(cx, |dialog, window, cx| {
                     if dialog.generation == generation {
+                        if context == SearchContext::Structural
+                            && (!dialog.structural_roots_current(cx)
+                                || dialog.pattern_input(cx).is_err()
+                                || dialog.results.files.iter().any(|file| {
+                                    !file.current(cx) || !dialog.structural_current(file, cx)
+                                }))
+                        {
+                            dialog.invalidate_structural_results(window, cx);
+                            return;
+                        }
                         dialog.phase = if limited {
                             Phase::Limited
                         } else if incomplete {
@@ -1061,18 +1107,22 @@ impl FindDialog {
             return;
         }
         self.results.selected = index;
+        self.scroll
+            .scroll_to_item(self.results.selected_row(), ScrollStrategy::Nearest);
+        if self.phase == Phase::Invalid {
+            cx.notify();
+            return;
+        }
         if self.context == SearchContext::Structural
             && self
                 .results
                 .selected()
                 .is_none_or(|(file, _)| !file.current(cx) || !self.structural_current(file, cx))
         {
-            self.clear_structural_results(cx);
+            self.invalidate_structural_results(window, cx);
             return;
         }
         self.update_replacement_preview(cx);
-        self.scroll
-            .scroll_to_item(self.results.selected_row(), ScrollStrategy::Nearest);
         if self.show_preview
             && let Some((file, hit)) = self.results.selected()
         {
@@ -1109,9 +1159,12 @@ impl FindDialog {
         }
     }
 
-    fn toggle_excluded(&mut self, index: usize, cx: &mut Context<Self>) {
-        if !self.replace {
+    fn toggle_excluded(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.replace || self.phase == Phase::Invalid {
             return;
+        }
+        if self.confirmation_focus.is_focused(window) {
+            window.focus(&self.query.focus_handle(cx), cx);
         }
         self.cancel_confirmation(cx);
         if let Some(hit) = self.results.hits.get_mut(index) {
@@ -1146,6 +1199,9 @@ impl FindDialog {
     }
 
     fn jump(&mut self, split: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.phase == Phase::Invalid {
+            return;
+        }
         let Some((file, hit)) = self.results.selected() else {
             return;
         };

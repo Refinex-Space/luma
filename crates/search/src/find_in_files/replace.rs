@@ -1,4 +1,5 @@
 use super::*;
+use collections::{HashMap, hash_map::Entry};
 use editor::{HighlightKey, MultiBuffer, multibuffer_context_lines};
 use gpui::TaskExt as _;
 use language::Capability;
@@ -16,11 +17,82 @@ struct Target {
     ranges: Vec<Range<usize>>,
 }
 
+fn check_structural_files(
+    targets: &[Target],
+    inputs: &structural::Inputs,
+    project: &Project,
+    cx: &App,
+) -> impl Future<Output = Result<(), SharedString>> + use<> {
+    let fs = project.fs().clone();
+    let mut revisions = HashMap::default();
+    let files = targets
+        .iter()
+        .map(|target| {
+            let file = target.file.snapshot.file()?;
+            let path = project::ProjectPath::from_file(file.as_ref(), cx);
+            if let Entry::Vacant(slot) = revisions.entry(path.worktree_id) {
+                slot.insert(
+                    inputs
+                        .current_revision(path.worktree_id, project, cx)?
+                        .clone(),
+                );
+            }
+            let entry = project.entry_for_path(&path, cx)?;
+            Some((
+                project.absolute_path(&path, cx)?,
+                entry.inode,
+                entry.mtime,
+                entry.size,
+            ))
+        })
+        .collect::<Option<Vec<_>>>();
+    let stale = ui::t("Files changed. Refresh the search.");
+    let readonly = ui::t("Read-only or conflicting files. No replacements made.");
+    async move {
+        // A rename and recreation can finish before the watcher updates the
+        // buffer. Check the actual targets after preparing the excerpts.
+        let mut checks = futures::stream::iter(files.ok_or(stale)?)
+            .map(|(path, inode, mtime, size)| {
+                let fs = fs.clone();
+                async move {
+                    let metadata = fs.metadata(&path).await.map_err(|_| stale)?.ok_or(stale)?;
+                    if metadata.is_dir
+                        || metadata.is_fifo
+                        || metadata.is_symlink
+                        || metadata.inode != inode
+                        || Some(metadata.mtime) != mtime
+                        || metadata.len != size
+                    {
+                        return Err(stale);
+                    }
+                    if !metadata.is_writable {
+                        return Err(readonly);
+                    }
+                    Ok(())
+                }
+            })
+            .buffer_unordered(8);
+        while let Some(result) = checks.next().await {
+            result?;
+        }
+        // The repository scan can lag a checkout even when every target is unchanged.
+        for revision in revisions.into_values() {
+            revision
+                .verify_checkout(fs.as_ref())
+                .await
+                .map_err(|error| SharedString::from(ui::t(&error.to_string())))?;
+        }
+        Ok(())
+    }
+}
+
 type Edit = (Range<multi_buffer::Anchor>, Arc<str>);
 
 pub(super) struct Resume {
-    excluded: HashSet<(EntityId, Range<usize>)>,
-    next: Option<(EntityId, Range<usize>)>,
+    // The buffer store holds weak references. Keep the actual documents alive
+    // across the rescan, so an unopened result cannot lose its exclusions.
+    excluded: HashMap<Entity<Buffer>, HashSet<Range<usize>>>,
+    next: Option<(Entity<Buffer>, Range<usize>)>,
 }
 
 impl Resume {
@@ -30,12 +102,19 @@ impl Resume {
             let Some(file) = results.files.get(hit.file) else {
                 continue;
             };
-            let key = (file.buffer.entity_id(), hit.range.clone());
-            if self.excluded.contains(&key) {
+            if self
+                .excluded
+                .get(&file.buffer)
+                .is_some_and(|ranges| ranges.contains(&hit.range))
+            {
                 hit.excluded = true;
                 results.excluded += 1;
             }
-            if self.next.as_ref() == Some(&key) {
+            if self
+                .next
+                .as_ref()
+                .is_some_and(|(buffer, range)| *buffer == file.buffer && *range == hit.range)
+            {
                 selected = Some(index);
             }
         }
@@ -44,6 +123,50 @@ impl Resume {
 }
 
 impl FindDialog {
+    fn structural_targets_current(&self, operation: Operation, cx: &App) -> bool {
+        if self.context != SearchContext::Structural {
+            return true;
+        }
+        let Some(inputs) = &self.structural_inputs else {
+            return false;
+        };
+        if self.pattern_input(cx).is_err() {
+            return false;
+        }
+        let open = self.open_buffers(cx);
+        let mut previous = None;
+        for hit in self.included_hits(operation) {
+            if previous == Some(hit.file) {
+                continue;
+            }
+            let Some(file) = self.results.files.get(hit.file) else {
+                return false;
+            };
+            if !file.current(cx)
+                || !self.structural_current(file, cx)
+                || ((self.scope == Scope::Open || inputs.was_open(file))
+                    && !open.contains(&file.buffer))
+            {
+                return false;
+            }
+            previous = Some(hit.file);
+        }
+        true
+    }
+
+    fn check_targets(
+        &mut self,
+        operation: Operation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.filter.is_some() && !self.structural_targets_current(operation, cx) {
+            self.invalidate_structural_results(window, cx);
+            return false;
+        }
+        self.can_run(operation, cx)
+    }
+
     pub(super) fn replacement_query(&self, cx: &App) -> Option<SearchQuery> {
         Some(
             self.filter
@@ -62,7 +185,9 @@ impl FindDialog {
             return false;
         }
         if self.context == SearchContext::Structural
-            && !structural::available(self.project.read(cx), cx)
+            && (self.structural_inputs.is_none()
+                || !structural::available(self.project.read(cx), cx)
+                || (self.confirming && operation != Operation::All))
         {
             return false;
         }
@@ -85,15 +210,22 @@ impl FindDialog {
         }
     }
 
+    fn included_hits(&self, operation: Operation) -> impl Iterator<Item = &Hit> {
+        self.results
+            .hits
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, hit)| {
+                ((!self.replace || !hit.excluded)
+                    && (operation != Operation::Selected || index == self.results.selected))
+                    .then_some(hit)
+            })
+    }
+
     fn targets(&self, operation: Operation) -> Vec<Target> {
         let mut targets = Vec::<Target>::new();
         let mut previous = None;
-        for (index, hit) in self.results.hits.iter().enumerate() {
-            if (self.replace && hit.excluded)
-                || (operation == Operation::Selected && index != self.results.selected)
-            {
-                continue;
-            }
+        for hit in self.included_hits(operation) {
             if previous != Some(hit.file) {
                 let Some(file) = self.results.files.get(hit.file) else {
                     return Vec::new();
@@ -112,7 +244,7 @@ impl FindDialog {
     }
 
     pub(super) fn pin_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_run(Operation::Open, cx) {
+        if !self.check_targets(Operation::Open, window, cx) {
             return;
         }
         if self.context == SearchContext::Structural {
@@ -157,7 +289,7 @@ impl FindDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_run(operation, cx) {
+        if !self.check_targets(operation, window, cx) {
             return;
         }
         if operation == Operation::All {
@@ -170,7 +302,7 @@ impl FindDialog {
     }
 
     pub(super) fn confirm_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.confirming && self.can_run(Operation::All, cx) {
+        if self.confirming && self.check_targets(Operation::All, window, cx) {
             self.confirming = false;
             window.focus(&self.query.focus_handle(cx), cx);
             self.execute(Operation::All, window, cx);
@@ -195,6 +327,20 @@ impl FindDialog {
             return;
         }
         let generation = self.generation;
+        let disk_check = if pattern.is_some() && operation != Operation::Open {
+            let Some(inputs) = self.structural_inputs.as_ref() else {
+                self.invalidate_structural_results(window, cx);
+                return;
+            };
+            Some(check_structural_files(
+                &targets,
+                inputs,
+                self.project.read(cx),
+                cx,
+            ))
+        } else {
+            None
+        };
         let title = format!(
             "{} · {}",
             if operation == Operation::Open {
@@ -276,16 +422,28 @@ impl FindDialog {
                 anyhow::Ok(edits)
             }
             .await;
+            let disk_result = match disk_check {
+                Some(check) if result.is_ok() => check.await,
+                _ => Ok(()),
+            };
             dialog
                 .update_in(cx, |dialog, window, cx| {
                     if dialog.generation != generation || dialog.applying.is_none() {
                         return;
                     }
                     dialog.applying.take();
+                    if let Err(message) = disk_result {
+                        dialog.invalidate_structural_results(window, cx);
+                        dialog.error = Some(message);
+                        return;
+                    }
                     let result = result.and_then(|edits| {
                         dialog.apply(operation, targets, excerpts, edits, window, cx)
                     });
                     if let Err(error) = result {
+                        if !dialog.structural_targets_current(operation, cx) {
+                            dialog.invalidate_structural_results(window, cx);
+                        }
                         dialog.error = Some(error.to_string().into());
                     }
                     cx.notify();
@@ -343,7 +501,13 @@ impl FindDialog {
                     "{stale}"
                 );
             }
-            if self.scope == Scope::Open || file.key.sort_prefix.is_none() {
+            if self.scope == Scope::Open
+                || file.key.sort_prefix.is_none()
+                || self
+                    .structural_inputs
+                    .as_ref()
+                    .is_some_and(|inputs| inputs.was_open(file))
+            {
                 anyhow::ensure!(open.contains(&file.buffer.entity_id()), "{stale}");
             }
             if let Some(file) = buffer.file() {
@@ -398,6 +562,8 @@ impl FindDialog {
                     })
                     .collect()
             });
+            // Stop observing the original versions before publishing our own edits.
+            self.structural_inputs = None;
             // The result view has no selections or display state to preserve yet.
             // Attach it after committing, so it need not lay out both versions.
             let transaction = excerpts.update(cx, |excerpts, cx| {
@@ -447,8 +613,7 @@ impl FindDialog {
                 });
             }
             let resume = self.resume_after_edit(cx);
-            self.schedule(window, cx);
-            self.resume = Some(resume);
+            self.schedule_with_resume(Some(resume), window, cx);
         } else {
             cx.emit(DismissEvent);
             window.defer(cx, move |window, cx| {
@@ -481,7 +646,7 @@ impl FindDialog {
     }
 
     fn resume_after_edit(&self, cx: &App) -> Resume {
-        let mut excluded = HashSet::default();
+        let mut excluded = HashMap::<_, HashSet<_>>::default();
         let mut next = None;
         for (index, hit) in self.results.hits.iter().enumerate() {
             if !hit.excluded && (index <= self.results.selected || next.is_some()) {
@@ -493,11 +658,13 @@ impl FindDialog {
             let snapshot = file.buffer.read(cx).text_snapshot();
             let start = snapshot.summary_for_anchor(&file.snapshot.anchor_after(hit.range.start));
             let end = snapshot.summary_for_anchor(&file.snapshot.anchor_before(hit.range.end));
-            let key = (file.buffer.entity_id(), start..end);
             if hit.excluded {
-                excluded.insert(key);
+                excluded
+                    .entry(file.buffer.clone())
+                    .or_default()
+                    .insert(start..end);
             } else {
-                next = Some(key);
+                next = Some((file.buffer.clone(), start..end));
             }
         }
         Resume { excluded, next }
@@ -554,10 +721,17 @@ impl FindDialog {
         let Some((file, hit)) = self.results.selected() else {
             return;
         };
+        if self.context == SearchContext::Structural
+            && (!file.current(cx) || !self.structural_current(file, cx))
+        {
+            return;
+        }
         let Some(query) = self.replacement_query(cx) else {
             return;
         };
         let range = hit.range.clone();
+        let generation = self.generation;
+        let selected = self.results.selected;
         let snapshot = file.snapshot.clone();
         let pattern = self
             .filter
@@ -608,6 +782,15 @@ impl FindDialog {
                 .await;
             dialog
                 .update(cx, |dialog, cx| {
+                    if generation != dialog.generation
+                        || selected != dialog.results.selected
+                        || (dialog.context == SearchContext::Structural
+                            && dialog.results.selected().is_none_or(|(file, _)| {
+                                !file.current(cx) || !dialog.structural_current(file, cx)
+                            }))
+                    {
+                        return;
+                    }
                     dialog.replacement_preview = pair;
                     cx.notify();
                 })

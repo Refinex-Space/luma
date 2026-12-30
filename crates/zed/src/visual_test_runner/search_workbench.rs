@@ -303,9 +303,10 @@ pub(super) fn preview(
         keymap_editor::init(cx);
         file_finder::init_search_everywhere(cx, command_palette::searchable_command_name);
         project_symbols::init_with_search(cx, Some(|| Box::new(zed_actions::search::FindSymbol)));
+        cx.clear_key_bindings();
         for path in [
-            "keymaps/default-macos.json",
-            "keymaps/specific-overrides-macos.json",
+            settings::DEFAULT_KEYMAP_PATH,
+            settings::SPECIFIC_OVERRIDES_KEYMAP_PATH,
         ] {
             let mut bindings = settings::KeymapFile::load_asset_allow_partial_failure(path, cx)?;
             for binding in &mut bindings {
@@ -378,13 +379,17 @@ pub(super) fn preview(
     cx.foreground_executor.block_test(open)?;
     let shot = |name: &str, cx: &mut VisualTestAppContext| -> Result<()> {
         settle(cx);
-        cx.update_window(handle.into(), |_, window, _| window.refresh())?;
+        cx.update_window(handle.into(), |_, window, _| {
+            ensure!(!window.is_window_active(), "{name} activated the window");
+            window.refresh();
+            anyhow::Ok(())
+        })??;
         cx.run_until_parked();
         let mut file = tempfile::NamedTempFile::new_in(output)?;
         cx.capture_screenshot(handle.into())?
             .write_to(&mut file, image::ImageFormat::Png)?;
         file.persist(output.join(format!("{name}.png")))?;
-        println!("Captured {name}");
+        println!("Captured {name} active=false");
         Ok(())
     };
     let press = |keys: &str, cx: &mut VisualTestAppContext| {
@@ -535,9 +540,9 @@ pub(super) fn preview(
     ensure!(modal(cx)?, "No call source picker");
     input("subtotal", cx);
     shot("01-call-filtered", cx)?;
-    press("down down cmd-alt-p", cx);
+    press("down down alt-p", cx);
     shot("01-call-preview", cx)?;
-    press("cmd-alt-p escape", cx);
+    press("alt-p escape", cx);
     select(
         LIBRARY
             .rfind("postage")
@@ -565,7 +570,7 @@ pub(super) fn preview(
     ensure!(modal(cx)?, "No cross-file source picker");
     input(PRICING_PATH, cx);
     shot("01-cross-filtered", cx)?;
-    press("cmd-alt-p", cx);
+    press("alt-p", cx);
     shot("01-cross-preview", cx)?;
     ensure!(
         modal(cx)?
@@ -629,7 +634,7 @@ pub(super) fn preview(
             shot("01-dispatch-sources", cx)?;
             input(name, cx);
             shot("01-dispatch-filtered", cx)?;
-            press("cmd-alt-p", cx);
+            press("alt-p", cx);
         } else {
             cx.dispatch_action(handle.into(), picker::SetPreviewRight);
             input(name, cx);
@@ -702,21 +707,60 @@ pub(super) fn preview(
         "Missing structural undo"
     );
     press("cmd-w", cx);
-    press("cmd-t", cx);
+    press("cmd-alt-o", cx);
     ensure!(
         modal(cx)?,
         "Project symbols shortcut did not open the unified search"
     );
     input("summary", cx);
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let index = cx.update(|cx| project::symbol_index::SymbolIndex::shared(project.clone(), cx));
+    spring::wait_for(cx, 10, "unopened project symbol", |cx| {
+        let index = index.read(cx);
+        let progress = index.progress();
+        if progress.building {
+            return Ok(None);
+        }
+        let project = project.read(cx);
+        let path = project
+            .find_project_path(root.join("src/summary.rs"), cx)
+            .context("Missing summary file")?;
+        let allowed = project::symbol_index::navigation_scope(project, false, cx);
+        let versions = index.analysis_versions();
+        let matches = index.snapshot().search(
+            project::symbol_index::SymbolQuery {
+                text: "summary",
+                types: true,
+                members: true,
+                include_ignored: false,
+                limit: 20,
+                excluded: &Default::default(),
+            },
+            &Default::default(),
+        );
+        let found = matches
+            .iter()
+            .any(|item| item.symbol.path == path && item.is_current(project, cx));
+        let current = versions.is_current(path.worktree_id, project, cx);
+        let eligible = allowed(&path);
+        ensure!(
+            found && current && eligible,
+            "Unopened declaration unavailable. Root {:?}, candidates {}, found {found}, current {current}, eligible {eligible}",
+            index.roots(),
+            matches.len()
+        );
+        Ok(Some(()))
+    })?;
     shot("01-symbols", cx)?;
     press("alt-p", cx);
     shot("01-symbol-preview", cx)?;
     press("enter", cx);
-    let destination = workspace.read_with(cx, |workspace, cx| workspace.active_project_path(cx));
-    ensure!(
-        destination.is_some_and(|path| path.path.as_unix_str() == "src/summary.rs"),
-        "Did not navigate to the unopened symbol"
-    );
+    spring::wait_for(cx, 5, "jump to the unopened symbol", |cx| {
+        Ok(workspace
+            .read(cx)
+            .active_project_path(cx)
+            .filter(|path| path.path.as_unix_str() == "src/summary.rs"))
+    })?;
     shot("01-symbol-jump", cx)?;
     press("cmd-w", cx);
     cx.dispatch_action(handle.into(), zed_actions::search::FindClass);
@@ -891,7 +935,7 @@ pub(super) fn preview(
             Some(actions.actions.get(0)?.menu_label())
         })
     };
-    press("cmd-.", cx);
+    press("alt-enter", cx);
     shot("14b-action-keyboard", cx)?;
     ensure!(
         code_action(cx).as_deref() == Some(action_title),
@@ -916,7 +960,7 @@ pub(super) fn preview(
         document.read_with(cx, |editor, _| editor.has_mouse_context_menu()),
         "No editor menu"
     );
-    press("cmd-.", cx);
+    press("alt-enter", cx);
     shot("14c-menu-action", cx)?;
     ensure!(
         code_action(cx).as_deref() == Some(action_title)
@@ -1054,7 +1098,8 @@ pub(super) fn preview(
         );
         anyhow::Ok(())
     })??;
-    press("cmd-k cmd-right", cx);
+    cx.dispatch_action(handle.into(), workspace::ActivatePaneRight);
+    settle(cx);
     shot("15-empty-split", cx)?;
     ensure!(
         handle.update(cx, |_, window, cx| {
@@ -1073,7 +1118,8 @@ pub(super) fn preview(
             .is_focused(window))?,
         "Dismissing search did not restore the empty split"
     );
-    press("cmd-n", cx);
+    cx.dispatch_action(handle.into(), workspace::NewFile);
+    settle(cx);
     input("let ready = true;", cx);
     ensure!(
         handle.update(cx, |_, window, cx| {
