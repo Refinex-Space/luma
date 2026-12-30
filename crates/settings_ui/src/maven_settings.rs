@@ -1,15 +1,157 @@
 use super::*;
 use gpui::PathPromptOptions;
-use project::maven::environment::{Preview, PreviewInput};
+use project::maven::{
+    MavenStatus,
+    environment::{Preview, PreviewInput},
+};
+use project::trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent, WorktreeTrustVersion};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewIssue {
+    Unavailable,
+    Restricted,
+}
+
+impl PreviewIssue {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Unavailable => {
+                ui::t("Maven project unavailable. Reopen it from Project Structure.")
+            }
+            Self::Restricted => ui::t("Trust this project to preview its Maven environment."),
+        }
+    }
+}
+
+pub(super) struct Target {
+    owner: WeakEntity<Workspace>,
+    tree: Option<WeakEntity<Worktree>>,
+    directory: PathBuf,
+    reactor: Option<PathBuf>,
+}
+
+impl Target {
+    pub(super) fn capture(
+        owner: WeakEntity<Workspace>,
+        project: &Project,
+        directory: PathBuf,
+        cx: &App,
+    ) -> Self {
+        // Opening a settings window is deferred. A worktree reopened at the same
+        // path, or another workspace in the same window, is a different target.
+        let pom = directory.join("pom.xml");
+        let tree = directory
+            .is_absolute()
+            .then(|| project.find_project_path(&pom, cx))
+            .flatten()
+            .and_then(|path| project.worktree_for_id(path.worktree_id, cx))
+            .map(|tree| tree.downgrade());
+        let reactor = project
+            .maven_store()
+            .and_then(|store| store.read(cx).target_for_pom(&pom))
+            .map(|(root, _)| root.directory.clone());
+        Self {
+            owner,
+            tree,
+            directory,
+            reactor,
+        }
+    }
+
+    fn project(&self, cx: &App) -> Option<Entity<Project>> {
+        Some(self.owner.upgrade()?.read(cx).project().clone())
+    }
+
+    fn preview_input(
+        &mut self,
+        cx: &mut App,
+    ) -> Result<(PreviewInput, WorktreeTrustVersion), PreviewIssue> {
+        let project = self.project(cx).ok_or(PreviewIssue::Unavailable)?;
+        let project = project.read(cx);
+        let tree = self
+            .tree
+            .as_ref()
+            .and_then(|tree| tree.upgrade())
+            .ok_or(PreviewIssue::Unavailable)?;
+        let worktree = tree.read(cx);
+        let id = worktree.id();
+        let has_pom = |directory: &Path| {
+            project
+                .find_project_path(directory.join("pom.xml"), cx)
+                .filter(|path| path.worktree_id == id)
+                .is_some_and(|path| {
+                    worktree
+                        .entry_for_path(&path.path)
+                        .is_some_and(|entry| entry.is_file())
+                        && path.path.ancestors().all(|ancestor| {
+                            worktree.entry_for_path(ancestor).is_some_and(|entry| {
+                                !entry.is_ignored
+                                    && !entry.is_private
+                                    && !entry.is_hidden
+                                    && !entry.is_external
+                                    && entry.canonical_path.is_none()
+                            })
+                        })
+                })
+        };
+        if !project.is_local()
+            || project.is_shared()
+            || !worktree.is_local()
+            || !worktree.is_visible()
+            || worktree.is_single_file()
+            || project.worktree_for_id(id, cx).as_ref() != Some(&tree)
+            || !has_pom(&self.directory)
+        {
+            return Err(PreviewIssue::Unavailable);
+        }
+        let access = changes::ProjectSettingsTarget::grant(project, id, cx)
+            .ok_or(PreviewIssue::Restricted)?;
+        let store = project.maven_store().map(|store| store.read(cx));
+        let reactor = store.and_then(|model| {
+            model
+                .target_for_pom(&self.directory.join("pom.xml"))
+                .map(|(reactor, _)| reactor)
+        });
+        let directory = match reactor {
+            Some(root) => {
+                if root.status == MavenStatus::Restricted {
+                    return Err(PreviewIssue::Restricted);
+                }
+                if self
+                    .reactor
+                    .as_ref()
+                    .is_some_and(|previous| previous != &root.directory)
+                    || root.directory != self.directory && !has_pom(&root.directory)
+                {
+                    return Err(PreviewIssue::Unavailable);
+                }
+                self.reactor
+                    .get_or_insert_with(|| root.directory.clone())
+                    .as_path()
+            }
+            None if self.reactor.is_some() => return Err(PreviewIssue::Unavailable),
+            None => self.directory.as_path(),
+        };
+        let input = project
+            .maven_preview_input(id, directory, cx)
+            .filter(|input| input.root == tree.read(cx).abs_path())
+            .ok_or(PreviewIssue::Unavailable)?;
+        Ok((input, access))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct State {
     input: Option<PreviewInput>,
     preview: Option<Preview>,
     task: Option<Task<()>>,
+    target: Option<Target>,
+    access: Option<WorktreeTrustVersion>,
+    issue: Option<PreviewIssue>,
+    target_subscriptions: Vec<Subscription>,
     observer: Option<(gpui::EntityId, Subscription)>,
     roots: Vec<PathBuf>,
-    selected: Option<PathBuf>,
     editing: HashSet<&'static str>,
     dropped: HashMap<&'static str, String>,
     edit_revision: HashMap<&'static str, usize>,
@@ -24,11 +166,25 @@ impl State {
         *self.edit_revision.entry(key).or_default() += 1;
     }
 
-    pub fn clear_preview(&mut self) {
+    fn cancel_preview(&mut self) {
         self.input = None;
         self.task = None;
         self.preview = None;
+        self.access = None;
+    }
+
+    pub fn clear_preview(&mut self) {
+        self.cancel_preview();
+        self.issue = None;
         self.observer = None;
+        self.roots.clear();
+    }
+
+    pub(super) fn reset_target(&mut self) {
+        if self.target.take().is_some() {
+            self.target_subscriptions.clear();
+            self.clear_preview();
+        }
     }
 }
 
@@ -197,25 +353,71 @@ impl SettingsWindow {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn test_maven_target(&self) -> Option<&Path> {
+        self.maven
+            .target
+            .as_ref()
+            .map(|target| target.directory.as_path())
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn test_maven_home(&self) -> Option<PathBuf> {
         let preview = self.maven.preview.as_ref()?;
         preview.version.as_ref()?;
         preview.paths.get("maven.home").cloned()
     }
 
+    pub(super) fn select_maven_target(&mut self, target: Target, cx: &mut Context<Self>) {
+        self.maven.clear_preview();
+        self.maven.picker.hide(cx);
+        let subscriptions = &mut self.maven.target_subscriptions;
+        subscriptions.clear();
+        if let Some(owner) = target.owner.upgrade() {
+            subscriptions.push(cx.observe_release(&owner, |this, _, cx| {
+                this.maven.clear_preview();
+                cx.notify();
+            }));
+            let project = owner.read(cx).project().clone();
+            // Maven discovery is debounced and may not even be running yet.
+            // Do not retain results while waiting for its next notification.
+            subscriptions.push(cx.subscribe(&project, |_, _, event, cx| {
+                if matches!(
+                    event,
+                    project::Event::WorktreeRemoved(_)
+                        | project::Event::RemoteIdChanged(_)
+                        | project::Event::Closed
+                ) {
+                    cx.notify();
+                }
+            }));
+            if let Some(trust) = TrustedWorktrees::try_get_global(cx) {
+                let store = project.read(cx).worktree_store().downgrade();
+                subscriptions.push(cx.subscribe(&trust, move |_, _, event, cx| {
+                    let (TrustedWorktreesEvent::Restricted(changed, _)
+                    | TrustedWorktreesEvent::Trusted(changed, _)) = event;
+                    if *changed == store {
+                        cx.notify();
+                    }
+                }));
+            }
+        }
+        self.maven.target = Some(target);
+        cx.notify();
+    }
+
     pub(super) fn refresh_maven_preview(&mut self, cx: &mut Context<Self>) {
-        let project = self.active_project(cx);
+        let project = match &self.maven.target {
+            Some(target) => target.project(cx),
+            None => self.active_project(cx),
+        };
         let store = project
             .as_ref()
             .and_then(|project| project.read(cx).maven_store().cloned());
-        let mut input = None;
         self.maven.roots.clear();
-        if let Some(store) = store {
+        if let Some(store) = &store {
             if self.maven.observer.as_ref().map(|(id, _)| *id) != Some(store.entity_id()) {
-                self.maven.observer = Some((
-                    store.entity_id(),
-                    cx.observe(&store, |_, _, cx| cx.notify()),
-                ));
+                self.maven.observer =
+                    Some((store.entity_id(), cx.observe(store, |_, _, cx| cx.notify())));
             }
             self.maven.roots = store
                 .read(cx)
@@ -223,16 +425,29 @@ impl SettingsWindow {
                 .filter(|root| !store.read(cx).excluded(&root.directory))
                 .map(|root| root.directory.clone())
                 .collect();
-            if let Some(root) = self
-                .maven
-                .selected
-                .as_ref()
-                .filter(|path| self.maven.roots.contains(path))
-                .or_else(|| self.maven.roots.first())
-            {
-                input = store.update(cx, |store, cx| store.preview_input(root, cx));
-            }
+        } else {
+            self.maven.observer = None;
         }
+        let (input, access) = if let Some(target) = &mut self.maven.target {
+            match target.preview_input(cx) {
+                Ok((input, access)) => (Some(input), Some(access)),
+                Err(issue) => {
+                    self.maven.cancel_preview();
+                    if self.maven.issue != Some(issue) {
+                        self.maven.picker.hide(cx);
+                    }
+                    self.maven.issue = Some(issue);
+                    return;
+                }
+            }
+        } else {
+            let input = store.and_then(|store| {
+                let root = self.maven.roots.first()?;
+                store.update(cx, |store, cx| store.preview_input(root, cx))
+            });
+            (input, None)
+        };
+        self.maven.issue = None;
         let mut input = input.unwrap_or_else(|| {
             let config = self
                 .changes
@@ -253,15 +468,25 @@ impl SettingsWindow {
                 .and_then(|content| content.project.maven.clone())
                 .unwrap_or_default();
         }
-        if self.maven.input.as_ref() == Some(&input) {
+        if self.maven.input.as_ref() == Some(&input) && self.maven.access == access {
             return;
         }
+        self.maven.access = access;
         self.maven.input = Some(input.clone());
         self.maven.preview = None;
         self.maven.task = Some(cx.spawn(async move |this, cx| {
             let preview = cx.background_spawn(async move { input.inspect() }).await;
             this.update(cx, |this, cx| {
-                this.maven.preview = Some(preview);
+                // A revoke followed by a grant may be coalesced into a single frame.
+                if let Some(target) = &mut this.maven.target
+                    && !target
+                        .preview_input(cx)
+                        .is_ok_and(|(_, current)| Some(current) == access)
+                {
+                    this.maven.cancel_preview();
+                } else {
+                    this.maven.preview = Some(preview);
+                }
                 cx.notify();
             })
             .log_err();
@@ -297,17 +522,27 @@ impl SettingsWindow {
 
     fn home_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let preview = self.maven.preview.as_ref();
-        let config = self.maven.input.as_ref().map(|input| &input.config);
+        let config = self
+            .maven
+            .input
+            .as_ref()
+            .map(|input| &input.config)
+            .or_else(|| {
+                self.changes
+                    .content(&SettingsUiFile::User, cx)?
+                    .project
+                    .maven
+                    .as_ref()
+            });
         let wrapper = config.is_some_and(|config| config.require_wrapper == Some(true));
-        let home = config.and_then(|config| config.home.as_deref());
-        let automatic = !wrapper
-            && home.is_none()
-            && config.is_none_or(|config| config.use_wrapper != Some(false));
+        let has_home = config.is_some_and(|config| config.home.is_some());
+        let automatic =
+            !wrapper && !has_home && config.is_none_or(|config| config.use_wrapper != Some(false));
         let mode = if wrapper {
             ui::t("Use Maven Wrapper")
         } else if automatic {
             ui::t("Automatic")
-        } else if home.is_none() {
+        } else if !has_home {
             ui::t("System")
         } else {
             ui::t("Custom")
@@ -330,7 +565,7 @@ impl SettingsWindow {
                 )
                 .toggleable_entry(
                     ui::t("System"),
-                    !automatic && !wrapper && home.is_none(),
+                    !automatic && !wrapper && !has_home,
                     ui::IconPosition::End,
                     None,
                     |window, cx| {
@@ -362,9 +597,7 @@ impl SettingsWindow {
                     menu = menu.item(installation_entry(
                         label,
                         path.clone(),
-                        home.is_some()
-                            && !wrapper
-                            && preview.paths.get("maven.home") == Some(&item.home),
+                        has_home && !wrapper && preview.paths.get("maven.home") == Some(&item.home),
                         IconName::Maven,
                         move |window, cx| set_home(Some(path.clone()), false, window, cx),
                     ));
@@ -420,13 +653,28 @@ impl SettingsWindow {
         let editing = !home && stored.is_some() || self.maven.editing.contains(key);
         let mut heading = h_flex().gap_2().min_w_0().child(Label::new(title));
         let mut controls = h_flex().flex_none().gap_1();
-        if home && self.maven.roots.len() > 1 {
-            let selected = current.map(|input| input.directory.as_path());
+        if home
+            && (self.maven.roots.len() > 1
+                || (self.maven.issue.is_some() && !self.maven.roots.is_empty()))
+        {
+            let selected = current
+                .map(|input| input.directory.as_path())
+                .filter(|path| !path.as_os_str().is_empty());
             let this = cx.weak_entity();
+            let owner = match &self.maven.target {
+                Some(target) => Some(target.owner.clone()),
+                None => self.original_window.and_then(|handle| {
+                    handle
+                        .read(cx)
+                        .ok()
+                        .map(|multi| multi.workspace().downgrade())
+                }),
+            };
             let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
                 for root in &self.maven.roots {
                     let this = this.clone();
                     let root = root.clone();
+                    let owner = owner.clone();
                     menu = menu.toggleable_entry(
                         root.display().to_string(),
                         selected == Some(root.as_path()),
@@ -434,8 +682,17 @@ impl SettingsWindow {
                         None,
                         move |_, cx| {
                             this.update(cx, |this, cx| {
-                                this.maven.selected = Some(root.clone());
-                                cx.notify();
+                                if let Some(owner) =
+                                    owner.as_ref().and_then(|owner| owner.upgrade())
+                                {
+                                    let target = Target::capture(
+                                        owner.downgrade(),
+                                        owner.read(cx).project().read(cx),
+                                        root.clone(),
+                                        cx,
+                                    );
+                                    this.select_maven_target(target, cx);
+                                }
                             })
                             .log_err();
                         },
@@ -444,14 +701,18 @@ impl SettingsWindow {
                 menu
             });
             let label = selected
-                .and_then(|root| root.file_name())
-                .and_then(|name| name.to_str())
-                .unwrap_or(ui::t("Project"));
+                .map(|root| root.display().to_string())
+                .unwrap_or_else(|| ui::t("Choose a project root").to_owned());
             heading = heading.child(
-                DropdownMenu::new("maven-root", util::truncate_and_trailoff(label, 18), menu)
-                    .aria_label(ui::t("Project"))
-                    .trigger_tooltip(Tooltip::text(label.to_owned()))
-                    .tab_index(0),
+                DropdownMenu::new(
+                    "maven-root",
+                    util::truncate_and_remove_front(&label, 24),
+                    menu,
+                )
+                .aria_label(ui::t("Project"))
+                .aria_value(label.clone())
+                .trigger_tooltip(Tooltip::text(label))
+                .tab_index(0),
             );
         }
         if home {
@@ -566,6 +827,38 @@ impl SettingsWindow {
                     .child(heading)
                     .child(controls.ml_auto()),
             );
+        if home && let Some(issue) = self.maven.issue {
+            let message = issue.message();
+            body = body.child(
+                div()
+                    .id("maven-preview-issue")
+                    .role(Role::Alert)
+                    .aria_label(message)
+                    .child(
+                        Label::new(message)
+                            .size(LabelSize::Small)
+                            .color(Color::Warning),
+                    ),
+            );
+        } else if home
+            && self.maven.target.is_some()
+            && self.maven.roots.len() <= 1
+            && let Some(input) = current
+        {
+            let root = input.directory.display().to_string();
+            body = body.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        Label::new(ui::t("Build root"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(path_label("maven-root", root, Color::Default)),
+            );
+        }
         let mut path = h_flex().w_full().min_w_0().gap_1();
         if editing {
             path = path.child(
@@ -626,7 +919,9 @@ impl SettingsWindow {
             );
         } else {
             let text = resolved.clone().or(stored.clone()).unwrap_or_else(|| {
-                if preview.is_none() {
+                if self.maven.issue.is_some() || error {
+                    ui::t("Unavailable")
+                } else if preview.is_none() {
                     ui::t("Loading…")
                 } else {
                     item.metadata
@@ -827,4 +1122,225 @@ pub(super) fn render_list(
                     }),
                 )
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use project::trusted_worktrees::{self, PathTrust};
+
+    struct Fixture {
+        source: WindowHandle<MultiWorkspace>,
+        owner: Entity<Workspace>,
+        project: Entity<Project>,
+        settings: WindowHandle<SettingsWindow>,
+        directory: PathBuf,
+        tree: WorktreeId,
+    }
+
+    impl Fixture {
+        async fn new(cx: &mut TestAppContext) -> Self {
+            let (source, _) = crate::test::keymap_settings_source(cx).await;
+            let app = cx.update(|cx| {
+                trusted_worktrees::init(Default::default(), cx);
+                AppState::global(cx)
+            });
+            let first = Path::new(util::path!("/first/service"));
+            let second = Path::new(util::path!("/second/service"));
+            for root in [first, second] {
+                app.fs
+                    .as_fake()
+                    .insert_tree(root, serde_json::json!({"pom.xml": "<project/>"}))
+                    .await;
+            }
+            let project =
+                Project::test_with_worktree_trust(app.fs.clone(), [first, second], cx).await;
+            let tree = project.read_with(cx, |project, cx| {
+                project
+                    .find_project_path(second, cx)
+                    .expect("second root")
+                    .worktree_id
+            });
+            let owner = source
+                .update(cx, |multi, window, cx| {
+                    let owner = cx.new(|cx| Workspace::new(None, project.clone(), app, window, cx));
+                    multi.add(owner.clone(), window, cx);
+                    assert_ne!(multi.workspace(), &owner);
+                    owner
+                })
+                .expect("source workspace");
+            let settings =
+                cx.add_window(|window, cx| SettingsWindow::new(Some(source), window, cx));
+            settings
+                .update(cx, |settings, window, cx| {
+                    settings.stage(
+                        SettingsUiFile::User,
+                        |content, _| {
+                            let config = content.project.maven.get_or_insert_default();
+                            config.require_wrapper = Some(true);
+                            config.settings = Some(util::path!("/fixture/settings.xml").into());
+                            config.global_settings =
+                                Some(util::path!("/fixture/global.xml").into());
+                            config.toolchains = Some(util::path!("/fixture/toolchains.xml").into());
+                            config.global_toolchains =
+                                Some(util::path!("/fixture/tools.xml").into());
+                        },
+                        cx,
+                    );
+                    select_settings_file_target(
+                        SettingsFileTarget::Project(tree),
+                        settings,
+                        window,
+                        cx,
+                    );
+                    assert!(matches!(settings.current_file, SettingsUiFile::Project(_)));
+                })
+                .expect("unapplied draft");
+            let fixture = Self {
+                source,
+                owner,
+                project,
+                settings,
+                directory: second.to_owned(),
+                tree,
+            };
+            fixture.set_trust(true, cx);
+            fixture
+        }
+
+        fn set_trust(&self, granted: bool, cx: &mut TestAppContext) {
+            let store = self
+                .project
+                .read_with(cx, |project, _| project.worktree_store());
+            let trust = cx.read(|cx| TrustedWorktrees::try_get_global(cx).expect("trust store"));
+            trust.update(cx, |trusted, cx| {
+                let paths = collections::HashSet::from_iter([PathTrust::Worktree(self.tree)]);
+                if granted {
+                    trusted.trust(&store, paths, cx);
+                } else {
+                    trusted.restrict(store.downgrade(), paths, cx);
+                }
+            });
+            cx.run_until_parked();
+        }
+
+        fn discover(&self, cx: &mut TestAppContext) {
+            self.project.update(cx, |project, cx| project.maven(cx));
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+        }
+
+        fn open(&self, cx: &mut TestAppContext) {
+            self.source
+                .update(cx, |_, window, cx| {
+                    self.owner.update(cx, |workspace, cx| {
+                        open_maven_settings_for_root(workspace, self.directory.clone(), window, cx);
+                    });
+                })
+                .expect("source window");
+            cx.run_until_parked();
+        }
+
+        fn check(&self, issue: Option<PreviewIssue>, cx: &TestAppContext) {
+            self.settings
+                .read_with(cx, |settings, cx| {
+                    assert_eq!(settings.current_page().title, "Maven");
+                    assert_eq!(settings.current_file, SettingsUiFile::User);
+                    assert!(settings.changes.modified(&SettingsUiFile::User));
+                    assert!(!settings.changes.saving);
+                    assert_eq!(settings.maven.issue, issue);
+                    if issue.is_some() {
+                        assert!(settings.maven.input.is_none());
+                        assert!(settings.maven.preview.is_none());
+                        assert!(settings.maven.task.is_none());
+                    } else {
+                        let input = settings.maven.input.as_ref().expect("targeted preview");
+                        assert_eq!(input.directory, self.directory);
+                        assert_eq!(input.config.require_wrapper, Some(true));
+                        assert!(settings.maven.preview.is_some());
+                    }
+                    assert!(
+                        self.project
+                            .read(cx)
+                            .maven_store()
+                            .is_none_or(|store| store.read(cx).running().is_none())
+                    );
+                })
+                .expect("existing settings window");
+        }
+    }
+
+    #[gpui::test]
+    async fn maven_anchor_keeps_the_source_reactor_and_draft_across_trust_changes(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = Fixture::new(cx).await;
+        fixture.discover(cx);
+        fixture.open(cx);
+        fixture.check(None, cx);
+        fixture.set_trust(false, cx);
+        fixture.check(Some(PreviewIssue::Restricted), cx);
+        fixture.set_trust(true, cx);
+        fixture.check(None, cx);
+        fixture
+            .project
+            .update(cx, |project, cx| project.remove_worktree(fixture.tree, cx));
+        cx.run_until_parked();
+        fixture.check(Some(PreviewIssue::Unavailable), cx);
+        let (reopened, _) = fixture
+            .project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(&fixture.directory, true, cx)
+            })
+            .await
+            .expect("reopen the same path");
+        assert_ne!(reopened.read_with(cx, |tree, _| tree.id()), fixture.tree);
+        fixture.discover(cx);
+        fixture.check(Some(PreviewIssue::Unavailable), cx);
+    }
+
+    #[gpui::test]
+    async fn maven_anchor_does_not_start_discovery_or_fall_back_to_the_first_root(
+        cx: &mut TestAppContext,
+    ) {
+        let mut fixture = Fixture::new(cx).await;
+        fixture.open(cx);
+        fixture.check(None, cx);
+        assert!(
+            fixture
+                .project
+                .read_with(cx, |project, _| project.maven_store().is_none())
+        );
+        fixture.discover(cx);
+        fixture.open(cx);
+        fixture.check(None, cx);
+        fixture.directory.push("missing");
+        fixture.open(cx);
+        fixture.check(Some(PreviewIssue::Unavailable), cx);
+        cx.update(|cx| {
+            open_settings_editor_to_page(
+                "Maven",
+                Some(SettingsFileTarget::User),
+                Some(fixture.source),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        fixture
+            .settings
+            .read_with(cx, |settings, _| {
+                assert!(settings.maven.target.is_none());
+                assert!(settings.maven.issue.is_none());
+                let input = settings
+                    .maven
+                    .input
+                    .as_ref()
+                    .expect("ordinary system preview");
+                assert!(input.directory.as_os_str().is_empty());
+                assert_eq!(input.config.require_wrapper, Some(true));
+            })
+            .expect("normal settings reopen");
+    }
 }

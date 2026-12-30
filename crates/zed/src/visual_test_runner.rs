@@ -53,6 +53,7 @@
 //!   LUMA_SEARCH_VISUAL - Capture native search interactions in a light, dark or compact directory.
 //!   LUMA_MARKDOWN_VISUAL - Exercise the Markdown document in an absolute light, dark or compact directory.
 //!   LUMA_GIT_VISUAL - Capture the isolated Git workbench in an absolute dark, light, or compact directory.
+//!   LUMA_JAVA_STRUCTURE_VISUAL - Test project structure and build environment recovery in hidden windows.
 //!   LUMA_JDK_VISUAL - Capture the isolated JDK manager in this absolute directory.
 //!   LUMA_JDK_17, LUMA_JDK_21, LUMA_JDK_25 - Optional absolute homes for sample metadata.
 //!   LUMA_MAVEN_NAVIGATOR_HOME - Use an installed Maven home with the isolated inventory tree fixture.
@@ -148,6 +149,10 @@ mod project_views;
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/local_history.rs"]
 mod history_preview;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/java_structure.rs"]
+mod java_structure;
 
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/search_workbench.rs"]
@@ -346,7 +351,9 @@ fn main() {
         return;
     }
 
-    if let Some(output) = std::env::var_os("LUMA_JDK_VISUAL") {
+    if let Some(output) = std::env::var_os("LUMA_JAVA_STRUCTURE_VISUAL")
+        .or_else(|| std::env::var_os("LUMA_JDK_VISUAL"))
+    {
         if let Err(error) = run_isolated_jdk_visual(Path::new(&output)) {
             eprintln!("JDK visual test failed: {error:#}");
             std::process::exit(1);
@@ -634,6 +641,7 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         || std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL").is_some()
         || std::env::var_os("LUMA_SEARCH_VISUAL").is_some()
         || std::env::var_os("LUMA_LOCAL_HISTORY_VISUAL").is_some()
+        || std::env::var_os("LUMA_JAVA_STRUCTURE_VISUAL").is_some()
         || std::env::var_os("LUMA_MARKDOWN_VISUAL").is_some()
         || std::env::var_os("LUMA_GIT_VISUAL").is_some()
         || std::env::var_os("LUMA_JAVA_CONTEXT_VISUAL").is_some()
@@ -732,6 +740,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
 
     // Run until all initialization tasks complete
     cx.run_until_parked();
+    if let Some(output) = std::env::var_os("LUMA_JAVA_STRUCTURE_VISUAL") {
+        return java_structure::preview(&project_path, Path::new(&output), app_state, &mut cx);
+    }
     if let Some(output) = std::env::var_os("LUMA_JDK_VISUAL") {
         return run_jdk_preview(&project_path, Path::new(&output), app_state, &mut cx);
     }
@@ -2875,9 +2886,14 @@ fn run_isolated_jdk_visual(output: &Path) -> Result<()> {
         "Screenshots must stay outside JDK installations"
     );
 
+    let structure = std::env::var_os("LUMA_JAVA_STRUCTURE_VISUAL").is_some();
     let isolated = tempfile::Builder::new()
         .prefix("luma-jdk-")
-        .tempdir_in("/private/tmp")?;
+        .tempdir_in(if structure {
+            std::env::temp_dir()
+        } else {
+            PathBuf::from("/private/tmp")
+        })?;
     let base = isolated.path();
     let home = base.join("home");
     let root = base.join("store");
@@ -2917,6 +2933,7 @@ fn run_isolated_jdk_visual(output: &Path) -> Result<()> {
                         | "XPC_FLAGS"
                         | "__CF_USER_TEXT_ENCODING"
                         | "LUMA_JDK_VISUAL"
+                        | "LUMA_JAVA_STRUCTURE_VISUAL"
                         | "LUMA_JDK_17"
                         | "LUMA_JDK_21"
                         | "LUMA_JDK_25"
@@ -2926,6 +2943,9 @@ fn run_isolated_jdk_visual(output: &Path) -> Result<()> {
             }
         }
         std::env::set_var("HOME", &home);
+        std::env::set_var("CFFIXED_USER_HOME", &home);
+        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
         std::env::set_var("TMPDIR", &tmp);
         std::env::set_var("PATH", home.join("bin"));
     }
@@ -2995,7 +3015,13 @@ fn run_isolated_jdk_visual(output: &Path) -> Result<()> {
         serde_json::to_vec_pretty(&settings)?,
     )?;
     fs::create_dir_all(output)?;
-    ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
+    ui::i18n::init(
+        if structure && output.parent().is_some_and(|path| path.ends_with("en")) {
+            ui::i18n::Locale::English
+        } else {
+            ui::i18n::Locale::SimplifiedChinese
+        },
+    );
     run_visual_tests(root, false)
 }
 

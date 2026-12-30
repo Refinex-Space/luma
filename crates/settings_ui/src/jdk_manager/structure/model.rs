@@ -158,7 +158,8 @@ impl Module<'_> {
 pub(super) struct Model<'a> {
     pub modules: BTreeMap<PathBuf, Module<'a>>,
     pub issues: Vec<(Option<PathBuf>, String)>,
-    pub sdk_issues: Vec<(Option<PathBuf>, String, Section)>,
+    pub maven_issues: BTreeMap<PathBuf, &'static str>,
+    pub sdk_issues: Vec<(Option<PathBuf>, String, Section, JdkRole)>,
     pub loading: bool,
     pub imported: bool,
     pub launchers: BTreeSet<String>,
@@ -236,12 +237,10 @@ impl<'a> Model<'a> {
                 JavaImportStatus::Restricted => {
                     model.issues.push((None, ui::t("Restricted Mode").into()))
                 }
-                JavaImportStatus::Failed(message) => {
-                    model.issues.push((None, format!("JDT LS · {message}")))
-                }
+                JavaImportStatus::Failed(_) => {}
             }
             let Some(snapshot) = snapshot else { continue };
-            model.imported = true;
+            model.imported |= *status == JavaImportStatus::Ready;
             for module in snapshot
                 .modules()
                 .filter(|module| module.directory.starts_with(&root))
@@ -284,16 +283,18 @@ impl<'a> Model<'a> {
             if matches!(status, MavenStatus::Syncing) {
                 model.loading = true;
             }
-            if let MavenStatus::Failed(message) = status {
-                model
-                    .issues
-                    .push((Some(directory.clone()), format!("Maven · {message}")));
+            if matches!(status, MavenStatus::Failed(_)) {
+                model.maven_issues.insert(
+                    directory.clone(),
+                    ui::t("Maven import failed. Check the Maven settings and try again."),
+                );
+            } else if *stale {
+                model.maven_issues.insert(
+                    directory.clone(),
+                    ui::t("Maven model needs synchronization."),
+                );
             }
-            if *stale {
-                model.issues.push((
-                    Some(directory.clone()),
-                    ui::t("Maven model needs synchronization.").into(),
-                ));
+            if *stale || matches!(status, MavenStatus::Failed(_)) {
                 continue;
             }
             let Some(effective) = effective else { continue };

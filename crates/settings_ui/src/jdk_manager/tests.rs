@@ -3,7 +3,7 @@ use fs::{FakeFs, Fs as _};
 use gpui::{KeyUpEvent, Keystroke, TestAppContext};
 use serde_json::json;
 
-async fn project(cx: &mut TestAppContext) -> (Entity<Project>, Arc<FakeFs>) {
+pub(super) async fn project(cx: &mut TestAppContext) -> (Entity<Project>, Arc<FakeFs>) {
     cx.update(|cx| {
         let store = SettingsStore::test(cx);
         cx.set_global(store);
@@ -15,7 +15,23 @@ async fn project(cx: &mut TestAppContext) -> (Entity<Project>, Arc<FakeFs>) {
     fs.insert_tree("/project", json!({"api": {"Main.java": ""}}))
         .await;
     fs.insert_tree("/tools", json!({"App.java": ""})).await;
-    let project = Project::test(fs.clone(), ["/project".as_ref(), "/tools".as_ref()], cx).await;
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+    cx.update(|cx| trusted_worktrees::init(Default::default(), cx));
+    let project =
+        Project::test_with_worktree_trust(fs.clone(), ["/project".as_ref(), "/tools".as_ref()], cx)
+            .await;
+    let (store, trees, trust) = project.read_with(cx, |project, cx| {
+        (
+            project.worktree_store(),
+            project
+                .visible_worktrees(cx)
+                .map(|tree| PathTrust::Worktree(tree.read(cx).id()))
+                .collect(),
+            TrustedWorktrees::try_get_global(cx).expect("trust store"),
+        )
+    });
+    trust.update(cx, |trust, cx| trust.trust(&store, trees, cx));
+    cx.run_until_parked();
     (project, fs)
 }
 
@@ -94,6 +110,101 @@ async fn project_structure_targets_context_and_stages_sdk_changes(cx: &mut TestA
             );
         })
         .expect("stored settings");
+}
+
+#[gpui::test]
+async fn project_structure_preserves_the_draft_if_the_grant_changes_before_save(
+    cx: &mut TestAppContext,
+) {
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+    cx.update(|cx| {
+        let settings = SettingsStore::test(cx);
+        cx.set_global(settings);
+        trusted_worktrees::init(Default::default(), cx);
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+        editor::init(cx);
+        menu::init();
+    });
+    let fs = FakeFs::new(cx.executor());
+    let root = Path::new(util::path!("/api"));
+    fs.insert_tree(root, json!({"pom.xml":"<project/>"})).await;
+    fs.insert_tree(
+        paths::config_dir(),
+        json!({"settings.json":r#"{"tab_size":6}"#}),
+    )
+    .await;
+    let project = Project::test_with_worktree_trust(fs.clone(), [root], cx).await;
+    let (target, store, trust) = project.read_with(cx, |project, cx| {
+        (
+            project.find_project_path(root, cx).expect("project root"),
+            project.worktree_store(),
+            TrustedWorktrees::try_get_global(cx).expect("trust"),
+        )
+    });
+    let tree = target.worktree_id;
+    let paths = || collections::HashSet::from_iter([PathTrust::Worktree(tree)]);
+    trust.update(cx, |trust, cx| trust.trust(&store, paths(), cx));
+    let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+    workspace.update_in(cx, |workspace, window, cx| {
+        open_structure(
+            workspace,
+            &workspace::OpenProjectStructure {
+                target: Some(target),
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let handle = cx
+        .update(|_, cx| {
+            cx.windows()
+                .into_iter()
+                .find_map(|window| window.downcast::<JdkManager>())
+        })
+        .expect("project structure");
+    let jdk = std::env::temp_dir().join("jdk-after-confirm");
+    handle
+        .update(cx, |manager, _, cx| {
+            let scope = Scope {
+                root: root.to_owned(),
+                module: None,
+                run: None,
+            };
+            manager.assign(Some((scope, JdkRole::Project)), Some(jdk.clone()), cx);
+            manager.apply(cx);
+            assert!(manager.saving);
+            trust.update(cx, |trust, cx| {
+                trust.restrict(store.downgrade(), paths(), cx);
+                trust.trust(&store, paths(), cx);
+            });
+        })
+        .expect("queued save");
+    cx.run_until_parked();
+    let saved = fs.load(paths::settings_file()).await.expect("settings");
+    assert!(!saved.contains("jdk-after-confirm"));
+    handle
+        .update(cx, |manager, _, cx| {
+            assert!(manager.settings_modified());
+            assert!(!manager.saving);
+            assert!(matches!(manager.status, Some((_, Color::Error))));
+            assert_eq!(jdk_settings(cx), JdkSettingsContent::default());
+            manager.apply(cx);
+        })
+        .expect("explicit retry");
+    cx.run_until_parked();
+    handle
+        .update(cx, |manager, _, cx| {
+            assert!(!manager.settings_modified());
+            assert_eq!(
+                resolve_jdk(&jdk_settings(cx), root, None, JdkRole::Project, None).home,
+                Some(jdk)
+            );
+        })
+        .expect("new approval");
+    let saved = fs.load(paths::settings_file()).await.expect("settings");
+    assert!(saved.contains("tab_size") && saved.contains("jdk-after-confirm"));
 }
 
 #[gpui::test]

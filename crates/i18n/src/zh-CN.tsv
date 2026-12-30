@@ -3651,7 +3651,7 @@ Reveal in File Explorer	在文件资源管理器中显示
 Reveal in File Manager	在文件管理器中显示
 Reveal in Finder	在访达中显示
 Review	审查
-Review .zed/settings.json for any extensions or commands configured by this project.	请检查 .zed/settings.json 中此项目配置的扩展和命令。
+Review project commands and extensions before trusting the listed folders.	信任所列文件夹前，请先检查项目配置的命令和扩展。
 Review All Files	审查所有文件
 Review Before Sending	发送前请检查
 Review Changes	审查更改

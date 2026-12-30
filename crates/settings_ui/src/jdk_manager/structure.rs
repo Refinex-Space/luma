@@ -1,4 +1,7 @@
+mod build_tools;
+mod environment;
 mod model;
+pub(crate) use environment::{apply_installations, observe_service_failures};
 
 use super::*;
 use anyhow::Context as _;
@@ -40,6 +43,56 @@ const SECTIONS: [(Section, IconName, &str); 7] = [
     (Section::Download, IconName::Download, "Download JDK"),
     (Section::Problems, IconName::Warning, "Problems"),
 ];
+
+#[cfg(feature = "test-support")]
+pub(crate) struct PreviewSize(pub gpui::Size<Pixels>);
+
+#[cfg(feature = "test-support")]
+impl gpui::Global for PreviewSize {}
+
+pub(crate) fn preview_size(_cx: &App) -> Option<gpui::Size<Pixels>> {
+    #[cfg(feature = "test-support")]
+    if let Some(size) = _cx.try_global::<PreviewSize>() {
+        return Some(size.0);
+    }
+    None
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Debug)]
+pub struct ProjectStructurePreview {
+    pub section: &'static str,
+    pub loading: bool,
+    pub dirty: bool,
+    pub build: Option<PathBuf>,
+    pub inspected: bool,
+    pub repair: Option<JdkRole>,
+    pub installed: usize,
+}
+
+#[cfg(feature = "test-support")]
+impl ProjectStructurePreview {
+    pub fn read(handle: AnyWindowHandle, cx: &App) -> Option<Self> {
+        let manager = handle.downcast::<JdkManager>()?.read(cx).ok()?;
+        let state = manager.structure.as_ref()?;
+        let (scanning, build, inspected) = state.tools.preview();
+        let (_, _, section) = SECTIONS
+            .iter()
+            .find(|(section, _, _)| *section == state.section)?;
+        Some(Self {
+            section,
+            loading: scanning
+                || state.indexing.is_some()
+                || manager.scan.is_some()
+                || manager.saving,
+            dirty: manager.settings_modified(),
+            build,
+            inspected,
+            repair: state.environment.repair,
+            installed: manager.installations().len(),
+        })
+    }
+}
 
 fn row(label: impl Into<SharedString>, value: impl Into<SharedString>) -> Div {
     h_flex()
@@ -186,6 +239,8 @@ pub(super) struct Structure {
     tab: Tab,
     search: Entity<InputField>,
     index: Index,
+    tools: build_tools::BuildTools,
+    environment: environment::State,
     indexing: Option<Task<()>>,
     modules_scroll: ScrollHandle,
     page: usize,
@@ -194,6 +249,16 @@ pub(super) struct Structure {
 pub(crate) fn open_structure(
     workspace: &mut Workspace,
     action: &OpenProjectStructure,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    open_target(workspace, action, None, window, cx)
+}
+
+fn open_target(
+    workspace: &mut Workspace,
+    action: &OpenProjectStructure,
+    repair: Option<JdkRole>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -221,8 +286,11 @@ pub(crate) fn open_structure(
                     {
                         return false;
                     }
-                    window.activate_window();
+                    if preview_size(cx).is_none() {
+                        window.activate_window();
+                    }
                     manager.locate(target.clone(), context, role, window, cx);
+                    manager.locate_service(repair, target.as_ref(), cx);
                     true
                 })
                 .log_err()
@@ -232,6 +300,7 @@ pub(crate) fn open_structure(
             }
         }
         let display_id = cx.active_display().map(|display| display.id());
+        let preview = preview_size(cx);
         let open = cx.open_window(
             WindowOptions {
                 titlebar: Some(gpui::TitlebarOptions {
@@ -239,9 +308,11 @@ pub(crate) fn open_structure(
                     appears_transparent: true,
                     traffic_light_position: Some(gpui::point(px(12.), px(12.))),
                 }),
+                focus: preview.is_none(),
+                show: preview.is_none(),
                 window_bounds: Some(WindowBounds::centered(
                     display_id,
-                    size(px(1060.), px(710.)),
+                    preview.unwrap_or_else(|| size(px(1060.), px(710.))),
                     cx,
                 )),
                 window_min_size: Some(size(px(560.), px(360.))),
@@ -277,6 +348,8 @@ pub(crate) fn open_structure(
                         )
                         .detach();
                     manager.structure = Some(Structure {
+                        tools: Default::default(),
+                        environment: Default::default(),
                         saved: manager.settings.clone(),
                         owner: owner.downgrade(),
                         original,
@@ -302,6 +375,21 @@ pub(crate) fn open_structure(
                                 .is_some_and(|state| state.tree == Some(*id))
                             && changes.iter().any(|(path, _, change)| {
                                 model::manifest(path.file_name())
+                                    || matches!(
+                                        path.file_name(),
+                                        Some(
+                                            "gradlew"
+                                                | "gradlew.bat"
+                                                | "gradle-wrapper.jar"
+                                                | "gradle-wrapper.properties"
+                                                | "gradle.properties"
+                                                | "mvnw"
+                                                | "mvnw.cmd"
+                                                | "maven-wrapper.properties"
+                                                | "maven.config"
+                                                | ".gitignore"
+                                        )
+                                    )
                                     || (path.extension() == Some("java")
                                         && *change != project::PathChange::Updated)
                             })
@@ -310,15 +398,14 @@ pub(crate) fn open_structure(
                         }
                     })
                     .detach();
-                    if let Some(store) = manager.project.read(cx).maven_store().cloned() {
-                        cx.observe(&store, |_, _, cx| cx.notify()).detach();
-                    }
+                    manager.observe_environment(cx);
                     let weak = cx.weak_entity();
                     window.on_window_should_close(cx, move |window, cx| {
                         weak.update(cx, |this, cx| this.can_close(window, cx))
                             .unwrap_or(true)
                     });
-                    manager.locate(target, context, role, window, cx);
+                    manager.locate(target.clone(), context, role, window, cx);
+                    manager.locate_service(repair, target.as_ref(), cx);
                     window.focus(&manager.focus, cx);
                     manager
                 })
@@ -334,7 +421,7 @@ impl JdkManager {
         let check = |role, directory: Option<&Path>| {
             let selected = resolve_jdk(&self.settings, root, directory, role, None);
             let path = selected.home?;
-            let issue = match self.installations().iter().find(|jdk| jdk.home == path) {
+            let issue = match self.installation(&path) {
                 Some(installation) => {
                     conflict_message(installation, role, selected.language_level)?
                 }
@@ -363,15 +450,18 @@ impl JdkManager {
                     JdkRole::Project | JdkRole::Compiler => Section::Project,
                     _ => Section::Tools,
                 };
-                model.sdk_issues.push((None, message, section));
+                model.sdk_issues.push((None, message, section, role));
             }
         }
         for directory in model.modules.keys().filter(|path| path.as_path() != root) {
             for role in [JdkRole::Module, JdkRole::Compiler] {
                 if let Some(message) = check(role, Some(directory)) {
-                    model
-                        .sdk_issues
-                        .push((Some(directory.clone()), message, Section::Modules));
+                    model.sdk_issues.push((
+                        Some(directory.clone()),
+                        message,
+                        Section::Modules,
+                        role,
+                    ));
                 }
             }
         }
@@ -859,7 +949,7 @@ impl JdkManager {
             return div().into_any_element();
         };
         let font = theme_settings::setup_ui_font(window, cx);
-        let dirty = self.settings != state.saved;
+        let dirty = self.settings_modified();
         let project = self.project.read(cx);
         let choices: Vec<_> = project
             .visible_worktrees(cx)
@@ -902,8 +992,11 @@ impl JdkManager {
         };
         if available {
             self.add_sdk_issues(root, &mut model);
+            self.add_service_issues(&mut model, cx);
         }
-        let has_java = !model.modules.is_empty()
+        let has_java = state.index.has_java
+            || state.environment.repair.is_some()
+            || !model.modules.is_empty()
             || self.settings.projects.as_ref().is_some_and(|projects| {
                 root.to_str()
                     .is_some_and(|path| projects.contains_key(path))
@@ -969,7 +1062,7 @@ impl JdkManager {
                                     .unwrap_or_else(|| ui::t("Choose a project folder").into()),
                                 picker,
                             )
-                            .disabled(self.saving),
+                            .disabled(self.busy()),
                         ),
                 )
             })
@@ -991,7 +1084,7 @@ impl JdkManager {
         let compact = window.viewport_size().width < px(850.);
         let mut sidebar = v_flex()
             .id("structure-nav")
-            .w(if compact { px(135.) } else { px(178.) })
+            .w(px(178.))
             .flex_none()
             .h_full()
             .p_2()
@@ -1028,7 +1121,7 @@ impl JdkManager {
                 sidebar = sidebar.child(div().my_2().h_px().bg(cx.theme().colors().border));
             }
             let mut label = ui::t(key).to_string();
-            let count = model.issues.len() + model.sdk_issues.len();
+            let count = model.issues.len() + model.sdk_issues.len() + model.maven_issues.len();
             if section == Section::Problems && count > 0 {
                 label.push_str(&format!("  {count}"));
             }
@@ -1042,9 +1135,11 @@ impl JdkManager {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(state) = &mut this.structure {
                         state.section = section;
+                        state.environment.repair = None;
                         state.search.update(cx, |input, cx| input.clear(window, cx));
                     }
                     this.reset_scroll();
+                    this.refresh_build_tools(cx);
                     cx.notify();
                 })),
             );
@@ -1082,11 +1177,26 @@ impl JdkManager {
             } else {
                 ui::t("Choose a project folder")
             })),
-            _ if !available => content.child(Label::new(if restricted {
-                ui::t("Restricted Mode")
-            } else {
+            _ if restricted && local => content
+                .child(
+                    h_flex().gap_2()
+                        .child(Icon::new(IconName::Lock).size(IconSize::Small).color(Color::Warning))
+                        .child(Label::new(ui::t("Restricted Mode")).weight(FontWeight::SEMIBOLD)),
+                )
+                .child(detail(
+                    ui::t("Review project trust before loading the Java model or running build tools."),
+                    Color::Muted,
+                ))
+                .child(h_flex().child(
+                    Button::new("structure-trust", ui::t("Manage Trust"))
+                        .style(ButtonStyle::Outlined)
+                        .end_icon(Icon::new(IconName::ArrowUpRight).size(IconSize::Small))
+                        .tab_index(0isize)
+                        .on_click(cx.listener(|this, _, _, cx| this.review_trust(cx))),
+                )),
+            _ if !available => content.child(Label::new(
                 ui::t("Project structure requires a local, unshared project.")
-            })),
+            )),
             Section::Project => {
                 let systems = model
                     .modules
@@ -1134,7 +1244,8 @@ impl JdkManager {
                         .child(heading(ui::t("Java toolchain"), cx))
                         .child(self.render_binding(Some((&scope, JdkRole::Project)), window, cx))
                         .child(self.render_level(&scope, window, cx))
-                        .child(self.render_binding(Some((&scope, JdkRole::Compiler)), window, cx));
+                        .child(self.render_binding(Some((&scope, JdkRole::Compiler)), window, cx))
+                        .child(self.import_status(window, cx));
                     if let Some(path) = selected.filter(|path| {
                         state
                             .selected
@@ -1168,17 +1279,7 @@ impl JdkManager {
                 overview
             }
             Section::Tools => {
-                let mut tools = content;
-                for role in [
-                    JdkRole::MavenImporter,
-                    JdkRole::MavenRunner,
-                    JdkRole::MavenToolchain,
-                    JdkRole::Gradle,
-                    JdkRole::Jdtls,
-                    JdkRole::Spring,
-                ] {
-                    tools = tools.child(self.render_binding(Some((&scope, role)), window, cx));
-                }
+                let tools = self.render_environment(content, &scope, window, cx);
                 let tasks = self
                     .settings
                     .projects
@@ -1298,7 +1399,10 @@ impl JdkManager {
                 .child(state.search.clone())
                 .child(self.library_view(&model, root, &query, state.page, cx)),
             Section::Problems => {
-                if model.issues.is_empty() && model.sdk_issues.is_empty() {
+                if model.issues.is_empty()
+                    && model.sdk_issues.is_empty()
+                    && model.maven_issues.is_empty()
+                {
                     content = content.child(if !model.imported {
                         import_hint()
                     } else {
@@ -1308,7 +1412,7 @@ impl JdkManager {
                         )
                     });
                 }
-                for (index, (path, message, section)) in
+                for (index, (path, message, section, role)) in
                     model.sdk_issues.iter().cloned().enumerate()
                 {
                     let label = path
@@ -1335,9 +1439,29 @@ impl JdkManager {
                                             this.show_module(path, Tab::Sdk, cx);
                                         } else if let Some(state) = &mut this.structure {
                                             state.section = section;
+                                            state.environment.repair =
+                                                (section == Section::Tools).then_some(role);
                                             this.reset_scroll();
+                                            this.refresh_build_tools(cx);
                                             cx.notify();
                                         }
+                                    })),
+                            ),
+                    );
+                }
+                for (index, (directory, message)) in model.maven_issues.iter().enumerate() {
+                    let directory = directory.clone();
+                    let label = format!("Maven · {}", relative(root, &directory));
+                    content = content.child(
+                        v_flex()
+                            .gap_1()
+                            .pb_2()
+                            .child(Label::new(*message).color(Color::Warning))
+                            .child(
+                                Button::new(("structure-maven-issue", index), label)
+                                    .tab_index(0isize)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_build_tool(directory.clone(), false, cx);
                                     })),
                             ),
                     );
@@ -1389,16 +1513,20 @@ impl JdkManager {
             .py_2()
             .border_t_1()
             .border_color(cx.theme().colors().border_variant)
-            .child(div().min_w_0().flex_1().child(if self.saving {
-                detail(ui::t("Saving…"), Color::Muted)
-            } else if let Some((text, color)) = &self.status {
-                detail(text.clone(), *color)
-            } else {
-                detail(
-                    ui::t("JDK settings are stored on this computer."),
-                    Color::Muted,
-                )
-            }))
+            .child(div().min_w_0().flex_1().child(
+                if let Some(operation) = &state.environment.busy {
+                    detail(operation.label(), Color::Muted)
+                } else if self.saving {
+                    detail(ui::t("Saving…"), Color::Muted)
+                } else if let Some((text, color)) = &self.status {
+                    detail(text.clone(), *color)
+                } else {
+                    detail(
+                        ui::t("JDK settings are stored on this computer."),
+                        Color::Muted,
+                    )
+                },
+            ))
             .when(dirty, |footer| {
                 footer.child(
                     Button::new("discard-structure", ui::t("Discard Changes"))
@@ -1408,6 +1536,7 @@ impl JdkManager {
                             this.settings = jdk_settings(cx);
                             if let Some(state) = &mut this.structure {
                                 state.saved = this.settings.clone();
+                                state.environment.edits.clear();
                             }
                             this.status = None;
                             this.refresh(cx);
@@ -1420,8 +1549,10 @@ impl JdkManager {
                     .style(ButtonStyle::Filled)
                     .disabled(
                         !dirty
-                            || self.saving
-                            || (!available && self.settings.projects != state.saved.projects),
+                            || self.busy()
+                            || (!available
+                                && (self.settings.projects != state.saved.projects
+                                    || !state.environment.edits.is_empty())),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
             )
@@ -1493,6 +1624,7 @@ impl JdkManager {
             state.selected = Some(path);
             state.tab = tab;
         }
+        self.refresh_build_tools(cx);
         self.reset_scroll();
         cx.notify();
     }
@@ -1572,6 +1704,9 @@ impl JdkManager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy() {
+            return;
+        }
         let Some(state) = &mut self.structure else {
             return;
         };
@@ -1586,7 +1721,9 @@ impl JdkManager {
         };
         drop(trees);
         let id = tree.as_ref().map(|tree| tree.read(cx).id());
-        if state.tree != id && (state.saved != self.settings || self.saving) {
+        if state.tree != id
+            && (state.saved != self.settings || !state.environment.edits.is_empty() || self.saving)
+        {
             self.status = Some((
                 ui::t("Apply or discard changes before switching projects.").into(),
                 Color::Warning,
@@ -1595,6 +1732,7 @@ impl JdkManager {
             return;
         }
         state.tree = id;
+        state.environment.repair = None;
         self.root = tree.map(|tree| tree.read(cx).abs_path().to_path_buf());
         state.selected = self
             .root
@@ -1613,6 +1751,7 @@ impl JdkManager {
         self.status = None;
         self.reset_scroll();
         self.index(cx);
+        self.refresh(cx);
         if let (Some(role), Some(folder)) = (role, target)
             && Some(folder.worktree_id) == id
             && let Some(tree) = self
@@ -1669,11 +1808,13 @@ impl JdkManager {
                 if let Some(state) = &mut this.structure {
                     state.index = index;
                     state.indexing = None;
+                    this.refresh_build_tools(cx);
                     cx.notify();
                 }
             })
             .log_err();
         }));
+        self.refresh_build_tools(cx);
     }
 
     fn reset_scroll(&mut self) {
@@ -1681,6 +1822,66 @@ impl JdkManager {
         if let Some(state) = &mut self.structure {
             state.page = 0;
             state.modules_scroll.set_offset(Default::default());
+        }
+    }
+
+    fn review_trust(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = &self.structure else { return };
+        let (Some(owner), Some(tree), Some(root)) =
+            (state.owner.upgrade(), state.tree, self.root.as_deref())
+        else {
+            return;
+        };
+        let opened = state.original.update(cx, |view, window, cx| {
+            if let Ok(multi) = view.downcast::<workspace::MultiWorkspace>()
+                && multi.read(cx).workspace() != &owner
+            {
+                return false;
+            }
+            let project = owner.read(cx).project();
+            let Some(trust) = TrustedWorktrees::try_get_global(cx) else {
+                return false;
+            };
+            if project != &self.project
+                || !project.read(cx).is_local()
+                || project.read(cx).is_shared()
+                || !trust
+                    .read(cx)
+                    .restricted_worktrees(&project.read(cx).worktree_store(), cx)
+                    .iter()
+                    .any(|(id, path)| *id == tree && path.as_ref() == root)
+            {
+                return false;
+            }
+            let Some(target) = project.read(cx).worktree_for_id(tree, cx) else {
+                return false;
+            };
+            if preview_size(cx).is_none() {
+                window.activate_window();
+            }
+            owner.update(cx, |workspace, cx| {
+                use workspace::security_modal::SecurityModal;
+                if workspace.active_modal::<SecurityModal>(cx).is_none() {
+                    if workspace.has_active_modal(window, cx) {
+                        return false;
+                    }
+                    workspace.show_worktree_trust_security_modal(true, window, cx);
+                }
+                let Some(prompt) = workspace.active_modal::<SecurityModal>(cx) else {
+                    return false;
+                };
+                prompt.update(cx, |prompt, cx| prompt.review_only(&target, cx));
+                window.focus(&prompt.focus_handle(cx), cx);
+                true
+            })
+        });
+        if opened.log_err() != Some(true) {
+            self.status = Some((
+                ui::t("The selected project changed. Reopen Project Structure and try again.")
+                    .into(),
+                Color::Warning,
+            ));
+            cx.notify();
         }
     }
 
@@ -1698,11 +1899,9 @@ impl JdkManager {
             cx.notify();
             return false;
         }
-        if self
-            .structure
-            .as_ref()
-            .is_some_and(|state| state.saved != self.settings)
-        {
+        if self.structure.as_ref().is_some_and(|state| {
+            state.saved != self.settings || !state.environment.edits.is_empty()
+        }) {
             let answer = window.prompt(
                 gpui::PromptLevel::Warning,
                 ui::t("Discard project structure changes?"),
@@ -1726,26 +1925,7 @@ impl JdkManager {
     }
 
     pub(super) fn apply(&mut self, cx: &mut Context<Self>) {
-        let Some(state) = &self.structure else { return };
-        if self.saving || state.saved == self.settings {
-            return;
-        }
-        let previous = state.saved.clone();
-        let next = self.settings.clone();
-        self.write_settings(
-            cx,
-            Some(ui::t(
-                "Saved locally. Resync build tools or restart affected language servers.",
-            )),
-            move |current| {
-                ensure!(
-                    *current == previous,
-                    ui::t("JDK settings changed in another window. Discard changes and try again.")
-                );
-                *current = next;
-                Ok(())
-            },
-        );
+        self.apply_settings(None, cx)
     }
 
     fn open_manifest(&mut self, path: ProjectPath, cx: &mut Context<Self>) {
@@ -1758,7 +1938,9 @@ impl JdkManager {
             let result = async {
                 original
                     .update(cx, |_, window, cx| {
-                        window.activate_window();
+                        if preview_size(cx).is_none() {
+                            window.activate_window();
+                        }
                         owner.update(cx, |workspace, cx| {
                             workspace.open_path(path, None, true, window, cx)
                         })

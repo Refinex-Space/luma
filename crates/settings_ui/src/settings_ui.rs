@@ -3,6 +3,7 @@ mod choice_fields;
 mod collection_fields;
 mod components;
 mod jdk_manager;
+
 mod map_fields;
 mod maven_settings;
 mod page_data;
@@ -466,6 +467,14 @@ struct SettingsFieldMetadata {
     treat_missing_text_as_empty: bool,
 }
 
+#[cfg(feature = "test-support")]
+pub use jdk_manager::ProjectStructurePreview;
+
+#[cfg(feature = "test-support")]
+pub fn set_project_structure_preview_size(size: gpui::Size<gpui::Pixels>, cx: &mut gpui::App) {
+    cx.set_global(jdk_manager::PreviewSize(size));
+}
+
 pub fn init(cx: &mut App) {
     init_renderers(cx);
     let queue = ProjectSettingsUpdateQueue::new(cx);
@@ -501,7 +510,10 @@ pub fn init(cx: &mut App) {
         open_skill_creator(pages::SkillCreatorOpenMode::Url { initial_url }, None, cx);
     });
 
-    cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
+    cx.observe_new(|workspace: &mut workspace::Workspace, window, cx| {
+        if let Some(window) = window {
+            jdk_manager::observe_service_failures(workspace, window, cx);
+        }
         workspace
             .register_action(jdk_manager::open)
             .register_action(jdk_manager::open_structure)
@@ -811,6 +823,26 @@ fn open_settings_editor_to_page(
     });
 }
 
+pub(crate) fn open_maven_settings_for_root(
+    workspace: &mut Workspace,
+    directory: PathBuf,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let target = maven_settings::Target::capture(
+        cx.weak_entity(),
+        workspace.project().read(cx),
+        directory,
+        cx,
+    );
+    let source = window.window_handle().downcast::<MultiWorkspace>();
+    open_settings_editor_with(source, cx, move |settings, window, cx| {
+        select_settings_file_target(SettingsFileTarget::User, settings, window, cx);
+        settings.select_maven_target(target, cx);
+        settings.open_root_page("Maven", window, cx);
+    });
+}
+
 const LANGUAGE_FIELD_PREFIX: &str = "languages.$(language).";
 
 fn language_path(language: &str) -> SharedString {
@@ -990,6 +1022,7 @@ fn open_settings_editor_with(
             },
         };
 
+        let visible = jdk_manager::preview_size(cx).is_none();
         let open_window = cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
@@ -997,8 +1030,8 @@ fn open_settings_editor_with(
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(12.0), px(12.0))),
                 }),
-                focus: true,
-                show: true,
+                focus: visible,
+                show: visible,
                 is_movable: true,
                 kind: gpui::WindowKind::Normal,
                 window_background: cx.theme().window_background_appearance(),
@@ -2976,13 +3009,16 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.maven.reset_target();
         if workspace.is_some() && self.original_window != workspace {
             self.original_window = workspace;
             self.unavailable_action_page = None;
             self.fetch_files(window, cx);
             cx.notify();
         }
-        window.activate_window();
+        if jdk_manager::preview_size(cx).is_none() {
+            window.activate_window();
+        }
     }
 
     #[track_caller]
