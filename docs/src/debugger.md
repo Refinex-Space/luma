@@ -5,13 +5,7 @@ description: Debug code in Luma with the Debug Adapter Protocol (DAP). Breakpoin
 
 # Debugger
 
-Luma uses the [Debug Adapter Protocol (DAP)](https://microsoft.github.io/debug-adapter-protocol/) to provide debugging functionality across multiple programming languages.
-DAP is a standardized protocol that defines how debuggers, editors, and IDEs communicate with each other.
-It allows Luma to support various debuggers without needing to implement language-specific debugging logic.
-Luma implements the client side of the protocol, and various _debug adapters_ implement the server side.
-
-This protocol enables features like setting breakpoints, stepping through code, inspecting variables,
-and more, in a consistent manner across different programming languages and runtime environments.
+Use the **Debug** tool window to inspect the current thread, compare stack frames and watch variables change. Luma connects to each language's debugger through the [Debug Adapter Protocol (DAP)](https://microsoft.github.io/debug-adapter-protocol/). Available controls depend on the adapter and the selected process.
 
 ## Supported Languages
 
@@ -22,7 +16,7 @@ To debug code written in a specific language, Luma needs to find a debug adapter
 - [C](./languages/c.md#debugging) (built-in)
 - [C++](./languages/cpp.md#debugging) (built-in)
 - [Go](./languages/go.md#debugging) (built-in)
-- [Java](./languages/java.md#debugging) (provided by extension)
+- [Java](./languages/java.md#debugging) (built-in Java integration with separately installed debug tools)
 - [JavaScript](./languages/javascript.md#debugging) (built-in)
 - [PHP](./languages/php.md#debugging) (built-in)
 - [Python](./languages/python.md#debugging) (built-in)
@@ -39,9 +33,23 @@ Follow those links for language- and adapter-specific information and examples, 
 
 Press {#kb debugger::ChooseDebugConfiguration} to choose a debug configuration for this project. Depending on language support, the picker can include tests and entry points such as `main`. To debug the selected configuration, press {#kb debugger::DebugSelectedConfiguration}. If there is no matching selection, Luma opens the picker.
 
-You can also run {#action debugger::Start} or use the plus button in the Debug Panel ({#kb debug_panel::ToggleFocus}).
+For a Java application, open **Run → Java Application…** and check the module, JDK and main class. See the [Java debugging guide](./languages/java.md#debugging) for the one-time tools setup. For a custom launch, use the plus button in **Debug** ({#kb debug_panel::ToggleFocus}) and choose **Launch**.
 
-Press {#kb editor::ToggleBreakpoint} on a line to toggle a breakpoint. When execution pauses, use {#kb debugger::StepOver} to step over, {#kb debugger::StepInto} to step into a call, {#kb debugger::StepOut} to step out, or {#kb debugger::Continue} to continue. Press {#kb debugger::StopActiveExecution} to stop the active session. For an attached process, this disconnects the debugger.
+Press {#kb editor::ToggleBreakpoint} on a line to toggle a breakpoint. When the program pauses, **Frames** shows the current call stack. Choose a frame to inspect its local variables. Use {#kb debugger::ShowExecutionPoint} to return to the top frame of the paused thread, even after opening another file.
+
+| While paused                 | Shortcut                      |
+| ---------------------------- | ----------------------------- |
+| Step over the next statement | {#kb debugger::StepOver}      |
+| Step into a call             | {#kb debugger::StepInto}      |
+| Choose a particular call     | {#kb debugger::SmartStepInto} |
+| Step out to the caller       | {#kb debugger::StepOut}       |
+| Resume execution             | {#kb debugger::Continue}      |
+
+On a line such as `debit(base) + credit(base)`, use **Smart Step Into** and the arrow keys to choose `credit`. Press `Enter` to step into that call or `Esc` to cancel. When the adapter supplies source ranges, Luma highlights the selected call. Resuming execution or changing the thread invalidates the choices. If the adapter lacks target selection, use ordinary **Step Into**.
+
+Press {#kb debugger::StopActiveExecution} to stop the active session. Stopping an attached session disconnects the debugger. For a Java program launched here, **Console** shows program output. At a breakpoint the default layout brings **Variables** forward. A manual tab selection takes precedence.
+
+### Advanced configuration files
 
 For languages that don't provide preconfigured debug tasks (this includes C, C++, and some extension-supported languages), you can define debug configurations in the `.zed/debug.json` file in your project root. This file should be an array of configuration objects:
 
@@ -74,8 +82,7 @@ To share a configuration across your projects, press {#kb search::FindAction} an
 
 ### Launching & Attaching
 
-The Luma debugger offers two ways to debug your program; you can either _launch_ a new instance of your program or _attach_ to an existing process.
-Which one you choose depends on what you are trying to achieve.
+You can _launch_ a new instance of your program or _attach_ to an existing process.
 
 When launching a new instance, Luma (and the underlying debug adapter) can often do a better job at picking up the debug information compared to attaching to an existing process, since it controls the lifetime of a whole program.
 Running unit tests or a debug build of your application is a good use case for launching.

@@ -216,6 +216,10 @@ description: "按操作目标查找 Luma 的 20 项 Java 功能，涵盖项目�
 3. 把 `-Xmx512m` 填入 **虚拟机选项**。把 `--name "Order service" ""` 填入 **程序参数**，程序会收到三个参数，最后一个是空字符串。工作目录留空时使用模块目录，相对路径从项目根目录算起。配置保存在项目中，环境变量只填非敏感值。
 4. 点 **保存**，按 {#kb debugger::RunSelectedConfiguration} 启动，按 {#kb debugger::StopActiveExecution} 停止。启动前会构建所选模块，构建失败时先处理项目诊断。切换文件或重开工作区后可以继续使用这条配置。要跟随编辑器，在工具栏中选 **当前文件**。
 
+**管理多个运行实例**
+
+按 {#kb terminal_panel::ShowRun} 打开 **运行**，选择实例后核对模块、任务组、运行编号和进程号。按回车进入控制台，就能给等待读取标准输入的 Java 程序输入内容。焦点在运行列表时，按 {#kb terminal_panel::RestartSelectedRun} 重跑所选配置，按 {#kb terminal_panel::StopSelectedRun} 只停止该实例。退出码或手动停止状态会保留在列表中。切换到另一个模块下的同名类不会改变已保存的启动目标。
+
 **安装调试和测试组件**
 
 打开 Java 源文件，执行 {#action java::InstallJavaDebugTools}。首次安装时确认下载。安装后执行 {#action editor::RestartLanguageServer}，等 JDT LS 重新导入。
@@ -224,7 +228,9 @@ description: "按操作目标查找 Luma 的 20 项 Java 功能，涵盖项目�
 
 1. 保存代码，点击 `OrderService.submit` 方法体左侧的行号边栏设置断点。执行 **调试 Java 主类**，或按 {#kb debugger::DebugSelectedConfiguration} 调试已选配置。如果要在第一个断点之前暂停，勾选配置中的 **调试时在入口处暂停**。
 2. 触发一次会执行该方法的操作。命中断点后，在调试面板选择线程和栈帧，查看局部变量、监视表达式和调用栈。调试控制台中的表达式可能调用方法并改变程序状态。
-3. 修改并保存后，可对 Luma 启动的应用尝试 {#action java::HotCodeReplace}。JVM 拒绝热替换时重新启动应用。
+3. 同一行有多个调用时，例如 `debit(base) + credit(base)`，按 {#kb debugger::SmartStepInto}，用方向键选中 `credit` 后按回车。按 `Esc` 可取消。适配器不支持选择调用时，使用 {#kb debugger::StepInto} 普通步入。切换线程、继续运行或进入下一次暂停后需要重新选择。
+4. 按 {#kb debugger::StepOver} 执行赋值语句并观察变量变化。在调用栈中查看上层方法或切换文件后，按 {#kb debugger::ShowExecutionPoint} 返回当前线程的执行点。按 {#kb debugger::StepOut} 跳出当前方法。可在 **断点** 中选择未捕获异常，按 {#kb debugger::Continue} 继续运行。
+5. 修改并保存后，可对 Luma 启动的应用尝试 {#action java::HotCodeReplace}。JVM 拒绝热替换时重新启动应用。
 
 若进程由你在外部启动，并已启用本地 JDWP 调试，执行 {#action java::AttachJavaDebugger}。核实进程和 `127.0.0.1` 上的调试端口再确认。停止附加会话只会断开调试器。
 
@@ -416,8 +422,6 @@ Luma 会保护已确认的生成源码。请改原始声明并重新生成，避
 ### 追踪调用和映射
 
 在 Java 上下文的来源位置选择「从此位置查找」，可继续查看 Bean、注入、路由、属性和持久化映射。多个候选会分别列出。按 Backspace 返回前一步，再次返回可回到最初的选区。映射中的表名来自本地信息，查询不会连接数据库。
-
-调试暂停在一行多个调用时按 F7。若适配器返回多个可步入目标，按上下键选择，回车进入，Esc 取消。切换线程、继续运行或进入下一次暂停后需要重新选择。调试器没有目标选择能力时，保留普通步入。
 
 ### 结构化替换和数据流
 

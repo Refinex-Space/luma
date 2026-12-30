@@ -122,15 +122,12 @@ To move a panel, right-click its button and choose a dock position. See [panel l
 
 ### Debugging
 
-Both IntelliJ and Luma offer integrated debugging, but the experience differs:
+Open **Run → Java Application…** to choose a module, main class and JDK. Use **Run** ({#kb terminal_panel::ShowRun}) to inspect the output or restart the selected instance. See [Java debugging](../languages/java.md#debugging) for tool setup.
 
-- Luma's [debugger](../debugger.md) uses the Debug Adapter Protocol (DAP), supporting multiple languages
-- Set breakpoints with {#kb editor::ToggleBreakpoint}
-- Press {#kb debugger::ChooseDebugConfiguration} and select a debug target
-- Step through code with {#kb debugger::StepInto} (step into), {#kb debugger::StepOver} (step over), {#kb debugger::StepOut} (step out)
-- Continue execution with {#kb debugger::Continue}
-
-The Debug Panel ({#kb debug_panel::ToggleFocus}) shows variables, call stack, and breakpoints—similar to IntelliJ's Debug tool window.
+- Set breakpoints with {#kb editor::ToggleBreakpoint} and debug the selected configuration with {#kb debugger::DebugSelectedConfiguration}.
+- Use {#kb debugger::StepInto} to step into a call, {#kb debugger::StepOver} to step over it, or {#kb debugger::StepOut} to return to the caller.
+- On a line with several calls, press {#kb debugger::SmartStepInto} to choose a target if the adapter supports it. Press {#kb debugger::ShowExecutionPoint} to return to the suspended instruction.
+- Open **Debug** with {#kb debug_panel::ToggleFocus} to inspect variables, frames and breakpoints. Continue with {#kb debugger::Continue}.
 
 ### Extensions vs. Plugins
 

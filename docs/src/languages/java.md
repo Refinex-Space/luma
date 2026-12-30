@@ -1225,6 +1225,13 @@ in multiple modules, check the selected module and its production output.
 If discovery is incomplete, open the main class and refresh.
 A regular application run works without installing Java debug tools.
 
+Open **Run** with {#kb terminal_panel::ShowRun}. Check the module and process ID,
+then press `Enter` to send input to the selected console. With the run list
+focused, {#kb terminal_panel::RestartSelectedRun} starts a fresh instance of that
+configuration. Opening a class with the same name in another module does not
+redirect the saved configuration. Use {#kb terminal_panel::StopSelectedRun}
+to stop that instance.
+
 ## Debugging
 
 Use **Java (JDT)** in a trusted, local, unshared workspace. Launching an
@@ -1245,6 +1252,13 @@ Use the debugger panel to inspect threads, stack frames, variables, and
 watches. Edit a breakpoint to add a condition. Choose exception filters in
 the debugger and use the debug console to evaluate an expression in the
 selected frame. Evaluation can call methods and change application state.
+
+To enter the second call in `debit(base) + credit(base)`, pause on that line
+and press {#kb debugger::SmartStepInto}. Choose `credit` with the arrow keys
+and press `Enter`. Press {#kb debugger::StepOver} to see a local value after
+an assignment. If you select a caller or open another file, press
+{#kb debugger::ShowExecutionPoint} to return to the current instruction.
+The console shows application output while the program runs.
 
 After saving a change, run `java::HotCodeReplace` on an application you
 launched from Luma. Luma asks JDT to rebuild and lists the classes the JVM
