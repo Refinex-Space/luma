@@ -34,7 +34,7 @@ Configure formatting in Settings ({#kb zed::OpenSettings}) under Languages > HTM
   }
 ```
 
-To format the document manually, press {#kb editor::Format} or run {#action editor::Format} from the [command palette](../command-palette.md).
+To format the document manually, press {#kb editor::Format} or run {#action editor::Format} from [Find Action](../command-palette.md).
 
 ### LSP Formatting
 

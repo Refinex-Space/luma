@@ -135,7 +135,7 @@ If you have matching debug symbols, use them to resolve the addresses in the pro
 ### During the incident
 
 - Run `sample <pid> 10 -f luma-sample.txt` (use the process ID for the Luma channel you are profiling).
-- Get the exact build: type {#action zed::About} in the command palette and copy the version and commit.
+- To identify the exact build, run {#action zed::About} from **Find Action** and copy the version and commit.
 
 Keep `luma-sample.txt` alongside the exact version and commit.
 

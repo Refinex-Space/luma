@@ -695,11 +695,11 @@ Search for **Code Lens** in the Settings Editor. By default, supported language 
 }
 ```
 
-## Command Palette
+## Find Action {#command-palette}
 
 ### Use Command History
 
-- Description: Whether to use command history ranking for sorting in the command palette.
+- Description: Show recently run actions first when you open **Find Action**. This setting also controls history ranking for Vim commands.
 - Setting: `command_palette.use_command_history`
 - Default: `true`
 
@@ -3516,7 +3516,7 @@ Numbers from `6` to `100` pixels, inclusive.
 ## Hidden Files {#hidden-files}
 
 - Setting: `hidden_files`
-- Description: Treat files and folders matching these glob patterns as hidden, including files inside matching folders. To [hide these entries](../project-panel.md#hiding-files), run `project panel: toggle hide hidden` from the command palette or set `project_panel.hide_hidden` to `true`.
+- Description: Treat files and folders matching these glob patterns as hidden, including files inside matching folders. To [hide these entries](../project-panel.md#hiding-files), run `project panel: toggle hide hidden` from **Find Action** or set `project_panel.hide_hidden` to `true`.
 - Default:
 
 ```json [settings]
@@ -3721,7 +3721,7 @@ Inherited patterns are inserted at `"..."`, and duplicates keep their first occu
 
 **Options**
 
-Run the {#action icon_theme_selector::Toggle} action in the command palette to see a current list of valid icon theme names.
+Run the {#action icon_theme_selector::Toggle} action in **Find Action** to see a current list of valid icon theme names.
 
 ### Light
 
@@ -3731,7 +3731,7 @@ Run the {#action icon_theme_selector::Toggle} action in the command palette to s
 
 **Options**
 
-Run the {#action icon_theme_selector::Toggle} action in the command palette to see a current list of valid icon theme names.
+Run the {#action icon_theme_selector::Toggle} action in **Find Action** to see a current list of valid icon theme names.
 
 ## Image Viewer
 
@@ -6325,7 +6325,7 @@ Where subpixel rendering is unavailable, Zed renders text in grayscale.
 
 **Options**
 
-Run the {#action theme_selector::Toggle} action in the command palette to see a current list of valid theme names.
+Run the {#action theme_selector::Toggle} action in **Find Action** to see a current list of valid theme names.
 
 ### Light
 
@@ -6335,7 +6335,7 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a 
 
 **Options**
 
-Run the {#action theme_selector::Toggle} action in the command palette to see a current list of valid theme names.
+Run the {#action theme_selector::Toggle} action in **Find Action** to see a current list of valid theme names.
 
 ## Title Bar
 

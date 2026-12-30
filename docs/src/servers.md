@@ -4,7 +4,7 @@ Open **Servers** in Luma to work with files or start a terminal on a Linux host.
 
 ## Add a server
 
-1. Open **Servers** from the dock, the tools menu or the command palette.
+1. Open **Servers** from the dock, the tools menu or **Find Action**.
 2. Choose **More → New group** to organize servers by environment. Click **+** in the group row to add a server there. The **New server** button at the top uses **Default group** until you choose another group. You can leave a group empty.
 3. Enter the host, username and port. To fill the form from an SSH command, paste it into **Host** and click **Parse**. Check the resulting fields. You can also choose **Quick connect** to use a temporary entry.
 4. Pick the authentication method. With a key or certificate, choose files on this computer. For a direct connection with a password, select **Password** and check **Remember password after login**. On Windows, choose **Remember after SFTP login** and connect to SFTP once.

@@ -7,6 +7,8 @@ description: "Configure Java language support in Luma, including language server
 
 [Java 开发操作手册（中文）](./java-guide.zh-CN.md)按使用场景列出 20 项功能的入口、操作步骤和排查方法。
 
+Press {#kb search::FindAction} to find an action by name in the current editor.
+
 Luma uses these components for Java.
 
 - Zed Java: [zed-extensions/java](https://github.com/zed-extensions/java)
@@ -83,7 +85,7 @@ On macOS and Linux, register the [Java stdio adapter](https://github.com/Refinex
 
 Open the top-level folder of a trusted local project and wait for JDT LS
 to import its modules. Place the cursor on a Java symbol and open the
-editor context menu or the command palette.
+editor context menu or **Find Action**.
 
 | Action                                     | What you can do                                                                                                         |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
@@ -190,7 +192,7 @@ place. For a custom launcher, set the equivalent JVM option yourself if needed.
 
 Save the Java or XML file in a trusted local project. Wait for JDT LS to import
 the modules. Choose **Java Persistence** in the editor menu or run
-`java::ShowPersistence` from the command palette. You can explore the mappings
+`java::ShowPersistence` from **Find Action**. You can explore the mappings
 without a database connection.
 
 - Select **Entity** to see a JPA type and its table. **Attribute** shows the
@@ -301,7 +303,7 @@ and MapStruct, check for
 Save your files and wait for JDT LS to finish importing the project.
 Refactoring requires a trusted, local, unshared worktree. Open a Java source
 file and choose **Java Refactoring** from the context menu or run
-`java::Refactor` from the command palette. For a rename, use **Rename**
+`java::Refactor` from **Find Action**. For a rename, use **Rename**
 on the symbol, type its new name, and press Enter to open the preview.
 
 Choose **Code → Generate…** ({#kb java::Generate}) to generate members. JDT LS can offer constructors, accessors, method overrides, `equals` and `hashCode`, `toString`, or methods that delegate to a field. In a selection list, press `Space` to toggle a member. Review the diff before choosing **Apply and save**, especially when a method already exists.
@@ -367,7 +369,7 @@ and 32 MiB of original text per preview.
 ## Inspect JVM bytecode and recordings {#jvm-intelligence}
 
 Open a trusted, local, unshared folder and run `jvm::ShowJvmIntelligence`
-from the command palette. In the Java editor, choose **JVM Intelligence**
+from **Find Action**. In the Java editor, choose **JVM Intelligence**
 from the context menu. Use **Files → Open file…** for an existing artifact
 inside the worktree. Keep dumps in a local folder outside version control.
 Luma rejects private, excluded and linked paths.
@@ -441,7 +443,7 @@ does not enable production Spring support.
 2. In **JDK Manager**, choose a JDK 21 or newer for **Spring Tools**.
    If you leave this unset, Luma looks for a compatible local installation.
    JDT LS keeps its own JDK 25, and your modules keep their project JDKs.
-3. Run `spring::SelectSpringLanguageServer` in the command palette and
+3. Run `spring::SelectSpringLanguageServer` in **Find Action** and
    select the `spring-boot-language-server-…-exec.jar` file.
    Selecting this file authorizes Luma to run it for trusted Spring
    projects. Only choose a distribution you trust.
@@ -469,7 +471,7 @@ instance. A build file change may need a JDT LS project reload first.
 
 ### Navigate beans and injection points {#spring-bean-navigation}
 
-Use the Java context menu or the command palette.
+Use the Java context menu or **Find Action**.
 
 | Action                         | Result                                                                                                            |
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
@@ -495,7 +497,7 @@ affected module if its generated classes or metadata are missing.
 In a trusted local workspace, place the cursor on a bean declaration,
 an injection point or a `@Bean` method name and choose **Spring Bean Graph**
 from the Java context menu. You can also run `spring::ShowSpringBeanGraph`
-from the command palette. If the selection has no unique match, select a
+from **Find Action**. If the selection has no unique match, select a
 bean in the explorer.
 
 Arrows point **from the consumer to a candidate dependency**. Select a
@@ -540,7 +542,7 @@ after a build or a project import if dependencies are missing.
 
 [Connect Spring Tools](#connect-spring-tools) in a trusted local workspace and
 save your changes. Choose **REST Endpoint Explorer** in the Java context menu
-or run `spring::ShowSpringEndpoints` from the command palette.
+or run `spring::ShowSpringEndpoints` from **Find Action**.
 
 - Start on a handler, mapping annotation, interface method or class path to
   find its endpoints. When several handlers share a declaration, choose a
@@ -645,7 +647,7 @@ suggestions may still work.
 Open a trusted local Spring project, wait for the Java and Spring Tools
 imports to finish, and save your changes. In a Java file or an application
 configuration file, choose **Microservices Explorer** from the context
-menu. The command palette action is `spring::ShowMicroservices`.
+menu. In **Find Action**, run `spring::ShowMicroservices`.
 
 Search by service name, Java caller, path or HTTP method. Use the module,
 kind and source filters together. Press Enter to open a row's source.
@@ -695,7 +697,7 @@ matches remain independent of these observations.
 
 [Connect Spring Tools](#connect-spring-tools), open a Java file and wait for
 project import. In a trusted, local, unshared workspace, run
-`spring::ShowBootDashboard` from the command palette. The dashboard lists
+`spring::ShowBootDashboard` from **Find Action**. The dashboard lists
 Boot applications that Spring Tools identifies and JDT confirms have a
 runnable main method. If a service is missing, save your changes, check
 the module's build output and refresh the dashboard.
@@ -767,7 +769,7 @@ that do not end in `/health` are unsupported.
 Open the folder that owns `settings.gradle` or `settings.gradle.kts`. For a
 single project you can open the folder containing its build script. In a
 workspace with several builds, focus a file inside the one you want to
-inspect. Run `gradle::ShowGradleProjects` from the command palette, or
+inspect. Run `gradle::ShowGradleProjects` from **Find Action**, or
 choose **Gradle Projects** from a build script's context menu.
 
 Check the build root and executable before approving the import. Gradle
@@ -843,7 +845,7 @@ after changing external build logic, user Gradle properties or local caches.
 
 ## Maven projects {#maven-projects}
 
-Open a local folder containing a `pom.xml`. In the command palette, search
+Open a local folder containing a `pom.xml`. In **Find Action**, search
 for **Maven** and choose **Maven: Toggle Focus**. You can also click the
 **m** icon on the right toolbar. Click it again to hide Maven. Right-click
 the icon to move the button or dock the panel on the left, right, or bottom.
@@ -1067,7 +1069,7 @@ syncing the project.
 
 ## JDK Manager {#jdk-manager}
 
-Open the command palette and search for **JDK**. Choose **JDK: Open Manager**.
+Open **Find Action** and search for **JDK**. Choose **JDK: Open Manager**.
 Changes are saved in the local user's `jdk` settings. Luma keeps them out
 of remote settings synchronization and leaves the system `JAVA_HOME` alone.
 
@@ -1213,8 +1215,8 @@ To override the bundled JDK, use these user settings.
 Use **Java (JDT)** in a trusted, local, unshared workspace. Launching an
 application or test can execute project code, build plugins, and processors.
 
-1. Open a Java source file. Run `java::InstallJavaDebugTools` in the command
-   palette and review the download prompt. Luma checks the Open VSX archives
+1. Open a Java source file. Run `java::InstallJavaDebugTools` in **Find Action**
+   and review the download prompt. Luma checks the Open VSX archives
    for Java Debug 0.60.1 and Test Runner for Java 0.47.0 and verifies each JAR.
 2. Restart JDT LS and wait for project import. If you change the project JDK,
    build files, or classpath, wait for import to finish and refresh **Java Tests**.

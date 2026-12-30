@@ -77,7 +77,7 @@ RustRover uses its own proprietary code analysis engine for Rust intelligence. L
 What this means for you:
 
 - **Completions, go-to-definition, find usages, type inference** — All available in Luma via rust-analyzer
-- **Macro expansion** — Run {#action editor::ExpandMacroRecursively} from the command palette
+- **Macro expansion** — Run {#action editor::ExpandMacroRecursively} from **Find Action**
 - **Inlay hints** — Both support type hints, parameter hints, and chaining hints
 
 Where you might notice differences:

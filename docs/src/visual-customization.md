@@ -11,7 +11,7 @@ See [All Settings](./reference/all-settings.md) for additional information and o
 
 ## Themes
 
-You can install many [themes](./themes.md) and [icon themes](./icon-themes.md) in form of [extensions](./extensions.md) by running {#action zed::Extensions} from the command palette.
+You can install many [themes](./themes.md) and [icon themes](./icon-themes.md) in form of [extensions](./extensions.md) by running {#action zed::Extensions} from **Find Action**.
 
 Run {#action theme_selector::Toggle} or {#action icon_theme_selector::Toggle} to preview and apply an installed theme. These actions update the `theme` and `icon_theme` settings.
 

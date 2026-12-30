@@ -11,7 +11,7 @@ Luma uses JetBrains-style shortcuts for your platform. Press {#kb search::Search
 
 ## Keymap Editor {#keymap-editor}
 
-Open the Settings Editor with {#kb zed::OpenSettings}, then choose **Keymap → Open Keymap**. You can also run {#action zed::OpenKeymap} from the [command palette](./command-palette.md).
+Open the Settings Editor with {#kb zed::OpenSettings}, then choose **Keymap → Open Keymap**. You can also run {#action zed::OpenKeymap} from [Find Action](./command-palette.md).
 
 1. Search for an action by name. With the Chinese interface, you can search in Chinese or English. If you know the keys, choose **Search by Keystrokes** ({#kb keymap_editor::ToggleKeystrokeSearch}) and press them. Use **Toggle Exact Match Mode** to exclude partial matches.
 2. Check the context, arguments, and source. Arguments appear next to the action or below it in a narrow pane. The same action can have different bindings in the editor, a search field, and the terminal.

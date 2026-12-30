@@ -27,7 +27,7 @@ If Luma creates the folder but cannot open it, the folder stays on disk. Choose 
 
 1. Review the repository, its build scripts, and any Maven or Gradle wrapper before [trusting the project](../worktree-trust.md). Build scripts can run project code.
 2. Select **Plugins** on the welcome page or run {#action zed::Extensions}. Check that the Java extension is installed.
-3. Run {#action jdk::OpenManager} from the command palette. In [JDK Manager](../languages/java.md#jdk-manager), choose **Add JDK** if your installation is missing. Under **Project**, check the active folder and its **Project SDK**. The Java language server (JDT LS) has a separate [launcher JDK](../languages/java.md#assign-java-tools).
+3. Run {#action jdk::OpenManager} from **Find Action**. In [JDK Manager](../languages/java.md#jdk-manager), choose **Add JDK** if your installation is missing. Under **Project**, check the active folder and its **Project SDK**. The Java language server (JDT LS) has a separate [launcher JDK](../languages/java.md#assign-java-tools).
 4. Open a Java file to start [project import](../languages/java.md#java-project-import). Choose **File → Project Structure…** and check **Modules** for source roots and dependencies. If a module is missing, check **Problems** and the [import instructions](../languages/java.md#project-structure).
 
 For Maven, Gradle, Spring, and Java navigation, see [Luma workflows for IntelliJ users](#luma-workflows).
@@ -93,7 +93,7 @@ For [Spring projects](../languages/java.md#spring-tools), use **Spring Beans**, 
 
 Use the selector in the classic title bar to pin a task or debug configuration for this workspace. Selecting a row leaves the process stopped. Run or debug starts it. Choose **Current File** to return to context-dependent tasks. A target that changed or became ambiguous must be selected again.
 
-Define project tasks in `.zed/tasks.json` and debug configurations in `.zed/debug.json`. The task and debugger pickers remain available from the command palette. For a Gradle test, use **Tests** in the Gradle window and review the source set, class or method before running it.
+Define project tasks in `.zed/tasks.json` and debug configurations in `.zed/debug.json`. The task and debugger pickers remain available from **Find Action**. For a Gradle test, use **Tests** in the Gradle window and review the source set, class or method before running it.
 
 ### Reviewing and recovering changes
 

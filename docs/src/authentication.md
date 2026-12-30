@@ -30,7 +30,7 @@ When upgrading from a version that shared the Zed keychain entry, sign in again 
 
 Zed uses GitHub's OAuth flow to authenticate users, requiring only the `read:user` GitHub scope, which grants read-only access to your GitHub profile information.
 
-1. Open **Settings → AI → General** or run {#action client::SignIn} from the command palette to open this page. Click **Sign In to Zed** to start authorization.
+1. Open **Settings → AI → General** or run {#action client::SignIn} from **Find Action** to open this page. Click **Sign In to Zed** to start authorization.
 2. Your default web browser will open to the Zed sign-in page.
 3. Authenticate with your GitHub account when prompted.
 4. After successful authentication, your browser will display a confirmation, and you'll be automatically signed in to Zed.
@@ -42,7 +42,7 @@ Zed uses GitHub's OAuth flow to authenticate users, requiring only the `read:use
 To sign out of Zed, you can use either of these methods:
 
 - Open **Settings → AI → General** and select **Sign Out of Zed**.
-- Open the command palette and run the {#action client::SignOut} command.
+- Open **Find Action** and run the {#action client::SignOut} command.
 
 ## Email Addresses {#email}
 

@@ -9,18 +9,18 @@ Zed comes with a built-in icon theme, with more icon themes available as extensi
 
 ## Selecting an Icon Theme
 
-See what icon themes are installed and preview them via the Icon Theme Selector, which you can open from the command palette with {#action icon_theme_selector::Toggle}.
+See what icon themes are installed and preview them via the Icon Theme Selector, which you can open from **Find Action** with {#action icon_theme_selector::Toggle}.
 
 Navigating through the icon theme list by moving up and down will change the icon theme in real time and hitting enter will save it to your settings file.
 
 ## Installing more Icon Themes
 
-More icon themes are available from the Extensions page, which you can access via the command palette with {#action zed::Extensions} or the [Zed website](https://zed.dev/extensions?filter=icon-themes).
+More icon themes are available from the Extensions page, which you can access via **Find Action** with {#action zed::Extensions} or the [Zed website](https://zed.dev/extensions?filter=icon-themes).
 
 ## Configuring Icon Themes
 
 Your selected icon theme is stored in your settings file.
-You can open your settings file from the command palette with {#action zed::OpenSettingsFile} (bound to {#kb zed::OpenSettingsFile}).
+You can open your settings file from **Find Action** with {#action zed::OpenSettingsFile} (bound to {#kb zed::OpenSettingsFile}).
 
 Just like with themes, Zed allows for configuring different icon themes for light and dark mode.
 You can set the mode to `"light"` or `"dark"` to ignore the current system mode.

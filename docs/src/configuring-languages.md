@@ -407,7 +407,7 @@ Luma allows you to run both formatting and linting on save. Here's an example th
 
 If you encounter issues with formatting or linting:
 
-1. Check Luma's log file for error messages (Use the command palette: {#action zed::OpenLog})
+1. Run {#action zed::OpenLog} from **Find Action** and check the log for errors.
 2. Ensure external tools (formatters, linters) are correctly installed and in your PATH
 3. Verify configurations in both Luma settings and language-specific config files (e.g., `.eslintrc`, `.prettierrc`)
 

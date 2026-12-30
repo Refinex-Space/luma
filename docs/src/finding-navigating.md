@@ -46,7 +46,7 @@ If a language server cannot confirm the next step, you can still inspect the loc
 
 ### Structural search and replace
 
-Open a trusted local source file with a syntax grammar. Choose **Structural Search** or **Structural Replace** in the command palette, or use the context filter in **Find in Files**. The active language determines which syntax tree to use. File masks and the project, directory, open files and current file scopes still apply.
+Open a trusted local source file with a syntax grammar. Choose **Structural Search** or **Structural Replace** in **Find Action**, or use the context filter in **Find in Files**. The active language determines which syntax tree to use. File masks and the project, directory, open files and current file scopes still apply.
 
 To reverse a comparison in Rust, search for `self.available < $limit:identifier$` and preview `$limit$ > self.available`. The capture keeps the identifier from each match. Repeat a name in the pattern to require the same subtree. Use a fixed identifier in the pattern so Luma can locate candidate files. Text inside a comment or string does not count as a code match.
 
@@ -58,11 +58,9 @@ Press {#kb buffer_search::Deploy} to find text or {#kb buffer_search::DeployRepl
 
 Check the match count and move between occurrences with the arrows. In the replacement row, choose **Exclude** to skip an occurrence. **Preserve case** applies to literal replacements.
 
-## Command Palette
+## Find Action {#command-palette}
 
-Choose **Help → Find Action** and run {#action command_palette::Toggle}. In the Command Palette, type a few characters to filter commands, then press `Enter` to run one.
-
-[Learn more about the Command Palette →](./command-palette.md)
+Press {#kb search::FindAction} or choose **Help → Find Action**. Type part of the action name, select a result and press `Enter`. You can also [change the action's shortcut](./command-palette.md).
 
 ## Project Panel
 

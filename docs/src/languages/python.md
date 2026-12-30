@@ -380,7 +380,7 @@ Zed supports Python debugging through the `debugpy` adapter. You can start with 
 
 ### Start Debugging with No Setup
 
-Zed can automatically detect debuggable Python entry points. Press F4 (or run debugger: start from the Command Palette) to see available options for your current project.
+Use **Find Action** to run {#action debugger::Start} and see the Python entry points available for the current project.
 This works for:
 
 - Python scripts

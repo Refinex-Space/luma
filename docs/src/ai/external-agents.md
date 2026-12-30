@@ -179,7 +179,7 @@ For details, see [Agent Server Extensions](../extensions/agent-servers.md).
 
 Luma can import existing threads from configured External Agents so they appear in your [Thread History](./agent-panel.md#multiple-threads) alongside the rest of your threads.
 
-Open the Threads Sidebar with {#kb multi_workspace::ToggleWorkspaceSidebar}, then open Thread History by clicking the sidebar clock icon or running {#action agents_sidebar::ToggleThreadHistory} from the Command Palette. Click **Import Threads**, choose the agents you want to import from, then click **Import Threads** again.
+Open the Threads Sidebar with {#kb multi_workspace::ToggleWorkspaceSidebar}, then open Thread History by clicking the sidebar clock icon or running {#action agents_sidebar::ToggleThreadHistory} from **Find Action**. Click **Import Threads**, choose the agents you want to import from, then click **Import Threads** again.
 
 Luma connects to each selected agent over ACP and adds sessions that are not already in your history. Imported threads are archived entries; open one to restore it and continue where you left off.
 
@@ -203,6 +203,6 @@ If an MCP tool does not appear in an External Agent, check both Luma's MCP serve
 
 ## Debugging {#debugging-agents}
 
-Use {#action dev::OpenAcpLogs} from the Command Palette to inspect messages between Zed and an External Agent.
+Run {#action dev::OpenAcpLogs} from **Find Action** to inspect messages between Luma and an external agent.
 
 Include ACP logs when reporting issues with External Agents.

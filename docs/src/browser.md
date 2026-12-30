@@ -12,7 +12,7 @@ From a trusted Luma checkout matching your build, run this command with Node.js 
 node script/install-browser.mjs
 ```
 
-In the Agentic layout, select **Show tool area** and choose **New browser tab** on the empty page or in the **+** (**Tool Windows**) menu. In Classic, click **+ → New browser tab** in a pane. In either layout, run {#action browser::OpenBrowser} from the command palette. Enter an HTTP(S) URL or a local address such as `localhost:5173`. Search terms go to DuckDuckGo. To open a terminal link, select the complete HTTP(S) URL, right-click and choose **Open in Luma Browser**.
+In the Agentic layout, select **Show tool area** and choose **New browser tab** on the empty page or in the **+** (**Tool Windows**) menu. In Classic, click **+ → New browser tab** in a pane. In either layout, run {#action browser::OpenBrowser} from **Find Action**. Enter an HTTP(S) URL or a local address such as `localhost:5173`. Search terms go to DuckDuckGo. To open a terminal link, select the complete HTTP(S) URL, right-click and choose **Open in Luma Browser**.
 
 | Task                                 | Command                            |
 | ------------------------------------ | ---------------------------------- |

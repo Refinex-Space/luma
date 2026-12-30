@@ -175,15 +175,15 @@ To view File History:
 - Right-click on a file in the Project Panel and select "View File History"
 - Right-click on a file in the Git Panel and select "View File History"
 - Right-click on an editor tab and select "View File History"
-- Use the Command Palette and search for "file history"
+- Use **Find Action** and search for "file history"
 
 ## Tags
 
-To create a lightweight tag at `HEAD`, use {#action git::CreateTagAtHead} from the Command Palette. Tags are created locally and are not pushed automatically.
+To create a lightweight tag at `HEAD`, use {#action git::CreateTagAtHead} from **Find Action**. Tags are created locally and are not pushed automatically.
 
 ## Fetch, Push, and Pull
 
-Fetch, push, or pull from your Git repository in Zed via the buttons available on the Git Panel or via the Command Palette by looking at the respective actions: {#action git::Fetch}, {#action git::Push}, and {#action git::Pull}.
+Use the Git Panel buttons or open **Find Action** and choose {#action git::Fetch}, {#action git::Push}, or {#action git::Pull}.
 
 ### Push Configuration
 
@@ -453,7 +453,7 @@ Zed can open or copy a permanent link to a file or code selection on your Git ho
 These links are useful for sharing a specific line or range of lines in a file at a specific commit.
 
 For the current selection in the editor, use {#action editor::CopyPermalinkToLine} or
-{#action editor::OpenPermalinkToLine} from the [Command Palette](./command-palette.md)
+{#action editor::OpenPermalinkToLine} from [Find Action](./command-palette.md)
 (search for `permalink`), via [custom key bindings](./key-bindings.md#keymap-editor),
 or by right-clicking and selecting **Copy Permalink to Line**.
 

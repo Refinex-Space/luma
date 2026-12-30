@@ -5,7 +5,7 @@ description: Find a setting, change it for a project or a language, and review a
 
 # Settings and Preferences
 
-Open **Settings** with {#kb zed::OpenSettings} or run {#action zed::OpenSettings} in the [command palette](./command-palette.md). To change an editor shortcut, choose **Keymap → Open Keymap** and [edit the binding](./key-bindings.md).
+Open **Settings** with {#kb zed::OpenSettings} or run {#action zed::OpenSettings} in [Find Action](./command-palette.md). To change an editor shortcut, choose **Keymap → Open Keymap** and [edit the binding](./key-bindings.md).
 
 ## Settings Editor
 

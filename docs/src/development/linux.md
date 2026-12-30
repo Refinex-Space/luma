@@ -125,7 +125,7 @@ Use this when Luma is using a lot of CPU. It is not useful for hangs.
   run `sudo chown $USER:$USER perf.data`
 
 - Get build info:
-  Run Luma again and type {#action zed::About} in the command palette to get the exact commit.
+  Run Luma again and type {#action zed::About} in **Find Action** to get the exact commit.
 
 Keep `perf.data` alongside the exact commit.
 

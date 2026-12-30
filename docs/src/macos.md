@@ -49,7 +49,7 @@ Check the source of the app and rebuild from the [Luma repository](https://githu
 If the `luma` command isn't available after installation:
 
 1. Check that `/usr/local/bin` is in your PATH
-2. Try reinstalling the CLI via {#action cli::InstallCliBinary} in the command palette
+2. Try reinstalling the CLI via {#action cli::InstallCliBinary} in **Find Action**
 3. Open a new terminal window to reload your PATH
 
 ### Can't install CLI {#cant-install-cli}

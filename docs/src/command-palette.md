@@ -1,16 +1,16 @@
 ---
-title: Command Palette - Luma
-description: Search available commands in Luma, run them, or assign a keyboard shortcut.
+title: Find Action - Luma
+description: Find an action by name, run it in the current editor or tool window, and change its shortcut.
 ---
 
-# Command Palette
+# Find Action
 
-Choose **Help → Find Action** ({#kb search::FindAction}) and run {#action command_palette::Toggle}. In the Command Palette, type part of a command name, select a result, and press `Enter` to run it.
+Press {#kb search::FindAction} or choose **Help → Find Action**. Luma opens the **Actions** tab of [Search Everywhere](./finding-navigating.md#search-everywhere).
 
-![The opened Command Palette](https://zed.dev/img/features/command-palette.jpg)
+Type part of the action name. Use the arrow keys to select a result and press `Enter` to run it. For example, search for `new file` and run {#action workspace::NewFile} to open an untitled file. Press `Escape` to return without running anything.
 
-For example, search for `new file` and run {#action workspace::NewFile} to create an untitled file.
+The available actions depend on what has focus. If you can't find a Java refactoring, open the Java file and place the caret on its declaration before searching again.
 
-To [assign a shortcut](./key-bindings.md#keymap-editor) to the selected command, choose **Add Keybinding…** or **Change Keybinding…**. You can assign a key to the palette itself with {#action command_palette::Toggle} in the Keymap Editor.
+Before you type, Luma lists actions you recently ran in this workspace first. To forget this order, open the history menu and choose **Clear history**. Turn off **Use Command History** in Settings to disable ranking.
 
-You can also run commands directly from the **Actions** tab of [Search Everywhere](./finding-navigating.md#search-everywhere). **Find Action** opens that tab.
+To edit the shortcut for the selected action, choose **Add Keybinding…** or **Change Keybinding…**. Use the [Keymap Editor](./key-bindings.md#keymap-editor) to check conflicts or restore the default.

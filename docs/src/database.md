@@ -1,6 +1,6 @@
 # Luma Database
 
-Open a local project, then run {#action database::ToggleFocus} in the command palette. Database is a built-in preview. You can connect to an existing SQLite file, MySQL, MariaDB, PostgreSQL, Redis or Redis Cluster, or Elasticsearch. No Agent account or external server is needed to use the panel.
+Open a local project, then run {#action database::ToggleFocus} in **Find Action**. Database is a built-in preview. You can connect to an existing SQLite file, MySQL, MariaDB, PostgreSQL, Redis or Redis Cluster, or Elasticsearch. No Agent account or external server is needed to use the panel.
 
 ## Connect {#connect}
 
@@ -18,12 +18,12 @@ The panel saves connection fields in local workspace state. Passwords and API ke
 
 ### TLS modes {#tls-modes}
 
-| Mode | Behavior |
-| --- | --- |
-| Disabled | Plain TCP without encryption. Redis passwords and commands can be visible on the network. |
-| Preferred | Request TLS and allow plaintext if the server lacks TLS. Server identity is unchecked. |
-| Required | Require encryption without verifying the server certificate. |
-| Verify CA | Verify the certificate chain without matching the hostname. |
+| Mode            | Behavior                                                                                             |
+| --------------- | ---------------------------------------------------------------------------------------------------- |
+| Disabled        | Plain TCP without encryption. Redis passwords and commands can be visible on the network.            |
+| Preferred       | Request TLS and allow plaintext if the server lacks TLS. Server identity is unchecked.               |
+| Required        | Require encryption without verifying the server certificate.                                         |
+| Verify CA       | Verify the certificate chain without matching the hostname.                                          |
 | Verify identity | Verify the certificate chain and the host. Use the DNS name or IP address listed in the certificate. |
 
 MySQL, MariaDB and PostgreSQL offer all five modes. Redis offers disabled or verified TLS. Remote Elasticsearch requires verified TLS. For private certificate authorities, select a local PEM CA file under the verification mode. Changing the transport or CA path requires re-entering saved credentials. A failed verification never triggers a plaintext retry.
@@ -184,14 +184,14 @@ Choose **Export wizard…** for a table or view. Select the output columns and c
 
 Right-click a database or regular table to work on that object. Check the target and review the generated SQL. System databases and protected sources have fewer actions.
 
-| Action | Behavior |
-| --- | --- |
-| New database, Edit database | Choose the default character set and a matching server collation. Editing these defaults leaves existing columns unchanged. |
-| New table | Create an InnoDB table with up to 128 columns. Select types, required values, a primary key and eligible auto-increment columns. Use **Design table…** for further changes. |
-| Rename table | Review the old and new names. Check dependent views, routines and application queries. |
-| Duplicate table | Choose structure only or include data. Foreign keys and triggers are excluded. If copying data fails, a new empty table may remain. |
-| Truncate table | Permanently removes all rows and resets auto-increment. |
-| Delete table, Delete database | Removes the named object and its contents. A database may include objects hidden by your permissions. |
+| Action                        | Behavior                                                                                                                                                                    |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| New database, Edit database   | Choose the default character set and a matching server collation. Editing these defaults leaves existing columns unchanged.                                                 |
+| New table                     | Create an InnoDB table with up to 128 columns. Select types, required values, a primary key and eligible auto-increment columns. Use **Design table…** for further changes. |
+| Rename table                  | Review the old and new names. Check dependent views, routines and application queries.                                                                                      |
+| Duplicate table               | Choose structure only or include data. Foreign keys and triggers are excluded. If copying data fails, a new empty table may remain.                                         |
+| Truncate table                | Permanently removes all rows and resets auto-increment.                                                                                                                     |
+| Delete table, Delete database | Removes the named object and its contents. A database may include objects hidden by your permissions.                                                                       |
 
 Truncation and deletion require typing the exact target and confirming the SQL separately. DDL can commit implicitly. Avoid concurrent schema edits. If the outcome is unknown, refresh and check the server before retrying.
 

@@ -114,7 +114,7 @@ ETW recordings may contain personally identifiable or security-sensitive informa
 
 ### Recording a trace
 
-Open the command palette and run one of the following:
+Choose a recording mode in **Find Action**.
 
 - `luma: record etw trace`: records CPU, GPU, memory, and I/O activity
 - `luma: record etw trace with heap tracing`: includes heap allocation data for the Luma process
@@ -123,7 +123,7 @@ Luma will request administrator permission. Once granted, recording will begin.
 
 ### Saving or canceling
 
-While a trace is recording, open the command palette and run one of the following:
+While recording, use **Find Action** to save or cancel the trace.
 
 - `luma: save etw trace`: stops recording and saves the trace to disk
 - `luma: cancel etw trace`: stops recording without saving

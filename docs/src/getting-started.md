@@ -13,7 +13,7 @@ Luma uses JetBrains-style shortcuts for your platform. Press {#kb search::Search
 
 ### Welcome Page
 
-When Luma has no file or project to open or restore, it shows the welcome page. To return to it, choose **Help → Show Welcome** or run {#action zed::ShowWelcome} from the [command palette](./command-palette.md).
+When Luma has no file or project to open or restore, it shows the welcome page. To return to it, choose **Help → Show Welcome** or run {#action zed::ShowWelcome} from [Find Action](./command-palette.md).
 
 ### 1. Open a Project
 
@@ -61,13 +61,15 @@ By default, projects open in the current window. Use `luma -n ~/projects/my-app`
 | Find text in the project          | {#kb search::FindInFiles}      |
 | Open settings                     | {#kb zed::OpenSettings}        |
 
-Choose **Help → Find Action** and search for {#action terminal_panel::Toggle}. Choose **Run** to show or hide the [terminal](./terminal.md), or **Change Keybinding…** to [edit its shortcut](./key-bindings.md). To open the [command palette](./command-palette.md), search for {#action command_palette::Toggle}.
+Choose **Help → Find Action** and search for {#action terminal_panel::Toggle}. Choose **Run** to show or hide the [terminal](./terminal.md), or **Change Keybinding…** to [edit its shortcut](./key-bindings.md).
+
+When the last editor tab closes, choose **Project** to return to the project tree, **Go to File** to search by name or **Recent Files** to reopen a file. **Find Action** opens the same search as {#kb search::FindAction}.
 
 ### Panel Layout
 
 Choose **Layout → Agentic** in the title bar to start with a [conversation](./ai/agent-panel.md). The left sidebar lists your projects and threads. Select **Files** at the top right to browse the project tree. Open a file or choose **Review Changes** to bring up the editor alongside your conversation.
 
-Choose **Layout → Classic** to return to your editor. You can also use {#action workspace::UseAgenticLayout} and {#action workspace::UseClassicLayout} in the command palette.
+Choose **Layout → Classic** to return to your editor. You can also use {#action workspace::UseAgenticLayout} and {#action workspace::UseClassicLayout} in **Find Action**.
 
 In Classic, use the upper left toolbar for the project tree and the lower left for the terminal and debugger. Database and Maven open on the right by default. Click an active tool again to hide it.
 

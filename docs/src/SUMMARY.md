@@ -18,7 +18,7 @@
   - [Local Code Quality](./code-quality.md)
   - [Multibuffers](./multibuffers.md)
 - [Finding & Navigating](./finding-navigating.md)
-  - [Command Palette](./command-palette.md)
+  - [Find Action](./command-palette.md)
   - [Outline Panel](./outline-panel.md)
   - [Project Panel](./project-panel.md)
   - [Tab Switcher](./tab-switcher.md)
