@@ -5793,6 +5793,11 @@ impl GitGraph {
         self.search_state.matches.iter().copied().collect()
     }
 
+    pub fn selected_row_for_test(&self) -> Option<Oid> {
+        let index = self.selected_entry_idx?;
+        Some(self.graph_data.commits.get(index)?.data.sha)
+    }
+
     pub fn initial_commit_data_for_test(&self) -> Vec<Arc<InitialGraphCommitData>> {
         self.graph_data
             .commits
@@ -7095,8 +7100,7 @@ mod tests {
     }
 
     fn selected_row_sha(graph: &GitGraph) -> Option<Oid> {
-        let index = graph.selected_entry_idx?;
-        Some(graph.graph_data.commits.get(index)?.data.sha)
+        graph.selected_row_for_test()
     }
 
     #[gpui::test]

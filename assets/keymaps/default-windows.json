@@ -1845,6 +1845,28 @@
     },
   },
   {
+    "context": "GitTimeline && !Editor",
+    "bindings": {
+      "ctrl-d": "git_graph::OpenCommitView",
+      "ctrl-c": "git_graph::CopyCommitSha",
+      "ctrl-f": "git_graph::FocusSearch",
+      "tab": "git_graph::FocusNextTabStop",
+      "shift-tab": "git_graph::FocusPreviousTabStop"
+    }
+  },
+  {
+    "context": "GitTimelineSearch > Editor",
+    "bindings": {
+      "tab": "git_graph::FocusNextTabStop",
+      "shift-tab": "git_graph::FocusPreviousTabStop",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext",
+      "enter": "menu::Confirm",
+      "ctrl-enter": "menu::SecondaryConfirm",
+      "escape": "menu::Cancel"
+    }
+  },
+  {
     "context": "GitGraphSearchBar > Editor",
     "bindings": {
       "tab": "git_graph::FocusNextTabStop",

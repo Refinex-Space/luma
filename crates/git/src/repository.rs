@@ -43,6 +43,7 @@ use uuid::Uuid;
 pub use askpass::{AskPassDelegate, AskPassResult, AskPassSession};
 mod merge_inputs;
 pub mod rebase;
+mod timeline;
 pub use merge_inputs::MergeInputs;
 
 pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
@@ -1043,6 +1044,16 @@ pub struct TimelineCommit {
     pub subject: SharedString,
 }
 
+#[derive(Clone, Copy)]
+pub enum TimelineSource {
+    History {
+        offset: usize,
+        limit: Option<usize>,
+    },
+    /// The caller verified membership in this repository's visible graph.
+    Commit(Oid),
+}
+
 /// A raw HEAD-to-index pair. Modes participate in equality even if the object
 /// ID did not change, and the index may contain a link or gitlink.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1089,9 +1100,14 @@ pub trait GitRepository: Send + Sync {
         async { bail!("Checking staged changes requires a local repository") }.boxed()
     }
 
-    fn timeline(&self, _limit: usize) -> BoxFuture<'_, Result<Vec<TimelineCommit>>> {
-        async { bail!("Timeline requires a local Git repository") }.boxed()
-    }
+    /// Local starting objects for the same traversal as LogSource::All.
+    /// None means a ref list alone cannot establish reachability.
+    fn timeline_references(&self) -> BoxFuture<'_, Result<Option<Vec<Oid>>>>;
+
+    fn timeline_commits(
+        &self,
+        source: TimelineSource,
+    ) -> futures::stream::BoxStream<'static, Result<TimelineCommit>>;
 
     fn merge_inputs(&self, _path: RepoPath) -> BoxFuture<'_, Result<MergeInputs>> {
         async { bail!("Merge inputs require a local repository") }.boxed()
@@ -1944,45 +1960,15 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
-    fn timeline(&self, limit: usize) -> BoxFuture<'_, Result<Vec<TimelineCommit>>> {
-        let git = self.git_binary();
-        self.executor
-            .spawn(async move {
-                let source = LogSource::All.get_args();
-                let maximum = format!("--max-count={limit}");
-                let mut args = vec![
-                    "log",
-                    "--no-show-signature",
-                    "--no-notes",
-                    "--no-decorate",
-                    "--format=%H%x00%ct%x00%an%x00%s",
-                    "-z",
-                    &maximum,
-                ];
-                args.extend(source.iter().map(|arg| arg.as_ref()));
-                let output = git
-                    .build_command(&args)
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output()
-                    .await?;
-                anyhow::ensure!(output.status.success(), "Cannot load repository timeline");
-                let mut entries = Vec::new();
-                let mut fields = output.stdout.split(|byte| *byte == 0);
-                while let Some(sha) = fields.next().filter(|field| !field.is_empty()) {
-                    let timestamp = fields.next().context("Missing commit time")?;
-                    let author = fields.next().context("Missing author")?;
-                    let subject = fields.next().context("Missing subject")?;
-                    entries.push(TimelineCommit {
-                        sha: std::str::from_utf8(sha)?.parse()?,
-                        timestamp: std::str::from_utf8(timestamp)?.parse()?,
-                        author: String::from_utf8_lossy(author).into_owned().into(),
-                        subject: String::from_utf8_lossy(subject).into_owned().into(),
-                    });
-                }
-                Ok(entries)
-            })
-            .boxed()
+    fn timeline_references(&self) -> BoxFuture<'_, Result<Option<Vec<Oid>>>> {
+        self.git_binary().timeline_references().boxed()
+    }
+
+    fn timeline_commits(
+        &self,
+        source: TimelineSource,
+    ) -> futures::stream::BoxStream<'static, Result<TimelineCommit>> {
+        self.git_binary().timeline_commits(source)
     }
 
     fn merge_inputs(&self, path: RepoPath) -> BoxFuture<'_, Result<MergeInputs>> {
@@ -7314,11 +7300,71 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn timeline_references_change_when_an_external_tag_disappears(cx: &mut TestAppContext) {
+        use futures::TryStreamExt as _;
+        let (directory, repo, main, feature) = branch_operation_repository(cx);
+        let path = directory.path();
+        git_command(path, ["tag", "only-tag", "feature"]);
+        git_command(path, ["branch", "-D", "feature"]);
+        let before = repo
+            .timeline_references()
+            .await
+            .expect("refs")
+            .expect("full");
+        assert!(before.contains(&main) && before.contains(&feature));
+        git_command(path, ["tag", "-d", "only-tag"]);
+        let after = repo
+            .timeline_references()
+            .await
+            .expect("refs")
+            .expect("full");
+        assert!(after.contains(&main) && !after.contains(&feature));
+        let dangling = repo
+            .timeline_commits(TimelineSource::Commit(feature))
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("loose object");
+        assert_eq!(dangling.len(), 1);
+        let visible = repo
+            .timeline_commits(TimelineSource::History {
+                offset: 0,
+                limit: None,
+            })
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("all refs");
+        assert!(visible.iter().all(|commit| commit.sha != feature));
+        git_command(path, ["replace", "main", &feature.to_string()]);
+        assert!(
+            repo.timeline_references()
+                .await
+                .expect("replacement")
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
     async fn test_timeline_includes_other_branches_and_obeys_limit(cx: &mut TestAppContext) {
         let (_directory, repo, main, feature) = branch_operation_repository(cx);
-        assert!(repo.timeline(0).await.expect("empty page").is_empty());
-        assert_eq!(repo.timeline(2).await.expect("partial page").len(), 2);
-        let entries = repo.timeline(100).await.expect("local history");
+        use futures::TryStreamExt as _;
+        let read = |offset, limit| {
+            repo.timeline_commits(TimelineSource::History { offset, limit })
+                .try_collect::<Vec<_>>()
+        };
+        assert!(read(0, Some(0)).await.expect("empty page").is_empty());
+        let mut pages = read(0, Some(2)).await.expect("partial page");
+        assert_eq!(pages.len(), 2);
+        pages.extend(read(2, None).await.expect("rest of history"));
+        let entries = read(0, Some(100)).await.expect("local history");
+        let known = repo
+            .timeline_commits(TimelineSource::Commit(feature))
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("Known graph member");
+        assert!(
+            matches!(known.as_slice(), [commit] if commit.sha == feature && commit.subject == "feature")
+        );
+        assert_eq!(pages, entries);
         assert_eq!(entries.len(), 3);
         assert!(
             entries

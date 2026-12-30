@@ -69,6 +69,8 @@ pub mod unstaged_diff;
 
 pub use blame_ui::GitBlameStatus;
 pub use conflict_view::MergeConflictIndicator;
+#[cfg(feature = "test-support")]
+pub use git_log_panel::timeline_preview;
 pub use git_log_panel::{ToggleFocus as ToggleGitLogFocus, add_to_workspace as add_git_log_panel};
 
 pub fn init(cx: &mut App) {

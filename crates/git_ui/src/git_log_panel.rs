@@ -1,5 +1,7 @@
 mod branch_toolbar;
 mod timeline;
+#[cfg(feature = "test-support")]
+pub use timeline::preview as timeline_preview;
 mod tool_window;
 
 use crate::{git_graph::GitGraph, git_panel_settings::GitPanelSettings};
@@ -46,6 +48,9 @@ pub fn add_to_workspace(
     let git_store = workspace.project().read(cx).git_store().clone();
     let panel = cx.new(|cx| {
         cx.subscribe_in(&git_store, window, GitLogPanel::on_git_event)
+            .detach();
+        let trees = workspace.project().read(cx).worktree_store();
+        cx.subscribe(&trees, GitLogPanel::on_timeline_metadata)
             .detach();
         GitLogPanel {
             workspace: workspace.weak_handle(),
@@ -415,6 +420,7 @@ impl GitLogPanel {
                     _
                 )
         ) {
+            self.timeline.invalidate(event);
             if !self.has_timeline(cx) {
                 self.timeline = Default::default();
                 if self.active_tab == GitTab::Timeline {
@@ -942,7 +948,11 @@ impl Render for GitLogPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = cx.entity();
         div()
-            .key_context("GitLogPanel")
+            .key_context(if self.active_tab == GitTab::Timeline {
+                "GitLogPanel GitTimeline"
+            } else {
+                "GitLogPanel"
+            })
             .when(self.active_tab == GitTab::Timeline, |view| {
                 self.bind_timeline_actions(view, cx)
             })
@@ -1060,6 +1070,11 @@ impl Panel for GitLogPanel {
     }
 
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
+        if self.active_tab == GitTab::Timeline
+            && let Some(search) = self.timeline.search_focus(cx)
+        {
+            return search;
+        }
         self.active_graph()
             .map(|graph| graph.focus_handle(cx))
             .unwrap_or_else(|| self.focus_handle.clone())

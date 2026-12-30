@@ -3,6 +3,7 @@ pub mod diff_buffer_list;
 pub mod git_traversal;
 pub mod job_debug_queue;
 pub mod pending_op;
+pub mod timeline;
 
 use crate::{
     Project, ProjectEnvironment, ProjectItem, ProjectPath,
@@ -813,6 +814,7 @@ enum NextCommitDataRequest {
 
 pub struct InitialGitGraphData {
     fetch_task: Task<()>,
+    timeline_references: Option<timeline::References>,
     pub error: Option<SharedString>,
     pub commit_data: Vec<Arc<InitialGraphCommitData>>,
     pub commit_oid_to_index: HashMap<Oid, usize>,
@@ -7769,6 +7771,7 @@ impl Repository {
 
                 InitialGitGraphData {
                     fetch_task,
+                    timeline_references: None,
                     error: None,
                     commit_data: Vec::new(),
                     commit_oid_to_index: HashMap::default(),
@@ -7839,10 +7842,25 @@ impl Repository {
         let task = cx.background_executor().spawn({
             let log_source = log_source.clone();
             async move {
+                let before = if log_source == LogSource::All {
+                    timeline::References::read(backend.as_ref()).await
+                } else {
+                    None
+                };
                 backend
                     .initial_graph_data(log_source, log_order, request_tx)
                     .await
-                    .map_err(|err| SharedString::from(err.to_string()))
+                    .map_err(|err| SharedString::from(err.to_string()))?;
+                // Only a finished graph whose tips stayed stable can prove
+                // membership for an independent lookup by object id.
+                let references = if before.is_some()
+                    && before == timeline::References::read(backend.as_ref()).await
+                {
+                    before
+                } else {
+                    None
+                };
+                Ok::<_, SharedString>(references)
             }
         });
 
@@ -7858,7 +7876,14 @@ impl Repository {
             .await;
         }
 
-        task.await?;
+        if let Some(references) = task.await? {
+            this.update(cx, |repository, _| {
+                if let Some(graph) = repository.initial_graph_data.get_mut(&graph_data_key) {
+                    graph.timeline_references = Some(references);
+                }
+            })
+            .log_err();
+        }
         Ok(())
     }
 

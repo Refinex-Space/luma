@@ -104,6 +104,7 @@ pub struct FakeGitRepositoryState {
     pub fetches: Arc<Mutex<Vec<FetchOptions>>>,
     pub commit_template: Option<GitCommitTemplate>,
     pub blob_read_gate: Option<FakeBlobReadGate>,
+    pub next_timeline: Option<FakeBlobReadGate>,
 }
 
 impl FakeGitRepositoryState {
@@ -121,6 +122,7 @@ impl FakeGitRepositoryState {
     pub fn new() -> Self {
         FakeGitRepositoryState {
             blob_read_gate: None,
+            next_timeline: None,
             head_contents: Default::default(),
             index_contents: Default::default(),
             unmerged_paths: Default::default(),
@@ -326,32 +328,64 @@ impl GitRepository for FakeGitRepository {
         })
     }
 
-    fn timeline(
+    fn timeline_references(&self) -> BoxFuture<'_, Result<Option<Vec<Oid>>>> {
+        self.with_state_async(false, |state| {
+            Ok(Some(
+                state.graph_commits.iter().map(|entry| entry.sha).collect(),
+            ))
+        })
+    }
+
+    fn timeline_commits(
         &self,
-        limit: usize,
-    ) -> BoxFuture<'_, Result<Vec<git::repository::TimelineCommit>>> {
+        source: git::repository::TimelineSource,
+    ) -> futures::stream::BoxStream<'static, Result<git::repository::TimelineCommit>> {
+        use futures::{StreamExt as _, TryStreamExt as _, stream};
+
         self.with_state_async(false, move |state| {
             if let Some(message) = &state.simulated_graph_error {
                 bail!("{message}");
             }
-            Ok(state
-                .graph_commits
-                .iter()
-                .take(limit)
-                .filter_map(|entry| {
-                    let FakeCommitDataEntry::Success(data) = state.commit_data.get(&entry.sha)?
-                    else {
-                        return None;
-                    };
-                    Some(git::repository::TimelineCommit {
-                        sha: entry.sha,
-                        timestamp: data.commit_timestamp,
-                        author: data.author_name.clone(),
-                        subject: data.subject.clone(),
-                    })
+            use git::repository::TimelineSource;
+            // Git can still resolve a dangling object by id after its last ref
+            // disappears. Only history traversal restricts the result to refs.
+            let commit = |sha| {
+                let FakeCommitDataEntry::Success(data) = state.commit_data.get(&sha)? else {
+                    return None;
+                };
+                Some(git::repository::TimelineCommit {
+                    sha,
+                    timestamp: data.commit_timestamp,
+                    author: data.author_name.clone(),
+                    subject: data.subject.clone(),
                 })
-                .collect())
+            };
+            match source {
+                TimelineSource::History { offset, limit } => {
+                    let commits = state
+                        .graph_commits
+                        .iter()
+                        .filter_map(|entry| commit(entry.sha))
+                        .skip(offset)
+                        .take(limit.unwrap_or(usize::MAX))
+                        .collect::<Vec<_>>();
+                    Ok((commits, state.next_timeline.take()))
+                }
+                TimelineSource::Commit(oid) => Ok((commit(oid).into_iter().collect(), None)),
+            }
         })
+        .into_stream()
+        .and_then(|(commits, gate)| async move {
+            if let Some(gate) = gate
+                && let Some(first) = commits.first()
+            {
+                gate.wait(first.sha).await;
+            }
+            Ok(commits)
+        })
+        .map_ok(|commits| stream::iter(commits.into_iter().map(Ok)))
+        .try_flatten()
+        .boxed()
     }
 
     fn load_commit_template(&self) -> BoxFuture<'_, Result<Option<GitCommitTemplate>>> {
