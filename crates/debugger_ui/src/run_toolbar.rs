@@ -1,4 +1,8 @@
+mod application;
 mod selection;
+
+use application::JavaTarget;
+pub(crate) use application::toolbar;
 
 use crate::{
     DebugPanel, NewProcessModal, NewProcessMode,
@@ -86,11 +90,22 @@ impl Pin {
             TaskSourceKind::Worktree {
                 directory_in_worktree,
                 ..
-            } => directory_in_worktree.as_unix_str().to_owned(),
+            } => directory_in_worktree
+                .parent()
+                .filter(|parent| !parent.is_empty())
+                .map(|directory| directory.as_unix_str().to_owned())
+                .unwrap_or_else(|| ui::t("Project").to_owned()),
             TaskSourceKind::Language { name } => name.to_string(),
             TaskSourceKind::Lsp { language_name, .. } => format!("LSP · {language_name}"),
             TaskSourceKind::UserInput => ui::t("Terminal").to_owned(),
         };
+        if let Some(application) = self.application() {
+            let label = ui::t("Java Application");
+            return match application.config["projectName"].as_str() {
+                Some(module) => format!("{label} · {module} · {source}").into(),
+                None => format!("{label} · {source}").into(),
+            };
+        }
         format!("{mode} · {source}").into()
     }
 }
@@ -164,7 +179,11 @@ impl StopTarget {
     }
 }
 
-fn current_workspace(workspace: &Workspace, owner: &WeakEntity<Workspace>, cx: &App) -> bool {
+pub(crate) fn current_workspace(
+    workspace: &Workspace,
+    owner: &WeakEntity<Workspace>,
+    cx: &App,
+) -> bool {
     workspace.multi_workspace().is_none_or(|multi| {
         multi
             .upgrade()
@@ -498,6 +517,48 @@ impl PickerDelegate for Selector {
     fn dismissed(&mut self, _: &mut Window, cx: &mut Context<Picker<Self>>) {
         cx.emit(DismissEvent);
     }
+    fn render_footer(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
+        let bar = self.toolbar.upgrade()?;
+        let workspace = bar.read(cx).workspace.upgrade()?;
+        let owner = workspace.read(cx);
+        let project = owner.project().read(cx);
+        if !owner
+            .visible_worktrees(cx)
+            .any(|tree| project.java_project(tree.read(cx).id()).is_some())
+        {
+            return None;
+        }
+        let action = crate::java::EditApplication;
+        Some(
+            h_flex()
+                .w_full()
+                .p_1p5()
+                .border_t_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(
+                    Button::new("edit-application", ui::t("Edit Configurations…"))
+                        .start_icon(Icon::new(IconName::Settings).size(IconSize::Small))
+                        .key_binding(ui::KeyBinding::for_action(&action, cx))
+                        .tab_index(0_isize)
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            cx.emit(DismissEvent);
+                            let workspace = workspace.downgrade();
+                            window.defer(cx, move |window, cx| {
+                                workspace
+                                    .update(cx, |workspace, cx| {
+                                        if !workspace.has_active_modal(window, cx) {
+                                            crate::java::edit_application(
+                                                workspace, None, window, cx,
+                                            )
+                                        }
+                                    })
+                                    .log_err();
+                            });
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
     fn render_match(
         &self,
         index: usize,
@@ -513,7 +574,9 @@ impl PickerDelegate for Selector {
         let (title, icon) = match pin {
             Some(pin) => (
                 pin.title.clone(),
-                if pin.debug() {
+                if pin.application().is_some() {
+                    IconName::PlayFilled
+                } else if pin.debug() {
                     IconName::Debug
                 } else {
                     IconName::PlayOutlined
@@ -552,6 +615,7 @@ pub(crate) struct RunToolbar {
     selected: Option<Pin>,
     memory: SelectionMemory,
     generation: u64,
+    preparing_java: bool,
     pending: Option<Task<()>>,
 }
 
@@ -578,6 +642,7 @@ impl RunToolbar {
                 selected: None,
                 memory: SelectionMemory::default(),
                 generation: 0,
+                preparing_java: false,
                 pending: None,
             }
         });
@@ -586,9 +651,9 @@ impl RunToolbar {
             use NewProcessMode::{Debug, Task};
             let stop = handle.clone();
             let has_execution = workspace.running_task(cx).is_some()
-                || handle
-                    .upgrade()
-                    .is_some_and(|bar| bar.read(cx).active_session(cx).is_some());
+                || handle.upgrade().is_some_and(|bar| {
+                    bar.read(cx).preparing_java || bar.read(cx).active_session(cx).is_some()
+                });
             div.on_action(Self::handler::<SelectRunConfiguration>(
                 &handle,
                 Launch::Select,
@@ -668,21 +733,34 @@ impl RunToolbar {
             Launch::Select => self.resolve(None, window, cx),
             Launch::Choose(mode) => self.open(mode, window, cx),
             Launch::Selected(mode) => {
-                if let Some(pin) = self.selected.as_ref()
+                if let Some(pin) = self
+                    .selected
+                    .as_ref()
+                    .filter(|pin| pin.application().is_some())
+                {
+                    self.start_java(pin.tree, JavaTarget::Saved(pin.clone()), mode, window, cx);
+                } else if let Some(pin) = self.selected.as_ref()
                     && pin.debug() == (mode == NewProcessMode::Debug)
                 {
                     self.resolve(Some(pin.clone()), window, cx);
-                } else {
+                } else if self.selected.is_some()
+                    || !self.current_java(&workspace, mode, window, cx)
+                {
                     self.open(mode, window, cx);
                 }
             }
-            Launch::Context(mode) => self.context(&workspace, mode, window, cx),
+            Launch::Context(mode) => {
+                if !self.current_java(&workspace, mode, window, cx) {
+                    self.context(&workspace, mode, window, cx);
+                }
+            }
         }
     }
 
     fn select(&mut self, workspace: &Workspace, pin: Option<Pin>, cx: &mut Context<Self>) {
         self.memory.save(workspace, pin.as_ref(), cx);
         self.generation = self.generation.wrapping_add(1);
+        self.preparing_java = false;
         self.pending = None;
         self.selected = pin;
         cx.notify();
@@ -1108,12 +1186,15 @@ impl RunToolbar {
             .filter(|session| !session.read(cx).session(cx).read(cx).is_terminated())
     }
 
-    fn stop_active(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn stop_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
         if !current_workspace(workspace.read(cx), &self.workspace, cx) {
             return;
+        }
+        if self.preparing_java {
+            return self.cancel_java(self.generation, cx);
         }
         let running = workspace.read(cx).running_task(cx);
         let session = self.active_session(cx);
@@ -1204,6 +1285,12 @@ impl Render for RunToolbar {
         let session = self.active_session(cx);
         let ambiguous_stop = running.is_some() && session.is_some();
         let pinned_debug = self.selected.as_ref().is_some_and(Pin::debug);
+        let java_application = self
+            .selected
+            .as_ref()
+            .is_some_and(|pin| pin.application().is_some());
+        let java_editor =
+            self.selected.is_none() && crate::java::editor_target(owner, cx).is_some();
         let selected_task = self.selected.as_ref().and_then(|pin| match &pin.identity {
             Identity::Task {
                 execution: Some((task, _)),
@@ -1211,10 +1298,13 @@ impl Render for RunToolbar {
             } => Some(task),
             _ => None,
         });
-        let busy = self
-            .pending
-            .is_some()
-            .then(|| ui::t("Loading run configurations"));
+        let busy = self.pending.is_some().then(|| {
+            if self.preparing_java {
+                ui::t("Preparing Java application…")
+            } else {
+                ui::t("Loading run configurations")
+            }
+        });
         let label = self
             .selected
             .as_ref()
@@ -1252,20 +1342,34 @@ impl Render for RunToolbar {
                 })
         };
         let mut actions = Vec::new();
-        if !running_selected {
-            let (title, command, action): (_, _, &'static dyn Action) = if pinned_debug {
-                (
-                    ui::t("Choose Run Configuration"),
-                    Launch::Choose(NewProcessMode::Task),
-                    &ChooseRunConfiguration,
+        if self.preparing_java {
+            let generation = self.generation;
+            actions.push(
+                button(
+                    "stop-java-preparation".into(),
+                    ui::t("Cancel Java launch").into(),
+                    IconName::Stop,
+                    Color::Error,
+                    None,
+                    Some(&StopActiveExecution),
                 )
-            } else {
-                (
-                    ui::t("Run"),
-                    Launch::Selected(NewProcessMode::Task),
-                    &RunSelectedConfiguration,
-                )
-            };
+                .on_click(cx.listener(move |bar, _, _, cx| bar.cancel_java(generation, cx))),
+            );
+        } else if !running_selected {
+            let (title, command, action): (_, _, &'static dyn Action) =
+                if pinned_debug && !java_application {
+                    (
+                        ui::t("Choose Run Configuration"),
+                        Launch::Choose(NewProcessMode::Task),
+                        &ChooseRunConfiguration,
+                    )
+                } else {
+                    (
+                        ui::t("Run"),
+                        Launch::Selected(NewProcessMode::Task),
+                        &RunSelectedConfiguration,
+                    )
+                };
             actions.push(
                 button(
                     "launch-configuration".into(),
@@ -1279,19 +1383,20 @@ impl Render for RunToolbar {
             );
         }
         if session.is_none() {
-            let (title, command, action): (_, _, &'static dyn Action) = if pinned_debug {
-                (
-                    ui::t("Debug"),
-                    Launch::Selected(NewProcessMode::Debug),
-                    &DebugSelectedConfiguration,
-                )
-            } else {
-                (
-                    ui::t("Choose Debug Configuration"),
-                    Launch::Choose(NewProcessMode::Debug),
-                    &ChooseDebugConfiguration,
-                )
-            };
+            let (title, command, action): (_, _, &'static dyn Action) =
+                if pinned_debug || java_editor {
+                    (
+                        ui::t("Debug"),
+                        Launch::Selected(NewProcessMode::Debug),
+                        &DebugSelectedConfiguration,
+                    )
+                } else {
+                    (
+                        ui::t("Choose Debug Configuration"),
+                        Launch::Choose(NewProcessMode::Debug),
+                        &ChooseDebugConfiguration,
+                    )
+                };
             actions.push(
                 button(
                     "debug-configuration".into(),
@@ -1584,6 +1689,60 @@ mod tests {
         workspace.read_with(cx, |workspace, cx| {
             assert!(workspace.active_modal::<Picker<Selector>>(cx).is_none());
         });
+    }
+
+    #[gpui::test]
+    async fn java_application_global_pin_requires_unique_current_definition(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, _, mut visual) = editor_fixture(cx).await;
+        let cx = &mut visual;
+        let (inventory, tree, root) = workspace.read_with(cx, |workspace, cx| {
+            let tree = workspace.active_project_path(cx).expect("file").worktree_id;
+            let root = workspace
+                .project()
+                .read(cx)
+                .worktree_for_id(tree, cx)
+                .expect("tree")
+                .read(cx)
+                .abs_path();
+            (inventory(workspace, cx).expect("inventory"), tree, root)
+        });
+        let original = project::debugger::java::scenario(
+            "Demo".into(),
+            json!({"request":"launch","mainClass":"p.Main"}),
+        );
+        let mut other = original.clone();
+        other.config["args"] = json!(["updated"]);
+        let file = Path::new(path!("/settings/debug.json"));
+        let pin = Pin {
+            tree,
+            root,
+            title: original.label.clone(),
+            source: TaskSourceKind::AbsPath {
+                abs_path: file.to_owned(),
+                id_base: "global debug.json".into(),
+            },
+            identity: Identity::Debug(Arc::new(original.clone()), None),
+        };
+        for (definitions, expected) in [
+            (vec![original.clone()], true),
+            (vec![other.clone()], false),
+            (vec![original, other], false),
+            (Vec::new(), false),
+        ] {
+            let text = serde_json::to_string(&definitions).expect("definitions");
+            inventory.update(cx, |inventory, _| {
+                inventory
+                    .update_file_based_scenarios(
+                        project::task_store::TaskSettingsLocation::Global(file),
+                        Some(&text),
+                    )
+                    .expect("scenarios")
+            });
+            let available = workspace.read_with(cx, |workspace, cx| pin.available(workspace, cx));
+            assert_eq!(available, expected, "current global Java application");
+        }
     }
 
     #[gpui::test]

@@ -1734,7 +1734,7 @@ impl PickerDelegate for DebugDelegate {
                         },
                     ))
                 } else {
-                    Button::new("edit-debug-task", ui::t("Edit in debug.json"))
+                    Button::new("edit-debug-task", ui::t("Edit Configuration…"))
                         .key_binding(KeyBinding::for_action(&*action, cx))
                         .on_click(move |_, window, cx| {
                             window.dispatch_action(action.boxed_clone(), cx)

@@ -468,13 +468,10 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     ui::t("Select Run Configuration"),
                     debugger_ui::SelectRunConfiguration,
                 ),
-                MenuItem::submenu(Menu::new(ui::t("Edit Configurations…")).items([
-                    MenuItem::action(ui::t("Edit tasks.json…"), zed_actions::OpenProjectTasks),
-                    MenuItem::action(
-                        ui::t("Edit debug.json…"),
-                        zed_actions::OpenProjectDebugTasks,
-                    ),
-                ])),
+                MenuItem::action(
+                    ui::t("Java Application…"),
+                    debugger_ui::java::EditApplication,
+                ),
                 MenuItem::separator(),
                 MenuItem::action(ui::t("Continue"), debugger_ui::Continue),
                 MenuItem::action(ui::t("Step Over"), debugger_ui::StepOver),

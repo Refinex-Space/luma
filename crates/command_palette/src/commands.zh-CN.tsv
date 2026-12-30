@@ -1196,6 +1196,8 @@ RestartSpringLanguageServer	重启 Spring 语言服务器
 Refactor	重构
 UndoRefactoring	撤销上次重构
 ShowJavaTests	打开 Java 测试
+RunMain	运行 Java 主类
+EditApplication	编辑 Java 应用运行配置
 DebugMain	调试 Java 主类
 RunJavaTests	运行 Java 测试
 DebugJavaTests	调试 Java 测试

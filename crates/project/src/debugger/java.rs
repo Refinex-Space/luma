@@ -301,6 +301,21 @@ impl Binding {
         cx: &mut AsyncApp,
     ) -> Result<T> {
         let server = self.server(cx)?;
+        let failure = match name {
+            "vscode.java.startDebugSession" => i18n::t(
+                "Could not start the Java debugger. Check the debug tools and restart JDT LS.",
+            ),
+            "vscode.java.resolveMainClass" => {
+                i18n::t("Could not discover Java main classes. Refresh the project import.")
+            }
+            "vscode.java.buildWorkspace" => {
+                i18n::t("JDT LS could not build the selected Java module.")
+            }
+            "java.project.getClasspaths" => {
+                i18n::t("Could not resolve the Java classpath. Refresh the project import.")
+            }
+            _ => i18n::t("Could not discover Java tests. Check the test tools and restart JDT LS."),
+        };
         let value = server
             .request::<lsp::request::ExecuteCommand>(
                 lsp::ExecuteCommandParams {
@@ -312,10 +327,10 @@ impl Binding {
             )
             .await
             .into_response()
-            .map_err(|_| anyhow::anyhow!("JDT LS could not complete {name}"))?
-            .with_context(|| format!("JDT LS returned no data for {name}"))?;
+            .map_err(|_| anyhow::anyhow!(failure))?
+            .context(failure)?;
         self.server(cx)?;
-        serde_json::from_value(value).with_context(|| format!("Invalid response to {name}"))
+        serde_json::from_value(value).map_err(|_| anyhow::anyhow!(failure))
     }
 
     fn application_settings(&self) -> settings::JdkSettingsContent {

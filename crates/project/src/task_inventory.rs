@@ -765,7 +765,7 @@ impl Inventory {
         self.templates_from_settings.global_scenarios()
     }
 
-    fn global_debug_scenarios_from_settings(
+    pub fn global_debug_scenarios_from_settings(
         &self,
     ) -> impl '_ + Iterator<Item = (TaskSourceKind, DebugScenario)> {
         self.scenarios_from_settings.global_scenarios()

@@ -1730,6 +1730,20 @@ impl DebugPanel {
         let Some(workspace) = self.workspace.upgrade() else {
             return Task::ready(Ok(()));
         };
+        if project::debugger::java::is_application(&scenario)
+            && matches!(&kind, TaskSourceKind::Worktree { id, directory_in_worktree, .. }
+                if *id == worktree_id && directory_in_worktree.as_unix_str() == paths::local_settings_folder_name())
+        {
+            workspace.update(cx, |workspace, cx| {
+                crate::java::edit_application(
+                    workspace,
+                    Some((worktree_id, crate::java::ApplicationSource::Saved(scenario))),
+                    window,
+                    cx,
+                );
+            });
+            return Task::ready(Ok(()));
+        }
         let project_path = match kind {
             TaskSourceKind::AbsPath { abs_path, .. } => {
                 let Some(project_path) = workspace

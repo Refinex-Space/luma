@@ -22,7 +22,7 @@ impl Drop for SelectionMemory {
 }
 
 impl Pin {
-    fn file_based(&self) -> bool {
+    pub(super) fn file_based(&self) -> bool {
         matches!(
             self.source,
             TaskSourceKind::Worktree { .. } | TaskSourceKind::AbsPath { .. }
@@ -102,6 +102,20 @@ impl Pin {
                 .is_none_or(|tree| tree.read(cx).abs_path() != self.root)
         {
             return false;
+        }
+        if matches!(&self.source, TaskSourceKind::AbsPath { .. })
+            && let Identity::Debug(expected, None) = &self.identity
+        {
+            return inventory(workspace, cx).is_some_and(|inventory| {
+                inventory
+                    .read(cx)
+                    .global_debug_scenarios_from_settings()
+                    .filter(|(source, scenario)| {
+                        *source == self.source && scenario.label == expected.label
+                    })
+                    .exactly_one()
+                    .is_ok_and(|(_, scenario)| scenario == **expected)
+            });
         }
         if !self.file_based() || !matches!(self.source, TaskSourceKind::Worktree { .. }) {
             return true;
@@ -309,6 +323,7 @@ impl RunToolbar {
                         })
                     {
                         bar.selected = None;
+                        bar.preparing_java = false;
                         bar.generation = bar.generation.wrapping_add(1);
                         bar.pending = None;
                         cx.notify();

@@ -59,6 +59,8 @@
 //!   LUMA_MAVEN_NAVIGATOR_HOME - Use an installed Maven home with the isolated inventory tree fixture.
 //!   LUMA_MAVEN_VISUAL - Capture the Maven dock in this directory. Requires the isolated
 //!   LUMA_MAVEN_FIXTURE, LUMA_MAVEN_IMPORTER and LUMA_MAVEN_RUNNER absolute paths.
+//!   LUMA_JAVA_APPLICATION_VISUAL - Capture the offline dual-module Application
+//!   configuration, editor shortcuts and real JVM in an isolated local workspace.
 //!   LUMA_JAVA_DEBUG_VISUAL - Capture Java test discovery, an offline Surefire run
 //!   and debug.json in this absolute directory. Requires the same Maven inputs and
 //!   LUMA_JAVA_BUNDLES pointing to the verified Java debug and test JAR directory,
@@ -149,6 +151,10 @@ mod project_views;
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/local_history.rs"]
 mod history_preview;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/java_application.rs"]
+mod java_application;
 
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/java_structure.rs"]
@@ -346,6 +352,14 @@ fn main() {
     if let Some(output) = std::env::var_os("LUMA_JAVA_QUALITY_VISUAL") {
         if let Err(error) = quality_review::run_isolated(Path::new(&output)) {
             eprintln!("Java quality visual test failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(output) = std::env::var_os("LUMA_JAVA_APPLICATION_VISUAL") {
+        if let Err(error) = java_application::isolated(Path::new(&output)) {
+            eprintln!("Java application visual test failed: {error:#}");
             std::process::exit(1);
         }
         return;
@@ -641,6 +655,7 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         || std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL").is_some()
         || std::env::var_os("LUMA_SEARCH_VISUAL").is_some()
         || std::env::var_os("LUMA_LOCAL_HISTORY_VISUAL").is_some()
+        || std::env::var_os("LUMA_JAVA_APPLICATION_VISUAL").is_some()
         || std::env::var_os("LUMA_JAVA_STRUCTURE_VISUAL").is_some()
         || std::env::var_os("LUMA_MARKDOWN_VISUAL").is_some()
         || std::env::var_os("LUMA_GIT_VISUAL").is_some()
@@ -740,6 +755,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
 
     // Run until all initialization tasks complete
     cx.run_until_parked();
+    if let Some(output) = std::env::var_os("LUMA_JAVA_APPLICATION_VISUAL") {
+        return java_application::preview(&project_path, Path::new(&output), app_state, &mut cx);
+    }
     if let Some(output) = std::env::var_os("LUMA_JAVA_STRUCTURE_VISUAL") {
         return java_structure::preview(&project_path, Path::new(&output), app_state, &mut cx);
     }

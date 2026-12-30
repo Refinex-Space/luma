@@ -1,4 +1,10 @@
-use crate::debugger_panel::DebugPanel;
+mod application;
+pub(crate) mod parameters;
+#[cfg(feature = "test-support")]
+pub use application::ApplicationPreview;
+pub(crate) use application::{Initial as ApplicationSource, open as edit_application};
+
+use crate::{NewProcessMode, debugger_panel::DebugPanel, run_toolbar::toolbar};
 use dap::DapRegistry;
 use editor::{Editor, SelectionEffects, actions::ReviewJavaTest, scroll::Autoscroll};
 use gpui::{
@@ -34,6 +40,10 @@ actions!(
     [
         /// Shows Java tests and recent results for the current worktree.
         ShowJavaTests,
+        /// Runs a Java main class with its module's JDK.
+        RunMain,
+        /// Edits a Java application and selects it for Run and Debug.
+        EditApplication,
         /// Starts a Java main class with the JDT debugger.
         DebugMain,
         /// Runs the selected Java tests.
@@ -55,8 +65,14 @@ pub(super) fn register(workspace: &mut Workspace, _: &mut Context<Workspace>) {
         .register_action(|ws, _: &ShowJavaTests, window, cx| {
             show(ws, View::Tests, None, window, cx)
         })
+        .register_action(|ws, _: &RunMain, window, cx| {
+            launch_main(ws, NewProcessMode::Task, window, cx)
+        })
+        .register_action(|ws, _: &EditApplication, window, cx| {
+            application::open(ws, None, window, cx)
+        })
         .register_action(|ws, _: &DebugMain, window, cx| {
-            show(ws, View::Main, Some(Command::Debug), window, cx)
+            launch_main(ws, NewProcessMode::Debug, window, cx)
         })
         .register_action(|ws, _: &RunJavaTests, window, cx| {
             show(ws, View::Tests, Some(Command::Run), window, cx)
@@ -70,6 +86,68 @@ pub(super) fn register(workspace: &mut Workspace, _: &mut Context<Workspace>) {
         .register_action(|ws, _: &InstallJavaDebugTools, window, cx| {
             show(ws, View::Tests, Some(Command::Install), window, cx)
         });
+}
+
+pub(super) fn editor_target(
+    workspace: &Workspace,
+    cx: &App,
+) -> Option<(WorktreeId, PathBuf, bool)> {
+    let editor = workspace.active_item_as::<Editor>(cx)?;
+    let editor = editor.read(cx);
+    if editor.selections.count() != 1 {
+        return None;
+    }
+    let buffer = editor.active_buffer(cx)?;
+    let file = File::from_dyn(buffer.read(cx).file())?;
+    if !file.is_local || file.is_private || file.path.extension() != Some("java") {
+        return None;
+    }
+    let tree = file.worktree_id(cx);
+    let path = file.abs_path(cx);
+    let project = workspace.project().read(cx);
+    let model = project.java_project(tree)?.snapshot()?;
+    let (_, root) = model.source_ownership(&path)?;
+    let root = root?;
+    (root.generated.is_none() && project.is_local() && !project.is_shared())
+        .then_some((tree, path, root.test))
+}
+
+fn command(mode: NewProcessMode) -> Command {
+    if mode == NewProcessMode::Debug {
+        Command::Debug
+    } else {
+        Command::Run
+    }
+}
+
+fn launch_main(
+    workspace: &mut Workspace,
+    mode: NewProcessMode,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let launched = toolbar(workspace)
+        .is_some_and(|bar| bar.update(cx, |bar, cx| bar.launch_file(workspace, mode, window, cx)));
+    if !launched {
+        show(workspace, View::Main, Some(command(mode)), window, cx)
+    }
+}
+
+pub(super) fn show_main_classes(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    show(workspace, View::Main, None, window, cx)
+}
+
+pub(super) fn show_test_context(
+    workspace: &mut Workspace,
+    mode: NewProcessMode,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    show(workspace, View::Tests, Some(command(mode)), window, cx)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -850,13 +928,23 @@ impl JavaWorkspace {
         }
         let Some(catalog) = &self.catalog else { return };
         if self.view == View::Main {
+            if command.is_some() && source.buffer.read(cx).is_dirty() {
+                return self.error(
+                    ui::t("Save the Java source file before launching the application."),
+                    cx,
+                );
+            }
             if let Some(index) =
                 unique_index(&catalog.applications, |main| main.path == source.path)
             {
                 self.select(index);
-                if command == Some(Command::Debug) && self.can_start_from_editor(&source, cx) {
-                    self.execute(Command::Debug, window, cx);
+                if let Some(command @ (Command::Run | Command::Debug)) = command
+                    && self.can_start_from_editor(&source, cx)
+                {
+                    self.execute(command, window, cx);
                 }
+            } else {
+                self.selected = false;
             }
             return;
         }
@@ -1077,10 +1165,18 @@ impl JavaWorkspace {
                 let Some(main) = catalog.applications.get(*index) else {
                     return;
                 };
-                scenario(
-                    format!("{} · {}", main.module, main.main_class),
-                    json!({"request":"launch","projectName":main.module,"mainClass":main.main_class,"stopOnEntry":true}),
-                )
+                let Some(snapshot) = self
+                    .project
+                    .read(cx)
+                    .java_project(catalog.tree)
+                    .and_then(|project| project.snapshot())
+                else {
+                    return self.invalidate(cx);
+                };
+                match main.application(snapshot) {
+                    Ok(scenario) => scenario,
+                    Err(error) => return self.error(error, cx),
+                }
             }
             Node::Attach(module) => {
                 let Some(port) = self
@@ -1127,6 +1223,48 @@ impl JavaWorkspace {
         cx: &mut Context<Self>,
     ) {
         let Some(tree) = self.tree else { return };
+        if command == Command::Save && self.view == View::Main {
+            let owner = self.workspace.clone();
+            let current = cx.entity_id();
+            window.defer(cx, move |window, cx| {
+                owner
+                    .update(cx, |workspace, cx| {
+                        if workspace
+                            .active_item(cx)
+                            .is_some_and(|item| item.item_id() == current)
+                        {
+                            application::open(
+                                workspace,
+                                Some((tree, ApplicationSource::Main(scenario))),
+                                window,
+                                cx,
+                            );
+                        }
+                    })
+                    .log_err();
+            });
+            return;
+        }
+        if command == Command::Run && self.view == View::Main {
+            let Some(owner) = self.workspace.upgrade() else {
+                return;
+            };
+            let Some(bar) = toolbar(owner.read(cx)) else {
+                return self.error(ui::t("Task failed to start"), cx);
+            };
+            // Capture the active item only after the current item update ends.
+            let current = cx.entity_id();
+            window.defer(cx, move |window, cx| {
+                let workspace = owner.read(cx);
+                if workspace
+                    .active_item(cx)
+                    .is_some_and(|item| item.item_id() == current)
+                {
+                    bar.update(cx, |bar, cx| bar.run_main(tree, scenario, window, cx));
+                }
+            });
+            return;
+        }
         let relation = if command == Command::Debug && self.view == View::Tests {
             self.test_relation()
         } else {
@@ -1788,7 +1926,9 @@ impl JavaWorkspace {
                             }))
                     },
                 ))
-                .child(
+            })
+            .when(matches!(self.view, View::Tests | View::Main), |bar| {
+                bar.child(
                     Button::new("java-run", ui::t("Run"))
                         .start_icon(
                             Icon::new(IconName::PlayFilled)
@@ -1817,7 +1957,7 @@ impl JavaWorkspace {
                         })),
                 )
                 .child(
-                    Button::new("java-save", ui::t("Save to debug.json"))
+                    Button::new("java-save", ui::t("Save Configuration…"))
                         .tab_index(0_isize)
                         .disabled(disabled)
                         .on_click(cx.listener(|this, _, window, cx| {

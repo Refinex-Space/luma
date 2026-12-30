@@ -8878,3 +8878,7 @@ The selected Java module's production output is missing from the runtime paths	�
 No unique production source root and output for the Java main class	无法确定此 Java 主类的生产源码根和输出目录。
 Choose a Java application configuration	请选择 Java 应用程序配置。
 Edit Configuration…	编辑配置…
+Could not start the Java debugger. Check the debug tools and restart JDT LS.	无法启动 Java 调试器，请检查调试组件并重启 JDT LS。
+Could not discover Java main classes. Refresh the project import.	无法查找 Java 主类，请重新导入项目。
+Could not resolve the Java classpath. Refresh the project import.	无法解析 Java 类路径，请重新导入项目。
+Could not discover Java tests. Check the test tools and restart JDT LS.	无法发现 Java 测试，请检查测试组件并重启 JDT LS。
