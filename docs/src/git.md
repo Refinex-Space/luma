@@ -55,7 +55,15 @@ Select a commit to see its files and message. Drag either divider or double-clic
 
 **Worktrees** lists the checkouts associated with the repository. **Console** shows recent Git tasks, queue times and running times. A finished task may have failed. Check the operation's notification for its result.
 
-If your local project has several active Git repositories, open **All Repositories** to see their commits in time order. Filter the loaded rows by repository, author, subject or hash. The view starts with up to 150 commits per repository. Load more to search older history. Double-click a row to see the diff from that repository. **Show in Repository Log** selects its repository and locates the commit without checking out a branch.
+#### Searching across repositories
+
+Open **All Repositories** when your project has several local Git repositories. Type a repository name, author, commit subject or part of a hash. Each word must match somewhere in the same row. For example, `inventory ada [v2.0]` can match the repository, author and subject separately. Matching ignores case and treats punctuation literally.
+
+The search covers the history reachable from HEAD, branches and tags available locally. The first page shows up to 150 **matches** per repository. Select **Load Older Commits** to continue. A plus sign after the count indicates more results. If a repository fails, Luma names it above the results. Select **Retry** after the repository becomes available again.
+
+Use the arrow keys to select a commit. Press Enter or double-click to open its diff. Tab moves between the filter and the list. With the list focused, press {#kb git_graph::OpenCommitView} to open the selected diff. **Show in Repository Log** locates the commit in its own repository without checking out a branch. Press Escape to clear the filter.
+
+Luma reuses a temporary search index while you browse this tab. Refresh to reread Git after an external history change. Leaving the tab releases the temporary index.
 
 To compare any two local revisions, select the starting commit and `Shift+click` the target. You can also right-click the target and choose **Compare**. The tab shows the two commit IDs in order. Use the file arrows to inspect the net changes, including files added or deleted between the revisions.
 
@@ -236,6 +244,10 @@ To put work aside, save the files and choose **Shelve Selected Changes…**. Rev
 Use **Recent Commit Messages** to reuse a message. Luma asks before replacing a draft. **Commit Options** includes amend, signoff and hook settings.
 
 Enable **Check Whitespace and Conflict Markers** in **Commit Options** to run `git diff --cached --check` against the staged changes. On failure, your draft and staged changes remain available for correction. The check is off by default and resets when you switch repositories.
+
+For Java work, select **Run Commit Checks** in **Commit Options**. Expand the result to see which staged additions have current diagnostics and links to passing tests. The revision numbers identify the original HEAD blob and the staged blob. Hover over a file to see the full object IDs and the diagnostic document version when available.
+
+When Git detects a rename, Luma compares the old path in HEAD with the new path in the index. A rename alone adds no lines to verify. A partial stage, an unsaved edit or a stale report leaves verification incomplete. Stage the intended changes and run the checks again. The checks leave the index and commit draft intact.
 
 **Commit and Push…** creates a local commit first. Review the repository, branch, commit and destination before you confirm the push. Cancelling leaves the local commit in place. The combined action requires a writable local repository and a single push destination. It does not set the upstream. Use **Publish** to set one.
 
