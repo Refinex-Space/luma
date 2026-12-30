@@ -59,7 +59,7 @@ impl Module<'_> {
     pub fn name(&self, path: &Path) -> String {
         self.maven
             .map(|module| module.artifact_id.clone())
-            .or_else(|| self.gradle.map(|module| module.name.clone()))
+            .or_else(|| self.gradle.map(|module| module.display_name().to_owned()))
             .or_else(|| self.jdt.and_then(|module| module.name.clone()))
             .unwrap_or_else(|| {
                 path.file_name()
@@ -446,6 +446,7 @@ mod tests {
             unresolved_entries: 0,
         };
         let gradle = gradle::Module {
+            build_path: ":".into(),
             path: ":api".into(),
             name: "api".into(),
             directory,

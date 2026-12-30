@@ -669,13 +669,13 @@ fn gradle_module(module: &gradle::Module, build: &gradle::GradleProject) -> Modu
         .collect();
     Module {
         directory: module.directory.clone(),
-        name: module.name.clone(),
+        name: module.display_name().to_owned(),
         kind: ModuleKind::Gradle,
         manifest: module.build_file.clone().or_else(|| {
             build
-                .settings_file
-                .clone()
-                .filter(|_| module.directory == build.root)
+                .build_settings(module)
+                .filter(|_| module.path == module.build_path)
+                .map(Path::to_owned)
         }),
         roots,
         libraries,

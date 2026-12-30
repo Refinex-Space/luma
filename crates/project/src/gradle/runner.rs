@@ -106,11 +106,57 @@ pub(super) struct Origin {
     pub(super) trust: Option<WorktreeTrustVersion>,
     pub(super) selection: Selection,
     launcher_jdk: Option<PathBuf>,
-    inputs: BTreeMap<PathBuf, Option<[u8; 32]>>,
+    inputs: InputHashes,
     executable_digest: [u8; 32],
 }
 
-fn hash(file: &Path, remaining: &mut u64) -> Result<[u8; 32]> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct InputVersion {
+    modified: (u64, u32),
+    size: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl InputVersion {
+    fn metadata(metadata: &fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        let time = metadata
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some(Self {
+            modified: (time.as_secs(), time.subsec_nanos()),
+            size: metadata.len(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+        })
+    }
+
+    pub(super) fn entry(entry: &worktree::Entry) -> Option<Self> {
+        Some(Self {
+            modified: entry.mtime?.to_seconds_and_nanos_for_persistence()?,
+            size: entry.size,
+            #[cfg(unix)]
+            inode: entry.inode,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn read(path: &Path) -> Option<Self> {
+        Self::metadata(&path.symlink_metadata().ok()?)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FileInput {
+    digest: [u8; 32],
+    version: Option<InputVersion>,
+}
+
+fn hash(file: &Path, remaining: &mut u64) -> Result<FileInput> {
     check_file(file)?;
     let mut input = fs::File::open(file).ok().context(stale())?;
     let metadata = input.metadata().ok().context(stale())?;
@@ -125,13 +171,16 @@ fn hash(file: &Path, remaining: &mut u64) -> Result<[u8; 32]> {
         .context(stale())?;
     ensure!(count == metadata.len() && canonical(file), "{}", stale());
     *remaining -= count;
-    Ok(digest.finalize().into())
+    Ok(FileInput {
+        digest: digest.finalize().into(),
+        version: InputVersion::metadata(&metadata),
+    })
 }
 
-fn snapshot<'a>(
+pub(super) fn snapshot<'a>(
     paths: impl IntoIterator<Item = &'a PathBuf>,
     scope: &Scope,
-) -> Result<BTreeMap<PathBuf, Option<[u8; 32]>>> {
+) -> Result<InputHashes> {
     let mut remaining = 64 * 1024 * 1024;
     let mut inputs = BTreeMap::new();
     for path in paths {
@@ -245,7 +294,7 @@ impl GradleImport {
             ),
             scope,
         )?;
-        let executable_digest = hash(&executable, &mut (2 * 1024 * 1024))?;
+        let executable_digest = hash(&executable, &mut (2 * 1024 * 1024))?.digest;
         Ok(Self {
             anchor: anchor.to_path_buf(),
             tree: scope.tree,
@@ -267,13 +316,31 @@ impl GradleImport {
     fn finish(
         mut self,
         tree: WorktreeId,
-        report: Report,
+        mut report: Report,
         scope: Option<&Scope>,
     ) -> Result<GradleProject> {
         let mut catalog_files = Vec::new();
         if let Some(scope) = scope {
             self.recheck(scope)?;
             let mut additional = BTreeSet::new();
+            for member in &mut report.included_builds {
+                ensure!(
+                    scope.access.allows(&member.directory) && canonical(&member.directory),
+                    "{}",
+                    stale()
+                );
+                member.settings_file = descriptor(&member.directory, SETTINGS, &scope.access)?;
+                additional.extend(
+                    SETTINGS
+                        .into_iter()
+                        .chain([
+                            "gradle/libs.versions.toml",
+                            "gradle/verification-metadata.xml",
+                        ])
+                        .map(|name| member.directory.join(name)),
+                );
+                additional.extend(wrapper_files(&member.directory));
+            }
             for module in &report.modules {
                 ensure!(
                     (module.directory == scope.worktree || scope.access.allows(&module.directory))
@@ -304,20 +371,25 @@ impl GradleImport {
             self.origin
                 .inputs
                 .extend(snapshot(additional.iter(), scope)?);
-            let catalog = self.root.join("gradle/libs.versions.toml");
-            if self
-                .origin
-                .inputs
-                .get(&catalog)
-                .is_some_and(Option::is_some)
+            for directory in std::iter::once(&self.root)
+                .chain(report.included_builds.iter().map(|build| &build.directory))
             {
-                catalog_files.push(catalog);
+                let catalog = directory.join("gradle/libs.versions.toml");
+                if self
+                    .origin
+                    .inputs
+                    .get(&catalog)
+                    .is_some_and(Option::is_some)
+                {
+                    catalog_files.push(catalog);
+                }
             }
         }
         let model = GradleProject {
             root: self.root,
             tree,
             settings_file: self.settings,
+            included_builds: report.included_builds,
             catalog_files,
             wrapper: self.wrapper,
             executable: self.executable,
@@ -342,6 +414,13 @@ impl GradleImport {
 }
 
 impl Origin {
+    pub(super) fn matches(&self, file: &Path, version: InputVersion) -> bool {
+        self.inputs
+            .get(file)
+            .and_then(Option::as_ref)
+            .and_then(|input| input.version)
+            == Some(version)
+    }
     pub(super) fn recheck(&self, scope: &Scope, root: &Path, executable: &Path) -> Result<()> {
         ensure!(
             scope.worktree == self.worktree
@@ -354,7 +433,7 @@ impl Origin {
         ensure!(
             preview.executable.as_deref() == Some(executable)
                 && preview.launcher_jdk == self.launcher_jdk
-                && hash(executable, &mut (2 * 1024 * 1024))? == self.executable_digest
+                && hash(executable, &mut (2 * 1024 * 1024))?.digest == self.executable_digest
                 && snapshot(self.inputs.keys(), scope)? == self.inputs,
             "{}",
             stale()
@@ -371,6 +450,16 @@ pub(super) fn sample(
     report: &[u8],
 ) -> Result<GradleProject> {
     let report = Report::parse(report, &root)?;
+    sample_model(tree, root, selection, report)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn sample_model(
+    tree: WorktreeId,
+    root: PathBuf,
+    selection: Selection,
+    report: Report,
+) -> Result<GradleProject> {
     let mut model = GradleImport {
         tree,
         anchor: root.clone(),
@@ -395,6 +484,16 @@ pub(super) fn sample(
     let catalog = model.root.join("gradle/libs.versions.toml");
     if catalog.is_file() {
         model.catalog_files.push(catalog);
+    }
+    for build in &mut model.included_builds {
+        build.settings_file = SETTINGS
+            .into_iter()
+            .map(|name| build.directory.join(name))
+            .find(|file| check_file(file).is_ok());
+        let catalog = build.directory.join("gradle/libs.versions.toml");
+        if check_file(&catalog).is_ok() {
+            model.catalog_files.push(catalog);
+        }
     }
     Ok(model)
 }
@@ -445,7 +544,7 @@ pub(super) fn test_script(command: &mut Command, directory: &Path) -> Result<()>
 }
 
 pub(super) enum Export<'a> {
-    Project(&'a mut Vec<TestTask>),
+    Project(&'a BTreeSet<PathBuf>),
     Processors,
 }
 
@@ -455,13 +554,13 @@ pub(super) async fn export(
     kind: Export<'_>,
     cancelled: Receiver<()>,
     executor: BackgroundExecutor,
-) -> Result<Vec<u8>> {
-    let (source, property, task, bindings) = match kind {
-        Export::Project(bindings) => (
+) -> Result<(Vec<u8>, tempfile::TempDir)> {
+    let (source, property, task, participants) = match kind {
+        Export::Project(allowed) => (
             SCRIPT,
             "-PlumaGradleReport=",
             ":lumaGradleModel",
-            Some(bindings),
+            Some(allowed),
         ),
         Export::Processors => (
             include_str!("../../../../script/java-source-sets.gradle"),
@@ -485,20 +584,17 @@ pub(super) async fn export(
     let mut property = std::ffi::OsString::from(property);
     property.push(&output);
     command.arg("-I").arg(script).arg(property);
-    if bindings.is_some() {
+    if let Some(allowed) = participants {
+        let manifest = fs::File::create_new(directory.join("participants.json"))?;
+        serde_json::to_writer(manifest, allowed)?;
         test_script(&mut command, &directory)?;
     }
     command.arg(task);
     execute(command, true, cancelled, executor).await?;
-    if let Some(bindings) = bindings {
-        *bindings = serde_json::from_slice(&report_bytes(&directory.join("test-tasks.json"))?)
-            .ok()
-            .context(stale())?;
-    }
-    report_bytes(&output)
+    Ok((report_bytes(&output)?, temporary))
 }
 
-fn report_bytes(output: &Path) -> Result<Vec<u8>> {
+pub(super) fn report_bytes(output: &Path) -> Result<Vec<u8>> {
     let missing = i18n::t(
         "Gradle returned no usable project model. Check the distribution version and build plugins.",
     );
@@ -515,24 +611,109 @@ fn report_bytes(output: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+type InputHashes = BTreeMap<PathBuf, Option<FileInput>>;
+type ObservedInputs = BTreeMap<PathBuf, Result<FileInput>>;
+
+pub(super) fn observe_inputs(
+    scope: &Scope,
+    root: &Path,
+    known: &InputHashes,
+    allowed: &BTreeSet<PathBuf>,
+) -> ObservedInputs {
+    let mut budgets = BTreeMap::new();
+    let mut inputs = BTreeMap::new();
+    for file in scope.files.files(false, 0) {
+        if file.is_private || file.is_external {
+            continue;
+        }
+        let relative = file.path.as_std_path();
+        if !is_control(&relative) {
+            continue;
+        }
+        let path = scope.worktree.join(relative);
+        if known.contains_key(&path) || !scope.access.allows(&path) {
+            continue;
+        }
+        // Candidate builds share a worktree, not a budget. A failure in an
+        // unrelated build must not prevent discovery of the actual graph.
+        let owner = path
+            .ancestors()
+            .find_map(|directory| {
+                if directory == root {
+                    Some(root)
+                } else {
+                    allowed.get(directory).map(PathBuf::as_path)
+                }
+            })
+            .unwrap_or(&scope.worktree);
+        let remaining = budgets.entry(owner).or_insert(64 * 1024 * 1024);
+        let digest = hash(&path, remaining);
+        inputs.insert(path, digest);
+    }
+    inputs
+}
+
+pub(super) fn member_inputs(
+    before: ObservedInputs,
+    root: &Path,
+    includes: &[IncludedBuild],
+) -> Result<InputHashes> {
+    let members = includes
+        .iter()
+        .map(|build| build.directory.as_path())
+        .collect::<BTreeSet<_>>();
+    before
+        .into_iter()
+        .filter(|(path, _)| {
+            path.starts_with(root) || path.ancestors().any(|ancestor| members.contains(ancestor))
+        })
+        .map(|(path, digest)| Ok((path, Some(digest?))))
+        .collect()
+}
+
 pub(super) async fn import(
     scope: Scope,
     build: GradleImport,
     cancelled: Receiver<()>,
     executor: BackgroundExecutor,
 ) -> Result<GradleProject> {
-    let mut bindings = Vec::new();
-    let bytes = export(
+    let allowed = composite::participants(&scope, &build.root)?;
+    // An included build can be a sibling, and its role is only known after
+    // Gradle has evaluated settings. Never stamp a pre-edit report with the
+    // contents read for the first time after that evaluation.
+    let before = observe_inputs(&scope, &build.root, &build.origin.inputs, &allowed);
+    let (bytes, directory) = export(
         &scope,
         &build,
-        Export::Project(&mut bindings),
+        Export::Project(&allowed),
         cancelled,
         executor,
     )
     .await?;
-    let mut report = Report::parse(&bytes, &build.root)?;
-    report.test_tasks = bindings;
-    build.finish(scope.tree, report, Some(&scope))
+    let report = Report::load(
+        &build.root,
+        &bytes,
+        &directory.path().canonicalize()?,
+        &allowed,
+    )?;
+    let mut model = build.finish(scope.tree, report, Some(&scope))?;
+    let captured = member_inputs(before, &model.root, &model.included_builds)?;
+    ensure!(
+        !scope.dirty.iter().any(|path| model.owns(path))
+            && captured.iter().all(|(path, digest)| model
+                .origin
+                .inputs
+                .get(path)
+                .is_none_or(|value| value == digest)),
+        "{}",
+        stale()
+    );
+    model.origin.inputs.extend(captured);
+    // Enforce the aggregate byte limit once, across all actual participants.
+    model
+        .origin
+        .recheck(&scope, &model.root, &model.executable)?;
+    Ok(model)
 }
 
 pub(super) async fn run(
@@ -545,30 +726,14 @@ pub(super) async fn run(
     model
         .origin
         .recheck(&scope, &model.root, &model.executable)?;
-    // Gradle accepts abbreviated selectors. An exact match at import is not
-    // enough if a plugin registers different tasks on the next invocation.
     let temporary = private_directory()?;
-    let script = temporary.path().join("selection.gradle");
-    fs::File::create_new(&script)?.write_all(
-        br#"if (gradle.parent == null) {
-    gradle.projectsEvaluated {
-        def requested = gradle.startParameter.taskNames
-        if (requested.size() != 1) throw new GradleException('Expected one Gradle task')
-        def task = requested.first()
-        int separator = task.lastIndexOf(':')
-        def owner = gradle.rootProject.findProject(task.substring(0, separator) ?: ':')
-        if (owner == null || !owner.tasks.names.contains(task.substring(separator + 1))) {
-            throw new GradleException('Task no longer registered')
-        }
-    }
-}"#,
-    )?;
     let mut command = command(
         &scope,
         &model.root,
         &model.executable,
         &model.origin.selection,
     )?;
-    command.arg("-I").arg(script).arg(task);
+    composite::bind_task(&mut command, temporary.path(), model, &task, None)?;
+    command.arg(task);
     execute(command, false, cancelled, executor).await
 }

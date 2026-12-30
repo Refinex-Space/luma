@@ -44,6 +44,7 @@ impl TestTask {
             "{}",
             unavailable()
         );
+        let build = model.build_directory(module).context(unavailable())?;
         let source = module
             .source_sets
             .iter()
@@ -56,10 +57,7 @@ impl TestTask {
                     .java
                     .iter()
                     .all(|path| path.starts_with(&module.directory))
-                && source
-                    .classes
-                    .iter()
-                    .all(|path| path.starts_with(&model.root)),
+                && source.classes.iter().all(|path| path.starts_with(build)),
             "{}",
             unavailable()
         );
@@ -252,8 +250,7 @@ fn test_scope(
                     .and_then(|file| file.as_local())
                     .is_some_and(|file| {
                         let path = file.abs_path(cx);
-                        path.starts_with(&model.root)
-                            && path.extension().is_some_and(|ext| ext == "java")
+                        model.owns(&path) && path.extension().is_some_and(|ext| ext == "java")
                     })
         }),
         "{}",
@@ -639,7 +636,13 @@ async fn run(
     let id = format!("{:032x}", rand::random::<u128>());
     let directory = runner::private_directory()?;
     let path = directory.path().canonicalize()?;
+    let module = target
+        .task
+        .module()
+        .and_then(|path| model.module(path))
+        .context(changed())?;
     let selection = serde_json::json!({
+        "buildPath":module.build_path,
         "id":id, "task":target.task.task, "sourceSet":target.task.source_set, "java":java, "classes":classes,
         "selector":target.selector(), "className":target.class(), "method":target.method(),
         "fileName":target.path().file_name().and_then(|value| value.to_str()).context(unavailable())?,
@@ -652,6 +655,13 @@ async fn run(
         &model.root,
         &model.executable,
         &model.origin.selection,
+    )?;
+    composite::bind_task(
+        &mut command,
+        &path,
+        model,
+        &target.task.task,
+        Some(&target.selector()),
     )?;
     runner::test_script(&mut command, &path)?;
     command

@@ -1,4 +1,7 @@
 import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import org.gradle.api.artifacts.Configuration
 import org.gradle.api.artifacts.FileCollectionDependency
 import org.gradle.api.artifacts.VersionCatalogsExtension
@@ -121,13 +124,25 @@ class LumaGradleModel {
             return token("${identifier.group}:${identifier.module}:${identifier.version}")
         }
         if (identifier instanceof ProjectComponentIdentifier) {
-            // A project path is unique only inside its own build.
+            if (identifier.hasProperty('buildTreePath')) return token(identifier.buildTreePath)
             def build = identifier.build
             if (build.hasProperty('buildPath') ? build.buildPath != ':' : !build.currentBuild) return null
             return token(identifier.projectPath)
         }
-        if (identifier instanceof ProjectComponentSelector) return token(identifier.projectPath)
+        if (identifier instanceof ProjectComponentSelector) {
+            String build = identifier.hasProperty('buildPath') ? identifier.buildPath : ':'
+            return token(qualify(build, identifier.projectPath))
+        }
         null
+    }
+
+    static String qualify(String build, String local) {
+        if (build == ':') return local
+        local == ':' ? build : build + local
+    }
+
+    static String identity(Project module) {
+        token(module.hasProperty('buildTreePath') ? module.buildTreePath : module.path)
     }
 
     private static String reason(selection) {
@@ -237,14 +252,13 @@ class LumaGradleModel {
     }
 
     private Map project(Project module) {
-        def model = [path: token(module.path), name: token(module.name), directory: path(module.projectDir),
-                     parent: token(module.parent?.path), buildFile: module.buildFile.isFile() ? path(module.buildFile) : null,
+        def model = [path: identity(module), name: token(module.name), directory: path(module.projectDir),
+                     parent: module.parent == null ? null : identity(module.parent), buildFile: module.buildFile.isFile() ? path(module.buildFile) : null,
                      incomplete: false, sourceSets: [], catalogs: [], dependencies: [], tasks: []]
         reserve(model)
         for (String name : module.tasks.names) {
             read(model) {
-                def task = token(module.absoluteProjectPath(name))
-                if (task != ':lumaGradleModel') append(model.tasks, task)
+                if (name != 'lumaGradleModel') append(model.tasks, token(qualify(model.path, ':' + name)))
             }
         }
         read(model) { catalogs(module, model) }
@@ -252,14 +266,14 @@ class LumaGradleModel {
         model
     }
 
-    void write(String destination, Project root) {
+    void write(String destination, Project root, List participants) {
         def file = new File(destination).toPath()
         if (!file.isAbsolute() || file.parent == null || file != file.normalize() ||
             !Files.isDirectory(file.parent, LinkOption.NOFOLLOW_LINKS) ||
             !Files.notExists(file, LinkOption.NOFOLLOW_LINKS)) {
             throw new GradleException('Expected a new absolute file in an existing private directory')
         }
-        def report = [schema: 1, gradleVersion: token(root.gradle.gradleVersion),
+        def report = [schema: 1, buildPath: identity(root), includedBuilds: participants, gradleVersion: token(root.gradle.gradleVersion),
                       jvmHome: path(new File(System.getProperty('java.home'))),
                       jvmVersion: JavaVersion.current().majorVersion.toInteger(),
                       incomplete: false, modules: []]
@@ -287,22 +301,79 @@ class LumaGradleModel {
     }
 }
 
+// Included builds have separate start parameters and can rename their roots.
+// The top-level request owns the private output directory for this invocation.
+def invocation = gradle
+while (invocation.parent != null) invocation = invocation.parent
+def output = invocation.startParameter.projectProperties['lumaGradleReport']
+if (!invocation.startParameter.offline || !output) throw new GradleException('Expected offline model import')
+def directory = new File(output).parentFile
+def registry = invocation.extensions.extraProperties
+def key = 'dev.luma.gradle.buildTree'
 if (gradle.parent == null) {
-    def model = new LumaGradleModel()
-    gradle.taskGraph.whenReady { graph ->
-        if (graph.allTasks.any { it.path != ':lumaGradleModel' }) {
+    def manifest = new File(directory, 'participants.json')
+    def allowed = manifest.isFile() ? new JsonSlurper().parse(manifest) as Set : [] as Set
+    allowed.add(invocation.startParameter.currentDir.absolutePath)
+    registry.set(key, [allowed: allowed, builds: new ConcurrentHashMap(), children: new ConcurrentHashMap()])
+}
+def tree = registry.get(key)
+
+gradle.projectsEvaluated { build ->
+    def root = build.rootProject
+    def location = root.projectDir.absolutePath
+    if (build.parent != null && !tree.allowed.contains(location)) return
+    def path = LumaGradleModel.identity(root)
+    if (build.parent != null && path == ':') return
+    def included = build.includedBuilds
+    if (included && !root.hasProperty('buildTreePath')) throw new GradleException('Gradle 8.3 is required for composite models')
+    def links = included.collect { child ->
+        if (!tree.allowed.contains(child.projectDir.absolutePath)) {
+            throw new GradleException('Included build outside the current worktree')
+        }
+        [alias: child.name, directory: child.projectDir.absolutePath]
+    }
+    if (tree.builds.putIfAbsent(location, [path: path, includes: links]) != null) {
+        throw new GradleException('Repeated Gradle build identity')
+    }
+
+    // Includes are a graph: settings may include the main build or refer to a
+    // shared child from several parents. Schedule just one exporter per root.
+    if (build.parent == null) {
+        def seen = [location] as Set
+        def queue = new ArrayDeque([location])
+        while (!queue.empty) {
+            def current = queue.removeFirst()
+            def info = tree.builds.get(current)
+            if (info == null) throw new GradleException('Missing Gradle build identity')
+            def children = []
+            for (def link : info.includes) {
+                if (!seen.add(link.directory)) continue
+                def child = tree.builds.get(link.directory)
+                if (child == null) throw new GradleException('Missing included build identity')
+                children.add([path: child.path, directory: link.directory, alias: link.alias])
+                queue.addLast(link.directory)
+            }
+            tree.children.put(current, children)
+        }
+    }
+    def destination = output
+    if (path != ':') {
+        def id = MessageDigest.getInstance('SHA-256').digest(path.getBytes(UTF_8)).encodeHex()
+        destination = new File(directory, "member-${id}.json").absolutePath
+    }
+    build.taskGraph.whenReady { graph ->
+        if ((build.parent == null || graph.allTasks.any { it.path == ':lumaGradleModel' }) &&
+            graph.allTasks.any { it.path != ':lumaGradleModel' }) {
             throw new GradleException('Refusing additional tasks during model import')
         }
     }
-    gradle.projectsEvaluated { build ->
-        def root = build.rootProject
-        root.tasks.register('lumaGradleModel') {
-            notCompatibleWithConfigurationCache('Reads configured projects during explicit offline import')
-            doLast {
-                def output = build.startParameter.projectProperties['lumaGradleReport']
-                if (!build.startParameter.offline || !output) throw new GradleException('Expected offline model import')
-                model.write(output, root)
-            }
+    root.tasks.register('lumaGradleModel') {
+        notCompatibleWithConfigurationCache('Reads configured projects during explicit offline import')
+        def participants = tree.children.get(location)
+        if (participants == null) throw new GradleException('Unlinked Gradle build')
+        dependsOn participants.collect { entry ->
+            included.find { it.projectDir.absolutePath == entry.directory }.task(':lumaGradleModel')
         }
+        doLast { new LumaGradleModel().write(destination, root, participants) }
     }
 }

@@ -39,6 +39,20 @@ fn report(root: &Path) -> Value {
 }
 
 #[test]
+fn partial_composite_reports_cannot_publish_a_standalone_build() -> Result<()> {
+    let root = std::env::temp_dir().canonicalize()?;
+    let mut data = report(&root);
+    data["buildPath"] = json!(":");
+    data["includedBuilds"] =
+        json!([{"path":":north","alias":"north","directory":root.join("alpha")}]);
+    assert!(Report::parse(&serde_json::to_vec(&data)?, &root).is_err());
+    data["includedBuilds"] = json!([]);
+    data["buildPath"] = json!(":north");
+    assert!(Report::parse(&serde_json::to_vec(&data)?, &root).is_err());
+    Ok(())
+}
+
+#[test]
 fn physical_directory_and_logical_path_are_independent() -> Result<()> {
     let root = std::env::temp_dir().canonicalize()?;
     let model = runner::sample(
@@ -936,5 +950,503 @@ async fn exercise(cx: &mut TestAppContext) -> Result<()> {
             println!("PASS recovery, :build produced Java test results and asset bundle");
         }
     }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+#[ignore = "Requires the isolated Gradle composite with four same-named core modules and local JUnit"]
+async fn real_composite_project(cx: &mut TestAppContext) {
+    composite_project(cx).await.expect("Gradle composite build");
+}
+
+#[cfg(target_os = "macos")]
+async fn composite_project(cx: &mut TestAppContext) -> Result<()> {
+    use crate::maven::test_run::TestOutcome;
+    let base =
+        PathBuf::from(std::env::var_os("LUMA_T22_BUILD").context("Missing composite fixture")?);
+    ensure!(
+        base.parent() == Some(Path::new("/private/tmp"))
+            && base
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("luma-t22-gradle-"))
+            && base.canonicalize()? == base
+            && std::env::current_dir()? == base
+            && paths::home_dir() == &base.join("home")
+            && std::env::var_os("GRADLE_USER_HOME")
+                == Some(base.join("gradle-user").into_os_string()),
+        "Expected isolated Gradle project"
+    );
+    let root = base.join("work");
+    let installation = std::env::var("LUMA_LOCAL_GRADLE")?;
+    let java = std::env::var("JAVA_HOME")?;
+    let key = root.to_str().context("Gradle root")?;
+    let settings = json!({"maven":{"auto_import":false,"offline":true},"gradle_installations":{(key):installation},
+        "jdk":{"projects":{(key):{"gradle":java,"sdk":java}}}});
+    let (project, _) = local_project(&root, settings, cx).await;
+    let request = project
+        .update(cx, |project, cx| {
+            project.prepare_gradle_import(root.clone(), cx)
+        })
+        .await?;
+    let model = project
+        .update(cx, |project, cx| {
+            project.import_prepared_gradle(request, cx)
+        })
+        .await?;
+    ensure!(
+        model.included_builds.len() == 3 && model.modules.len() == 9,
+        "Incomplete build tree"
+    );
+    let modules = [
+        (":core", "core"),
+        (":north:core", "tools/alpha/core"),
+        (":south:core", "tools/beta/core"),
+        (":north:engine:core", "tools/alpha/sdk/core"),
+    ];
+    for (path, directory) in modules {
+        let module = model.module(path).context("Missing core module")?;
+        ensure!(
+            module.name == "core"
+                && module.directory == root.join(directory)
+                && model.has_task(&format!("{path}:stamp"))
+                && !module.directory.join("stamp.txt").exists()
+        );
+        ensure!(
+            module.source_sets.iter().any(|set| set.name == "test"
+                && set.java.contains(&module.directory.join("src/test/java")))
+        );
+    }
+    let app = model.module(":app").context("Application")?;
+    for (path, _) in modules {
+        ensure!(
+            app.dependencies.iter().any(|edge| edge.scope == "compile"
+                && edge.source_set == "main"
+                && edge.direct == (path != ":north:engine:core")
+                && edge.project.as_deref() == Some(path)
+                && edge.selected.as_deref() == Some(path)),
+            "Wrong project dependency: {path}"
+        );
+    }
+    println!(
+        "Four unique :core modules, three direct and one transitive project edges, no user tasks during import"
+    );
+    let north = root.join("tools/alpha");
+    let settings_file = north.join("settings.gradle");
+    let opened = project
+        .update(cx, |p, cx| {
+            p.open_gradle_file(model.clone(), settings_file.clone(), cx)
+        })
+        .await?;
+    ensure!(opened.buffer.read_with(cx, |buffer, cx| {
+        buffer
+            .file()
+            .and_then(|file| file.as_local())
+            .is_some_and(|file| file.abs_path(cx) == settings_file)
+    }));
+    project
+        .update(cx, |p, cx| {
+            p.run_gradle_task(model.clone(), ":north:engine:core:stamp".into(), cx)
+        })
+        .await?;
+    for (path, directory) in modules {
+        let file = root.join(directory).join("stamp.txt");
+        if path == ":north:engine:core" {
+            ensure!(fs::read_to_string(file)? == "engine");
+        } else {
+            ensure!(!file.exists(), "Executed a different :core:stamp");
+        }
+    }
+    println!("Opened the north settings file and executed only :north:engine:core:stamp");
+    let binding = model
+        .test_tasks
+        .iter()
+        .find(|task| task.task == ":south:core:test" && task.source_set == "test")
+        .context("Missing qualified test task")?
+        .clone();
+    let targets = project
+        .update(cx, |p, cx| {
+            p.gradle_test_targets(model.clone(), binding, cx)
+        })
+        .await?;
+    let target = targets
+        .iter()
+        .find(|t| t.selector() == "sample.app.WelcomeTest.usesFallbackRecipient")
+        .context("Test method")?;
+    let file = root.join("tools/beta/core/src/test/java/sample/app/WelcomeTest.java");
+    ensure!(target.path() == file);
+    let report = project
+        .update(cx, |p, cx| p.run_gradle_test(target.clone(), cx))
+        .await?;
+    ensure!(
+        report.outcome == TestOutcome::Passed && report.cases.len() == 1,
+        "Unexpected test outcome: {:?}",
+        report.outcome
+    );
+    let opened = project
+        .update(cx, |p, cx| p.open_gradle_test_case(report, 0, cx))
+        .await?;
+    ensure!(opened.buffer.read_with(cx, |buffer, cx| {
+        buffer
+            .file()
+            .and_then(|file| file.as_local())
+            .is_some_and(|source| source.abs_path(cx) == file)
+    }));
+    ensure!(
+        !north.join("core/build/test-results").exists()
+            && root
+                .join("tools/beta/core/build/test-results/test/TEST-sample.app.WelcomeTest.xml")
+                .is_file()
+    );
+    println!(
+        "Only :south:core:test ran usesFallbackRecipient, one result and the matching module source"
+    );
+    ensure!(settings_file.canonicalize()? == settings_file);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&settings_file)
+        .and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(b"\n// updated by isolated test\n")
+        })?;
+    ensure!(
+        project
+            .update(cx, |p, cx| p.run_gradle_task(
+                model,
+                ":south:core:stamp".into(),
+                cx
+            ))
+            .await
+            .is_err()
+    );
+    ensure!(!root.join("tools/beta/core/stamp.txt").exists());
+    println!("A changed included settings file invalidated the complete command before launch");
+    Ok(())
+}
+
+#[test]
+fn composite_reports_bind_each_project_and_test_task_to_its_build() -> Result<()> {
+    use sha2::{Digest as _, Sha256};
+    let temp = fixture_directory()?;
+    let directory = temp.path().canonicalize()?;
+    let root = directory.join("main");
+    let sibling = directory.join("different-name");
+    let authorized = BTreeSet::from([sibling.clone()]);
+    let key = format!("{:x}", Sha256::digest(b":north"));
+    let member_file = directory.join(format!("member-{key}.json"));
+    let tasks = directory.join(format!("tests-{key}.json"));
+    fs::write(directory.join("test-tasks.json"), "[]")?;
+    fs::write(&tasks, "[]")?;
+    let mut main = report(&root);
+    let link = json!({"path":":north","alias":"north","directory":sibling});
+    main["includedBuilds"] = json!([link]);
+    let mut part = report(&sibling);
+    part["jvmHome"] = main["jvmHome"].clone();
+    part["buildPath"] = json!(":north");
+    part["modules"][1]["path"] = json!(":north");
+    part["modules"][1]["tasks"] = json!([":north:tasks", ":north:lumaGradleModel"]);
+    part["modules"][0]["path"] = json!(":north:assets");
+    part["modules"][0]["parent"] = json!(":north");
+    part["modules"][0]["tasks"] = json!([":north:assets:bundle"]);
+    part["modules"][0]["dependencies"] = json!([]);
+    main["modules"][0]["dependencies"] = json!([{"sourceSet":"","test":false,"direct":true,"scope":"configuration","configuration":"inputs",
+        "from":":assets","requested":"dev.north:assets:1","unresolved":false,"project":":north:assets","selected":":north:assets"}]);
+    let load = |data: &Value, allowed: &BTreeSet<PathBuf>| {
+        Report::load(
+            &root,
+            &serde_json::to_vec(data).expect("JSON report"),
+            &directory,
+            allowed,
+        )
+    };
+    assert!(load(&main, &authorized).is_err());
+    fs::write(&member_file, serde_json::to_vec(&part)?)?;
+    let model = load(&main, &authorized)?;
+    assert!(
+        model
+            .modules
+            .iter()
+            .any(|entry| entry.path == ":north:assets"
+                && entry.build_path == ":north"
+                && entry.tasks == [":north:assets:bundle"])
+    );
+    assert!(
+        model
+            .modules
+            .iter()
+            .any(|entry| entry.path == ":north" && entry.tasks == [":north:tasks"])
+    );
+    assert!(load(&main, &BTreeSet::new()).is_err());
+    let mut duplicate = main.clone();
+    duplicate["includedBuilds"] = json!([link, link]);
+    assert!(load(&duplicate, &authorized).is_err());
+    fs::write(&tasks, r#"[{"task":":assets:bundle","sourceSet":"test"}]"#)?;
+    assert!(load(&main, &authorized).is_err());
+    fs::write(&tasks, "[]")?;
+    for (pointer, value) in [
+        ("/buildPath", json!(":other")),
+        ("/jvmVersion", json!(17)),
+        ("/gradleVersion", json!("9.0")),
+        ("/modules/0/directory", json!(root.join("different-name"))),
+        ("/modules/0/path", json!(":elsewhere")),
+        ("/modules/0/parent", json!(":")),
+        ("/modules/1/directory", json!(root)),
+        (
+            "/includedBuilds",
+            json!([{"path":":north:child","alias":"child","directory":sibling}]),
+        ),
+    ] {
+        let mut invalid = part.clone();
+        if pointer == "/includedBuilds" {
+            invalid["includedBuilds"] = value;
+        } else {
+            *invalid.pointer_mut(pointer).context("fixture field")? = value;
+        }
+        fs::write(&member_file, serde_json::to_vec(&invalid)?)?;
+        assert!(load(&main, &authorized).is_err(), "{pointer}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+#[ignore = "Requires the local Gradle seven-build fixture with shared participants and include cycles"]
+async fn real_cyclic_composite_project(cx: &mut TestAppContext) {
+    cyclic_composite_project(cx)
+        .await
+        .expect("Graph-shaped Gradle composite");
+}
+
+#[cfg(target_os = "macos")]
+async fn cyclic_composite_project(cx: &mut TestAppContext) -> Result<()> {
+    let base = PathBuf::from(std::env::var_os("LUMA_T22_CYCLES").context("Isolated Gradle cycle")?);
+    ensure!(
+        base.parent() == Some(Path::new("/private/tmp"))
+            && base
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("luma-t22-cycles-"))
+            && base.canonicalize()? == base
+            && std::env::current_dir()? == base
+            && paths::home_dir() == &base.join("home")
+            && std::env::var_os("GRADLE_USER_HOME")
+                == Some(base.join("gradle-user").into_os_string())
+    );
+    let root = base.join("work");
+    let home = std::env::var("LUMA_LOCAL_GRADLE")?;
+    let java = std::env::var("JAVA_HOME")?;
+    let key = root.to_str().context("Build root")?;
+    let config = json!({"maven":{"auto_import":false,"offline":true},"gradle_installations":{(key):home},"jdk":{"projects":{(key):{"gradle":java}}}});
+    let (project, _) = local_project(&root, config, cx).await;
+    let request = project
+        .update(cx, |p, cx| p.prepare_gradle_import(root.clone(), cx))
+        .await?;
+    let model = project
+        .update(cx, |p, cx| p.import_prepared_gradle(request, cx))
+        .await?;
+    ensure!(model.modules.len() == 7 && model.included_builds.len() == 6);
+    for path in [":", ":A", ":A:AA", ":A:AA:AAA", ":B", ":C", ":D"] {
+        ensure!(model.module(path).is_some(), "Missing {path}");
+    }
+    let shared = model
+        .included_builds
+        .iter()
+        .find(|build| build.path == ":D")
+        .context("Missing shared build")?;
+    ensure!(shared.directory == root.join("D") && [":B", ":C"].contains(&shared.parent.as_str()));
+    ensure!(
+        !model.has_task(":B:D:stamp")
+            && !model.has_task(":C:D:stamp")
+            && model.has_task(":D:stamp")
+    );
+    ensure!(!shared.directory.join("stamp.txt").exists());
+    project
+        .update(cx, |p, cx| {
+            p.run_gradle_task(model.clone(), ":D:stamp".into(), cx)
+        })
+        .await?;
+    for module in &model.modules {
+        ensure!(module.directory.join("stamp.txt").exists() == (module.path == ":D"));
+    }
+    println!("Seven unique builds, root back-reference and shared child, only :D:stamp ran");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+#[ignore = "Requires the isolated sibling composite and a build file changed during export"]
+async fn real_sibling_composite_project(cx: &mut TestAppContext) {
+    sibling_composite_project(cx)
+        .await
+        .expect("Gradle sibling ownership");
+}
+
+#[cfg(target_os = "macos")]
+async fn sibling_composite_project(cx: &mut TestAppContext) -> Result<()> {
+    let base =
+        PathBuf::from(std::env::var_os("LUMA_T22_SIBLING").context("Missing Gradle fixture")?);
+    ensure!(
+        base.parent() == Some(Path::new("/private/tmp"))
+            && base
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("luma-t22-sibling-"))
+            && base.canonicalize()? == base
+            && std::env::current_dir()? == base
+            && paths::home_dir() == &base.join("home")
+            && std::env::var_os("GRADLE_USER_HOME")
+                == Some(base.join("gradle-user").into_os_string())
+    );
+    let root = base.join("work");
+    let app = root.join("app");
+    let peer = root.join("peer");
+    let lib = root.join("lib");
+    let file = lib.join("core/build.gradle");
+    let home = std::env::var("LUMA_LOCAL_GRADLE")?;
+    let java = std::env::var("JAVA_HOME")?;
+    let config = json!({
+        "maven":{"auto_import":false,"offline":true},
+        "gradle_installations":{(root.to_str().context("root")?):home,(app.to_str().context("app")?):home,(peer.to_str().context("peer")?):home},
+        "jdk":{"projects":{(root.to_str().context("root")?):{"gradle":java}}}
+    });
+    let (project, tree) = local_project(&root, config, cx).await;
+    let import = async |directory: &Path, cx: &mut TestAppContext| -> Result<Arc<GradleProject>> {
+        let request = project
+            .update(cx, |p, cx| {
+                p.prepare_gradle_import(directory.to_owned(), cx)
+            })
+            .await?;
+        project
+            .update(cx, |p, cx| p.import_prepared_gradle(request, cx))
+            .await
+    };
+    let first = import(&app, cx).await;
+    ensure!(
+        lib.join("edited").is_file(),
+        "Expected an external build change after configuration"
+    );
+    let stale_rejected =
+        first.is_err() && project.read_with(cx, |p, _| p.gradle_project_for_path(&file).is_none());
+    println!("Changed sibling rejected before publication: {stale_rejected}");
+    let restored = import(&app, cx).await.context("Retry sibling import")?;
+    ensure!(restored.has_task(":lib:core:stamp"));
+    let script = lib.join("build.gradle");
+    let version = runner::InputVersion::read(&script).context("Build version")?;
+    let mut notifications = ImportWatch::new(root.clone());
+    notifications.record(script.clone(), Some(version));
+    ensure!(
+        !notifications.conflicts(&restored),
+        "Delayed notification rejected the exact version that was imported"
+    );
+    notifications.record(script.clone(), None);
+    notifications.record(script, Some(version));
+    ensure!(
+        notifications.conflicts(&restored),
+        "An editor change cannot be cleared by a disk notification"
+    );
+    println!("Delayed disk notification matched current inputs, editor change remained invalid");
+
+    let outer = import(&root, cx).await.context("Import outer root")?;
+    let correct_owner = project.read_with(cx, |p, _| {
+        p.gradle_project_for_path(&file)
+            .is_some_and(|owner| Arc::ptr_eq(owner, &restored))
+    });
+    println!("Specific included root takes precedence over enclosing root: {correct_owner}");
+    let second = import(&peer, cx).await.context("Import second owner")?;
+    let unambiguous = project.read_with(cx, |p, _| p.gradle_project_for_path(&file).is_none());
+    println!("Ambiguous shared child not guessed: {unambiguous}");
+    let (operation, _worker) = project.update(cx, |p, _| p.gradle.begin(tree, &app))?;
+    project.update(cx, |p, _| p.gradle.restrict_nested(&lib));
+    let revoked = operation.cancelled.is_closed()
+        && project.read_with(cx, |p, cx| {
+            [&restored, &second, &outer]
+                .into_iter()
+                .all(|model| !p.gradle_is_current(model, cx))
+        });
+    println!("Nested restriction cancelled owner and expired all affected models: {revoked}");
+    ensure!(
+        stale_rejected && correct_owner && unambiguous && revoked,
+        "Wrong sibling build lifetime or target"
+    );
+    Ok(())
+}
+
+#[gpui::test]
+async fn gradle_nested_alias_during_reimport_uses_the_active_owner(cx: &mut TestAppContext) {
+    reimport_owner(cx).await.expect("Nested import ownership");
+}
+
+async fn reimport_owner(cx: &mut TestAppContext) -> Result<()> {
+    let folder = fixture_directory()?;
+    let root = util::paths::SanitizedPath::new(&folder.path().canonicalize()?)
+        .as_path()
+        .to_path_buf();
+    let child = root.join("child");
+    let unrelated = root.join("other");
+    for directory in [&root, &child, &unrelated] {
+        fs::create_dir_all(directory)?;
+        fs::write(directory.join("settings.gradle"), "")?;
+        fs::write(directory.join("build.gradle"), "")?;
+    }
+    let resource = unrelated.join("buildSrc/src/main/resources/large.bin");
+    fs::create_dir_all(resource.parent().context("resources")?)?;
+    fs::File::create_new(&resource)?.set_len(65 * 1024 * 1024)?;
+    let parent_input = root.join("buildSrc/src/main/resources/parent.bin");
+    let child_input = child.join("buildSrc/src/main/resources/child.bin");
+    for (file, mib) in [(&parent_input, 63), (&child_input, 2)] {
+        fs::create_dir_all(file.parent().context("buildSrc resources")?)?;
+        fs::File::create_new(file)?.set_len(mib * 1024 * 1024)?;
+    }
+    let (project, tree) = local_project(&root, json!({}), cx).await;
+    ensure!(
+        cx.update(|cx| composite::prepare_inputs(&project, tree, cx))
+            .await?
+    );
+    let (operation, _worker) = project.update(cx, |project, cx| {
+        project.set_gradle_project_for_test(
+            tree,
+            root.clone(),
+            &serde_json::to_vec(&report(&root))?,
+            cx,
+        )?;
+        let scope = Scope::new(project, &child, cx)?;
+        let available = composite::participants(&scope, &child)?;
+        let mut evidence = runner::observe_inputs(&scope, &child, &BTreeMap::new(), &available);
+        ensure!(evidence.get(&resource).is_some_and(Result::is_err));
+        ensure!(evidence.get(&parent_input).is_some_and(Result::is_ok));
+        ensure!(
+            evidence.get(&child_input).is_some_and(Result::is_ok),
+            "Parent consumed the sub-build budget"
+        );
+        ensure!(
+            runner::snapshot([&parent_input, &child_input], &scope).is_err(),
+            "The aggregate limit must still apply when both builds participate"
+        );
+        let second = BTreeMap::from([(
+            resource.clone(),
+            evidence.remove(&resource).context("oversized input")?,
+        )]);
+        ensure!(
+            runner::member_inputs(second, &unrelated, &[]).is_err(),
+            "Accepted an oversized build input"
+        );
+        let active = runner::member_inputs(evidence, &child, &[]);
+        ensure!(
+            active
+                .is_ok_and(|inputs| inputs.contains_key(&child_input)
+                    && !inputs.contains_key(&parent_input)),
+            "Unrelated oversized input invalidated a sibling"
+        );
+        project.gradle.begin_import(&scope, &child)
+    })?;
+    assert!(!project.update(cx, |project, cx| {
+        project.cancel_gradle(&root.join("build.gradle"), cx)
+    }));
+    assert!(!operation.cancelled.is_closed());
+    assert!(project.update(cx, |project, cx| {
+        project.cancel_gradle(&child.join("build.gradle"), cx)
+    }));
+    assert!(operation.cancelled.is_closed());
     Ok(())
 }
