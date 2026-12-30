@@ -4,6 +4,7 @@ use project::{
     maven::{
         MavenStatus, MavenStore,
         environment::{Preview, PreviewInput},
+        test_run::TestOutcome,
     },
     trusted_worktrees::WorktreeTrustVersion,
 };
@@ -771,6 +772,9 @@ fn imported(mut view: Div, build: &Build, access: &Access, project: &Project, cx
             MavenStatus::Failed(_) => (ui::t("Maven build failed"), Color::Error),
             MavenStatus::Cancelled => (ui::t("Cancelled"), Color::Muted),
             MavenStatus::Succeeded => (ui::t("Build succeeded"), Color::Success),
+            MavenStatus::Tested(TestOutcome::Passed) => (ui::t("Tests passed"), Color::Success),
+            MavenStatus::Tested(TestOutcome::Failed) => (ui::t("Tests failed"), Color::Error),
+            MavenStatus::Tested(outcome) => (outcome.label(), Color::Warning),
             _ => (ui::t("Not reported"), Color::Muted),
         };
         let runner = release

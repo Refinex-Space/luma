@@ -5,7 +5,7 @@ use crate::{
         JavaModule, JavaOrigin, JavaProjectKind, JavaProjectSnapshot, JavaRootKind,
         JavaSemanticState,
     },
-    maven::{self, MavenDependency, MavenModel, MavenModule, MavenStatus},
+    maven::{self, MavenDependency, MavenModel, MavenModule},
 };
 use gpui::App;
 use settings::{SettingsFile, SettingsStore};
@@ -57,12 +57,8 @@ fn reactors<'a>(
             }
             let model = root.model.as_ref()?;
             let current = store.enabled()
-                && !root.stale
                 && !store.excluded(&root.directory)
-                && matches!(
-                    root.status,
-                    MavenStatus::Ready | MavenStatus::Succeeded | MavenStatus::Running(_)
-                );
+                && root.current_model().is_some();
             Some((root, model, current))
         })
     })

@@ -5,10 +5,16 @@ use crate::{
     java_project::JavaRootKind,
     maven::{
         MavenStore,
-        test_run::{TestCase, TestReport, TestRequest, TestStatus},
+        test_run::{
+            TestCase, TestReport, TestRequest, TestStatus,
+            junit::{AdapterCache, Platform},
+        },
     },
 };
-use futures::FutureExt as _;
+use futures::{
+    FutureExt as _,
+    future::{AbortHandle, Abortable},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default, Clone)]
@@ -33,6 +39,7 @@ pub struct JavaTestResult {
     pub source_revision: u64,
     pub selectors: Vec<String>,
     generation: u64,
+    runtime: TestRuntime,
     pub module: String,
     pub label: String,
     pub spec: TestSpec,
@@ -42,7 +49,49 @@ pub struct JavaTestResult {
     relation: Option<TestRelation>,
 }
 
+struct TestRuntime {
+    directory: PathBuf,
+    installation: java_runtime::JdkInstallation,
+    selection: java_runtime::JdkSelection,
+    trust: crate::trusted_worktrees::WorktreeTrustVersion,
+}
+
+impl TestRuntime {
+    fn current(&self, project: &Project, tree: WorktreeId, label: &str, cx: &App) -> bool {
+        let Some(snapshot) = project
+            .java_project(tree)
+            .and_then(|state| state.snapshot())
+        else {
+            return false;
+        };
+        let Some(module) = snapshot.module(&self.directory) else {
+            return false;
+        };
+        if crate::trusted_worktrees::TrustedWorktrees::try_get_global(cx).and_then(|store| {
+            store
+                .read(cx)
+                .worktree_trust_version(&project.worktree_store(), tree, cx)
+        }) != Some(self.trust)
+        {
+            return false;
+        }
+        // Resolving the selected settings is cheap. The executable and the JDK
+        // release metadata are checked again off the UI thread before launch.
+        let defaults = settings::JdkSettingsContent::default();
+        let settings = cx
+            .try_global::<settings::SettingsStore>()
+            .and_then(|store| store.get_content_for_file(settings::SettingsFile::User))
+            .and_then(|settings| settings.jdk.as_ref())
+            .unwrap_or(&defaults);
+        run_jdk_selection(snapshot, module, settings, label) == self.selection
+    }
+}
+
 impl JavaTestResult {
+    pub fn jdk_major(&self) -> u32 {
+        self.runtime.installation.major
+    }
+
     pub fn failed_selection(&self) -> Option<(&TestSpec, Option<&TestRelation>)> {
         let failed = self.failed.as_ref()?;
         if let Some(relation) = &self.relation {
@@ -65,6 +114,7 @@ impl JavaTestResult {
                 == Some(project.java_source_revision(self.tree))
             && project.java_semantic_state(self.tree, None)
                 == JavaSemanticState::Ready(self.version)
+            && self.runtime.current(project, self.tree, &self.label, cx)
             && self.relation.as_ref().is_none_or(|relation| {
                 self.source_revision == relation.source_revision
                     && self.selectors == self.spec.names
@@ -170,6 +220,8 @@ impl TestInputs {
 
 #[derive(Default)]
 pub(crate) struct Runs {
+    adapter: AdapterCache,
+    mapping: Option<AbortHandle>,
     current: TestState,
     pub(super) owner: Option<(WeakEntity<MavenStore>, u64)>,
     generation: u64,
@@ -181,6 +233,22 @@ impl Project {
     pub fn java_tests(&self) -> &TestState {
         &self.java_runs.current
     }
+
+    pub(crate) fn java_test_inputs_current(&self, job: u64, tree: WorktreeId, cx: &App) -> bool {
+        self.java_runs
+            .owner
+            .as_ref()
+            .is_some_and(|(_, current)| *current == job)
+            && matches!(self.java_tests(), TestState::Running {tree:active,..} if *active==tree)
+            && self.java_runs.current_source_revision == Some(self.java_source_revision(tree))
+            && !self.buffer_store().read(cx).buffers().any(|buffer| {
+                let buffer = buffer.read(cx);
+                buffer.is_dirty()
+                    && File::from_dyn(buffer.file())
+                        .is_some_and(|file| file.worktree_id(cx) == tree)
+            })
+    }
+
     /// Reports the declaration ranges that led to the selected method, not
     /// coverage of its branches. An independent run cannot satisfy this check.
     pub fn java_verified_test_lines(
@@ -198,12 +266,10 @@ impl Project {
             || self.is_read_only(cx)
             || !result.is_current(self, cx)
             || &relation.source != path
-            || result.report.outcome() != crate::maven::test_run::TestOutcome::Passed
-            || !result
-                .report
-                .cases
-                .iter()
-                .any(|case| passed_method(case, selector))
+            || result.report.is_invocation_run()
+            || result.report.completed_outcome()
+                != Some(crate::maven::test_run::TestOutcome::Passed)
+            || !whole_method_passed(&result.report.cases, selector)
         {
             return None;
         }
@@ -211,6 +277,9 @@ impl Project {
     }
 
     pub fn cancel_java_tests(&mut self, cx: &mut Context<Self>) {
+        if let Some(mapping) = &self.java_runs.mapping {
+            mapping.abort();
+        }
         if let Some((maven, id)) = &self.java_runs.owner
             && let Some(maven) = maven.upgrade()
         {
@@ -218,6 +287,10 @@ impl Project {
             cx.defer(move |cx| maven.update(cx, |maven, cx| maven.cancel_java_tests(id, cx)));
         }
     }
+}
+
+fn whole_method_passed(cases: &[TestCase], selector: &str) -> bool {
+    !cases.is_empty() && cases.iter().all(|case| passed_method(case, selector))
 }
 
 fn passed_method(case: &TestCase, selector: &str) -> bool {
@@ -237,7 +310,65 @@ pub(super) struct TestFork {
     pub(super) cancel: async_channel::Sender<bool>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestRerun {
+    Selection,
+    Failed,
+}
+
+enum Attempt {
+    Initial { debug: bool },
+    Rerun(Arc<JavaTestResult>, TestRerun),
+}
+
+impl Attempt {
+    fn check(&self, project: &Project, cx: &App) -> Result<()> {
+        if let Self::Rerun(original, _) = self {
+            ensure!(
+                matches!(project.java_tests(), TestState::Finished(current) if Arc::ptr_eq(current, original))
+                    && original.is_current(project, cx),
+                "The test result changed. Run the method again."
+            );
+        }
+        Ok(())
+    }
+}
+
 impl JavaCatalog {
+    pub fn rerun(
+        &self,
+        original: Arc<JavaTestResult>,
+        scope: TestRerun,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        let catalog = self.clone();
+        cx.spawn(async move |cx| {
+            ensure!(
+                catalog.tree == original.tree
+                    && catalog.binding.version == original.version
+                    && catalog.revision == original.revision,
+                "The test result changed. Run the method again."
+            );
+            let (spec, relation) = match scope {
+                TestRerun::Selection => (&original.spec, original.relation.as_ref()),
+                TestRerun::Failed => original
+                    .failed_selection()
+                    .context("No current failed tests")?,
+            };
+            catalog
+                .start_attempt(
+                    original.module.clone(),
+                    spec.clone(),
+                    original.label.clone(),
+                    Attempt::Rerun(original.clone(), scope),
+                    relation.cloned(),
+                    cx,
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
     pub fn run(
         &self,
         module: String,
@@ -286,8 +417,44 @@ impl JavaCatalog {
         relation: Option<TestRelation>,
         cx: &mut AsyncApp,
     ) -> Result<Option<TestFork>> {
+        self.start_attempt(
+            module,
+            spec,
+            label,
+            Attempt::Initial { debug },
+            relation,
+            cx,
+        )
+        .await
+    }
+
+    async fn start_attempt(
+        &self,
+        module: String,
+        spec: TestSpec,
+        label: String,
+        attempt: Attempt,
+        relation: Option<TestRelation>,
+        cx: &mut AsyncApp,
+    ) -> Result<Option<TestFork>> {
         let binding = &self.binding;
         binding.server(cx)?;
+        let (debug, retry) = match &attempt {
+            Attempt::Initial { debug } => (*debug, None),
+            Attempt::Rerun(original, scope) => {
+                binding
+                    .project
+                    .read_with(cx, |project, cx| attempt.check(project, cx))??;
+                (
+                    false,
+                    if *scope == TestRerun::Failed {
+                        original.report.retry.clone()
+                    } else {
+                        None
+                    },
+                )
+            }
+        };
         if let Some(relation) = &relation {
             ensure!(
                 relation.matches_selection(binding.version, &module, &spec)
@@ -325,8 +492,67 @@ impl JavaCatalog {
                 )),
             "JDT test classpath does not contain this module's output"
         );
-        let java = binding.runtime(&module, &label, None, cx).await?;
+        let installation = binding.runtime(&module, &label, None, cx).await?;
+        if let Attempt::Rerun(original, _) = &attempt {
+            ensure!(
+                original.runtime.installation == installation
+                    && original.runtime.directory == owner.directory,
+                "The test JDK changed. Start a new run from Tests."
+            );
+        }
+        let java = installation.java_executable();
+        let runtime = TestRuntime {
+            directory: owner.directory.clone(),
+            installation,
+            selection: run_jdk_selection(&binding.snapshot, owner, &binding.jdks, &label),
+            trust: binding.trust,
+        };
+        let test_output = owner.directory.join("target/test-classes");
+        let can_record = !debug
+            && !spec.integration
+            && paths.modulepaths.is_empty()
+            && paths.classpaths.contains(&test_output)
+            && paths.classpaths.iter().all(|path| !path.ends_with("*"))
+            && owner.roots.iter().any(|root| {
+                root.test && root.output.as_ref().or(owner.output.as_ref()) == Some(&test_output)
+            })
+            && {
+                let supported = self
+                    .classes
+                    .iter()
+                    .filter(|class| {
+                        class.module == module
+                            && matches!(class.engine.as_str(), "JUnit 5" | "JUnit 6")
+                    })
+                    .map(|class| class.class.as_str())
+                    .collect::<BTreeSet<_>>();
+                selectors.iter().all(|selector| {
+                    let name = selector
+                        .split_once('#')
+                        .map_or(selector.as_str(), |(name, _)| name);
+                    supported.contains(name)
+                })
+            };
+        ensure!(
+            retry.is_none() || can_record,
+            "The JUnit runtime or test changed. Run the method again."
+        );
+        let precise = retry.is_some();
+        let platform = if can_record {
+            let cache = binding
+                .project
+                .read_with(cx, |project, _| project.java_runs.adapter.clone())?;
+            Some(Platform {
+                classpath: paths.classpaths.into(),
+                repository: None,
+                retry,
+                cache,
+            })
+        } else {
+            None
+        };
         let request = TestRequest {
+            platform,
             module: owner.directory.clone(),
             selectors: selectors.clone(),
             integration: spec.integration,
@@ -345,6 +571,7 @@ impl JavaCatalog {
         }
         let maven = binding.project.update(cx, |project, cx| {
             binding.check(project, cx)?;
+            attempt.check(project, cx)?;
             if let Some(relation) = &relation {
                 ensure!(
                     selectors == spec.names && relation.is_current(project, cx),
@@ -376,6 +603,7 @@ impl JavaCatalog {
         let id = run.id;
         let inputs = TestInputs::for_module(&binding.snapshot, &owner.directory);
         let tree = binding.tree;
+        let (mapping, registration) = AbortHandle::new_pair();
         let (generation, source_revision) = binding.project.update(cx, |project, cx| {
             project.java_runs.generation += 1;
             let source_revision = project.java_source_revision(tree);
@@ -394,9 +622,14 @@ impl JavaCatalog {
                 }
             }));
             project.java_runs.owner = Some((maven.downgrade(), id));
+            project.java_runs.mapping = Some(mapping);
             project.java_runs.current = TestState::Running {
                 tree: binding.tree,
-                label: label.clone(),
+                label: if precise {
+                    format!("{module} · JUnit Platform")
+                } else {
+                    label.clone()
+                },
             };
             cx.notify();
             (project.java_runs.generation, source_revision)
@@ -430,24 +663,36 @@ impl JavaCatalog {
             };
             done.close();
             let result = async {
-                let report = result.context("Java test run ended before publication")??;
+                let mut report = result.context("Java test run ended before publication")??;
                 catalog.binding.server(cx)?;
-                let mut methods = BTreeMap::new();
-                for case in &report.cases {
-                    if !methods.contains_key(&case.class)
-                        && let Some(class) = catalog
-                            .classes
-                            .iter()
-                            .find(|class| class.module == module && class.class == case.class)
-                    {
-                        let candidates = Self::method_list(&catalog.binding, class, cx)
-                            .await
-                            .unwrap_or_default();
-                        methods.insert(case.class.clone(), (class.clone(), candidates));
+                // Maven may have already reaped the child by the time the user
+                // stops the run. Keep ownership until the JDT lookups also end.
+                let mapping = async {
+                    let mut methods = BTreeMap::new();
+                    for case in &report.cases {
+                        if !methods.contains_key(&case.class)
+                            && let Some(class) = catalog
+                                .classes
+                                .iter()
+                                .find(|class| class.module == module && class.class == case.class)
+                        {
+                            let candidates = Self::method_list(&catalog.binding, class, cx)
+                                .await
+                                .unwrap_or_default();
+                            methods.insert(case.class.clone(), (class.clone(), candidates));
+                        }
                     }
-                }
+                    map_results(&report.cases, &methods, spec.integration)
+                };
+                let (locations, failed) = match Abortable::new(mapping, registration).await {
+                    Ok(mapped) => mapped,
+                    Err(_) => {
+                        report = TestReport::cancelled();
+                        (Vec::new(), None)
+                    }
+                };
                 catalog.binding.server(cx)?;
-                let (locations, failed) = map_results(&report.cases, &methods, spec.integration);
+                let failed = failed.filter(|_| report.complete);
                 anyhow::Ok(Arc::new(JavaTestResult {
                     tree: catalog.tree,
                     revision: catalog.revision,
@@ -456,6 +701,7 @@ impl JavaCatalog {
                     selectors,
                     relation,
                     generation,
+                    runtime,
                     module,
                     label,
                     spec,
@@ -469,6 +715,7 @@ impl JavaCatalog {
                 project.update(cx, |project, cx| {
                     if project.java_runs.generation == generation {
                         project.java_runs.owner = None;
+                        project.java_runs.mapping = None;
                         project.java_runs.current = match result {
                             Ok(report) => TestState::Finished(report),
                             Err(error) => TestState::Failed {
@@ -596,12 +843,20 @@ mod tests {
             line: None,
         };
         assert!(passed_method(&case, "shop.OrderTest#total"));
+        assert!(!whole_method_passed(&[], "shop.OrderTest#total"));
+        let mut other = case.clone();
+        other.name = "total[2]".into();
+        let mut invocations = [case.clone(), other];
+        assert!(whole_method_passed(&invocations, "shop.OrderTest#total"));
+        invocations[1].status = TestStatus::Skipped;
+        assert!(!whole_method_passed(&invocations, "shop.OrderTest#total"));
         assert!(!passed_method(&case, "other.OrderTest#total"));
         assert!(!passed_method(&case, "shop.OrderTest#totalPrice"));
         case.name = "total{int}[2]".into();
         assert!(passed_method(&case, "shop.OrderTest#total"));
         case.name = "total[1]extra".into();
         assert!(!passed_method(&case, "shop.OrderTest#total"));
+        case.name = "total{int}[2]".into();
         case.status = TestStatus::Skipped;
         assert!(!passed_method(&case, "shop.OrderTest#total"));
     }

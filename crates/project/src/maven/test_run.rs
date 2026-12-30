@@ -1,3 +1,5 @@
+pub(crate) mod junit;
+
 use super::{
     MavenModel, MavenModule, MavenProject, MavenStore, Operation,
     archive::{self, Directory},
@@ -14,9 +16,10 @@ use async_channel::{Receiver, Sender};
 use gpui::{App, AsyncApp, Context, Subscription, Task, WeakEntity};
 use lsp::LanguageServerId;
 use quick_xml::{Reader, XmlVersion, events::Event};
+#[cfg(test)]
+use std::env;
 use std::{
     collections::BTreeSet,
-    env,
     io::Read as _,
     path::{Component, Path, PathBuf},
     process::Command,
@@ -29,6 +32,7 @@ pub(crate) struct TestRequest {
     pub integration: bool,
     pub java: PathBuf,
     pub debug_port: Option<u16>,
+    pub platform: Option<junit::Platform>,
 }
 
 pub(crate) struct TestRun {
@@ -43,6 +47,9 @@ pub struct TestReport {
     pub cases: Vec<TestCase>,
     pub error: Option<String>,
     outcome: TestOutcome,
+    pub(crate) retry: Option<junit::Retry>,
+    pub(crate) complete: bool,
+    invocation_run: bool,
 }
 
 /// A process exit alone cannot establish that a selected test executed. XML
@@ -87,6 +94,14 @@ impl TestOutcome {
 }
 
 impl TestReport {
+    pub fn is_invocation_run(&self) -> bool {
+        self.invocation_run
+    }
+
+    pub fn failed_invocation_count(&self) -> Option<usize> {
+        self.retry.as_ref().map(junit::Retry::len)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn failed_for_test(reason: &str) -> Self {
         Self {
@@ -94,7 +109,22 @@ impl TestReport {
             cases: Vec::new(),
             error: Some(reason.into()),
             outcome: TestOutcome::Failed,
+            complete: false,
+            retry: None,
+            invocation_run: false,
         }
+    }
+
+    pub fn completed_outcome(&self) -> Option<TestOutcome> {
+        let outcome = self.outcome();
+        // A Maven or debugger failure with only passing XML is not a test failure.
+        (self.complete
+            && (outcome != TestOutcome::Failed
+                || self
+                    .cases
+                    .iter()
+                    .any(|case| matches!(case.status, TestStatus::Failed | TestStatus::Error))))
+        .then_some(outcome)
     }
 
     pub fn outcome(&self) -> TestOutcome {
@@ -107,9 +137,12 @@ impl TestReport {
         }
     }
 
-    fn cancelled() -> Self {
+    pub(crate) fn cancelled() -> Self {
         Self {
             outcome: TestOutcome::Cancelled,
+            complete: false,
+            retry: None,
+            invocation_run: false,
             success: false,
             cases: Vec::new(),
             error: None,
@@ -142,6 +175,7 @@ pub(super) struct TestSession {
     pub(super) server: LanguageServerId,
     revision: u64,
     pub(super) awaiting_debug: bool,
+    precise: bool,
     ready: Sender<(u32, u16)>,
     result: Sender<Result<TestReport>>,
     _watch_import: Subscription,
@@ -264,7 +298,7 @@ impl MavenStore {
     /// reactor. Maven applies the selector to every prerequisite selected by -am.
     pub(crate) fn run_java_tests(
         &mut self,
-        request: TestRequest,
+        mut request: TestRequest,
         relation: Option<TestRelation>,
         cx: &mut Context<Self>,
     ) -> Result<TestRun> {
@@ -277,6 +311,10 @@ impl MavenStore {
         let module = request.module.clone();
         let (reactor, model, entry) = self.test_reactor(&module)?;
         let directory = reactor.directory.clone();
+        let precise = request.retry().is_some();
+        if let Some(platform) = request.platform.as_mut() {
+            platform.repository = reactor.repository.clone();
+        }
         let (server, snapshot) = self
             .test_import(reactor, cx)
             .context("Wait for Java project import")?;
@@ -336,6 +374,7 @@ impl MavenStore {
             server,
             revision: snapshot.revision,
             awaiting_debug,
+            precise,
             ready,
             result,
             _watch_import: watch_import,
@@ -361,6 +400,12 @@ impl MavenStore {
         self.enabled
             && !self.closed
             && !test.result.is_closed()
+            && (!test.precise
+                || self.project.upgrade().is_some_and(|project| {
+                    project
+                        .read(cx)
+                        .java_test_inputs_current(job.generation, job.worktree, cx)
+                }))
             && self
                 .get(&test.module)
                 .is_some_and(|module| module.worktree == job.worktree)
@@ -398,10 +443,15 @@ impl TestCase {
 // Keep the complete reporting name for display and invocation matching. Only
 // a well-formed suffix can contribute a method-level selection.
 fn reported_method(name: &str) -> Option<&str> {
+    reported_signature(name).map(|(method, _)| method)
+}
+
+fn reported_signature(name: &str) -> Option<(&str, Option<&str>)> {
     let (method, mut suffix) = name.split_at(name.find(['(', '{', '[']).unwrap_or(name.len()));
     if !identifier(method) {
         return None;
     }
+    let mut signature = None;
     if let Some(close) = match suffix.as_bytes().first() {
         Some(b'(') => Some(')'),
         Some(b'{') => Some('}'),
@@ -416,6 +466,7 @@ fn reported_method(name: &str) -> Option<&str> {
         {
             return None;
         }
+        signature = Some(types);
         suffix = rest;
     }
     if !suffix.is_empty() {
@@ -435,7 +486,7 @@ fn reported_method(name: &str) -> Option<&str> {
             return None;
         }
     }
-    Some(method)
+    Some((method, signature))
 }
 
 fn selector_parts(value: &str) -> (&str, Option<&str>) {
@@ -445,7 +496,15 @@ fn selector_parts(value: &str) -> (&str, Option<&str>) {
 }
 
 impl TestRequest {
+    pub(super) fn retry(&self) -> Option<&junit::Retry> {
+        self.platform.as_ref()?.retry.as_ref()
+    }
+
     fn validate(&self) -> Result<()> {
+        ensure!(
+            self.platform.is_none() || (!self.integration && self.debug_port.is_none()),
+            "Invalid JUnit selection for this runner"
+        );
         ensure!(
             self.debug_port.is_none() || cfg!(any(target_os = "macos", target_os = "linux")),
             "Maven test debugging requires JVM ownership checks available on macOS and Linux"
@@ -483,7 +542,9 @@ impl TestRequest {
     }
 
     pub(super) fn goals(&self) -> &'static [&'static str] {
-        if self.integration {
+        if self.retry().is_some() {
+            &["test-compile"]
+        } else if self.integration {
             &[
                 "test-compile",
                 "failsafe:integration-test",
@@ -515,9 +576,7 @@ impl TestRequest {
             None,
         );
         check_compatibility(&jdk, JdkRole::Run, selection.language_level)?;
-        let java = jdk
-            .home
-            .join(format!("bin/java{}", env::consts::EXE_SUFFIX));
+        let java = jdk.java_executable();
         ensure!(self.java == java, "Invalid Java test executable");
         runner::configured_path(java.to_str().context("Invalid Java test executable")?)?;
 
@@ -533,6 +592,12 @@ impl TestRequest {
         };
         // Refuse existing linked output directories before Maven can write to them.
         reports.output_directory()?;
+        if self.retry().is_some() {
+            command
+                .args(["-T1", "-pl", module, "-am"])
+                .args(self.goals());
+            return Ok(reports);
+        }
         let (plugin, property) = if self.integration {
             ("failsafe", "it.test")
         } else {
@@ -935,7 +1000,12 @@ impl Reports<'_> {
         let process_failed = status.is_err();
         let mut error = status.err().map(|error| error.to_string());
         let mut cases = Vec::new();
-        let mut outcome = match self.read(&mut cases) {
+        let result = self.read(&mut cases);
+        let complete = matches!(
+            result,
+            Ok(TestOutcome::Failed | TestOutcome::Passed | TestOutcome::AllSkipped)
+        );
+        let mut outcome = match result {
             Ok(outcome) => outcome,
             Err(reason) => {
                 error = Some(match error {
@@ -966,6 +1036,9 @@ impl Reports<'_> {
             cases,
             error,
             outcome,
+            complete,
+            retry: None,
+            invocation_run: false,
         }
     }
 
@@ -1244,6 +1317,7 @@ mod tests {
             java: root.join("bin/java"),
             integration: false,
             debug_port: None,
+            platform: None,
         }
     }
 
@@ -1819,6 +1893,7 @@ mod isolated {
                 integration,
                 java: self.java.clone(),
                 debug_port: debug.then_some(0),
+                platform: None,
             };
             let request = Request {
                 worktree: self.worktree.clone().into(),

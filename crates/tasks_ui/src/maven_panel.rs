@@ -5,6 +5,7 @@ use gpui::{
 };
 use project::maven::{
     MavenDependency, MavenModel, MavenModule, MavenProject, MavenStatus, MavenStore,
+    test_run::TestOutcome,
 };
 use settings::Settings;
 use std::{
@@ -1329,6 +1330,10 @@ impl MavenPanel {
             }
             MavenStatus::Ready => (ui::t("Ready").to_owned(), Color::Success),
             MavenStatus::Succeeded => (ui::t("Build succeeded").to_owned(), Color::Success),
+            MavenStatus::Tested(outcome) => {
+                let (label, _, color) = build::test_status(*outcome);
+                (label.to_owned(), color)
+            }
             MavenStatus::Failed(reason) => (reason.clone(), Color::Error),
             MavenStatus::Cancelled => (ui::t("Cancelled").to_owned(), Color::Muted),
             MavenStatus::Restricted => (ui::t("Restricted Mode").to_owned(), Color::Warning),

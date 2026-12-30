@@ -28,7 +28,7 @@ use std::{
 };
 use task::DebugScenario;
 pub(crate) use tests_run::Runs;
-pub use tests_run::{JavaTestResult, TestState};
+pub use tests_run::{JavaTestResult, TestRerun, TestState};
 
 #[derive(Clone)]
 struct Binding {
@@ -355,14 +355,14 @@ impl Binding {
         label: &str,
         version: Option<u32>,
         cx: &mut AsyncApp,
-    ) -> Result<PathBuf> {
+    ) -> Result<java_runtime::JdkInstallation> {
         let module = self.module(name)?;
         let selection = run_jdk_selection(&self.snapshot, module, &self.jdks, label);
         let settings = version.map(|version| (version, self.application_settings()));
         let roots = self
             .project
             .read_with(cx, |project, cx| project.local_java_roots(cx))?;
-        let java = cx
+        let installation = cx
             .background_spawn(async move {
                 let jdk = if let Some((version, settings)) = settings {
                     let inventory = java_runtime::scan_jdks(&settings, &roots);
@@ -374,15 +374,11 @@ impl Binding {
                     java_runtime::inspect_jdk(&home, &roots)?
                 };
                 java_runtime::check_compatibility(&jdk, JdkRole::Run, selection.language_level)?;
-                anyhow::Ok(
-                    jdk.home
-                        .join("bin")
-                        .join(format!("java{}", std::env::consts::EXE_SUFFIX)),
-                )
+                anyhow::Ok(jdk)
             })
             .await?;
         self.server(cx)?;
-        Ok(java)
+        Ok(installation)
     }
 
     async fn classpath(

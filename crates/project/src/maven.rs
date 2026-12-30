@@ -36,6 +36,7 @@ pub enum MavenStatus {
     Running(String),
     Ready,
     Succeeded,
+    Tested(test_run::TestOutcome),
     Failed(String),
     Cancelled,
     Restricted,
@@ -69,6 +70,7 @@ pub struct MavenProject {
 pub struct MavenBuild {
     pub id: u64,
     pub goals: Option<String>,
+    pub test_run: bool,
     pub module: Option<String>,
     pub started: Instant,
     pub duration: Option<Duration>,
@@ -119,6 +121,19 @@ impl MavenAction<'_> {
 }
 
 impl MavenProject {
+    pub(crate) fn current_model(&self) -> Option<&Arc<MavenModel>> {
+        self.model.as_ref().filter(|_| {
+            !self.stale
+                && matches!(
+                    self.status,
+                    MavenStatus::Ready
+                        | MavenStatus::Succeeded
+                        | MavenStatus::Running(_)
+                        | MavenStatus::Tested(_)
+                )
+        })
+    }
+
     // Starting a test and publishing its report both update the panel status.
     // Neither changes the imported processor paths or generated source roots.
     fn processing_inputs(&self) -> (WorktreeId, u64, bool, bool, bool) {
@@ -1717,9 +1732,18 @@ impl MavenStore {
         reactor.version = None;
         reactor.java_version = None;
         reactor.launcher = None;
+        let runner = match &operation {
+            Operation::Tests { request, .. } if request.retry().is_some() => Some("JUnit Platform"),
+            Operation::Tests { request, .. } if request.integration => Some("Failsafe"),
+            Operation::Tests { .. } => Some("Surefire"),
+            _ => None,
+        };
         reactor.status = match &operation {
             Operation::Import | Operation::Describe { .. } => MavenStatus::Syncing,
             Operation::Run { goals, .. } => MavenStatus::Running(goals.join(" ")),
+            Operation::Tests { request, .. } if request.retry().is_some() => {
+                MavenStatus::Running("test-compile → JUnit Platform".into())
+            }
             Operation::Tests { request, .. } => MavenStatus::Running(request.goals().join(" ")),
             Operation::Analyze { .. } => {
                 MavenStatus::Running("test-compile dependency:analyze-only".into())
@@ -1733,8 +1757,10 @@ impl MavenStore {
                 MavenStatus::Running(goals) => Some(goals.clone()),
                 _ => None,
             },
+            test_run: runner.is_some(),
             module: match &operation {
                 Operation::Run { module, .. } => module.clone(),
+                Operation::Tests { module, .. } => Some(module.clone()),
                 _ => None,
             },
         });
@@ -1961,8 +1987,11 @@ impl MavenStore {
                                                 "Maven did not start a suspended test JVM".into(),
                                             );
                                         }
-                                        reactor.status = if report.success {
-                                            MavenStatus::Succeeded
+                                        reactor.status = if let Some(runner) = runner
+                                            && let Some(outcome) = report.completed_outcome()
+                                        {
+                                            reactor.line(format!("{runner} · {}", outcome.label()));
+                                            MavenStatus::Tested(outcome)
                                         } else {
                                             let error = report
                                                 .error

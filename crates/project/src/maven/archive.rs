@@ -296,7 +296,7 @@ impl Directory {
         Ok(())
     }
 
-    fn root(path: &Path) -> Result<Option<Self>> {
+    pub(super) fn root(path: &Path) -> Result<Option<Self>> {
         Self::validate(path)?;
         let anchor = path.ancestors().last().context("Missing filesystem root")?;
         let mut directory = Self::open(None, anchor)?.context("Missing filesystem root")?;

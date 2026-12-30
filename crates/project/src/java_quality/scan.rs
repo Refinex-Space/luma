@@ -3,7 +3,7 @@ use crate::{
     Project, WorktreeId,
     gradle::GradleProject,
     java_project::{JavaImportStatus, JavaProjectSnapshot, generated::Access},
-    maven::{MavenModel, MavenStatus},
+    maven::MavenModel,
     trusted_worktrees::TrustedWorktrees,
 };
 use gpui::App;
@@ -69,13 +69,7 @@ impl Models {
         }
         if let Some(store) = &project.maven {
             for reactor in store.read(cx).roots() {
-                if !reactor.stale
-                    && matches!(
-                        reactor.status,
-                        MavenStatus::Ready | MavenStatus::Succeeded | MavenStatus::Running(_)
-                    )
-                    && let Some(model) = &reactor.model
-                {
+                if let Some(model) = reactor.current_model() {
                     models.maven.push(model.clone());
                 }
             }

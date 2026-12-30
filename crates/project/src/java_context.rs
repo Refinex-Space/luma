@@ -9,7 +9,7 @@ mod tests;
 use crate::{
     DisableAiSettings, Project, ProjectPath, RefactoringRevision, WorktreeId,
     java_project::{JavaProjectSnapshot, JavaSemanticState},
-    maven::{MavenModel, MavenStatus},
+    maven::MavenModel,
     trusted_worktrees::TrustedWorktrees,
 };
 use anyhow::{Context as _, Result, ensure};
@@ -476,12 +476,7 @@ impl Scope {
             .filter(|s| s.enabled())
         {
             for reactor in store.roots() {
-                if !reactor.stale
-                    && matches!(
-                        reactor.status,
-                        MavenStatus::Ready | MavenStatus::Succeeded | MavenStatus::Running(_)
-                    )
-                    && let Some(model) = &reactor.model
+                if let Some(model) = reactor.current_model()
                     && scope.allows(&reactor.directory.join("pom.xml"))
                 {
                     scope

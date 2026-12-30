@@ -347,7 +347,8 @@ pub(super) async fn prepare_application(
     })??;
     let executable = binding
         .runtime(&selected.module, &label, config.jdk_version, cx)
-        .await?;
+        .await?
+        .java_executable();
     let cwd = config
         .cwd
         .map(|path| binding.snapshot.root.join(path))

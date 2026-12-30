@@ -27,6 +27,7 @@ rpc!(Evaluate, "evaluate");
 rpc!(Scopes, "scopes");
 
 mod journey;
+mod parameterized;
 
 #[gpui::test]
 #[ignore = "requires the isolated T09, JDT LS, Java Debug Server and Spring Guides fixture"]

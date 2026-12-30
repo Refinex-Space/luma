@@ -31,6 +31,14 @@ pub struct JdkInstallation {
     pub os: Option<String>,
 }
 
+impl JdkInstallation {
+    pub(crate) fn java_executable(&self) -> PathBuf {
+        self.home
+            .join("bin")
+            .join(format!("java{}", env::consts::EXE_SUFFIX))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct JdkInventory {
     pub installations: Vec<JdkInstallation>,

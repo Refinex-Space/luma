@@ -83,6 +83,44 @@ use serde_json::json;
 use settings::SettingsStore;
 
 #[test]
+fn test_run_outcome_is_independent_of_the_imported_maven_model() {
+    let mut root = MavenProject::new(
+        PathBuf::from("orders"),
+        WorktreeId::from_usize(1),
+        &Default::default(),
+    );
+    let model = Arc::new(MavenModel {
+        modules: Vec::new(),
+        profiles: Vec::new(),
+        graph: None,
+    });
+    root.model = Some(model.clone());
+    for outcome in [
+        test_run::TestOutcome::Failed,
+        test_run::TestOutcome::AllSkipped,
+        test_run::TestOutcome::Passed,
+    ] {
+        root.status = MavenStatus::Tested(outcome);
+        assert!(
+            root.current_model()
+                .is_some_and(|current| Arc::ptr_eq(current, &model))
+        );
+        root.stale = true;
+        assert!(root.current_model().is_none());
+        root.stale = false;
+    }
+    for status in [
+        MavenStatus::Failed("bad POM".to_owned()),
+        MavenStatus::Syncing,
+        MavenStatus::Cancelled,
+        MavenStatus::Restricted,
+    ] {
+        root.status = status;
+        assert!(root.current_model().is_none());
+    }
+}
+
+#[test]
 fn test_run_status_cannot_invalidate_its_own_generated_sources() {
     let mut root = MavenProject::new(
         PathBuf::from("orders"),
