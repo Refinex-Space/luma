@@ -1295,11 +1295,38 @@ saved Java test you can also use `java::RunJavaTests` or `java::DebugJavaTests`.
   `failsafe:integration-test failsafe:verify`. If your build needs additional
   lifecycle steps, run the full lifecycle in the Maven panel. Use the
   [Gradle test view](#run-gradle-tests) for Gradle builds.
-- Open **Results** to inspect the latest run, jump to an available source
-  location, or **Rerun failed tests**. Check **Maven Console** if the build
-  stops before producing results. Cancel an active run before starting another.
+- Open **Results** and press `Enter` on a failure to jump to its source.
+  Check **Maven Console** if the build stops before producing results.
+  Cancel an active run before starting another.
 - Test debugging needs a single suspended fork whose listener Luma can verify
   on macOS or Linux. Ordinary test runs do not require a debugger port.
+
+#### Rerun a failing parameter
+
+When tests fail, **Results** starts with the failed cases. Use the filter
+to show the rest of the run. Counts always cover the full run. The selected
+case shows its duration and source link beside the tree, or below it in a
+narrow pane. The hammer opens the Maven build output.
+
+For example, suppose a JUnit Jupiter method runs with three inputs and only
+the second fails. **Rerun failed invocations (1) · JUnit Platform** repeats
+just that invocation. Luma matches the platform's unique IDs to the current
+Surefire report, even when all three inputs have the same display name.
+
+Luma runs Maven `test-compile`, then starts JUnit Platform with the module's
+test classpath and selected JDK. The separate JVM does not use Surefire's
+fork options. If the build supplies JVM arguments or system properties
+through Surefire, choose **Rerun method · Surefire**. With focus in
+**Results**, {#kb java::RerunJavaTests} repeats the full Maven selection
+shown in the toolbar. A passing invocation alone never verifies the whole
+method.
+
+**Rerun failed methods** includes every invocation of each listed method.
+You'll see this scope when individual IDs cannot be verified, including
+after a debug run or a Failsafe run. Luma never widens an invocation retry
+automatically. If the source, module, or runtime changed, save your work,
+refresh discovery, and start a new run from **Tests**. An incomplete run
+or a run where every case was skipped does not count as a pass.
 
 ### Reuse Java configurations
 
