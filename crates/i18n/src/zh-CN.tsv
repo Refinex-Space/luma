@@ -6411,6 +6411,8 @@ Sync Maven projects	同步 Maven 项目
 Toggle Maven offline mode and sync	切换 Maven 离线模式并同步
 Open user settings	打开用户设置
 Not imported	尚未导入
+Last sync · Read only	上次同步 · 只读
+Source and resource roots	源码与资源目录
 Syncing Maven project…	正在同步 Maven 项目…
 Build succeeded	构建成功
 Tests passed	测试通过

@@ -65,9 +65,9 @@ fn collapsing_one_project_keeps_its_siblings_and_their_modules_visible() {
         profiles: Vec::new(),
     };
     let mut rows = Vec::new();
-    ProjectRow::append_project(&mut rows, Path::new("first"), Some(&model), 1, true);
-    ProjectRow::append_project(&mut rows, Path::new("second"), Some(&model), 2, false);
-    ProjectRow::append_project(&mut rows, Path::new("discovered"), None, 0, false);
+    ProjectRow::append_project(&mut rows, Path::new("first"), Some(&model), 1, None, true);
+    ProjectRow::append_project(&mut rows, Path::new("second"), Some(&model), 2, None, false);
+    ProjectRow::append_project(&mut rows, Path::new("discovered"), None, 0, None, false);
     assert_eq!(
         rows.iter()
             .map(|row| row.label.as_str())

@@ -86,6 +86,7 @@
 //!   LUMA_SPRING_VISUAL, a recorded JDT import and no saved data sources.
 //!   LUMA_MICROSERVICES_PROBE - Inspect the two-service fixture with
 //!   LUMA_SPRING_VISUAL and an offline cloud classpath. No registry is queried.
+//!   LUMA_BUILD_REOPEN_VISUAL - Inspect read-only structure in an isolated Maven or Gradle fixture.
 //!   LUMA_GRADLE_VISUAL - Inspect a captured Gradle model in the isolated
 //!   multiproject fixture. The output directory name selects wide or compact.
 //!   LUMA_SPRING_VISUAL - Capture Spring navigation in this absolute directory.
@@ -222,6 +223,10 @@ mod acp_relay;
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/agent_replay.rs"]
 mod agent_replay;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/build_reopen.rs"]
+mod build_reopen;
 
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/gradle.rs"]
@@ -370,6 +375,14 @@ fn main() {
     {
         if let Err(error) = run_isolated_jdk_visual(Path::new(&output)) {
             eprintln!("JDK visual test failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(output) = std::env::var_os("LUMA_BUILD_REOPEN_VISUAL") {
+        if let Err(error) = build_reopen::isolated(Path::new(&output)) {
+            eprintln!("Build reopen visual test failed: {error:#}");
             std::process::exit(1);
         }
         return;
@@ -651,6 +664,7 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     );
 
     if std::env::var_os("LUMA_NATIVE_VISUAL").is_some()
+        || std::env::var_os("LUMA_BUILD_REOPEN_VISUAL").is_some()
         || std::env::var_os("LUMA_ORM_PROBE").is_some()
         || std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL").is_some()
         || std::env::var_os("LUMA_SEARCH_VISUAL").is_some()
@@ -831,6 +845,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     }
     if let Some(output) = std::env::var_os("LUMA_GIT_VISUAL") {
         return git_workbench::preview(&project_path, Path::new(&output), app_state, &mut cx);
+    }
+    if let Some(output) = std::env::var_os("LUMA_BUILD_REOPEN_VISUAL") {
+        return build_reopen::preview(&project_path, Path::new(&output), app_state, &mut cx);
     }
     if let Some(output) = std::env::var_os("LUMA_GRADLE_VISUAL") {
         return gradle::preview(&project_path, Path::new(&output), app_state, &mut cx);

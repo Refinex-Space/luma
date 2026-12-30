@@ -410,7 +410,7 @@ pub(super) fn pom_menu(
         return menu.item(ContextMenuEntry::new(ui::t("Waiting for Maven…")).disabled(true));
     };
     let disabled = state.running().is_some() || root.status == MavenStatus::Restricted;
-    let stale_module = root.stale && module.is_some();
+    let requires_sync = root.requires_sync() || (root.stale && module.is_some());
     let directory = root.directory.clone();
     let pom = pom.to_owned();
     menu = menu
@@ -426,7 +426,7 @@ pub(super) fn pom_menu(
         .item(
             ContextMenuEntry::new(ui::t("Generate sources and update folders"))
                 .icon(IconName::MavenLifecycle)
-                .disabled(disabled || stale_module)
+                .disabled(disabled || requires_sync)
                 .handler({
                     let store = store.clone();
                     let directory = directory.clone();
@@ -479,7 +479,7 @@ pub(super) fn pom_menu(
         &directory,
         module.clone(),
         None,
-        disabled || stale_module || root.offline,
+        disabled || requires_sync || root.offline,
     );
     menu.separator().item(
         ContextMenuEntry::new(ui::t("Show effective POM"))

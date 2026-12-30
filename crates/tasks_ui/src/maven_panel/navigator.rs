@@ -15,6 +15,11 @@ enum Kind {
     Profile(String),
     Project,
     Import,
+    SavedModule(usize),
+    SavedSources(usize),
+    SavedSource(usize, usize),
+    SavedDependencies(usize),
+    SavedDependency(usize, usize),
     Lifecycle,
     Plugins,
     Plugin(String),
@@ -416,6 +421,155 @@ impl Navigator {
         }
     }
 
+    fn restored(
+        &mut self,
+        directory: &Path,
+        relative: &Path,
+        data: &project::build_snapshot::BuildSnapshot,
+    ) {
+        let target = Target {
+            directory: directory.to_owned(),
+            module: None,
+        };
+        if self.known.insert(directory.to_owned()) {
+            self.expanded.insert(Key(target.clone(), Kind::Project));
+        }
+        let Some(root) = data
+            .modules
+            .iter()
+            .position(|module| module.directory == relative)
+        else {
+            return;
+        };
+        let module = &data.modules[root];
+        if !self.add(
+            &target,
+            Kind::Project,
+            0,
+            &module.name,
+            format!(
+                "{}\n{}\n{}",
+                module.id,
+                directory.display(),
+                ui::t("Last sync · Read only")
+            ),
+            IconName::Maven,
+            true,
+        ) {
+            return;
+        }
+        for index in
+            std::iter::once(root).chain((0..data.modules.len()).filter(|index| *index != root))
+        {
+            let module = &data.modules[index];
+            let child = index != root;
+            if child
+                && !self.add(
+                    &target,
+                    Kind::SavedModule(index),
+                    1,
+                    &module.name,
+                    format!("{}\n{}", module.id, module.directory.display()),
+                    IconName::Maven,
+                    true,
+                )
+            {
+                continue;
+            }
+            let depth = 1 + usize::from(child);
+            if !module.sources.is_empty()
+                && self.add(
+                    &target,
+                    Kind::SavedSources(index),
+                    depth,
+                    format!(
+                        "{}  {}",
+                        ui::t("Source and resource roots"),
+                        module.sources.len()
+                    ),
+                    "",
+                    IconName::Folder,
+                    true,
+                )
+            {
+                for (position, source) in module.sources.iter().enumerate() {
+                    let path = source
+                        .directory
+                        .strip_prefix(&module.directory)
+                        .unwrap_or(&source.directory);
+                    let kind = match (source.test, source.resource) {
+                        (true, true) => ui::t("Test resources"),
+                        (false, true) => ui::t("Resources"),
+                        (true, false) => ui::t("Test sources"),
+                        (false, false) => ui::t("Sources"),
+                    };
+                    self.add(
+                        &target,
+                        Kind::SavedSource(index, position),
+                        depth + 1,
+                        path.display().to_string(),
+                        format!("{kind} · {}", source.directory.display()),
+                        IconName::Folder,
+                        false,
+                    );
+                }
+            }
+            if !module.dependencies.is_empty()
+                && self.add(
+                    &target,
+                    Kind::SavedDependencies(index),
+                    depth,
+                    format!(
+                        "{}  {}",
+                        ui::t("Maven Dependencies"),
+                        module
+                            .dependencies
+                            .iter()
+                            .filter(|edge| edge.depth == Some(0))
+                            .count()
+                    ),
+                    "",
+                    IconName::MavenLibrary,
+                    true,
+                )
+            {
+                let mut visible_depth = 0;
+                for (position, dependency) in module.dependencies.iter().enumerate() {
+                    let Some(level) = dependency.depth else {
+                        continue;
+                    };
+                    if level > visible_depth {
+                        continue;
+                    }
+                    let kind = if level == 0 {
+                        ui::t("Direct dependency")
+                    } else {
+                        ui::t("Transitive dependency")
+                    };
+                    let children = module
+                        .dependencies
+                        .get(position + 1)
+                        .and_then(|edge| edge.depth)
+                        .is_some_and(|next| next > level);
+                    let artifact = dependency
+                        .requested
+                        .split_once(':')
+                        .map_or(dependency.requested.as_str(), |(_, name)| name);
+                    let open = self.add(
+                        &target,
+                        Kind::SavedDependency(index, position),
+                        depth + 1 + usize::from(level),
+                        format!("{artifact}  [{}]", dependency.scope),
+                        format!("{}\n{kind} · {}", dependency.requested, dependency.scope),
+                        IconName::MavenLibrary,
+                        children,
+                    );
+                    visible_depth = level.saturating_add(u8::from(open));
+                }
+            }
+        }
+    }
+
     pub(super) fn rebuild(&mut self, store: &MavenStore) {
         self.ignored.clone_from(&store.settings().ignored_projects);
         let old = self
@@ -426,34 +580,50 @@ impl Navigator {
         self.known.retain(|path| {
             store
                 .get(path)
-                .is_some_and(|project| project.model.is_some())
+                .is_some_and(|project| project.model.is_some() || project.snapshot.is_some())
         });
         self.expanded
             .retain(|key| store.get(&key.0.directory).is_some());
-        let many = store.roots().nth(1).is_some();
-        for project in store.roots() {
-            if store.excluded(&project.directory) {
+        let many = navigation_roots(store).nth(1).is_some();
+        for project in navigation_roots(store) {
+            let ignored = store.excluded(&project.directory);
+            if ignored
+                || (project.requires_sync()
+                    && project.snapshot.is_none()
+                    && project.model.is_none())
+            {
                 let target = Target {
                     directory: project.directory.clone(),
                     module: None,
+                };
+                let name = project
+                    .directory
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let (label, icon) = if ignored {
+                    (
+                        format!("{name} · {}", ui::t("Ignored project")),
+                        IconName::EyeOff,
+                    )
+                } else {
+                    (name.into_owned(), IconName::Maven)
                 };
                 self.add(
                     &target,
                     Kind::Project,
                     0,
-                    format!(
-                        "{} · {}",
-                        project
-                            .directory
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy(),
-                        ui::t("Ignored project")
-                    ),
+                    label,
                     project.directory.display().to_string(),
-                    IconName::EyeOff,
+                    icon,
                     false,
                 );
+                continue;
+            }
+            if let Some(data) = &project.snapshot
+                && let Ok(relative) = data.root.strip_prefix(&data.worktree)
+            {
+                self.restored(&project.directory, relative, &data.snapshot);
                 continue;
             }
             self.reactor(
@@ -499,11 +669,7 @@ impl MavenPanel {
                 .visible
                 .get(index)
                 .is_some_and(|row| row.key == *key)
-            && self
-                .store
-                .read(cx)
-                .roots()
-                .any(|root| root.directory == key.0.directory)
+            && navigation_roots(self.store.read(cx)).any(|root| root.directory == key.0.directory)
     }
 
     fn tree_click(
@@ -543,12 +709,13 @@ impl MavenPanel {
                 self.navigator.expanded.insert(key.clone());
             }
             self.navigator.rebuild(self.store.read(cx));
+        } else if matches!(kind, Kind::Import) {
+            self.sync(window, cx);
         } else if self.can_execute(cx) {
             let fresh = self
                 .current(cx)
                 .is_some_and(|project| !project.stale && project.model.is_some());
             match kind {
-                Kind::Import => self.sync(window, cx),
                 Kind::Goal(goal) if fresh => {
                     self.navigator.input = true;
                     if let Some(goals) = &self.goals {
@@ -747,7 +914,13 @@ impl MavenPanel {
                 item.child(
                     Label::new(label)
                         .when_else(
-                            matches!(kind, Kind::Dependency(_) | Kind::Plugin(_)),
+                            matches!(
+                                kind,
+                                Kind::Dependency(_)
+                                    | Kind::Plugin(_)
+                                    | Kind::SavedDependency(..)
+                                    | Kind::SavedSource(..)
+                            ),
                             |label| label.size(LabelSize::Small).truncate_middle(),
                             |label| label.truncate(),
                         )
@@ -768,7 +941,7 @@ impl MavenPanel {
                     },
                 )),
             );
-        if !enabled {
+        if !enabled || (reactor.snapshot.is_some() && !is_project) {
             return Some(item.into_any_element());
         }
         Some(
@@ -964,11 +1137,7 @@ impl MavenPanel {
         }
         let store = self.store.read(cx);
         if expanded {
-            for project in store.roots() {
-                let Some(model) = &project.model else {
-                    continue;
-                };
-                let root = model.root_index(&project.directory);
+            for project in navigation_roots(store) {
                 let target = Target {
                     directory: project.directory.clone(),
                     module: None,
@@ -976,6 +1145,17 @@ impl MavenPanel {
                 self.navigator
                     .expanded
                     .insert(Key(target.clone(), Kind::Project));
+                if let Some(data) = &project.snapshot {
+                    for index in 0..data.snapshot.modules.len() {
+                        self.navigator
+                            .expanded
+                            .insert(Key(target.clone(), Kind::SavedModule(index)));
+                    }
+                }
+                let Some(model) = &project.model else {
+                    continue;
+                };
+                let root = model.root_index(&project.directory);
                 for (index, module) in model.modules.iter().enumerate() {
                     if Some(index) != root {
                         self.navigator.expanded.insert(Key(
@@ -1028,6 +1208,7 @@ impl MavenPanel {
         });
         let busy = self.busy(cx);
         let enabled = self.can_execute(cx);
+        let can_sync = self.can_sync(cx);
         let offline = current.is_some_and(|project| project.offline);
         let ignored =
             current.is_some_and(|project| self.store.read(cx).excluded(&project.directory));
@@ -1128,7 +1309,7 @@ impl MavenPanel {
                     IconName::RotateCw,
                     ui::t("Sync Maven projects"),
                 )
-                .disabled(!enabled)
+                .disabled(!can_sync)
                 .on_click(cx.listener(|this, _, window, cx| this.sync(window, cx))),
             )
             .child(
@@ -1476,32 +1657,14 @@ impl MavenPanel {
                             } else {
                                 panel.child(
                                     div().px_2().py_1().child(
-                                        Button::new(
-                                            "maven-tree-import",
-                                            if project.model.is_none() {
-                                                ui::t("Import Maven project")
-                                            } else {
-                                                ui::t("Sync Maven projects")
-                                            },
-                                        )
-                                        .label_size(LabelSize::Small)
-                                        .start_icon(
-                                            Icon::new(IconName::CloudDownload)
-                                                .size(IconSize::Small),
-                                        )
-                                        .disabled(!enabled)
-                                        .tab_index(0_isize)
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.sync(window, cx)
-                                            }),
-                                        ),
+                                        self.import_button("maven-tree-import", cx)
+                                            .label_size(LabelSize::Small),
                                     ),
                                 )
                             }
                         },
                     )
-                    .when(self.navigator.input || busy, |panel| {
+                    .when((self.navigator.input && enabled) || busy, |panel| {
                         let scope = self
                             .module
                             .clone()
@@ -1707,5 +1870,97 @@ mod tests {
         );
         tree.reactor(Path::new(util::path!("/other")), None, true, None);
         assert!(matches!(tree.visible.last(),Some(row) if row.key.1==Kind::Project));
+    }
+
+    #[test]
+    fn saved_maven_tree_has_no_executable_module_or_analysis_targets() {
+        use project::build_snapshot::{BuildSnapshot, Dependency, Module, Source};
+        let root = Path::new(util::path!("/sample"));
+        let target = Target {
+            directory: root.to_owned(),
+            module: None,
+        };
+        let data = BuildSnapshot {
+            imported: std::time::SystemTime::now(),
+            modules: vec![
+                Module {
+                    name: "api".into(),
+                    id: "org.example:api:1".into(),
+                    build: "Maven".into(),
+                    directory: "api".into(),
+                    sources: vec![Source {
+                        directory: "api/src/test/java".into(),
+                        name: "test".into(),
+                        test: true,
+                        resource: false,
+                    }],
+                    dependencies: vec![
+                        Dependency {
+                            requested: "org.example:tool:2".into(),
+                            selected: None,
+                            scope: "test".into(),
+                            depth: Some(0),
+                        },
+                        Dependency {
+                            requested: "org.example:child:1".into(),
+                            selected: None,
+                            scope: "test".into(),
+                            depth: Some(1),
+                        },
+                    ],
+                },
+                Module {
+                    name: "root".into(),
+                    id: "org.example:root:1".into(),
+                    build: "Maven".into(),
+                    directory: PathBuf::new(),
+                    sources: Vec::new(),
+                    dependencies: Vec::new(),
+                },
+            ],
+        };
+        let mut tree = Navigator::default();
+        tree.expanded.extend(
+            [
+                Kind::SavedModule(0),
+                Kind::SavedSources(0),
+                Kind::SavedDependencies(0),
+            ]
+            .into_iter()
+            .map(|kind| Key(target.clone(), kind)),
+        );
+        tree.restored(root, Path::new(""), &data);
+        assert_eq!(
+            tree.visible.first().map(|node| node.label.as_str()),
+            Some("root")
+        );
+        assert_eq!(tree.visible.len(), 6);
+        assert!(tree.visible.iter().all(|row| row.key.0 == target
+            && matches!(
+                row.key.1,
+                Kind::Project
+                    | Kind::SavedModule(0)
+                    | Kind::SavedSources(0)
+                    | Kind::SavedSource(0, 0)
+                    | Kind::SavedDependencies(0)
+                    | Kind::SavedDependency(0, 0)
+            )));
+        assert!(
+            tree.visible
+                .iter()
+                .any(|row| row.label == "tool:2  [test]"
+                    && row.detail.contains("org.example:tool:2"))
+        );
+        assert!(
+            tree.visible
+                .iter()
+                .any(|row| row.label == Path::new("src/test/java").display().to_string())
+        );
+        tree.visible.clear();
+        tree.expanded
+            .insert(Key(target, Kind::SavedDependency(0, 0)));
+        tree.restored(root, Path::new(""), &data);
+        let child = tree.visible.last().expect("Nested artifact");
+        assert!(child.label.starts_with("child:1") && child.depth == 4);
     }
 }

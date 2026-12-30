@@ -396,6 +396,7 @@ struct ProjectRow {
     directory: PathBuf,
     module: Option<String>,
     revision: Option<u64>,
+    restored: Option<std::time::SystemTime>,
     label: String,
     detail: String,
 }
@@ -406,12 +407,14 @@ impl ProjectRow {
         directory: &Path,
         model: Option<&MavenModel>,
         revision: u64,
+        restored: Option<std::time::SystemTime>,
         collapsed: bool,
     ) {
         rows.push(Self {
             directory: directory.to_owned(),
             module: None,
             revision: model.map(|_| revision),
+            restored,
             label: directory
                 .file_name()
                 .unwrap_or_default()
@@ -424,6 +427,7 @@ impl ProjectRow {
                 directory: directory.to_owned(),
                 module: Some(module_id(module)),
                 revision: None,
+                restored: None,
                 label: module.artifact_id.clone(),
                 detail: module.coordinate(),
             }));
@@ -450,6 +454,25 @@ struct MavenPanel {
     scroll: UniformListScrollHandle,
     cursor: usize,
     in_projects: bool,
+}
+
+// Only group cached children for display. Command ownership comes exclusively
+// from the live reactor, and an already running child must stay visible.
+fn navigation_roots(store: &MavenStore) -> impl Iterator<Item = &MavenProject> {
+    let members = store
+        .roots()
+        .filter_map(|project| project.snapshot.as_ref())
+        .flat_map(|data| {
+            data.snapshot
+                .modules
+                .iter()
+                .map(|module| data.worktree.join(&module.directory))
+                .filter(|directory| directory != &data.root)
+        })
+        .collect::<BTreeSet<_>>();
+    store.roots().filter(move |project| {
+        project.status != MavenStatus::Discovered || !members.contains(&project.directory)
+    })
 }
 
 fn module_id(module: &MavenModule) -> String {
@@ -479,6 +502,13 @@ impl MavenPanel {
     }
 
     fn can_execute(&self, cx: &App) -> bool {
+        self.can_sync(cx)
+            && self
+                .current(cx)
+                .is_some_and(|project| !project.requires_sync())
+    }
+
+    fn can_sync(&self, cx: &App) -> bool {
         self.store.read(cx).enabled()
             && self
                 .directory
@@ -492,11 +522,10 @@ impl MavenPanel {
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        let current = store
-            .roots()
+        let current = navigation_roots(store)
             .find(|reactor| Some(&reactor.directory) == self.directory.as_ref());
         let directory = current
-            .or_else(|| store.roots().next())
+            .or_else(|| navigation_roots(store).next())
             .map(|project| project.directory.clone());
         let model = directory
             .as_deref()
@@ -507,19 +536,19 @@ impl MavenPanel {
             && model
                 .as_ref()
                 .is_none_or(|model| self.selected_module(model).is_none());
-        let roots_changed = !store
-            .roots()
+        let roots_changed = !navigation_roots(store)
             .map(|project| {
                 (
                     &project.directory,
                     project.model.as_ref().map(|_| project.revision),
+                    project.snapshot.as_ref().map(|data| data.snapshot.imported),
                 )
             })
             .eq(self
                 .projects
                 .iter()
                 .filter(|row| row.module.is_none())
-                .map(|row| (&row.directory, row.revision)));
+                .map(|row| (&row.directory, row.revision, row.restored)));
         let new_model = model.as_ref().map(Arc::downgrade).unwrap_or_default();
         let model_changed = changed || removed || !self.model.ptr_eq(&new_model);
         if roots_changed
@@ -550,12 +579,13 @@ impl MavenPanel {
         self.projects.clear();
         self.collapsed_projects
             .retain(|directory| self.store.read(cx).get(directory).is_some());
-        for project in self.store.read(cx).roots() {
+        for project in navigation_roots(self.store.read(cx)) {
             ProjectRow::append_project(
                 &mut self.projects,
                 &project.directory,
                 project.model.as_deref(),
                 project.revision,
+                project.snapshot.as_ref().map(|data| data.snapshot.imported),
                 self.collapsed_projects.contains(&project.directory),
             );
         }
@@ -639,7 +669,7 @@ impl MavenPanel {
     }
 
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_execute(cx)
+        if self.can_sync(cx)
             && let Some(directory) = &self.directory
         {
             let pom = self
@@ -1037,6 +1067,22 @@ impl MavenPanel {
         )
     }
 
+    fn import_button(&self, id: &'static str, cx: &Context<Self>) -> Button {
+        let (label, icon) = if self
+            .current(cx)
+            .is_some_and(|project| project.model.is_some() || project.requires_sync())
+        {
+            (ui::t("Sync Maven projects"), IconName::RotateCw)
+        } else {
+            (ui::t("Import Maven project"), IconName::CloudDownload)
+        };
+        Button::new(id, label)
+            .start_icon(Icon::new(icon).size(IconSize::Small))
+            .disabled(!self.can_sync(cx))
+            .tab_index(0_isize)
+            .on_click(cx.listener(|this, _, window, cx| this.sync(window, cx)))
+    }
+
     fn contents(&self, sidebar: bool, cx: &Context<Self>) -> AnyElement {
         let project = self.current(cx);
         let empty = if !self.store.read(cx).enabled() {
@@ -1074,6 +1120,8 @@ impl MavenPanel {
                 ui::t("Maven failed. Check the console or retry the import.")
             } else if self.busy(cx) {
                 ui::t("Waiting for Maven…")
+            } else if project.requires_sync() {
+                ui::t("Sync before running a goal")
             } else if project.model.is_none() {
                 ui::t("Import the project to view its Maven model")
             } else {
@@ -1095,14 +1143,11 @@ impl MavenPanel {
             .px_3()
             .child(Label::new(empty).size(LabelSize::Small).color(Color::Muted))
             .when(
-                self.can_execute(cx) && project.is_some_and(|p| p.model.is_none()),
+                self.can_sync(cx) && project.is_some_and(|p| p.model.is_none()),
                 |body| {
                     body.child(
-                        Button::new("maven-import", ui::t("Import Maven project"))
-                            .tab_index(0_isize)
-                            .start_icon(Icon::new(IconName::CloudDownload).size(IconSize::Small))
-                            .style(ButtonStyle::Filled)
-                            .on_click(cx.listener(|this, _, window, cx| this.sync(window, cx))),
+                        self.import_button("maven-import", cx)
+                            .style(ButtonStyle::Filled),
                     )
                 },
             )
@@ -1200,7 +1245,7 @@ impl MavenPanel {
             })
             .child(
                 IconButton::toolbar("maven-sync", IconName::RotateCw, sync_label)
-                    .disabled(!enabled)
+                    .disabled(!self.can_sync(cx))
                     .icon_color(if failed {
                         Color::Warning
                     } else if sidebar {
@@ -1323,6 +1368,13 @@ impl MavenPanel {
             _ if self.store.read(cx).excluded(&project.directory) => {
                 (ui::t("Ignored project").to_owned(), Color::Muted)
             }
+            MavenStatus::Discovered if project.snapshot.is_some() => {
+                (ui::t("Last sync · Read only").to_owned(), Color::Muted)
+            }
+            MavenStatus::Discovered if project.requires_sync() => (
+                ui::t("Sync before running a goal").to_owned(),
+                Color::Warning,
+            ),
             MavenStatus::Discovered => (ui::t("Not imported").to_owned(), Color::Muted),
             MavenStatus::Syncing => (ui::t("Syncing Maven project…").to_owned(), Color::Accent),
             MavenStatus::Running(goals) => {
@@ -1450,7 +1502,7 @@ impl MavenPanel {
                     Button::new("maven-retry", ui::t("Retry"))
                         .tab_index(0_isize)
                         .label_size(LabelSize::Small)
-                        .disabled(!self.can_execute(cx))
+                        .disabled(!self.can_sync(cx))
                         .on_click(cx.listener(|this, _, window, cx| this.sync(window, cx))),
                 )
             })
@@ -1558,7 +1610,9 @@ impl MavenPanel {
                                         )
                                         .child(
                                             Label::new(
-                                                self.store.read(cx).roots().count().to_string(),
+                                                navigation_roots(self.store.read(cx))
+                                                    .count()
+                                                    .to_string(),
                                             )
                                             .color(Color::Muted)
                                             .size(LabelSize::Small),
