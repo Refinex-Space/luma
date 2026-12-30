@@ -10,6 +10,75 @@ fn sample_site(path: &Path, line: u32) -> Site {
     }
 }
 
+#[gpui::test]
+async fn directory_discovery_does_not_cancel_other_mapping_consumers(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use worktree::{PathChange, ProjectEntryId};
+
+    cx.update(|cx| {
+        let store = settings::SettingsStore::test(cx);
+        cx.set_global(store);
+    });
+    let root = Path::new(util::path!("/java"));
+    let fs = fs::FakeFs::new(cx.executor());
+    fs.insert_tree(
+        root,
+        serde_json::json!({"test":{"Model.java":"", "Mapper.xml":""}}),
+    )
+    .await;
+    let project = Project::test(fs, [root], cx).await;
+    cx.run_until_parked();
+    project.update(cx, |project, cx| {
+        let file = project
+            .find_project_path(root.join("test/Model.java"), cx)
+            .expect("test file");
+        let mapping = project
+            .find_project_path(root.join("test/Mapper.xml"), cx)
+            .expect("mapping");
+        let tree = file.worktree_id;
+        for edit in [
+            PathChange::Added,
+            PathChange::Removed,
+            PathChange::Updated,
+            PathChange::AddedOrUpdated,
+        ] {
+            let mut install = |consumer, loading_directories| {
+                let cancel = Arc::new(AtomicBool::new(false));
+                project.orm.requests.insert(
+                    (tree, consumer),
+                    Request {
+                        cancel: cancel.clone(),
+                        server: LanguageServerId(4),
+                        loading_directories,
+                    },
+                );
+                cancel
+            };
+            let explorer = install(Consumer::Explorer, false);
+            let loading = install(Consumer::JavaContext, true);
+            let mut notify = |change| {
+                let paths = vec![
+                    (file.path.clone(), ProjectEntryId::MIN, PathChange::Loaded),
+                    (mapping.path.clone(), ProjectEntryId::MIN, change),
+                ];
+                project.on_worktree_store_event(
+                    project.worktree_store(),
+                    &crate::WorktreeStoreEvent::WorktreeUpdatedEntries(tree, paths.into()),
+                    cx,
+                );
+            };
+            notify(PathChange::Loaded);
+            assert!(
+                !explorer.load(Ordering::Acquire),
+                "Directory load cleared the explorer"
+            );
+            assert!(!loading.load(Ordering::Acquire), "A scan cancelled itself");
+            notify(edit);
+            assert!(explorer.load(Ordering::Acquire) && loading.load(Ordering::Acquire));
+        }
+    });
+}
+
 #[test]
 fn navigation_prefers_the_statement_and_refuses_partial_or_ambiguous_hits() {
     let method = sample_site(Path::new("CustomerMapper.java"), 10);
@@ -126,6 +195,15 @@ async fn verify(
     };
     let start = std::time::Instant::now();
     let first = load(&mapper, cx).await?;
+    let reader = project
+        .read_with(cx, |project, _| {
+            project
+                .orm
+                .compilation
+                .as_ref()
+                .map(|cache| cache.reader.clone())
+        })
+        .context("Missing local Java analysis")?;
     println!(
         "T16 rows {} partial {} elapsed {} ms",
         first.rows.len(),
@@ -288,6 +366,18 @@ async fn verify(
         "Incorrect XML selection"
     );
     let second = load(&xml, cx).await?;
+    ensure!(
+        !Arc::ptr_eq(&first, &second)
+            && !project.read_with(cx, |project, cx| project.orm_current(&first, cx))
+            && project.read_with(cx, |project, _| project
+                .orm
+                .compilation
+                .as_ref()
+                .is_some_and(|cache| Arc::ptr_eq(&cache.reader, &reader)))
+            && reader.launches.load(std::sync::atomic::Ordering::Relaxed) == 1,
+        "A different entry point must bind fresh positions without repeating javac"
+    );
+    println!("T16 stable compiler input, one launch and fresh XML navigation");
     let back = second.counterparts(&xml, statement.primary.range.start);
     ensure!(
         back.as_slice() == std::slice::from_ref(method),
@@ -334,7 +424,8 @@ async fn verify(
     });
     ensure!(
         load(&mapper, cx).await.is_err()
-            && !project.read_with(cx, |p, cx| p.orm_current(&archive, cx)),
+            && !project.read_with(cx, |p, cx| p.orm_current(&archive, cx))
+            && project.read_with(cx, |p, _| p.orm.compilation.is_none()),
         "Trust revocation"
     );
     println!("T16 dirty source rejected and unrelated module isolated, access revoked");

@@ -4469,12 +4469,15 @@ impl Project {
                 }
                 if self.orm.active(*worktree_id)
                     && changes.iter().any(|(path, _, change)| {
-                        matches!(path.extension(), Some("java" | "xml"))
-                            || (path.extension().is_none()
-                                && matches!(change, PathChange::Removed | PathChange::Added))
+                        // An independent lookup can materialize deferred source
+                        // directories without changing an existing mapping.
+                        *change != PathChange::Loaded
+                            && (matches!(path.extension(), Some("java" | "xml"))
+                                || (path.extension().is_none()
+                                    && matches!(change, PathChange::Removed | PathChange::Added)))
                     })
                 {
-                    self.orm.remove(*worktree_id);
+                    self.orm.invalidate(*worktree_id);
                     cx.notify();
                 }
                 self.java_entries_changed(*worktree_id, changes, cx);
@@ -4537,7 +4540,7 @@ impl Project {
             && matches!(file.path.extension(), Some("java" | "xml"))
             && self.orm.active(file.worktree_id(cx))
         {
-            self.orm.remove(file.worktree_id(cx));
+            self.orm.invalidate(file.worktree_id(cx));
             cx.notify();
         }
         if matches!(event, BufferEvent::Edited { .. } | BufferEvent::Reloaded) {

@@ -20,6 +20,114 @@ const MAX_FILE: usize = 2 * 1024 * 1024;
 
 type InputFilter = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
+struct Report {
+    jdk: java_runtime::JdkInstallation,
+    inputs: [u8; 32],
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(super) struct Reader {
+    // Share one in-flight analysis per project. The bounded wire reply is
+    // smaller than a second graph of types, members and query strings.
+    latest: async_lock::Mutex<Option<Report>>,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) launches: std::sync::atomic::AtomicUsize,
+}
+
+impl State {
+    fn reader(&mut self, scope: &Scope) -> Arc<Reader> {
+        // A context request has its own input filter and lifetime. Do not
+        // give it a handle to the local editor's analysis.
+        if scope.filter.is_some() {
+            return Arc::default();
+        }
+        let model = Arc::downgrade(&scope.model);
+        if let Some(compilation) = &self.compilation
+            && compilation.tree == scope.tree
+            && compilation.server == scope.server
+            && compilation.model.ptr_eq(&model)
+        {
+            return compilation.reader.clone();
+        }
+        let reader = Arc::<Reader>::default();
+        self.compilation = Some(Compilation {
+            tree: scope.tree,
+            server: scope.server,
+            model,
+            reader: reader.clone(),
+        });
+        reader
+    }
+}
+
+fn compiler_inputs(request: &[u8], libraries: &[Vec<u8>]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    for bytes in std::iter::once(request).chain(libraries.iter().map(Vec::as_slice)) {
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    }
+    digest.finalize().into()
+}
+
+impl Reader {
+    async fn analyze(
+        &self,
+        scope: &Scope,
+        request: Vec<u8>,
+        libraries: Vec<Vec<u8>>,
+        executor: &gpui::BackgroundExecutor,
+    ) -> Result<Reply> {
+        let parse = |bytes: &[u8]| {
+            serde_json::from_slice::<Reply>(bytes)
+                .ok()
+                .context("Invalid Java persistence report")
+        };
+        let inputs = compiler_inputs(&request, &libraries);
+        let mut latest = self.latest.lock().await;
+        let stale = i18n::t("The persistence model changed. Refresh to continue.");
+        ensure!(!scope.cancel.load(Ordering::Acquire), "{stale}");
+        let jdk = crate::jvm::persistence_jdk(&scope.jdks, &scope.roots)?;
+        if let Some(report) = &*latest
+            && report.jdk == jdk
+            && report.inputs == inputs
+        {
+            return parse(&report.bytes);
+        }
+        #[cfg(all(test, target_os = "macos"))]
+        self.launches.fetch_add(1, Ordering::Relaxed);
+        let bytes =
+            crate::jvm::read_persistence(&jdk, request, libraries, &scope.cancel, executor).await?;
+        let reply = parse(&bytes)?;
+        ensure!(!scope.cancel.load(Ordering::Acquire), "{stale}");
+        if reply.omitted == 0 {
+            *latest = Some(Report { jdk, inputs, bytes });
+        }
+        Ok(reply)
+    }
+}
+
+fn encode_sources(mut units: Vec<(File, String)>, files: &mut Vec<File>) -> Result<Vec<u8>> {
+    // The selected file gets priority under the scan budget. Its position
+    // in that scan must not change javac's IDs for inherited members.
+    units.sort_unstable_by(|(left, _), (right, _)| left.path.cmp(&right.path));
+    let mut request = u32::try_from(units.len())?.to_be_bytes().to_vec();
+    for (file, content) in units {
+        let filename = file
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("Invalid Java source name")?;
+        request.extend_from_slice(&u32::try_from(files.len())?.to_be_bytes());
+        for value in [filename, &content] {
+            request.extend_from_slice(&u32::try_from(value.len())?.to_be_bytes());
+            request.extend_from_slice(value.as_bytes());
+        }
+        files.push(file);
+    }
+    Ok(request)
+}
+
 struct Scope {
     tree: WorktreeId,
     server: LanguageServerId,
@@ -334,6 +442,7 @@ impl Scope {
     async fn scan(
         self,
         path: PathBuf,
+        reader: Arc<Reader>,
         executor: gpui::BackgroundExecutor,
     ) -> Result<Arc<OrmIndex>> {
         let (selected, test) =
@@ -351,12 +460,10 @@ impl Scope {
         let mut incomplete = modules
             .iter()
             .any(|p| !self.model.unresolved_dependencies(p).is_empty());
-        let mut files = Vec::new();
+        let mut units = Vec::new();
         let mut digests = BTreeMap::new();
-        let mut documents = Vec::new();
+        let mut mappings = Vec::new();
         let mut xml_remaining = 64 * 1024 * 1024usize;
-        let mut request = vec![0u8; 4];
-        let mut java_count = 0u32;
         let mut remaining = MAX_BYTES;
         let mut issues = Vec::new();
         let others = self.files.files(false, 0).filter_map(|entry| {
@@ -385,7 +492,7 @@ impl Scope {
             if java && !java_name(filename) {
                 continue;
             }
-            if files.len() >= MAX_FILES || remaining == 0 {
+            if digests.len() >= MAX_FILES || remaining == 0 {
                 incomplete = true;
                 break;
             }
@@ -402,7 +509,6 @@ impl Scope {
                 break;
             }
             remaining -= content.len();
-            let index = files.len();
             let file = File {
                 path: candidate.clone(),
                 module: owner.to_owned(),
@@ -424,12 +530,7 @@ impl Scope {
                     .collect(),
             };
             if java {
-                request.extend_from_slice(&u32::try_from(index)?.to_be_bytes());
-                for value in [filename, &content] {
-                    request.extend_from_slice(&u32::try_from(value.len())?.to_be_bytes());
-                    request.extend_from_slice(value.as_bytes());
-                }
-                java_count += 1;
+                units.push((file, content));
             } else {
                 match xml::parse(&content) {
                     Ok(Some(doc)) => {
@@ -439,7 +540,7 @@ impl Scope {
                             break;
                         };
                         xml_remaining = remaining;
-                        documents.push((index, doc));
+                        mappings.push((file, doc));
                     }
                     Ok(None) => continue,
                     Err(_) => {
@@ -453,31 +554,22 @@ impl Scope {
                     }
                 }
             }
-            files.push(file);
             digests.insert(candidate, digest);
         }
+        let mut files = Vec::with_capacity(digests.len());
         let mut types = Vec::new();
-        if java_count > 0 {
-            request
-                .get_mut(..4)
-                .context("Missing Java header")?
-                .copy_from_slice(&java_count.to_be_bytes());
+        if !units.is_empty() {
+            let request = encode_sources(units, &mut files)?;
             let (libraries, partial) = self.libraries(&modules, test).await;
             incomplete |= partial;
-            let output = crate::jvm::read_persistence(
-                &self.jdks,
-                &self.roots,
-                request,
-                libraries,
-                &self.cancel,
-                &executor,
-            )
-            .await?;
-            let reply: Reply = serde_json::from_slice(&output)
-                .ok()
-                .context("Invalid Java persistence report")?;
+            let reply = reader.analyze(&self, request, libraries, &executor).await?;
             incomplete |= reply.omitted > 0;
             types = reply.types;
+        }
+        let mut documents = Vec::with_capacity(mappings.len());
+        for (file, document) in mappings {
+            documents.push((files.len(), document));
+            files.push(file);
         }
         let mut rows =
             super::resolver::resolve(&self.model, &files, &mut types, &documents, &mut incomplete);
@@ -604,7 +696,7 @@ impl Project {
             Err(error) => return Task::ready(Err(error)),
         };
         let cancel = scope.cancel.clone();
-        self.orm.0.insert(
+        self.orm.requests.insert(
             (scope.tree, consumer),
             Request {
                 server: scope.server,
@@ -664,9 +756,9 @@ impl Project {
                 refresh.next().await;
                 scope = project.update(cx, |p, cx| Scope::new(p, &path, filter.clone(), cx))??;
             }
-            project.update(cx, |p, cx| {
+            let reader = project.update(cx, |p, cx| {
                 ensure_trusted(p, scope.tree, scope.server, cx)?;
-                let request = p.orm.0.get(&(scope.tree, consumer)).context(stale)?;
+                let request = p.orm.requests.get(&(scope.tree, consumer)).context(stale)?;
                 ensure!(
                     !cancel.load(Ordering::Acquire)
                         && request.server == scope.server
@@ -683,13 +775,15 @@ impl Project {
                 );
                 scope.cancel = cancel;
                 p.orm
-                    .0
+                    .requests
                     .get_mut(&(scope.tree, consumer))
                     .context(stale)?
                     .loading_directories = false;
-                anyhow::Ok(())
+                anyhow::Ok(p.orm.reader(&scope))
             })??;
-            let mut index = cx.background_spawn(scope.scan(path, executor)).await?;
+            let mut index = cx
+                .background_spawn(scope.scan(path, reader, executor))
+                .await?;
             if truncated && let Some(index) = Arc::get_mut(&mut index) {
                 index.incomplete = true;
             }
@@ -818,6 +912,74 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiler_input_order_is_stable_across_entry_points_and_preserves_file_ids() -> Result<()> {
+        let unit = |path: &str, source: &str| {
+            (
+                File {
+                    path: PathBuf::from(path),
+                    module: PathBuf::from("domain"),
+                    name: "domain".into(),
+                    test: false,
+                    lines: vec![source.len() as u32],
+                },
+                source.to_owned(),
+            )
+        };
+        let base = || unit("a/Owner.java", "parent");
+        let child = || unit("b/Owner.java", "child");
+        let mut forward = Vec::new();
+        let mut reverse = Vec::new();
+        let request = encode_sources(vec![base(), child()], &mut forward)?;
+        let other = encode_sources(vec![child(), base()], &mut reverse)?;
+        assert_eq!(request, other);
+        for files in [forward, reverse] {
+            assert_eq!(files.len(), 2);
+            assert_eq!(
+                files.first().context("owner")?.path,
+                Path::new("a/Owner.java")
+            );
+            assert_eq!(
+                files.last().context("child")?.path,
+                Path::new("b/Owner.java")
+            );
+        }
+        let changed = encode_sources(vec![base(), unit("b/Owner.java", "other")], &mut Vec::new())?;
+        let inputs = compiler_inputs(&request, &[vec![1], vec![2, 3]]);
+        assert_ne!(inputs, compiler_inputs(&changed, &[vec![1], vec![2, 3]]));
+        assert_ne!(inputs, compiler_inputs(&other, &[vec![1, 2], vec![3]]));
+        assert_ne!(inputs, compiler_inputs(&other, &[vec![2, 3], vec![1]]));
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_invalidation_and_closing_the_compiler_owner_are_distinct() {
+        let tree = WorktreeId::from_usize(1);
+        let other = WorktreeId::from_usize(2);
+        let server = LanguageServerId(8);
+        for close in 0..3 {
+            let mut state = State::default();
+            let reader = Arc::<Reader>::default();
+            let retained = Arc::downgrade(&reader);
+            state.compilation = Some(Compilation {
+                tree,
+                server,
+                model: Weak::new(),
+                reader,
+            });
+            state.remove(other);
+            state.remove_server(LanguageServerId(7));
+            state.invalidate(tree);
+            assert!(retained.upgrade().is_some());
+            match close {
+                0 => state.remove(tree),
+                1 => state.remove_server(server),
+                _ => state.clear(),
+            }
+            assert!(retained.upgrade().is_none());
+        }
+    }
 
     #[test]
     fn an_archive_inside_a_worktree_must_pass_its_scope_even_under_a_cache_path() {
