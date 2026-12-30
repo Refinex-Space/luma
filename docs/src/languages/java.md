@@ -131,13 +131,21 @@ callbacks, reflection, injection or generated callers.
 
 ### Navigate library sources {#java-library-sources}
 
-JDT LS supplies the class location and source attachment. Luma opens
-attached sources in a read-only tab. You can search for uses or explore
-types from the tab. The class handle remains local to the issuing server.
-Library navigation, the Java usages dock and the type picker require an
-unshared local project. If a class cannot open, check the imported
-classpath and attach a matching source JAR or install a JDK with
-`src.zip`. Reload the project and follow the definition again.
+Place the caret on a reference and press {#kb editor::GoToDefinition}.
+When JDT LS identifies a local source attachment, Luma opens it in a
+read-only tab. You can search for uses or explore types from that tab.
+
+When a dependency has no source attachment, Luma can display a read-only
+**Compiled declaration** from the class file in the imported JAR. This view
+shows signatures and type relationships. It omits method bodies and constant
+values. If a member name matches several overloads, navigation stops at the
+type. Press {#kb pane::GoBack} to return to the reference, then start
+**Find Java Usages** there. Use {#kb pane::GoForward} to revisit the tab.
+
+Use a trusted, unshared local project. If the dependency or target Java
+version is ambiguous, check the classpath in **Project Structure → Libraries**.
+Attach a matching source JAR or install a JDK with `src.zip` to inspect
+implementations. After reloading, follow the reference again.
 
 Luma disables decompiled-reference search and automatic Maven and Eclipse
 source downloads by default. It checks for an attachment before requesting
@@ -817,20 +825,14 @@ A complete Wrapper takes precedence. Change its version using Gradle's
 and review the project changes. If any Wrapper files are missing, restore
 the script, JAR and properties together.
 
-For a build without a Wrapper, set an absolute build root and local
-distribution directory in your **user settings**. Luma next checks
-`GRADLE_HOME` and then `PATH`. The installation must be outside the open
-worktrees.
+For a build without a Wrapper, open **Project Structure → Build tools**.
+Select the **Build root** and click **Choose Gradle installation…**. Pick
+a distribution outside the open project folders, then click **Apply**.
+Each build root has its own installation. **Use automatic detection**
+removes the local override. Luma checks `GRADLE_HOME`, then `PATH` when
+the variable is unset. Correct an invalid path or clear it before retrying.
 
-```json
-{
-  "gradle_installations": {
-    "/work/orders": "/opt/gradle-8.14.3"
-  }
-}
-```
-
-Select **Gradle JVM** in [JDK Manager](#jdk-manager) to set the launcher
+Select **Gradle JVM** under **Build JVMs** to set the launcher
 JDK for that worktree. Luma also requests this home for the build JVM.
 Gradle's own daemon JVM criteria can select a different runtime. Compare
 the reported build JVM with the configured launcher, the Project SDK
@@ -982,8 +984,8 @@ Choose when to reload:
 tests explicitly. **Open or create settings.xml** and **Open or create
 toolchains.xml** use the configured paths or the files under `~/.m2`.
 
-Use the project tab for build and test options in `.zed/settings.json`. For
-example, set **Build threads (-T)** to `4`, `1C`, or `1.5C`. Thread count,
+Open **Settings → Maven** and select the project tab for build and test options.
+For example, set **Build threads (-T)** to `4`, `1C`, or `1.5C`. Thread count,
 failure mode and recursive execution apply to goals. Imports still read the
 full reactor, and explicit module runs retain their upstream dependencies.
 Console privacy filters apply at every output level. Test reruns apply to
@@ -1045,12 +1047,17 @@ JDT LS synchronization settings.
 
 ## Project Structure {#project-structure}
 
-Choose **Project Structure…** from the title bar gear or the **File** menu.
+Press {#kb workspace::OpenProjectStructure} or choose **File → Project Structure…**.
 Luma selects the folder containing the active file. With several folders
 open, check the path at the top. Right-click a folder in the Project Panel
 and choose **Show in Project Structure** to inspect its module.
 
-Open a Java file to start the JDT LS import. Under **Modules**, filter by
+In **Restricted Mode**, choose **Manage Trust** to review the selected folder.
+Check the path and the project's commands and extensions. Select **Stay in
+Restricted Mode** to keep builds and language services disabled for it.
+
+Open a Java file or click **Load Java project** on the **Project** page
+to start JDT LS. Under **Modules**, filter by
 name or path and inspect **Sources**, **Paths**, **Dependencies**, and **SDK**.
 Check inferred directory roles against the build file. **Libraries** shows
 the imported Java classpath and source attachments. **Problems** lists
@@ -1066,6 +1073,17 @@ open the module's build script and change the source set there.
 Use **Apply** to save JDK changes locally. Changing the language level in
 Luma leaves the build file intact. Check the imported Java model after
 syncing the project.
+
+### Recover an import {#recover-java-import}
+
+1. If a language service fails to start, click **Check JDK** in the notification or select the issue under **Problems**. Verify the folder at the top. Each service has its own launch JDK. JDT LS needs a full JDK 25 even when the project targets an older release.
+2. Choose a compatible installation under **Build tools → Language services**. **Apply and restart** saves the pending changes and restarts the selected service for this folder. If the settings are already saved, choose **Restart service**. A running service can still be using the previous JDK until you restart it.
+3. If dependencies are missing, select the affected **Build root**. Check the Wrapper, installation and JDK before starting a build. **Maven settings** opens the selected reactor. For Gradle, compare the launcher JDK with the JVM reported by the last import.
+4. Save the build files, apply your choices and select **Reload**. Review the folder and confirm only when you trust its build scripts. Reloading can run project code, fetch dependencies and modify files.
+5. If the Java classpath is still out of date, choose **Project → Reload Java project**. Wait for **Java model ready** and check the module and a cross-module reference. A failed import can leave the last successful model visible for inspection.
+
+Use **Refresh** to read the current model without requesting a build. If the
+project changed while you were reviewing a confirmation, select it again.
 
 ## JDK Manager {#jdk-manager}
 
@@ -1149,30 +1167,11 @@ system locations, `~/.jdks`, SDKMAN, asdf and mise, and from host variables
 such as `JAVA_HOME`, `JAVA_8_HOME` and `JAVA_17_HOME`. It maps their versions
 to JDT LS project runtimes. Your build still uses its own toolchain.
 
-For a JDK in a custom location, set the project runtime once in **user**
-settings. Both JDT LS and Code Quality can then find it. Use the JDK home
-containing `bin/java` and `bin/javac` (usually `Contents/Home` on macOS).
-
-```json [settings]
-{
-  "lsp": {
-    "jdtls": {
-      "initialization_options": {
-        "settings": {
-          "java": {
-            "configuration": {
-              "runtimes": [
-                { "name": "JavaSE-1.8", "path": "/path/to/jdk8" },
-                { "name": "JavaSE-17", "path": "/path/to/jdk17" }
-              ]
-            }
-          }
-        }
-      }
-    }
-  }
-}
-```
+For a JDK in a custom location, open **Project Structure → Installed JDKs**
+and choose **Add JDK…**. Select the installation containing `bin/java` and
+`bin/javac`, or the `.jdk` bundle on macOS. Assign it to **Project SDK**
+or **Modules → SDK**, then click **Apply**. Check the imported language
+level and JVM against the [build settings](#assign-java-tools).
 
 ## Extension Install
 
@@ -1181,34 +1180,20 @@ Run {#action zed::Extensions} and search for `java` to install the extension.
 ## Quick start and configuration
 
 The Java extension may download JDT LS and its support tools on first use.
-Luma uses the project-specific JDT LS choice in JDK Manager first. If it
-is unset, Luma looks for a complete JDK 25 in the user-level
+To pin the launcher for a folder, choose **Project Structure → Build tools
+→ JDT LS**. An unavailable explicit selection needs to be corrected or
+cleared. [Check the launch JDK](#recover-java-import) if startup fails.
+
+With **Automatic** selected, Luma checks an existing personal
 `lsp.jdtls.settings.java_home`, the desktop package, then installed JDKs.
-A worktree cannot override the launch JDK with `java_home`. For source builds,
-[prepare the runtime](../development/code-quality-bundle.md#prepare) or install
-JDK 25. If startup fails, check that your custom launcher honors `JAVA_HOME`
-and does not hard-code a different Java executable.
+Project files cannot set the launch JDK. For source builds,
+[prepare the runtime](../development/code-quality-bundle.md#prepare) or
+install a full JDK 25.
 
-- You can provide a **custom launch script for JDTLS**, by adding an executable named `jdtls` (or `jdtls.bat` on Windows) to your `$PATH` environment variable. If this is present, the extension will skip downloading and launching a managed instance and use the one from the environment.
-
-See [Configure Lombok](#java-annotation-processing) for agent and compiler
-settings. Set `lombok_support` to `false` in user settings to disable the
-extension's automatic agent support.
-
-To override the bundled JDK, use these user settings.
-
-```jsonc
-{
-  "lsp": {
-    "jdtls": {
-      "settings": {
-        "java_home": "/path/to/your/JDK25",
-        "lombok_support": true,
-      },
-    },
-  },
-}
-```
+If you provide a custom `jdtls` launcher (`jdtls.bat` on Windows) on `PATH`,
+make sure it honors `JAVA_HOME`. See [Configure Lombok](#java-annotation-processing)
+for agent and compiler settings. Set `lombok_support` to `false` in user
+settings to disable the extension's automatic agent support.
 
 ## Debugging
 

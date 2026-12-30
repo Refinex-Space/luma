@@ -27,8 +27,8 @@ If Luma creates the folder but cannot open it, the folder stays on disk. Choose 
 
 1. Review the repository, its build scripts, and any Maven or Gradle wrapper before [trusting the project](../worktree-trust.md). Build scripts can run project code.
 2. Select **Plugins** on the welcome page or run {#action zed::Extensions}. Check that the Java extension is installed.
-3. Run {#action jdk::OpenManager} from **Find Action**. In [JDK Manager](../languages/java.md#jdk-manager), choose **Add JDK** if your installation is missing. Under **Project**, check the active folder and its **Project SDK**. The Java language server (JDT LS) has a separate [launcher JDK](../languages/java.md#assign-java-tools).
-4. Open a Java file to start [project import](../languages/java.md#java-project-import). Choose **File → Project Structure…** and check **Modules** for source roots and dependencies. If a module is missing, check **Problems** and the [import instructions](../languages/java.md#project-structure).
+3. Press {#kb workspace::OpenProjectStructure}. Choose the correct folder and check **Project SDK**. Use **Installed JDKs → Add JDK…** to add an installation. Use **Modules → SDK** for a module override.
+4. Choose **Load Java project** or open a Java file. If the language server fails, click **Check JDK** and [repair the import](../languages/java.md#recover-java-import). In **Build tools**, check the Maven or Gradle root and the launcher JVM before reloading.
 
 For Maven, Gradle, Spring, and Java navigation, see [Luma workflows for IntelliJ users](#luma-workflows).
 
@@ -202,19 +202,7 @@ Run {#action zed::OpenSettingsFile} to edit your personal settings. Merge the op
 
 **Choose a JDT LS runtime**
 
-For a project-specific launcher, use [JDK Manager](../languages/java.md#assign-java-tools). If there is no project choice, you can set a JDK 25 home in your personal `settings.json`. Replace the example path with your installation. A project-level `java_home` cannot override the launcher.
-
-```json
-{
-  "lsp": {
-    "jdtls": {
-      "settings": {
-        "java_home": "/path/to/jdk-25"
-      }
-    }
-  }
-}
-```
+Open [Project Structure](../languages/java.md#project-structure) and select **Build tools → Language services**. Choose a full JDK 25 for **JDT LS**. Use **Apply and restart** to activate it in the selected project. The project SDK, module SDKs and build JVMs have [separate controls](../languages/java.md#assign-java-tools).
 
 ## Next Steps
 
