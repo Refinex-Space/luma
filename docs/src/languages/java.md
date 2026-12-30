@@ -789,6 +789,20 @@ worktrees.
 
 ### Inspect a build {#gradle-build-model}
 
+For a [composite build](https://docs.gradle.org/current/userguide/composite_builds.html),
+open the common workspace folder that contains the main and included builds.
+Start the import from the main settings file. Luma uses Gradle 8.3 or newer
+to identify each participant. In **All builds**, select the main build or
+an included build by its Gradle path. The folder name beside the path helps
+when the settings script has renamed a build.
+
+For example, `:north:core:test` and `:south:core:test` can refer to different
+test suites with the same class names. Choose the full task path. To see
+which local project replaced an external dependency, search for
+`COMPOSITE_BUILD` in **Dependencies**, open the selected module, and use
+**Build configuration** to inspect its script. Press Escape to clear the
+search, leave the field, or return to the previous scope.
+
 - **Build configuration** shows the Gradle version and JVM reported by
   the running build. Select a settings script, build script or the default
   version catalog and press Enter to open it.
@@ -813,8 +827,8 @@ worktrees.
 Use the left and right arrow keys to change sections when the list has
 focus. In a narrow window, open the section menu above the list. If a
 dependency is missing from the local cache or a plugin cannot provide its
-model, Luma marks the report as incomplete. File dependencies and projects
-in separate included builds can also leave gaps. A resolved graph does
+model, Luma marks the report as incomplete. File dependencies can also
+leave gaps. A resolved graph does
 not guarantee that every artifact is cached. Check the build's own reports
 for task errors. Luma keeps raw build output out of the project view.
 
