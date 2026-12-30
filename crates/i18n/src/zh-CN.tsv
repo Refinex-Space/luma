@@ -7273,6 +7273,11 @@ Dynamic SQL template	动态 SQL 模板
 XML mapping override	XML 映射覆盖
 Build configuration	构建配置
 Build root	构建根目录
+All builds	全部构建
+Main build	主构建
+Select Gradle build	选择 Gradle 构建
+This file belongs to more than one imported build.	此文件属于多个已导入的构建。
+Build path	构建路径
 Bundle	依赖包
 Class output	类文件输出目录
 Executable	可执行文件
