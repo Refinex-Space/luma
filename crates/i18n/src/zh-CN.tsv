@@ -8409,6 +8409,10 @@ Staged changes verified	暂存更改已验证
 Staged source unavailable	暂存源码不可用
 Static test links	静态关联测试的新增行
 The staged changes or verification inputs changed. Run commit checks again.	暂存内容或验证依据已变更，请重新运行提交检查。
+Partially staged · working changes excluded	部分暂存 · 不包含工作区改动
+The editor differs from the staged version	编辑器内容与暂存版本不一致
+Renamed without content changes	仅重命名，内容未改动
+Diagnostic document version {}	诊断对应的文档版本 {}
 The working copy differs from the index	工作区内容与暂存区不一致
 Too many staged files for a complete check	暂存文件过多，无法完成全部检查
 {} errors · {} warnings on added lines	新增行中有 {} 个错误和 {} 个警告

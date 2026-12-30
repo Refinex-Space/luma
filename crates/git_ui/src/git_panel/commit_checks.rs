@@ -71,42 +71,46 @@ struct Evidence {
 }
 
 impl Evidence {
-    fn capture(panel: &GitPanel, path: ProjectPath, cx: &App) -> Option<Self> {
-        let project = panel.project.read(cx);
-        let tree = project.worktree_for_id(path.worktree_id, cx)?;
+    fn visible(project: &project::Project, path: &ProjectPath, cx: &App) -> bool {
+        let Some(tree) = project.worktree_for_id(path.worktree_id, cx) else {
+            return false;
+        };
         let tree = tree.read(cx);
         if !tree.is_local()
             || !tree.is_visible()
             || project.is_shared()
-            || path.path.extension() != Some("java")
             || project.is_generated_java(&tree.abs_path().join(path.path.as_std_path()))
             || tree.snapshot().is_path_ignored(&path.path)
         {
-            return None;
+            return false;
         }
         let allowed = |settings: &WorktreeSettings| {
             !settings.is_path_private(&path.path)
                 && !settings.is_path_excluded(&path.path)
                 && !settings.is_path_hidden(&path.path)
         };
-        if !allowed(WorktreeSettings::get_global(cx))
-            || path.path.ancestors().any(|part| {
-                !allowed(WorktreeSettings::get(
+        allowed(WorktreeSettings::get_global(cx))
+            && path.path.ancestors().all(|part| {
+                allowed(WorktreeSettings::get(
                     Some(settings::SettingsLocation {
                         worktree_id: path.worktree_id,
                         path: part,
                     }),
                     cx,
-                )) || tree.entry_for_path(part).is_some_and(|entry| {
-                    entry.is_external
-                        || entry.is_private
-                        || entry.is_hidden
-                        || entry.is_ignored
-                        || entry.is_fifo
-                        || entry.canonical_path.is_some()
+                )) && tree.entry_for_path(part).is_none_or(|entry| {
+                    !entry.is_external
+                        && !entry.is_private
+                        && !entry.is_hidden
+                        && !entry.is_ignored
+                        && !entry.is_fifo
+                        && entry.canonical_path.is_none()
                 })
             })
-        {
+    }
+
+    fn capture(panel: &GitPanel, path: ProjectPath, cx: &App) -> Option<Self> {
+        let project = panel.project.read(cx);
+        if path.path.extension() != Some("java") || !Self::visible(project, &path, cx) {
             return None;
         }
         let semantics = project.java_semantic_state(path.worktree_id, None);
@@ -206,6 +210,10 @@ enum Gap {
     OtherLanguage,
     Unavailable,
     Different,
+    Partial,
+    Unsaved,
+    Conflict,
+    RenameOnly,
     MissingReport,
     MissingTests,
 }
@@ -217,6 +225,10 @@ impl Gap {
             Self::OtherLanguage => ui::t("Only staged Java sources are checked"),
             Self::Unavailable => ui::t("Staged source unavailable"),
             Self::Different => ui::t("The working copy differs from the index"),
+            Self::Partial => ui::t("Partially staged · working changes excluded"),
+            Self::Unsaved => ui::t("The editor differs from the staged version"),
+            Self::Conflict => ui::t("Unresolved conflicts"),
+            Self::RenameOnly => ui::t("Renamed without content changes"),
             Self::MissingReport => ui::t("No current diagnostic report"),
             Self::MissingTests => ui::t("Related tests do not verify all staged additions"),
         }
@@ -303,31 +315,73 @@ fn validate(panel: &GitPanel, target: &RepositoryTarget, generation: u64, cx: &A
     Ok(())
 }
 
+fn staging_gap(status: Option<FileStatus>) -> Option<Gap> {
+    let Some(status) = status else {
+        return Some(Gap::Different);
+    };
+    if status.is_conflicted() {
+        Some(Gap::Conflict)
+    } else if status.staging().is_fully_staged() {
+        None
+    } else if status.staging().has_staged() {
+        Some(Gap::Partial)
+    } else {
+        Some(Gap::Different)
+    }
+}
+
 async fn review_file(
     panel: &WeakEntity<GitPanel>,
     target: &RepositoryTarget,
     generation: u64,
     local: &LocalRepositoryState,
     file: &StagedFile,
-    status: Option<FileStatus>,
+    gap: Option<Gap>,
     cx: &AsyncApp,
 ) -> Result<Review> {
-    if !status.is_some_and(|status| status.staging().is_fully_staged() && !status.is_conflicted()) {
-        return Ok(Review::incomplete(Gap::Different));
+    let path = panel.read_with(cx, |panel, cx| -> Result<_> {
+        validate(panel, target, generation, cx)?;
+        let repo = target.repository.read(cx);
+        let project = panel.project.read(cx);
+        let visible = |path: &RepoPath| {
+            repo.repo_path_to_project_path(path, cx)
+                .filter(|path| Evidence::visible(project, path, cx))
+        };
+        let Some(target_path) = visible(&file.path) else {
+            return Ok(None);
+        };
+        // A moved file also reads a blob from its old path. Check both
+        // workspace boundaries before exposing either name or version.
+        if let Some(old) = &file.renamed_from
+            && visible(old).is_none_or(|path| path.worktree_id != target_path.worktree_id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(target_path))
+    })??;
+    let Some(path) = path else {
+        return Ok(Review::incomplete(Gap::Unavailable));
+    };
+    if let Some(gap) = gap {
+        return Ok(Review::incomplete(gap));
     }
-    if file.path.extension() != Some("java") {
+    if file.renamed_from.is_some() && file.versions().0 == file.versions().1 {
+        return Ok(Review::incomplete(Gap::RenameOnly));
+    }
+    if file.path.extension() != Some("java")
+        || file
+            .renamed_from
+            .as_ref()
+            .is_some_and(|old| old.extension() != Some("java"))
+    {
         return Ok(Review::incomplete(Gap::OtherLanguage));
     }
     if !file.has_text_candidate() {
         return Ok(Review::incomplete(Gap::Unsupported));
     }
     let input = panel.read_with(cx, |panel, cx| -> Result<_> {
-        validate(panel, target, generation, cx)?;
         let repo = target.repository.read(cx);
         let absolute = repo.repo_path_to_abs_path(&file.path);
-        let Some(path) = repo.repo_path_to_project_path(&file.path, cx) else {
-            return Ok(None);
-        };
         let Some(evidence) = Evidence::capture(panel, path.clone(), cx) else {
             return Ok(None);
         };
@@ -348,7 +402,7 @@ async fn review_file(
         return Ok(Review::incomplete(Gap::Unavailable));
     };
     if matches!(document, Some(None)) {
-        return Ok(Review::incomplete(Gap::Different));
+        return Ok(Review::incomplete(Gap::Unsaved));
     }
     let valid = local.fs.metadata(&absolute).await?.is_some_and(|meta| {
         !meta.is_dir && !meta.is_symlink && !meta.is_fifo && meta.len <= SOURCE_LIMIT
@@ -368,9 +422,11 @@ async fn review_file(
                 .unwrap_or(&working)
                 .replace("\r\n", "\n")
                 != after.as_ref()
-                || document.is_some_and(|document| document.text() != after.as_ref())
             {
                 return Review::incomplete(Gap::Different);
+            }
+            if document.is_some_and(|document| document.text() != after.as_ref()) {
+                return Review::incomplete(Gap::Unsaved);
             }
             let related = evidence
                 .related
@@ -410,7 +466,7 @@ async fn inspect(
 ) -> Result<Report> {
     target.validate_backend(local).await?;
     let index = local.backend.staged_files().await?;
-    let status = local.backend.status(&[RepoPath::new("")?]).await?;
+    let status = local.backend.staged_status().await?;
     let dirty = panel.read_with(cx, |panel, cx| {
         validate(panel, target, generation, cx)?;
         anyhow::Ok(unsaved(panel, target.repository.read(cx), cx))
@@ -429,7 +485,11 @@ async fn inspect(
                 generation,
                 local,
                 file,
-                entries.get(&file.path).copied(),
+                staging_gap(entries.get(&file.path).copied()).or_else(|| {
+                    file.renamed_from
+                        .as_ref()
+                        .and_then(|old| staging_gap(entries.get(old).copied()))
+                }),
                 cx,
             )
             .await?,
@@ -440,7 +500,7 @@ async fn inspect(
     // client can replace blobs without changing the path list or status codes.
     target.validate_backend(local).await?;
     ensure!(
-        status.entries == local.backend.status(&[RepoPath::new("")?]).await?.entries
+        status.entries == local.backend.staged_status().await?.entries
             && index == local.backend.staged_files().await?,
         stale()
     );
@@ -762,7 +822,7 @@ impl Report {
             .id("commit-check-details")
             .w_full()
             .min_w_0()
-            .max_h(rems(9.))
+            .max_h(rems(10.))
             .px_1p5()
             .py_1()
             .gap_1()
@@ -785,19 +845,47 @@ impl Report {
                 .replacen("{}", &self.dirty.to_string(), 1);
             rows = rows.child(check_label(counts, Color::Warning));
         }
-        for (index, (file, review)) in self.index.iter().zip(&self.reviews).enumerate() {
+        let mut findings = self
+            .index
+            .iter()
+            .zip(&self.reviews)
+            .enumerate()
+            .collect::<Vec<_>>();
+        // In a short tool window, show actionable and version-specific findings
+        // before routine notices for files outside the Java checks.
+        findings.sort_by_key(|(_, (_, review))| {
+            if !review.lines.errors.is_empty() || !review.lines.warnings.is_empty() {
+                return 0;
+            }
+            match review.gap {
+                Some(Gap::Conflict | Gap::Partial | Gap::Unsaved | Gap::Different) => 1,
+                Some(Gap::MissingReport | Gap::MissingTests | Gap::Unavailable) => 2,
+                Some(Gap::RenameOnly) => 3,
+                Some(Gap::OtherLanguage | Gap::Unsupported) => 4,
+                None => 5,
+            }
+        });
+        for (index, (file, review)) in findings {
             let first = review
                 .lines
                 .errors
                 .first()
                 .or_else(|| review.lines.warnings.first())
                 .copied();
-            let label = if review.gap == Some(Gap::Unavailable) {
-                format!("{} {}", ui::t("File"), index + 1)
-            } else if let Some(row) = first {
-                format!("{}:{}", file.path.as_unix_str(), u64::from(row) + 1)
+            let visible = review.gap != Some(Gap::Unavailable);
+            let label = if visible {
+                let path = file.path.as_unix_str();
+                let mut label = if let Some(old) = &file.renamed_from {
+                    format!("{} → {path}", old.as_unix_str())
+                } else {
+                    path.to_owned()
+                };
+                if let Some(line) = first {
+                    label.push_str(&format!(":{}", u64::from(line) + 1));
+                }
+                label.replace(['\r', '\n'], " ")
             } else {
-                file.path.as_unix_str().to_owned()
+                format!("{} {}", ui::t("File"), index + 1)
             };
             let color = if first.is_some() {
                 Color::Error
@@ -825,15 +913,42 @@ impl Report {
                             .size(IconSize::XSmall)
                             .color(color),
                         )
-                        .child(check_label(label.clone(), Color::Default).truncate_start()),
+                        .child(check_label(label.clone(), Color::Default).truncate_middle()),
                 );
             let mut tooltip = vec![label];
+            if visible {
+                let (head, staged) = file.versions();
+                let base = head.map_or_else(
+                    || ui::t("New file").to_owned(),
+                    |oid| format!("HEAD {}", oid.display_short()),
+                );
+                let target = staged.map_or_else(
+                    || ui::t("Deleted").to_owned(),
+                    |oid| format!("{} {}", ui::t("Staged"), oid.display_short()),
+                );
+                let versions = format!("{base} → {target}");
+                if head != staged {
+                    item = item.child(check_label(versions, Color::Muted).truncate_middle());
+                }
+                if let Some(head) = head {
+                    tooltip.push(format!("HEAD · {head}"));
+                }
+                if let Some(staged) = staged {
+                    tooltip.push(format!("{} · {staged}", ui::t("Staged")));
+                }
+            }
             if let Some(gap) = review.gap {
                 item = item.child(check_label(gap.label(), Color::Muted));
                 tooltip.push(gap.label().to_string());
             }
             if let Some(evidence) = &review.evidence {
                 if evidence.diagnostics.is_some() {
+                    if let Some((_, version)) = evidence.document {
+                        tooltip.push(
+                            ui::t("Diagnostic document version {}")
+                                .replace("{}", &version.to_string()),
+                        );
+                    }
                     let diagnostics = ui::t("{} errors · {} warnings on added lines")
                         .replacen("{}", &review.lines.errors.len().to_string(), 1)
                         .replacen("{}", &review.lines.warnings.len().to_string(), 1);
@@ -1089,6 +1204,35 @@ mod tests {
         let deletion =
             ChangedLines::calculate("removed\nkept\n", "kept\n", &[(0, 1, true)], &[0..2]);
         assert_eq!(deletion, ChangedLines::default());
+    }
+
+    #[test]
+    fn commit_checks_keep_partial_staging_distinct_from_conflicts_and_unavailable_versions() {
+        use git::status::{StatusCode, TrackedStatus, UnmergedStatus, UnmergedStatusCode};
+        let status = FileStatus::Tracked(TrackedStatus {
+            index_status: StatusCode::Added,
+            worktree_status: StatusCode::Modified,
+        });
+        assert_eq!(staging_gap(Some(status)), Some(Gap::Partial));
+        assert_eq!(
+            staging_gap(Some(FileStatus::index(StatusCode::Deleted))),
+            None
+        );
+        assert_eq!(
+            staging_gap(Some(FileStatus::worktree(StatusCode::Modified))),
+            Some(Gap::Different)
+        );
+        assert_eq!(staging_gap(None), Some(Gap::Different));
+        assert_eq!(
+            staging_gap(Some(FileStatus::Unmerged(UnmergedStatus {
+                first_head: UnmergedStatusCode::Updated,
+                second_head: UnmergedStatusCode::Updated,
+            }))),
+            Some(Gap::Conflict)
+        );
+        for reason in [Gap::Partial, Gap::Unsaved, Gap::Conflict, Gap::RenameOnly] {
+            assert!(!Review::incomplete(reason).verified());
+        }
     }
 
     #[test]
