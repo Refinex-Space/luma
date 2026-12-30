@@ -771,14 +771,14 @@ impl Inventory {
         self.scenarios_from_settings.global_scenarios()
     }
 
-    pub(crate) fn worktree_scenarios_from_settings(
+    pub fn worktree_scenarios_from_settings(
         &self,
         worktree: WorktreeId,
     ) -> impl '_ + Iterator<Item = (TaskSourceKind, DebugScenario)> {
         self.scenarios_from_settings.worktree_scenarios(worktree)
     }
 
-    fn worktree_templates_from_settings(
+    pub fn worktree_templates_from_settings(
         &self,
         worktree: WorktreeId,
     ) -> impl '_ + Iterator<Item = (TaskSourceKind, TaskTemplate)> {
@@ -798,24 +798,18 @@ impl Inventory {
             return Ok(());
         }
         self.configuration_revision = self.configuration_revision.wrapping_add(1);
-        let raw_tasks = match parse_json_with_comments::<Vec<serde_json::Value>>(
-            raw_tasks_json.unwrap_or("[]"),
-        ) {
-            Ok(tasks) => tasks,
-            Err(e) => {
-                return Err(InvalidSettingsError::Tasks {
-                    path: match location {
-                        TaskSettingsLocation::Global(path) => path.to_owned(),
-                        TaskSettingsLocation::Worktree(settings_location) => {
-                            settings_location.path.as_std_path().join(task_file_name())
-                        }
-                    },
-                    message: format!("Failed to parse tasks file content as a JSON array: {e}"),
-                });
-            }
-        };
-
         let mut validation_errors = Vec::new();
+        let raw_tasks =
+            parse_json_with_comments::<Vec<serde_json::Value>>(raw_tasks_json.unwrap_or("[]"))
+                .unwrap_or_else(|error| {
+                    // A parse failure must retire the old commands and their history
+                    // before the error is surfaced, just like a broken debug profile.
+                    validation_errors.push(format!(
+                        "Failed to parse tasks file content as a JSON array: {error}"
+                    ));
+                    Vec::new()
+                });
+
         let new_templates = raw_tasks.into_iter().filter_map(|raw_template| {
             let template = serde_json::from_value::<TaskTemplate>(raw_template).log_err()?;
 
@@ -1219,6 +1213,65 @@ impl ContextProvider for ContextProviderWithTasks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn native_configuration_malformed_tasks_cannot_reopen_an_old_command(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let inventory = cx.update(Inventory::new);
+        let tree = WorktreeId::from_usize(1);
+        let location = |directory: &'static str| {
+            TaskSettingsLocation::Worktree(settings::SettingsLocation {
+                worktree_id: tree,
+                path: util::rel_path::rel_path(directory),
+            })
+        };
+        let global = Path::new(util::path!("/personal/tasks.json"));
+        inventory.update(cx, |inventory, _| {
+            let template = r#"[{"label":"Report","command":"report"}]"#;
+            for source in [
+                location(".zed"),
+                location("nested/.zed"),
+                TaskSettingsLocation::Global(global),
+            ] {
+                inventory
+                    .update_file_based_tasks(source, Some(template))
+                    .expect("valid task");
+            }
+            let (source, template) = inventory
+                .worktree_templates_from_settings(tree)
+                .find(|(source, _)| {
+                    matches!(
+                        source,
+                        TaskSourceKind::Worktree { directory_in_worktree, .. }
+                            if directory_in_worktree.as_unix_str() == "nested/.zed"
+                    )
+                })
+                .expect("nested task");
+            let task = template
+                .resolve_task(&source.to_id_base(), &TaskContext::default())
+                .expect("resolve");
+            inventory.task_scheduled(source, task);
+            assert!(inventory.last_scheduled_task(None).is_some());
+            let invalid = inventory.update_file_based_tasks(location("nested/.zed"), Some("["));
+            assert!(invalid.is_err());
+            assert!(inventory.last_scheduled_task(None).is_none());
+            let remaining = inventory
+                .worktree_templates_from_settings(tree)
+                .collect::<Vec<_>>();
+            assert!(matches!(
+                remaining.as_slice(),
+                [(TaskSourceKind::Worktree { directory_in_worktree, .. }, _)]
+                    if directory_in_worktree.as_unix_str() == ".zed"
+            ));
+            assert_eq!(inventory.global_templates_from_settings().count(), 1);
+            let invalid =
+                inventory.update_file_based_tasks(TaskSettingsLocation::Global(global), Some("{"));
+            assert!(invalid.is_err());
+            assert_eq!(inventory.global_templates_from_settings().count(), 0);
+            assert_eq!(inventory.worktree_templates_from_settings(tree).count(), 1);
+        });
+    }
 
     #[gpui::test]
     async fn native_configuration_legacy_history_cannot_retarget_rerun(

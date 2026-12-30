@@ -240,10 +240,10 @@ impl TaskTemplate {
             &mut substituted_variables,
         )?;
 
-        let task_hash = to_hex_hash(self)
+        let task_hash = configuration_fingerprint(self)
             .context("hashing task template")
             .log_err()?;
-        let variables_hash = to_hex_hash(&task_variables)
+        let variables_hash = configuration_fingerprint(&task_variables)
             .context("hashing task variables")
             .log_err()?;
         let id = TaskId(format!("{id_base}_{task_hash}_{variables_hash}"));
@@ -365,7 +365,9 @@ fn truncate_variables(task_variables: &HashMap<String, &str>) -> HashMap<String,
         .collect()
 }
 
-fn to_hex_hash(object: impl Serialize) -> anyhow::Result<String> {
+/// Identifies a saved template without persisting its arguments or environment.
+/// Use the original definition and stable source identity for cross-session keys.
+pub fn configuration_fingerprint(object: impl Serialize) -> anyhow::Result<String> {
     let json = serde_json_lenient::to_string(&object).context("serializing the object")?;
     let mut hasher = Sha256::new();
     hasher.update(json.as_bytes());
