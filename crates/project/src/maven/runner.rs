@@ -63,7 +63,10 @@ pub(super) enum Output {
     Usage(Arc<super::usage::UsageReport>),
     ValidateTests(Sender<Result<()>>),
     TestReady((u32, u16)),
-    Finished(Result<Completion>),
+    Finished(
+        Result<Completion>,
+        Option<Box<crate::build_snapshot::Publication>>,
+    ),
 }
 
 pub(super) struct Request {

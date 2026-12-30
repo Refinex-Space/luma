@@ -414,6 +414,17 @@ impl GradleImport {
 }
 
 impl Origin {
+    pub(super) fn proof(&self, store: &build_snapshot::Store) -> Result<build_snapshot::Proof> {
+        // Retain the checksums verified by Gradle import, including missing controls.
+        // Reading them for the first time here would accept a post-import edit.
+        store.recorded_inputs(
+            self.inputs
+                .iter()
+                .map(|(path, input)| (path, input.as_ref().map(|file| file.digest)))
+                .collect(),
+        )
+    }
+
     pub(super) fn matches(&self, file: &Path, version: InputVersion) -> bool {
         self.inputs
             .get(file)

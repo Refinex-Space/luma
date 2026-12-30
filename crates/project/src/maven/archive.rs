@@ -262,7 +262,7 @@ impl<'a> Coordinate<'a> {
     }
 }
 
-pub(super) struct Directory {
+pub(crate) struct Directory {
     path: PathBuf,
     #[cfg(unix)]
     handle: File,
@@ -296,7 +296,7 @@ impl Directory {
         Ok(())
     }
 
-    pub(super) fn root(path: &Path) -> Result<Option<Self>> {
+    pub(crate) fn root(path: &Path) -> Result<Option<Self>> {
         Self::validate(path)?;
         let anchor = path.ancestors().last().context("Missing filesystem root")?;
         let mut directory = Self::open(None, anchor)?.context("Missing filesystem root")?;
@@ -416,7 +416,7 @@ impl Directory {
         self.regular_file(name)
     }
 
-    pub(super) fn regular_file(&self, name: &str) -> Result<Option<File>> {
+    pub(crate) fn regular_file(&self, name: &str) -> Result<Option<File>> {
         // Test reports may use Unicode class names and '$' for nested classes.
         ensure!(
             !name.is_empty()

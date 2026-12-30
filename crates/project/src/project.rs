@@ -3,6 +3,7 @@ pub mod agent_server_store;
 pub mod bookmark_store;
 pub mod buffer_store;
 mod build_process;
+pub mod build_snapshot;
 pub mod color_extractor;
 pub mod context_server_store;
 pub mod debounced_delay;

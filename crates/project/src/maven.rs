@@ -1,5 +1,6 @@
 pub mod archive;
 mod boot;
+mod cache;
 pub mod directory_edit;
 pub mod environment;
 pub mod graph;
@@ -10,7 +11,7 @@ pub mod test_run;
 pub mod usage;
 
 use crate::{
-    Event, Project, Worktree, WorktreeId,
+    Event, Project, Worktree, WorktreeId, build_snapshot,
     trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent, WorktreeTrustVersion},
 };
 pub(crate) use boot::BootRequest;
@@ -48,6 +49,9 @@ pub struct MavenProject {
     environment_revision: u64,
     build_options: MavenSettingsContent,
     pub model: Option<Arc<MavenModel>>,
+    pub snapshot: Option<Arc<build_snapshot::Restored>>,
+    // Invalidating the displayed data must never re-enable a command.
+    needs_sync: bool,
     pub usage: Option<Arc<usage::UsageReport>>,
     pub profiles: BTreeMap<String, bool>,
     pub offline: bool,
@@ -121,9 +125,14 @@ impl MavenAction<'_> {
 }
 
 impl MavenProject {
+    pub fn requires_sync(&self) -> bool {
+        self.needs_sync
+    }
+
     pub(crate) fn current_model(&self) -> Option<&Arc<MavenModel>> {
         self.model.as_ref().filter(|_| {
-            !self.stale
+            !self.needs_sync
+                && !self.stale
                 && matches!(
                     self.status,
                     MavenStatus::Ready
@@ -157,6 +166,8 @@ impl MavenProject {
             profiles: initial_profiles(config),
             offline: config.offline.unwrap_or(false),
             model: None,
+            snapshot: None,
+            needs_sync: false,
             usage: None,
             status: MavenStatus::Discovered,
             console: VecDeque::new(),
@@ -176,6 +187,7 @@ impl MavenProject {
         self.repository = None;
         self.status = MavenStatus::Restricted;
         self.model = None;
+        self.snapshot = None;
         self.usage = None;
         self.console.clear();
         self.build = None;
@@ -207,6 +219,7 @@ fn is_build_file(name: &str) -> bool {
             | "maven.config"
             | "jvm.config"
             | "maven-wrapper.properties"
+            | "maven-wrapper.jar"
             | "extensions.xml"
     )
 }
@@ -754,6 +767,16 @@ impl MavenStore {
             let config = user_config(cx);
             let java = crate::java_runtime::jdk_settings(cx);
             let policy_changed = this.config != config;
+            for reactor in this.roots.values_mut() {
+                if reactor
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| !snapshot.visibility_current(cx) || policy_changed)
+                {
+                    reactor.snapshot = None;
+                    cx.notify();
+                }
+            }
             let mut previous = this.config.clone();
             previous.auto_import = config.auto_import;
             previous.auto_reload_external = config.auto_reload_external;
@@ -845,6 +868,7 @@ impl MavenStore {
                 if previous.profiles != this.config.profiles {
                     reactor.profiles = initial_profiles(&this.config);
                 }
+                reactor.snapshot = None;
                 reactor.importer_java_version = None;
                 reactor.runner_java_version = None;
                 reactor.java_version = None;
@@ -1084,6 +1108,11 @@ impl MavenStore {
                     cx.notify();
                     return;
                 }
+                for reactor in self.roots.values_mut() {
+                    if reactor.snapshot.take().is_some() {
+                        cx.notify();
+                    }
+                }
                 if let Event::WorktreeRemoved(id) = event {
                     if self
                         .pending_reload
@@ -1104,6 +1133,23 @@ impl MavenStore {
                     self.queue.retain(|path, _| self.roots.contains_key(path));
                 }
                 self.discover(cx);
+            }
+            Event::BufferEdited { buffer_id, .. } => {
+                if let Some(buffer) = project.read(cx).buffer_for_id(*buffer_id, cx)
+                    && let Some(file) = buffer.read(cx).file().and_then(|file| file.as_local())
+                    && let path = file.abs_path(cx)
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(is_build_file)
+                {
+                    for reactor in self.roots.values_mut() {
+                        if path.starts_with(&reactor.directory) && reactor.snapshot.take().is_some()
+                        {
+                            cx.notify();
+                        }
+                    }
+                }
             }
             Event::WorktreeUpdatedEntries(tree, changes) => {
                 let Some(worktree) = project.read(cx).worktree_for_id(*tree, cx) else {
@@ -1181,6 +1227,7 @@ impl MavenStore {
                             if path.file_name() != Some("pom.xml") {
                                 reactor.environment_revision += 1;
                             }
+                            reactor.snapshot = None;
                             reactor.external_change = !saving;
                             reactor.stale = true;
                         }
@@ -1225,31 +1272,21 @@ impl MavenStore {
                 .timer(Duration::from_millis(350))
                 .await;
             let candidates = cx
-                .background_spawn(async move {
-                    let mut candidates = BTreeMap::new();
-                    for tree in trees {
-                        for entry in tree.files(false, 0) {
-                            if entry.is_external
-                                || entry.is_ignored
-                                || entry.is_private
-                                || entry.path.file_name() != Some("pom.xml")
-                            {
-                                continue;
-                            }
-                            if entry.path.components().any(excluded_directory) {
-                                continue;
-                            }
-                            if let Some(parent) = entry.path.parent() {
-                                candidates
-                                    .insert(tree.abs_path().join(parent.as_std_path()), tree.id());
-                            }
-                        }
-                    }
-                    candidates
-                })
+                .background_spawn(async move { cache::discover(trees) })
                 .await;
-            if let Some(this) = this.upgrade() {
-                this.update(cx, |this, cx| this.install_candidates(candidates, cx));
+            let Some(this) = this.upgrade() else { return };
+            let (lookups, mut available) = this.update(cx, |this, cx| {
+                this.install_candidates(candidates, cx);
+                (this.lookups(cx), this.available_memory())
+            });
+            let this = this.downgrade();
+            for lookup in lookups {
+                let (owner, snapshots, left) = cx
+                    .background_spawn(async move { lookup.read(available) })
+                    .await;
+                available = left;
+                let Some(this) = this.upgrade() else { return };
+                this.update(cx, |store, cx| store.restore(owner, snapshots, cx));
             }
         }));
     }
@@ -1687,6 +1724,12 @@ impl MavenStore {
         let Some(reactor) = self.roots.get_mut(directory) else {
             return;
         };
+        let import = matches!(operation, Operation::Import);
+        if !import && reactor.requires_sync() {
+            reactor.line(i18n::t("Sync before running a goal").to_owned());
+            cx.notify();
+            return;
+        }
         if let Operation::Run {
             module: Some(module),
             ..
@@ -1710,7 +1753,7 @@ impl MavenStore {
         let generation = self.generation;
         let (cancel, cancelled) = async_channel::bounded(1);
         let (output, messages) = async_channel::bounded(256);
-        let import = matches!(operation, Operation::Import);
+        reactor.snapshot = None;
         self.job = Some(Job {
             worktree: reactor.worktree,
             description: matches!(operation, Operation::Describe { .. }),
@@ -1776,6 +1819,11 @@ impl MavenStore {
             profiles: reactor.profiles.clone(),
             operation,
         };
+        let capture = if import {
+            cache::Capture::new(project.read(cx), tree.read(cx).snapshot(), directory, cx)
+        } else {
+            None
+        };
         let environment = project.read(cx).environment().clone();
         let environment = environment.update(cx, |environment, cx| {
             environment.worktree_environment(tree, cx)
@@ -1802,16 +1850,31 @@ impl MavenStore {
         // Closing the cancellation channel also works when the entire Project is dropped.
         // Keep the worker alive long enough to reap its process tree before dropping reports.
         cx.background_spawn(async move {
+            let mut publication = None;
             let result = if let Some(environment) = environment.await
                 && !cancelled.is_closed()
             {
-                request
+                let proof = capture.and_then(|capture| build_snapshot::optional(capture.begin()));
+                let directory = request.directory.clone();
+                let result = request
                     .execute(environment, &output, &cancelled, &executor)
-                    .await
+                    .await;
+                if let Some(proof) = proof
+                    && let Ok(Completion::Model(model)) = &result
+                    && !cancelled.is_closed()
+                {
+                    publication = build_snapshot::optional(cache::stage(proof, &directory, model))
+                        .map(Box::new);
+                }
+                result
             } else {
                 Err(anyhow::anyhow!("Maven operation cancelled"))
             };
-            if output.send(Output::Finished(result)).await.is_err() {
+            if output
+                .send(Output::Finished(result, publication))
+                .await
+                .is_err()
+            {
                 log::debug!("Maven workspace closed");
             }
         })
@@ -1852,7 +1915,7 @@ impl MavenStore {
                         if !cancelled
                             && matches!(
                                 message,
-                                Output::Finished(_)
+                                Output::Finished(..)
                                     | Output::ValidateTests(_)
                                     | Output::TestReady(_)
                             )
@@ -1865,7 +1928,7 @@ impl MavenStore {
                             cancelled = true;
                         }
                         if !cancelled
-                            && matches!(message, Output::Finished(_))
+                            && matches!(message, Output::Finished(..))
                             && let Some(reload) = &job.reload
                             && !reload.target.current(store, cx)
                         {
@@ -1876,7 +1939,7 @@ impl MavenStore {
                             cancelled = true;
                         }
                         if cancelled {
-                            if let Output::Finished(result) = message {
+                            if let Output::Finished(result, _) = message {
                                 if let Err(error) = &result
                                     && error.to_string() != "Maven operation cancelled"
                                 {
@@ -1957,12 +2020,21 @@ impl MavenStore {
                                 }
                                 reactor.java_version = Some(version);
                             }
-                            Output::Finished(result) => {
+                            Output::Finished(result, publication) => {
                                 finished = true;
                                 match result {
                                     Ok(Completion::Model(model)) => {
                                         imported = job.import
                                             && model.root_index(&job.directory).is_some();
+                                        if imported {
+                                            reactor.needs_sync = false;
+                                        }
+                                        if imported
+                                            && let Some(publication) = publication
+                                            && let Some(project) = store.project.upgrade()
+                                        {
+                                            publication.commit(project.read(cx), cx);
+                                        }
                                         reactor.model = Some(model);
                                         reactor.revision += 1;
                                         reactor.stale = false;

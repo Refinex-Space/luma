@@ -19,18 +19,25 @@ pub(crate) struct Access {
     settings: WorktreeSettings,
 }
 impl Access {
-    pub(crate) fn new(project: &Project, tree: WorktreeId, cx: &App) -> Option<Self> {
-        let handle = project.worktree_for_id(tree, cx)?;
-        let worktree = handle.read(cx);
-        let root = worktree.abs_path();
-        let settings = WorktreeSettings::get(
+    pub(crate) fn visibility(tree: WorktreeId, cx: &App) -> &WorktreeSettings {
+        WorktreeSettings::get(
             Some(SettingsLocation {
                 worktree_id: tree,
                 path: RelPath::empty(),
             }),
             cx,
         )
-        .clone();
+    }
+
+    pub(crate) fn settings(&self) -> &WorktreeSettings {
+        &self.settings
+    }
+
+    pub(crate) fn new(project: &Project, tree: WorktreeId, cx: &App) -> Option<Self> {
+        let handle = project.worktree_for_id(tree, cx)?;
+        let worktree = handle.read(cx);
+        let root = worktree.abs_path();
+        let settings = Self::visibility(tree, cx).clone();
         let nested = crate::java_runtime::local_roots(&project.worktree_store, cx)
             .into_iter()
             .filter(|other| other != root.as_ref() && other.starts_with(&root))

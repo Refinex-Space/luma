@@ -1,10 +1,12 @@
 //! Immutable build-system facts from an explicit Gradle import. Java language
 //! services can join by project directory, but are not required to run Gradle.
+mod cache;
 mod composite;
 mod environment;
 mod process;
 mod runner;
 mod testing;
+pub use cache::{GradleSnapshot, GradleStructure};
 pub use composite::IncludedBuild;
 pub use environment::{GradleEnvironment, GradleSource};
 pub use runner::GradleImport;
@@ -19,7 +21,7 @@ pub fn fixture_directory() -> anyhow::Result<tempfile::TempDir> {
 mod tests;
 
 use crate::{
-    Project, WorktreeId,
+    Project, WorktreeId, build_snapshot,
     java_project::generated::Access,
     java_runtime::{self, JdkRole},
     trusted_worktrees::{TrustedWorktrees, WorktreeTrustVersion},
@@ -948,15 +950,19 @@ impl Project {
                 result = scan.fuse() => result?,
             };
             ensure!(complete && !operation.cancelled.is_closed(), "{}", stale());
-            let scope = project.update(cx, |project, cx| project.gradle_scope(&request, cx))??;
+            let (scope, owner) = project.update(cx, |project, cx| {
+                let scope = project.gradle_scope(&request, cx)?;
+                let owner = build_snapshot::Owner::capture(project, scope.tree, cx);
+                anyhow::Ok((scope, owner))
+            })??;
             let executor = cx.background_executor().clone();
             let cancelled = operation.cancelled.clone();
-            let result = supervise(
+            let (result, publication) = supervise(
                 worker,
                 async move {
-                    runner::import(scope, Arc::unwrap_or_clone(request), cancelled, executor)
-                        .await
-                        .map(Arc::new)
+                    let model = runner::import(scope, Arc::unwrap_or_clone(request), cancelled, executor).await?;
+                    let publication = owner.and_then(|owner| build_snapshot::optional(cache::stage(&owner, &model)));
+                    Ok((Arc::new(model), publication))
                 },
                 cx,
             )
@@ -985,6 +991,9 @@ impl Project {
                     .gradle
                     .projects
                     .insert(result.root.clone(), result.clone());
+                if let Some(publication) = publication {
+                    publication.commit(project, cx);
+                }
                 cx.notify();
                 Ok(result)
             })?

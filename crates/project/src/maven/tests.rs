@@ -1256,3 +1256,356 @@ async fn reactor_members_use_aggregation_directories_not_build_order(cx: &mut Te
         assert!(store.target_for_pom(&root.join("target/pom.xml")).is_none());
     });
 }
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+#[ignore = "Requires the isolated, offline Spring Guides reactor in a fresh process per phase"]
+async fn maven_real_snapshot(cx: &mut TestAppContext) {
+    reactor_snapshot(cx).await.expect("Maven reopen");
+}
+
+#[cfg(target_os = "macos")]
+async fn reactor_snapshot(cx: &mut TestAppContext) -> anyhow::Result<()> {
+    use anyhow::{Context as _, ensure};
+    cx.executor().allow_parking();
+    let base = PathBuf::from(std::env::var("LUMA_MAVEN_FIXTURE")?);
+    ensure!(
+        base.parent() == Some(Path::new("/private/tmp"))
+            && base
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("luma-t21-reactor-"))
+            && base.canonicalize()? == base
+            && std::env::current_dir()? == base
+            && paths::home_dir() == &base.join("home")
+            && paths::temp_dir().starts_with(&base)
+    );
+    let root = base.join("reactor");
+    let phase = std::env::var("LUMA_SNAPSHOT_PHASE")?;
+    let config = json!({"maven":{
+        "auto_import":false, "offline":true,
+        "settings":base.join("settings.xml"),
+        "global_settings":base.join("global.xml"),
+        "toolchains":base.join("toolchains.xml"),
+        "global_toolchains":base.join("toolchains.xml"),
+        "local_repository":base.join("repository"),
+        "importer_java_home":std::env::var("LUMA_MAVEN_IMPORTER")?,
+        "runner_java_home":std::env::var("LUMA_MAVEN_RUNNER")?
+    }});
+    cx.update(|cx| {
+        let mut settings = SettingsStore::test(cx);
+        settings
+            .set_user_settings(&config.to_string(), cx)
+            .result()
+            .expect("Maven settings");
+        cx.set_global(settings);
+        cx.set_global(build_snapshot::TestCache(paths::temp_dir().clone()));
+        trusted_worktrees::init(Default::default(), cx);
+    });
+    let project = Project::test_with_worktree_trust(
+        fs::RealFs::new(None, cx.executor()),
+        [root.as_path()],
+        cx,
+    )
+    .await;
+    let store = project.update(cx, |project, cx| project.maven(cx));
+    advance(cx);
+    store.read_with(cx, |store, _| {
+        let reactor = store.get(&root).expect("Discovered root");
+        assert_eq!(reactor.status, MavenStatus::Restricted);
+        assert!(reactor.snapshot.is_none() && reactor.model.is_none() && store.running().is_none());
+    });
+    trust(&project, cx);
+    advance(cx);
+    let snapshot = store.read_with(cx, |store, _| {
+        let reactor = store.get(&root).expect("Trusted root");
+        assert_eq!(reactor.status, MavenStatus::Discovered);
+        assert!(store.running().is_none() && store.queue.is_empty() && reactor.build.is_none());
+        assert!(reactor.model.is_none() && reactor.current_model().is_none());
+        assert!(
+            reactor.repository.is_none() && reactor.launcher.is_none() && reactor.version.is_none()
+        );
+        assert!(store.processing_models(reactor.worktree).is_empty() && store.members.is_empty());
+        reactor.snapshot.clone()
+    });
+    match phase.as_str() {
+        "import" => {
+            ensure!(snapshot.is_none());
+            store.update(cx, |store, cx| store.sync(&root, cx));
+            let status = wait_for_job(&store, &root, cx).await;
+            ensure!(
+                status == MavenStatus::Ready,
+                "Maven offline sync: {status:?}"
+            );
+            advance(cx);
+            ensure!(
+                store.read_with(cx, |store, _| store.get(&root).is_some_and(
+                    |reactor| reactor.snapshot.is_none()
+                        && reactor
+                            .current_model()
+                            .is_some_and(|m| m.modules.len() == 3)
+                ))
+            );
+            ensure!(std::fs::read_dir(paths::temp_dir().join("build-models"))?.count() == 1);
+            println!(
+                "Maven imported a three-module Spring reactor and published one local snapshot"
+            );
+        }
+        "resync" => {
+            ensure!(snapshot.is_some());
+            store.update(cx, |store, cx| store.sync(&root, cx));
+            ensure!(wait_for_job(&store, &root, cx).await == MavenStatus::Ready);
+            ensure!(store.read_with(cx, |store, _| {
+                store
+                    .target_for_pom(&root.join("library/pom.xml"))
+                    .is_some_and(|(reactor, module)| {
+                        reactor.directory == root
+                            && !reactor.requires_sync()
+                            && reactor.current_model().is_some()
+                            && module.is_some()
+                    })
+            }));
+            store.update(cx, |store, cx| store.run(&root, None, "validate", cx));
+            ensure!(wait_for_job(&store, &root, cx).await == MavenStatus::Succeeded);
+            println!("Maven explicit resync resolved the child owner and re-enabled validate");
+        }
+        "budget" => {
+            let bytes = snapshot.context("Missing restored model")?.resident;
+            ensure!(bytes > size_of::<build_snapshot::Restored>());
+            let (loaded, empty) = store.update(cx, |store, _| {
+                let loaded = store.available_memory();
+                store.roots.get_mut(&root).expect("Reactor").snapshot = None;
+                (loaded, store.available_memory())
+            });
+            ensure!(empty - loaded == bytes);
+            for (limit, expected) in [(bytes - 1, 0), (bytes, 1)] {
+                let lookup = store
+                    .read_with(cx, |store, cx| store.lookups(cx).pop())
+                    .context("Lookup")?;
+                let (_, retained, left) =
+                    cx.executor().spawn(async move { lookup.read(limit) }).await;
+                ensure!(retained.len() == expected && left == limit - bytes * expected);
+            }
+            println!(
+                "Maven retained structure: {bytes} bytes. No data accepted above workspace budget"
+            );
+        }
+        "reopen" | "revoke" => {
+            let snapshot = snapshot.context("No restored Maven data")?;
+            ensure!(snapshot.root == root && snapshot.snapshot.modules.len() == 3);
+            let application = snapshot
+                .snapshot
+                .modules
+                .iter()
+                .find(|module| module.directory == Path::new("application"))
+                .context("Application module")?;
+            ensure!(application.id == "com.example:multi-module-application-complete:1.0.0");
+            ensure!(application.sources.iter().any(|entry| entry.test
+                && !entry.resource
+                && entry.directory == Path::new("application/src/test/java")));
+            ensure!(
+                application
+                    .dependencies
+                    .iter()
+                    .any(|edge| edge.depth == Some(0)
+                        && edge.requested.contains("spring-boot-starter-web"))
+            );
+            ensure!(
+                application
+                    .dependencies
+                    .iter()
+                    .any(|edge| edge.depth.is_some_and(|level| level >= 2))
+            );
+            store.update(cx, |store, cx| store.run(&root, None, "verify", cx));
+            ensure!(store.read_with(cx, |store, _| {
+                store.running().is_none()
+                    && store.get(&root).is_some_and(|reactor| {
+                        reactor.build.is_none() && reactor.snapshot.is_some()
+                    })
+            }));
+            let (tree, trees) = project.read_with(cx, |p, cx| {
+                (
+                    p.find_project_path(&root, cx)
+                        .expect("Worktree")
+                        .worktree_id,
+                    p.worktree_store(),
+                )
+            });
+            if phase == "reopen" {
+                let pom = project
+                    .read_with(cx, |p, cx| {
+                        p.find_project_path(&root.join("library/pom.xml"), cx)
+                    })
+                    .context("Library POM")?;
+                let buffer = project.update(cx, |p, cx| p.open_buffer(pom, cx)).await?;
+                buffer.update(cx, |buffer, cx| buffer.edit([(0..0, " ")], None, cx));
+            } else {
+                let trusted = cx
+                    .update(|cx| TrustedWorktrees::try_get_global(cx))
+                    .context("Trust service")?;
+                trusted.update(cx, |trusted, cx| {
+                    trusted.restrict(
+                        trees.downgrade(),
+                        [PathTrust::Worktree(tree)].into_iter().collect(),
+                        cx,
+                    )
+                });
+            }
+            advance(cx);
+            ensure!(store.read_with(cx, |store, _| {
+                store.running().is_none()
+                    && store
+                        .get(&root)
+                        .is_some_and(|reactor| reactor.snapshot.is_none())
+            }));
+            println!(
+                "Maven {phase}: read-only structure, source sets and dependencies. No command, compiler or retained data after invalidation"
+            );
+        }
+        "changed" | "corrupt" | "new-child" => {
+            ensure!(snapshot.is_none(), "Restored stale structure");
+            println!("Maven {phase}: no data, no launcher");
+        }
+        _ => anyhow::bail!("Unexpected phase"),
+    }
+    Ok(())
+}
+
+#[gpui::test]
+async fn maven_reopened_projects_keep_the_sync_requirement_after_edits(cx: &mut TestAppContext) {
+    restored_root(cx).await.expect("Reopened Maven reactor");
+}
+
+async fn restored_root(cx: &mut TestAppContext) -> anyhow::Result<()> {
+    use crate::build_snapshot::{BuildSnapshot, Module, Owner, Tool};
+    use anyhow::{Context as _, ensure};
+    cx.executor().allow_parking();
+    let fixture = tempfile::tempdir()?;
+    let base = util::paths::SanitizedPath::new(&fixture.path().canonicalize()?)
+        .as_path()
+        .to_owned();
+    let root = base.join("root");
+    let child = root.join("library");
+    std::fs::create_dir_all(&child)?;
+    let descriptors = [root.join("pom.xml"), child.join("pom.xml")];
+    for pom in &descriptors {
+        std::fs::write(pom, "<project/>")?;
+    }
+    cx.update(|cx| {
+        let mut settings = SettingsStore::test(cx);
+        settings
+            .set_user_settings(
+                r#"{"maven":{"auto_import":false,"offline":true,"require_wrapper":true}}"#,
+                cx,
+            )
+            .result()
+            .expect("Local user settings");
+        cx.set_global(settings);
+        cx.set_global(build_snapshot::TestCache(base.join("local")));
+        trusted_worktrees::init(Default::default(), cx);
+    });
+    let project = Project::test_with_worktree_trust(
+        fs::RealFs::new(None, cx.executor()),
+        [root.as_path()],
+        cx,
+    )
+    .await;
+    trust(&project, cx);
+    let owner = project
+        .read_with(cx, |project, cx| {
+            Owner::capture(
+                project,
+                project.find_project_path(&root, cx)?.worktree_id,
+                cx,
+            )
+        })
+        .context("Trusted folder")?;
+    let module = |name: &str, directory: &str| Module {
+        name: name.to_owned(),
+        id: format!("org.example:{name}:1"),
+        build: "Maven".into(),
+        directory: directory.into(),
+        sources: Vec::new(),
+        dependencies: Vec::new(),
+    };
+    let publication = owner
+        .store(Tool::Maven, &root)?
+        .inputs(descriptors)?
+        .stage(BuildSnapshot::new(vec![
+            module("sample", ""),
+            module("library", "library"),
+        ]))?;
+    project.read_with(cx, |project, cx| publication.commit(project, cx));
+    advance(cx);
+    let store = project.update(cx, |project, cx| project.maven(cx));
+    advance(cx);
+    ensure!(store.read_with(cx, |store, _| {
+        store
+            .get(&root)
+            .is_some_and(|reactor| reactor.snapshot.is_some())
+    }));
+    let blocked = |directory: &Path, generated: bool, cx: &mut TestAppContext| {
+        store.update(cx, |store, cx| {
+            if generated {
+                store.run_action(directory, None, MavenAction::GenerateSources, cx);
+            } else {
+                store.run(directory, None, "verify", cx);
+            }
+            let blocked = store.job.is_none();
+            if !blocked {
+                store.abort()
+            }
+            blocked
+        })
+    };
+    let child_blocked = blocked(&child, true, cx);
+    advance(cx);
+    let path = project
+        .read_with(cx, |p, cx| p.find_project_path(&child.join("pom.xml"), cx))
+        .context("Child")?;
+    let buffer = project.update(cx, |p, cx| p.open_buffer(path, cx)).await?;
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, " ")], None, cx));
+    advance(cx);
+    ensure!(store.read_with(cx, |store, _| {
+        store
+            .get(&root)
+            .is_some_and(|reactor| reactor.snapshot.is_none())
+    }));
+    let root_blocked = blocked(&root, false, cx);
+    advance(cx);
+    ensure!(
+        child_blocked && root_blocked,
+        "Child action blocked: {child_blocked}, root goal blocked after edit: {root_blocked}"
+    );
+    let descriptor = root.join("pom.xml");
+    std::fs::write(&descriptor, "<project>updated</project>")?;
+    let mut refresh = project
+        .read_with(cx, |p, cx| {
+            let file = p.find_project_path(&descriptor, cx)?;
+            Some(
+                p.worktree_for_id(file.worktree_id, cx)?
+                    .read(cx)
+                    .as_local()?
+                    .refresh_entries_for_paths(vec![file.path]),
+            )
+        })
+        .context("Maven file listener")?;
+    refresh.next().await;
+    advance(cx);
+    ensure!(store.read_with(cx, |store, _| {
+        store
+            .get(&root)
+            .is_some_and(|root| root.stale && root.requires_sync())
+    }));
+    ensure!(
+        blocked(&root, true, cx) && blocked(&child, false, cx),
+        "External edit enabled a command"
+    );
+    store.update(cx, |store, cx| store.sync(&root, cx));
+    ensure!(matches!(
+        wait_for_job(&store, &root, cx).await,
+        MavenStatus::Failed(_)
+    ));
+    ensure!(blocked(&root, false, cx), "Failed sync enabled goals");
+    Ok(())
+}

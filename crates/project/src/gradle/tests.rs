@@ -985,6 +985,74 @@ async fn composite_project(cx: &mut TestAppContext) -> Result<()> {
     let settings = json!({"maven":{"auto_import":false,"offline":true},"gradle_installations":{(key):installation},
         "jdk":{"projects":{(key):{"gradle":java,"sdk":java}}}});
     let (project, _) = local_project(&root, settings, cx).await;
+    ensure!(paths::temp_dir().starts_with(&base));
+    cx.update(|cx| cx.set_global(build_snapshot::TestCache(paths::temp_dir().clone())));
+    if let Ok(phase) = std::env::var("LUMA_SNAPSHOT_PHASE") {
+        let restored = project
+            .update(cx, |project, cx| project.gradle_snapshots(root.clone(), cx))
+            .await;
+        ensure!(
+            project.read_with(cx, |p, cx| p.current_gradle_projects(cx).is_empty()
+                && p.gradle.running.is_empty())
+        );
+        match phase.as_str() {
+            "reopen" => {
+                let [data] = restored.as_slice() else {
+                    anyhow::bail!("Missing or ambiguous Gradle snapshot")
+                };
+                let child = root.join("tools/alpha/settings.gradle");
+                let from_child = project
+                    .update(cx, |p, cx| p.gradle_snapshots(child, cx))
+                    .await;
+                ensure!(matches!(from_child.as_slice(), [owner] if owner.build.root == root));
+                ensure!(data.build.root == root && data.build.snapshot.modules.len() == 9);
+                let engine = data
+                    .build
+                    .snapshot
+                    .modules
+                    .iter()
+                    .find(|item| item.id == ":north:engine:core")
+                    .context("Missing engine")?;
+                ensure!(
+                    engine.directory == Path::new("tools/alpha/sdk/core")
+                        && engine.build == ":north:engine"
+                        && engine.sources.iter().any(
+                            |source| source.test && source.directory.ends_with("src/test/java")
+                        )
+                );
+                let app = data
+                    .build
+                    .snapshot
+                    .modules
+                    .iter()
+                    .find(|item| item.id == ":app")
+                    .context("Application")?;
+                ensure!(app.dependencies.iter().any(|edge| edge.depth.is_none()
+                    && edge.selected.as_deref() == Some(":north:engine:core")));
+                let file = project
+                    .read_with(cx, |p, cx| {
+                        p.find_project_path(&root.join("tools/alpha/settings.gradle"), cx)
+                    })
+                    .context("Settings")?;
+                let buffer = project.update(cx, |p, cx| p.open_buffer(file, cx)).await?;
+                buffer.update(cx, |buffer, cx| {
+                    buffer.edit([(0..0, "// unsaved edit\n")], None, cx)
+                });
+                ensure!(
+                    project
+                        .update(cx, |p, cx| p.gradle_snapshots(root.clone(), cx))
+                        .await
+                        .is_empty()
+                );
+            }
+            "changed" | "added" | "corrupt" => ensure!(restored.is_empty(), "Stale Gradle data"),
+            _ => anyhow::bail!("Unexpected phase"),
+        }
+        println!(
+            "Gradle {phase}: no launcher, no live model; build identity and control checks passed"
+        );
+        return Ok(());
+    }
     let request = project
         .update(cx, |project, cx| {
             project.prepare_gradle_import(root.clone(), cx)
@@ -1311,6 +1379,37 @@ async fn sibling_composite_project(cx: &mut TestAppContext) -> Result<()> {
         "jdk":{"projects":{(root.to_str().context("root")?):{"gradle":java}}}
     });
     let (project, tree) = local_project(&root, config, cx).await;
+    ensure!(paths::temp_dir().starts_with(&base));
+    cx.update(|cx| cx.set_global(build_snapshot::TestCache(paths::temp_dir().clone())));
+    if let Ok(phase) = std::env::var("LUMA_SNAPSHOT_PHASE") {
+        let owners = project
+            .update(cx, |p, cx| p.gradle_snapshots(file.clone(), cx))
+            .await;
+        let expected = match phase.as_str() {
+            "both" => vec![app.clone(), peer.clone()],
+            "single" => vec![peer.clone()],
+            "none" => Vec::new(),
+            _ => anyhow::bail!("Unexpected phase"),
+        };
+        ensure!(
+            project.read_with(cx, |p, cx| p.current_gradle_projects(cx).is_empty()
+                && p.gradle.running.is_empty())
+        );
+        ensure!(
+            owners
+                .iter()
+                .map(|data| data.build.root.clone())
+                .collect::<Vec<_>>()
+                == expected,
+            "Wrong restored owners: {}",
+            owners.len()
+        );
+        println!(
+            "Read-only sibling {phase}: found {} matching composites and no launcher",
+            owners.len()
+        );
+        return Ok(());
+    }
     let import = async |directory: &Path, cx: &mut TestAppContext| -> Result<Arc<GradleProject>> {
         let request = project
             .update(cx, |p, cx| {
@@ -1356,6 +1455,40 @@ async fn sibling_composite_project(cx: &mut TestAppContext) -> Result<()> {
     let second = import(&peer, cx).await.context("Import second owner")?;
     let unambiguous = project.read_with(cx, |p, _| p.gradle_project_for_path(&file).is_none());
     println!("Ambiguous shared child not guessed: {unambiguous}");
+    cx.run_until_parked();
+    let owners = |cx: &mut TestAppContext| {
+        project.update(cx, |p, cx| p.gradle_navigation_roots(file.clone(), cx))
+    };
+    let active = owners(cx).await;
+    ensure!(
+        matches!(active.as_slice(), [GradleStructure::Live(a), GradleStructure::Live(b)]
+        if Arc::ptr_eq(a, &restored) && Arc::ptr_eq(b, &second))
+    );
+    project
+        .update(cx, |p, _| p.gradle.projects.remove(&peer))
+        .context("Second owner")?;
+    let mixed = owners(cx).await;
+    ensure!(
+        matches!(mixed.as_slice(), [GradleStructure::Live(a), GradleStructure::Saved(b)]
+        if Arc::ptr_eq(a, &restored) && b.build.root == peer),
+        "Shared live and saved owner"
+    );
+    project
+        .update(cx, |p, _| p.gradle.projects.remove(&app))
+        .context("First owner")?;
+    let saved = owners(cx).await;
+    ensure!(
+        matches!(saved.as_slice(), [GradleStructure::Saved(a), GradleStructure::Saved(b)]
+        if a.build.root == app && b.build.root == peer),
+        "An outer build hid a saved owner"
+    );
+    project.update(cx, |p, _| {
+        p.gradle.projects.insert(app.clone(), restored.clone());
+        p.gradle.projects.insert(peer.clone(), second.clone());
+    });
+    println!(
+        "Matched both live roots, then a live and saved pair, then two saved owners over a live outer build"
+    );
     let (operation, _worker) = project.update(cx, |p, _| p.gradle.begin(tree, &app))?;
     project.update(cx, |p, _| p.gradle.restrict_nested(&lib));
     let revoked = operation.cancelled.is_closed()
