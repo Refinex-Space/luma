@@ -780,6 +780,12 @@ workspace with several builds, focus a file inside the one you want to
 inspect. Run `gradle::ShowGradleProjects` from **Find Action**, or
 choose **Gradle Projects** from a build script's context menu.
 
+When you reopen a trusted workspace, **Last sync · Read only** lets you
+search modules, source sets and dependencies without starting Gradle.
+If several composites include the same build, choose its owner by the
+full root path. Follow a project dependency to filter the list to that
+module. Choose **Refresh Gradle project** to load tasks and tests.
+
 Check the build root and executable before approving the import. Gradle
 evaluates the project's configuration, including plugins and build logic.
 Luma requests an offline model without requesting compilation. The Wrapper
@@ -869,6 +875,16 @@ To restore the single toolbar, turn off **Layout → Side Toolbars**.
 Select the top-level project and click
 **Import Maven project**. Importing can execute the project's Wrapper,
 extensions, and Maven plugins. Only import projects you trust.
+
+On reopening, **Last sync · Read only** shows the modules, source and
+resource roots, and dependency tree from the last sync. Choose
+**Sync Maven projects** to run goals or inspect the effective POM.
+If you enabled automatic import, Maven still follows that setting.
+
+Luma keeps this structure in the local application cache for trusted,
+unshared workspaces. It skips snapshots older than 30 days or with changed
+build inputs. The snapshot cannot supply a launcher, a JDK or task
+permissions. If you change an external setting or repository, sync again.
 
 Luma discovers candidate POMs in the worktree. After import, a reactor
 groups modules by aggregation. Expand a project or module to see
