@@ -3974,6 +3974,7 @@ Services	服务
 Session Token (Optional)	会话令牌（可选）
 Set Bookmark	设置书签
 Set Breakpoint	设置断点
+Set Temporary Line Breakpoint	设置临时行断点
 Set Condition	设置条件
 Set Condition Breakpoint	设置条件断点
 Set Data Breakpoint	设置数据断点
@@ -4665,6 +4666,7 @@ Toggle All Docks	切换所有停靠栏
 Toggle Bottom Dock	切换底部停靠栏
 Toggle Branch Picker	切换分支选择器
 Toggle Breakpoint	切换断点
+Toggle Temporary Line Breakpoint	切换临时行断点
 Toggle Case	切换大小写
 Toggle Chromium DevTools	切换 Chromium 开发者工具
 Toggle Code Actions	切换代码操作
@@ -4805,6 +4807,11 @@ Unsandboxed execution is allowed for the rest of this thread.	本次会话余下
 Unsaved changes	未保存的更改
 Unset Breakpoint	移除断点
 Unset breakpoint	移除断点
+Remove Temporary Line Breakpoint	移除临时行断点
+Temporary line breakpoint	临时行断点
+Remove after hit	命中后移除
+Alt-click to set a temporary breakpoint	按住 Alt 点击以设置临时断点
+Option-click to set a temporary breakpoint	按住 Option 点击以设置临时断点
 Unshare Project	停止共享项目
 Unstage	取消暂存
 Unstage All	全部取消暂存

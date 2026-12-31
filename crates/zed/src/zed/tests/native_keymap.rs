@@ -55,6 +55,48 @@ fn commands(keymap: &gpui::Keymap, key: &str, context: &str, cx: &App) -> Vec<St
 const FULL_EDITOR: &str = "Workspace > Pane > Editor mode=full";
 
 #[gpui::test]
+fn native_keymap_temporary_breakpoint_is_not_run_to_cursor(cx: &mut TestAppContext) {
+    let _app = init_keymap_test(cx);
+    cx.update(|cx| {
+        for platform in ["macos", "windows", "linux"] {
+            let keymap = platform_keymap(platform, cx);
+            let modifier = if platform == "macos" { "cmd" } else { "ctrl" };
+            let action = "editor::ToggleTemporaryBreakpoint";
+            let key = format!("{modifier}-alt-shift-f8");
+            for context in [
+                FULL_EDITOR,
+                "Workspace > Pane > Editor mode=full extension=java",
+            ] {
+                assert_eq!(
+                    commands(&keymap, &key, context, cx)
+                        .first()
+                        .map(String::as_str),
+                    Some(action),
+                    "{platform} {context} {key}"
+                );
+                assert_eq!(
+                    commands(&keymap, &format!("{modifier}-f8"), context, cx)
+                        .first()
+                        .map(String::as_str),
+                    Some("editor::ToggleBreakpoint")
+                );
+            }
+            for context in [
+                "Workspace > Picker > Editor mode=single_line",
+                "Workspace > Pane > Editor mode=auto_height",
+                "Workspace > Terminal",
+            ] {
+                assert!(
+                    !commands(&keymap, &key, context, cx)
+                        .iter()
+                        .any(|candidate| candidate == action),
+                    "{platform} {context}"
+                );
+            }
+        }
+    })
+}
+#[gpui::test]
 fn native_keymap_move_statement_preserves_line_and_excerpt_shortcuts(cx: &mut TestAppContext) {
     let _app = init_keymap_test(cx);
     cx.update(|cx| {
@@ -880,6 +922,12 @@ fn assert_native_menu_bindings(cx: &mut App) {
             ),
             ("Run", "Stop", "cmd-f2", "ctrl-f2"),
             ("Run", "View Breakpoints", "cmd-shift-f8", "ctrl-shift-f8"),
+            (
+                "Run",
+                "Toggle Temporary Line Breakpoint",
+                "cmd-alt-shift-f8",
+                "ctrl-alt-shift-f8",
+            ),
             ("View", "Run", "cmd-4", "alt-4"),
             ("View", "Problems", "cmd-6", "alt-6"),
             ("View", "Terminal", "alt-f12", "alt-f12"),

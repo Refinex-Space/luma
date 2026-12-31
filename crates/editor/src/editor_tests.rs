@@ -40058,6 +40058,7 @@ fn test_gutter_button_tooltip_updates_intent_with_secondary_modifier(cx: &mut Te
     let tooltip = GutterButtonTooltip {
         primary: GutterButtonIntent::SetBreakpoint,
         secondary: GutterButtonIntent::SetBookmark,
+        temporary: true,
         focus_handle,
         on_render: None,
     };
@@ -40066,6 +40067,14 @@ fn test_gutter_button_tooltip_updates_intent_with_secondary_modifier(cx: &mut Te
     assert_eq!(primary_intent, GutterButtonIntent::SetBreakpoint);
     assert!(primary_intent.action().as_any().is::<ToggleBreakpoint>());
 
+    let option = Modifiers {
+        alt: true,
+        ..Modifiers::none()
+    };
+    let once = cx.read(|cx| tooltip.active_intent(option, cx));
+    assert_eq!(once, GutterButtonIntent::SetTemporaryBreakpoint);
+    assert!(once.action().as_any().is::<ToggleTemporaryBreakpoint>());
+    assert_eq!(once.icon(), ui::IconName::DebugTemporaryBreakpoint);
     let secondary_intent = cx.read(|cx| tooltip.active_intent(Modifiers::secondary_key(cx), cx));
     assert_eq!(secondary_intent, GutterButtonIntent::SetBookmark);
     assert!(secondary_intent.action().as_any().is::<ToggleBookmark>());
@@ -40083,6 +40092,7 @@ fn test_gutter_button_tooltip_updates_intent_with_secondary_modifier(cx: &mut Te
     let single_feature_tooltip = GutterButtonTooltip {
         primary: GutterButtonIntent::SetBreakpoint,
         secondary: GutterButtonIntent::SetBreakpoint,
+        temporary: false,
         focus_handle: tooltip.focus_handle,
         on_render: None,
     };
@@ -40100,6 +40110,7 @@ fn test_gutter_button_tooltip_renders_modifier_transitions(cx: &mut TestAppConte
         move |_window, cx| GutterButtonTooltip {
             primary: GutterButtonIntent::SetBreakpoint,
             secondary: GutterButtonIntent::SetBookmark,
+            temporary: true,
             focus_handle: cx.focus_handle(),
             on_render: Some(renders),
         }
@@ -40114,6 +40125,14 @@ fn test_gutter_button_tooltip_renders_modifier_transitions(cx: &mut TestAppConte
     };
 
     assert_render("Set Breakpoint");
+
+    cx.simulate_modifiers_change(Modifiers {
+        alt: true,
+        ..Modifiers::none()
+    });
+    tooltip.update_in(cx, |_, _, cx| cx.notify());
+    cx.run_until_parked();
+    assert_render("Set Temporary Line Breakpoint");
 
     cx.simulate_modifiers_change(cx.read(Modifiers::secondary_key));
     tooltip.update_in(cx, |_, _window, cx| cx.notify());
@@ -40318,6 +40337,100 @@ fn hover_over_gutter_row_zero(cx: &mut EditorTestContext) {
 
     let hover_position = gutter_bounds.center();
     cx.simulate_mouse_move(hover_position, None, Modifiers::none());
+}
+
+#[gpui::test]
+async fn test_temporary_breakpoint_action_preserves_regular_breakpoints_and_text(
+    cx: &mut TestAppContext,
+) {
+    let mut cx = build_gutter_hover_test_editor(true, cx).await;
+    let state = |cx: &mut EditorTestContext| {
+        cx.update_editor(|editor, _, cx| {
+            assert_eq!(editor.text(cx), "fn main() {}\n");
+            let store = editor.breakpoint_store().expect("project");
+            assert!(store.read(cx).active_position().is_none());
+            store
+                .read(cx)
+                .all_source_breakpoints(cx)
+                .into_values()
+                .flatten()
+                .map(|point| (point.row, point.state))
+                .collect::<Vec<_>>()
+        })
+    };
+    cx.dispatch_action(actions::ToggleTemporaryBreakpoint);
+    assert_eq!(
+        state(&mut cx),
+        [(0, BreakpointState::Temporary { enabled: true })]
+    );
+    cx.dispatch_action(actions::DisableBreakpoint);
+    assert_eq!(
+        state(&mut cx),
+        [(0, BreakpointState::Temporary { enabled: false })]
+    );
+    cx.dispatch_action(actions::ToggleTemporaryBreakpoint);
+    assert!(state(&mut cx).is_empty());
+    cx.dispatch_action(actions::ToggleBreakpoint);
+    cx.dispatch_action(actions::ToggleTemporaryBreakpoint);
+    assert_eq!(state(&mut cx), [(0, BreakpointState::Enabled)]);
+}
+
+#[gpui::test]
+async fn test_temporary_breakpoint_alt_click_and_icon_agree(cx: &mut TestAppContext) {
+    let mut cx = build_gutter_hover_test_editor(true, cx).await;
+    hover_over_gutter_row_zero(&mut cx);
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::none()
+    };
+    cx.simulate_modifiers_change(alt);
+    cx.run_until_parked();
+    let button = cx
+        .debug_bounds("ICON-DebugTemporaryBreakpoint")
+        .expect("option hover clock icon")
+        .center();
+    cx.simulate_click(button, alt);
+    cx.run_until_parked();
+    let states = |cx: &mut EditorTestContext| {
+        cx.update_editor(|editor, _, cx| {
+            editor
+                .breakpoint_store()
+                .expect("project")
+                .read(cx)
+                .all_source_breakpoints(cx)
+                .into_values()
+                .flatten()
+                .map(|point| point.state)
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(
+        states(&mut cx),
+        [BreakpointState::Temporary { enabled: true }]
+    );
+    cx.simulate_click(button, alt);
+    cx.run_until_parked();
+    assert!(states(&mut cx).is_empty());
+}
+
+#[gpui::test]
+async fn test_temporary_breakpoint_action_is_unavailable_for_untitled_buffers(
+    cx: &mut TestAppContext,
+) {
+    let mut cx = build_gutter_hover_test_editor(false, cx).await;
+    cx.update_editor(|editor, window, cx| {
+        assert!(!editor.can_toggle_temporary_breakpoint(cx));
+        editor.toggle_temporary_breakpoint(&ToggleTemporaryBreakpoint, window, cx);
+        assert!(
+            editor
+                .breakpoint_store()
+                .expect("project")
+                .read(cx)
+                .is_empty()
+        );
+    });
 }
 
 #[gpui::test]

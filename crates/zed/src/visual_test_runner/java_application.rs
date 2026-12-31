@@ -690,6 +690,8 @@ pub(super) fn preview(
         scene.hierarchy(root, cx)
     } else if spec["junit"] == true {
         scene.junit(root, cx)
+    } else if spec["breakpoints"] == true {
+        scene.breakpoint_journey(root, cx)
     } else if spec["journey"] == true {
         scene.debug_journey(root, cx)
     } else if let Some(mode) = services {

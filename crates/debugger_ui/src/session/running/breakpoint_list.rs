@@ -191,12 +191,22 @@ impl BreakpointList {
         })
     }
 
+    fn temporary_selected(&self) -> bool {
+        self.selected_ix.and_then(|index|self.breakpoints.get(index)).is_some_and(|entry| {
+            matches!(&entry.kind,BreakpointEntryKind::LineBreakpoint(line) if line.breakpoint.state.is_temporary())
+        })
+    }
+
     fn set_active_breakpoint_property(
         &mut self,
         prop: ActiveBreakpointStripMode,
         window: &mut Window,
         cx: &mut App,
     ) {
+        if matches!(prop, ActiveBreakpointStripMode::Log) && self.temporary_selected() {
+            self.strip_mode = None;
+            return;
+        }
         self.strip_mode = Some(prop);
         let placeholder = match prop {
             ActiveBreakpointStripMode::Log => ui::t("Set Log Message"),
@@ -460,6 +470,7 @@ impl BreakpointList {
     ) {
         let next_mode = match self.strip_mode {
             Some(ActiveBreakpointStripMode::Log) => None,
+            Some(ActiveBreakpointStripMode::Condition) if self.temporary_selected() => None,
             Some(ActiveBreakpointStripMode::Condition) => Some(ActiveBreakpointStripMode::Log),
             Some(ActiveBreakpointStripMode::HitCondition) => {
                 Some(ActiveBreakpointStripMode::Condition)
@@ -486,6 +497,7 @@ impl BreakpointList {
                 Some(ActiveBreakpointStripMode::HitCondition)
             }
             Some(ActiveBreakpointStripMode::HitCondition) => None,
+            None if self.temporary_selected() => Some(ActiveBreakpointStripMode::Condition),
             None => Some(ActiveBreakpointStripMode::Log),
         };
         if let Some(mode) = next_mode {
@@ -874,6 +886,92 @@ struct LineBreakpoint {
 }
 
 impl LineBreakpoint {
+    fn location(&self) -> impl IntoElement + use<> {
+        let name = self.name.clone();
+        let line = format!(":{}", self.line);
+        let directory = self.dir.clone();
+        let temporary = self.breakpoint.state.is_temporary();
+        let location = SharedString::from(format!(
+            "{}:{number}",
+            self.breakpoint.path.display(),
+            number = self.line
+        ));
+        let description = if temporary {
+            format!(
+                "{} · {}\n{}",
+                ui::t("Temporary line breakpoint"),
+                ui::t("Remove after hit"),
+                location
+            )
+        } else {
+            location.to_string()
+        };
+        div()
+            .id("breakpoint-location")
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .h(rems_from_px(26_f32))
+            .aria_label(description.clone())
+            .tooltip(Tooltip::text(description))
+            .child(gpui::container_query(move |size, window, _| {
+                // Keep the line number outside the ellipsized filename. It
+                // distinguishes adjacent stops even in a narrow debug dock.
+                let show_hint = temporary && size.width >= rems(15.) * window.rem_size();
+                let show_directory =
+                    size.width >= rems(if temporary { 27. } else { 20. }) * window.rem_size();
+                h_flex()
+                    .size_full()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .flex_shrink(1.)
+                            .child(
+                                div().min_w_0().flex_shrink(1.).overflow_hidden().child(
+                                    Label::new(name)
+                                        .size(LabelSize::Small)
+                                        .line_height_style(ui::LineHeightStyle::UiLabel)
+                                        .truncate_middle(),
+                                ),
+                            )
+                            .child(
+                                div().flex_none().child(
+                                    Label::new(line)
+                                        .size(LabelSize::Small)
+                                        .line_height_style(ui::LineHeightStyle::UiLabel),
+                                ),
+                            ),
+                    )
+                    .when(show_hint, |row| {
+                        row.child(
+                            div().flex_none().child(
+                                Label::new(ui::t("Remove after hit"))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .line_height_style(ui::LineHeightStyle::UiLabel),
+                            ),
+                        )
+                    })
+                    .when_some(directory.filter(|_| show_directory), |row, dir| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .max_w(relative(0.36))
+                                .overflow_hidden()
+                                .child(
+                                    Label::new(dir)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .line_height_style(ui::LineHeightStyle::UiLabel)
+                                        .truncate_middle(),
+                                ),
+                        )
+                    })
+            }))
+    }
+
     fn render(
         &mut self,
         props: SupportedBreakpointProperties,
@@ -883,10 +981,16 @@ impl LineBreakpoint {
         focus_handle: FocusHandle,
         weak: WeakEntity<BreakpointList>,
     ) -> ListItem {
-        let icon_name = if self.breakpoint.state.is_enabled() {
-            IconName::DebugBreakpoint
-        } else {
-            IconName::DebugDisabledBreakpoint
+        let temporary = self.breakpoint.state.is_temporary();
+        let mut props = props;
+        if temporary {
+            props.remove(SupportedBreakpointProperties::LOG);
+        }
+        let icon_name = match (temporary, self.breakpoint.state.is_enabled()) {
+            (true, true) => IconName::DebugTemporaryBreakpoint,
+            (true, false) => IconName::DebugDisabledTemporaryBreakpoint,
+            (false, true) => IconName::DebugBreakpoint,
+            (false, false) => IconName::DebugDisabledBreakpoint,
         };
         let path = self.breakpoint.path.clone();
         let row = self.breakpoint.row;
@@ -897,10 +1001,23 @@ impl LineBreakpoint {
                 "breakpoint-ui-toggle-{:?}/{}:{}",
                 self.dir, self.name, self.line
             )))
+            .role(Role::Button)
+            .aria_label(if is_enabled {
+                ui::t("Disable Breakpoint")
+            } else {
+                ui::t("Enable Breakpoint")
+            })
+            .when(temporary, |this| {
+                this.aria_description(ui::t("Remove after hit"))
+            })
             .child(
                 Icon::new(icon_name)
                     .color(Color::Debugger)
-                    .size(IconSize::XSmall),
+                    .size(if temporary {
+                        IconSize::Small
+                    } else {
+                        IconSize::XSmall
+                    }),
             )
             .tooltip({
                 let focus_handle = focus_handle.clone();
@@ -973,28 +1090,7 @@ impl LineBreakpoint {
                         .ok();
                     }
                 })
-                .child(
-                    h_flex()
-                        .id("label-container")
-                        .gap_0p5()
-                        .child(
-                            Label::new(format!("{}:{}", self.name, self.line))
-                                .size(LabelSize::Small)
-                                .line_height_style(ui::LineHeightStyle::UiLabel),
-                        )
-                        .children(self.dir.as_ref().map(|dir| {
-                            Label::new(dir)
-                                .color(Color::Muted)
-                                .size(LabelSize::Small)
-                                .line_height_style(ui::LineHeightStyle::UiLabel)
-                                .truncate()
-                        }))
-                        .when_some(self.dir.as_ref(), |this, parent_dir| {
-                            this.tooltip(Tooltip::text(format!(
-                                "Worktree parent path: {parent_dir}"
-                            )))
-                        }),
-                )
+                .child(self.location())
                 .child(BreakpointOptionsStrip {
                     props,
                     breakpoint: BreakpointEntry {
@@ -1438,6 +1534,7 @@ impl BreakpointOptionsStrip {
 impl RenderOnce for BreakpointOptionsStrip {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = self.breakpoint.id();
+        let temporary = matches!(&self.breakpoint.kind,BreakpointEntryKind::LineBreakpoint(line) if line.breakpoint.state.is_temporary());
         let supports_logs = self.props.contains(SupportedBreakpointProperties::LOG);
         let supports_condition = self
             .props
@@ -1466,7 +1563,7 @@ impl RenderOnce for BreakpointOptionsStrip {
         h_flex()
             .gap_px()
             .justify_end()
-            .when(has_logs || self.is_selected, |this| {
+            .when(!temporary && (has_logs || self.is_selected), |this| {
                 this.child(
                     div()
                     .map(self.add_focus_styles(

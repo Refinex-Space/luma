@@ -1737,13 +1737,31 @@ pub struct RewrapOptions {
 enum GutterButtonIntent {
     SetBookmark,
     SetBreakpoint,
+    SetTemporaryBreakpoint,
 }
 
 impl GutterButtonIntent {
+    fn resolve(
+        primary: Self,
+        secondary: Self,
+        temporary: bool,
+        modifiers: Modifiers,
+        cx: &App,
+    ) -> Self {
+        if modifiers.secondary(cx) {
+            secondary
+        } else if temporary && modifiers.alt && primary == Self::SetBreakpoint {
+            Self::SetTemporaryBreakpoint
+        } else {
+            primary
+        }
+    }
+
     fn as_str(&self) -> &'static str {
         match self {
             Self::SetBookmark => ui::t("Set Bookmark"),
             Self::SetBreakpoint => ui::t("Set Breakpoint"),
+            Self::SetTemporaryBreakpoint => ui::t("Set Temporary Line Breakpoint"),
         }
     }
 
@@ -1751,6 +1769,7 @@ impl GutterButtonIntent {
         match self {
             Self::SetBookmark => ui::IconName::Bookmark,
             Self::SetBreakpoint => ui::IconName::DebugBreakpoint,
+            Self::SetTemporaryBreakpoint => ui::IconName::DebugTemporaryBreakpoint,
         }
     }
 
@@ -1758,6 +1777,7 @@ impl GutterButtonIntent {
         match self {
             Self::SetBookmark => Color::Info,
             Self::SetBreakpoint => Color::Hint,
+            Self::SetTemporaryBreakpoint => Color::Debugger,
         }
     }
 
@@ -1765,6 +1785,7 @@ impl GutterButtonIntent {
         match self {
             Self::SetBookmark => &ToggleBookmark,
             Self::SetBreakpoint => &ToggleBreakpoint,
+            Self::SetTemporaryBreakpoint => &ToggleTemporaryBreakpoint,
         }
     }
 }
@@ -1772,6 +1793,7 @@ impl GutterButtonIntent {
 struct GutterButtonTooltip {
     primary: GutterButtonIntent,
     secondary: GutterButtonIntent,
+    temporary: bool,
     focus_handle: FocusHandle,
     #[cfg(test)]
     on_render: Option<Rc<RefCell<Vec<(String, String)>>>>,
@@ -1779,18 +1801,24 @@ struct GutterButtonTooltip {
 
 impl GutterButtonTooltip {
     fn active_intent(&self, modifiers: Modifiers, cx: &App) -> GutterButtonIntent {
-        if modifiers.secondary(cx) {
-            self.secondary
-        } else {
-            self.primary
-        }
+        GutterButtonIntent::resolve(self.primary, self.secondary, self.temporary, modifiers, cx)
     }
 
     fn meta_text(&self, cx: &App) -> String {
         let right_click_hint = ui::t("right-click for more options");
 
+        let actions = if self.temporary {
+            let hint = if cx.platform_info().is_mac() {
+                ui::t("Option-click to set a temporary breakpoint")
+            } else {
+                ui::t("Alt-click to set a temporary breakpoint")
+            };
+            format!("{hint}\n{right_click_hint}")
+        } else {
+            right_click_hint.to_owned()
+        };
         if self.primary == self.secondary {
-            return right_click_hint.to_string();
+            return actions;
         }
         let modifier_as_text = gpui::Keystroke {
             modifiers: Modifiers::secondary_key(cx),
@@ -1798,16 +1826,18 @@ impl GutterButtonTooltip {
         };
         let secondary = match self.secondary {
             GutterButtonIntent::SetBookmark => ui::t("bookmark"),
-            GutterButtonIntent::SetBreakpoint => ui::t("breakpoint"),
+            GutterButtonIntent::SetBreakpoint | GutterButtonIntent::SetTemporaryBreakpoint => {
+                ui::t("breakpoint")
+            }
         };
         if ui::is_chinese() {
             format!(
-                "按住 {} 点击以添加{secondary}\n{right_click_hint}",
+                "按住 {} 点击以添加{secondary}\n{actions}",
                 modifier_as_text.display(cx.platform_info().os)
             )
         } else {
             format!(
-                "{}-click to add a {secondary}\n{right_click_hint}",
+                "{}-click to add a {secondary}\n{actions}",
                 modifier_as_text.display(cx.platform_info().os)
             )
         }
@@ -4639,6 +4669,10 @@ impl Editor {
             .breakpoint_at_row(row, &snapshot, cx)
             .map(|(anchor, bp)| (anchor, Arc::from(bp)));
 
+        let is_temporary = breakpoint
+            .as_ref()
+            .is_some_and(|(_, bp)| bp.state.is_temporary());
+        let offer_temporary = breakpoint.is_none() && self.can_toggle_temporary_breakpoint(cx);
         let log_breakpoint_msg = if breakpoint.as_ref().is_some_and(|bp| bp.1.message.is_some()) {
             ui::t("Edit Log Breakpoint")
         } else {
@@ -4663,7 +4697,9 @@ impl Editor {
             ui::t("Set Hit Condition Breakpoint")
         };
 
-        let set_breakpoint_msg = if breakpoint.as_ref().is_some() {
+        let set_breakpoint_msg = if is_temporary {
+            ui::t("Remove Temporary Line Breakpoint")
+        } else if breakpoint.as_ref().is_some() {
             ui::t("Unset Breakpoint")
         } else {
             ui::t("Set Breakpoint")
@@ -4777,7 +4813,11 @@ impl Editor {
                 })
                 .entry(
                     set_breakpoint_msg,
-                    Some(crate::actions::ToggleBreakpoint.boxed_clone()),
+                    Some(if is_temporary {
+                        ToggleTemporaryBreakpoint.boxed_clone()
+                    } else {
+                        ToggleBreakpoint.boxed_clone()
+                    }),
                     {
                         let weak_editor = weak_editor.clone();
                         let breakpoint = breakpoint.clone();
@@ -4795,27 +4835,50 @@ impl Editor {
                         }
                     },
                 )
-                .entry(
-                    log_breakpoint_msg,
-                    Some(crate::actions::EditLogBreakpoint.boxed_clone()),
-                    {
-                        let breakpoint = breakpoint.clone();
-                        let weak_editor = weak_editor.clone();
-                        move |window, cx| {
-                            weak_editor
-                                .update(cx, |this, cx| {
-                                    this.add_edit_breakpoint_block(
-                                        anchor,
-                                        breakpoint.as_ref(),
-                                        BreakpointPromptEditAction::Log,
-                                        window,
-                                        cx,
-                                    );
+                .when(offer_temporary, |menu| {
+                    let editor = weak_editor.clone();
+                    menu.entry(
+                        ui::t("Set Temporary Line Breakpoint"),
+                        Some(ToggleTemporaryBreakpoint.boxed_clone()),
+                        move |_, cx| {
+                            editor
+                                .update(cx, |editor, cx| {
+                                    if editor.can_toggle_temporary_breakpoint(cx) {
+                                        editor.edit_breakpoint_at_anchor(
+                                            anchor,
+                                            Breakpoint::new_standard(),
+                                            BreakpointEditAction::ToggleTemporary,
+                                            cx,
+                                        );
+                                    }
                                 })
                                 .log_err();
-                        }
-                    },
-                )
+                        },
+                    )
+                })
+                .when(!is_temporary, |menu| {
+                    menu.entry(
+                        log_breakpoint_msg,
+                        Some(crate::actions::EditLogBreakpoint.boxed_clone()),
+                        {
+                            let breakpoint = breakpoint.clone();
+                            let weak_editor = weak_editor.clone();
+                            move |window, cx| {
+                                weak_editor
+                                    .update(cx, |this, cx| {
+                                        this.add_edit_breakpoint_block(
+                                            anchor,
+                                            breakpoint.as_ref(),
+                                            BreakpointPromptEditAction::Log,
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .log_err();
+                            }
+                        },
+                    )
+                })
                 .entry(condition_breakpoint_msg, None, {
                     let breakpoint = breakpoint.clone();
                     let weak_editor = weak_editor.clone();
@@ -4898,8 +4961,11 @@ impl Editor {
     ) -> IconButton {
         let is_rejected = state.is_some_and(|s| !s.verified);
 
+        let temporary = breakpoint.state.is_temporary();
         let (color, icon) = {
-            let icon = match (&breakpoint.message.is_some(), breakpoint.is_disabled()) {
+            let icon = match (breakpoint.message.is_some(), breakpoint.is_disabled()) {
+                (_, false) if temporary => IconName::DebugTemporaryBreakpoint,
+                (_, true) if temporary => IconName::DebugDisabledTemporaryBreakpoint,
                 (false, false) => ui::IconName::DebugBreakpoint,
                 (true, false) => ui::IconName::DebugLogBreakpoint,
                 (false, true) => ui::IconName::DebugDisabledBreakpoint,
@@ -4917,26 +4983,55 @@ impl Editor {
 
         let breakpoint = Arc::from(breakpoint.clone());
 
-        let alt_as_text = gpui::Keystroke {
+        let secondary = gpui::Keystroke {
             modifiers: Modifiers::secondary_key(cx),
             ..Default::default()
         };
-        let primary_action_text = ui::t("Unset breakpoint");
+        let (primary_action_text, primary_action): (_, &'static dyn Action) =
+            if breakpoint.is_disabled() {
+                (ui::t("Enable Breakpoint"), &EnableBreakpoint)
+            } else if temporary {
+                (
+                    ui::t("Remove Temporary Line Breakpoint"),
+                    &ToggleTemporaryBreakpoint,
+                )
+            } else {
+                (ui::t("Unset breakpoint"), &ToggleBreakpoint)
+            };
         let focus_handle = self.focus_handle.clone();
         let has_context_menu = self.has_mouse_context_menu();
 
         let meta = if is_rejected {
             SharedString::from(ui::t("No executable code is associated with this line."))
-        } else if !breakpoint.is_disabled() {
-            SharedString::from(format!(
-                "{}-click to disable\nright-click for more options",
-                alt_as_text.display(cx.platform_info().os)
-            ))
+        } else if breakpoint.is_enabled() {
+            let modifier = secondary.display(cx.platform_info().os);
+            let options = ui::t("right-click for more options");
+            if ui::is_chinese() {
+                SharedString::from(format!("按住 {modifier} 点击以禁用断点\n{options}"))
+            } else {
+                SharedString::from(format!("{modifier}-click to disable\n{options}"))
+            }
         } else {
             SharedString::from(ui::t("Right-click for more options"))
         };
+        let meta = if temporary {
+            SharedString::from(format!(
+                "{} · {}\n{}",
+                ui::t("Temporary line breakpoint"),
+                ui::t("Remove after hit"),
+                meta
+            ))
+        } else {
+            meta
+        };
         IconButton::new(("breakpoint_indicator", row.0 as usize), icon)
-            .icon_size(IconSize::XSmall)
+            .aria_label(primary_action_text)
+            .aria_description(meta.clone())
+            .icon_size(if temporary {
+                IconSize::Small
+            } else {
+                IconSize::XSmall
+            })
             .size(ui::ButtonSize::None)
             .when(is_rejected, |this| {
                 this.indicator(Indicator::icon(Icon::new(IconName::Warning)).color(Color::Warning))
@@ -4945,7 +5040,15 @@ impl Editor {
             .style(ButtonStyle::Transparent)
             .on_click(cx.listener({
                 move |editor, event: &ClickEvent, window, cx| {
-                    let edit_action = if event.modifiers().platform || breakpoint.is_disabled() {
+                    let modifiers = event.modifiers();
+                    let edit_action = if modifiers.secondary(cx) {
+                        BreakpointEditAction::InvertState
+                    } else if modifiers.alt {
+                        if !temporary {
+                            return;
+                        }
+                        BreakpointEditAction::ToggleTemporary
+                    } else if breakpoint.is_disabled() {
                         BreakpointEditAction::InvertState
                     } else {
                         BreakpointEditAction::Toggle
@@ -4967,7 +5070,7 @@ impl Editor {
                 button.tooltip(move |_window, cx| {
                     Tooltip::with_meta_in(
                         primary_action_text,
-                        Some(&ToggleBreakpoint),
+                        Some(primary_action),
                         meta.clone(),
                         &focus_handle,
                         cx,
@@ -5000,30 +5103,42 @@ impl Editor {
             }
         };
 
-        let intent = if window.modifiers().secondary(cx) {
-            secondary
-        } else {
-            primary
-        };
+        let temporary = show_breakpoints && self.can_toggle_temporary_breakpoint(cx);
+        let intent =
+            GutterButtonIntent::resolve(primary, secondary, temporary, window.modifiers(), cx);
 
         let focus_handle = self.focus_handle.clone();
         let has_context_menu = self.has_mouse_context_menu();
         IconButton::new(("add_breakpoint_button", row.0 as usize), intent.icon())
-            .icon_size(IconSize::XSmall)
+            .aria_label(intent.as_str())
+            .icon_size(if intent == GutterButtonIntent::SetTemporaryBreakpoint {
+                IconSize::Small
+            } else {
+                IconSize::XSmall
+            })
             .size(ui::ButtonSize::None)
             .icon_color(intent.color())
             .style(ButtonStyle::Transparent)
             .on_click(cx.listener({
-                move |editor, _: &ClickEvent, window, cx| {
+                move |editor, event: &ClickEvent, window, cx| {
                     window.focus(&editor.focus_handle(cx), cx);
-                    let intent = if window.modifiers().secondary(cx) {
-                        secondary
-                    } else {
-                        primary
-                    };
+                    let intent = GutterButtonIntent::resolve(
+                        primary,
+                        secondary,
+                        temporary,
+                        event.modifiers(),
+                        cx,
+                    );
 
                     match intent {
                         GutterButtonIntent::SetBookmark => editor.toggle_bookmark_at_row(row, cx),
+                        GutterButtonIntent::SetTemporaryBreakpoint => editor
+                            .edit_breakpoint_at_anchor(
+                                position,
+                                Breakpoint::new_standard(),
+                                BreakpointEditAction::ToggleTemporary,
+                                cx,
+                            ),
                         GutterButtonIntent::SetBreakpoint => editor.edit_breakpoint_at_anchor(
                             position,
                             Breakpoint::new_standard(),
@@ -5041,6 +5156,7 @@ impl Editor {
                     cx.new(|_| GutterButtonTooltip {
                         primary,
                         secondary,
+                        temporary,
                         focus_handle: focus_handle.clone(),
                         #[cfg(test)]
                         on_render: None,
@@ -6740,6 +6856,12 @@ impl Editor {
         }
 
         for (anchor, breakpoint) in self.breakpoints_at_cursors(window, cx) {
+            if breakpoint
+                .as_ref()
+                .is_some_and(|bp| bp.state.is_temporary())
+            {
+                continue;
+            }
             let breakpoint = breakpoint.unwrap_or_else(|| Breakpoint {
                 message: None,
                 state: BreakpointState::Enabled,
@@ -6970,6 +7092,39 @@ impl Editor {
                 anchor,
                 breakpoint,
                 BreakpointEditAction::InvertState,
+                cx,
+            );
+        }
+    }
+
+    fn can_toggle_temporary_breakpoint(&self, cx: &App) -> bool {
+        self.mode.is_full()
+            && !self.read_only(cx)
+            && self.breakpoint_store.as_ref().is_some_and(|store| {
+                self.buffer
+                    .read(cx)
+                    .as_singleton()
+                    .is_some_and(|buffer| store.read(cx).can_set_temporary_breakpoint(&buffer, cx))
+            })
+    }
+
+    fn toggle_temporary_breakpoint(
+        &mut self,
+        _: &ToggleTemporaryBreakpoint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_toggle_temporary_breakpoint(cx) {
+            return;
+        }
+        for (anchor, point) in self.breakpoints_at_cursors(window, cx) {
+            if point.as_ref().is_some_and(|bp| !bp.state.is_temporary()) {
+                continue;
+            }
+            self.edit_breakpoint_at_anchor(
+                anchor,
+                point.unwrap_or_else(Breakpoint::new_standard),
+                BreakpointEditAction::ToggleTemporary,
                 cx,
             );
         }

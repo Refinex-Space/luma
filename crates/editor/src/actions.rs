@@ -1030,6 +1030,8 @@ actions!(
         EditBookmark,
         /// Toggles a breakpoint at the current line.
         ToggleBreakpoint,
+        /// Toggles a temporary line breakpoint that is removed after its first hit.
+        ToggleTemporaryBreakpoint,
         /// Toggles the case of selected text.
         ToggleCase,
         /// Disables the breakpoint at the current line.

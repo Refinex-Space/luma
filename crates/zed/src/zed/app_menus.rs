@@ -509,6 +509,10 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     ui::t("Toggle Breakpoint"),
                     editor::actions::ToggleBreakpoint,
                 ),
+                MenuItem::action(
+                    ui::t("Toggle Temporary Line Breakpoint"),
+                    editor::actions::ToggleTemporaryBreakpoint,
+                ),
                 MenuItem::action(ui::t("View Breakpoints"), debugger_ui::FocusBreakpointList),
                 MenuItem::action(ui::t("Edit Breakpoint"), editor::actions::EditLogBreakpoint),
                 MenuItem::action(

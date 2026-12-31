@@ -960,6 +960,7 @@ ToggleBookmarkWithLabel	切换带标签的书签
 ToggleBottomDock	切换底部停靠区
 ToggleBreadcrumb	切换面包屑导航
 ToggleBreakpoint	切换断点
+ToggleTemporaryBreakpoint	切换临时行断点
 ToggleCase	切换大小写
 ToggleCaseSensitive	切换区分大小写
 ToggleCenteredLayout	切换居中布局

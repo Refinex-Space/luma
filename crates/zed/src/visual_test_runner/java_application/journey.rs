@@ -102,6 +102,156 @@ impl Scene<'_> {
         })
     }
 
+    pub(super) fn breakpoint_journey(
+        &self,
+        root: &Path,
+        cx: &mut VisualTestAppContext,
+    ) -> Result<()> {
+        const NAME: &str = "Breakpoint Journey";
+        let source = root.join("application/src/main/java/sample/launch/BreakpointJourney.java");
+        ensure!(
+            source.canonicalize()? == source
+                && fs::read(&source)?
+                    == include_bytes!(
+                        "../../../../project/src/debugger/java/fixtures/launch/BreakpointJourney.java"
+                    )
+        );
+        self.open_path(source.clone(), cx)?;
+        let form = self.settings(cx)?;
+        ensure!(form.jdk == Some(17) && form.name_focused);
+        self.keys("cmd-a", cx);
+        cx.simulate_input(self.handle.into(), NAME);
+        self.keys("enter", cx);
+        spring::wait_for(cx, 10, "selected breakpoint sample", |cx| {
+            Ok(
+                ApplicationPreview::is_selected(self.workspace.read(cx), self.tree, NAME, cx)
+                    .then_some(()),
+            )
+        })?;
+        let goto = |line: u32, cx: &mut VisualTestAppContext| -> Result<()> {
+            self.handle.update(cx, |_, window, cx| {
+                let editor = self
+                    .workspace
+                    .read(cx)
+                    .active_item_as::<editor::Editor>(cx)
+                    .context("sample editor")?;
+                window.focus(&editor.focus_handle(cx), cx);
+                editor.update(cx, |editor, cx| {
+                    editor.go_to_singleton_buffer_point_silently(
+                        language::Point::new(line - 1, 8),
+                        window,
+                        cx,
+                    )
+                });
+                anyhow::Ok(())
+            })?
+        };
+        let path: std::sync::Arc<Path> = source.as_path().into();
+        let check = |expected: &[(u32, bool, bool)], cx: &VisualTestAppContext| -> Result<()> {
+            let actual = cx.read(|cx| {
+                let mut points = self
+                    .workspace
+                    .read(cx)
+                    .project()
+                    .read(cx)
+                    .breakpoint_store()
+                    .read(cx)
+                    .source_breakpoints_from_path(&path, cx)
+                    .into_iter()
+                    .map(|point| {
+                        (
+                            point.row + 1,
+                            point.state.is_temporary(),
+                            point.state.is_enabled(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                points.sort_unstable();
+                points
+            });
+            ensure!(actual == expected, "Expected {expected:?}, got {actual:?}");
+            Ok(())
+        };
+        let once = [(40, true, true)];
+        let regular = [(22, false, true), (26, false, true)];
+        let all = [(22, false, true), (26, false, true), (40, true, true)];
+        goto(40, cx)?;
+        self.keys("cmd-alt-shift-f8", cx);
+        check(&once, cx)?;
+        self.capture("01-temporary", cx)?;
+        self.keys("cmd-alt-shift-f8", cx);
+        check(&[], cx)?;
+        self.capture("02-removed", cx)?;
+        self.keys("cmd-alt-shift-f8 cmd-shift-f8 down", cx);
+        check(&once, cx)?;
+        self.capture("03-breakpoints", cx)?;
+        self.keys("space", cx);
+        check(&[(40, true, false)], cx)?;
+        self.capture("04-disabled", cx)?;
+        self.keys("space", cx);
+        check(&once, cx)?;
+        self.capture("05-reenabled", cx)?;
+        self.keys("shift-escape", cx);
+        for line in [22, 26] {
+            goto(line, cx)?;
+            self.keys("cmd-f8 cmd-alt-shift-f8", cx);
+        }
+        check(&all, cx)?;
+        self.capture("06-regular", cx)?;
+        self.keys("ctrl-d", cx);
+        let session = self.debug_frame(&source, "BreakpointJourney.main", 22, None, cx)?;
+        check(&all, cx)?;
+        self.capture("07-main", cx)?;
+        self.keys("f9", cx);
+        ensure!(
+            self.debug_frame(
+                &source,
+                "BreakpointJourney.add",
+                40,
+                Some(("round", "1")),
+                cx
+            )? == session
+        );
+        check(&all, cx)?;
+        self.capture("08-hit", cx)?;
+        self.keys("f9", cx);
+        ensure!(
+            self.debug_frame(
+                &source,
+                "BreakpointJourney.main",
+                26,
+                Some(("total", "6")),
+                cx
+            )? == session
+        );
+        check(&regular, cx)?;
+        self.capture("09-resumed", cx)?;
+        self.keys("f9", cx);
+        spring::wait_for(cx, 20, "Java exit after exactly one temporary stop", |cx| {
+            let state = session.read(cx);
+            let output = state
+                .output(Default::default())
+                .0
+                .map(|event| event.output.as_str())
+                .collect::<String>();
+            let store = self
+                .workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .breakpoint_store();
+            Ok((state.is_terminated()
+                && state.process_exit_code() == Some(0)
+                && store.read(cx).active_position().is_none()
+                && output.contains("total=6"))
+            .then_some(()))
+        })?;
+        check(&regular, cx)?;
+        self.keys("cmd-shift-f8", cx);
+        self.capture("10-after-exit", cx)?;
+        Ok(())
+    }
+
     pub(super) fn debug_journey(&self, root: &Path, cx: &mut VisualTestAppContext) -> Result<()> {
         let source = root.join(FILE);
         ensure!(

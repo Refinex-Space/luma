@@ -203,6 +203,7 @@
       "cmd-shift--": "editor::FoldAll",
       "cmd-shift-=": "editor::UnfoldAll",
       "cmd-f8": "editor::ToggleBreakpoint",
+      "cmd-alt-shift-f8": "editor::ToggleTemporaryBreakpoint",
       "alt-f8": "debugger::EvaluateSelectedText",
       "f3": "editor::ToggleBookmark",
       "alt-f3": "editor::ToggleBookmarkWithLabel",

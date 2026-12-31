@@ -725,6 +725,11 @@ impl EditorElement {
         register_action(editor, window, Editor::go_to_next_bookmark);
         register_action(editor, window, Editor::go_to_previous_bookmark);
         register_action(editor, window, Editor::toggle_breakpoint);
+        if self.split_side != Some(SplitSide::Left)
+            && editor.read(cx).can_toggle_temporary_breakpoint(cx)
+        {
+            register_action(editor, window, Editor::toggle_temporary_breakpoint);
+        }
         register_action(editor, window, Editor::edit_log_breakpoint);
         register_action(editor, window, Editor::enable_breakpoint);
         register_action(editor, window, Editor::disable_breakpoint);

@@ -170,6 +170,7 @@
       "ctrl-shift--": "editor::FoldAll",
       "ctrl-shift-=": "editor::UnfoldAll",
       "ctrl-f8": "editor::ToggleBreakpoint",
+      "ctrl-alt-shift-f8": "editor::ToggleTemporaryBreakpoint",
       "alt-f8": "debugger::EvaluateSelectedText",
       "f11": "editor::ToggleBookmark",
       "ctrl-f11": "editor::ToggleBookmarkWithLabel",
