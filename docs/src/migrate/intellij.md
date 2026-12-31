@@ -87,6 +87,13 @@ For a Java method, open [Find Java Usages](../languages/java.md#inspect-java-usa
 
 To [trace a value](../finding-navigating.md#trace-values-inside-a-method), select a local variable or parameter. **Value Sources** follows incoming assignments and **Value Uses** follows outgoing reads. For supported direct calls, the trace crosses files in the same trusted local worktree and shows the matching call site. Java static calls can cross imported module dependencies. Filter by path or method and preview each step before you open it.
 
+### Moving Java code
+
+Use {#kb editor::MoveStatementUp} or {#kb editor::MoveStatementDown} for
+[complete statements and declarations](../languages/java.md#java-structured-editing).
+The **Code** menu also has separate actions for moving lines. Use
+{#kb editor::ToggleCase} to switch case across selections.
+
 ### Project structure and framework navigation
 
 In [Project Structure](../languages/java.md#project-structure), check the path at the top before changing module settings. Use the [Maven](../languages/java.md#maven-projects) or [Gradle](../languages/java.md#gradle-projects) tool window to inspect the imported build. The [Java guide](../languages/java.md) covers runtime selection and import failures.

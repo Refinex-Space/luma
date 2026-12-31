@@ -122,6 +122,12 @@ description: "按操作目标查找 Luma 的 20 项 Java 功能，涵盖项目�
 
 ## 查代码、修问题和运行应用 {#daily-work}
 
+**移动语句和声明**　在 Java 调用里按 {#kb editor::MoveStatementUp} 或 {#kb editor::MoveStatementDown}，多行调用会整体移动。在方法声明上执行时，Javadoc 和注解随方法一起移动。只移动文本行时用 {#kb editor::MoveLineUp} 或 {#kb editor::MoveLineDown}。
+
+移入单语句分支时，编辑器会按需补上花括号。新增代码块时，结构移动和 {#kb editor::CompleteStatement} 都读取该文件适用的 EditorConfig 规则 `ij_java_brace_style`。移动后请核对作用域和执行顺序。一次撤销能恢复本次编辑和选区。Java 语法包尚未就绪或选区跨越不相关的作用域时，结构移动会保留原文。
+
+**切换大小写**　按 {#kb editor::ToggleCase} 统一转换多个选区。没有选中文本的光标会选中所在的词。Java 转义序列保留原样。
+
 ### 04 查找定义、实现、调用方和用法 {#navigation}
 
 **入口** 打开 Java 文件，右键点击类名、接口名或方法名。以 `OrderService.submit` 为例，按你要回答的问题选择操作。

@@ -82,6 +82,25 @@ On macOS and Linux, register the [Java stdio adapter](https://github.com/Refinex
 
 在已保存的 Java 文件中，把光标放到符号上，执行「显示 Java 上下文」。先核对来源、位置和候选关系，再点「添加到智能体草稿」。草稿不会自动发送。外部工具需要单独批准连接，切换项目或更换客户端时请先停止共享。查看已添加的 JSON 时可点击折叠标记展开。
 
+## Move Java statements and declarations {#java-structured-editing}
+
+Place the caret inside a call and press {#kb editor::MoveStatementUp} or
+{#kb editor::MoveStatementDown}. A multiline call moves as one statement.
+On a method declaration, the same commands move the method with its Javadoc
+and annotations. To move individual lines, use {#kb editor::MoveLineUp} or
+{#kb editor::MoveLineDown}.
+
+Moving into a single-statement branch can add braces. When a new block is
+needed, these commands and {#kb editor::CompleteStatement} read the file's
+`ij_java_brace_style` from EditorConfig. Check the resulting scope and
+execution order. One undo restores the edit and your selections. If the
+Java parser is still loading or the selection crosses unrelated scopes,
+the structural command leaves the text alone.
+
+With multiple selections, {#kb editor::ToggleCase} switches all of them
+in the same direction. A caret with no selection acts on its word.
+Java escape sequences keep their spelling.
+
 ## Java navigation and usages {#java-navigation-and-usages}
 
 Open the top-level folder of a trusted local project and wait for JDT LS
