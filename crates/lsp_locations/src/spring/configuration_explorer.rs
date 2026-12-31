@@ -18,6 +18,16 @@ use ui_input::{ErasedEditorEvent, InputField};
 use util::ResultExt as _;
 use workspace::{Item, Workspace};
 
+pub(super) fn binding_label(kind: BindingKind) -> &'static str {
+    match kind {
+        BindingKind::Field => ui::t("Field"),
+        BindingKind::Value => "@Value",
+        BindingKind::Prefix => "@ConfigurationProperties",
+        BindingKind::Enable => "@EnableConfigurationProperties",
+        BindingKind::PropertySource => "@PropertySource",
+    }
+}
+
 pub(super) fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, _: &ShowSpringConfiguration, window, cx| {
@@ -1504,13 +1514,7 @@ impl ConfigurationExplorer {
             &setting.bindings,
             cx,
             |position, binding| {
-                let label = match binding.kind {
-                    BindingKind::Field => ui::t("Field"),
-                    BindingKind::Value => "@Value",
-                    BindingKind::Prefix => "@ConfigurationProperties",
-                    BindingKind::Enable => "@EnableConfigurationProperties",
-                    BindingKind::PropertySource => "@PropertySource",
-                };
+                let label = binding_label(binding.kind);
                 let tooltip = match &binding.ty {
                     Some(ty) => format!("{label}  ·  {ty}"),
                     None => label.to_owned(),

@@ -217,6 +217,12 @@
     },
   },
   {
+    "context": "Editor && mode == full && (extension == java || extension == xml || extension == yaml || extension == yml || extension == properties)",
+    "bindings": {
+      "ctrl-cmd-up": "java::GoToRelated"
+    }
+  },
+  {
     "context": "Editor && mode == full && extension == java",
     "use_key_equivalents": true,
     "bindings": {

@@ -84,7 +84,8 @@
 //!   recorded JDT LS replies in this directory with LUMA_SPRING_VISUAL.
 //!   LUMA_ORM_PROBE - Inspect the prepared two-module persistence fixture with
 //!   LUMA_SPRING_VISUAL, a recorded JDT import and no saved data sources.
-//!   LUMA_RELATED_PROBE - Exercise framework navigation with platform bindings.
+//!   LUMA_RELATED_PROBE - Use "links" for related symbols or "1" for tool windows
+//!   with platform bindings.
 //!   The ORM sample requires a read-only customers.sqlite fixture.
 //!   LUMA_MICROSERVICES_PROBE - Inspect the two-service fixture with
 //!   LUMA_SPRING_VISUAL and an offline cloud classpath. No registry is queried.
@@ -261,6 +262,10 @@ mod microservices;
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/quality_review.rs"]
 mod quality_review;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/related.rs"]
+mod related;
 
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/spring.rs"]

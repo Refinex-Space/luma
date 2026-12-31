@@ -416,16 +416,18 @@ pub(super) fn preview(
         settings["maven"]["local_repository"] =
             serde_json::json!(selected_path("MAVEN_REPO_LOCAL")?);
     }
+    let related_theme =
+        std::env::var_os("LUMA_RELATED_PROBE").map(|_| super::related::theme_name(output));
+    if let Some(name) = related_theme {
+        // Project and worktree initialization can reapply the settings theme
+        // after an explicit change to GlobalTheme, before the first screenshot.
+        settings["theme"] = serde_json::json!(name);
+    }
     cx.update_global::<settings::SettingsStore, _>(|store, cx| {
         store.set_user_settings(&settings.to_string(), cx).result()
     })?;
-    if std::env::var_os("LUMA_RELATED_PROBE").is_some() {
+    if let Some(name) = related_theme {
         use theme::ActiveTheme as _;
-        let name = if output.ends_with("dark") {
-            "Luma Dark"
-        } else {
-            "Luma Light"
-        };
         cx.update(|cx| -> Result<()> {
             let themes = theme::ThemeRegistry::global(cx);
             theme_settings::load_user_theme(
@@ -573,7 +575,9 @@ pub(super) fn preview(
         Ok(Some(()))
     })
     .and_then(|()| {
-        if persistence {
+        if std::env::var("LUMA_RELATED_PROBE").as_deref() == Ok("links") {
+            super::related::preview(handle, root, output, cx)
+        } else if persistence {
             super::java_orm::preview(handle, root, output, cx)
         } else if microservices {
             super::microservices::preview(handle, output, cx)

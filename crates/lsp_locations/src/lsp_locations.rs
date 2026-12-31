@@ -237,17 +237,11 @@ fn register(editor: &mut Editor, _window: Option<&mut Window>, cx: &mut Context<
                 if let Some(workspace) = editor
                     .upgrade()
                     .and_then(|editor| editor.read(cx).workspace())
+                    && workspace.update(cx, |workspace, cx| {
+                        LocationTasks::cancel_popup(workspace, &editor, cx)
+                    })
                 {
-                    let owner = workspace.downgrade();
-                    let tasks = &mut cx.default_global::<LocationTasks>().0;
-                    if let Some(pending) = tasks.get_mut(&owner)
-                        && !pending.task.is_ready()
-                        && pending.popup.as_ref() == Some(&editor)
-                    {
-                        pending.task = Task::ready(());
-                        pending.popup = None;
-                        return;
-                    }
+                    return;
                 }
                 cx.propagate();
             }
@@ -510,6 +504,97 @@ struct PendingLocation {
 #[derive(Default)]
 struct LocationTasks(HashMap<WeakEntity<Workspace>, PendingLocation>);
 impl gpui::Global for LocationTasks {}
+
+struct NavigationProgress;
+
+impl LocationTasks {
+    fn dismiss_progress(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+        workspace.dismiss_toast(&NotificationId::unique::<NavigationProgress>(), cx);
+    }
+
+    fn cancel_popup(
+        workspace: &mut Workspace,
+        editor: &WeakEntity<Editor>,
+        cx: &mut Context<Workspace>,
+    ) -> bool {
+        let owner = cx.weak_entity();
+        let Some(pending) = cx.default_global::<LocationTasks>().0.get_mut(&owner) else {
+            return false;
+        };
+        if pending.task.is_ready() || pending.popup.as_ref() != Some(editor) {
+            return false;
+        }
+        pending.task = Task::ready(());
+        pending.popup = None;
+        Self::dismiss_progress(workspace, cx);
+        true
+    }
+
+    fn track(
+        workspace: &mut Workspace,
+        task: Task<()>,
+        popup: Option<WeakEntity<Editor>>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        // Even the same cursor and document version can have a newer navigation request.
+        Self::dismiss_progress(workspace, cx);
+        let owner = cx.weak_entity();
+        // Returning to the same caret cannot restore a request abandoned
+        // during lookup or after confirmation. The picker owns focus in between.
+        let task = if let Some(editor) = popup.as_ref().and_then(WeakEntity::upgrade) {
+            let selection = *editor.read(cx).selections.newest_anchor();
+            let blurred = cx.subscribe(
+                &editor,
+                move |workspace, editor, event: &editor::EditorEvent, cx| {
+                    if matches!(event, editor::EditorEvent::Blurred)
+                        || (matches!(
+                            event,
+                            editor::EditorEvent::SelectionsChanged { local: true }
+                        ) && *editor.read(cx).selections.newest_anchor() != selection)
+                    {
+                        Self::cancel_popup(workspace, &editor.downgrade(), cx);
+                    }
+                },
+            );
+            let changed = cx.subscribe_self({
+                let editor = editor.downgrade();
+                move |workspace, event: &workspace::Event, cx| {
+                    if matches!(event, workspace::Event::ActiveItemChanged)
+                        && workspace.active_item_as::<Editor>(cx) != editor.upgrade()
+                    {
+                        Self::cancel_popup(workspace, &editor, cx);
+                    }
+                }
+            });
+            let deactivated = cx.observe_window_activation(window, {
+                let editor = editor.downgrade();
+                move |workspace, window, cx| {
+                    if !window.is_window_active() {
+                        Self::cancel_popup(workspace, &editor, cx);
+                    }
+                }
+            });
+            cx.spawn(async move |_, _| {
+                let _subscriptions = (blurred, changed, deactivated);
+                task.await;
+            })
+        } else {
+            task
+        };
+        if cx
+            .default_global::<LocationTasks>()
+            .0
+            .insert(owner.clone(), PendingLocation { task, popup })
+            .is_none()
+        {
+            cx.on_release(move |_, cx| {
+                cx.default_global::<LocationTasks>().0.remove(&owner);
+            })
+            .detach();
+        }
+    }
+}
 
 struct LocationRequest {
     editor: WeakEntity<Editor>,
@@ -949,20 +1034,7 @@ impl LspLocationsPicker {
                 })
                 .log_err();
         });
-        // A second request in the same workspace supersedes even a reply
-        // that would otherwise still match the current cursor and version.
-        let owner = cx.weak_entity();
-        if cx
-            .default_global::<LocationTasks>()
-            .0
-            .insert(owner.clone(), PendingLocation { task, popup })
-            .is_none()
-        {
-            cx.on_release(move |_, cx| {
-                cx.default_global::<LocationTasks>().0.remove(&owner);
-            })
-            .detach();
-        }
+        LocationTasks::track(workspace, task, popup, window, cx);
     }
 
     fn new(
@@ -2422,6 +2494,81 @@ mod tests {
         cx.run_until_parked();
         assert!(active_picker(&mut cx).is_none());
         cx.assert_editor_state("fn changed() { let old = 1; let xˇyz = old; }");
+    }
+
+    #[gpui::test]
+    async fn navigation_popup_focus_return_cannot_resume_a_pending_request(
+        cx: &mut TestAppContext,
+    ) {
+        struct OtherTool(FocusHandle);
+        impl EventEmitter<DismissEvent> for OtherTool {}
+        impl ModalView for OtherTool {}
+        impl Focusable for OtherTool {
+            fn focus_handle(&self, _: &App) -> FocusHandle {
+                self.0.clone()
+            }
+        }
+        impl Render for OtherTool {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().track_focus(&self.0)
+            }
+        }
+        let mut cx = popup_fixture(cx).await;
+        cx.run_until_parked();
+        let delay = Duration::from_secs(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>({
+                let calls = calls.clone();
+                move |params, app| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        app.background_executor().timer(delay).await;
+                        Ok(Some(references(
+                            params.text_document_position.text_document.uri,
+                            &[(2, 14, 17)],
+                        )))
+                    }
+                }
+            });
+        cx.dispatch_action(ShowUsages);
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let editor = cx.editor.clone();
+        let workspace = cx.workspace.clone();
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.toggle_modal(window, cx, |_, cx| OtherTool(cx.focus_handle()));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(!editor.focus_handle(cx).contains_focused(window, cx));
+            let tool = workspace
+                .read(cx)
+                .active_modal::<OtherTool>(cx)
+                .expect("other tool");
+            assert!(tool.focus_handle(cx).is_focused(window));
+            assert!(workspace.update(cx, |workspace, cx| workspace.hide_modal(window, cx)));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+        cx.executor().advance_clock(delay);
+        cx.run_until_parked();
+        assert!(
+            active_picker(&mut cx).is_none(),
+            "an abandoned request stole focus"
+        );
+        cx.assert_editor_state(SOURCE);
+        cx.dispatch_action(ShowUsages);
+        cx.run_until_parked();
+        cx.executor().advance_clock(delay);
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            active_picker(&mut cx).is_some(),
+            "a fresh query must still open"
+        );
     }
 
     #[gpui::test]

@@ -2,6 +2,7 @@ pub mod bean_explorer;
 pub mod configuration_explorer;
 pub mod endpoint_explorer;
 pub mod microservices;
+pub mod related;
 
 use std::{any::TypeId, collections::BTreeSet, path::PathBuf, sync::Arc};
 
@@ -120,6 +121,7 @@ fn register_editor(editor: &mut Editor, _: Option<&mut Window>, _: &mut Context<
     if !editor.mode().is_full() {
         return;
     }
+    related::register(editor);
     editor
         .register_action_renderer(|editor, window, cx| {
             if !editor.lsp_data_enabled()
@@ -346,13 +348,17 @@ impl SetupAction {
         }
     }
 
-    fn button(self, project: &Entity<Project>, tree: WorktreeId) -> Button {
-        let project = project.clone();
-        let (id, label) = match self {
+    fn caption(self) -> (&'static str, &'static str) {
+        match self {
             Self::SelectJar => ("select-spring-tools", ui::t("Select Spring Tools JAR")),
             Self::RestartTools => ("retry-spring-tools", ui::t("Restart service")),
             Self::ProjectStructure => ("spring-project-structure", ui::t("Project Structure…")),
-        };
+        }
+    }
+
+    fn button(self, project: &Entity<Project>, tree: WorktreeId) -> Button {
+        let project = project.clone();
+        let (id, label) = self.caption();
         Button::new(id, label)
             .tab_index(0_isize)
             .on_click(move |_, window, cx| self.run(&project, tree, window, cx))

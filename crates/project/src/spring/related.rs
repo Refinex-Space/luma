@@ -1,7 +1,7 @@
 use super::{
     SpringStatus,
     beans::{BeanIndex, Location, bean_name},
-    configuration::ConfigurationIndex,
+    configuration::{BindingKind, ConfigurationIndex},
     endpoints::EndpointIndex,
     graph::{Availability, BeanGraph, Confidence, InjectionKind},
 };
@@ -27,12 +27,13 @@ const MAX_TARGETS: usize = 256;
 pub enum Relation {
     Handler,
     RequestMapping,
+    ClassMapping,
     Controller,
     Contract,
     Bean,
     Injection,
     Configuration,
-    Binding,
+    Binding(BindingKind),
     Mapper,
     Statement,
     Entity,
@@ -155,18 +156,22 @@ impl Candidates {
             } else {
                 endpoint.methods.join("/")
             };
-            let route = if super::endpoints::route_template(&endpoint.path) {
-                format!("{verb} {}", endpoint.path)
-            } else {
-                verb
-            };
+            let mut route = verb;
+            // Several route templates can refer to the same Java declaration.
+            // Keep a bounded set of searchable aliases even after site deduplication.
+            for path in endpoint.paths.iter().take(8) {
+                if super::endpoints::route_template(path) {
+                    route.push(' ');
+                    route.push_str(path);
+                }
+            }
             let handler = format!("{}.{}", short(&endpoint.controller), endpoint.method);
             let locations = [
                 (Relation::Handler, Some(&endpoint.location)),
                 (Relation::RequestMapping, Some(&endpoint.mapping)),
                 (Relation::Contract, endpoint.contract.as_ref()),
                 (Relation::Controller, Some(&endpoint.controller_location)),
-                (Relation::RequestMapping, endpoint.type_mapping.as_ref()),
+                (Relation::ClassMapping, endpoint.type_mapping.as_ref()),
             ];
             let inputs: Arc<[PathBuf]> = locations
                 .iter()
@@ -176,7 +181,9 @@ impl Candidates {
             for (relation, site) in locations {
                 let Some(site) = site else { continue };
                 let name = match relation {
-                    Relation::Controller => short(&endpoint.controller).to_owned(),
+                    Relation::Controller | Relation::ClassMapping => {
+                        short(&endpoint.controller).to_owned()
+                    }
                     Relation::Contract => endpoint.method.clone(),
                     Relation::RequestMapping => route.clone(),
                     _ => format!("{handler}  ·  {route}"),
@@ -299,11 +306,7 @@ impl Candidates {
             self.push(
                 source,
                 RelatedSymbol {
-                    relation: if binding {
-                        Relation::Binding
-                    } else {
-                        Relation::Configuration
-                    },
+                    relation: binding.map_or(Relation::Configuration, Relation::Binding),
                     name: key.to_owned(),
                     module: String::new(),
                     uncertain,
@@ -973,6 +976,7 @@ mod tests {
             row.headers.push("Custom-Header=unlisted-value".to_owned());
             row.conflicts.push(1 - id);
             row.path = "/items/${runtime.value}".into();
+            row.paths = Arc::from([row.path.clone(), "/v2/items/{id}".to_string()]);
         }
         data.reindex_test_locations();
         let mut choices = Candidates::default();
@@ -997,6 +1001,13 @@ mod tests {
             && !item.name.contains("unlisted-value")
             && !item.name.contains("runtime.value")
             && item.location() != Some((contract.path.as_path(), contract.range))));
+        assert!(
+            choices
+                .rows
+                .iter()
+                .filter(|item| item.relation == Relation::Handler)
+                .all(|item| item.name.contains("/v2/items/{id}"))
+        );
     }
 
     #[test]
@@ -1005,7 +1016,7 @@ mod tests {
         let yaml = location("/sample/application.yml", 1);
         let field = location("/sample/ClientProperties.java", 1);
         for (source, destination, relation) in [
-            (&yaml, &field, Relation::Binding),
+            (&yaml, &field, Relation::Binding(BindingKind::Field)),
             (&field, &yaml, Relation::Configuration),
         ] {
             let mut hits = Candidates::default();

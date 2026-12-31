@@ -55,6 +55,44 @@ fn commands(keymap: &gpui::Keymap, key: &str, context: &str, cx: &App) -> Vec<St
 const FULL_EDITOR: &str = "Workspace > Pane > Editor mode=full";
 
 #[gpui::test]
+fn native_keymap_related_symbols_respect_the_document_and_focus(cx: &mut TestAppContext) {
+    let _app = init_keymap_test(cx);
+    cx.update(|cx| {
+        for platform in ["macos", "windows", "linux"] {
+            let keymap = platform_keymap(platform, cx);
+            let key = if platform == "macos" {
+                "ctrl-cmd-up"
+            } else {
+                "ctrl-alt-home"
+            };
+            for extension in ["java", "xml", "yml", "yaml", "properties"] {
+                let context = format!("{FULL_EDITOR} extension={extension}");
+                assert_eq!(
+                    commands(&keymap, key, &context, cx)
+                        .first()
+                        .map(String::as_str),
+                    Some("java::GoToRelated"),
+                    "{platform} {context} {key}"
+                );
+            }
+            for context in [
+                "Workspace > Pane > Editor mode=full extension=rs",
+                "Workspace > Pane > Editor mode=single_line extension=java",
+                "Workspace > Picker > Editor mode=single_line",
+                "Workspace > AgentPanel",
+            ] {
+                assert!(
+                    !commands(&keymap, key, context, cx)
+                        .iter()
+                        .any(|action| action == "java::GoToRelated"),
+                    "{platform} {context} {key}"
+                );
+            }
+        }
+    });
+}
+
+#[gpui::test]
 fn native_keymap_git_timeline_keeps_text_input_separate_from_commit_actions(
     cx: &mut TestAppContext,
 ) {

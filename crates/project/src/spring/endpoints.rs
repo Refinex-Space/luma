@@ -64,7 +64,7 @@ pub struct Endpoint {
     pub contract: Option<Location>,
     contract_declaration: Option<Location>,
     pub type_mapping: Option<Location>,
-    paths: Arc<[String]>,
+    pub(super) paths: Arc<[String]>,
 }
 
 pub struct EndpointIndex {

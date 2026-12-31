@@ -338,6 +338,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     ui::t("Go to Type Definition"),
                     editor::actions::GoToTypeDefinition::default(),
                 ),
+                MenuItem::action(ui::t("Go to Related Symbol"), editor::actions::GoToRelated),
                 MenuItem::action(ui::t("Quick Definition"), lsp_locations::QuickDefinition),
                 MenuItem::separator(),
                 MenuItem::action(

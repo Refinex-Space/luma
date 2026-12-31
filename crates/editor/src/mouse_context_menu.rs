@@ -399,6 +399,8 @@ impl Editor {
                             "Java" | "Rust" | "TypeScript" | "TSX"
                         )
                 });
+        let related =
+            rendered.is_none() && window.is_action_available(&crate::actions::GoToRelated, cx);
         let local_history = window.is_action_available(&crate::actions::ShowLocalHistory, cx);
         let analyze_impact =
             is_java && window.is_action_available(&crate::actions::AnalyzeSymbolImpact, cx);
@@ -570,6 +572,14 @@ impl Editor {
                 Box::new(GoToImplementation::default()),
                 false,
             );
+            if related {
+                menu = source_action(
+                    menu,
+                    ui::t("Go to Related Symbol"),
+                    Box::new(crate::actions::GoToRelated),
+                    false,
+                );
+            }
             menu = source_action(
                 menu,
                 ui::t("Find All References"),

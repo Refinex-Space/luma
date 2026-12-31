@@ -188,6 +188,12 @@
     },
   },
   {
+    "context": "Editor && mode == full && (extension == java || extension == xml || extension == yaml || extension == yml || extension == properties)",
+    "bindings": {
+      "ctrl-alt-home": "java::GoToRelated"
+    }
+  },
+  {
     "context": "Editor && mode == full && extension == java",
     "bindings": {
       "alt-f7": "java::FindUsages",

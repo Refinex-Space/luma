@@ -8957,3 +8957,16 @@ Session History	会话历史
 New Configuration…	新建配置…
 Data breakpoint not verified	调试器尚未确认数据断点
 Could not update data breakpoints. Previous settings restored.	数据断点更新失败，已恢复之前的设置。
+Go to Related Symbol	转到相关符号
+Search related symbols…	搜索相关符号…
+Finding related symbols…	正在查找相关符号…
+No related symbols at the cursor	光标处没有相关符号
+No related symbols in the available indexes	已就绪的索引中没有相关符号
+Related symbols require a trusted, imported Java project.	转到相关符号需要已受信任且导入完成的 Java 项目。
+Save changes to find related symbols.	请先保存更改，再查找相关符号。
+Request mapping	请求映射
+Interface method	接口方法
+Configuration key	配置键
+Database table	数据表
+Database column	数据列
+Spring Tools is not configured.	尚未配置 Spring Tools。

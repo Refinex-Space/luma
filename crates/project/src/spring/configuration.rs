@@ -30,7 +30,7 @@ pub struct Source {
     pub location: Option<Location>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 pub enum BindingKind {
     Field,
     Value,
@@ -472,7 +472,7 @@ impl ConfigurationIndex {
     pub(super) fn visit_related(
         &self,
         source: &Location,
-        mut visit: impl FnMut(&str, &Location, bool, bool) -> bool,
+        mut visit: impl FnMut(&str, &Location, Option<BindingKind>, bool) -> bool,
     ) {
         let keys = self.at(&source.path, source.range.start);
         if keys.is_empty() {
@@ -517,7 +517,7 @@ impl ConfigurationIndex {
                         && !visit(
                             &setting.key,
                             location,
-                            false,
+                            None,
                             uncertain
                                 || definition.file_profile.is_some()
                                 || definition.condition.is_some(),
@@ -527,7 +527,12 @@ impl ConfigurationIndex {
                     }
                 }
                 for binding in &setting.bindings {
-                    if !visit(&setting.key, &binding.location, true, uncertain) {
+                    if !visit(
+                        &setting.key,
+                        &binding.location,
+                        Some(binding.kind),
+                        uncertain,
+                    ) {
                         return;
                     }
                 }

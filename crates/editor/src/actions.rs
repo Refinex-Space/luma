@@ -48,6 +48,8 @@ actions!(
 actions!(
     java,
     [
+        /// Navigate to related Spring declarations, configuration and persistence mappings.
+        GoToRelated,
         /// Inspect persistence mappings for the active Java or XML file.
         ShowPersistence,
         /// Navigate between the selected persistence declaration and its mapping.
