@@ -3673,7 +3673,7 @@ impl Editor {
     }
 
     pub fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.markdown_slash_cancel(window, cx) {
+        if semantic_results::cancel(self, cx) || self.markdown_slash_cancel(window, cx) {
             return;
         }
         self.selection_mark_mode = false;

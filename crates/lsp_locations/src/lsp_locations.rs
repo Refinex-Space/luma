@@ -12,6 +12,7 @@ use editor::actions::{
     FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation, GoToTypeDefinition,
 };
 use editor::hover_links::{HoverLink, OpenDefinitionLocations};
+use editor::semantic_results;
 use editor::{Editor, EditorSettings, GotoDefinitionKind, OpenResultsIn};
 use file_icons::FileIcons;
 use fuzzy::StringMatchCandidate;
@@ -230,23 +231,6 @@ fn register(editor: &mut Editor, _window: Option<&mut Window>, cx: &mut Context<
     register_popup::<QuickDefinition>(editor, &handle, LspPickerKind::QuickDefinition);
     register_popup::<ShowUsages>(editor, &handle, LspPickerKind::ShowUsages);
     register_popup::<FindUsagesInFile>(editor, &handle, LspPickerKind::FindUsagesInFile);
-    editor
-        .register_action({
-            let editor = handle.clone();
-            move |_: &editor::actions::Cancel, _, cx| {
-                if let Some(workspace) = editor
-                    .upgrade()
-                    .and_then(|editor| editor.read(cx).workspace())
-                    && workspace.update(cx, |workspace, cx| {
-                        LocationTasks::cancel_popup(workspace, &editor, cx)
-                    })
-                {
-                    return;
-                }
-                cx.propagate();
-            }
-        })
-        .detach();
     editor
         .register_action({
             let handle = handle.clone();
@@ -493,106 +477,6 @@ impl Matches {
         self.navigation
             .as_ref()
             .map_or(0, NavigationResults::omitted)
-    }
-}
-
-struct PendingLocation {
-    task: Task<()>,
-    popup: Option<WeakEntity<Editor>>,
-}
-
-#[derive(Default)]
-struct LocationTasks(HashMap<WeakEntity<Workspace>, PendingLocation>);
-impl gpui::Global for LocationTasks {}
-
-struct NavigationProgress;
-
-impl LocationTasks {
-    fn dismiss_progress(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
-        workspace.dismiss_toast(&NotificationId::unique::<NavigationProgress>(), cx);
-    }
-
-    fn cancel_popup(
-        workspace: &mut Workspace,
-        editor: &WeakEntity<Editor>,
-        cx: &mut Context<Workspace>,
-    ) -> bool {
-        let owner = cx.weak_entity();
-        let Some(pending) = cx.default_global::<LocationTasks>().0.get_mut(&owner) else {
-            return false;
-        };
-        if pending.task.is_ready() || pending.popup.as_ref() != Some(editor) {
-            return false;
-        }
-        pending.task = Task::ready(());
-        pending.popup = None;
-        Self::dismiss_progress(workspace, cx);
-        true
-    }
-
-    fn track(
-        workspace: &mut Workspace,
-        task: Task<()>,
-        popup: Option<WeakEntity<Editor>>,
-        window: &mut Window,
-        cx: &mut Context<Workspace>,
-    ) {
-        // Even the same cursor and document version can have a newer navigation request.
-        Self::dismiss_progress(workspace, cx);
-        let owner = cx.weak_entity();
-        // Returning to the same caret cannot restore a request abandoned
-        // during lookup or after confirmation. The picker owns focus in between.
-        let task = if let Some(editor) = popup.as_ref().and_then(WeakEntity::upgrade) {
-            let selection = *editor.read(cx).selections.newest_anchor();
-            let blurred = cx.subscribe(
-                &editor,
-                move |workspace, editor, event: &editor::EditorEvent, cx| {
-                    if matches!(event, editor::EditorEvent::Blurred)
-                        || (matches!(
-                            event,
-                            editor::EditorEvent::SelectionsChanged { local: true }
-                        ) && *editor.read(cx).selections.newest_anchor() != selection)
-                    {
-                        Self::cancel_popup(workspace, &editor.downgrade(), cx);
-                    }
-                },
-            );
-            let changed = cx.subscribe_self({
-                let editor = editor.downgrade();
-                move |workspace, event: &workspace::Event, cx| {
-                    if matches!(event, workspace::Event::ActiveItemChanged)
-                        && workspace.active_item_as::<Editor>(cx) != editor.upgrade()
-                    {
-                        Self::cancel_popup(workspace, &editor, cx);
-                    }
-                }
-            });
-            let deactivated = cx.observe_window_activation(window, {
-                let editor = editor.downgrade();
-                move |workspace, window, cx| {
-                    if !window.is_window_active() {
-                        Self::cancel_popup(workspace, &editor, cx);
-                    }
-                }
-            });
-            cx.spawn(async move |_, _| {
-                let _subscriptions = (blurred, changed, deactivated);
-                task.await;
-            })
-        } else {
-            task
-        };
-        if cx
-            .default_global::<LocationTasks>()
-            .0
-            .insert(owner.clone(), PendingLocation { task, popup })
-            .is_none()
-        {
-            cx.on_release(move |_, cx| {
-                cx.default_global::<LocationTasks>().0.remove(&owner);
-            })
-            .detach();
-        }
     }
 }
 
@@ -1034,7 +918,7 @@ impl LspLocationsPicker {
                 })
                 .log_err();
         });
-        LocationTasks::track(workspace, task, popup, window, cx);
+        semantic_results::track(workspace, task, popup, window, cx);
     }
 
     fn new(

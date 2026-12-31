@@ -1,8 +1,136 @@
-use crate::{Editor, MultiBufferOffset, Navigated, SelectionEffects, scroll::Autoscroll};
-use gpui::{App, Context, Entity, Global, SharedString, Task, Window};
+use crate::{
+    Editor, EditorEvent, MultiBufferOffset, Navigated, SelectionEffects, scroll::Autoscroll,
+};
+use collections::HashMap;
+use gpui::{App, Context, Entity, Global, SharedString, Task, WeakEntity, Window};
 use language::ToOffset as _;
 use project::{Location, navigation::NavigationResults};
-use workspace::{NavigationEntry, SplitDirection, Workspace};
+use workspace::{NavigationEntry, SplitDirection, Toast, Workspace, notifications::NotificationId};
+
+struct PendingLocation {
+    task: Task<()>,
+    popup: Option<WeakEntity<Editor>>,
+}
+
+#[derive(Default)]
+struct LocationTasks(HashMap<WeakEntity<Workspace>, PendingLocation>);
+impl gpui::Global for LocationTasks {}
+
+struct NavigationProgress;
+
+pub fn show_progress(
+    workspace: &mut Workspace,
+    message: &'static str,
+    cx: &mut Context<Workspace>,
+) {
+    workspace.show_toast(
+        Toast::new(NotificationId::unique::<NavigationProgress>(), message),
+        cx,
+    );
+}
+
+pub(crate) fn cancel(editor: &Editor, cx: &mut Context<Editor>) -> bool {
+    let Some(owner) = editor.workspace() else {
+        return false;
+    };
+    let handle = cx.weak_entity();
+    if !cx.try_global::<LocationTasks>().is_some_and(|pending| {
+        pending
+            .0
+            .get(&owner.downgrade())
+            .is_some_and(|task| !task.task.is_ready() && task.popup.as_ref() == Some(&handle))
+    }) {
+        return false;
+    }
+    owner.update(cx, |workspace, cx| cancel_popup(workspace, &handle, cx))
+}
+
+pub fn dismiss_progress(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+    workspace.dismiss_toast(&NotificationId::unique::<NavigationProgress>(), cx);
+}
+
+fn cancel_popup(
+    workspace: &mut Workspace,
+    editor: &WeakEntity<Editor>,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    let owner = cx.weak_entity();
+    let Some(pending) = cx.default_global::<LocationTasks>().0.get_mut(&owner) else {
+        return false;
+    };
+    if pending.task.is_ready() || pending.popup.as_ref() != Some(editor) {
+        return false;
+    }
+    pending.task = Task::ready(());
+    pending.popup = None;
+    dismiss_progress(workspace, cx);
+    true
+}
+
+/// Own a pending navigation in its workspace. Pass the initiating editor
+/// when focus loss or Escape should also cancel the pending action.
+pub fn track(
+    workspace: &mut Workspace,
+    task: Task<()>,
+    popup: Option<WeakEntity<Editor>>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    // Even the same cursor and document version can have a newer navigation request.
+    dismiss_progress(workspace, cx);
+    let owner = cx.weak_entity();
+    // Returning to the same caret cannot restore a request abandoned
+    // during lookup or after confirmation. The picker owns focus in between.
+    let task = if let Some(editor) = popup.as_ref().and_then(WeakEntity::upgrade) {
+        let selection = *editor.read(cx).selections.newest_anchor();
+        let blurred = cx.subscribe(
+            &editor,
+            move |workspace, editor, event: &EditorEvent, cx| {
+                if matches!(event, EditorEvent::Blurred)
+                    || (matches!(event, EditorEvent::SelectionsChanged { local: true })
+                        && *editor.read(cx).selections.newest_anchor() != selection)
+                {
+                    cancel_popup(workspace, &editor.downgrade(), cx);
+                }
+            },
+        );
+        let changed = cx.subscribe_self({
+            let editor = editor.downgrade();
+            move |workspace, event: &workspace::Event, cx| {
+                if matches!(event, workspace::Event::ActiveItemChanged)
+                    && workspace.active_item_as::<Editor>(cx) != editor.upgrade()
+                {
+                    cancel_popup(workspace, &editor, cx);
+                }
+            }
+        });
+        let deactivated = cx.observe_window_activation(window, {
+            let editor = editor.downgrade();
+            move |workspace, window, cx| {
+                if !window.is_window_active() {
+                    cancel_popup(workspace, &editor, cx);
+                }
+            }
+        });
+        cx.spawn(async move |_, _| {
+            let _subscriptions = (blurred, changed, deactivated);
+            task.await;
+        })
+    } else {
+        task
+    };
+    if cx
+        .default_global::<LocationTasks>()
+        .0
+        .insert(owner.clone(), PendingLocation { task, popup })
+        .is_none()
+    {
+        cx.on_release(move |_, cx| {
+            cx.default_global::<LocationTasks>().0.remove(&owner);
+        })
+        .detach();
+    }
+}
 
 /// The search crate owns the Find window. The editor and its navigation
 /// providers can publish results without taking a dependency on that window.

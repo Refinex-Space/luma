@@ -1,5 +1,6 @@
 use super::{SetupIssue, State, editor_source};
-use crate::{LocationRequest, LocationTasks, NavigationProgress, notify_changed};
+use crate::{LocationRequest, notify_changed};
+use editor::semantic_results;
 use editor::{Editor, Navigated, RelatedTables, TableNavigationProvider, actions::GoToRelated};
 use gpui::{AsyncWindowContext, DismissEvent, DispatchPhase, Entity, Focusable, Task, WeakEntity};
 use language::BufferEvent;
@@ -165,11 +166,9 @@ fn start(
             workspace
                 .update_in(cx, |owner, window, cx| {
                     if origin.focused(owner, window, cx) {
-                        owner.show_toast(
-                            Toast::new(
-                                NotificationId::unique::<NavigationProgress>(),
-                                ui::t("Finding related symbols…"),
-                            ),
+                        semantic_results::show_progress(
+                            owner,
+                            ui::t("Finding related symbols…"),
                             cx,
                         );
                     }
@@ -181,7 +180,7 @@ fn start(
         let response = query.await;
         drop(progress);
         let active = workspace.update_in(cx, |owner, window, cx| {
-            LocationTasks::dismiss_progress(owner, cx);
+            semantic_results::dismiss_progress(owner, cx);
             origin.focused(owner, window, cx)
         });
         if !matches!(active, Ok(true)) {
@@ -210,7 +209,7 @@ fn start(
                 .log_err();
         }
     });
-    LocationTasks::track(workspace, task, Some(editor.downgrade()), window, cx);
+    semantic_results::track(workspace, task, Some(editor.downgrade()), window, cx);
 }
 
 struct Results {
@@ -644,7 +643,7 @@ impl PickerDelegate for RelatedPicker {
                 let task = cx.spawn_in(window, async move |_, cx| {
                     results.open(id, secondary, cx).await
                 });
-                LocationTasks::track(workspace, task, Some(editor), window, cx);
+                semantic_results::track(workspace, task, Some(editor), window, cx);
             });
         });
     }
