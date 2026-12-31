@@ -179,8 +179,7 @@ impl BreakpointList {
             self.breakpoints.get(ix).map(|bp| match &bp.kind {
                 BreakpointEntryKind::LineBreakpoint(bp) => (
                     SelectedBreakpointKind::Source,
-                    bp.breakpoint.state
-                        == project::debugger::breakpoint_store::BreakpointState::Enabled,
+                    bp.breakpoint.state.is_enabled(),
                 ),
                 BreakpointEntryKind::ExceptionBreakpoint(bp) => {
                     (SelectedBreakpointKind::Exception, bp.is_enabled)

@@ -1137,6 +1137,23 @@ impl Domain for WorkspaceDb {
         sql!(
             ALTER TABLE workspaces ADD COLUMN split_docks TEXT;
         ),
+        // Earlier clients read the enabled flag as a closed enum. A separate
+        // relation keeps a one-shot stop from becoming permanent on downgrade.
+        sql!(
+            CREATE TABLE temporary_breakpoints (
+                workspace_id INTEGER NOT NULL,
+                path TEXT NOT NULL,
+                breakpoint_location INTEGER NOT NULL,
+                log_message TEXT,
+                condition TEXT,
+                hit_condition TEXT,
+                state INTEGER DEFAULT(0) NOT NULL,
+                FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+                ON DELETE CASCADE ON UPDATE CASCADE
+            );
+            CREATE INDEX breakpoints_by_workspace_location ON breakpoints(workspace_id, path, breakpoint_location);
+            CREATE INDEX temporary_breakpoints_by_workspace ON temporary_breakpoints(workspace_id);
+        ),
     ];
 
     // Allow recovering from bad migration that was initially shipped to nightly
@@ -1546,11 +1563,21 @@ impl WorkspaceDb {
     }
 
     fn breakpoints(&self, workspace_id: WorkspaceId) -> BTreeMap<Arc<Path>, Vec<SourceBreakpoint>> {
-        let breakpoints: Result<Vec<(PathBuf, Breakpoint)>> = self
+        let breakpoints: Result<Vec<(PathBuf, Breakpoint, bool)>> = self
             .select_bound(sql! {
-                SELECT path, breakpoint_location, log_message, condition, hit_condition, state
+                SELECT path, breakpoint_location, log_message, condition, hit_condition, state, FALSE AS is_temporary
                 FROM breakpoints
-                WHERE workspace_id = ?
+                WHERE workspace_id = (?1)
+                UNION ALL
+                SELECT path, breakpoint_location, log_message, condition, hit_condition, state, TRUE AS is_temporary
+                FROM temporary_breakpoints AS temporary
+                WHERE temporary.workspace_id = (?1)
+                AND NOT EXISTS (
+                    SELECT regular.breakpoint_location FROM breakpoints AS regular
+                    WHERE regular.workspace_id = temporary.workspace_id
+                    AND regular.path = temporary.path
+                    AND regular.breakpoint_location = temporary.breakpoint_location
+                )
             })
             .and_then(|mut prepared_statement| (prepared_statement)(workspace_id));
 
@@ -1562,7 +1589,12 @@ impl WorkspaceDb {
 
                 let mut map: BTreeMap<Arc<Path>, Vec<SourceBreakpoint>> = Default::default();
 
-                for (path, breakpoint) in bp {
+                for (path, mut breakpoint, temporary) in bp {
+                    if temporary {
+                        breakpoint.state = BreakpointState::Temporary {
+                            enabled: breakpoint.state.is_enabled(),
+                        };
+                    }
                     let path: Arc<Path> = path.into();
                     map.entry(path.clone()).or_default().push(SourceBreakpoint {
                         row: breakpoint.position,
@@ -1731,14 +1763,25 @@ impl WorkspaceDb {
                     )
                 )?(workspace.id).context("Clearing old breakpoints")?;
 
+                conn.exec_bound(sql!(
+                    DELETE FROM temporary_breakpoints WHERE workspace_id = ?1;
+                ))?(workspace.id).context("Clearing old temporary breakpoints")?;
+
                 for (path, breakpoints) in workspace.breakpoints {
                     for bp in breakpoints {
                         let state = BreakpointStateWrapper::from(bp.state);
-                        match conn.exec_bound(sql!(
-                            INSERT INTO breakpoints (workspace_id, path, breakpoint_location,  log_message, condition, hit_condition, state)
-                            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);))?
-
-                        ((
+                        let insert = if bp.state.is_temporary() {
+                            sql!(
+                                INSERT INTO temporary_breakpoints (workspace_id, path, breakpoint_location, log_message, condition, hit_condition, state)
+                                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);
+                            )
+                        } else {
+                            sql!(
+                                INSERT INTO breakpoints (workspace_id, path, breakpoint_location, log_message, condition, hit_condition, state)
+                                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);
+                            )
+                        };
+                        match conn.exec_bound(insert)?((
                             workspace.id,
                             path.as_ref(),
                             bp.row,
@@ -3584,6 +3627,148 @@ mod tests {
         );
         assert_eq!(loaded_breakpoints[4].state, hit_condition_breakpoint.state);
         assert_eq!(loaded_breakpoints[4].path, Arc::from(path));
+    }
+
+    #[test]
+    fn temporary_breakpoint_migration_preserves_legacy_state_and_readers() -> Result<()> {
+        const NAME: &str = "temporary_breakpoint_migration";
+        let index = WorkspaceDb::MIGRATIONS
+            .iter()
+            .position(|migration| migration.contains("CREATE TABLE temporary_breakpoints"))
+            .context("missing temporary breakpoint migration")?;
+        let previous = WorkspaceDb::MIGRATIONS
+            .get(..index)
+            .context("legacy schema")?;
+        let legacy = Connection::open_memory(Some(NAME));
+        legacy.migrate(WorkspaceDb::NAME, previous, &mut |_, _, _| false)?;
+        let roots = [Path::new("/legacy-debug")];
+        let paths = PathList::new(&roots).serialize();
+        legacy.exec_bound(sql!(
+            INSERT INTO workspaces(workspace_id,paths,paths_order) VALUES(24,?1,?2)
+        ))?((paths.paths, paths.order))?;
+        legacy.exec_bound(sql!(
+            INSERT INTO breakpoints(workspace_id,path,breakpoint_location,condition,state)
+            VALUES(24,?1,3,?2,1);
+        ))?(("/legacy-debug/Main.java", "n > 0"))?;
+        let db = futures::executor::block_on(WorkspaceDb::open_test_db(NAME));
+        let loaded = db.workspace_for_roots(&roots).context("legacy workspace")?;
+        let rows = loaded
+            .breakpoints
+            .get(Path::new("/legacy-debug/Main.java"))
+            .context("existing file")?;
+        let original = rows.first().context("existing breakpoint")?;
+        assert_eq!(original.row, 3);
+        assert_eq!(original.state, BreakpointState::Disabled);
+        assert_eq!(original.condition.as_deref(), Some("n > 0"));
+        legacy.exec_bound(sql!(
+            INSERT INTO temporary_breakpoints(workspace_id,path,breakpoint_location,state)
+            VALUES(24,?1,6,0);
+        ))?("/legacy-debug/Main.java")?;
+        // An older build could place a regular breakpoint on the same line
+        // without knowing that the workspace already has a temporary one.
+        legacy.exec_bound(sql!(
+            INSERT INTO temporary_breakpoints(workspace_id,path,breakpoint_location,state)
+            VALUES(24,?1,3,0);
+        ))?("/legacy-debug/Main.java")?;
+        legacy.migrate(WorkspaceDb::NAME, previous, &mut |_, _, _| false)?;
+        let visible: Vec<i32> = legacy.select(sql!(
+            SELECT breakpoint_location FROM breakpoints WHERE workspace_id=24
+        ))?()?;
+        assert_eq!(visible, vec![3]);
+        let restored = db
+            .workspace_for_roots(&roots)
+            .context("updated workspace")?;
+        let restored_path = restored
+            .breakpoints
+            .get(Path::new("/legacy-debug/Main.java"))
+            .context("restored file")?;
+        assert!(
+            restored_path
+                .iter()
+                .any(|row| row.row == 3 && row.state == BreakpointState::Disabled)
+        );
+        assert!(
+            restored_path
+                .iter()
+                .any(|row| row.row == 6 && row.state.is_temporary())
+        );
+        assert_eq!(
+            restored
+                .breakpoints
+                .get(Path::new("/legacy-debug/Main.java"))
+                .map(Vec::len),
+            Some(2)
+        );
+        Ok(())
+    }
+
+    #[gpui::test]
+    async fn temporary_breakpoints_reopen_separately_and_preserve_regular_rows() {
+        let db = WorkspaceDb::open_test_db("temporary_breakpoints_reopen").await;
+        let id = db.next_id().await.expect("workspace id");
+        let path: Arc<Path> = Path::new("/tmp/Source.java").into();
+        let breakpoint = |row, state| SourceBreakpoint {
+            row,
+            path: path.clone(),
+            state,
+            message: None,
+            condition: Some("round > 0".into()),
+            hit_condition: Some("2".into()),
+        };
+        let regular = breakpoint(10, BreakpointState::Disabled);
+        let once = breakpoint(11, BreakpointState::Temporary { enabled: true });
+        let disabled = breakpoint(19, BreakpointState::Temporary { enabled: false });
+        let mut workspace = SerializedWorkspace {
+            id,
+            paths: PathList::new(&["/tmp"]),
+            identity_paths: None,
+            location: SerializedWorkspaceLocation::Local,
+            center_group: Default::default(),
+            window_bounds: Default::default(),
+            display: Default::default(),
+            docks: Default::default(),
+            centered_layout: false,
+            bookmarks: Default::default(),
+            breakpoints: BTreeMap::from([(
+                path.clone(),
+                vec![regular.clone(), once.clone(), disabled.clone()],
+            )]),
+            session_id: None,
+            window_id: None,
+            user_toolchains: Default::default(),
+            recent_navigation_history: Default::default(),
+            path_style: PathStyle::local(),
+        };
+        db.save_workspace(workspace.clone()).await;
+        let mut restored = db
+            .workspace_for_roots(&["/tmp"])
+            .expect("restore mixed workspace");
+        let rows = restored.breakpoints.get_mut(&path).expect("mixed rows");
+        rows.sort_by_key(|point| point.row);
+        assert_eq!(*rows, vec![regular.clone(), once, disabled]);
+        let visible_to_legacy: Vec<i32> = db
+            .select_bound(sql!(
+                SELECT breakpoint_location FROM breakpoints WHERE workspace_id = ?1
+            ))
+            .expect("legacy query")(id)
+        .expect("legacy rows");
+        assert_eq!(visible_to_legacy, vec![10]);
+        workspace
+            .breakpoints
+            .insert(path.clone(), vec![regular.clone()]);
+        db.save_workspace(workspace.clone()).await;
+        let restored = db
+            .workspace_for_roots(&["/tmp"])
+            .expect("restore after consuming");
+        assert_eq!(restored.breakpoints.get(&path), Some(&vec![regular]));
+        workspace.breakpoints.clear();
+        db.save_workspace(workspace).await;
+        assert!(
+            db.workspace_for_roots(&["/tmp"])
+                .expect("after clear")
+                .breakpoints
+                .is_empty()
+        );
     }
 
     #[gpui::test]

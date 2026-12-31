@@ -756,3 +756,152 @@ async fn run_to_position_can_reissue_the_same_target_at_a_later_pause(cx: &mut T
         ThreadStatus::Running
     );
 }
+
+#[gpui::test]
+async fn temporary_breakpoint_toggle_protects_regular_disabled_and_conditional_rows(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new(cx).await;
+    let regular = fixture.point(0, cx);
+    let mut disabled = fixture.point(1, cx);
+    disabled.bp.state = BreakpointState::Disabled;
+    let mut conditional = fixture.point(2, cx);
+    conditional.bp.condition = Some("round == 2".into());
+    conditional.bp.hit_condition = Some("3".into());
+    let mut log = fixture.point(3, cx);
+    log.bp = Breakpoint::new_log("round");
+    let original = vec![regular, disabled, conditional, log];
+    for point in &original {
+        fixture.edit(point.clone(), BreakpointEditAction::Toggle, cx);
+        fixture.edit(point.clone(), BreakpointEditAction::ToggleTemporary, cx);
+    }
+    let snapshot = |cx: &TestAppContext| {
+        fixture
+            .store
+            .read_with(cx, |store, _| store.breakpoints_from_path(&fixture.file))
+    };
+    assert_eq!(snapshot(cx), original);
+    let point = fixture.point(4, cx);
+    fixture.edit(point.clone(), BreakpointEditAction::ToggleTemporary, cx);
+    let added = snapshot(cx).last().expect("temporary breakpoint").clone();
+    assert!(added.bp.state.is_temporary() && added.bp.is_enabled());
+    assert!(
+        added
+            .bp
+            .to_proto(&fixture.file, &added.position, &HashMap::default())
+            .is_none()
+    );
+    fixture.edit(added, BreakpointEditAction::InvertState, cx);
+    let muted = snapshot(cx)
+        .last()
+        .expect("disabled temporary breakpoint")
+        .clone();
+    assert!(muted.bp.state.is_temporary() && muted.bp.is_disabled());
+    fixture.edit(muted, BreakpointEditAction::InvertState, cx);
+    fixture.edit(
+        point.clone(),
+        BreakpointEditAction::EditCondition("round == 1".into()),
+        cx,
+    );
+    let restored = snapshot(cx).last().expect("restored temporary").clone();
+    assert!(restored.bp.state.is_temporary() && restored.bp.is_enabled());
+    assert_eq!(restored.bp.condition.as_deref(), Some("round == 1"));
+    fixture.edit(point, BreakpointEditAction::ToggleTemporary, cx);
+    assert_eq!(snapshot(cx), original);
+}
+
+#[gpui::test]
+async fn clearing_temporary_breakpoint_conditions_reinstalls_the_marker(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx).await;
+    let session = SessionId(1);
+    let original = fixture.point(1, cx);
+    fixture.edit(original, BreakpointEditAction::ToggleTemporary, cx);
+    let current = |cx: &TestAppContext| {
+        fixture.store.read_with(cx, |store, _| {
+            store
+                .breakpoints_from_path(&fixture.file)
+                .into_iter()
+                .next()
+                .expect("entry")
+        })
+    };
+    for (id, edit, clear) in [
+        (
+            27,
+            BreakpointEditAction::EditCondition("i > 0".into()),
+            BreakpointEditAction::EditCondition("".into()),
+        ),
+        (
+            28,
+            BreakpointEditAction::EditHitCondition("3".into()),
+            BreakpointEditAction::EditHitCondition("".into()),
+        ),
+    ] {
+        for operation in [edit, clear] {
+            fixture.edit(current(cx), operation, cx);
+            fixture.store.update(cx, |store, cx| {
+                let (batch, _) = store.prepare_submission(session, fixture.file.clone(), false, cx);
+                store.finish_submission(batch, vec![response(Some(id), 2)], cx);
+            });
+        }
+        fixture.store.update(cx, |store, cx| {
+            store.update_session_breakpoint(
+                session,
+                dap::BreakpointEventReason::Removed,
+                response(Some(id), 2),
+                cx,
+            );
+            let marker = store
+                .breakpoints
+                .get(&fixture.file)
+                .expect("path")
+                .breakpoints
+                .first()
+                .expect("marker");
+            assert!(marker.bp.bp.state.is_temporary());
+            assert!(marker.bp.bp.hit_condition.is_none() && marker.bp.bp.condition.is_none());
+            assert!(
+                marker
+                    .session_state
+                    .get(&session)
+                    .expect("reinstalled")
+                    .verified
+            );
+        });
+    }
+}
+
+#[gpui::test]
+async fn temporary_breakpoint_restore_rechecks_file_after_async_open(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx).await;
+    let points = [
+        (1, BreakpointState::Enabled),
+        (2, BreakpointState::Temporary { enabled: true }),
+    ]
+    .into_iter()
+    .map(|(row, state)| SourceBreakpoint {
+        row,
+        path: fixture.file.clone(),
+        message: None,
+        condition: None,
+        hit_condition: None,
+        state,
+    })
+    .collect::<Vec<_>>();
+    let restore = fixture.store.update(cx, |store, cx| {
+        store.with_serialized_breakpoints(BTreeMap::from([(fixture.file.clone(), points)]), cx)
+    });
+    fixture.buffer.update(cx, |buffer, cx| {
+        let mut file = worktree::File::from_dyn(buffer.file())
+            .expect("file handle")
+            .clone();
+        file.is_private = true;
+        buffer.file_updated(Arc::new(file), cx);
+    });
+    restore.await.expect("restored breakpoints");
+    fixture.store.read_with(cx, |store, cx| {
+        assert!(!store.can_set_temporary_breakpoint(&fixture.buffer, cx));
+        let restored = store.source_breakpoints_from_path(&fixture.file, cx);
+        assert_eq!(restored.iter().map(|bp| bp.row).collect::<Vec<_>>(), [1]);
+    });
+}

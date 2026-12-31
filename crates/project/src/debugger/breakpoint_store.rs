@@ -17,6 +17,7 @@ use rpc::{
 };
 use std::{hash::Hash, ops::Range, path::Path, sync::Arc};
 use text::{Bias, Point, PointUtf16, Unclipped};
+use util::ResultExt as _;
 
 use crate::{ProjectPath, buffer_store::BufferStore, worktree_store::WorktreeStore};
 
@@ -323,21 +324,30 @@ impl BreakpointStore {
     pub(crate) fn broadcast(&self) {
         if let Some((client, project_id)) = &self.downstream_client {
             for (path, breakpoint_set) in &self.breakpoints {
-                let _ = client.send(proto::BreakpointsForFile {
-                    project_id: *project_id,
-                    path: path.to_string_lossy().into_owned(),
-                    breakpoints: breakpoint_set
-                        .breakpoints
-                        .iter()
-                        .filter_map(|breakpoint| {
-                            breakpoint.bp.bp.to_proto(
-                                path,
-                                breakpoint.position(),
-                                &breakpoint.session_state,
-                            )
-                        })
-                        .collect(),
-                });
+                if breakpoint_set
+                    .breakpoints
+                    .iter()
+                    .all(|entry| entry.bp.bp.state.is_temporary())
+                {
+                    continue;
+                }
+                client
+                    .send(proto::BreakpointsForFile {
+                        project_id: *project_id,
+                        path: path.to_string_lossy().into_owned(),
+                        breakpoints: breakpoint_set
+                            .breakpoints
+                            .iter()
+                            .filter_map(|breakpoint| {
+                                breakpoint.bp.bp.to_proto(
+                                    path,
+                                    breakpoint.position(),
+                                    &breakpoint.session_state,
+                                )
+                            })
+                            .collect(),
+                    })
+                    .log_err();
             }
         }
     }
@@ -392,6 +402,16 @@ impl BreakpointStore {
         cx.notify();
     }
 
+    pub fn supports_temporary_breakpoints(&self) -> bool {
+        matches!(self.mode, BreakpointStoreMode::Local) && self.downstream_client.is_none()
+    }
+
+    pub fn can_set_temporary_breakpoint(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
+        self.supports_temporary_breakpoints()
+            && worktree::File::from_dyn(buffer.read(cx).file())
+                .is_some_and(|file| file.is_local && !file.is_private)
+    }
+
     pub fn toggle_breakpoint(
         &mut self,
         buffer: Entity<Buffer>,
@@ -402,6 +422,40 @@ impl BreakpointStore {
         let Some(abs_path) = Self::abs_path_from_buffer(&buffer, cx) else {
             return;
         };
+
+        let temporary_toggle = matches!(edit_action, BreakpointEditAction::ToggleTemporary);
+        let expects_temporary = breakpoint.bp.state.is_temporary();
+        let existing_temporary = self.breakpoints.get(&abs_path).and_then(|file| {
+            file.breakpoints.iter().find(|entry| {
+                entry.bp.position == breakpoint.position && entry.bp.bp.state.is_temporary()
+            })
+        });
+        if (temporary_toggle || expects_temporary || existing_temporary.is_some())
+            && (!self.can_set_temporary_breakpoint(&buffer, cx)
+                || !buffer
+                    .read(cx)
+                    .as_text_snapshot()
+                    .can_resolve(&breakpoint.position))
+        {
+            return;
+        }
+        // A condition editor can outlive the marker it was opened for.
+        if expects_temporary
+            && !temporary_toggle
+            && existing_temporary.is_none_or(|entry| entry.bp != breakpoint)
+        {
+            return;
+        }
+        if existing_temporary.is_some()
+            && (matches!(edit_action, BreakpointEditAction::EditLogMessage(_))
+                || (!expects_temporary
+                    && matches!(
+                        edit_action,
+                        BreakpointEditAction::InvertState | BreakpointEditAction::Toggle
+                    )))
+        {
+            return;
+        }
 
         let breakpoint_set = self
             .breakpoints
@@ -431,6 +485,33 @@ impl BreakpointStore {
         }
 
         match edit_action {
+            BreakpointEditAction::ToggleTemporary => {
+                let snapshot = breakpoint_set.buffer.read(cx).text_snapshot();
+                let row = breakpoint.position.summary::<Point>(&snapshot).row;
+                let mut matches =
+                    breakpoint_set
+                        .breakpoints
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, item)| {
+                            snapshot.can_resolve(item.position())
+                                && item.position().summary::<Point>(&snapshot).row == row
+                        });
+                if let Some((index, existing)) = matches.next() {
+                    // A temporary action must never remove a permanent breakpoint
+                    // or guess between anchors that collapsed onto one line.
+                    if matches.next().is_some() || !existing.bp.bp.state.is_temporary() {
+                        return;
+                    }
+                    breakpoint_set.breakpoints.remove(index);
+                } else {
+                    breakpoint.bp = Breakpoint::new_standard();
+                    breakpoint.bp.state = BreakpointState::Temporary { enabled: true };
+                    breakpoint_set
+                        .breakpoints
+                        .push(StatefulBreakpoint::new(breakpoint.clone()));
+                }
+            }
             BreakpointEditAction::Toggle => {
                 let len_before = breakpoint_set.breakpoints.len();
                 breakpoint_set
@@ -450,11 +531,7 @@ impl BreakpointStore {
                     .find(|value| breakpoint == value.bp)
                 {
                     let bp = bp.edit_properties();
-                    if bp.is_enabled() {
-                        bp.state = BreakpointState::Disabled;
-                    } else {
-                        bp.state = BreakpointState::Enabled;
-                    }
+                    bp.state = bp.state.inverted();
                 } else {
                     breakpoint.bp.state = BreakpointState::Disabled;
                     breakpoint_set
@@ -520,7 +597,13 @@ impl BreakpointStore {
                         .find_position(|bp| breakpoint == bp.bp)
                         .map(|res| res.0)
                     {
-                        breakpoint_set.breakpoints.remove(position);
+                        if expects_temporary {
+                            if let Some(entry) = breakpoint_set.breakpoints.get_mut(position) {
+                                entry.edit_properties().hit_condition = None;
+                            }
+                        } else {
+                            breakpoint_set.breakpoints.remove(position);
+                        }
                     } else {
                         log::error!("Failed to find position of breakpoint to delete")
                     }
@@ -552,7 +635,13 @@ impl BreakpointStore {
                         .find_position(|bp| breakpoint == bp.bp)
                         .map(|res| res.0)
                     {
-                        breakpoint_set.breakpoints.remove(position);
+                        if expects_temporary {
+                            if let Some(entry) = breakpoint_set.breakpoints.get_mut(position) {
+                                entry.edit_properties().condition = None;
+                            }
+                        } else {
+                            breakpoint_set.breakpoints.remove(position);
+                        }
                     } else {
                         log::error!("Failed to find position of breakpoint to delete")
                     }
@@ -594,11 +683,13 @@ impl BreakpointStore {
                 })
                 .unwrap_or_default();
 
-            let _ = client.send(proto::BreakpointsForFile {
-                project_id: *project_id,
-                path: abs_path.to_string_lossy().into_owned(),
-                breakpoints,
-            });
+            client
+                .send(proto::BreakpointsForFile {
+                    project_id: *project_id,
+                    path: abs_path.to_string_lossy().into_owned(),
+                    breakpoints,
+                })
+                .log_err();
         }
 
         cx.emit(BreakpointStoreEvent::BreakpointsUpdated(
@@ -862,6 +953,17 @@ impl BreakpointStore {
                     new_breakpoints.insert(path, breakpoints_for_file);
                 }
                 this.update(cx, |this, cx| {
+                    // File privacy and sharing may change while buffers open.
+                    // Recheck the actual handle at publication, not the saved path.
+                    new_breakpoints.retain(|path, file| {
+                        let eligible = this.can_set_temporary_breakpoint(&file.buffer, cx)
+                            && Self::abs_path_from_buffer(&file.buffer, cx).as_ref() == Some(path);
+                        file.breakpoints.retain(|entry| {
+                            !entry.bp.bp.state.is_temporary()
+                                || (eligible && entry.bp.bp.message.is_none())
+                        });
+                        !file.breakpoints.is_empty()
+                    });
                     for (path, count) in new_breakpoints.iter().map(|(path, bp_in_file)| {
                         (path.to_string_lossy(), bp_in_file.breakpoints.len())
                     }) {
@@ -910,6 +1012,7 @@ type BreakpointMessage = Arc<str>;
 #[derive(Clone, Debug)]
 pub enum BreakpointEditAction {
     Toggle,
+    ToggleTemporary,
     InvertState,
     EditLogMessage(BreakpointMessage),
     EditCondition(BreakpointMessage),
@@ -920,25 +1023,28 @@ pub enum BreakpointEditAction {
 pub enum BreakpointState {
     Enabled,
     Disabled,
+    Temporary { enabled: bool },
 }
 
 impl BreakpointState {
-    #[inline]
-    pub fn is_enabled(&self) -> bool {
-        matches!(self, BreakpointState::Enabled)
+    pub fn is_temporary(self) -> bool {
+        matches!(self, Self::Temporary { .. })
     }
-
-    #[inline]
-    pub fn is_disabled(&self) -> bool {
-        matches!(self, BreakpointState::Disabled)
+    pub fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled | Self::Temporary { enabled: true })
     }
-
-    #[inline]
-    pub fn to_int(self) -> i32 {
+    pub fn is_disabled(self) -> bool {
+        !self.is_enabled()
+    }
+    fn inverted(self) -> Self {
         match self {
-            BreakpointState::Enabled => 0,
-            BreakpointState::Disabled => 1,
+            Self::Enabled => Self::Disabled,
+            Self::Disabled => Self::Enabled,
+            Self::Temporary { enabled } => Self::Temporary { enabled: !enabled },
         }
+    }
+    pub fn to_int(self) -> i32 {
+        i32::from(self.is_disabled())
     }
 }
 
@@ -976,11 +1082,15 @@ impl Breakpoint {
         position: &text::Anchor,
         session_states: &HashMap<SessionId, BreakpointSessionState>,
     ) -> Option<client::proto::Breakpoint> {
+        if self.state.is_temporary() {
+            return None;
+        }
         Some(client::proto::Breakpoint {
             position: Some(serialize_text_anchor(position)),
-            state: match self.state {
-                BreakpointState::Enabled => proto::BreakpointState::Enabled.into(),
-                BreakpointState::Disabled => proto::BreakpointState::Disabled.into(),
+            state: if self.is_enabled() {
+                proto::BreakpointState::Enabled.into()
+            } else {
+                proto::BreakpointState::Disabled.into()
             },
             message: self.message.as_ref().map(|s| String::from(s.as_ref())),
             condition: self.condition.as_ref().map(|s| String::from(s.as_ref())),
