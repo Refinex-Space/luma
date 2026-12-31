@@ -28,6 +28,7 @@ pub struct BeanIndex {
     pub(super) sites: super::graph::SiteCache,
     dependencies: BTreeMap<String, BTreeMap<String, Visibility>>,
     properties: Vec<Property>,
+    configuration_sources: BTreeSet<PathBuf>,
     definitions: BTreeMap<String, Vec<usize>>,
     references: BTreeMap<String, Vec<(usize, usize)>>,
 }
@@ -305,6 +306,19 @@ fn qualifiers(annotations: &[Annotation]) -> Vec<String> {
 }
 
 impl Bean {
+    pub(super) fn has_configuration_bindings(&self) -> bool {
+        !self.test && !self.factory && (
+            self.injections.iter().any(|point| point.value)
+                || self.annotations.iter().any(|annotation| matches!(
+                    annotation.ty.as_str(),
+                    PROPERTIES
+                        | "org.springframework.boot.context.properties.EnableConfigurationProperties"
+                        | "org.springframework.context.annotation.PropertySource"
+                        | "org.springframework.context.annotation.PropertySources"
+                ))
+        )
+    }
+
     fn from_wire(module: &str, test: bool, wire: WireBean, omitted: &mut usize) -> Self {
         let Symbol {
             name,
@@ -623,7 +637,18 @@ impl BeanIndex {
                 .then_with(|| left.location.range.start.cmp(&right.location.range.start))
         });
         self.properties.dedup();
+        // A binding can be reported by Spring Tools even if the compiler
+        // reader did not supply one. Keep both sources through policy rescans.
+        self.configuration_sources = self
+            .properties
+            .iter()
+            .map(|property| property.location.path.clone())
+            .collect();
         for (index, bean) in self.beans.iter().enumerate() {
+            if bean.has_configuration_bindings() {
+                self.configuration_sources
+                    .insert(bean.location.path.clone());
+            }
             for ty in bean.types() {
                 self.definitions.entry(ty.clone()).or_default().push(index);
             }
@@ -643,6 +668,10 @@ impl BeanIndex {
             .iter()
             .filter(|bean| bean.location.hit(&bean.annotations, path, position))
             .collect()
+    }
+
+    pub(super) fn has_configuration_source(&self, path: &Path) -> bool {
+        self.configuration_sources.contains(path)
     }
 
     pub fn injections_at(&self, path: &Path, position: Position) -> Vec<(&Bean, &Injection)> {
@@ -865,6 +894,8 @@ mod tests {
         )?;
         index.index_types();
         assert_eq!(index.omitted, 0);
+        assert!(index.has_configuration_source(&root().join(APP)));
+        assert!(!index.has_configuration_source(&root().join(LIB)));
         let demo = index
             .beans_at(&root().join(APP), Position::new(8, 9))
             .pop()
@@ -1022,6 +1053,7 @@ mod tests {
         )?;
         index.index_types();
         let properties = index.properties_for("app");
+        assert!(index.has_configuration_source(&root().join(LIB)));
         let [property] = properties.as_slice() else {
             panic!("expected one property")
         };

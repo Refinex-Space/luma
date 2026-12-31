@@ -3,7 +3,7 @@ use super::{
     beans::{BeanIndex, Location, bean_name},
     configuration::ConfigurationIndex,
     endpoints::EndpointIndex,
-    graph::{Availability, BeanGraph, Confidence},
+    graph::{Availability, BeanGraph, Confidence, InjectionKind},
 };
 use crate::{
     Project, WorktreeId,
@@ -578,6 +578,46 @@ async fn load<T: 'static>(task: Option<Task<Result<Arc<T>>>>) -> (Option<Arc<T>>
     }
 }
 
+fn injection_edge(graph: &BeanGraph, source: &Location) -> Option<usize> {
+    let owner = graph.at(&source.path, source.range.start)?;
+    let bean = graph.index.beans.get(owner)?;
+    if bean.factory || graph.truncated {
+        return None;
+    }
+    graph.outgoing(owner).iter().copied().find(|&id| {
+        graph
+            .edges
+            .get(id)
+            .and_then(|edge| bean.injections.get(edge.injection))
+            .is_some_and(|point| {
+                point.location.path == source.path
+                    && contains(point.location.range, source.range.start)
+            })
+    })
+}
+
+async fn needs_endpoints(
+    project: &WeakEntity<Project>,
+    tree: WorktreeId,
+    source: &Location,
+    graph: &Arc<BeanGraph>,
+    cx: &mut AsyncApp,
+) -> Result<bool> {
+    let Some(edge) = injection_edge(graph, source) else {
+        return Ok(true);
+    };
+    // Only JDT can prove a Spring injection is a constructor parameter or
+    // field. A method parameter may also be inside an inherited handler.
+    let members = project.update(cx, |project, cx| {
+        project.load_spring_sites(tree, graph.clone(), vec![edge], cx)
+    })?;
+    members.await?;
+    Ok(!matches!(
+        graph.site(edge),
+        InjectionKind::Constructor | InjectionKind::Field
+    ))
+}
+
 async fn prepare(
     project: &WeakEntity<Project>,
     tree: WorktreeId,
@@ -712,8 +752,10 @@ impl Project {
                     || slot.is_some_and(|slot| slot.status == SpringStatus::Incomplete)));
         let graph = (java && beans.is_some())
             .then(|| self.spring_bean_graph_at(tree, Default::default(), Some(source.clone()), cx));
-        let endpoints = (java && beans.is_some()).then(|| self.spring_endpoints(tree, cx));
-        let configuration = beans.is_some().then(|| self.spring_configuration(tree, cx));
+        let configuration = beans
+            .as_ref()
+            .is_some_and(|index| !java || index.has_configuration_source(&source.path))
+            .then(|| self.spring_configuration(tree, cx));
         let mappings = java_orm::supports_mapping(&model, &source.path)
             .then(|| self.related_orm(source.path.clone(), cx));
         let mut result = RelatedSymbols {
@@ -730,17 +772,28 @@ impl Project {
             incomplete,
         };
         cx.spawn(async move |project, cx| {
+            let (graph, graph_failed) = load(graph).await;
+            let endpoints = if java && result.beans.is_some() {
+                let needed = match &graph {
+                    Some(graph) => needs_endpoints(&project, tree, &source, graph, cx).await?,
+                    None => true,
+                };
+                if needed {
+                    project.update(cx, |project, cx| {
+                        ensure!(result.current(project, cx), "Spring index changed");
+                        anyhow::Ok(Some(project.spring_endpoints(tree, cx)))
+                    })??
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let (
-                (graph, graph_failed),
                 (endpoints, endpoints_failed),
                 (configuration, configuration_failed),
                 (mappings, mappings_failed),
-            ) = futures::join!(
-                load(graph),
-                load(endpoints),
-                load(configuration),
-                load(mappings)
-            );
+            ) = futures::join!(load(endpoints), load(configuration), load(mappings));
             result.incomplete |=
                 graph_failed || endpoints_failed || configuration_failed || mappings_failed;
             result.configuration = configuration;
@@ -859,6 +912,12 @@ mod tests {
             .expect("first injection")
             .location;
         let provider = graph.index.beans.get(1).expect("target");
+        let edge = injection_edge(&graph, point).expect("exact injection");
+        assert_eq!(graph.site(edge), InjectionKind::Unknown);
+        assert!(injection_edge(&graph, &provider.location).is_none());
+        let mut outside = point.clone();
+        outside.range.start = outside.range.end;
+        assert!(injection_edge(&graph, &outside).is_none());
         let mut hits = Candidates::default();
         hits.beans(point, &graph);
         assert_eq!(hits.rows.len(), 1);

@@ -535,11 +535,13 @@ async fn check_live_graph(
             crate::symbol_index::pending_source_directory(project, &file, cx).is_some()
         );
     });
+    let before = Instant::now();
     let related = project
         .update(cx, |project, cx| {
             project.java_related_symbols(tree, point.location.clone(), cx)
         })
         .await?;
+    println!("Cold related constructor lookup {:?}", before.elapsed());
     let primary = &graph.index.beans[id(&graph.index, "primaryRoute")].location;
     let target = related
         .items()
@@ -555,6 +557,14 @@ async fn check_live_graph(
         })
         .await?;
     println!("Related symbols reached the primary Bean at the exact injection site");
+    ensure!(
+        project.read_with(cx, |project, _| {
+            project
+                .spring_project(tree)
+                .is_some_and(|slot| slot.endpoints.is_none() && slot.configuration.index.is_none())
+        }),
+        "A plain constructor lookup started unrelated controller or configuration analysis"
+    );
     // JDT can already be ready while Spring is still discovering its modules.
     // Keep that interval deterministic without depending on filesystem speed.
     let (status, modules) = project.update(cx, |project, _| {
