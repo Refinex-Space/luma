@@ -8970,3 +8970,21 @@ Configuration key	配置键
 Database table	数据表
 Database column	数据列
 Spring Tools is not configured.	尚未配置 Spring Tools。
+Choose a parent declaration…	选择父级声明…
+Could not find parent declarations	无法查找父级声明
+Could not load method hierarchy	无法加载方法层级
+Could not open the Java declaration	无法打开 Java 声明
+Fetching method hierarchy…	正在加载方法层级…
+Finding parent declarations…	正在查找父级声明…
+Go to Super Method or Class	转到父方法或父类
+Java declaration is unavailable	Java 声明不可用
+Java hierarchy is out of date	Java 层级已过期
+Java navigation requires a trusted local project and JDT LS	Java 导航需要已受信任的本地项目和 JDT LS
+Method Hierarchy	方法层级
+No overridable method at the cursor	光标处没有可重写的方法
+No parent declaration found	未找到父级声明
+No related methods found	未找到相关方法
+Opening Java declaration…	正在打开 Java 声明…
+Parent Methods	父方法
+Parent method	父方法
+Search method hierarchy…	搜索方法层级…

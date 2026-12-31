@@ -50,6 +50,10 @@ actions!(
     [
         /// Navigate to related Spring declarations, configuration and persistence mappings.
         GoToRelated,
+        /// Go to the direct Java superclass, interface or overridden method.
+        GoToSuper,
+        /// Inspect the methods a Java declaration overrides and its overriding implementations.
+        ShowMethodHierarchy,
         /// Inspect persistence mappings for the active Java or XML file.
         ShowPersistence,
         /// Navigate between the selected persistence declaration and its mapping.

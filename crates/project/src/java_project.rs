@@ -9,7 +9,8 @@ mod uri;
 pub use uri::parse_java_uri;
 mod usages;
 pub use usages::{
-    JavaSymbol, JavaUsage, JavaUsageKind, JavaUsageScope, JavaUsageSnippet, JavaUsages,
+    JavaHierarchyQuery, JavaSymbol, JavaUsage, JavaUsageKind, JavaUsageScope, JavaUsageSnippet,
+    JavaUsages,
 };
 
 #[cfg(test)]

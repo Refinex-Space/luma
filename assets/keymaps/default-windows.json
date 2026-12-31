@@ -193,6 +193,8 @@
     "bindings": {
       "alt-f7": "java::FindUsages",
       "ctrl-h": "java::ShowSupertypes",
+      "ctrl-u": "java::GoToSuper",
+      "ctrl-shift-h": "java::ShowMethodHierarchy",
       "alt-insert": "java::Generate",
       "ctrl-f6": "java::ChangeSignature",
       "ctrl-alt-m": "java::ExtractMethod",
@@ -1418,6 +1420,14 @@
       "alt-enter": ["picker::ConfirmInput", {"secondary": false}],
       "ctrl-alt-enter": ["picker::ConfirmInput", {"secondary": true}],
     },
+  },
+  {
+    "context": "JavaHierarchyPicker > Picker > Editor",
+    "bindings": {
+      "tab": "menu::SelectChild",
+      "shift-tab": "menu::SelectParent",
+      "f4": "menu::Confirm"
+    }
   },
   {
     "context": "LspCommandSelector > Picker > Editor",

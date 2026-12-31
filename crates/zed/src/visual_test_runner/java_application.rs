@@ -1,3 +1,5 @@
+#[path = "java_application/hierarchy.rs"]
+mod hierarchy;
 #[path = "java_application/journey.rs"]
 mod journey;
 #[path = "java_application/junit.rs"]
@@ -517,6 +519,7 @@ pub(super) fn preview(
             "settings":spec["options"]["settings"]}}
     });
     let services = spec["services"].as_str();
+    let hierarchy = spec["hierarchy"] == true;
     if let Some(mode) = services {
         ensure!(matches!(mode, "ready" | "missing"));
         config["jdk"]["projects"][root.to_str().context("root")?]["spring"] = spec["other"].clone();
@@ -563,17 +566,22 @@ pub(super) fn preview(
         }
         Ok(())
     })?;
-    app.languages.add(Arc::new(Language::new(
-        LanguageConfig {
-            name: "Java".into(),
-            matcher: Arc::new(LanguageMatcher {
-                path_suffixes: vec!["java".into()],
+    if hierarchy {
+        cx.update(call_hierarchy::init);
+        app.languages.add(completion::java()?);
+    } else {
+        app.languages.add(Arc::new(Language::new(
+            LanguageConfig {
+                name: "Java".into(),
+                matcher: Arc::new(LanguageMatcher {
+                    path_suffixes: vec!["java".into()],
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        },
-        None,
-    )));
+            },
+            None,
+        )));
+    }
     app.languages.add(Arc::new(Language::new(
         LanguageConfig {
             name: "regex".into(),
@@ -673,7 +681,9 @@ pub(super) fn preview(
             .read(cx)
             .language_server_for_id(version.server))
     })?;
-    let result = if spec["junit"] == true {
+    let result = if hierarchy {
+        scene.hierarchy(root, cx)
+    } else if spec["junit"] == true {
         scene.junit(root, cx)
     } else if spec["journey"] == true {
         scene.debug_journey(root, cx)

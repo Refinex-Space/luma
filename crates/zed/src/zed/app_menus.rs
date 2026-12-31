@@ -339,6 +339,10 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     editor::actions::GoToTypeDefinition::default(),
                 ),
                 MenuItem::action(ui::t("Go to Related Symbol"), editor::actions::GoToRelated),
+                MenuItem::action(
+                    ui::t("Go to Super Method or Class"),
+                    editor::actions::GoToSuper,
+                ),
                 MenuItem::action(ui::t("Quick Definition"), lsp_locations::QuickDefinition),
                 MenuItem::separator(),
                 MenuItem::action(
@@ -410,6 +414,10 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 ),
                 MenuItem::action(ui::t("Show Supertypes"), editor::actions::ShowSupertypes),
                 MenuItem::action(ui::t("Show Subtypes"), editor::actions::ShowSubtypes),
+                MenuItem::action(
+                    ui::t("Method Hierarchy"),
+                    editor::actions::ShowMethodHierarchy,
+                ),
             ],
         },
         Menu {

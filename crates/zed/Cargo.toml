@@ -30,6 +30,7 @@ test-support = [
     "title_bar/test-support",
 ]
 visual-tests = [
+    "call_hierarchy/test-support",
     "git_ui/test-support",
     "diagnostics/test-support",
     "keymap_editor/test-support",

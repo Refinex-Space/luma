@@ -1193,6 +1193,8 @@ spring	Spring
 ShowSpringBeans	查看 Spring Bean
 GoToSpringBean	跳转到 Spring Bean
 GoToRelated	转到相关符号
+GoToSuper	转到父方法或父类
+ShowMethodHierarchy	方法层级
 FindSpringInjections	查找 Spring 注入点
 SelectSpringLanguageServer	选择 Spring 语言服务器
 RestartSpringLanguageServer	重启 Spring 语言服务器

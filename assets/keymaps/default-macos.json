@@ -228,6 +228,8 @@
     "bindings": {
       "alt-f7": "java::FindUsages",
       "ctrl-h": "java::ShowSupertypes",
+      "cmd-u": "java::GoToSuper",
+      "cmd-shift-h": "java::ShowMethodHierarchy",
       "ctrl-enter": "java::Generate",
       "cmd-n": "java::Generate",
       "cmd-f6": "java::ChangeSignature",
@@ -1460,6 +1462,14 @@
       // is loaded after the editing mode so picker navigation has priority over
       // Editor bindings.
     },
+  },
+  {
+    "context": "JavaHierarchyPicker > Picker > Editor",
+    "bindings": {
+      "tab": "menu::SelectChild",
+      "shift-tab": "menu::SelectParent",
+      "f4": "menu::Confirm"
+    }
   },
   {
     "context": "LspCommandSelector > Picker > Editor",

@@ -55,6 +55,66 @@ fn commands(keymap: &gpui::Keymap, key: &str, context: &str, cx: &App) -> Vec<St
 const FULL_EDITOR: &str = "Workspace > Pane > Editor mode=full";
 
 #[gpui::test]
+fn native_keymap_java_parent_and_method_hierarchy_follow_the_platform(cx: &mut TestAppContext) {
+    let _app = init_keymap_test(cx);
+    cx.update(|cx| {
+        for platform in ["macos", "windows", "linux"] {
+            let keymap = platform_keymap(platform, cx);
+            let modifier = if platform == "macos" { "cmd" } else { "ctrl" };
+            let hierarchy = "Workspace > JavaHierarchyPicker > Picker > Editor mode=single_line";
+            for (key, action) in [
+                ("tab", "menu::SelectChild"),
+                ("shift-tab", "menu::SelectParent"),
+                ("f4", "menu::Confirm"),
+            ] {
+                assert_eq!(
+                    commands(&keymap, key, hierarchy, cx)
+                        .first()
+                        .map(String::as_str),
+                    Some(action),
+                    "{platform} {key} hierarchy"
+                );
+            }
+            assert_eq!(
+                commands(
+                    &keymap,
+                    "tab",
+                    "Workspace > Picker > Editor mode=single_line",
+                    cx
+                )
+                .first()
+                .map(String::as_str),
+                Some("picker::ConfirmCompletion")
+            );
+            for (key, action) in [
+                (format!("{modifier}-u"), "java::GoToSuper"),
+                (format!("{modifier}-shift-h"), "java::ShowMethodHierarchy"),
+                ("ctrl-h".into(), "java::ShowSupertypes"),
+            ] {
+                assert_eq!(
+                    commands(&keymap, &key, &format!("{FULL_EDITOR} extension=java"), cx)
+                        .first()
+                        .map(String::as_str),
+                    Some(action),
+                    "{platform} {key}"
+                );
+                for other in [
+                    "Workspace > Picker > Editor mode=single_line extension=java",
+                    "Workspace > Pane > Editor mode=full extension=rs",
+                    "Workspace > ProjectSearchBar > Editor mode=single_line",
+                ] {
+                    assert!(
+                        !commands(&keymap, &key, other, cx)
+                            .iter()
+                            .any(|name| name == action)
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[gpui::test]
 fn native_keymap_related_symbols_respect_the_document_and_focus(cx: &mut TestAppContext) {
     let _app = init_keymap_test(cx);
     cx.update(|cx| {

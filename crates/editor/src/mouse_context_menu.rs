@@ -580,6 +580,14 @@ impl Editor {
                     false,
                 );
             }
+            if is_java {
+                menu = source_action(
+                    menu,
+                    ui::t("Go to Super Method or Class"),
+                    Box::new(crate::actions::GoToSuper),
+                    false,
+                );
+            }
             menu = source_action(
                 menu,
                 ui::t("Find All References"),
@@ -685,6 +693,12 @@ impl Editor {
                     false,
                 );
                 menu = action(menu, ui::t("Show Subtypes"), Box::new(ShowSubtypes), false);
+                menu = action(
+                    menu,
+                    ui::t("Method Hierarchy"),
+                    Box::new(crate::actions::ShowMethodHierarchy),
+                    false,
+                );
                 if is_spring {
                     menu = action(
                         menu.separator(),

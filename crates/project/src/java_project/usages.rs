@@ -2,7 +2,7 @@ use super::generated::Access;
 use super::{JavaProjectSnapshot, JavaSemanticState};
 use crate::{
     Project, ProjectPath, WorktreeId, java_runtime::JDTLS, lsp_store::java::class_title,
-    project_settings::ProjectSettings,
+    navigation::Root, project_settings::ProjectSettings,
 };
 use anyhow::{Context as _, Result, ensure};
 use gpui::{App, AppContext as _, Context, Entity, Task};
@@ -65,6 +65,15 @@ pub struct JavaSymbol {
     uri: Uri,
     server: Weak<LanguageServer>,
     server_id: LanguageServerId,
+}
+
+/// A hierarchy is expanded across multiple requests, sometimes after a full
+/// project reimport. Pin the original inputs even when the spelling survives.
+#[derive(Clone)]
+pub struct JavaHierarchyQuery {
+    symbol: JavaSymbol,
+    revision: Arc<UsageRevision>,
+    root: Root,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +149,27 @@ pub struct JavaUsages {
 }
 
 impl Project {
+    pub fn java_hierarchy_query(
+        &self,
+        buffer: Entity<Buffer>,
+        anchor: Anchor,
+        cx: &mut App,
+    ) -> Result<JavaHierarchyQuery> {
+        let symbol = self.java_symbol(buffer, anchor, cx)?;
+        let root = Root::capture(self, symbol.tree, cx).context("Java project is unavailable")?;
+        let revision = Arc::new(UsageRevision::capture(self, &symbol, cx)?);
+        let query = JavaHierarchyQuery {
+            symbol,
+            root,
+            revision,
+        };
+        ensure!(
+            query.visible(self, query.symbol.uri(), cx),
+            "Java hierarchy source is unavailable"
+        );
+        Ok(query)
+    }
+
     pub fn java_symbol(
         &self,
         source: Entity<Buffer>,
@@ -491,6 +521,69 @@ impl Project {
             })??;
             Ok(buffer)
         })
+    }
+}
+
+impl JavaHierarchyQuery {
+    pub fn symbol(&self) -> &JavaSymbol {
+        &self.symbol
+    }
+
+    pub fn current_server(&self, project: &Project, cx: &mut App) -> Result<Arc<LanguageServer>> {
+        ensure!(
+            Root::capture(project, self.symbol.tree, cx).as_ref() == Some(&self.root)
+                && self.visible(project, self.symbol.uri(), cx)
+                && *self.revision == UsageRevision::capture(project, &self.symbol, cx)?,
+            "Java hierarchy changed"
+        );
+        let server = self.symbol.current_server(project, cx)?;
+        ensure!(server.is_connected(), "JDT LS stopped");
+        Ok(server)
+    }
+
+    fn visible(&self, project: &Project, uri: &Uri, cx: &App) -> bool {
+        if uri.scheme() == "jdt" {
+            return class_title(uri).is_ok();
+        }
+        let Some(file) = uri.to_file_path().ok() else {
+            return false;
+        };
+        let Some(path) = project.find_project_path(&file, cx) else {
+            return false;
+        };
+        path.worktree_id == self.symbol.tree
+            && !WorktreeSettings::get(Some((&path).into()), cx).is_path_hidden(&path.path)
+            && Access::new(project, self.symbol.tree, cx)
+                .is_some_and(|access| visible_source(project, &access, &path, cx))
+            && project.get_open_buffer(&path, cx).is_none_or(|buffer| {
+                let buffer = buffer.read(cx);
+                !buffer.has_conflict() && buffer.file().is_some_and(|file| !file.is_private())
+            })
+    }
+
+    pub fn target(
+        &self,
+        project: &Project,
+        uri: &Uri,
+        range: lsp::Range,
+        cx: &App,
+    ) -> Option<JavaUsage> {
+        if !self.visible(project, uri, cx) {
+            return None;
+        }
+        let tree = project.worktree_for_id(self.symbol.tree, cx)?.read(cx);
+        let model = project
+            .java_project(self.symbol.tree)
+            .and_then(|state| state.snapshot());
+        JavaUsage::from_location(
+            WireLocation {
+                uri: uri.as_str().to_owned(),
+                range,
+            },
+            &tree.snapshot(),
+            model.map(Arc::as_ref),
+            self.revision.clone(),
+        )
     }
 }
 

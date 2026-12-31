@@ -1,5 +1,7 @@
 mod call_results;
 mod type_hierarchy;
+#[cfg(feature = "test-support")]
+pub use type_hierarchy::JavaHierarchyPreview;
 
 use call_results::{CallBatch, same_item};
 use project::{
