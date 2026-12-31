@@ -98,6 +98,27 @@ editor context menu or **Find Action**.
 | Toggle Project Symbols                     | Search for workspace symbols and library classes returned by the server.                                                |
 | Rename                                     | Request a semantic rename. Review the affected files before saving.                                                     |
 
+### Navigate to a parent or an override {#java-method-hierarchy}
+
+Press {#kb java::GoToSuper} on a class, a method name or inside a method.
+On a call inside a method, this follows the enclosing declaration. Use
+{#kb editor::GoToDefinition} to follow the call itself. A single verified
+parent opens directly. If both an interface and a base class declare the
+method, choose the declaration you need. Use **Back** to return to the
+original caret.
+
+Press {#kb java::ShowMethodHierarchy} to see the methods above and below the
+current declaration. Filter by name, package or path. Use **Parent Methods**
+or **Implementations** to follow one direction. Tab expands the selected
+declaration and Shift+Tab returns to the previous level. Enter or F4 opens
+the selection. Esc closes the list or cancels a pending lookup.
+
+A class that only inherits a method can connect two declarations without
+being an override itself. To inspect those types, choose **Show Supertypes**
+or **Show Subtypes**. Private and static methods do not participate in
+overriding. If only part of the hierarchy is available, review individual
+candidates. Reopen the hierarchy after editing a source or changing modules.
+
 ### Trace a value through a static call
 
 Wait for JDT to finish importing your trusted local project. Place the caret

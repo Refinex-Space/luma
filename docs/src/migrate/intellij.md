@@ -79,6 +79,10 @@ For more shortcuts, see [editing](../key-bindings.md#editing-shortcuts), [subwor
 
 You can [search for files](../finding-navigating.md) while Luma builds a local declaration index. Use Find Class or Find Symbol to locate a declaration. The Java language server resolves type bindings, references and implementations. A dependency change can invalidate those results even when the open document stays unchanged.
 
+From a Java method body, use {#kb java::GoToSuper} to go to its parent
+declaration. Open [Method Hierarchy](../languages/java.md#java-method-hierarchy)
+with {#kb java::ShowMethodHierarchy} to inspect overrides across modules.
+
 For a Java method, open [Find Java Usages](../languages/java.md#inspect-java-usages). Switch between references and implementations, filter production or test sources, and inspect the preview. A partial result may omit callers. After an import finishes, review the refreshed results before changing a public API.
 
 To [trace a value](../finding-navigating.md#trace-values-inside-a-method), select a local variable or parameter. **Value Sources** follows incoming assignments and **Value Uses** follows outgoing reads. For supported direct calls, the trace crosses files in the same trusted local worktree and shows the matching call site. Java static calls can cross imported module dependencies. Filter by path or method and preview each step before you open it.
